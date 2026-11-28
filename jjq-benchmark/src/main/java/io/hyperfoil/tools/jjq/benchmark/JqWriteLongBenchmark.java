@@ -17,6 +17,7 @@ import org.openjdk.jmh.annotations.State;
 import org.openjdk.jmh.annotations.Warmup;
 
 import io.hyperfoil.tools.jjq.value.BytOutput;
+import io.hyperfoil.tools.jjq.value.CharOutput;
 
 /**
  * {@code BytOutput.writeLong} micro-benchmark. The superheroes A/B
@@ -54,6 +55,7 @@ public class JqWriteLongBenchmark {
     private long[] values;
     private int nextIdx;
     private BytOutput out;
+    private CharOutput charOut;
 
     @Setup
     public void setup() {
@@ -71,6 +73,7 @@ public class JqWriteLongBenchmark {
             }
         }
         out = new BytOutput(64);
+        charOut = CharOutput.acquire();
     }
 
     private long nextValue() {
@@ -86,6 +89,15 @@ public class JqWriteLongBenchmark {
         out.reset();
         out.writeLong(nextValue());
         return out.toByteArray();
+    }
+
+    /** CharOutput twin of the writeLong row: close() resets, toString() materializes. */
+    @CompilerControl(CompilerControl.Mode.DONT_INLINE)
+    @Benchmark
+    public String ser_jjq_charAppendLong() {
+        charOut.close();
+        charOut.append(nextValue());
+        return charOut.toString();
     }
 
     /** JDK control on the same values. */
