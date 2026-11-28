@@ -769,6 +769,35 @@ public class JjqProcessor {
     }
 
     /**
+     * Element types of {@code List<X>} request-body parameters where
+     * {@code X} is a mapped type: each becomes a generated list reader
+     * (driving the element reader per array element). Only exact
+     * {@code java.util.List} declarations qualify — other collection
+     * shapes keep the tree path, whose binding builds the declared
+     * collection implementation.
+     */
+    static Set<String> requestListElementClassNames(IndexView index, Set<String> mapped) {
+        Set<String> found = new LinkedHashSet<>();
+        DotName listName = DotName.createSimple(java.util.List.class.getName());
+        for (DotName method : List.of(JAX_POST, JAX_PUT, JAX_PATCH)) {
+            for (AnnotationInstance ann : index.getAnnotations(method)) {
+                if (ann.target().kind() != AnnotationTarget.Kind.METHOD) continue;
+                for (org.jboss.jandex.MethodParameterInfo param : ann.target().asMethod().parameters()) {
+                    if (param.type().kind() != org.jboss.jandex.Type.Kind.PARAMETERIZED_TYPE) continue;
+                    org.jboss.jandex.ParameterizedType pt = param.type().asParameterizedType();
+                    if (!listName.equals(pt.name())) continue;
+                    List<org.jboss.jandex.Type> args = pt.arguments();
+                    if (args.size() != 1
+                            || args.get(0).kind() != org.jboss.jandex.Type.Kind.CLASS) continue;
+                    String name = args.get(0).asClassType().name().toString();
+                    if (mapped.contains(name)) found.add(name);
+                }
+            }
+        }
+        return found;
+    }
+
+    /**
      * Emit a direct byte-to-record reader for one eligible flat record.
      * Anything this method cannot express throws, and the caller keeps the
      * existing strict parse-plus-map path — never silently partial.
@@ -939,6 +968,94 @@ public class JjqProcessor {
                     fieldReaders.add(md);
                 }
             }
+            // Shared emission: the field loop and the required/construct
+            // tail are emitted into read() — with the document-level
+            // endInput check between them, exactly the historical order —
+            // and into readAt() (list elements: loop then tail, no
+            // endInput, which is document-scoped and belongs to the list
+            // reader's outer frame).
+            FieldLoopEmitter emitFieldLoop = (bc, cursor, self) -> {
+                // Typed locals start at their mapping defaults (JVM
+                // defaults): absent fields and explicit nulls both bind
+                // these, exactly like the tree-based mapping.
+                List<LocalVar> values = new ArrayList<>(fields.size());
+                for (BindingSchema.Field field : fields) {
+                    values.add(newValueLocal(bc, field));
+                }
+                // Presence/duplicate tracking as one bitmask for both shapes
+                // (long covers the >32-field grouped readers; narrow readers
+                // used to carry one boolean local per field).
+                LocalVar seenBits = bc.localVar("seenBits", 0L);
+                bc.while_(cond -> cond.yield(cond.invokeVirtual(mNext, cursor)), body -> {
+                    LocalVar key = body.localVar("k", body.invokeVirtual(mIndex, cursor,
+                            body.get(self.field(keysDesc)),
+                            body.get(self.field(hashesDesc))));
+                    body.if_(body.lt(key, 0), t -> t.throw_(t.getStaticField(FALLBACK_INSTANCE)));
+                    LocalVar bit = body.localVar("bit", body.shl(Const.of(1L), key));
+                    body.if_(body.ne(body.and(seenBits, bit), Const.of(0L)),
+                            t -> t.throw_(t.getStaticField(FALLBACK_INSTANCE)));
+                    body.set(seenBits, body.or(seenBits, bit));
+                    body.switch_(key, sc -> {
+                        for (int i = 0; i < fields.size(); i++) {
+                            if (grouped) {
+                                int fi = i;
+                                sc.caseOf(i, b -> {
+                                    b.set(values.get(fi), b.invokeVirtual(
+                                            fieldReaders.get(fi), self, cursor));
+                                });
+                            } else {
+                                emitFieldCase(sc, i, fields.get(i), cursor, values.get(i),
+                                        cNull,
+                                        mColon, mPeek, cString, cNumber, cTrue, cFalse,
+                                        mReadString, mReadLong, mLongValue, mReadInt,
+                                        mIntValue, mReadBool, mBoolValue, mReadNull);
+                            }
+                        }
+                        sc.default_(b -> b.throw_(b.getStaticField(FALLBACK_INSTANCE)));
+                    });
+                });
+                return new ReaderLoopState(values, seenBits);
+            };
+            java.util.function.BiConsumer<ReaderLoopState, io.quarkus.gizmo2.creator.BlockCreator> emitTail =
+                    (state, bc) -> {
+                        List<LocalVar> values = state.values();
+                        LocalVar seenBits = state.seenBits();
+                        // Required check runs only after the whole input passed
+                        // strict validation, preserving syntax-before-binding
+                        // failure precedence; declaration order matches
+                        // TypeConverter.checkRequired exactly.
+                        for (String wire : schema.required()) {
+                            long mask = 1L << indexOfWire(fields, wire);
+                            bc.if_(bc.eq(bc.and(seenBits, Const.of(mask)), Const.of(0L)),
+                                    b -> emitMissingRequired(b, wire, type.getSimpleName()));
+                        }
+                        // The user construction code runs last: never before
+                        // complete validation, never retried on fallback.
+                        if (pojo) {
+                            // No-arg constructor, then one write per field in
+                            // schema order (setter invoke or direct field store).
+                            LocalVar obj = bc.localVar("pojo", bc.new_(ConstructorDesc.of(type)));
+                            for (int i = 0; i < fields.size(); i++) {
+                                BindingSchema.Field field = fields.get(i);
+                                BindingSchema.PojoWrite write = pojoWrites[i];
+                                if (write.setter() != null) {
+                                    bc.invokeVirtual(MethodDesc.of(write.setter()), obj, values.get(i));
+                                } else {
+                                    bc.set(obj.field(FieldDesc.of(write.field())), values.get(i));
+                                }
+                            }
+                            bc.return_(obj);
+                        } else {
+                            List<Expr> args = new ArrayList<>(fields.size());
+                            List<BindingSchema.Field> byCtor = new ArrayList<>(fields);
+                            byCtor.sort(java.util.Comparator.comparingInt(BindingSchema.Field::constructorIndex));
+                            for (BindingSchema.Field field : byCtor) {
+                                args.add(values.get(fields.indexOf(field)));
+                            }
+                            bc.return_(bc.new_(
+                                    ConstructorDesc.of(type, ctorTypes), args));
+                        }
+                    };
             cc.method("read", mc -> {
                 // Erased signature (Object, not T): the JVM resolves
                 // interface dispatch by exact descriptor, so a covariant
@@ -954,81 +1071,109 @@ public class JjqProcessor {
                             bc.invokeStatic(mStrict, List.of(json)));
                     ifNotFallback(bc, bc.invokeVirtual(mBeginDoc, cursor));
                     ifNotFallback(bc, bc.invokeVirtual(mBeginObj, cursor));
-                    // Typed locals start at their mapping defaults (JVM
-                    // defaults): absent fields and explicit nulls both bind
-                    // these, exactly like the tree-based mapping.
-                    List<LocalVar> values = new ArrayList<>(fields.size());
-                    for (BindingSchema.Field field : fields) {
-                        values.add(newValueLocal(bc, field));
-                    }
-                    // Presence/duplicate tracking as one bitmask for both shapes
-                    // (long covers the >32-field grouped readers; narrow readers
-                    // used to carry one boolean local per field).
-                    LocalVar seenBits = bc.localVar("seenBits", 0L);
-                    bc.while_(cond -> cond.yield(cond.invokeVirtual(mNext, cursor)), body -> {
-                        LocalVar key = body.localVar("k", body.invokeVirtual(mIndex, cursor,
-                                body.get(mc.this_().field(keysDesc)),
-                                body.get(mc.this_().field(hashesDesc))));
-                        body.if_(body.lt(key, 0), t -> t.throw_(t.getStaticField(FALLBACK_INSTANCE)));
-                        LocalVar bit = body.localVar("bit", body.shl(Const.of(1L), key));
-                        body.if_(body.ne(body.and(seenBits, bit), Const.of(0L)),
-                                t -> t.throw_(t.getStaticField(FALLBACK_INSTANCE)));
-                        body.set(seenBits, body.or(seenBits, bit));
-                        body.switch_(key, sc -> {
-                            for (int i = 0; i < fields.size(); i++) {
-                                if (grouped) {
-                                    int fi = i;
-                                    sc.caseOf(i, b -> {
-                                        b.set(values.get(fi), b.invokeVirtual(
-                                                fieldReaders.get(fi), mc.this_(), cursor));
-                                    });
-                                } else {
-                                    emitFieldCase(sc, i, fields.get(i), cursor, values.get(i),
-                                            cNull,
-                                            mColon, mPeek, cString, cNumber, cTrue, cFalse,
-                                            mReadString, mReadLong, mLongValue, mReadInt,
-                                            mIntValue, mReadBool, mBoolValue, mReadNull);
-                                }
-                            }
-                            sc.default_(b -> b.throw_(b.getStaticField(FALLBACK_INSTANCE)));
-                        });
-                    });
+                    ReaderLoopState state = emitFieldLoop.emit(bc, cursor, mc.this_());
                     ifNotFallback(bc, bc.invokeVirtual(mEnd, cursor));
-                    // Required check runs only after the whole input passed
-                    // strict validation, preserving syntax-before-binding
-                    // failure precedence; declaration order matches
-                    // TypeConverter.checkRequired exactly.
-                    for (String wire : schema.required()) {
-                        long mask = 1L << indexOfWire(fields, wire);
-                        bc.if_(bc.eq(bc.and(seenBits, Const.of(mask)), Const.of(0L)),
-                                b -> emitMissingRequired(b, wire, type.getSimpleName()));
-                    }
-                    // The user construction code runs last: never before
-                    // complete validation, never retried on fallback.
-                    if (pojo) {
-                        // No-arg constructor, then one write per field in
-                        // schema order (setter invoke or direct field store).
-                        LocalVar obj = bc.localVar("pojo", bc.new_(ConstructorDesc.of(type)));
-                        for (int i = 0; i < fields.size(); i++) {
-                            BindingSchema.Field field = fields.get(i);
-                            BindingSchema.PojoWrite write = pojoWrites[i];
-                            if (write.setter() != null) {
-                                bc.invokeVirtual(MethodDesc.of(write.setter()), obj, values.get(i));
-                            } else {
-                                bc.set(obj.field(FieldDesc.of(write.field())), values.get(i));
-                            }
-                        }
-                        bc.return_(obj);
-                    } else {
-                        List<Expr> args = new ArrayList<>(fields.size());
-                        List<BindingSchema.Field> byCtor = new ArrayList<>(fields);
-                        byCtor.sort(java.util.Comparator.comparingInt(BindingSchema.Field::constructorIndex));
-                        for (BindingSchema.Field field : byCtor) {
-                            args.add(values.get(fields.indexOf(field)));
-                        }
-                        bc.return_(bc.new_(
-                                ConstructorDesc.of(type, ctorTypes), args));
-                    }
+                    emitTail.accept(state, bc);
+                });
+            });
+            cc.method("readAt", mc -> {
+                // One object at the cursor's current position — the entry
+                // generated list readers drive per element. Same field
+                // loop, required checks and construction as read(), minus
+                // the document framing (beginDocument/endInput belong to
+                // the caller). The bridge on DirectReader converts any
+                // element failure into a fallback so the list falls back
+                // whole and the tree path reports indexed errors.
+                mc.returning(Object.class);
+                var cursorParam = mc.parameter("cursor", JqValues.JqCursor.class);
+                mc.parameter("mapper", JqMapper.class);
+                mc.body(bc -> {
+                    LocalVar cursor = bc.localVar("cursor", cursorParam);
+                    ifNotFallback(bc, bc.invokeVirtual(mBeginObj, cursor));
+                    ReaderLoopState state = emitFieldLoop.emit(bc, cursor, mc.this_());
+                    emitTail.accept(state, bc);
+                });
+            });
+        });
+    }
+
+    /** Locals crossing from the field loop to the required/construct tail. */
+    private record ReaderLoopState(List<LocalVar> values, LocalVar seenBits) {}
+
+    /** Emits the field loop for a block, cursor and self reference. */
+    @FunctionalInterface
+    private interface FieldLoopEmitter {
+        ReaderLoopState emit(io.quarkus.gizmo2.creator.BlockCreator bc, LocalVar cursor, Expr self);
+    }
+
+    /** Generated reader class name for top-level {@code List<elementType>} documents. */
+    public static String directListReaderClassNameFor(String className) {
+        int dot = className.lastIndexOf('.');
+        String pkg = dot < 0 ? "" : className.substring(0, dot + 1);
+        String binary = dot < 0 ? className : className.substring(dot + 1);
+        return pkg + binary.replace('$', '_') + "_ListDirectReader";
+    }
+
+    /**
+     * Emit a direct byte-to-{@code List<elementType>} reader that drives the
+     * element's generated reader per array element: strict cursor over the
+     * bytes, one beginArray, then nextElement/readAt per element with any
+     * element failure converted to a whole-list fallback (the tree path
+     * then reports indexed binding errors and syntax-first precedence),
+     * and endInput after the closing bracket.
+     *
+     * @param output              where the generated class bytes go
+     * @param elementType         the eligible element class (reader generated)
+     * @param elementReaderBinary the element reader's generated class name
+     */
+    public static void generateDirectListReader(ClassOutput output, Class<?> elementType,
+            String elementReaderBinary) {
+        ClassDesc elementReaderDesc = ClassDesc.of(elementReaderBinary);
+        MethodDesc mStrict = MethodDesc.of(JqValues.class, "strictCursor",
+                JqValues.JqCursor.class, byte[].class);
+        MethodDesc mBeginDoc = MethodDesc.of(JqValues.JqCursor.class, "beginDocument", boolean.class);
+        MethodDesc mBeginArray = MethodDesc.of(JqValues.JqCursor.class, "beginArray", boolean.class);
+        MethodDesc mNextElement = MethodDesc.of(JqValues.JqCursor.class, "nextElement", boolean.class);
+        MethodDesc mEnd = MethodDesc.of(JqValues.JqCursor.class, "endInput", boolean.class);
+        MethodDesc mReadElement = MethodDesc.of(DirectReader.class, "readElementAt",
+                Object.class, DirectReader.class, JqValues.JqCursor.class, JqMapper.class);
+        MethodDesc mAdd = MethodDesc.of(java.util.ArrayList.class, "add",
+                boolean.class, Object.class);
+
+        Gizmo gizmo = Gizmo.create(output).withDebugInfo(false).withParameters(false);
+        gizmo.class_(directListReaderClassNameFor(elementType.getName()), cc -> {
+            cc.implements_(DirectReader.class);
+            // The element reader is stateless and thread-safe: one shared
+            // instance, constructed once with this list reader.
+            FieldDesc elementDesc = cc.field("element", fc -> fc.setType(elementReaderDesc));
+            cc.constructor(mc -> mc.body(bc -> {
+                bc.invokeSpecial(ConstructorDesc.of(Object.class), mc.this_());
+                bc.set(mc.this_().field(elementDesc), bc.new_(ConstructorDesc.of(elementReaderDesc)));
+                bc.return_();
+            }));
+            cc.method("type", mc -> {
+                mc.returning(Class.class);
+                mc.body(bc -> bc.return_(Const.of(java.util.List.class)));
+            });
+            cc.method("read", mc -> {
+                // Erased signature, same rule as the element reader's read.
+                mc.returning(Object.class);
+                var json = mc.parameter("json", byte[].class);
+                var mapper = mc.parameter("mapper", JqMapper.class);
+                mc.body(bc -> {
+                    LocalVar cursor = bc.localVar("cursor",
+                            bc.invokeStatic(mStrict, List.of(json)));
+                    ifNotFallback(bc, bc.invokeVirtual(mBeginDoc, cursor));
+                    ifNotFallback(bc, bc.invokeVirtual(mBeginArray, cursor));
+                    LocalVar list = bc.localVar("list",
+                            bc.new_(ConstructorDesc.of(java.util.ArrayList.class)));
+                    bc.while_(cond -> cond.yield(cond.invokeVirtual(mNextElement, cursor)),
+                            body -> {
+                                body.invokeVirtual(mAdd, list, body.invokeStatic(mReadElement,
+                                        List.of(mc.this_().field(elementDesc), cursor, mapper)));
+                            });
+                    ifNotFallback(bc, bc.invokeVirtual(mEnd, cursor));
+                    bc.return_(list);
                 });
             });
         });
@@ -1276,12 +1421,13 @@ public class JjqProcessor {
         List<String> enumBindingClassNames = enumBindings.stream()
                 .map(JjqEnumBindingBuildItem::getBindingClassName)
                 .toList();
+        java.util.Map<Class<?>, String> directListReaders = new java.util.LinkedHashMap<>();
         List<String> directReaderClassNames = generateDirectReaders(config.directReaders(),
                 combinedIndex.getIndex(), mappedTypes, bridges, config.failOnUnknownProperties(),
-                new GeneratedBeanGizmo2Adaptor(generatedBeans), directReaders);
+                new GeneratedBeanGizmo2Adaptor(generatedBeans), directReaders, directListReaders);
         generateMapperProducer(new GeneratedBeanGizmo2Adaptor(generatedBeans),
                 mappingClassNames, config.failOnUnknownProperties(), bridgeClassNames, enumBindingClassNames,
-                directReaderClassNames,
+                directReaderClassNames, directListReaders,
                 polyFamilies, keyFamilies,
                 httpProblemPresent(curateOutcome.getApplicationModel().getDependencies()));
     }
@@ -1300,12 +1446,17 @@ public class JjqProcessor {
     static List<String> generateDirectReaders(boolean directReadersEnabled, IndexView index,
             List<JjqMappedTypeBuildItem> mappedTypes, List<AnnotationBridge> bridges,
             boolean failOnUnknown, ClassOutput output,
-            BuildProducer<JjqDirectReaderBuildItem> produced) {
+            BuildProducer<JjqDirectReaderBuildItem> produced,
+            java.util.Map<Class<?>, String> listReadersOut) {
         List<String> readers = new ArrayList<>();
         if (!directReadersEnabled) return readers;
         Set<String> mapped = new LinkedHashSet<>();
         for (JjqMappedTypeBuildItem type : mappedTypes) mapped.add(type.getClassName());
-        Set<String> requests = requestBodyClassNames(index, mapped);
+        Set<String> listRequests = requestListElementClassNames(index, mapped);
+        // Element readers serve direct requests and list requests alike
+        // (a list reader drives its element reader per element).
+        Set<String> requests = new LinkedHashSet<>(requestBodyClassNames(index, mapped));
+        requests.addAll(listRequests);
         if (requests.isEmpty()) return readers;
         JqMapper.Builder probe = JqMapper.builder().failOnUnknownProperties(failOnUnknown);
         for (AnnotationBridge bridge : bridges) probe.bridge(bridge);
@@ -1339,6 +1490,11 @@ public class JjqProcessor {
             String reader = directReaderClassNameFor(className);
             readers.add(reader);
             produced.produce(new JjqDirectReaderBuildItem(className, reader));
+            if (listRequests.contains(className)) {
+                String listReader = directListReaderClassNameFor(className);
+                generateDirectListReader(output, type, reader);
+                listReadersOut.put(type, listReader);
+            }
         }
         return readers;
     }
@@ -1362,7 +1518,7 @@ public class JjqProcessor {
      */
     static void generateMapperProducer(ClassOutput output, List<String> mappingClassNames,
             boolean failOnUnknownProperties, List<String> bridgeClassNames, List<String> enumBindingClassNames,
-            List<String> directReaderClassNames,
+            List<String> directReaderClassNames, java.util.Map<Class<?>, String> directListReaders,
             java.util.Map<Class<?>, PolyConfig> polyFamilies, java.util.Map<Class<?>, KeyPolyConfig> keyFamilies,
             boolean alwaysProblemDetails) {
         Gizmo gizmo = Gizmo.create(output).withDebugInfo(false).withParameters(false);
@@ -1404,6 +1560,13 @@ public class JjqProcessor {
                                 MethodDesc.of(JqMapper.Builder.class, "registerDirectReader",
                                         JqMapper.Builder.class, DirectReader.class),
                                 builder, bc.new_(java.lang.constant.ClassDesc.of(reader))));
+                    }
+                    for (var listReader : directListReaders.entrySet()) {
+                        bc.set(builder, bc.invokeVirtual(
+                                MethodDesc.of(JqMapper.Builder.class, "registerDirectListReader",
+                                        JqMapper.Builder.class, Class.class, DirectReader.class),
+                                builder, Const.of(listReader.getKey()),
+                                bc.new_(java.lang.constant.ClassDesc.of(listReader.getValue()))));
                     }
                     for (var poly : polyFamilies.entrySet()) {
                         bc.set(builder, bc.invokeVirtual(

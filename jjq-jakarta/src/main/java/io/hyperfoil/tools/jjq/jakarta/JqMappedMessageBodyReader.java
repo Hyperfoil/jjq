@@ -111,6 +111,14 @@ public class JqMappedMessageBodyReader implements MessageBodyReader<Object> {
                 // JSON-null bodies bind null, mirroring Jackson).
                 return mapper.fromJsonStrict(bytes, type);
             }
+            if (CollectionSupport.bindsThroughMapper(genericType)) {
+                // Homogeneous collections: List<E> targets with a
+                // registered direct list reader decode element-by-element
+                // without a tree; every other shape (and every fallback)
+                // is exactly the strict parse-plus-bind route inside,
+                // with the same empty/JSON-null semantics.
+                return mapper.fromJsonStrict(bytes, genericType);
+            }
             if (bytes.length == 0) {
                 return null;
             }

@@ -2329,6 +2329,8 @@ public final class JqValues {
         private final ParseOptions options;
         /** True once a value was read and the next field needs a comma. */
         private boolean commaRequired;
+        /** True once an array element was decoded and a separator must follow. */
+        private boolean arrayCommaRequired;
         private long longHolder;
         private int intHolder;
         private boolean boolHolder;
@@ -2393,6 +2395,59 @@ public final class JqValues {
             }
             r.pos = p;
             r.base = p;
+            return true;
+        }
+
+        /**
+         * Consume the opening bracket of the top-level array. Object state
+         * ({@link #beginObject}) resets per element, so array and object
+         * separator tracking never interfere.
+         *
+         * @return false for any non-array top level (caller falls back,
+         *         preserving today's shape-mismatch handling)
+         */
+        public boolean beginArray() {
+            JsonByteReader r = this.r;
+            r.skipWs();
+            if (r.pos >= r.end || (r.data[r.pos] & 0xFF) != '[') return false;
+            r.pos++;
+            arrayCommaRequired = false;
+            return true;
+        }
+
+        /**
+         * Advance to the next array element: consumes separators and the
+         * closing bracket, mirroring {@link #nextField}'s discipline. A
+         * missing separator with content remaining reports the end so
+         * {@link #endInput} falls back on that content (the existing path
+         * reports the separator error); end of input reports an element so
+         * the caller's value decode fails and falls back (a truncated
+         * array must never look complete — {@code endInput} alone cannot
+         * distinguish a consumed {@code ]} from EOF).
+         *
+         * @return false when the closing bracket was consumed, true when an
+         *         element may follow (the caller's decode confirms or
+         *         falls back)
+         */
+        public boolean nextElement() {
+            JsonByteReader r = this.r;
+            r.skipWs();
+            if (r.pos < r.end && (r.data[r.pos] & 0xFF) == ']') {
+                r.pos++;
+                return false;
+            }
+            if (arrayCommaRequired) {
+                if (r.pos < r.end && (r.data[r.pos] & 0xFF) == ',') {
+                    r.pos++;
+                    r.skipWs();
+                    return true;
+                }
+                // Missing separator: with content remaining, report the
+                // end so endInput falls back on it; at EOF report an
+                // element so the value decode fails instead.
+                return r.pos >= r.end;
+            }
+            arrayCommaRequired = true;
             return true;
         }
 

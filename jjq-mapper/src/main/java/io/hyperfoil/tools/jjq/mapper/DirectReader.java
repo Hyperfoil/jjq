@@ -47,4 +47,54 @@ public interface DirectReader<T> {
      *         cursor detects itself, identical to the existing path
      */
     T read(byte[] json, JqMapper mapper);
+
+    /**
+     * Decode one object at the cursor's current position: the same field
+     * loop, required checks and construction as {@link #read}, minus the
+     * document framing. Generated list readers drive this per array
+     * element; the cursor must sit on the element's opening brace.
+     *
+     * <p>The default implementation is unsupported: only generated
+     * readers (which share their decode with a generated list reader)
+     * override it. Not intended for direct use by application code.</p>
+     *
+     * @param cursor the cursor positioned at the element's opening brace
+     * @param mapper the application mapper (reserved, as in {@link #read})
+     * @return the constructed element
+     * @throws DirectReadFallbackException when this element falls outside
+     *         the canonical fast path
+     * @throws io.hyperfoil.tools.jjq.mapper.JqMapperException on required-field
+     *         failures (callers consulting a list convert any element
+     *         failure into a whole-list fallback so the tree path reports
+     *         indexed errors)
+     */
+    default Object readAt(io.hyperfoil.tools.jjq.value.JqValues.JqCursor cursor, JqMapper mapper) {
+        throw new UnsupportedOperationException(
+                "This reader does not support element decoding: " + getClass().getName());
+    }
+
+    /**
+     * Bridge for generated list readers: decode one element, converting
+     * any element failure (fallback signal, required-field error,
+     * constructor failure) into a whole-list
+     * {@link DirectReadFallbackException} — the tree path then reports
+     * indexed binding errors and keeps syntax-before-binding precedence.
+     *
+     * @param reader the element reader (generated, with {@link #readAt})
+     * @param cursor the cursor positioned at the element's opening brace
+     * @param mapper the application mapper
+     * @param <E>    the element type
+     * @return the constructed element
+     * @throws DirectReadFallbackException when the list must fall back
+     */
+    static <E> E readElementAt(DirectReader<?> reader,
+            io.hyperfoil.tools.jjq.value.JqValues.JqCursor cursor, JqMapper mapper) {
+        try {
+            @SuppressWarnings("unchecked")
+            E element = (E) reader.readAt(cursor, mapper);
+            return element;
+        } catch (RuntimeException e) {
+            throw DirectReadFallbackException.INSTANCE;
+        }
+    }
 }
