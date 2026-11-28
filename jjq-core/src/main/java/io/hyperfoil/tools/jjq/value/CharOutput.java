@@ -80,25 +80,59 @@ public final class CharOutput implements AutoCloseable {
         return append((long) value);
     }
 
+    /** Two-digit ASCII pairs {@code "00".."99"} for paired long emission. */
+    private static final char[] DIGIT_PAIRS = new char[200];
+    static {
+        for (int i = 0; i < 100; i++) {
+            DIGIT_PAIRS[i * 2] = (char) ('0' + i / 10);
+            DIGIT_PAIRS[i * 2 + 1] = (char) ('0' + i % 10);
+        }
+    }
+
     public CharOutput append(long value) {
         // Work negatively so Long.MIN_VALUE needs no overflow special case.
         long negative = value > 0 ? -value : value;
-        long remaining = negative;
-        int digits = 1;
-        while (remaining <= -10) {
-            remaining /= 10;
-            digits++;
-        }
+        int digits = negativeDigitCount(negative);
         int needed = digits + (value < 0 ? 1 : 0);
         if (buffer.length - position < needed) nextSegment();
         int end = position + needed;
         position = end;
-        do {
-            buffer[--end] = (char) ('0' - negative % 10);
-            negative /= 10;
-        } while (negative != 0);
+        // Paired emission, backward: one division by 100 per two digits
+        // (the BytOutput.writeLong form; truncation toward zero makes the
+        // remainder positive: r = q*100 - negative).
+        while (negative <= -100) {
+            long q = negative / 100;
+            int r = (int) (q * 100 - negative);
+            end -= 2;
+            buffer[end] = DIGIT_PAIRS[r * 2];
+            buffer[end + 1] = DIGIT_PAIRS[r * 2 + 1];
+            negative = q;
+        }
+        if (negative <= -10) {
+            end -= 2;
+            int r = (int) -negative; // 10..99
+            buffer[end] = DIGIT_PAIRS[r * 2];
+            buffer[end + 1] = DIGIT_PAIRS[r * 2 + 1];
+        } else {
+            buffer[--end] = (char) ('0' - negative);
+        }
         if (value < 0) buffer[--end] = '-';
         return this;
+    }
+
+    /**
+     * Digit count for a non-positive long via binary descent: at most four
+     * constant divisions (multiply-shift after JIT), zero for values above
+     * -100. Negative mirror of BytOutput's longDigitCount.
+     */
+    private static int negativeDigitCount(long v) {
+        int digits = 1;
+        if (v <= -100_000_000_000_000L) { v /= 100_000_000_000_000L; digits += 14; }
+        if (v <= -100_000_000L)         { v /= 100_000_000L;         digits += 8; }
+        if (v <= -10_000L)              { v /= 10_000L;              digits += 4; }
+        if (v <= -100L)                 { v /= 100L;                 digits += 2; }
+        if (v <= -10L)                  {                             digits += 1; }
+        return digits;
     }
 
     public void appendDouble(double value) {

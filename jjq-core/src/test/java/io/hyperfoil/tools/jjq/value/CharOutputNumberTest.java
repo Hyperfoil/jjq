@@ -27,6 +27,42 @@ class CharOutputNumberTest {
     }
 
     @Test
+    void appendLongMatchesStringBuilderAcrossEdgesAndRandoms() {
+        long[] edges = {0, 1, 9, 10, 11, 99, 100, 101, 999, 1000,
+                Long.MAX_VALUE, Long.MIN_VALUE, -1, -9, -10, -99, -100,
+                Integer.MIN_VALUE, Integer.MAX_VALUE, -(long) Integer.MAX_VALUE};
+        for (long p = 10; p <= 1_000_000_000_000_000_000L; p *= 10) {
+            edges = append(edges, p - 1, p, p + 1, -p, -(p - 1), -(p + 1));
+        }
+        try (CharOutput out = new CharOutput(32)) {
+            for (long v : edges) {
+                StringBuilder expected = new StringBuilder("prefix");
+                out.append("prefix");
+                expected.append(v);
+                out.append(v);
+                assertEquals(expected.toString(), out.toString(), () -> "value " + v);
+                out.close();
+            }
+            Random random = new Random(20723);
+            for (int i = 0; i < 20_000; i++) {
+                long v = random.nextLong();
+                out.append(v);
+                assertEquals(Long.toString(v), out.toString(), () -> "value " + v);
+                out.close();
+                out.append(-v);
+                assertEquals(Long.toString(-v), out.toString(), () -> "value " + -v);
+                out.close();
+            }
+        }
+    }
+
+    private static long[] append(long[] base, long... additions) {
+        long[] out = java.util.Arrays.copyOf(base, base.length + additions.length);
+        System.arraycopy(additions, 0, out, base.length, additions.length);
+        return out;
+    }
+
+    @Test
     void nonFiniteInputsKeepExistingErrorsAndOutput() {
         try (CharOutput out = new CharOutput(32)) {
             for (double value : new double[]{Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY}) {

@@ -123,10 +123,37 @@ public final class BytOutput {
         if ((double) asLong == d) {
             writeLong(asLong);
         } else if ((d > 1e-3 && d < 1e15) || (d < -1e-3 && d > -1e15)) {
-            writeAsciiString(Double.toString(d));
+            writeFractionalDouble(d);
         } else {
             writeAsciiString(java.math.BigDecimal.valueOf(d).stripTrailingZeros().toPlainString());
         }
+    }
+
+    /** Retained builder for fractional-double text (lazily created). */
+    private StringBuilder numberScratch;
+
+    /**
+     * Fractional doubles without a per-value String allocation — the
+     * CharOutput lesson: the builder's {@code append(double)} formats
+     * digits directly into its internal array (the same DoubleToDecimal
+     * run Double.toString uses), and the short charAt copy mirrors
+     * {@link #writeAsciiString}'s loop for values under 64 chars.
+     */
+    private void writeFractionalDouble(double d) {
+        StringBuilder number = numberScratch;
+        if (number == null) {
+            numberScratch = number = new StringBuilder(32);
+        }
+        number.setLength(0);
+        number.append(d);
+        int length = number.length();
+        ensureCapacity(length);
+        byte[] dst = buf;
+        int p = pos;
+        for (int i = 0; i < length; i++) {
+            dst[p++] = (byte) number.charAt(i);
+        }
+        pos = p;
     }
 
     // --- Long to ASCII digits ---
