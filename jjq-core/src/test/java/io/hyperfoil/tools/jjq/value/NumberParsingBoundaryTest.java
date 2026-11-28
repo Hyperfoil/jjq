@@ -58,6 +58,53 @@ class NumberParsingBoundaryTest {
     }
 
     @Test
+    void exponentLeadingZerosCountSignificantDigitsOnly() {
+        // Issue #216: the 9-digit accumulation window counted raw exponent
+        // digits, so 10+ digit exponents with leading zeros truncated —
+        // "1e0000000001" (10 raw, 1 significant) parsed as 1e0. Leading
+        // zeros are valid JSON (RFC 8259) and not significant.
+        String[] literals = {
+                "1e0000000001",           // the filed case
+                "1E0000000001",
+                "1e0000000000000000001",  // 19 raw
+                "1e0000000000000000000000000000000000000000001", // 45 raw
+                "-1e0000000001",
+                "1e-0000000001",
+                "1e+0000000001",
+                "2.5e0000000002",
+                "1e01",   // 2 raw: never broken
+                "1e0",    // lone zero is the value
+                "1e00",   // all zeros
+        };
+        double[] expected = {10.0, 10.0, 10.0, 10.0, -10.0, 0.1, 10.0, 250.0, 10.0, 1.0, 1.0};
+        for (int i = 0; i < literals.length; i++) {
+            String literal = literals[i];
+            double want = expected[i];
+            for (JqValue parsed : new JqValue[]{
+                    JqValues.parseStrict(literal),
+                    JqValues.parseStrict(literal.getBytes(StandardCharsets.UTF_8)),
+                    JqValues.parse(literal),
+                    JqValues.parse(literal.getBytes(StandardCharsets.UTF_8))}) {
+                JqNumber number = assertInstanceOf(JqNumber.class, parsed);
+                assertEquals(want, number.doubleValue(), literal);
+            }
+        }
+        // Value position inside a document, and the jq plain-notation
+        // round trip (10.0 serializes as "10").
+        assertEquals(10.0, ((io.hyperfoil.tools.jjq.value.JqObject)
+                JqValues.parseStrict("{\"a\":1e0000000001}")).get("a").doubleValue());
+        assertEquals("10", JqValues.parseStrict("1e0000000001").toJsonString());
+        // 10+ significant digits keep the fallback and the true magnitude
+        // (the pre-existing hugeExponents coverage, restated for the
+        // leading-zero boundary).
+        assertEquals(1.0e9, JqValues.parseStrict("1e0000000009").doubleValue());
+        assertEquals(Double.POSITIVE_INFINITY,
+                JqValues.parseStrict("1e" + "0".repeat(40) + "999").doubleValue());
+        assertEquals(Double.POSITIVE_INFINITY,
+                JqValues.parseStrict("1e" + "0".repeat(8) + "9999999999").doubleValue());
+    }
+
+    @Test
     void decimalFallbackKeepsPrecisionAndFloatProvenance() {
         for (String literal : new String[]{"1e20", "9223372036854775807.125",
                 "18446744073709551615e-2", "1.234567890123456789e20", "1e-340"}) {

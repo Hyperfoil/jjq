@@ -353,10 +353,10 @@ class JqCursorTest {
         assertCompletes("{\"name\":\"a\",\"score\":1234567890123456}", names, kinds);
         // 19 integer digits: beyond the long fast path.
         assertFallsBack(bytes("{\"name\":\"a\",\"score\":1234567890123456789}"), names, kinds);
-        // Exponent outside [-18, 18] and 10+ digit exponents.
+        // Exponent outside [-18, 18] and 10+ significant-digit exponents.
         assertFallsBack(bytes("{\"name\":\"a\",\"score\":1e19}"), names, kinds);
         assertFallsBack(bytes("{\"name\":\"a\",\"score\":1e-19}"), names, kinds);
-        assertFallsBack(bytes("{\"name\":\"a\",\"score\":1e0000000001}"), names, kinds);
+        assertFallsBack(bytes("{\"name\":\"a\",\"score\":1e1234567890}"), names, kinds);
         assertFallsBack(bytes("{\"name\":\"a\",\"score\":1e+}"), names, kinds);
         // Non-canonical grammar: the tree path reports the strict error.
         assertFallsBack(bytes("{\"name\":\"a\",\"score\":01.5}"), names, kinds);
@@ -368,6 +368,23 @@ class JqCursorTest {
         // mismatches live on the fallback path.
         assertFallsBack(bytes("{\"name\":\"a\",\"score\":\"1.5\"}"), names, kinds);
         assertFallsBack(bytes("{\"name\":\"a\",\"score\":true}"), names, kinds);
+    }
+
+    @Test
+    void exponentLeadingZerosCompleteWithSignificantValue() {
+        // Issue #216 through the reader: leading-zero exponents now count
+        // significant digits only, so "1e0000000001" completes in the fast
+        // path with the significant value instead of falling back.
+        String[] names = {"name", "score"};
+        Kind[] kinds = {Kind.STRING, Kind.DOUBLE};
+        DecodeResult r = assertDifferential(bytes("{\"name\":\"a\",\"score\":1e0000000001}"),
+                names, kinds, ParseOptions.defaults());
+        assertTrue(r.complete(), "expected completion for the leading-zero exponent");
+        assertEquals(10.0, (double) r.values().get("score"));
+        DecodeResult negative = assertDifferential(bytes("{\"name\":\"a\",\"score\":1e-0000000001}"),
+                names, kinds, ParseOptions.defaults());
+        assertTrue(negative.complete());
+        assertEquals(0.1, (double) negative.values().get("score"));
     }
 
     @Test

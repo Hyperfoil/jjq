@@ -2164,6 +2164,13 @@ public final class JqValues {
             boolean expNegative = false;
             if (r.pos < len && s.charAt(r.pos) == '-') { expNegative = true; r.pos++; }
             else if (r.pos < len && s.charAt(r.pos) == '+') { r.pos++; }
+            // Leading zeros are not significant in an exponent (issue #216,
+            // same fix as the byte parser): skip so the 9-digit accumulation
+            // window covers significant digits only. A lone zero stays.
+            while (r.pos + 1 < len && s.charAt(r.pos) == '0'
+                    && s.charAt(r.pos + 1) >= '0' && s.charAt(r.pos + 1) <= '9') {
+                r.pos++;
+            }
             while (r.pos < len) {
                 int d = s.charAt(r.pos) - '0';
                 if (d < 0 || d > 9) break;
@@ -2719,6 +2726,13 @@ public final class JqValues {
                     p++;
                 }
                 int expDigits = 0;
+                // Leading zeros are not significant in an exponent (issue
+                // #216, same skip as the parser): only significant digits
+                // count toward the fallback boundary below.
+                while (p + 1 < e && (d[p] & 0xFF) == '0'
+                        && (d[p + 1] & 0xFF) >= '0' && (d[p + 1] & 0xFF) <= '9') {
+                    p++;
+                }
                 while (p < e) {
                     int c = (d[p] & 0xFF) - '0';
                     if (c < 0 || c > 9) break;
@@ -2727,9 +2741,9 @@ public final class JqValues {
                     p++;
                 }
                 if (expDigits == 0) return false;
-                // Exponents of 10+ digits sit outside every fast path and
-                // can truncate the parser's capped accumulation — leave
-                // them to the existing path.
+                // Exponents of 10+ significant digits sit outside every fast
+                // path (int accumulation cannot carry them exactly) — leave
+                // them to the existing path, which parses the full literal.
                 if (expDigits > 9) return false;
                 if (expNegative) expValue = -expValue;
             }
@@ -4046,6 +4060,16 @@ public final class JqValues {
             boolean expNegative = false;
             if (r.pos < r.end && (r.data[r.pos] & 0xFF) == '-') { expNegative = true; r.pos++; }
             else if (r.pos < r.end && (r.data[r.pos] & 0xFF) == '+') { r.pos++; }
+            // Leading zeros are not significant in an exponent (valid JSON
+            // per RFC 8259): skip them so the 9-digit accumulation window
+            // and the fast-path digit count cover significant digits only.
+            // Without this, 10+ digit exponents burned the window on zeros
+            // and "1e0000000001" read as 1e0 (issue #216). A lone trailing
+            // zero is the exponent's value and stays counted.
+            while (r.pos + 1 < r.end && (r.data[r.pos] & 0xFF) == '0'
+                    && (r.data[r.pos + 1] & 0xFF) >= '0' && (r.data[r.pos + 1] & 0xFF) <= '9') {
+                r.pos++;
+            }
             while (r.pos < r.end) {
                 int d = (r.data[r.pos] & 0xFF) - '0';
                 if (d < 0 || d > 9) break;
