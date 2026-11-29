@@ -2434,6 +2434,14 @@ public final class JqValues {
             r.skipWs();
             if (r.pos < r.end && (r.data[r.pos] & 0xFF) == ']') {
                 r.pos++;
+                // A completed array restores the separator expectation an
+                // ENCLOSING array loop suspended when it entered this value:
+                // nested collection-field decodes run on the same cursor,
+                // and the outer loop's next element still needs its comma
+                // (an empty nested array leaves no inner element read to
+                // set it). Top-level array readers never read the flag
+                // again — endInput owns their frame.
+                arrayCommaRequired = true;
                 return false;
             }
             if (arrayCommaRequired) {

@@ -315,6 +315,50 @@ public final class BindingSchema {
         };
     }
 
+    /**
+     * Element class of a direct-reader-supported collection field, or null
+     * when the field is not a supported collection. Shared by schema
+     * eligibility and reader emission so the two can never disagree about
+     * which fields decode element-wise.
+     *
+     * <p>Supported declarations are exactly those whose tree-path
+     * construction a colocated reader can express with one constructor:
+     * {@code List}/{@code ArrayList}/{@code Collection}/{@code Iterable}
+     * (all bind to {@code ArrayList}), {@code Set}/{@code LinkedHashSet}/
+     * {@code HashSet}, and reference-component arrays ({@code T[]}, via a
+     * typed toArray on a cached template — primitive components cannot
+     * cross an {@code Object[]} boundary and stay on the tree path).
+     * Queue/Deque/LinkedList/ArrayDeque, sorted and enum sets, custom
+     * implementations, maps and wildcards keep the tree path.</p>
+     *
+     * @param field the bound field
+     * @return the single element (or array component) class, or null when
+     *         the declaration is unsupported, generic-free, wildcarded,
+     *         multi-parameter or nested-collection-typed
+     */
+    public static Class<?> collectionElementClass(Field field) {
+        TypeConverter.Kind kind = field.kind();
+        Class<?> javaType = field.javaType();
+        if (kind == TypeConverter.Kind.ARRAY) {
+            Class<?> component = javaType.getComponentType();
+            if (component == null || component.isPrimitive() || component.isArray()) return null;
+            return component;
+        }
+        if (kind != TypeConverter.Kind.LIST && kind != TypeConverter.Kind.SET) return null;
+        boolean supported = kind == TypeConverter.Kind.LIST
+                ? javaType == java.util.List.class || javaType == java.util.ArrayList.class
+                        || javaType == java.util.Collection.class || javaType == Iterable.class
+                : javaType == java.util.Set.class || javaType == java.util.LinkedHashSet.class
+                        || javaType == java.util.HashSet.class;
+        if (!supported) return null;
+        if (!(field.genericType() instanceof java.lang.reflect.ParameterizedType parameterized)
+                || parameterized.getActualTypeArguments().length != 1
+                || !(parameterized.getActualTypeArguments()[0] instanceof Class<?> element)) {
+            return null;
+        }
+        return element;
+    }
+
     private static BindingSchema compile(Type type, JqMapper mapper) {
         return compile(type, mapper, new LinkedHashSet<>());
     }
@@ -410,11 +454,12 @@ public final class BindingSchema {
                     : field.type().isPrimitive() ? MissingPolicy.BIND_PRIMITIVE_DEFAULT
                     : MissingPolicy.BIND_NULL;
             List<String> aliases = field.aliases() == null ? List.of() : List.of(field.aliases());
-            fields.add(new Field(field.name(), field.jsonName(), aliases, field.type(),
+            Field schemaField = new Field(field.name(), field.jsonName(), aliases, field.type(),
                     field.genericType(), field.conversionKind(), field.type().isPrimitive(),
                     isRequired, missing, field.usesProgram(), field.hasCustomConverter(),
                     field.hasFormatter(), field.isStringShaped(), field.isIgnored(),
-                    field.skipDeserialize(), field.constructorIndex()));
+                    field.skipDeserialize(), field.constructorIndex());
+            fields.add(schemaField);
             if (!field.usesProgram()) {
                 known.add(field.jsonName());
                 known.addAll(aliases);
@@ -453,6 +498,55 @@ public final class BindingSchema {
                             reasons.add("field '" + field.jsonName() + "' has nested kind RECORD ("
                                     + nestedRaw.getSimpleName() + " cannot compile: "
                                     + e.getMessage() + ")");
+                        }
+                    }
+                } else if (kind == TypeConverter.Kind.LIST || kind == TypeConverter.Kind.SET
+                        || kind == TypeConverter.Kind.ARRAY) {
+                    // Collection fields decode element-by-element when the
+                    // declaration's tree-path construction is expressible
+                    // and the ELEMENT is itself direct-readable: a scalar
+                    // (List<String> etc.), a plain enum, or a nested
+                    // eligible record (List<Inner>). Everything else —
+                    // maps, sorted/queue/custom collections, wildcards,
+                    // primitive-component arrays, non-eligible elements —
+                    // keeps the tree path, whose binding builds the
+                    // declared implementation exactly.
+                    Class<?> element = collectionElementClass(schemaField);
+                    if (element == null) {
+                        reasons.add("field '" + field.jsonName() + "' has nested kind "
+                                + kind + " (unsupported collection declaration)");
+                    } else {
+                        TypeConverter.Kind elementKind =
+                                TypeConverter.resolveKind(element, element);
+                        if (isDirectScalar(elementKind)) {
+                            // Scalar elements: same decode as scalar fields.
+                        } else if (elementKind == TypeConverter.Kind.ENUM
+                                && element.isEnum() && mapper.enumHandlers(element).isEmpty()) {
+                            // Plain-enum elements, same rule as enum fields.
+                        } else if (elementKind == TypeConverter.Kind.RECORD) {
+                            if (element == raw || inProgress.contains(element)) {
+                                reasons.add("field '" + field.jsonName() + "' recurses into "
+                                        + element.getSimpleName() + " (nested cycle)");
+                            } else {
+                                Set<Class<?>> deeper = new LinkedHashSet<>(inProgress);
+                                deeper.add(raw);
+                                try {
+                                    BindingSchema nested = compile(element, mapper, deeper);
+                                    if (!nested.eligibleForDirectReader()) {
+                                        reasons.add("field '" + field.jsonName() + "' has nested kind "
+                                                + kind + " (" + element.getSimpleName()
+                                                + " is not direct-reader eligible)");
+                                    }
+                                } catch (JqMapperException e) {
+                                    reasons.add("field '" + field.jsonName() + "' has nested kind "
+                                            + kind + " (" + element.getSimpleName()
+                                            + " cannot compile: " + e.getMessage() + ")");
+                                }
+                            }
+                        } else {
+                            reasons.add("field '" + field.jsonName() + "' has nested kind "
+                                    + kind + " (element " + element.getSimpleName()
+                                    + " is not direct-readable)");
                         }
                     }
                 } else {

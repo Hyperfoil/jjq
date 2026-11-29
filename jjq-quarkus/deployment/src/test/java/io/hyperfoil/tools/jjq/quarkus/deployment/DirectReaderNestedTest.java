@@ -51,9 +51,13 @@ class DirectReaderNestedTest {
     @JqMapped
     record Node(String name, Node next) {}
 
-    /** Collection-typed nested fields keep the tree path. */
+    /** Collection fields keep the tree path when not direct-readable. */
     @JqMapped
-    record WithList(java.util.List<Inner> xs) {}
+    record WithList(java.util.Queue<Inner> xs) {}
+
+    /** Primitive-component arrays cannot cross the Object[] boundary. */
+    @JqMapped
+    record PrimitiveArray(int[] numbers) {}
 
     /** Flat POJO nested inside a record: the helper takes the POJO path. */
     @JqMapped
@@ -279,7 +283,7 @@ class DirectReaderNestedTest {
                 node.ineligibilityReasons().toString());
         BindingSchema list = oracle.bindingSchemaFor(WithList.class);
         assertFalse(list.eligibleForDirectReader());
-        assertTrue(list.ineligibilityReasons().toString().contains("nested kind LIST"),
+        assertTrue(list.ineligibilityReasons().toString().contains("unsupported collection declaration"),
                 list.ineligibilityReasons().toString());
     }
 

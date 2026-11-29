@@ -179,10 +179,13 @@ class BindingSchemaTest {
         Type stringArg = strings.field("tags").genericType();
         Type intArg = ints.field("counts").genericType();
         assertNotEquals(stringArg.getTypeName(), intArg.getTypeName());
-        // Collections are valid mappings but not MVP direct-reader targets.
-        assertFalse(strings.eligibleForDirectReader());
-        assertTrue(strings.ineligibilityReasons().stream().anyMatch(s -> s.contains("tags")),
+        // Scalar-element collections are direct-reader eligible (issue #7
+        // collection fields): List<String> and List<Integer> decode
+        // element-by-element like their scalar field counterparts.
+        assertTrue(strings.eligibleForDirectReader(),
                 strings.ineligibilityReasons().toString());
+        assertTrue(ints.eligibleForDirectReader(),
+                ints.ineligibilityReasons().toString());
     }
 
     record Nested(Point point, String label) {}
@@ -230,17 +233,61 @@ class BindingSchemaTest {
 
     @Test
     void unsupportedMappingsFallBackWithReasons() {
-        // Nested eligible records ARE eligible now (issue #7, recursive
-        // eligibility); these are the mappings that still fall back.
-        assertIneligibleWithReason(NestedList.class, "nested kind LIST");
+        // Nested eligible records, scalar-element lists and point-element
+        // lists ARE eligible now (issue #7 collection fields); these are
+        // the mappings that still fall back.
+        assertIneligibleWithReason(MapField.class, "nested kind MAP");
+        assertIneligibleWithReason(QueueField.class, "unsupported collection declaration");
+        assertIneligibleWithReason(PrimitiveArrayField.class, "unsupported collection declaration");
+        assertIneligibleWithReason(OptionalElementList.class, "unsupported collection declaration");
+        assertIneligibleWithReason(BigDecimalElementList.class, "not direct-readable");
         assertIneligibleWithReason(WithProgram.class, "deep");
         assertIneligibleWithReason(Converted.class, "name");
         assertIneligibleWithReason(Delegated.class, "creator");
         assertIneligibleWithReason(Identified.class, "identity");
         assertIneligibleWithReason(Extras.class, "any-setter");
-        assertIneligibleWithReason(StringList.class, "tags");
         assertIneligibleWithReason(GetterOnlyPojo.class, "no package-visible setter");
     }
+
+    @Test
+    void collectionFieldsAreDirectReaderEligible() {
+        // Issue #7 collection fields: List/Set of scalars, plain enums or
+        // eligible records decode element-by-element; the element class is
+        // exposed for reader emission.
+        for (Class<?> type : List.of(StringList.class, IntList.class, NestedList.class)) {
+            BindingSchema schema = mapper.bindingSchemaFor(type);
+            assertTrue(schema.eligibleForDirectReader(), type + ": "
+                    + schema.ineligibilityReasons());
+        }
+        assertEquals(Point.class, BindingSchema.collectionElementClass(
+                mapper.bindingSchemaFor(NestedList.class).field("points")));
+        assertEquals(String.class, BindingSchema.collectionElementClass(
+                mapper.bindingSchemaFor(StringList.class).field("tags")));
+        // Cycles through collection elements disqualify like record cycles.
+        BindingSchema cyclic = mapper.bindingSchemaFor(CycleListNode.class);
+        assertFalse(cyclic.eligibleForDirectReader());
+        assertTrue(cyclic.ineligibilityReasons().stream().anyMatch(s -> s.contains("recurses")),
+                cyclic.ineligibilityReasons().toString());
+    }
+
+    /** Map fields keep the tree path (declared-shape binding). */
+    record MapField(java.util.Map<String, Point> m) {}
+
+    /** Queue construction is not expressible in a colocated reader. */
+    record QueueField(java.util.Queue<Point> q) {}
+
+    /** Primitive-component arrays cannot cross the Object[] toArray boundary. */
+    record PrimitiveArrayField(int[] numbers) {}
+
+    /** Non-scalar, non-record elements keep the tree path. */
+    record OptionalElementList(java.util.List<java.util.Optional<Point>> xs) {}
+
+    /** Non-scalar, non-record elements keep the tree path. */
+    record BigDecimalElementList(java.util.List<java.math.BigDecimal> xs) {}
+
+    /** Self-referential through a collection element: reader cycles disqualify. */
+    record CycleListNode(String name, java.util.List<CycleListNode> children) {}
+
 
     @Test
     void nestedEligibleRecordsAreDirectReaderEligible() {

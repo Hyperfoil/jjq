@@ -122,6 +122,24 @@ public class JjqProcessor {
     private static final MethodDesc M_READ_ELEMENT = MethodDesc.of(
             DirectReader.class, "readElementAt", Object.class,
             DirectReader.class, JqValues.JqCursor.class, JqMapper.class);
+    /** Cursor array iteration for collection fields and top-level readers (#7). */
+    private static final MethodDesc M_BEGIN_ARRAY = MethodDesc.of(
+            JqValues.JqCursor.class, "beginArray", boolean.class);
+    private static final MethodDesc M_NEXT_ELEMENT = MethodDesc.of(
+            JqValues.JqCursor.class, "nextElement", boolean.class);
+    /** Collection element insert. Gizmo emits invokevirtual, so the owners
+     *  are DECLARING classes: ArrayList for lists, HashSet for sets
+     *  (LinkedHashSet inherits its declaration; receivers subtype both). */
+    private static final MethodDesc M_LIST_ADD = MethodDesc.of(
+            java.util.ArrayList.class, "add", boolean.class, Object.class);
+    private static final MethodDesc M_SET_ADD = MethodDesc.of(
+            java.util.HashSet.class, "add", boolean.class, Object.class);
+    /** Typed array materialization on a cached zero-length template (#7). */
+    private static final MethodDesc M_LIST_TO_ARRAY = MethodDesc.of(
+            java.util.ArrayList.class, "toArray", Object[].class, Object[].class);
+    private static final MethodDesc M_ARRAY_NEW_INSTANCE = MethodDesc.of(
+            java.lang.reflect.Array.class, "newInstance",
+            Object.class, Class.class, int.class);
 
     private static final DotName JQ_MAPPED = DotName.createSimple(JqMapped.class.getName());
     private static final DotName JQ_TYPE = DotName.createSimple("io.hyperfoil.tools.jjq.mapper.JqType");
@@ -877,6 +895,25 @@ public class JjqProcessor {
                 // RECORD: nested eligible types — schema eligibility verified
                 // them recursively and cut cycles.
                 case STRING, INT, LONG, BOOLEAN, DOUBLE, FLOAT, ENUM, RECORD -> { }
+                // LIST/SET/ARRAY: collection fields — schema eligibility
+                // verified the declaration is one the reader can construct
+                // and the element is direct-readable. Re-derive here and
+                // fail loudly on drift.
+                case LIST, SET, ARRAY -> {
+                    Class<?> element = BindingSchema.collectionElementClass(field);
+                    if (element == null) {
+                        throw new IllegalArgumentException("jjq: field '" + field.wireName()
+                                + "' of " + name + " has an unsupported collection declaration "
+                                + field.javaType().getName());
+                    }
+                    switch (TypeConverter.resolveKind(element, element)) {
+                        case STRING, INT, LONG, BOOLEAN, DOUBLE, FLOAT, ENUM, RECORD -> { }
+                        default -> throw new IllegalArgumentException(
+                                "jjq: field '" + field.wireName() + "' of " + name
+                                        + " has element kind "
+                                        + TypeConverter.resolveKind(element, element));
+                    }
+                }
                 default -> throw new IllegalArgumentException("jjq: field '" + field.wireName()
                         + "' of " + name + " has kind " + field.kind());
             }
@@ -952,13 +989,22 @@ public class JjqProcessor {
         }
         // Nested eligible RECORD fields delegate to a colocated reader
         // instance (stateless and thread-safe), constructed once with this
-        // reader. Names are deterministic, so the processor guarantees the
-        // helper classes exist before this reader loads.
+        // reader. Collection fields with RECORD elements hold the ELEMENT
+        // reader the same way. Names are deterministic, so the processor
+        // guarantees the helper classes exist before this reader loads.
         Map<BindingSchema.Field, String> nestedReaderNames = new LinkedHashMap<>();
         for (BindingSchema.Field field : fields) {
             if (field.kind() == TypeConverter.Kind.RECORD) {
                 nestedReaderNames.put(field,
                         directReaderClassNameFor(field.javaType().getName()));
+            } else if (field.kind() == TypeConverter.Kind.LIST
+                    || field.kind() == TypeConverter.Kind.SET
+                    || field.kind() == TypeConverter.Kind.ARRAY) {
+                Class<?> element = BindingSchema.collectionElementClass(field);
+                if (element != null
+                        && TypeConverter.resolveKind(element, element) == TypeConverter.Kind.RECORD) {
+                    nestedReaderNames.put(field, directReaderClassNameFor(element.getName()));
+                }
             }
         }
         boolean hasNested = !nestedReaderNames.isEmpty();
@@ -1007,6 +1053,19 @@ public class JjqProcessor {
                         cc.field("f_" + nested.getKey().javaName(),
                                 fc -> fc.setType(ClassDesc.of(nested.getValue()))));
             }
+            // Zero-length typed templates for array-typed collection fields
+            // (T[] targets): created once per reader, shared per call —
+            // toArray only reads the length (and returns the template
+            // itself for empty arrays), so sharing is safe.
+            Map<BindingSchema.Field, FieldDesc> arrayTemplateFields = new LinkedHashMap<>();
+            for (BindingSchema.Field field : fields) {
+                if (field.kind() == TypeConverter.Kind.ARRAY) {
+                    Class<?> component = field.javaType().getComponentType();
+                    arrayTemplateFields.put(field,
+                            cc.field("t_" + field.javaName(),
+                                    fc -> fc.setType(arrayDescOf(component))));
+                }
+            }
             cc.constructor(mc -> mc.body(bc -> {
                 bc.invokeSpecial(ConstructorDesc.of(Object.class), mc.this_());
                 List<Expr> keyExprs = new ArrayList<>(keyList.size());
@@ -1034,6 +1093,13 @@ public class JjqProcessor {
                 for (Map.Entry<BindingSchema.Field, FieldDesc> nested : nestedReaderFields.entrySet()) {
                     bc.set(mc.this_().field(nested.getValue()), bc.new_(ConstructorDesc.of(
                             ClassDesc.of(nestedReaderNames.get(nested.getKey())))));
+                }
+                for (Map.Entry<BindingSchema.Field, FieldDesc> template : arrayTemplateFields.entrySet()) {
+                    Class<?> component = template.getKey().javaType().getComponentType();
+                    bc.set(mc.this_().field(template.getValue()), bc.cast(
+                            bc.invokeStatic(M_ARRAY_NEW_INSTANCE,
+                                    List.of(Const.of(component), Const.of(0))),
+                            arrayDescOf(component)));
                 }
                 bc.return_();
             }));
@@ -1066,7 +1132,8 @@ public class JjqProcessor {
                             bc.ifElse(bc.eq(peek, cNull),
                                     t -> ifNotFallback(t, t.invokeVirtual(mReadNull, cur)),
                                     e -> emitTypedRead(e, field, cur, value, peek,
-                                            mc.this_(), map, nestedReaderFields,
+                                            mc.this_(), map, nestedReaderFields, arrayTemplateFields,
+                                            cNull, mPeek, mReadNull,
                                             cString, cNumber, cTrue, cFalse,
                                             mReadString, mReadLong, mLongValue, mReadInt,
                                             mIntValue, mReadBool, mBoolValue));
@@ -1125,7 +1192,7 @@ public class JjqProcessor {
                                 });
                             } else {
                                 emitFieldCase(sc, i, fields.get(i), cursor, values.get(i),
-                                        self, mapper, nestedReaderFields,
+                                        self, mapper, nestedReaderFields, arrayTemplateFields,
                                         cNull,
                                         mColon, mPeek, cString, cNumber, cTrue, cFalse,
                                         mReadString, mReadLong, mLongValue, mReadInt,
@@ -1404,6 +1471,11 @@ public class JjqProcessor {
         return ClassDesc.of(type.getName());
     }
 
+    /** Reference-array descriptor for a component class ({@code [Lpkg/Cls;}). */
+    private static ClassDesc arrayDescOf(Class<?> component) {
+        return ClassDesc.ofDescriptor("[L" + component.getName().replace('.', '/') + ";");
+    }
+
     /** Required-field failure, identical for both reader shapes. */
     private static void emitMissingRequired(io.quarkus.gizmo2.creator.BlockCreator b,
             String wire, String simpleName) {
@@ -1431,10 +1503,14 @@ public class JjqProcessor {
                 || javaType == Double.class || javaType == Float.class) {
             return bc.localVar(name, javaType, Const.ofNull(javaType));
         }
-        // Plain enums and nested eligible records: reference types whose
-        // absent/null binding is a typed null, like the boxed scalars.
+        // Plain enums, nested eligible records and collection fields:
+        // reference types whose absent/null binding is a typed null, like
+        // the boxed scalars.
         if (field.kind() == TypeConverter.Kind.ENUM
-                || field.kind() == TypeConverter.Kind.RECORD) {
+                || field.kind() == TypeConverter.Kind.RECORD
+                || field.kind() == TypeConverter.Kind.LIST
+                || field.kind() == TypeConverter.Kind.SET
+                || field.kind() == TypeConverter.Kind.ARRAY) {
             return bc.localVar(name, javaType, Const.ofNull(javaType));
         }
         throw new IllegalArgumentException(
@@ -1446,6 +1522,7 @@ public class JjqProcessor {
     private static void emitFieldCase(io.quarkus.gizmo2.creator.SwitchCreator sc, int index,
             BindingSchema.Field field, LocalVar cursor, LocalVar value,
             Expr self, Expr mapper, Map<BindingSchema.Field, FieldDesc> nestedReaders,
+            Map<BindingSchema.Field, FieldDesc> arrayTemplates,
             Const cNull, MethodDesc mColon, MethodDesc mPeek,
             Const cString, Const cNumber, Const cTrue, Const cFalse,
             MethodDesc mReadString, MethodDesc mReadLong, MethodDesc mLongValue,
@@ -1460,7 +1537,8 @@ public class JjqProcessor {
             b.ifElse(b.eq(peek, cNull),
                     t -> ifNotFallback(t, t.invokeVirtual(mReadNull, cursor)),
                     e -> emitTypedRead(e, field, cursor, value, peek,
-                            self, mapper, nestedReaders,
+                            self, mapper, nestedReaders, arrayTemplates,
+                            cNull, mPeek, mReadNull,
                             cString, cNumber, cTrue, cFalse,
                             mReadString, mReadLong, mLongValue, mReadInt, mIntValue,
                             mReadBool, mBoolValue));
@@ -1471,6 +1549,8 @@ public class JjqProcessor {
     private static void emitTypedRead(BlockCreator e, BindingSchema.Field field,
             Expr cursor, LocalVar value, LocalVar peek,
             Expr self, Expr mapper, Map<BindingSchema.Field, FieldDesc> nestedReaders,
+            Map<BindingSchema.Field, FieldDesc> arrayTemplates,
+            Const cNull, MethodDesc mPeek, MethodDesc mReadNull,
             Const cString, Const cNumber, Const cTrue, Const cFalse,
             MethodDesc mReadString, MethodDesc mReadLong, MethodDesc mLongValue,
             MethodDesc mReadInt, MethodDesc mIntValue, MethodDesc mReadBool, MethodDesc mBoolValue) {
@@ -1504,6 +1584,73 @@ public class JjqProcessor {
                 e.set(value, e.cast(e.invokeStatic(M_READ_ELEMENT,
                         List.of(e.get(self.field(nestedReaders.get(field))), cursor, mapper)),
                         javaType));
+            }
+            case LIST, SET -> {
+                // Collection fields: decode element-by-element at the
+                // cursor. A non-array value fails beginArray and falls back
+                // (the tree path then reports its shape mismatch with the
+                // field path); any element failure falls back so the tree
+                // reports indexed paths ($.items[2]...). The constructed
+                // implementation mirrors the tree path's newListFor/
+                // newSetFor exactly for the supported declarations.
+                ifNotFallback(e, e.invokeVirtual(M_BEGIN_ARRAY, cursor));
+                boolean isSet = field.kind() == TypeConverter.Kind.SET;
+                Class<?> impl = isSet
+                        ? (field.javaType() == java.util.HashSet.class
+                                ? java.util.HashSet.class : java.util.LinkedHashSet.class)
+                        : java.util.ArrayList.class;
+                MethodDesc mAdd = isSet ? M_SET_ADD : M_LIST_ADD;
+                LocalVar collection = e.localVar("c_" + field.javaName(),
+                        impl, e.new_(ConstructorDesc.of(impl)));
+                Class<?> element = BindingSchema.collectionElementClass(field);
+                TypeConverter.Kind elementKind = TypeConverter.resolveKind(element, element);
+                e.while_(cond -> cond.yield(cond.invokeVirtual(M_NEXT_ELEMENT, cursor)), body -> {
+                    LocalVar elementPeek = body.localVar("pke_" + field.javaName(),
+                            body.invokeVirtual(mPeek, cursor));
+                    body.ifElse(body.eq(elementPeek, cNull),
+                            t -> {
+                                ifNotFallback(t, t.invokeVirtual(mReadNull, cursor));
+                                t.invokeVirtual(mAdd, collection,
+                                        Const.ofNull(Object.class));
+                            },
+                            el -> el.invokeVirtual(mAdd, collection,
+                                    emitElementDecode(el, elementKind, element, elementPeek,
+                                            cursor, self, mapper, field, nestedReaders,
+                                            cString, cNumber, cTrue, cFalse,
+                                            mReadString, mReadLong, mLongValue, mReadInt,
+                                            mIntValue, mReadBool, mBoolValue)));
+                });
+                e.set(value, collection);
+            }
+            case ARRAY -> {
+                // Array-typed fields: the same element loop, materialized
+                // through a typed toArray on the cached zero-length
+                // template (mirroring the tree path's exact-sized
+                // Array.newInstance result in content and type).
+                ifNotFallback(e, e.invokeVirtual(M_BEGIN_ARRAY, cursor));
+                LocalVar list = e.localVar("c_" + field.javaName(),
+                        java.util.ArrayList.class,
+                        e.new_(ConstructorDesc.of(java.util.ArrayList.class)));
+                Class<?> element = BindingSchema.collectionElementClass(field);
+                TypeConverter.Kind elementKind = TypeConverter.resolveKind(element, element);
+                e.while_(cond -> cond.yield(cond.invokeVirtual(M_NEXT_ELEMENT, cursor)), body -> {
+                    LocalVar elementPeek = body.localVar("pke_" + field.javaName(),
+                            body.invokeVirtual(mPeek, cursor));
+                    body.ifElse(body.eq(elementPeek, cNull),
+                            t -> {
+                                ifNotFallback(t, t.invokeVirtual(mReadNull, cursor));
+                                t.invokeVirtual(M_LIST_ADD, list,
+                                        Const.ofNull(Object.class));
+                            },
+                            el -> el.invokeVirtual(M_LIST_ADD, list,
+                                    emitElementDecode(el, elementKind, element, elementPeek,
+                                            cursor, self, mapper, field, nestedReaders,
+                                            cString, cNumber, cTrue, cFalse,
+                                            mReadString, mReadLong, mLongValue, mReadInt,
+                                            mIntValue, mReadBool, mBoolValue)));
+                });
+                e.set(value, e.cast(e.invokeVirtual(M_LIST_TO_ARRAY, list,
+                        e.get(self.field(arrayTemplates.get(field)))), javaType));
             }
             case INT -> {
                 ifNotFallback(e, e.eq(peek, cNumber));
@@ -1544,6 +1691,77 @@ public class JjqProcessor {
     }
 
     /** Throw the fallback signal unless the condition holds. */
+    /**
+     * Emit the decode of ONE collection element (list/set/array fields):
+     * the same shape checks and cursor reads as the scalar, enum and
+     * nested-record field cases, but returning the element expression
+     * instead of storing into a field local. Any mismatch (including an
+     * unknown enum constant) throws the fallback signal, so the whole
+     * document falls back and the tree path reports the indexed error
+     * path. Elements are never primitive-typed (generic type arguments and
+     * non-primitive array components), so scalars box unconditionally.
+     * Keep in sync with emitTypedRead's scalar cases — coercion changes
+     * move both.
+     */
+    private static Expr emitElementDecode(BlockCreator e, TypeConverter.Kind kind,
+            Class<?> javaType, LocalVar peek, Expr cursor, Expr self, Expr mapper,
+            BindingSchema.Field owner, Map<BindingSchema.Field, FieldDesc> nestedReaders,
+            Const cString, Const cNumber, Const cTrue, Const cFalse,
+            MethodDesc mReadString, MethodDesc mReadLong, MethodDesc mLongValue,
+            MethodDesc mReadInt, MethodDesc mIntValue, MethodDesc mReadBool, MethodDesc mBoolValue) {
+        switch (kind) {
+            case STRING -> {
+                ifNotFallback(e, e.eq(peek, cString));
+                LocalVar v = e.localVar("ev", e.invokeVirtual(mReadString, cursor));
+                e.ifNull(v, t -> t.throw_(t.getStaticField(FALLBACK_INSTANCE)));
+                return v;
+            }
+            case INT -> {
+                ifNotFallback(e, e.eq(peek, cNumber));
+                ifNotFallback(e, e.invokeVirtual(mReadInt, cursor));
+                return e.box(e.localVar("eh", e.invokeVirtual(mIntValue, cursor)));
+            }
+            case LONG -> {
+                ifNotFallback(e, e.eq(peek, cNumber));
+                ifNotFallback(e, e.invokeVirtual(mReadLong, cursor));
+                return e.box(e.localVar("eh", e.invokeVirtual(mLongValue, cursor)));
+            }
+            case DOUBLE, FLOAT -> {
+                ifNotFallback(e, e.eq(peek, cNumber));
+                ifNotFallback(e, e.invokeVirtual(M_READ_DOUBLE, cursor));
+                return e.box(e.localVar("eh", e.invokeVirtual(
+                        kind == TypeConverter.Kind.DOUBLE ? M_DOUBLE_VALUE : M_FLOAT_VALUE,
+                        cursor)));
+            }
+            case BOOLEAN -> {
+                e.ifElse(e.eq(peek, cTrue),
+                        t -> ifNotFallback(t, t.invokeVirtual(mReadBool, cursor)),
+                        u -> {
+                            ifNotFallback(u, u.eq(peek, cFalse));
+                            ifNotFallback(u, u.invokeVirtual(mReadBool, cursor));
+                        });
+                return e.box(e.localVar("eh", e.invokeVirtual(mBoolValue, cursor)));
+            }
+            case ENUM -> {
+                ifNotFallback(e, e.eq(peek, cString));
+                LocalVar v = e.localVar("ev",
+                        e.invokeVirtual(M_READ_ENUM, cursor, Const.of(javaType)));
+                e.ifNull(v, t -> t.throw_(t.getStaticField(FALLBACK_INSTANCE)));
+                return e.cast(v, javaType);
+            }
+            case RECORD -> {
+                // Nested eligible element: same bridge as record fields and
+                // top-level list readers (element failures become a
+                // whole-document fallback, tree reports indexed paths).
+                return e.cast(e.invokeStatic(M_READ_ELEMENT,
+                        List.of(e.get(self.field(nestedReaders.get(owner))), cursor, mapper)),
+                        javaType);
+            }
+            default -> throw new IllegalArgumentException(
+                    "jjq: unsupported collection element kind " + kind);
+        }
+    }
+
     private static void ifNotFallback(BlockCreator bc, Expr condition) {
         bc.ifNot(condition, b -> b.throw_(b.getStaticField(FALLBACK_INSTANCE)));
     }
@@ -1797,9 +2015,21 @@ public class JjqProcessor {
     private static void collectNestedHelpers(BindingSchema schema, JqMapper probeMapper,
             Set<Class<?>> visited, List<Class<?>> order) {
         for (BindingSchema.Field field : schema.fields()) {
-            if (field.kind() != TypeConverter.Kind.RECORD) continue;
-            Class<?> nested = field.javaType();
-            if (!visited.add(nested)) continue;
+            Class<?> nested = null;
+            if (field.kind() == TypeConverter.Kind.RECORD) {
+                nested = field.javaType();
+            } else if (field.kind() == TypeConverter.Kind.LIST
+                    || field.kind() == TypeConverter.Kind.SET
+                    || field.kind() == TypeConverter.Kind.ARRAY) {
+                // Collection fields with record elements hold the ELEMENT
+                // reader — the helper closure must cover it too.
+                Class<?> element = BindingSchema.collectionElementClass(field);
+                if (element != null
+                        && TypeConverter.resolveKind(element, element) == TypeConverter.Kind.RECORD) {
+                    nested = element;
+                }
+            }
+            if (nested == null || !visited.add(nested)) continue;
             order.add(nested);
             // Eligible by construction (the owner's compile verified it),
             // so this recursion cannot throw or loop.

@@ -75,8 +75,16 @@ class DirectReaderGenerationTest {
     /** Self-referential record: nested readers could not be constructed. */
     record SelfRef(String name, SelfRef next) {}
 
-    /** Collection fields keep the tree path (declared-shape binding). */
-    record ListField(java.util.List<Point> xs) {}
+    /** Collection fields keep the tree path when the declaration or the
+     *  element is not direct-readable (List fields with eligible elements
+     *  are covered by DirectReaderCollectionFieldTest). */
+    record ListField(java.util.Map<String, Point> xs) {}
+
+    /** Queue construction is not expressible in a colocated reader. */
+    record QueueField(java.util.Queue<Point> q) {}
+
+    /** Primitive-component arrays cannot cross the Object[] boundary. */
+    record PrimitiveArray(int[] numbers) {}
 
     /** @JqEnum leniency (even with defaults) keeps enums on the tree path. */
     @io.hyperfoil.tools.jjq.mapper.JqEnum
@@ -477,7 +485,9 @@ class DirectReaderGenerationTest {
         // (DirectReaderNestedTest / DirectReaderAliasTest); these are the
         // shapes that still keep the reflective path.
         assertSkip(SelfRef.class, "recurses");
-        assertSkip(ListField.class, "nested kind LIST");
+        assertSkip(ListField.class, "nested kind MAP");
+        assertSkip(QueueField.class, "unsupported collection declaration");
+        assertSkip(PrimitiveArray.class, "unsupported collection declaration");
         assertSkip(WithLenientEnum.class, "nested kind ENUM");
         assertSkip(WithProgram.class, "@JqField");
         assertSkip(Delegated.class, "creator");
