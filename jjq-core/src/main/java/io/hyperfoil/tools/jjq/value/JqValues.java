@@ -2483,6 +2483,15 @@ public final class JqValues {
             r.skipWs();
             if (r.pos < r.end && (r.data[r.pos] & 0xFF) == '}') {
                 r.pos++;
+                // A completed object restores the separator expectation an
+                // ENCLOSING object loop suspended when it entered this
+                // value: nested element decodes run on the same cursor,
+                // and the outer loop's next field still needs its comma
+                // (an empty nested object leaves no inner field read to
+                // set it). Document and array-element callers never read
+                // the flag again — endInput and beginObject's reset own
+                // those frames.
+                commaRequired = true;
                 return false;
             }
             if (commaRequired) {
@@ -2680,6 +2689,31 @@ public final class JqValues {
             // path then throws the shared "Unterminated string".
             if (r.pos > r.end) return null;
             return s;
+        }
+
+        /**
+         * Decode an enum constant from its plain wire name (the Java
+         * constant name) through the shared strict string path, then
+         * {@link Enum#valueOf}. Reader eligibility guarantees the enum
+         * carries no wire-name, creator, or leniency machinery and no
+         * compiled binding, so the tree path binds exactly this way.
+         *
+         * @param type the enum type
+         * @param <E>  the enum type
+         * @return the constant, or null to fall back (non-string value,
+         *         truncated input, or unknown constant — the existing path
+         *         then reports the error with its exact attribution)
+         */
+        public <E extends Enum<E>> E readEnum(Class<E> type) {
+            JsonByteReader r = this.r;
+            if (r.pos >= r.end || (r.data[r.pos] & 0xFF) != '"') return null;
+            String name = parseStringRawBytes(r);
+            if (r.pos > r.end) return null;
+            try {
+                return Enum.valueOf(type, name);
+            } catch (IllegalArgumentException e) {
+                return null; // unknown constant: fall back for the tree's error
+            }
         }
 
         /**

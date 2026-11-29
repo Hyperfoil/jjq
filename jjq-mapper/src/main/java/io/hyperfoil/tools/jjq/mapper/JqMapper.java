@@ -107,6 +107,14 @@ public final class JqMapper {
      */
     private final ConcurrentHashMap<Class<?>, DirectReader<?>> directListReaders =
             new ConcurrentHashMap<>();
+    /**
+     * Direct readers for top-level {@code E[]} documents, keyed by the
+     * element type like the list registry. The reader returns a
+     * right-sized {@code E[]}; array-class targets consult it before the
+     * generic route, and every fallback shape is identical.
+     */
+    private final ConcurrentHashMap<Class<?>, DirectReader<?>> directArrayReaders =
+            new ConcurrentHashMap<>();
 
     private JqMapper(List<AnnotationBridge> bridges) {
         this(bridges, false);
@@ -229,9 +237,13 @@ public final class JqMapper {
         private final java.util.List<EnumBinding<?>> enumBindings = new java.util.ArrayList<>();
         private final java.util.List<DirectReader<?>> directReaders = new java.util.ArrayList<>();
         private final java.util.List<ListReaderEntry> directListReaders = new java.util.ArrayList<>();
+        private final java.util.List<ArrayReaderEntry> directArrayReaders = new java.util.ArrayList<>();
 
         /** Element type plus its list reader, for the keyed registration. */
         private record ListReaderEntry(Class<?> elementType, DirectReader<?> reader) {}
+
+        /** Element type plus its array reader, for the keyed registration. */
+        private record ArrayReaderEntry(Class<?> elementType, DirectReader<?> reader) {}
         private final java.util.Map<Class<?>, PolyConfig> polyFamilies = new java.util.LinkedHashMap<>();
         private final java.util.Map<Class<?>, KeyPolyConfig> keyFamilies = new java.util.LinkedHashMap<>();
         private boolean failOnUnknownProperties;
@@ -292,6 +304,24 @@ public final class JqMapper {
          */
         public Builder registerDirectListReader(Class<?> elementType, DirectReader<?> reader) {
             directListReaders.add(new ListReaderEntry(
+                    java.util.Objects.requireNonNull(elementType, "elementType"),
+                    java.util.Objects.requireNonNull(reader, "reader")));
+            return this;
+        }
+
+        /**
+         * Register a build-time generated reader for top-level
+         * {@code elementType[]} documents, keyed by the element type.
+         * Consulted by {@link JqMapper#fromJsonStrict(byte[], Type)} for
+         * array-class targets before the tree path; the same fallback
+         * contract as single-type readers applies.
+         *
+         * @param elementType the element type the reader decodes
+         * @param reader      the generated array reader
+         * @return this builder for chaining
+         */
+        public Builder registerDirectArrayReader(Class<?> elementType, DirectReader<?> reader) {
+            directArrayReaders.add(new ArrayReaderEntry(
                     java.util.Objects.requireNonNull(elementType, "elementType"),
                     java.util.Objects.requireNonNull(reader, "reader")));
             return this;
@@ -383,6 +413,12 @@ public final class JqMapper {
                 if (mapper.directListReaders.putIfAbsent(e.elementType(), e.reader()) != null) {
                     throw new JqMapperException(
                             "Duplicate direct list reader for " + e.elementType().getName());
+                }
+            }
+            for (var e : directArrayReaders) {
+                if (mapper.directArrayReaders.putIfAbsent(e.elementType(), e.reader()) != null) {
+                    throw new JqMapperException(
+                            "Duplicate direct array reader for " + e.elementType().getName());
                 }
             }
             for (var family : polyFamilies.entrySet()) {
@@ -503,25 +539,54 @@ public final class JqMapper {
     }
 
     /**
+     * Look up the build-time generated array reader for an {@code E[]}
+     * document by element type.
+     *
+     * @param elementType the element type
+     * @param <E>         the element type
+     * @return the registered array reader, or null when {@code E[]}
+     *         keeps the existing strict parse-plus-map path
+     */
+    @SuppressWarnings("unchecked")
+    public <E> DirectReader<E[]> directArrayReaderFor(Class<E> elementType) {
+        return (DirectReader<E[]>) directArrayReaders.get(elementType);
+    }
+
+    /**
      * Deserialize already-buffered JSON bytes strictly to a Java type,
      * consulting the registered {@link DirectReader}s first: single types
-     * by class (exactly {@link #fromJsonStrict(byte[], Class)}), and
-     * {@code java.util.List<E>} targets by the element's list reader.
-     * Anything without a reader — or outside a reader's canonical fast
-     * path — takes the generic strict parse-plus-bind route below, so
-     * accepted inputs and error behavior are identical with or without
-     * readers. Other parameterized and array types always take the
-     * generic route (their tree binding builds the exact declared
-     * collection shape, which no list reader replaces).
+     * by class (exactly {@link #fromJsonStrict(byte[], Class)}),
+     * {@code java.util.List<E>} targets by the element's list reader, and
+     * {@code E[]} targets by the element's array reader. Anything without
+     * a reader — or outside a reader's canonical fast path — takes the
+     * generic strict parse-plus-bind route below, so accepted inputs and
+     * error behavior are identical with or without readers. Other
+     * parameterized types always take the generic route (their tree
+     * binding builds the exact declared collection shape, which no
+     * reader replaces).
      *
      * @param json the JSON bytes to parse and deserialize (may be empty)
-     * @param type the target type ({@code Class} or {@code List<E>})
+     * @param type the target type ({@code Class}, {@code List<E>} or
+     *             {@code E[]})
      * @param <T>  the target type
      * @return the bound value, or null for empty or JSON-null input
      * @throws IllegalArgumentException on malformed input (positions included)
      * @throws JqMapperException on binding failures (paths included)
      */
     public <T> T fromJsonStrict(byte[] json, Type type) {
+        if (type instanceof Class<?> raw && raw.isArray()) {
+            Class<?> element = raw.getComponentType();
+            DirectReader<?> reader = directArrayReaderFor(element);
+            if (reader != null && json.length > 0) {
+                try {
+                    @SuppressWarnings("unchecked")
+                    T result = (T) reader.read(json, this);
+                    return result;
+                } catch (DirectReadFallbackException e) {
+                    // Fall through to the generic route.
+                }
+            }
+        }
         if (type instanceof Class<?> raw) {
             @SuppressWarnings("unchecked")
             T typed = (T) fromJsonStrict(json, (Class) raw);

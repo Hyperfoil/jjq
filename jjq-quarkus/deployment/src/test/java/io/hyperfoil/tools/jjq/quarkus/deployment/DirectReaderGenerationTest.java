@@ -72,6 +72,18 @@ class DirectReaderGenerationTest {
     @JqMapped
     record WithAlias(@io.hyperfoil.tools.jjq.mapper.JqAlias("n") String name) {}
 
+    /** Self-referential record: nested readers could not be constructed. */
+    record SelfRef(String name, SelfRef next) {}
+
+    /** Collection fields keep the tree path (declared-shape binding). */
+    record ListField(java.util.List<Point> xs) {}
+
+    /** @JqEnum leniency (even with defaults) keeps enums on the tree path. */
+    @io.hyperfoil.tools.jjq.mapper.JqEnum
+    enum Lenient { A, B }
+
+    record WithLenientEnum(Lenient e) {}
+
     @JqMapped
     record WithProgram(@io.hyperfoil.tools.jjq.mapper.JqField(".a") String a) {}
 
@@ -461,8 +473,12 @@ class DirectReaderGenerationTest {
 
     @Test
     void unsupportedShapesKeepTheExistingPath() {
-        assertSkip(Nested.class, "point");
-        assertSkip(WithAlias.class, "alias");
+        // Nested eligible records and aliased fields ARE eligible now
+        // (DirectReaderNestedTest / DirectReaderAliasTest); these are the
+        // shapes that still keep the reflective path.
+        assertSkip(SelfRef.class, "recurses");
+        assertSkip(ListField.class, "nested kind LIST");
+        assertSkip(WithLenientEnum.class, "nested kind ENUM");
         assertSkip(WithProgram.class, "@JqField");
         assertSkip(Delegated.class, "creator");
         assertSkip(DirectReaderPojoTest.PrivateCtorPojo.class, "no-arg");

@@ -4,7 +4,6 @@ import static io.restassured.RestAssured.given;
 import static org.hamcrest.Matchers.equalTo;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
-import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.fail;
 
 import java.nio.charset.StandardCharsets;
@@ -75,8 +74,27 @@ class DirectReaderEnabledBeanTest {
     }
 
     @Test
-    void nestedRequestTypeKeepsTheExistingPath() {
-        assertNull(mapper.directReaderFor(DirectNested.class));
+    void nestedRequestTypeGetsAReader() {
+        // Nested eligible types (issue #7): DirectNested's DirectEligible
+        // field is recursively eligible, so the nested request type now has
+        // a reader that decodes both levels directly.
+        DirectReader<DirectNested> reader = mapper.directReaderFor(DirectNested.class);
+        assertNotNull(reader);
+        assertEquals(DirectNested.class, reader.type());
+        assertEquals(new DirectNested(new DirectEligible("ann", 3), "hi"), reader.read(
+                "{\"inner\":{\"name\":\"ann\",\"age\":3},\"note\":\"hi\"}"
+                        .getBytes(StandardCharsets.UTF_8), mapper));
+        // Nested fallback shapes keep the tree path's outcomes.
+        try {
+            reader.read("{\"inner\":{\"name\":42},\"note\":\"hi\"}"
+                    .getBytes(StandardCharsets.UTF_8), mapper);
+            fail("expected fallback");
+        } catch (DirectReadFallbackException e) {
+            assertEquals(new DirectNested(new DirectEligible("42", 0), "hi"),
+                    mapper.fromJqValue(io.hyperfoil.tools.jjq.value.JqValues.parseStrict(
+                            "{\"inner\":{\"name\":42},\"note\":\"hi\"}"
+                                    .getBytes(StandardCharsets.UTF_8)), DirectNested.class));
+        }
     }
 
     @Test

@@ -316,6 +316,20 @@ public final class BindingSchema {
     }
 
     private static BindingSchema compile(Type type, JqMapper mapper) {
+        return compile(type, mapper, new LinkedHashSet<>());
+    }
+
+    /**
+     * Recursive core. {@code inProgress} carries the ancestor types whose
+     * compile is still on the stack, so a RECORD field that recurses —
+     * directly or transitively — disqualifies that field instead of
+     * recursing forever: a direct reader for a cyclic type could not be
+     * constructed (its nested reader fields would instantiate each other
+     * without end). Nested eligibility is otherwise transitive: a field
+     * counts as direct-readable only when the nested type's own schema is
+     * fully eligible.
+     */
+    private static BindingSchema compile(Type type, JqMapper mapper, Set<Class<?>> inProgress) {
         Class<?> raw = TypeConverter.rawClass(type);
         List<String> bridges = mapper.bridges().stream()
                 .map(bridge -> bridge.getClass().getName()).toList();
@@ -408,8 +422,43 @@ public final class BindingSchema {
             if (isRequired) required.add(field.jsonName());
             if (!field.usesProgram() && !field.hasCustomConverter() && !field.hasFormatter()
                     && !field.isStringShaped() && !isDirectScalar(field.conversionKind())) {
-                reasons.add("field '" + field.jsonName() + "' has nested kind "
-                        + field.conversionKind() + " (not a direct-reader scalar)");
+                TypeConverter.Kind kind = field.conversionKind();
+                if (kind == TypeConverter.Kind.ENUM && field.type().isEnum()
+                        && mapper.enumHandlers(field.type()).isEmpty()) {
+                    // Plain enum: the tree path's no-handler branch is
+                    // exactly Enum.valueOf on the constant name, which the
+                    // reader's cursor decode reproduces. Enums carrying
+                    // leniency (@JqEnum), bridge accessors or creators, or
+                    // compiled bindings keep the nested-kind reason below.
+                } else if (kind == TypeConverter.Kind.RECORD) {
+                    Class<?> nestedRaw = field.type();
+                    if (nestedRaw == raw || inProgress.contains(nestedRaw)) {
+                        reasons.add("field '" + field.jsonName() + "' recurses into "
+                                + nestedRaw.getSimpleName() + " (nested cycle)");
+                    } else {
+                        Set<Class<?>> deeper = new LinkedHashSet<>(inProgress);
+                        deeper.add(raw);
+                        try {
+                            BindingSchema nested = compile(nestedRaw, mapper, deeper);
+                            if (!nested.eligibleForDirectReader()) {
+                                reasons.add("field '" + field.jsonName() + "' has nested kind "
+                                        + "RECORD (" + nestedRaw.getSimpleName()
+                                        + " is not direct-reader eligible)");
+                            }
+                        } catch (JqMapperException e) {
+                            // Invalid nested mapping configuration: keep
+                            // this schema compilable and the type on the
+                            // tree path (the nested type's own first-use
+                            // failure stands).
+                            reasons.add("field '" + field.jsonName() + "' has nested kind RECORD ("
+                                    + nestedRaw.getSimpleName() + " cannot compile: "
+                                    + e.getMessage() + ")");
+                        }
+                    }
+                } else {
+                    reasons.add("field '" + field.jsonName() + "' has nested kind "
+                            + kind + " (not a direct-reader scalar)");
+                }
             }
             if (field.usesProgram()) {
                 reasons.add("field '" + field.name()

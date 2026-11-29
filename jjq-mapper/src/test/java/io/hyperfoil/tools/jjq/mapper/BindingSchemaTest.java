@@ -230,7 +230,9 @@ class BindingSchemaTest {
 
     @Test
     void unsupportedMappingsFallBackWithReasons() {
-        assertIneligibleWithReason(Nested.class, "point");
+        // Nested eligible records ARE eligible now (issue #7, recursive
+        // eligibility); these are the mappings that still fall back.
+        assertIneligibleWithReason(NestedList.class, "nested kind LIST");
         assertIneligibleWithReason(WithProgram.class, "deep");
         assertIneligibleWithReason(Converted.class, "name");
         assertIneligibleWithReason(Delegated.class, "creator");
@@ -239,6 +241,25 @@ class BindingSchemaTest {
         assertIneligibleWithReason(StringList.class, "tags");
         assertIneligibleWithReason(GetterOnlyPojo.class, "no package-visible setter");
     }
+
+    @Test
+    void nestedEligibleRecordsAreDirectReaderEligible() {
+        // Issue #7: a RECORD field whose own schema is eligible (Point is
+        // flat) makes the holder eligible too; cycles still fall back.
+        BindingSchema schema = mapper.bindingSchemaFor(Nested.class);
+        assertTrue(schema.eligibleForDirectReader(), schema.ineligibilityReasons().toString());
+        BindingSchema cyclic = mapper.bindingSchemaFor(SelfRef.class);
+        assertFalse(cyclic.eligibleForDirectReader());
+        assertTrue(cyclic.ineligibilityReasons().stream().anyMatch(s -> s.contains("recurses")),
+                cyclic.ineligibilityReasons().toString());
+    }
+
+    /** Collection-typed field: the tree path binds the declared shape. */
+    record NestedList(java.util.List<Point> points) {}
+
+    /** Self-referential: nested readers could not be constructed. */
+    record SelfRef(String name, SelfRef next) {}
+
 
     @Test
     void flatPojoConstructionIsDirectReaderEligible() {

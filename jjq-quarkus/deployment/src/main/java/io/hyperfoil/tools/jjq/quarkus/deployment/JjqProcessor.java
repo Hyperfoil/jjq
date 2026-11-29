@@ -10,6 +10,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -112,6 +113,15 @@ public class JjqProcessor {
             JqValues.JqCursor.class, "doubleValue", double.class);
     private static final MethodDesc M_FLOAT_VALUE = MethodDesc.of(
             JqValues.JqCursor.class, "floatValue", float.class);
+
+    /** Cursor read for plain-enum fields (#206): Enum.valueOf on the wire name. */
+    private static final MethodDesc M_READ_ENUM = MethodDesc.of(
+            JqValues.JqCursor.class, "readEnum", java.lang.Enum.class, Class.class);
+    /** Bridge for list/array elements and nested fields (#206/#7): converts
+     *  any per-element/per-field failure into a whole-document fallback. */
+    private static final MethodDesc M_READ_ELEMENT = MethodDesc.of(
+            DirectReader.class, "readElementAt", Object.class,
+            DirectReader.class, JqValues.JqCursor.class, JqMapper.class);
 
     private static final DotName JQ_MAPPED = DotName.createSimple(JqMapped.class.getName());
     private static final DotName JQ_TYPE = DotName.createSimple("io.hyperfoil.tools.jjq.mapper.JqType");
@@ -798,15 +808,41 @@ public class JjqProcessor {
     }
 
     /**
+     * Element types of {@code X[]} request-body parameters where {@code X}
+     * is a mapped type: each becomes a generated array reader (driving the
+     * element reader per element, then a typed toArray). Only
+     * single-dimension arrays with a class element qualify — the tree path
+     * builds every other array shape.
+     */
+    static Set<String> requestArrayElementClassNames(IndexView index, Set<String> mapped) {
+        Set<String> found = new LinkedHashSet<>();
+        for (DotName method : List.of(JAX_POST, JAX_PUT, JAX_PATCH)) {
+            for (AnnotationInstance ann : index.getAnnotations(method)) {
+                if (ann.target().kind() != AnnotationTarget.Kind.METHOD) continue;
+                for (org.jboss.jandex.MethodParameterInfo param : ann.target().asMethod().parameters()) {
+                    if (param.type().kind() != org.jboss.jandex.Type.Kind.ARRAY) continue;
+                    org.jboss.jandex.Type component = param.type().asArrayType().component();
+                    if (component.kind() != org.jboss.jandex.Type.Kind.CLASS) continue;
+                    String name = component.asClassType().name().toString();
+                    if (mapped.contains(name)) found.add(name);
+                }
+            }
+        }
+        return found;
+    }
+
+    /**
      * Emit a direct byte-to-record reader for one eligible flat record.
      * Anything this method cannot express throws, and the caller keeps the
      * existing strict parse-plus-map path — never silently partial.
      *
      * <p>Eligibility beyond the schema (which already pins binding rules):
      * the record and its canonical constructor must be invocable from the
-     * colocated reader (public or package-visible, never private), the
-     * field count must fit the method-size budget, and no field may carry
-     * aliases (one wire name per field keeps dispatch a single scan).</p>
+     * colocated reader (public or package-visible, never private) and the
+     * field count must fit the method-size budget. Aliased fields dispatch
+     * through an expanded key table (primaries first, then aliases);
+     * plain-enum and nested-eligible RECORD fields were verified by the
+     * schema's recursive eligibility.</p>
      *
      * @param output where the generated class bytes go
      * @param type   the bound record class (already loaded)
@@ -833,12 +869,14 @@ public class JjqProcessor {
                     + " fields, readers support up to " + DIRECT_READER_MAX_FIELDS);
         }
         for (BindingSchema.Field field : fields) {
-            if (!field.aliases().isEmpty()) {
-                throw new IllegalArgumentException("jjq: aliased field '" + field.wireName()
-                        + "' of " + name + " uses the reflective path");
-            }
             switch (field.kind()) {
-                case STRING, INT, LONG, BOOLEAN, DOUBLE, FLOAT -> { }
+                // ENUM: plain enums only — schema eligibility verified the
+                // enum carries no leniency, bridge accessor/creator or
+                // compiled binding, so the tree path is Enum.valueOf on the
+                // constant name, exactly what the cursor decode reproduces.
+                // RECORD: nested eligible types — schema eligibility verified
+                // them recursively and cut cycles.
+                case STRING, INT, LONG, BOOLEAN, DOUBLE, FLOAT, ENUM, RECORD -> { }
                 default -> throw new IllegalArgumentException("jjq: field '" + field.wireName()
                         + "' of " + name + " has kind " + field.kind());
             }
@@ -884,6 +922,47 @@ public class JjqProcessor {
         }
 
         ClassDesc kindDesc = ClassDesc.of(JqValues.JqCursor.ValueKind.class.getName());
+        // Dispatch key layout: primaries in field order first (keeping the
+        // cursor's positional hint identical for primary-only documents),
+        // then aliases in field/declaration order skipping keys an earlier
+        // entry claimed — mirroring the tree path's name-to-field map,
+        // where a primary put wins and aliases are putIfAbsent. keyToField
+        // maps each key slot to its field; readers without aliases keep the
+        // historical dispatch where the key index IS the field index.
+        List<String> keyList = new ArrayList<>(fields.size());
+        for (BindingSchema.Field field : fields) {
+            keyList.add(field.wireName());
+        }
+        List<Integer> aliasField = new ArrayList<>();
+        for (int i = 0; i < fields.size(); i++) {
+            for (String alias : fields.get(i).aliases()) {
+                if (!keyList.contains(alias)) {
+                    keyList.add(alias);
+                    aliasField.add(i);
+                }
+            }
+        }
+        boolean hasAliases = !aliasField.isEmpty();
+        int[] keyToField = new int[keyList.size()];
+        for (int i = 0; i < fields.size(); i++) {
+            keyToField[i] = i;
+        }
+        for (int j = 0; j < aliasField.size(); j++) {
+            keyToField[fields.size() + j] = aliasField.get(j);
+        }
+        // Nested eligible RECORD fields delegate to a colocated reader
+        // instance (stateless and thread-safe), constructed once with this
+        // reader. Names are deterministic, so the processor guarantees the
+        // helper classes exist before this reader loads.
+        Map<BindingSchema.Field, String> nestedReaderNames = new LinkedHashMap<>();
+        for (BindingSchema.Field field : fields) {
+            if (field.kind() == TypeConverter.Kind.RECORD) {
+                nestedReaderNames.put(field,
+                        directReaderClassNameFor(field.javaType().getName()));
+            }
+        }
+        boolean hasNested = !nestedReaderNames.isEmpty();
+
         MethodDesc mStrict = MethodDesc.of(JqValues.class, "strictCursor",
                 JqValues.JqCursor.class, byte[].class);
         MethodDesc mBeginDoc = MethodDesc.of(JqValues.JqCursor.class, "beginDocument", boolean.class);
@@ -919,15 +998,24 @@ public class JjqProcessor {
             // Prefilter hashes, computed at build time with the same
             // function the cursor inlines while scanning (pinned by test).
             FieldDesc hashesDesc = cc.field("keyHashes", fc -> fc.setType(int[].class));
+            // Present only when aliases exist: key slot to field index.
+            FieldDesc keyToFieldDesc = hasAliases
+                    ? cc.field("keyToField", fc -> fc.setType(int[].class)) : null;
+            Map<BindingSchema.Field, FieldDesc> nestedReaderFields = new LinkedHashMap<>();
+            for (Map.Entry<BindingSchema.Field, String> nested : nestedReaderNames.entrySet()) {
+                nestedReaderFields.put(nested.getKey(),
+                        cc.field("f_" + nested.getKey().javaName(),
+                                fc -> fc.setType(ClassDesc.of(nested.getValue()))));
+            }
             cc.constructor(mc -> mc.body(bc -> {
                 bc.invokeSpecial(ConstructorDesc.of(Object.class), mc.this_());
-                List<Expr> keyExprs = new ArrayList<>(fields.size());
-                List<Expr> hashExprs = new ArrayList<>(fields.size());
-                for (BindingSchema.Field field : fields) {
-                    byte[] wire = field.wireName().getBytes(StandardCharsets.UTF_8);
+                List<Expr> keyExprs = new ArrayList<>(keyList.size());
+                List<Expr> hashExprs = new ArrayList<>(keyList.size());
+                for (String key : keyList) {
+                    byte[] wire = key.getBytes(StandardCharsets.UTF_8);
                     keyExprs.add(bc.invokeVirtual(
                             MethodDesc.of(String.class, "getBytes", byte[].class, Charset.class),
-                            Const.of(field.wireName()),
+                            Const.of(key),
                             bc.getStaticField(FieldDesc.of(StandardCharsets.class, "UTF_8"))));
                     hashExprs.add(Const.of(JqValues.hashFieldName(wire, 0, wire.length)));
                 }
@@ -935,6 +1023,18 @@ public class JjqProcessor {
                         bc.newArray(ClassDesc.ofDescriptor("[B"), keyExprs));
                 bc.set(mc.this_().field(hashesDesc),
                         bc.newArray(ClassDesc.ofDescriptor("I"), hashExprs));
+                if (hasAliases) {
+                    List<Expr> mapExprs = new ArrayList<>(keyToField.length);
+                    for (int fieldIndex : keyToField) {
+                        mapExprs.add(Const.of(fieldIndex));
+                    }
+                    bc.set(mc.this_().field(keyToFieldDesc),
+                            bc.newArray(ClassDesc.ofDescriptor("I"), mapExprs));
+                }
+                for (Map.Entry<BindingSchema.Field, FieldDesc> nested : nestedReaderFields.entrySet()) {
+                    bc.set(mc.this_().field(nested.getValue()), bc.new_(ConstructorDesc.of(
+                            ClassDesc.of(nestedReaderNames.get(nested.getKey())))));
+                }
                 bc.return_();
             }));
             cc.method("type", mc -> {
@@ -946,25 +1046,33 @@ public class JjqProcessor {
             if (grouped) {
                 for (int i = 0; i < fields.size(); i++) {
                     BindingSchema.Field field = fields.get(i);
-                    MethodDesc md = cc.method("readF" + i,
-                            MethodTypeDesc.of(returnDescOf(field.javaType()),
-                                    ClassDesc.of(JqValues.JqCursor.class.getName())),
-                            mc -> {
-                                var cur = mc.parameter("cursor", JqValues.JqCursor.class);
-                                mc.body(bc -> {
-                                    LocalVar cursor = bc.localVar("cursor", cur);
-                                    ifNotFallback(bc, bc.invokeVirtual(mColon, cur));
-                                    LocalVar peek = bc.localVar("pk", bc.invokeVirtual(mPeek, cur));
-                                    LocalVar value = newValueLocal(bc, field);
-                                    bc.ifElse(bc.eq(peek, cNull),
-                                            t -> ifNotFallback(t, t.invokeVirtual(mReadNull, cur)),
-                                            e -> emitTypedRead(e, field, cur, value, peek,
-                                                    cString, cNumber, cTrue, cFalse,
-                                                    mReadString, mReadLong, mLongValue, mReadInt,
-                                                    mIntValue, mReadBool, mBoolValue));
-                                    bc.return_(value);
-                                });
-                            });
+                    // The mapper parameter exists only when nested fields
+                    // need it, so grouped readers without nested fields keep
+                    // their exact historical signature.
+                    MethodTypeDesc signature = hasNested
+                            ? MethodTypeDesc.of(returnDescOf(field.javaType()),
+                                    ClassDesc.of(JqValues.JqCursor.class.getName()),
+                                    ClassDesc.of(JqMapper.class.getName()))
+                            : MethodTypeDesc.of(returnDescOf(field.javaType()),
+                                    ClassDesc.of(JqValues.JqCursor.class.getName()));
+                    MethodDesc md = cc.method("readF" + i, signature, mc -> {
+                        var cur = mc.parameter("cursor", JqValues.JqCursor.class);
+                        var map = hasNested ? mc.parameter("mapper", JqMapper.class) : null;
+                        mc.body(bc -> {
+                            LocalVar cursor = bc.localVar("cursor", cur);
+                            ifNotFallback(bc, bc.invokeVirtual(mColon, cur));
+                            LocalVar peek = bc.localVar("pk", bc.invokeVirtual(mPeek, cur));
+                            LocalVar value = newValueLocal(bc, field);
+                            bc.ifElse(bc.eq(peek, cNull),
+                                    t -> ifNotFallback(t, t.invokeVirtual(mReadNull, cur)),
+                                    e -> emitTypedRead(e, field, cur, value, peek,
+                                            mc.this_(), map, nestedReaderFields,
+                                            cString, cNumber, cTrue, cFalse,
+                                            mReadString, mReadLong, mLongValue, mReadInt,
+                                            mIntValue, mReadBool, mBoolValue));
+                            bc.return_(value);
+                        });
+                    });
                     fieldReaders.add(md);
                 }
             }
@@ -974,7 +1082,7 @@ public class JjqProcessor {
             // and into readAt() (list elements: loop then tail, no
             // endInput, which is document-scoped and belongs to the list
             // reader's outer frame).
-            FieldLoopEmitter emitFieldLoop = (bc, cursor, self) -> {
+            FieldLoopEmitter emitFieldLoop = (bc, cursor, self, mapper) -> {
                 // Typed locals start at their mapping defaults (JVM
                 // defaults): absent fields and explicit nulls both bind
                 // these, exactly like the tree-based mapping.
@@ -991,20 +1099,33 @@ public class JjqProcessor {
                             body.get(self.field(keysDesc)),
                             body.get(self.field(hashesDesc))));
                     body.if_(body.lt(key, 0), t -> t.throw_(t.getStaticField(FALLBACK_INSTANCE)));
-                    LocalVar bit = body.localVar("bit", body.shl(Const.of(1L), key));
+                    // Aliased readers map the matched key slot to its
+                    // field; the duplicate check and dispatch switch on the
+                    // FIELD, so a primary-plus-alias double spelling of one
+                    // field falls back (the tree path's last-wins is not
+                    // expressible as presence bits) while alias-only
+                    // documents bind directly. Readers without aliases keep
+                    // key == field index, byte-identical to the historical
+                    // dispatch.
+                    LocalVar slot = hasAliases
+                            ? body.localVar("fk", body.get(self.field(keyToFieldDesc)).elem(key))
+                            : key;
+                    LocalVar bit = body.localVar("bit", body.shl(Const.of(1L), slot));
                     body.if_(body.ne(body.and(seenBits, bit), Const.of(0L)),
                             t -> t.throw_(t.getStaticField(FALLBACK_INSTANCE)));
                     body.set(seenBits, body.or(seenBits, bit));
-                    body.switch_(key, sc -> {
+                    body.switch_(slot, sc -> {
                         for (int i = 0; i < fields.size(); i++) {
                             if (grouped) {
                                 int fi = i;
                                 sc.caseOf(i, b -> {
-                                    b.set(values.get(fi), b.invokeVirtual(
-                                            fieldReaders.get(fi), self, cursor));
+                                    b.set(values.get(fi), hasNested
+                                            ? b.invokeVirtual(fieldReaders.get(fi), self, cursor, mapper)
+                                            : b.invokeVirtual(fieldReaders.get(fi), self, cursor));
                                 });
                             } else {
                                 emitFieldCase(sc, i, fields.get(i), cursor, values.get(i),
+                                        self, mapper, nestedReaderFields,
                                         cNull,
                                         mColon, mPeek, cString, cNumber, cTrue, cFalse,
                                         mReadString, mReadLong, mLongValue, mReadInt,
@@ -1063,15 +1184,16 @@ public class JjqProcessor {
                 // rule as the generated enum bindings).
                 mc.returning(Object.class);
                 var json = mc.parameter("json", byte[].class);
-                // Reserved for nested delegation (future backends consult the
-                // mapper); the MVP flat backend bakes everything at build time.
-                mc.parameter("mapper", JqMapper.class);
+                // Nested fields consult the mapper indirectly through their
+                // reader; flat readers ignore it (everything is baked at
+                // build time).
+                var mapperParam = mc.parameter("mapper", JqMapper.class);
                 mc.body(bc -> {
                     LocalVar cursor = bc.localVar("cursor",
                             bc.invokeStatic(mStrict, List.of(json)));
                     ifNotFallback(bc, bc.invokeVirtual(mBeginDoc, cursor));
                     ifNotFallback(bc, bc.invokeVirtual(mBeginObj, cursor));
-                    ReaderLoopState state = emitFieldLoop.emit(bc, cursor, mc.this_());
+                    ReaderLoopState state = emitFieldLoop.emit(bc, cursor, mc.this_(), mapperParam);
                     ifNotFallback(bc, bc.invokeVirtual(mEnd, cursor));
                     emitTail.accept(state, bc);
                 });
@@ -1086,11 +1208,11 @@ public class JjqProcessor {
                 // whole and the tree path reports indexed errors.
                 mc.returning(Object.class);
                 var cursorParam = mc.parameter("cursor", JqValues.JqCursor.class);
-                mc.parameter("mapper", JqMapper.class);
+                var mapperParam = mc.parameter("mapper", JqMapper.class);
                 mc.body(bc -> {
                     LocalVar cursor = bc.localVar("cursor", cursorParam);
                     ifNotFallback(bc, bc.invokeVirtual(mBeginObj, cursor));
-                    ReaderLoopState state = emitFieldLoop.emit(bc, cursor, mc.this_());
+                    ReaderLoopState state = emitFieldLoop.emit(bc, cursor, mc.this_(), mapperParam);
                     emitTail.accept(state, bc);
                 });
             });
@@ -1100,10 +1222,11 @@ public class JjqProcessor {
     /** Locals crossing from the field loop to the required/construct tail. */
     private record ReaderLoopState(List<LocalVar> values, LocalVar seenBits) {}
 
-    /** Emits the field loop for a block, cursor and self reference. */
+    /** Emits the field loop for a block, cursor, self and mapper reference. */
     @FunctionalInterface
     private interface FieldLoopEmitter {
-        ReaderLoopState emit(io.quarkus.gizmo2.creator.BlockCreator bc, LocalVar cursor, Expr self);
+        ReaderLoopState emit(io.quarkus.gizmo2.creator.BlockCreator bc, LocalVar cursor,
+                Expr self, Expr mapper);
     }
 
     /** Generated reader class name for top-level {@code List<elementType>} documents. */
@@ -1179,6 +1302,92 @@ public class JjqProcessor {
         });
     }
 
+    /** Generated reader class name for top-level {@code elementType[]} documents. */
+    public static String directArrayReaderClassNameFor(String className) {
+        int dot = className.lastIndexOf('.');
+        String pkg = dot < 0 ? "" : className.substring(0, dot + 1);
+        String binary = dot < 0 ? className : className.substring(dot + 1);
+        return pkg + binary.replace('$', '_') + "_ArrayDirectReader";
+    }
+
+    /**
+     * Emit a direct byte-to-{@code elementType[]} reader that drives the
+     * element's generated reader per array element, mirroring the list
+     * reader: strict cursor, one beginArray, nextElement/readAt per
+     * element with any element failure converted to a whole-array
+     * fallback, endInput after the closing bracket, then a typed
+     * {@code toArray} on a cached zero-length template (created once per
+     * reader; {@code toArray} only reads its length and returns it
+     * unchanged for empty documents, so sharing is safe).
+     *
+     * @param output              where the generated class bytes go
+     * @param elementType         the eligible element class (reader generated)
+     * @param elementReaderBinary the element reader's generated class name
+     */
+    public static void generateDirectArrayReader(ClassOutput output, Class<?> elementType,
+            String elementReaderBinary) {
+        ClassDesc elementReaderDesc = ClassDesc.of(elementReaderBinary);
+        ClassDesc arrayDesc = ClassDesc.ofDescriptor(
+                "[L" + elementType.getName().replace('.', '/') + ";");
+        MethodDesc mStrict = MethodDesc.of(JqValues.class, "strictCursor",
+                JqValues.JqCursor.class, byte[].class);
+        MethodDesc mBeginDoc = MethodDesc.of(JqValues.JqCursor.class, "beginDocument", boolean.class);
+        MethodDesc mBeginArray = MethodDesc.of(JqValues.JqCursor.class, "beginArray", boolean.class);
+        MethodDesc mNextElement = MethodDesc.of(JqValues.JqCursor.class, "nextElement", boolean.class);
+        MethodDesc mEnd = MethodDesc.of(JqValues.JqCursor.class, "endInput", boolean.class);
+        MethodDesc mReadElement = MethodDesc.of(DirectReader.class, "readElementAt",
+                Object.class, DirectReader.class, JqValues.JqCursor.class, JqMapper.class);
+        MethodDesc mAdd = MethodDesc.of(java.util.ArrayList.class, "add",
+                boolean.class, Object.class);
+        MethodDesc mToArray = MethodDesc.of(java.util.ArrayList.class, "toArray",
+                Object[].class, Object[].class);
+        MethodDesc mNewInstance = MethodDesc.of(java.lang.reflect.Array.class, "newInstance",
+                Object.class, Class.class, int.class);
+
+        Gizmo gizmo = Gizmo.create(output).withDebugInfo(false).withParameters(false);
+        gizmo.class_(directArrayReaderClassNameFor(elementType.getName()), cc -> {
+            cc.implements_(DirectReader.class);
+            // The element reader is stateless and thread-safe: one shared
+            // instance, constructed once with this array reader.
+            FieldDesc elementDesc = cc.field("element", fc -> fc.setType(elementReaderDesc));
+            FieldDesc templateDesc = cc.field("template", fc -> fc.setType(arrayDesc));
+            cc.constructor(mc -> mc.body(bc -> {
+                bc.invokeSpecial(ConstructorDesc.of(Object.class), mc.this_());
+                bc.set(mc.this_().field(elementDesc), bc.new_(ConstructorDesc.of(elementReaderDesc)));
+                bc.set(mc.this_().field(templateDesc), bc.cast(
+                        bc.invokeStatic(mNewInstance, List.of(Const.of(elementType), Const.of(0))),
+                        arrayDesc));
+                bc.return_();
+            }));
+            cc.method("type", mc -> {
+                mc.returning(Class.class);
+                mc.body(bc -> bc.return_(Const.of(elementType.arrayType())));
+            });
+            cc.method("read", mc -> {
+                // Erased signature, same rule as the element reader's read.
+                mc.returning(Object.class);
+                var json = mc.parameter("json", byte[].class);
+                var mapper = mc.parameter("mapper", JqMapper.class);
+                mc.body(bc -> {
+                    LocalVar cursor = bc.localVar("cursor",
+                            bc.invokeStatic(mStrict, List.of(json)));
+                    ifNotFallback(bc, bc.invokeVirtual(mBeginDoc, cursor));
+                    ifNotFallback(bc, bc.invokeVirtual(mBeginArray, cursor));
+                    LocalVar list = bc.localVar("list",
+                            bc.new_(ConstructorDesc.of(java.util.ArrayList.class)));
+                    bc.while_(cond -> cond.yield(cond.invokeVirtual(mNextElement, cursor)),
+                            body -> {
+                                body.invokeVirtual(mAdd, list, body.invokeStatic(mReadElement,
+                                        List.of(mc.this_().field(elementDesc), cursor, mapper)));
+                            });
+                    ifNotFallback(bc, bc.invokeVirtual(mEnd, cursor));
+                    bc.return_(bc.invokeVirtual(mToArray, list,
+                            bc.get(mc.this_().field(templateDesc))));
+                });
+            });
+        });
+    }
+
     /** Index of a wire name in schema order (required names always resolve). */
     private static int indexOfWire(List<BindingSchema.Field> fields, String wire) {
         for (int i = 0; i < fields.size(); i++) {
@@ -1222,6 +1431,12 @@ public class JjqProcessor {
                 || javaType == Double.class || javaType == Float.class) {
             return bc.localVar(name, javaType, Const.ofNull(javaType));
         }
+        // Plain enums and nested eligible records: reference types whose
+        // absent/null binding is a typed null, like the boxed scalars.
+        if (field.kind() == TypeConverter.Kind.ENUM
+                || field.kind() == TypeConverter.Kind.RECORD) {
+            return bc.localVar(name, javaType, Const.ofNull(javaType));
+        }
         throw new IllegalArgumentException(
                 "jjq: field '" + field.wireName() + "' has unsupported type " + javaType.getName());
     }
@@ -1230,6 +1445,7 @@ public class JjqProcessor {
      *  check lives in the shared seenBits mask above the switch). */
     private static void emitFieldCase(io.quarkus.gizmo2.creator.SwitchCreator sc, int index,
             BindingSchema.Field field, LocalVar cursor, LocalVar value,
+            Expr self, Expr mapper, Map<BindingSchema.Field, FieldDesc> nestedReaders,
             Const cNull, MethodDesc mColon, MethodDesc mPeek,
             Const cString, Const cNumber, Const cTrue, Const cFalse,
             MethodDesc mReadString, MethodDesc mReadLong, MethodDesc mLongValue,
@@ -1244,6 +1460,7 @@ public class JjqProcessor {
             b.ifElse(b.eq(peek, cNull),
                     t -> ifNotFallback(t, t.invokeVirtual(mReadNull, cursor)),
                     e -> emitTypedRead(e, field, cursor, value, peek,
+                            self, mapper, nestedReaders,
                             cString, cNumber, cTrue, cFalse,
                             mReadString, mReadLong, mLongValue, mReadInt, mIntValue,
                             mReadBool, mBoolValue));
@@ -1253,6 +1470,7 @@ public class JjqProcessor {
     /** Emit the canonical typed read for one field (mismatch means fallback). */
     private static void emitTypedRead(BlockCreator e, BindingSchema.Field field,
             Expr cursor, LocalVar value, LocalVar peek,
+            Expr self, Expr mapper, Map<BindingSchema.Field, FieldDesc> nestedReaders,
             Const cString, Const cNumber, Const cTrue, Const cFalse,
             MethodDesc mReadString, MethodDesc mReadLong, MethodDesc mLongValue,
             MethodDesc mReadInt, MethodDesc mIntValue, MethodDesc mReadBool, MethodDesc mBoolValue) {
@@ -1264,6 +1482,28 @@ public class JjqProcessor {
                         e.invokeVirtual(mReadString, cursor));
                 e.ifNull(v, t -> t.throw_(t.getStaticField(FALLBACK_INSTANCE)));
                 e.set(value, v);
+            }
+            case ENUM -> {
+                // Plain enums only (schema eligibility): the wire value must
+                // be the constant name. Non-string values fall back so the
+                // tree path reproduces its own coercion (numbers bind
+                // null); an unknown constant falls back so the tree reports
+                // the error with its exact attribution.
+                ifNotFallback(e, e.eq(peek, cString));
+                LocalVar v = e.localVar("v_" + field.javaName(),
+                        e.invokeVirtual(M_READ_ENUM, cursor, Const.of(javaType)));
+                e.ifNull(v, t -> t.throw_(t.getStaticField(FALLBACK_INSTANCE)));
+                e.set(value, e.cast(v, javaType));
+            }
+            case RECORD -> {
+                // Nested eligible type: delegate to its colocated reader at
+                // the cursor through the same bridge list/array readers
+                // use, so any nested failure (fallback signal, required
+                // field, construction) becomes a whole-document fallback
+                // and the tree path reports the full nested path.
+                e.set(value, e.cast(e.invokeStatic(M_READ_ELEMENT,
+                        List.of(e.get(self.field(nestedReaders.get(field))), cursor, mapper)),
+                        javaType));
             }
             case INT -> {
                 ifNotFallback(e, e.eq(peek, cNumber));
@@ -1422,12 +1662,14 @@ public class JjqProcessor {
                 .map(JjqEnumBindingBuildItem::getBindingClassName)
                 .toList();
         java.util.Map<Class<?>, String> directListReaders = new java.util.LinkedHashMap<>();
+        java.util.Map<Class<?>, String> directArrayReaders = new java.util.LinkedHashMap<>();
         List<String> directReaderClassNames = generateDirectReaders(config.directReaders(),
                 combinedIndex.getIndex(), mappedTypes, bridges, config.failOnUnknownProperties(),
-                new GeneratedBeanGizmo2Adaptor(generatedBeans), directReaders, directListReaders);
+                new GeneratedBeanGizmo2Adaptor(generatedBeans), directReaders,
+                directListReaders, directArrayReaders);
         generateMapperProducer(new GeneratedBeanGizmo2Adaptor(generatedBeans),
                 mappingClassNames, config.failOnUnknownProperties(), bridgeClassNames, enumBindingClassNames,
-                directReaderClassNames, directListReaders,
+                directReaderClassNames, directListReaders, directArrayReaders,
                 polyFamilies, keyFamilies,
                 httpProblemPresent(curateOutcome.getApplicationModel().getDependencies()));
     }
@@ -1447,21 +1689,29 @@ public class JjqProcessor {
             List<JjqMappedTypeBuildItem> mappedTypes, List<AnnotationBridge> bridges,
             boolean failOnUnknown, ClassOutput output,
             BuildProducer<JjqDirectReaderBuildItem> produced,
-            java.util.Map<Class<?>, String> listReadersOut) {
+            java.util.Map<Class<?>, String> listReadersOut,
+            java.util.Map<Class<?>, String> arrayReadersOut) {
         List<String> readers = new ArrayList<>();
         if (!directReadersEnabled) return readers;
         Set<String> mapped = new LinkedHashSet<>();
         for (JjqMappedTypeBuildItem type : mappedTypes) mapped.add(type.getClassName());
         Set<String> listRequests = requestListElementClassNames(index, mapped);
-        // Element readers serve direct requests and list requests alike
-        // (a list reader drives its element reader per element).
+        Set<String> arrayRequests = requestArrayElementClassNames(index, mapped);
+        // Element readers serve direct, list and array requests alike (a
+        // list/array reader drives its element reader per element).
         Set<String> requests = new LinkedHashSet<>(requestBodyClassNames(index, mapped));
         requests.addAll(listRequests);
+        requests.addAll(arrayRequests);
         if (requests.isEmpty()) return readers;
         JqMapper.Builder probe = JqMapper.builder().failOnUnknownProperties(failOnUnknown);
         for (AnnotationBridge bridge : bridges) probe.bridge(bridge);
         JqMapper probeMapper = probe.build();
         ClassLoader cl = Thread.currentThread().getContextClassLoader();
+        // Reader classes already emitted this run (request types and
+        // nested helpers share the deterministic name scheme) plus the
+        // ones that failed: a helper failure cascades to every parent.
+        Set<String> generated = new LinkedHashSet<>();
+        Set<String> failed = new LinkedHashSet<>();
         for (String className : requests) {
             Class<?> type;
             try {
@@ -1481,13 +1731,40 @@ public class JjqProcessor {
                 continue;
             }
             if (!schema.eligibleForDirectReader()) continue;
+            // Nested helper readers first: an eligible schema's RECORD
+            // fields are recursively eligible, and every helper's reader
+            // class must exist before a parent reader can instantiate it.
+            // Helpers are not registered as single-type readers unless the
+            // type is itself a request body.
+            boolean helpersOk = true;
+            for (Class<?> helper : nestedHelperTypes(type, schema, probeMapper)) {
+                String helperReader = directReaderClassNameFor(helper.getName());
+                if (generated.contains(helperReader) || failed.contains(helperReader)) {
+                    if (failed.contains(helperReader)) helpersOk = false;
+                    continue;
+                }
+                try {
+                    generateDirectReader(output, helper, probeMapper.bindingSchemaFor(helper));
+                } catch (IllegalArgumentException e) {
+                    failed.add(helperReader);
+                    LOG.warnf("jjq: %s, nested field of %s keeps the existing path",
+                            e.getMessage(), className);
+                    helpersOk = false;
+                    break;
+                }
+                generated.add(helperReader);
+            }
+            if (!helpersOk) continue;
+            String reader = directReaderClassNameFor(className);
             try {
-                generateDirectReader(output, type, schema);
+                if (!generated.contains(reader)) {
+                    generateDirectReader(output, type, schema);
+                }
             } catch (IllegalArgumentException e) {
                 LOG.warnf("jjq: %s, type will use the existing path", e.getMessage());
                 continue;
             }
-            String reader = directReaderClassNameFor(className);
+            generated.add(reader);
             readers.add(reader);
             produced.produce(new JjqDirectReaderBuildItem(className, reader));
             if (listRequests.contains(className)) {
@@ -1495,8 +1772,39 @@ public class JjqProcessor {
                 generateDirectListReader(output, type, reader);
                 listReadersOut.put(type, listReader);
             }
+            if (arrayRequests.contains(className)) {
+                String arrayReader = directArrayReaderClassNameFor(className);
+                generateDirectArrayReader(output, type, reader);
+                arrayReadersOut.put(type, arrayReader);
+            }
         }
         return readers;
+    }
+
+    /**
+     * Transitive closure of a type's nested-direct RECORD field types, in
+     * discovery order: each helper's reader must be generated for the
+     * parent's reader to instantiate it. Eligibility already verified the
+     * whole closure recursively and cut cycles, so this walk terminates;
+     * the visited set is belt-and-braces for schema drift.
+     */
+    static List<Class<?>> nestedHelperTypes(Class<?> owner, BindingSchema schema,
+            JqMapper probeMapper) {
+        List<Class<?>> order = new ArrayList<>();
+        collectNestedHelpers(schema, probeMapper, new LinkedHashSet<>(Set.of(owner)), order);
+        return order;
+    }
+    private static void collectNestedHelpers(BindingSchema schema, JqMapper probeMapper,
+            Set<Class<?>> visited, List<Class<?>> order) {
+        for (BindingSchema.Field field : schema.fields()) {
+            if (field.kind() != TypeConverter.Kind.RECORD) continue;
+            Class<?> nested = field.javaType();
+            if (!visited.add(nested)) continue;
+            order.add(nested);
+            // Eligible by construction (the owner's compile verified it),
+            // so this recursion cannot throw or loop.
+            collectNestedHelpers(probeMapper.bindingSchemaFor(nested), probeMapper, visited, order);
+        }
     }
 
     /**
@@ -1512,6 +1820,8 @@ public class JjqProcessor {
      * @param bridgeClassNames        {@code AnnotationBridge} implementations to construct directly
      * @param enumBindingClassNames   generated {@code _EnumBinding} classes to register directly
      * @param directReaderClassNames  generated {@code _DirectReader} classes to register directly
+     * @param directListReaders       element type to generated {@code _ListDirectReader}
+     * @param directArrayReaders      element type to generated {@code _ArrayDirectReader}
      * @param polyFamilies            discriminator family bases to dispatch tables (discovery order)
      * @param keyFamilies             key-presence family bases to dispatch tables (discovery order)
      * @param alwaysProblemDetails    whether the http-problem extension owns error rendering
@@ -1519,6 +1829,7 @@ public class JjqProcessor {
     static void generateMapperProducer(ClassOutput output, List<String> mappingClassNames,
             boolean failOnUnknownProperties, List<String> bridgeClassNames, List<String> enumBindingClassNames,
             List<String> directReaderClassNames, java.util.Map<Class<?>, String> directListReaders,
+            java.util.Map<Class<?>, String> directArrayReaders,
             java.util.Map<Class<?>, PolyConfig> polyFamilies, java.util.Map<Class<?>, KeyPolyConfig> keyFamilies,
             boolean alwaysProblemDetails) {
         Gizmo gizmo = Gizmo.create(output).withDebugInfo(false).withParameters(false);
@@ -1567,6 +1878,13 @@ public class JjqProcessor {
                                         JqMapper.Builder.class, Class.class, DirectReader.class),
                                 builder, Const.of(listReader.getKey()),
                                 bc.new_(java.lang.constant.ClassDesc.of(listReader.getValue()))));
+                    }
+                    for (var arrayReader : directArrayReaders.entrySet()) {
+                        bc.set(builder, bc.invokeVirtual(
+                                MethodDesc.of(JqMapper.Builder.class, "registerDirectArrayReader",
+                                        JqMapper.Builder.class, Class.class, DirectReader.class),
+                                builder, Const.of(arrayReader.getKey()),
+                                bc.new_(java.lang.constant.ClassDesc.of(arrayReader.getValue()))));
                     }
                     for (var poly : polyFamilies.entrySet()) {
                         bc.set(builder, bc.invokeVirtual(
