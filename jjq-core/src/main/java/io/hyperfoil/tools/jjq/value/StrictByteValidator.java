@@ -22,6 +22,25 @@ package io.hyperfoil.tools.jjq.value;
  */
 final class StrictByteValidator {
 
+    /**
+     * Optional accelerated clean-string scanner (jjq-vector, issue #211
+     * Phase 4 follow-up), discovered once. Null when the module is
+     * absent — the scalar SWAR path below then runs unchanged, keeping
+     * jjq-core dependency-free. Escape validation never accelerates:
+     * the kernel only serves escape-free strings and declines otherwise,
+     * so acceptance can never diverge from the scalar scanner.
+     */
+    private static final JsonStringValidateKernel STRING_KERNEL = loadStringKernel();
+
+    private static JsonStringValidateKernel loadStringKernel() {
+        try {
+            var it = java.util.ServiceLoader.load(JsonStringValidateKernel.class).iterator();
+            return it.hasNext() ? it.next() : null;
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
     private StrictByteValidator() {}
 
     /**
@@ -38,20 +57,26 @@ final class StrictByteValidator {
             return false; // BOM: let the full parser apply BomPolicy
         }
         int maxDepth = options.maxDepth();
-        p = validateValue(d, p, end, 0, maxDepth);
+        // Resolve the accelerated clean-string kernel ONCE per document:
+        // the dynamic enabled check reads a system property, far too
+        // costly to repeat per string (hundreds of thousands of calls).
+        JsonStringValidateKernel kernel = STRING_KERNEL;
+        if (kernel != null && !kernel.isEnabled()) kernel = null;
+        p = validateValue(d, p, end, 0, maxDepth, kernel);
         if (p < 0) return false;
         p = skipWs(d, p, end);
         return p == end;
     }
 
     /** Validate one value dispatched at nesting {@code level}; containers enter at {@code level + 1}. */
-    private static int validateValue(byte[] d, int p, int end, int level, int maxDepth) {
+    private static int validateValue(byte[] d, int p, int end, int level, int maxDepth,
+            JsonStringValidateKernel kernel) {
         if (p >= end) return -1;
         byte b = d[p];
         switch (b) {
-            case '{': return validateObject(d, p, end, level + 1, maxDepth);
-            case '[': return validateArray(d, p, end, level + 1, maxDepth);
-            case '"': return validateString(d, p, end);
+            case '{': return validateObject(d, p, end, level + 1, maxDepth, kernel);
+            case '[': return validateArray(d, p, end, level + 1, maxDepth, kernel);
+            case '"': return validateString(d, p, end, kernel);
             case 't': return expect(d, p, end, "true");
             case 'f': return expect(d, p, end, "false");
             case 'n': return expect(d, p, end, "null");
@@ -60,20 +85,21 @@ final class StrictByteValidator {
         }
     }
 
-    private static int validateObject(byte[] d, int p, int end, int level, int maxDepth) {
+    private static int validateObject(byte[] d, int p, int end, int level, int maxDepth,
+            JsonStringValidateKernel kernel) {
         if (level > maxDepth) return -1;
         p = skipWs(d, p + 1, end);
         if (p >= end) return -1;
         if (d[p] == '}') return p + 1;
         while (true) {
             if (p >= end || d[p] != '"') return -1; // key expected
-            p = validateString(d, p, end);
+            p = validateString(d, p, end, kernel);
             if (p < 0) return -1;
             p = skipWs(d, p, end);
             if (p >= end || d[p] != ':') return -1;
             p = skipWs(d, p + 1, end);
             if (p >= end) return -1;
-            p = validateValue(d, p, end, level, maxDepth);
+            p = validateValue(d, p, end, level, maxDepth, kernel);
             if (p < 0) return -1;
             p = skipWs(d, p, end);
             if (p >= end) return -1; // unterminated object
@@ -85,13 +111,14 @@ final class StrictByteValidator {
         }
     }
 
-    private static int validateArray(byte[] d, int p, int end, int level, int maxDepth) {
+    private static int validateArray(byte[] d, int p, int end, int level, int maxDepth,
+            JsonStringValidateKernel kernel) {
         if (level > maxDepth) return -1;
         p = skipWs(d, p + 1, end);
         if (p >= end) return -1; // unterminated array
         if (d[p] == ']') return p + 1;
         while (true) {
-            p = validateValue(d, p, end, level, maxDepth);
+            p = validateValue(d, p, end, level, maxDepth, kernel);
             if (p < 0) return -1;
             p = skipWs(d, p, end);
             if (p >= end) return -1; // unterminated array
@@ -109,9 +136,24 @@ final class StrictByteValidator {
      * unpaired ones reject (conservative across policies), raw control
      * characters are accepted like the parser accepts them.
      *
+     * <p>The clean (escape-free) fast path dispatches to the optional
+     * jjq-vector kernel; escape-bearing strings and module-absent runs
+     * take the scalar SWAR scan below, which also validates escapes.</p>
+     *
      * @return the offset past the closing quote, or -1
      */
-    static int validateString(byte[] d, int pos, int end) {
+    static int validateString(byte[] d, int pos, int end, JsonStringValidateKernel kernel) {
+        if (kernel != null) {
+            int fast = kernel.findCleanStringEnd(d, pos, end);
+            // DECLINED (-2): escapes present — revalidate scalar. Any
+            // other result is definitive: the closing quote was found
+            // with no backslash before it, or the range ended clean.
+            if (fast != JsonStringValidateKernel.DECLINED) return fast;
+        }
+        return validateStringScalar(d, pos, end);
+    }
+
+    private static int validateStringScalar(byte[] d, int pos, int end) {
         int p = pos + 1;
         while (p + 8 <= end) {
             long word = SwarUtil.loadLong(d, p);
