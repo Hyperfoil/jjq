@@ -4,6 +4,7 @@ import java.lang.invoke.MethodHandles;
 import java.nio.charset.StandardCharsets;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Optional;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
@@ -24,6 +25,7 @@ import io.hyperfoil.tools.jjq.mapper.DirectReader;
 import io.hyperfoil.tools.jjq.mapper.JqAlias;
 import io.hyperfoil.tools.jjq.mapper.JqMapped;
 import io.hyperfoil.tools.jjq.mapper.JqMapper;
+import io.hyperfoil.tools.jjq.mapper.JqName;
 import io.hyperfoil.tools.jjq.quarkus.deployment.JjqProcessor;
 import io.hyperfoil.tools.jjq.value.JqValues;
 
@@ -51,6 +53,11 @@ public class JqDirectReaderFeatureBenchmark {
 
     public enum Tier { BASIC, PRO, ENTERPRISE }
 
+    public enum WireStatus {
+        @JqName("active-status") ACTIVE,
+        @JqName("idle-status") IDLE
+    }
+
     @JqMapped
     public record EnumDoc(String name, Status status, Tier tier, int qty) {}
 
@@ -67,8 +74,17 @@ public class JqDirectReaderFeatureBenchmark {
     @JqMapped
     public record NestedDoc(String name, Inner inner, Inner2 other, boolean active) {}
 
+    @JqMapped
+    public record InnerOpt(String a, int b) {}
+
+    @JqMapped
+    public record OptionalDoc(String name, Optional<InnerOpt> inner, Optional<Integer> age) {}
+
+    @JqMapped
+    public record WireEnumDoc(String name, WireStatus status, List<WireStatus> history) {}
+
     /** Which fixture the current iteration decodes. */
-    @Param({"enum", "alias", "nested"})
+    @Param({"enum", "alias", "nested", "optional", "wireEnum"})
     public String fixture;
 
     /** ordered: canonical keys; reordered: shuffled; unknown: one unknown key (fallback). */
@@ -84,6 +100,9 @@ public class JqDirectReaderFeatureBenchmark {
         String base = switch (fixture) {
             case "enum" -> "{\"name\":\"u042\",\"status\":\"ACTIVE\",\"tier\":\"PRO\",\"qty\":17}";
             case "alias" -> "{\"name\":\"u042\",\"age\":41,\"score\":4100,\"active\":true}";
+            case "optional" -> "{\"name\":\"u042\",\"inner\":{\"a\":\"x\",\"b\":7},\"age\":41}";
+            case "wireEnum" -> "{\"name\":\"u042\",\"status\":\"active-status\","
+                    + "\"history\":[\"idle-status\",\"active-status\"]}";
             default -> "{\"name\":\"u042\",\"inner\":{\"a\":\"x\",\"b\":7},"
                     + "\"other\":{\"c\":\"y\",\"d\":91},\"active\":true}";
         };
@@ -92,6 +111,9 @@ public class JqDirectReaderFeatureBenchmark {
             case "reordered" -> switch (fixture) {
                 case "enum" -> "{\"qty\":17,\"tier\":\"PRO\",\"status\":\"ACTIVE\",\"name\":\"u042\"}";
                 case "alias" -> "{\"active\":true,\"score\":4100,\"yrs\":41,\"full_name\":\"u042\"}";
+                case "optional" -> "{\"age\":41,\"inner\":{\"b\":7,\"a\":\"x\"},\"name\":\"u042\"}";
+                case "wireEnum" -> "{\"history\":[\"active-status\",\"idle-status\"],"
+                        + "\"name\":\"u042\",\"status\":\"idle-status\"}";
                 default -> "{\"active\":true,\"other\":{\"d\":91,\"c\":\"y\"},"
                         + "\"inner\":{\"b\":7,\"a\":\"x\"},\"name\":\"u042\"}";
             };
@@ -107,6 +129,8 @@ public class JqDirectReaderFeatureBenchmark {
         docType = switch (fixture) {
             case "enum" -> EnumDoc.class;
             case "alias" -> AliasDoc.class;
+            case "optional" -> OptionalDoc.class;
+            case "wireEnum" -> WireEnumDoc.class;
             default -> NestedDoc.class;
         };
         treeMapper = JqMapper.create();
@@ -126,6 +150,10 @@ public class JqDirectReaderFeatureBenchmark {
                 JjqProcessor.generateDirectReader((name, data) -> classes.put(name, data),
                         helper, treeMapper.bindingSchemaFor(helper));
             }
+        }
+        if (docType == OptionalDoc.class) {
+            JjqProcessor.generateDirectReader((name, data) -> classes.put(name, data),
+                    InnerOpt.class, treeMapper.bindingSchemaFor(InnerOpt.class));
         }
         JjqProcessor.generateDirectReader((name, data) -> classes.put(name, data),
                 docType, schema);

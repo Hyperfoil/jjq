@@ -3,6 +3,7 @@ package io.hyperfoil.tools.jjq.quarkus.deployment;
 import io.hyperfoil.tools.jjq.mapper.BindingSchema;
 import io.hyperfoil.tools.jjq.mapper.DirectReader;
 import io.hyperfoil.tools.jjq.mapper.DirectReadFallbackException;
+import io.hyperfoil.tools.jjq.mapper.JqMapped;
 import io.hyperfoil.tools.jjq.mapper.JqMapper;
 import io.hyperfoil.tools.jjq.value.JqValues;
 import org.junit.jupiter.api.Test;
@@ -307,5 +308,52 @@ class DirectReaderPojoTest {
         JjqProcessor.generateDirectReader((name, data) -> names.add(name), Point.class, schema);
         assertEquals(Set.of(JjqProcessor.directReaderClassNameFor(Point.class.getName())
                 .replace('.', '/') + ".class"), names);
+    }
+
+    /** POJO field initializers must survive absent keys (Jackson parity, #82). */
+    @JqMapped
+    static class InitPojo {
+        private String name = "initial";
+        private int count = 42;
+        private Integer bonus = 7;
+
+        public InitPojo() {}
+
+        public String getName() { return name; }
+        public void setName(String name) { this.name = name; }
+        public int getCount() { return count; }
+        public void setCount(int count) { this.count = count; }
+        public Integer getBonus() { return bonus; }
+        public void setBonus(Integer bonus) { this.bonus = bonus; }
+    }
+
+    @Test
+    void absentKeysKeepPojoFieldInitializers() throws Throwable {
+        DirectReader<Object> reader = reader(InitPojo.class);
+        // Absent keys keep the initializers — the tree path skips absent
+        // properties, so the reader must not write mapping defaults over
+        // them.
+        InitPojo absent = (InitPojo) readDirect(reader, "{}");
+        assertEquals("initial", absent.getName());
+        assertEquals(42, absent.getCount());
+        assertEquals(7, absent.getBonus());
+        // Explicit null counts as present and DOES overwrite.
+        InitPojo nulled = (InitPojo) readDirect(reader,
+                "{\"name\":null,\"bonus\":null}");
+        assertEquals(null, nulled.getName());
+        assertEquals(42, nulled.getCount());
+        assertEquals(null, nulled.getBonus());
+        // Present values overwrite.
+        InitPojo set = (InitPojo) readDirect(reader, "{\"name\":\"x\",\"count\":1,\"bonus\":2}");
+        assertEquals("x", set.getName());
+        assertEquals(1, set.getCount());
+        assertEquals(2, set.getBonus());
+        // Tree-oracle parity on all three shapes.
+        byte[] absentBytes = "{}".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        InitPojo treeAbsent = oracle.fromJqValue(
+                io.hyperfoil.tools.jjq.value.JqValues.parseStrict(absentBytes), InitPojo.class);
+        assertEquals(treeAbsent.getName(), absent.getName());
+        assertEquals(treeAbsent.getCount(), absent.getCount());
+        assertEquals(treeAbsent.getBonus(), absent.getBonus());
     }
 }

@@ -131,11 +131,20 @@ public final class BindingSchema {
     private final UnknownPolicy unknownPolicy;
     private final boolean eligibleForDirectReader;
     private final List<String> ineligibilityReasons;
+    /**
+     * Wire names of every handled enum type this schema's reader decodes
+     * (fields, collection elements and Optional inners), mapped constant
+     * name to wire name in declaration order. Empty when no eligible field
+     * references a wire-named enum; enums carrying leniency or creators
+     * stay ineligible and never appear here.
+     */
+    private final java.util.Map<Class<?>, java.util.Map<String, String>> enumWireNames;
 
     private BindingSchema(Class<?> targetType, Type genericType, List<String> bridgeClassNames,
                           List<Field> fields, Set<String> required, Set<String> knownKeys,
                           Construction construction, UnknownPolicy unknownPolicy,
-                          List<String> ineligibilityReasons) {
+                          List<String> ineligibilityReasons,
+                          java.util.Map<Class<?>, java.util.Map<String, String>> enumWireNames) {
         this.targetType = targetType;
         this.genericType = genericType;
         this.bridgeClassNames = List.copyOf(bridgeClassNames);
@@ -148,6 +157,8 @@ public final class BindingSchema {
         this.unknownPolicy = unknownPolicy;
         this.eligibleForDirectReader = ineligibilityReasons.isEmpty();
         this.ineligibilityReasons = List.copyOf(ineligibilityReasons);
+        this.enumWireNames = java.util.Collections.unmodifiableMap(
+                new java.util.LinkedHashMap<>(enumWireNames));
     }
 
     /**
@@ -292,6 +303,18 @@ public final class BindingSchema {
     public List<String> ineligibilityReasons() { return ineligibilityReasons; }
 
     /**
+     * Wire names of handled enum types this schema's reader decodes, keyed
+     * by enum type (constant name to wire name, declaration order). The
+     * reader bakes a wire-name-first, constant-name-second lookup from
+     * this table — exactly the tree path's handler order.
+     *
+     * @return the wire tables (empty when no eligible field uses one)
+     */
+    public java.util.Map<Class<?>, java.util.Map<String, String>> enumWireNames() {
+        return enumWireNames;
+    }
+
+    /**
      * Look up a field by primary wire name, Java name, then alias.
      *
      * @param wireName the name to look up
@@ -337,8 +360,21 @@ public final class BindingSchema {
      *         multi-parameter or nested-collection-typed
      */
     public static Class<?> collectionElementClass(Field field) {
-        TypeConverter.Kind kind = field.kind();
-        Class<?> javaType = field.javaType();
+        return collectionElementClass(field.kind(), field.javaType(), field.genericType());
+    }
+
+    /**
+     * Element class of a direct-reader-supported collection type, or null
+     * when unsupported — the lower-level form shared by collection fields
+     * and {@code Optional<X>} inners.
+     *
+     * @param kind        the collection kind (LIST, SET or ARRAY)
+     * @param javaType    the declared raw type
+     * @param genericType the declared generic type (carries the element)
+     * @return the element (or array component) class, or null
+     */
+    public static Class<?> collectionElementClass(TypeConverter.Kind kind, Class<?> javaType,
+            Type genericType) {
         if (kind == TypeConverter.Kind.ARRAY) {
             Class<?> component = javaType.getComponentType();
             if (component == null || component.isPrimitive() || component.isArray()) return null;
@@ -351,12 +387,31 @@ public final class BindingSchema {
                 : javaType == java.util.Set.class || javaType == java.util.LinkedHashSet.class
                         || javaType == java.util.HashSet.class;
         if (!supported) return null;
-        if (!(field.genericType() instanceof java.lang.reflect.ParameterizedType parameterized)
+        if (!(genericType instanceof java.lang.reflect.ParameterizedType parameterized)
                 || parameterized.getActualTypeArguments().length != 1
                 || !(parameterized.getActualTypeArguments()[0] instanceof Class<?> element)) {
             return null;
         }
         return element;
+    }
+
+    /**
+     * The single type argument of an {@code Optional} field, or null when
+     * the field is not Optional or carries no single type argument (raw
+     * {@code Optional}, wildcards). Array arguments return the array
+     * class; parameterized collection arguments return the parameterized
+     * type for further element resolution.
+     *
+     * @param field the bound field
+     * @return the inner type, or null
+     */
+    public static Type optionalInnerType(Field field) {
+        if (field.kind() != TypeConverter.Kind.OPTIONAL) return null;
+        if (!(field.genericType() instanceof java.lang.reflect.ParameterizedType parameterized)
+                || parameterized.getActualTypeArguments().length != 1) {
+            return null;
+        }
+        return parameterized.getActualTypeArguments()[0];
     }
 
     private static BindingSchema compile(Type type, JqMapper mapper) {
@@ -447,6 +502,9 @@ public final class BindingSchema {
         List<Field> fields = new ArrayList<>();
         Set<String> required = new LinkedHashSet<>();
         Set<String> known = new LinkedHashSet<>();
+        // Wire tables for handled enums referenced by eligible fields,
+        // elements or Optional inners (recorded by enumDirectReadable).
+        java.util.Map<Class<?>, java.util.Map<String, String>> enumWires = new java.util.LinkedHashMap<>();
         for (FieldMapping field : mapping.deserFields()) {
             if (field.isIgnored() || field.skipDeserialize()) continue;
             boolean isRequired = mapping.required().contains(field.jsonName());
@@ -469,12 +527,13 @@ public final class BindingSchema {
                     && !field.isStringShaped() && !isDirectScalar(field.conversionKind())) {
                 TypeConverter.Kind kind = field.conversionKind();
                 if (kind == TypeConverter.Kind.ENUM && field.type().isEnum()
-                        && mapper.enumHandlers(field.type()).isEmpty()) {
-                    // Plain enum: the tree path's no-handler branch is
-                    // exactly Enum.valueOf on the constant name, which the
-                    // reader's cursor decode reproduces. Enums carrying
-                    // leniency (@JqEnum), bridge accessors or creators, or
-                    // compiled bindings keep the nested-kind reason below.
+                        && enumDirectReadable(field.type(), mapper, enumWires)) {
+                    // Plain or wire-named enum: the tree path's no-creator
+                    // branch is wire-name-first then Enum.valueOf on the
+                    // constant name, which the reader's cursor decode
+                    // reproduces (wire tables recorded in enumWireNames).
+                    // Enums carrying leniency (@JqEnum) or creators keep
+                    // the nested-kind reason below.
                 } else if (kind == TypeConverter.Kind.RECORD) {
                     Class<?> nestedRaw = field.type();
                     if (nestedRaw == raw || inProgress.contains(nestedRaw)) {
@@ -521,8 +580,9 @@ public final class BindingSchema {
                         if (isDirectScalar(elementKind)) {
                             // Scalar elements: same decode as scalar fields.
                         } else if (elementKind == TypeConverter.Kind.ENUM
-                                && element.isEnum() && mapper.enumHandlers(element).isEmpty()) {
-                            // Plain-enum elements, same rule as enum fields.
+                                && element.isEnum()
+                                && enumDirectReadable(element, mapper, enumWires)) {
+                            // Plain or wire-named enum elements.
                         } else if (elementKind == TypeConverter.Kind.RECORD) {
                             if (element == raw || inProgress.contains(element)) {
                                 reasons.add("field '" + field.jsonName() + "' recurses into "
@@ -549,6 +609,96 @@ public final class BindingSchema {
                                     + " is not direct-readable)");
                         }
                     }
+                } else if (kind == TypeConverter.Kind.OPTIONAL) {
+                    // Optional fields decode the inner value and wrap it:
+                    // absent and explicit-null both bind Optional.empty()
+                    // (the tree path's null mapping), a present value binds
+                    // Optional.of(inner). The inner follows the same rules
+                    // as fields, collection elements and enum elements.
+                    Type innerType = optionalInnerType(schemaField);
+                    if (innerType == null) {
+                        reasons.add("field '" + field.jsonName() + "' has kind OPTIONAL"
+                                + " (no single class type argument)");
+                    } else {
+                        Class<?> innerClass = TypeConverter.rawClass(innerType);
+                        TypeConverter.Kind innerKind =
+                                TypeConverter.resolveKind(innerClass, innerType);
+                        if (isDirectScalar(innerKind)) {
+                            // Scalar inner: same decode as scalar fields.
+                        } else if (innerKind == TypeConverter.Kind.ENUM && innerClass.isEnum()
+                                && enumDirectReadable(innerClass, mapper, enumWires)) {
+                            // Plain or wire-named enum inner.
+                        } else if (innerKind == TypeConverter.Kind.RECORD) {
+                            if (innerClass == raw || inProgress.contains(innerClass)) {
+                                reasons.add("field '" + field.jsonName() + "' recurses into "
+                                        + innerClass.getSimpleName() + " (nested cycle)");
+                            } else {
+                                Set<Class<?>> deeper = new LinkedHashSet<>(inProgress);
+                                deeper.add(raw);
+                                try {
+                                    BindingSchema nested = compile(innerClass, mapper, deeper);
+                                    if (!nested.eligibleForDirectReader()) {
+                                        reasons.add("field '" + field.jsonName() + "' has kind"
+                                                + " OPTIONAL (" + innerClass.getSimpleName()
+                                                + " is not direct-reader eligible)");
+                                    }
+                                } catch (JqMapperException e) {
+                                    reasons.add("field '" + field.jsonName() + "' has kind"
+                                            + " OPTIONAL (" + innerClass.getSimpleName()
+                                            + " cannot compile: " + e.getMessage() + ")");
+                                }
+                            }
+                        } else if (innerKind == TypeConverter.Kind.LIST
+                                || innerKind == TypeConverter.Kind.SET
+                                || innerKind == TypeConverter.Kind.ARRAY) {
+                            Class<?> element = collectionElementClass(
+                                    innerKind, innerClass, innerType);
+                            if (element == null) {
+                                reasons.add("field '" + field.jsonName() + "' has kind OPTIONAL"
+                                        + " (unsupported collection declaration)");
+                            } else {
+                                TypeConverter.Kind elementKind =
+                                        TypeConverter.resolveKind(element, element);
+                                if (isDirectScalar(elementKind)) {
+                                    // Scalar elements.
+                                } else if (elementKind == TypeConverter.Kind.ENUM
+                                        && element.isEnum()
+                                        && enumDirectReadable(element, mapper, enumWires)) {
+                                    // Plain or wire-named enum elements.
+                                } else if (elementKind == TypeConverter.Kind.RECORD) {
+                                    if (element == raw || inProgress.contains(element)) {
+                                        reasons.add("field '" + field.jsonName() + "' recurses"
+                                                + " into " + element.getSimpleName()
+                                                + " (nested cycle)");
+                                    } else {
+                                        Set<Class<?>> deeper = new LinkedHashSet<>(inProgress);
+                                        deeper.add(raw);
+                                        try {
+                                            BindingSchema nested = compile(element, mapper, deeper);
+                                            if (!nested.eligibleForDirectReader()) {
+                                                reasons.add("field '" + field.jsonName()
+                                                        + "' has kind OPTIONAL ("
+                                                        + element.getSimpleName()
+                                                        + " is not direct-reader eligible)");
+                                            }
+                                        } catch (JqMapperException e) {
+                                            reasons.add("field '" + field.jsonName()
+                                                    + "' has kind OPTIONAL ("
+                                                    + element.getSimpleName()
+                                                    + " cannot compile: " + e.getMessage() + ")");
+                                        }
+                                    }
+                                } else {
+                                    reasons.add("field '" + field.jsonName() + "' has kind"
+                                            + " OPTIONAL (element " + element.getSimpleName()
+                                            + " is not direct-readable)");
+                                }
+                            }
+                        } else {
+                            reasons.add("field '" + field.jsonName() + "' has kind OPTIONAL ("
+                                    + innerClass.getSimpleName() + " is not direct-readable)");
+                        }
+                    }
                 } else {
                     reasons.add("field '" + field.jsonName() + "' has nested kind "
                             + kind + " (not a direct-reader scalar)");
@@ -570,7 +720,29 @@ public final class BindingSchema {
                 : mapper.isFailOnUnknownProperties() ? UnknownPolicy.FAIL_ON_UNKNOWN
                 : UnknownPolicy.IGNORE_UNKNOWN;
         return new BindingSchema(raw, type, bridges, fields, required, known,
-                construction, unknown, reasons);
+                construction, unknown, reasons, enumWires);
+    }
+
+    /**
+     * Whether an enum type's deserialization is expressible in a colocated
+     * reader: plain (no handlers), wire-named (the table is recorded in
+     * {@code wires} for the reader to bake), or accessor-only (accessors
+     * shape serialization; deserialization stays plain constant-name
+     * lookup). Enums carrying leniency ({@code @JqEnum} normalization) or
+     * creators run user-directed logic the reader cannot express and stay
+     * on the tree path.
+     */
+    private static boolean enumDirectReadable(Class<?> enumType, JqMapper mapper,
+            java.util.Map<Class<?>, java.util.Map<String, String>> wires) {
+        java.util.Optional<TypeConverter.EnumHandlers> handlers = mapper.enumHandlers(enumType);
+        if (handlers.isEmpty()) return true;
+        TypeConverter.EnumHandlers h = handlers.get();
+        if (h.creator() != null || h.leniency() != null) return false;
+        java.util.Map<String, String> wireNames = h.wireNames();
+        if (wireNames != null && !wireNames.isEmpty()) {
+            wires.put(enumType, wireNames);
+        }
+        return true;
     }
 
     private static BindingSchema unsupported(Class<?> raw, Type type, List<String> bridges,
@@ -578,6 +750,6 @@ public final class BindingSchema {
         UnknownPolicy unknown = mapper.isFailOnUnknownProperties()
                 ? UnknownPolicy.FAIL_ON_UNKNOWN : UnknownPolicy.IGNORE_UNKNOWN;
         return new BindingSchema(raw, type, bridges, List.of(), Set.of(), Set.of(),
-                Construction.UNSUPPORTED, unknown, List.of(reason));
+                Construction.UNSUPPORTED, unknown, List.of(reason), java.util.Map.of());
     }
 }
