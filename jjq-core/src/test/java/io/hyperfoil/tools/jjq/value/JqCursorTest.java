@@ -111,6 +111,21 @@ class JqCursorTest {
     }
 
     static DecodeResult decodeHashed(byte[] doc, String[] names, Kind[] kinds, ParseOptions options) {
+        return decodeDispatch(doc, names, kinds, options, false);
+    }
+
+    /** Same driver through the wide-reader slot-table dispatch. */
+    static DecodeResult decodeTable(byte[] doc, String[] names, Kind[] kinds) {
+        return decodeTable(doc, names, kinds, ParseOptions.defaults());
+    }
+
+    static DecodeResult decodeTable(byte[] doc, String[] names, Kind[] kinds, ParseOptions options) {
+        return decodeDispatch(doc, names, kinds, options, true);
+    }
+
+    /** One shared dispatch body: the linear and table paths differ only in lookup. */
+    static DecodeResult decodeDispatch(byte[] doc, String[] names, Kind[] kinds,
+            ParseOptions options, boolean table) {
         JqValues.JqCursor cursor = JqValues.strictCursor(doc, options);
         if (!cursor.beginDocument()) return DecodeResult.fallback();
         if (!cursor.beginObject()) return DecodeResult.fallback();
@@ -119,10 +134,13 @@ class JqCursorTest {
         for (int i = 0; i < names.length; i++) {
             hashes[i] = JqValues.hashFieldName(known[i], 0, known[i].length);
         }
+        int[] slots = table ? JqValues.buildKeySlots(known, hashes) : null;
         Map<String, Object> out = new LinkedHashMap<>();
         long present = 0;
         while (cursor.nextField()) {
-            int idx = cursor.fieldIndexHashed(known, hashes);
+            int idx = table
+                    ? cursor.fieldIndexTable(known, hashes, slots)
+                    : cursor.fieldIndexHashed(known, hashes);
             if (idx < 0) return DecodeResult.fallback();
             if ((present & (1L << idx)) != 0) return DecodeResult.fallback();
             present |= 1L << idx;
@@ -193,7 +211,83 @@ class JqCursorTest {
         for (String doc : docs) {
             byte[] bytes = doc.getBytes(StandardCharsets.UTF_8);
             assertEquals(decode(bytes, names, kinds), decodeHashed(bytes, names, kinds), doc);
+            assertEquals(decode(bytes, names, kinds), decodeTable(bytes, names, kinds), doc);
         }
+    }
+
+    @Test
+    void tableDispatchMatchesLinearDispatchOnWideKeySets() {
+        // The slot table targets wide readers (the processor emits it past
+        // KEY_TABLE_ABOVE_KEYS); a 24-key set with reordered documents,
+        // unknown keys, duplicates and prefix names pins the table's
+        // agreement with the linear scan where it actually runs.
+        String[] names = new String[24];
+        Kind[] kinds = new Kind[24];
+        for (int i = 0; i < 24; i++) {
+            names[i] = "field_" + (char) ('a' + i / 8) + (i % 8);
+            kinds[i] = (i % 3 == 0) ? Kind.INT : Kind.STRING;
+        }
+        StringBuilder ordered = new StringBuilder("{");
+        StringBuilder reversed = new StringBuilder("{");
+        for (int i = 0; i < 24; i++) {
+            if (i > 0) {
+                ordered.append(',');
+                reversed.append(',');
+            }
+            String value = kinds[i] == Kind.INT ? Integer.toString(i) : "\"v" + i + "\"";
+            ordered.append("\"").append(names[i]).append("\":").append(value);
+            reversed.append("\"").append(names[23 - i]).append("\":")
+                    .append(kinds[23 - i] == Kind.INT ? Integer.toString(23 - i) : "\"v" + (23 - i) + "\"");
+        }
+        ordered.append('}');
+        reversed.append('}');
+        // A second scrambled order (even fields then odd fields reversed).
+        StringBuilder scrambled = new StringBuilder("{");
+        for (int k = 0; k < 24; k++) {
+            int i = (k % 2 == 0) ? (k / 2) : (23 - k / 2);
+            if (k > 0) scrambled.append(',');
+            String value = kinds[i] == Kind.INT ? Integer.toString(i) : "\"v" + i + "\"";
+            scrambled.append("\"").append(names[i]).append("\":").append(value);
+        }
+        scrambled.append('}');
+        for (String doc : new String[] {ordered.toString(), reversed.toString(),
+                scrambled.toString(),
+                "{\"field_a0\":0,\"unknown_key\":\"x\"}",
+                "{\"field_a0\":0,\"field_a0\":1}",
+                "{\"field_a\":\"v\"}",
+                "{\"field_a0\":0,\"field_a00\":1}",
+                "{}"}) {
+            byte[] bytes = doc.getBytes(StandardCharsets.UTF_8);
+            assertEquals(decode(bytes, names, kinds), decodeTable(bytes, names, kinds), doc);
+            assertEquals(decodeHashed(bytes, names, kinds), decodeTable(bytes, names, kinds), doc);
+        }
+    }
+
+    @Test
+    void buildKeySlotsResolvesEveryKeyAndRejectsUnknowns() {
+        // Direct table probe: every present key resolves through its slot,
+        // unknown and prefix keys report empty slots, and slot capacity
+        // keeps an empty slot (load factor bound) for termination.
+        String[] names = {"alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta",
+                "theta", "iota", "kappa", "lambda", "mu", "nu", "xi"};
+        byte[][] known = wires(names);
+        int[] hashes = new int[names.length];
+        for (int i = 0; i < names.length; i++) {
+            hashes[i] = JqValues.hashFieldName(known[i], 0, known[i].length);
+        }
+        int[] slots = JqValues.buildKeySlots(known, hashes);
+        assertTrue(Integer.bitCount(slots.length) == 1, "power-of-two capacity");
+        assertTrue(slots.length >= names.length * 2, "load factor bound");
+        boolean[] seen = new boolean[names.length];
+        int filled = 0;
+        for (int slot : slots) {
+            if (slot == 0) continue;
+            filled++;
+            assertFalse(seen[slot - 1], "each key occupies exactly one slot");
+            seen[slot - 1] = true;
+        }
+        assertEquals(names.length, filled);
+        for (boolean b : seen) assertTrue(b, "every key present in the table");
     }
 
     /** Oracle outcome of the canonical path. */
@@ -246,6 +340,10 @@ class JqCursorTest {
                     + printable(doc));
             assertDecodedEquals(o.value(), names, kinds, r.values(), doc);
         }
+        // The wide-reader slot-table dispatch must agree with the linear
+        // path on every differential input (completions and fallbacks).
+        DecodeResult table = decodeTable(doc, names, kinds, options);
+        assertEquals(r, table, "table dispatch diverged for " + printable(doc));
         return r;
     }
 

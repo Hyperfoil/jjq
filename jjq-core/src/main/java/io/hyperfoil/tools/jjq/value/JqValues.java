@@ -2243,6 +2243,35 @@ public final class JqValues {
     }
 
     /**
+     * Open-addressing lookup table for wide generated readers: the slot at
+     * {@code mix(hash) & (length-1)} holds the 1-based key index (0 means
+     * empty), built with linear probing. The cursor's table dispatch probes
+     * the same way, so a wide reader's out-of-order keys pay one mixed-hash
+     * lookup instead of a linear scan over every key hash.
+     *
+     * <p>Power-of-two capacity with a load factor of at most 0.5 keeps an
+     * empty slot always available, so probing an unknown key terminates
+     * without a count bound.</p>
+     *
+     * @param keys   the reader's wire keys (primaries first, then aliases)
+     * @param hashes the precomputed key hashes, same order
+     * @return the slot table (never empty)
+     */
+    public static int[] buildKeySlots(byte[][] keys, int[] hashes) {
+        int n = Math.min(keys.length, hashes.length);
+        int capacity = 4;
+        while (capacity < n * 2) capacity <<= 1;
+        int[] slots = new int[capacity];
+        int mask = capacity - 1;
+        for (int i = 0; i < n; i++) {
+            int slot = mix(hashes[i]) & mask;
+            while (slots[slot] != 0) slot = (slot + 1) & mask;
+            slots[slot] = i + 1;
+        }
+        return slots;
+    }
+
+    /**
      * Open a strict token cursor over an already-buffered UTF-8 document.
      *
      * @param bytes the JSON document (buffered by the caller; not retained)
@@ -2590,6 +2619,67 @@ public final class JqValues {
                 }
             }
             return -1;
+        }
+
+        /**
+         * Hashed key dispatch for WIDE readers (more keys than the
+         * processor's {@code KEY_TABLE_ABOVE_KEYS} threshold): identical to
+         * {@link #fieldIndexHashed} — same hint block, same fused scan, same
+         * fallback contract — but the match probes the reader's
+         * open-addressing slot table ({@link JqValues#buildKeySlots})
+         * instead of scanning every key hash linearly. The two methods must
+         * stay in lockstep (hint rules, scan shape, escape fallback); the
+         * cursor differential test pins their agreement.
+         */
+        public int fieldIndexTable(byte[][] known, int[] hashes, int[] slots) {
+            commaRequired = true;
+            JsonByteReader r = this.r;
+            if (r.pos >= r.end || (r.data[r.pos] & 0xFF) != '"') return -1;
+            byte[] d = r.data;
+            int e = r.end;
+            int start = r.pos + 1;
+            int hint = positionalHint;
+            if (hint >= 0 && hint < known.length) {
+                byte[] k = known[hint];
+                int len = k.length;
+                if (start + len < e && d[start + len] == '"'
+                        && keyEquals(d, start, k, len)) {
+                    r.pos = start + len + 1;
+                    positionalHint = hint + 1;
+                    return hint;
+                }
+                // Not the hinted key: the document is not in field order
+                // here — stop hinting it and take the fused scan below.
+                positionalHint = -1;
+            }
+            int h = 0x811c9dc5;
+            int p = start;
+            while (p < e) {
+                int b = d[p] & 0xFF;
+                if (b == '"') break;
+                if (b == '\\') return -1;
+                h ^= b;
+                h *= 0x01000193;
+                p++;
+            }
+            if (p >= e) return -1;
+            int len = p - start;
+            // Hash fast-reject before touching key bytes (the intern-table
+            // sizing lesson); the load factor leaves an empty slot for
+            // unknown keys, so probing terminates without a count bound.
+            int mask = slots.length - 1;
+            int slot = mix(h) & mask;
+            while (true) {
+                int idx = slots[slot];
+                if (idx == 0) return -1;
+                idx--;
+                if (hashes[idx] == h && keyEquals(d, start, known[idx], len)) {
+                    r.pos = p + 1;
+                    // No hint update here (same rule as fieldIndexHashed).
+                    return idx;
+                }
+                slot = (slot + 1) & mask;
+            }
         }
 
         /**

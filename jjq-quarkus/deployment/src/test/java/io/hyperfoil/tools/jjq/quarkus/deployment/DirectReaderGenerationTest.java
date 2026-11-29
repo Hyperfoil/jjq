@@ -328,7 +328,11 @@ class DirectReaderGenerationTest {
         String pool = new String(classes.values().iterator().next(), StandardCharsets.ISO_8859_1);
         assertTrue(pool.contains("readF0"), "wide reader should split field helpers");
         assertTrue(pool.contains("readF39"), "wide reader should split field helpers");
-        // Small readers keep the single-method shape.
+        // Wide key sets dispatch through the cursor's slot table.
+        assertTrue(pool.contains("fieldIndexTable"), "wide reader should use the table dispatch");
+        assertTrue(pool.contains("buildKeySlots"), "wide reader should build the slot table");
+        // Small readers keep the single-method shape AND the linear
+        // dispatch (emission stays byte-identical below the threshold).
         BindingSchema small = JqMapper.create().bindingSchemaFor(FlatOrder.class);
         Map<String, byte[]> smallClasses = new LinkedHashMap<>();
         JjqProcessor.generateDirectReader((name, data) -> smallClasses.put(name, data),
@@ -336,6 +340,8 @@ class DirectReaderGenerationTest {
         String smallPool = new String(smallClasses.values().iterator().next(),
                 StandardCharsets.ISO_8859_1);
         assertFalse(smallPool.contains("readF0"), "small readers must stay single-method");
+        assertFalse(smallPool.contains("fieldIndexTable"), "small readers keep the linear dispatch");
+        assertFalse(smallPool.contains("buildKeySlots"), "small readers build no slot table");
     }
 
     @Test

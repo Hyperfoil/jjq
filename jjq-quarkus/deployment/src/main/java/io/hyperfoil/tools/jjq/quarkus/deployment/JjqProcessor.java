@@ -762,7 +762,6 @@ public class JjqProcessor {
      * per field, and this keeps the hottest method an order of magnitude
      * under the 64KB method limit. Wider records keep the existing path. */
     static final int DIRECT_READER_MAX_FIELDS = 64;
-
     /**
      * Readers at or below this width keep the single-method shape
      * byte-identical; wider readers split field decoding into per-field
@@ -770,6 +769,16 @@ public class JjqProcessor {
      * budget (a 64-field single body exceeds it and never compiles).
      */
     static final int GROUPED_ABOVE_FIELDS = 32;
+
+    /**
+     * Readers with more keys than this dispatch through the cursor's
+     * open-addressing slot table instead of the linear hash scan: past
+     * roughly eight keys the average linear compares cost more than one
+     * mixed-hash lookup, and out-of-order documents pay it on every key.
+     * At or below the threshold readers keep the linear path, so their
+     * emission stays byte-identical.
+     */
+    static final int KEY_TABLE_ABOVE_KEYS = 8;
 
     private static final DotName JAX_POST = DotName.createSimple("jakarta.ws.rs.POST");
     private static final DotName JAX_PUT = DotName.createSimple("jakarta.ws.rs.PUT");
@@ -1000,6 +1009,9 @@ public class JjqProcessor {
         for (int j = 0; j < aliasField.size(); j++) {
             keyToField[fields.size() + j] = aliasField.get(j);
         }
+        // Wide key sets dispatch through the cursor's slot table (the
+        // linear scan's average compares outgrow one mixed-hash lookup).
+        boolean keyTable = keyList.size() > KEY_TABLE_ABOVE_KEYS;
         // Nested eligible RECORD values delegate to a colocated reader
         // instance (stateless and thread-safe), constructed once with this
         // reader. The helper type is the record class whose reader a field
@@ -1026,8 +1038,11 @@ public class JjqProcessor {
         MethodDesc mBeginDoc = MethodDesc.of(JqValues.JqCursor.class, "beginDocument", boolean.class);
         MethodDesc mBeginObj = MethodDesc.of(JqValues.JqCursor.class, "beginObject", boolean.class);
         MethodDesc mNext = MethodDesc.of(JqValues.JqCursor.class, "nextField", boolean.class);
-        MethodDesc mIndex = MethodDesc.of(JqValues.JqCursor.class, "fieldIndexHashed", int.class,
-                byte[][].class, int[].class);
+        MethodDesc mIndex = keyTable
+                ? MethodDesc.of(JqValues.JqCursor.class, "fieldIndexTable", int.class,
+                        byte[][].class, int[].class, int[].class)
+                : MethodDesc.of(JqValues.JqCursor.class, "fieldIndexHashed", int.class,
+                        byte[][].class, int[].class);
         MethodDesc mColon = MethodDesc.of(JqValues.JqCursor.class, "expectColon", boolean.class);
         MethodDesc mPeek = MethodDesc.of(JqValues.JqCursor.class, "peekValue",
                 JqValues.JqCursor.ValueKind.class);
@@ -1056,6 +1071,10 @@ public class JjqProcessor {
             // Prefilter hashes, computed at build time with the same
             // function the cursor inlines while scanning (pinned by test).
             FieldDesc hashesDesc = cc.field("keyHashes", fc -> fc.setType(int[].class));
+            // Present only for wide key sets: the open-addressing slot
+            // table the cursor's table dispatch probes.
+            FieldDesc keySlotsDesc = keyTable
+                    ? cc.field("keySlots", fc -> fc.setType(int[].class)) : null;
             // Present only when aliases exist: key slot to field index.
             FieldDesc keyToFieldDesc = hasAliases
                     ? cc.field("keyToField", fc -> fc.setType(int[].class)) : null;
@@ -1145,6 +1164,13 @@ public class JjqProcessor {
                     bc.set(mc.this_().field(keyToFieldDesc),
                             bc.newArray(ClassDesc.ofDescriptor("I"), mapExprs));
                 }
+                if (keyTable) {
+                    bc.set(mc.this_().field(keySlotsDesc), bc.invokeStatic(
+                            MethodDesc.of(JqValues.class, "buildKeySlots",
+                                    int[].class, byte[][].class, int[].class),
+                            List.of(mc.this_().field(keysDesc),
+                                    mc.this_().field(hashesDesc))));
+                }
                 for (Map.Entry<BindingSchema.Field, FieldDesc> nested : nestedReaderFields.entrySet()) {
                     bc.set(mc.this_().field(nested.getValue()), bc.new_(ConstructorDesc.of(
                             ClassDesc.of(nestedReaderNames.get(nested.getKey())))));
@@ -1218,9 +1244,14 @@ public class JjqProcessor {
                 // used to carry one boolean local per field).
                 LocalVar seenBits = bc.localVar("seenBits", 0L);
                 bc.while_(cond -> cond.yield(cond.invokeVirtual(mNext, cursor)), body -> {
-                    LocalVar key = body.localVar("k", body.invokeVirtual(mIndex, cursor,
-                            body.get(self.field(keysDesc)),
-                            body.get(self.field(hashesDesc))));
+                    LocalVar key = body.localVar("k", keyTable
+                            ? body.invokeVirtual(mIndex, cursor,
+                                    body.get(self.field(keysDesc)),
+                                    body.get(self.field(hashesDesc)),
+                                    body.get(self.field(keySlotsDesc)))
+                            : body.invokeVirtual(mIndex, cursor,
+                                    body.get(self.field(keysDesc)),
+                                    body.get(self.field(hashesDesc))));
                     body.if_(body.lt(key, 0), t -> t.throw_(t.getStaticField(FALLBACK_INSTANCE)));
                     // Aliased readers map the matched key slot to its
                     // field; the duplicate check and dispatch switch on the

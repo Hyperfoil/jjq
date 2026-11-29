@@ -130,4 +130,32 @@ class DirectReaderAliasTest {
         assertFalse(outcome.fellBack(), "colliding alias should decode directly");
         assertEquals(new Colliding("x", null), outcome.value());
     }
+
+    /** Wide aliased fixture: the slot table and keyToField compose. */
+    @JqMapped
+    record WideAliased(@JqAlias("full_name") String name, int age, long score, boolean active,
+                       Integer optAge, String note, String tag, String label, String kind,
+                       String group, @JqAlias("yrs") int years) {}
+
+    @Test
+    void wideAliasedReadersDecodeThroughTheSlotTable() throws Throwable {
+        // 11 fields + 2 aliases = 13 key slots: past the table threshold,
+        // so aliases resolve through the open-addressing table and the
+        // keyToField mapping together, in reordered documents too.
+        DirectReader<?> reader = DirectReaderGenerationTest.loadReader(WideAliased.class);
+        assertEquals(new WideAliased("ann", 3, 100L, true, 7, "n", "t", "l", "k", "g", 41),
+                readDirect(reader, "{\"name\":\"ann\",\"age\":3,\"score\":100,\"active\":true,"
+                        + "\"optAge\":7,\"note\":\"n\",\"tag\":\"t\",\"label\":\"l\","
+                        + "\"kind\":\"k\",\"group\":\"g\",\"years\":41}"));
+        // Alias-spelled, reordered.
+        assertEquals(new WideAliased("ann", 3, 100L, true, null, "n", "t", "l", "k", "g", 41),
+                readDirect(reader, "{\"yrs\":41,\"tag\":\"t\",\"full_name\":\"ann\",\"age\":3,"
+                        + "\"score\":100,\"active\":true,\"note\":\"n\",\"label\":\"l\","
+                        + "\"kind\":\"k\",\"group\":\"g\"}"));
+        // Unknown key falls back through the table's empty slot.
+        Outcome unknown = drive(reader, "{\"name\":\"ann\",\"zz\":1}");
+        assertTrue(unknown.fellBack());
+        assertEquals(new WideAliased("ann", 0, 0L, false, null, null, null, null, null, null, 0),
+                unknown.value());
+    }
 }
