@@ -104,6 +104,10 @@ public class JqMapperBenchmark {
     private BenchmarkRecords.GenOrderRecord genOrderRecord;
     private BenchmarkRecords.GenCollectionsRecord genCollectionsRecord;
     private CollectionsRecord collectionsRecord;
+    private BenchmarkRecords.GenEnumsRecord genEnumsRecord;
+    private BenchmarkRecords.EnumsRecord enumsRecord;
+    private BenchmarkRecords.GenDrawing genDrawing;
+    private BenchmarkRecords.Drawing drawing;
     private String collectionsJson;
     private byte[] collectionsJsonBytes;
 
@@ -214,6 +218,22 @@ public class JqMapperBenchmark {
                 java.util.List.of(1732627200000123L, 42L),
                 java.util.Map.of("a", 1732627200000123L, "b", 42L),
                 java.util.Optional.of("ann"));
+        genEnumsRecord = new BenchmarkRecords.GenEnumsRecord("ann",
+                BenchmarkRecords.GenColor.RED,
+                BenchmarkRecords.GenTier.PRO,
+                List.of(BenchmarkRecords.GenColor.RED, BenchmarkRecords.GenColor.GREEN),
+                List.of(BenchmarkRecords.GenTier.BASIC, BenchmarkRecords.GenTier.PRO));
+        enumsRecord = new BenchmarkRecords.EnumsRecord("ann",
+                BenchmarkRecords.GenColor.RED,
+                BenchmarkRecords.GenTier.PRO,
+                List.of(BenchmarkRecords.GenColor.RED, BenchmarkRecords.GenColor.GREEN),
+                List.of(BenchmarkRecords.GenTier.BASIC, BenchmarkRecords.GenTier.PRO));
+        genDrawing = new BenchmarkRecords.GenDrawing("sketch", List.of(
+                new BenchmarkRecords.GenCircle(1.5, "c"),
+                new BenchmarkRecords.GenSquare(2.0, "s")));
+        drawing = new BenchmarkRecords.Drawing("sketch", List.of(
+                new BenchmarkRecords.Circle(1.5, "c"),
+                new BenchmarkRecords.Square(2.0, "s")));
         collectionsRecord = new CollectionsRecord(
                 List.of("alpha", "beta", "gamma"),
                 java.util.List.of(1732627200000123L, 42L),
@@ -313,7 +333,9 @@ public class JqMapperBenchmark {
                 BenchmarkRecords.OrderRecord.class, BenchmarkRecords.SimplePojo.class,
                 BenchmarkRecords.PojoPerson.class, BenchmarkRecords.PojoAddress.class,
                 BenchmarkRecords.GenIdsRecord.class, BenchmarkRecords.GenGenericRecord.class,
-                BenchmarkRecords.GenOrderRecord.class, BenchmarkRecords.GenCollectionsRecord.class}) {
+                BenchmarkRecords.GenOrderRecord.class, BenchmarkRecords.GenCollectionsRecord.class,
+                BenchmarkRecords.GenEnumsRecord.class, BenchmarkRecords.GenDrawing.class,
+                BenchmarkRecords.GenCircle.class, BenchmarkRecords.GenSquare.class}) {
             String generatedName = c.getName().replace('$', '_') + "_JqMapping";
             try {
                 Class.forName(generatedName, true, c.getClassLoader());
@@ -513,6 +535,40 @@ public class JqMapperBenchmark {
     @Benchmark
     public String ser_collections_jjq() {
         return jqMapper.toJson(collectionsRecord);
+    }
+
+    /** Generated: baked enum wire names (plain + @JqName, fields + elements). */
+    @Benchmark
+    public String ser_enums_jjq_generated() {
+        return jqMapper.toJson(genEnumsRecord);
+    }
+
+    @Benchmark
+    public byte[] ser_enums_jjq_generated_bytes() {
+        return jqMapper.toJsonBytes(genEnumsRecord);
+    }
+
+    /** Reflection control for the enum shape (runtime wire resolution). */
+    @Benchmark
+    public String ser_enums_jjq() {
+        return jqMapper.toJson(enumsRecord);
+    }
+
+    /** Generated: polymorphic members streamed with the discriminator last. */
+    @Benchmark
+    public String ser_poly_jjq_generated() {
+        return jqMapper.toJson(genDrawing);
+    }
+
+    @Benchmark
+    public byte[] ser_poly_jjq_generated_bytes() {
+        return jqMapper.toJsonBytes(genDrawing);
+    }
+
+    /** Reflection control for the poly shape (tree injection). */
+    @Benchmark
+    public String ser_poly_jjq() {
+        return jqMapper.toJson(drawing);
     }
 
     /** Deser control (wave 2 changes serialization only). */

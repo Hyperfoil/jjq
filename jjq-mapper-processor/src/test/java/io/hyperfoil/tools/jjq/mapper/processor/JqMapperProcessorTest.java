@@ -4353,7 +4353,7 @@ class JqMapperProcessorTest {
     //  Helpers
     // ========================================================================
 
-    private Class<?> compileAndLoad(String className, String source) throws Exception {
+    Class<?> compileAndLoad(String className, String source) throws Exception {
         Path outDir = Files.createTempDirectory("jjq-proc-test");
         boolean success = compileSource(className, source, outDir);
         assertTrue(success, "Compilation failed");
@@ -4367,7 +4367,7 @@ class JqMapperProcessorTest {
     }
 
     /** Compile several sources in one round (so nested types see each other) and return a loader. */
-    private URLClassLoader compileSources(String[] classNames, String[] sources) throws Exception {
+    URLClassLoader compileSources(String[] classNames, String[] sources) throws Exception {
         Path outDir = Files.createTempDirectory("jjq-proc-test");
         JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
         if (compiler == null) {

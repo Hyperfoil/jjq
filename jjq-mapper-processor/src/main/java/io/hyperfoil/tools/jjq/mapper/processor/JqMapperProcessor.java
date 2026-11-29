@@ -326,7 +326,8 @@ public class JqMapperProcessor extends AbstractProcessor {
         if (!validateOrderSpec(recordType, components, ComponentInfo::jsonName, recordOrder)) return null;
         String source = MappingCodeGenerator.generate(
                 packageName, recordSourceName, recordQualifiedName, mappingClassName, components,
-                recordAnyInfo, recordCreator, recordRequired, recordOrder, this::isMappedTypeName);
+                recordAnyInfo, recordCreator, recordRequired, recordOrder, this::isMappedTypeName,
+                this::resolveEnumWires);
 
         // Write the generated source file
         try {
@@ -553,7 +554,8 @@ public class JqMapperProcessor extends AbstractProcessor {
         if (!validateOrderSpec(classType, properties, PropertyInfo::jsonName, pojoOrder)) return null;
         String source = MappingCodeGenerator.generateForClass(
                 packageName, classSourceName, classQualifiedName, mappingClassName, properties,
-                pojoAnyInfo, pojoCreator, pojoBuilder, pojoRequired, pojoOrder, this::isMappedTypeName);
+                pojoAnyInfo, pojoCreator, pojoBuilder, pojoRequired, pojoOrder, this::isMappedTypeName,
+                this::resolveEnumWires);
 
         try {
             JavaFileObject file = processingEnv.getFiler().createSourceFile(qualifiedMappingName, classType);
@@ -2160,5 +2162,55 @@ public class JqMapperProcessor extends AbstractProcessor {
         javax.lang.model.element.TypeElement element =
                 processingEnv.getElementUtils().getTypeElement(typeName);
         return element != null && element.getAnnotation(JqMapped.class) != null;
+    }
+
+    /**
+     * Wire table for a statically-plain enum type, or null: rows of
+     * {@code [constant name, wire name]} in declaration order, where the
+     * wire name is the constant's {@code @JqName} value or its own name.
+     * Feeds the generated serializers' baked wire emission.
+     *
+     * <p>Statically plain means neither the enum type nor any constant
+     * carries an annotation outside {@code @JqName} and {@code java.lang}
+     * markers: bridge hooks ({@code @JsonValue} accessors,
+     * {@code @JsonProperty} renames, compiled bindings) resolve wire forms
+     * through the runtime mapper, and the bake must never diverge from
+     * them. The runtime chain for annotation-free enums is exactly
+     * wire-name-else-constant-name, which the bake reproduces.</p>
+     */
+    private java.util.List<String[]> resolveEnumWires(String typeName) {
+        if (typeName == null || typeName.indexOf('<') >= 0 || typeName.endsWith("[]")) return null;
+        javax.lang.model.element.TypeElement element =
+                processingEnv.getElementUtils().getTypeElement(typeName);
+        if (element == null
+                || element.getKind() != javax.lang.model.element.ElementKind.ENUM) return null;
+        if (!annotationsStaticallyPlain(element)) return null;
+        // Method-level hooks matter as much as constant ones: @JsonValue
+        // accessors and @JsonCreator factories live on methods, and the
+        // runtime resolves them through the mapper — any non-plain
+        // annotation anywhere in the enum keeps it on the runtime path.
+        for (javax.lang.model.element.Element enclosed : element.getEnclosedElements()) {
+            if (!annotationsStaticallyPlain(enclosed)) return null;
+        }
+        java.util.List<String[]> rows = new java.util.ArrayList<>();
+        for (javax.lang.model.element.Element enclosed : element.getEnclosedElements()) {
+            if (enclosed.getKind() != javax.lang.model.element.ElementKind.ENUM_CONSTANT) continue;
+            String constant = enclosed.getSimpleName().toString();
+            JqName wire = enclosed.getAnnotation(JqName.class);
+            String wireName = wire != null && !wire.value().isEmpty() ? wire.value() : constant;
+            rows.add(new String[] {constant, wireName});
+        }
+        return rows.isEmpty() ? null : rows;
+    }
+
+    /** No annotation outside {@code @JqName} and {@code java.lang} markers. */
+    private static boolean annotationsStaticallyPlain(javax.lang.model.element.Element element) {
+        for (javax.lang.model.element.AnnotationMirror mirror : element.getAnnotationMirrors()) {
+            String fqn = mirror.getAnnotationType().asElement().toString();
+            if (fqn.equals("io.hyperfoil.tools.jjq.mapper.JqName")) continue;
+            if (fqn.startsWith("java.lang.")) continue;
+            return false;
+        }
+        return true;
     }
 }

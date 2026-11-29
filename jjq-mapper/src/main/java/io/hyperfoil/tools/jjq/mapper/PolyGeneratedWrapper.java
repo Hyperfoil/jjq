@@ -2,13 +2,20 @@ package io.hyperfoil.tools.jjq.mapper;
 
 import io.hyperfoil.tools.jjq.value.BytOutput;
 import io.hyperfoil.tools.jjq.value.JqValue;
+import io.hyperfoil.tools.jjq.value.JqValues;
 
 /**
  * Wraps a {@link GeneratedMapping} for a polymorphic family member so
  * serialization injects the discriminator. Deserialization needs no
  * interception (the base {@link PolyMapping} delegates to the raw
- * mapping); the direct-to-JSON fast paths fall back to the injected
- * tree, keeping one correct output shape.
+ * mapping).
+ *
+ * <p>Serialization streams when the delegate provides the brace-less body
+ * seam: fields first, then the discriminator — exactly the tree path's
+ * append-last injection order, so the streamed output is byte-identical
+ * to the injected tree. Mappings without the seam (any-getter extras,
+ * legacy pre-seam classes) keep the injected tree, preserving one correct
+ * output shape everywhere.</p>
  *
  * @param <T> the member type
  */
@@ -16,10 +23,25 @@ final class PolyGeneratedWrapper<T> extends GeneratedMapping<T> {
 
     private final GeneratedMapping<T> delegate;
     private final PolySerInfo info;
+    /** Precomputed {@code "type":"a"} pair (both parts JSON-escaped). */
+    private final String discrimPair;
+    /** UTF-8 form of {@link #discrimPair}. */
+    private final byte[] discrimPairBytes;
 
     PolyGeneratedWrapper(GeneratedMapping<T> delegate, PolySerInfo info) {
         this.delegate = delegate;
         this.info = info;
+        StringBuilder sb = new StringBuilder(
+                info.discriminator().length() + info.wireValue().length() + 4);
+        JqValues.appendJsonString(sb, info.discriminator());
+        sb.append(':');
+        JqValues.appendJsonString(sb, info.wireValue());
+        this.discrimPair = sb.toString();
+        BytOutput out = new BytOutput(discrimPair.length() + 4);
+        JqValues.appendJsonString(out, info.discriminator());
+        out.writeByte(':');
+        JqValues.appendJsonString(out, info.wireValue());
+        this.discrimPairBytes = out.toByteArray();
     }
 
     @Override
@@ -39,11 +61,25 @@ final class PolyGeneratedWrapper<T> extends GeneratedMapping<T> {
 
     @Override
     public void appendJson(T instance, StringBuilder sb, JqMapper mapper) {
-        toJqValue(instance, mapper).appendTo(sb);
+        if (delegate.supportsAppendJsonBody()) {
+            sb.append('{');
+            if (delegate.appendJsonBody(instance, sb, mapper)) sb.append(',');
+            sb.append(discrimPair);
+            sb.append('}');
+        } else {
+            toJqValue(instance, mapper).appendTo(sb);
+        }
     }
 
     @Override
     public void appendJsonBytes(T instance, BytOutput out, JqMapper mapper) {
-        toJqValue(instance, mapper).appendToBytes(out);
+        if (delegate.supportsAppendJsonBody()) {
+            out.writeByte('{');
+            if (delegate.appendJsonBytesBody(instance, out, mapper)) out.writeByte(',');
+            out.writeBytes(discrimPairBytes);
+            out.writeByte('}');
+        } else {
+            toJqValue(instance, mapper).appendToBytes(out);
+        }
     }
 }

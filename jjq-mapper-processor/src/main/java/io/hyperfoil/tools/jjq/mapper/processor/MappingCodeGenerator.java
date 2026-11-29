@@ -17,8 +17,10 @@ final class MappingCodeGenerator {
                            String mappingClassName, List<JqMapperProcessor.ComponentInfo> components,
                            JqMapperProcessor.AnyInfo anyInfo, JqMapperProcessor.CreatorInfo creator,
                            List<String> required, io.hyperfoil.tools.jjq.mapper.JqOrder.Spec order,
-                           java.util.function.Predicate<String> mappedTypeNames) {
+                           java.util.function.Predicate<String> mappedTypeNames,
+                           java.util.function.Function<String, java.util.List<String[]>> enumWireResolver) {
         var sb = new StringBuilder(1024);
+        EnumWires wires = new EnumWires(enumWireResolver);
 
         // Deserialization source: creator params when a property creator is
         // present (direct lookups by wire name), else the components.
@@ -216,10 +218,10 @@ final class MappingCodeGenerator {
                 firstKey = false;
             }
         }
-        generateToJqValue(sb, recordSimpleName, components, anyInfo);
+        generateToJqValue(sb, recordSimpleName, components, anyInfo, wires);
 
         // appendJson method — direct-to-JSON, bypasses JqValue tree
-        generateAppendJson(sb, recordSimpleName, components, anyInfo, mappedTypeNames);
+        generateAppendJson(sb, recordSimpleName, components, anyInfo, mappedTypeNames, wires);
         boolean buffered = !anyInfo.hasGetter() && components.stream()
                 .filter(c -> !c.ignored() && !c.skipSerialize())
                 .allMatch(c -> c.converterClass() == null && c.adapter() == null && !c.stringShape()
@@ -227,11 +229,17 @@ final class MappingCodeGenerator {
                                 || isDirectBufferedType(c.typeName(), c.nestedMapped(), mappedTypeNames)));
         if (buffered) {
             emitBufferedWriterOptIn(sb);
-            generateAppendJson(sb, recordSimpleName, components, anyInfo, "CharOutput", mappedTypeNames);
+            generateAppendJson(sb, recordSimpleName, components, anyInfo, "CharOutput", mappedTypeNames, wires);
         }
 
         // appendJsonBytes method — direct-to-bytes, bypasses JqValue tree
-        generateAppendJsonBytes(sb, recordSimpleName, components, anyInfo, mappedTypeNames);
+        generateAppendJsonBytes(sb, recordSimpleName, components, anyInfo, mappedTypeNames, wires);
+
+        // Body seams for the polymorphic wrapper: brace-less field emission
+        // with separator tracking (the wrapper appends the discriminator
+        // last, matching the tree path's injection order).
+        generateAppendJsonBody(sb, recordSimpleName, components, anyInfo, mappedTypeNames, wires);
+        generateAppendJsonBytesBody(sb, recordSimpleName, components, anyInfo, mappedTypeNames, wires);
 
         // type() method
         sb.append("    @Override\n");
@@ -264,6 +272,7 @@ final class MappingCodeGenerator {
             sb.append("    }\n");
         }
 
+        wires.emitHelpers(sb);
         sb.append("}\n");
         return sb.toString();
     }
@@ -804,7 +813,7 @@ final class MappingCodeGenerator {
 
     private static void generateToJqValue(StringBuilder sb, String recordSimpleName,
                                             List<JqMapperProcessor.ComponentInfo> components,
-                                            JqMapperProcessor.AnyInfo anyInfo) {
+                                            JqMapperProcessor.AnyInfo anyInfo, EnumWires wires) {
         int activeCount = (int) components.stream().filter(c -> !c.ignored()).count();
         boolean hasInclusion = components.stream()
                 .anyMatch(c -> !c.ignored() && !"ALWAYS".equals(c.inclusion()));
@@ -818,7 +827,7 @@ final class MappingCodeGenerator {
             for (var comp : components) {
                 if (comp.ignored() || comp.skipSerialize()) continue;
                 sb.append("            .putUnchecked(\"").append(escapeJava(comp.jsonName())).append("\", ");
-                generateSerializationValue(sb, comp, "instance." + comp.name() + "()");
+                generateSerializationValue(sb, comp, "instance." + comp.name() + "()", wires);
                 sb.append(")\n");
             }
             sb.append("            .build();\n");
@@ -828,7 +837,7 @@ final class MappingCodeGenerator {
             for (var comp : components) {
                 if (comp.ignored() || comp.skipSerialize()) continue;
                 sb.append("            .putUnchecked(\"").append(escapeJava(comp.jsonName())).append("\", ");
-                generateSerializationValue(sb, comp, "instance." + comp.name() + "()");
+                generateSerializationValue(sb, comp, "instance." + comp.name() + "()", wires);
                 sb.append(")\n");
             }
             sb.append("            ;\n");
@@ -842,10 +851,10 @@ final class MappingCodeGenerator {
                 String accessor = "instance." + comp.name() + "()";
                 if ("ALWAYS".equals(comp.inclusion())) {
                     sb.append("        _b.putUnchecked(\"").append(escapeJava(comp.jsonName())).append("\", ");
-                    generateSerializationValue(sb, comp, "instance." + comp.name() + "()");
+                    generateSerializationValue(sb, comp, "instance." + comp.name() + "()", wires);
                     sb.append(");\n");
                 } else {
-                    generateInclusionCheck(sb, comp, accessor);
+                    generateInclusionCheck(sb, comp, accessor, wires);
                 }
             }
             if (anyInfo.hasGetter()) {
@@ -858,19 +867,20 @@ final class MappingCodeGenerator {
     }
 
     /** Generate an inclusion-conditional put for a record component. */
-    private static void generateInclusionCheck(StringBuilder sb, JqMapperProcessor.ComponentInfo comp, String accessor) {
+    private static void generateInclusionCheck(StringBuilder sb, JqMapperProcessor.ComponentInfo comp,
+            String accessor, EnumWires wires) {
         String local = "_f_" + comp.name();
         sb.append("        var ").append(local).append(" = ").append(accessor).append(";\n");
         String condition = inclusionCondition(comp.inclusion(), local, comp.typeName());
         if (!"true".equals(condition)) sb.append("        if (").append(condition).append(") ");
         sb.append("_b.putUnchecked(\"").append(escapeJava(comp.jsonName())).append("\", ");
-        generateSerializationValue(sb, comp, local);
+        generateSerializationValue(sb, comp, local, wires);
         sb.append(");\n");
     }
 
     @SuppressWarnings("rawtypes")
     private static void generateSerializationValue(StringBuilder sb, JqMapperProcessor.ComponentInfo comp,
-                                                       String readExpr) {
+                                                       String readExpr, EnumWires wires) {
         String accessor = readExpr;
 
         // Custom converter takes priority
@@ -947,8 +957,11 @@ final class MappingCodeGenerator {
                     || typeName.equals("JqValue")
                     || typeName.startsWith("io.hyperfoil.tools.jjq.value.Jq")) {
                     sb.append(accessor);
+                } else if (wires.base(comp.typeName()) != null) {
+                    // Statically-plain enum — shared wire constants, no dispatch.
+                    sb.append(wires.base(comp.typeName())).append("J(").append(accessor).append(")");
                 } else {
-                    // Records, Lists, Maps, Optionals, Enums — delegate to mapper's TypeConverter
+                    // Records, Lists, Maps, Optionals, handled enums — delegate to mapper's TypeConverter
                     sb.append("io.hyperfoil.tools.jjq.mapper.TypeConverter.toJqValue(")
                       .append(accessor).append(", mapper)");
                 }
@@ -1094,26 +1107,26 @@ final class MappingCodeGenerator {
      * container's own, and keys stringify exactly as the tree path does.
      */
     private static void appendContainerValue(StringBuilder sb, String typeName, String accessor,
-            java.util.function.Predicate<String> mappedTypeNames) {
+            java.util.function.Predicate<String> mappedTypeNames, EnumWires wires) {
         String values = "io.hyperfoil.tools.jjq.value.JqValues";
         sb.append("        {\n");
         sb.append("            var _c = ").append(accessor).append(";\n");
         if (typeName.startsWith("java.util.Optional<")) {
             sb.append("            if (_c == null || !_c.isPresent()) _sb.append(\"null\");\n");
             sb.append("            else {\n");
-            appendElementValue(sb, extractGenericArg(typeName), "_c.get()", mappedTypeNames, 16);
+            appendElementValue(sb, extractGenericArg(typeName), "_c.get()", mappedTypeNames, 16, wires);
             sb.append("            }\n");
         } else if (typeName.startsWith("java.util.Map<")) {
             sb.append("            if (_c == null) _sb.append(\"null\");\n");
             sb.append("            else {\n");
             sb.append("                _sb.append('{');\n");
-            sb.append("                boolean _sep = false;\n");
+            sb.append("                boolean _csep = false;\n");
             sb.append("                for (var _e : _c.entrySet()) {\n");
-            sb.append("                    if (_sep) _sb.append(',');\n");
-            sb.append("                    _sep = true;\n");
+            sb.append("                    if (_csep) _sb.append(',');\n");
+            sb.append("                    _csep = true;\n");
             sb.append("                    ").append(values).append(".appendJsonString(_sb, String.valueOf(_e.getKey()));\n");
             sb.append("                    _sb.append(':');\n");
-            appendElementValue(sb, extractMapValueType(typeName), "_e.getValue()", mappedTypeNames, 20);
+            appendElementValue(sb, extractMapValueType(typeName), "_e.getValue()", mappedTypeNames, 20, wires);
             sb.append("                }\n");
             sb.append("                _sb.append('}');\n");
             sb.append("            }\n");
@@ -1121,11 +1134,11 @@ final class MappingCodeGenerator {
             sb.append("            if (_c == null) _sb.append(\"null\");\n");
             sb.append("            else {\n");
             sb.append("                _sb.append('[');\n");
-            sb.append("                boolean _sep = false;\n");
+            sb.append("                boolean _csep = false;\n");
             sb.append("                for (var _e : _c) {\n");
-            sb.append("                    if (_sep) _sb.append(',');\n");
-            sb.append("                    _sep = true;\n");
-            appendElementValue(sb, extractGenericArg(typeName), "_e", mappedTypeNames, 20);
+            sb.append("                    if (_csep) _sb.append(',');\n");
+            sb.append("                    _csep = true;\n");
+            appendElementValue(sb, extractGenericArg(typeName), "_e", mappedTypeNames, 20, wires);
             sb.append("                }\n");
             sb.append("                _sb.append(']');\n");
             sb.append("            }\n");
@@ -1139,7 +1152,7 @@ final class MappingCodeGenerator {
      * encodable elements, so the tree fallback line never appears there.
      */
     private static void appendElementValue(StringBuilder sb, String elementType, String expr,
-            java.util.function.Predicate<String> mappedTypeNames, int indent) {
+            java.util.function.Predicate<String> mappedTypeNames, int indent, EnumWires wires) {
         String values = "io.hyperfoil.tools.jjq.value.JqValues";
         String line;
         switch (elementType) {
@@ -1164,11 +1177,14 @@ final class MappingCodeGenerator {
                         || elementType.equals("java.net.URL") || elementType.startsWith("java.time."))
                         && !elementType.contains("<")) {
                     line = values + ".appendJsonString(_sb, " + expr + " == null ? null : " + expr + ".toString());";
+                } else if (wires.base(elementType) != null) {
+                    // Statically-plain enum element — baked wire switch.
+                    line = wires.base(elementType) + "(_sb, " + expr + ");";
                 } else if (!elementType.contains("<") && !elementType.endsWith("[]")
                         && mappedTypeNames.test(elementType)) {
                     line = "mapper.appendJson(" + expr + ", _sb);";
                 } else {
-                    // Enums, unmapped POJOs, nested generics — per-element tree
+                    // Handled enums, unmapped POJOs, nested generics — per-element tree
                     line = "io.hyperfoil.tools.jjq.mapper.TypeConverter.toJqValue(" + expr + ", mapper).appendTo(_sb);";
                 }
             }
@@ -1181,26 +1197,26 @@ final class MappingCodeGenerator {
      * shape and parity as {@link #appendContainerValue}.
      */
     private static void appendContainerBytesValue(StringBuilder sb, String typeName, String accessor,
-            java.util.function.Predicate<String> mappedTypeNames) {
+            java.util.function.Predicate<String> mappedTypeNames, EnumWires wires) {
         String values = "io.hyperfoil.tools.jjq.value.JqValues";
         sb.append("        {\n");
         sb.append("            var _c = ").append(accessor).append(";\n");
         if (typeName.startsWith("java.util.Optional<")) {
             sb.append("            if (_c == null || !_c.isPresent()) _out.writeNull();\n");
             sb.append("            else {\n");
-            appendElementBytesValue(sb, extractGenericArg(typeName), "_c.get()", mappedTypeNames, 16);
+            appendElementBytesValue(sb, extractGenericArg(typeName), "_c.get()", mappedTypeNames, 16, wires);
             sb.append("            }\n");
         } else if (typeName.startsWith("java.util.Map<")) {
             sb.append("            if (_c == null) _out.writeNull();\n");
             sb.append("            else {\n");
             sb.append("                _out.writeByte('{');\n");
-            sb.append("                boolean _sep = false;\n");
+            sb.append("                boolean _csep = false;\n");
             sb.append("                for (var _e : _c.entrySet()) {\n");
-            sb.append("                    if (_sep) _out.writeByte(',');\n");
-            sb.append("                    _sep = true;\n");
+            sb.append("                    if (_csep) _out.writeByte(',');\n");
+            sb.append("                    _csep = true;\n");
             sb.append("                    ").append(values).append(".appendJsonString(_out, String.valueOf(_e.getKey()));\n");
             sb.append("                    _out.writeByte(':');\n");
-            appendElementBytesValue(sb, extractMapValueType(typeName), "_e.getValue()", mappedTypeNames, 20);
+            appendElementBytesValue(sb, extractMapValueType(typeName), "_e.getValue()", mappedTypeNames, 20, wires);
             sb.append("                }\n");
             sb.append("                _out.writeByte('}');\n");
             sb.append("            }\n");
@@ -1208,11 +1224,11 @@ final class MappingCodeGenerator {
             sb.append("            if (_c == null) _out.writeNull();\n");
             sb.append("            else {\n");
             sb.append("                _out.writeByte('[');\n");
-            sb.append("                boolean _sep = false;\n");
+            sb.append("                boolean _csep = false;\n");
             sb.append("                for (var _e : _c) {\n");
-            sb.append("                    if (_sep) _out.writeByte(',');\n");
-            sb.append("                    _sep = true;\n");
-            appendElementBytesValue(sb, extractGenericArg(typeName), "_e", mappedTypeNames, 20);
+            sb.append("                    if (_csep) _out.writeByte(',');\n");
+            sb.append("                    _csep = true;\n");
+            appendElementBytesValue(sb, extractGenericArg(typeName), "_e", mappedTypeNames, 20, wires);
             sb.append("                }\n");
             sb.append("                _out.writeByte(']');\n");
             sb.append("            }\n");
@@ -1222,7 +1238,7 @@ final class MappingCodeGenerator {
 
     /** Emit one element statement for the BytOutput container loops. */
     private static void appendElementBytesValue(StringBuilder sb, String elementType, String expr,
-            java.util.function.Predicate<String> mappedTypeNames, int indent) {
+            java.util.function.Predicate<String> mappedTypeNames, int indent, EnumWires wires) {
         String values = "io.hyperfoil.tools.jjq.value.JqValues";
         String line;
         switch (elementType) {
@@ -1247,6 +1263,9 @@ final class MappingCodeGenerator {
                         || elementType.equals("java.net.URL") || elementType.startsWith("java.time."))
                         && !elementType.contains("<")) {
                     line = values + ".appendJsonString(_out, " + expr + " == null ? null : " + expr + ".toString());";
+                } else if (wires.base(elementType) != null) {
+                    // Statically-plain enum element — baked wire switch.
+                    line = wires.base(elementType) + "B(_out, " + expr + ");";
                 } else if (!elementType.contains("<") && !elementType.endsWith("[]")
                         && mappedTypeNames.test(elementType)) {
                     line = "mapper.appendJsonBytes(" + expr + ", _out);";
@@ -1261,14 +1280,14 @@ final class MappingCodeGenerator {
     private static void generateAppendJson(StringBuilder sb, String recordSimpleName,
                                              List<JqMapperProcessor.ComponentInfo> components,
                                              JqMapperProcessor.AnyInfo anyInfo,
-                                             java.util.function.Predicate<String> mappedTypeNames) {
-        generateAppendJson(sb, recordSimpleName, components, anyInfo, "StringBuilder", mappedTypeNames);
+                                             java.util.function.Predicate<String> mappedTypeNames, EnumWires wires) {
+        generateAppendJson(sb, recordSimpleName, components, anyInfo, "StringBuilder", mappedTypeNames, wires);
     }
 
     private static void generateAppendJson(StringBuilder sb, String recordSimpleName,
                                              List<JqMapperProcessor.ComponentInfo> components,
                                              JqMapperProcessor.AnyInfo anyInfo, String outputType,
-                                             java.util.function.Predicate<String> mappedTypeNames) {
+                                             java.util.function.Predicate<String> mappedTypeNames, EnumWires wires) {
         boolean hasInclusion = components.stream()
                 .anyMatch(c -> !c.ignored() && !"ALWAYS".equals(c.inclusion()));
         // Fused keys apply when the constants exist (see generate): no
@@ -1294,7 +1313,7 @@ final class MappingCodeGenerator {
             for (var comp : components) {
                 if (comp.ignored() || comp.skipSerialize()) continue;
                 if (!first && !fuse) sb.append("        _sb.append(',');\n");
-                appendJsonField(sb, comp, fuse, mappedTypeNames);
+                appendJsonField(sb, comp, fuse, mappedTypeNames, wires);
                 first = false;
             }
         } else {
@@ -1305,9 +1324,9 @@ final class MappingCodeGenerator {
                 String accessor = "instance." + comp.name() + "()";
                 if ("ALWAYS".equals(comp.inclusion())) {
                     sb.append("        if (_sep) _sb.append(','); _sep = true;\n");
-                    appendJsonField(sb, comp, false, mappedTypeNames);
+                    appendJsonField(sb, comp, false, mappedTypeNames, wires);
                 } else {
-                    appendJsonFieldWithInclusion(sb, comp, accessor, mappedTypeNames);
+                    appendJsonFieldWithInclusion(sb, comp, accessor, mappedTypeNames, wires);
                 }
             }
         }
@@ -1318,39 +1337,39 @@ final class MappingCodeGenerator {
 
     /** Append a single field as JSON key:value to the StringBuilder. */
     private static void appendJsonField(StringBuilder sb, JqMapperProcessor.ComponentInfo comp,
-            boolean fused, java.util.function.Predicate<String> mappedTypeNames) {
+            boolean fused, java.util.function.Predicate<String> mappedTypeNames, EnumWires wires) {
         String accessor = "instance." + comp.name() + "()";
         // Key — pre-escaped literal since JSON keys from Java identifiers never need escaping
         sb.append("        _sb.append(").append(fused ? "KEYF_" : "KEY_")
           .append(comp.name().toUpperCase()).append(");\n");
         // Value
-        appendJsonValue(sb, comp, accessor, mappedTypeNames);
+        appendJsonValue(sb, comp, accessor, mappedTypeNames, wires);
     }
 
     /** Append a field with inclusion check. */
     private static void appendJsonFieldWithInclusion(StringBuilder sb,
                                                       JqMapperProcessor.ComponentInfo comp, String accessor,
-                                                      java.util.function.Predicate<String> mappedTypeNames) {
+                                                      java.util.function.Predicate<String> mappedTypeNames, EnumWires wires) {
         String local = "_f_" + comp.name();
         sb.append("        var ").append(local).append(" = ").append(accessor).append(";\n");
         String condition = inclusionCondition(comp.inclusion(), local, comp.typeName());
         if ("true".equals(condition)) {
             sb.append("        if (_sep) _sb.append(','); _sep = true;\n");
             sb.append("        _sb.append(KEY_").append(comp.name().toUpperCase()).append(");\n");
-            appendJsonValue(sb, comp, local, mappedTypeNames);
+            appendJsonValue(sb, comp, local, mappedTypeNames, wires);
             return;
         }
         sb.append("        if (").append(condition).append(") {\n");
         sb.append("            if (_sep) _sb.append(','); _sep = true;\n");
         sb.append("            _sb.append(KEY_").append(comp.name().toUpperCase()).append(");\n");
         sb.append("    ");
-        appendJsonValue(sb, comp, local, mappedTypeNames);
+        appendJsonValue(sb, comp, local, mappedTypeNames, wires);
         sb.append("        }\n");
     }
 
     /** Append the JSON value for a single field. */
     private static void appendJsonValue(StringBuilder sb, JqMapperProcessor.ComponentInfo comp,
-            String accessor, java.util.function.Predicate<String> mappedTypeNames) {
+            String accessor, java.util.function.Predicate<String> mappedTypeNames, EnumWires wires) {
         // Custom converter — must go through JqValue (null-safe via appendJqValue)
         if (comp.converterClass() != null) {
             sb.append("        io.hyperfoil.tools.jjq.value.JqValues.appendJqValue(_sb, ((io.hyperfoil.tools.jjq.mapper.ValueConverter) ")
@@ -1412,18 +1431,23 @@ final class MappingCodeGenerator {
                 if (isStreamedContainer(typeName)) {
                     // List/Set/Map/Optional — stream elements directly instead of
                     // building the container tree (issue #214).
-                    appendContainerValue(sb, typeName, accessor, mappedTypeNames);
+                    appendContainerValue(sb, typeName, accessor, mappedTypeNames, wires);
                 } else if (typeName.equals("io.hyperfoil.tools.jjq.value.JqValue")
                     || typeName.equals("JqValue")
                     || typeName.startsWith("io.hyperfoil.tools.jjq.value.Jq")) {
                     // JqValue — null-safe via appendJqValue
                     sb.append("        io.hyperfoil.tools.jjq.value.JqValues.appendJqValue(_sb, ").append(accessor).append(");\n");
+                } else if (wires.base(comp.typeName()) != null) {
+                    // Statically-plain enum — baked wire switch (the helper
+                    // overloads serve StringBuilder and CharOutput).
+                    sb.append("        ").append(wires.base(comp.typeName()))
+                      .append("(_sb, ").append(accessor).append(");\n");
                 } else if (comp.nestedRecord() || comp.nestedMapped()) {
                     // Nested @JqMapped type — recurse into its generated emitter via the
                     // mapper (cache hit, no tree). Null-safe: renders JSON null.
                     sb.append("        mapper.appendJson(").append(accessor).append(", _sb);\n");
                 } else {
-                    // Enums, raw/other containers, unmapped POJOs —
+                    // Handled enums, raw/other containers, unmapped POJOs —
                     // fall back to TypeConverter
                     sb.append("        io.hyperfoil.tools.jjq.mapper.TypeConverter.toJqValue(")
                       .append(accessor).append(", mapper).appendTo(_sb);\n");
@@ -1439,7 +1463,7 @@ final class MappingCodeGenerator {
     private static void generateAppendJsonBytes(StringBuilder sb, String recordSimpleName,
                                                      List<JqMapperProcessor.ComponentInfo> components,
                                                      JqMapperProcessor.AnyInfo anyInfo,
-                                                     java.util.function.Predicate<String> mappedTypeNames) {
+                                                     java.util.function.Predicate<String> mappedTypeNames, EnumWires wires) {
         boolean hasInclusion = components.stream()
                 .anyMatch(c -> !c.ignored() && !"ALWAYS".equals(c.inclusion()));
         boolean fuse = !hasInclusion && components.stream()
@@ -1462,7 +1486,7 @@ final class MappingCodeGenerator {
             for (var comp : components) {
                 if (comp.ignored() || comp.skipSerialize()) continue;
                 if (!first && !fuse) sb.append("        _out.writeByte(',');\n");
-                appendJsonBytesField(sb, comp, fuse, mappedTypeNames);
+                appendJsonBytesField(sb, comp, fuse, mappedTypeNames, wires);
                 first = false;
             }
         } else {
@@ -1472,9 +1496,9 @@ final class MappingCodeGenerator {
                 String accessor = "instance." + comp.name() + "()";
                 if ("ALWAYS".equals(comp.inclusion())) {
                     sb.append("        if (_sep) _out.writeByte(','); _sep = true;\n");
-                    appendJsonBytesField(sb, comp, false, mappedTypeNames);
+                    appendJsonBytesField(sb, comp, false, mappedTypeNames, wires);
                 } else {
-                    appendJsonBytesFieldWithInclusion(sb, comp, accessor, mappedTypeNames);
+                    appendJsonBytesFieldWithInclusion(sb, comp, accessor, mappedTypeNames, wires);
                 }
             }
         }
@@ -1485,37 +1509,37 @@ final class MappingCodeGenerator {
 
     /** Append a single field as JSON key:value bytes. */
     private static void appendJsonBytesField(StringBuilder sb, JqMapperProcessor.ComponentInfo comp,
-            boolean fused, java.util.function.Predicate<String> mappedTypeNames) {
+            boolean fused, java.util.function.Predicate<String> mappedTypeNames, EnumWires wires) {
         String accessor = "instance." + comp.name() + "()";
         sb.append("        _out.writeBytes(").append(fused ? "KEYFB_" : "KEYB_")
           .append(comp.name().toUpperCase()).append(");\n");
-        appendJsonBytesValue(sb, comp, accessor, mappedTypeNames);
+        appendJsonBytesValue(sb, comp, accessor, mappedTypeNames, wires);
     }
 
     /** Append a field with inclusion check as bytes. */
     private static void appendJsonBytesFieldWithInclusion(StringBuilder sb,
                                                            JqMapperProcessor.ComponentInfo comp, String accessor,
-                                                           java.util.function.Predicate<String> mappedTypeNames) {
+                                                           java.util.function.Predicate<String> mappedTypeNames, EnumWires wires) {
         String local = "_f_" + comp.name();
         sb.append("        var ").append(local).append(" = ").append(accessor).append(";\n");
         String condition = inclusionCondition(comp.inclusion(), local, comp.typeName());
         if ("true".equals(condition)) {
             sb.append("        if (_sep) _out.writeByte(','); _sep = true;\n");
             sb.append("        _out.writeBytes(KEYB_").append(comp.name().toUpperCase()).append(");\n");
-            appendJsonBytesValue(sb, comp, local, mappedTypeNames);
+            appendJsonBytesValue(sb, comp, local, mappedTypeNames, wires);
             return;
         }
         sb.append("        if (").append(condition).append(") {\n");
         sb.append("            if (_sep) _out.writeByte(','); _sep = true;\n");
         sb.append("            _out.writeBytes(KEYB_").append(comp.name().toUpperCase()).append(");\n");
         sb.append("    ");
-        appendJsonBytesValue(sb, comp, local, mappedTypeNames);
+        appendJsonBytesValue(sb, comp, local, mappedTypeNames, wires);
         sb.append("        }\n");
     }
 
     /** Append the JSON bytes for a single field value. */
     private static void appendJsonBytesValue(StringBuilder sb, JqMapperProcessor.ComponentInfo comp, String accessor,
-            java.util.function.Predicate<String> mappedTypeNames) {
+            java.util.function.Predicate<String> mappedTypeNames, EnumWires wires) {
         // Custom converter — must go through JqValue (null-safe via appendJqValue)
         if (comp.converterClass() != null) {
             sb.append("        io.hyperfoil.tools.jjq.value.JqValues.appendJqValue(_out, ((io.hyperfoil.tools.jjq.mapper.ValueConverter) ")
@@ -1577,18 +1601,22 @@ final class MappingCodeGenerator {
                 if (isStreamedContainer(typeName)) {
                     // List/Set/Map/Optional — stream elements directly instead of
                     // building the container tree (issue #214).
-                    appendContainerBytesValue(sb, typeName, accessor, mappedTypeNames);
+                    appendContainerBytesValue(sb, typeName, accessor, mappedTypeNames, wires);
                 } else if (typeName.equals("io.hyperfoil.tools.jjq.value.JqValue")
                     || typeName.equals("JqValue")
                     || typeName.startsWith("io.hyperfoil.tools.jjq.value.Jq")) {
                     sb.append("        io.hyperfoil.tools.jjq.value.JqValues.appendJqValue(_out, ").append(accessor).append(");\n");
+                } else if (wires.base(comp.typeName()) != null) {
+                    // Statically-plain enum — baked wire switch.
+                    sb.append("        ").append(wires.base(comp.typeName()))
+                      .append("B(_out, ").append(accessor).append(");\n");
                 } else if (comp.nestedRecord() || comp.nestedMapped()) {
                     // Nested @JqMapped type — recurse into its generated emitter via the
                     // mapper (cache hit, no tree). Null-safe: renders JSON null.
                     sb.append("        mapper.appendJsonBytes(").append(accessor).append(", _out);\n");
                 } else {
-                    // Enums, lists, maps, optionals, unmapped POJOs —
-                    // fall back to TypeConverter for now
+                    // Handled enums, lists, maps, optionals, unmapped POJOs —
+                    // fall back to TypeConverter
                     sb.append("        io.hyperfoil.tools.jjq.mapper.TypeConverter.toJqValue(")
                       .append(accessor).append(", mapper).appendToBytes(_out);\n");
                 }
@@ -1934,8 +1962,10 @@ final class MappingCodeGenerator {
                                     JqMapperProcessor.CreatorInfo creator,
                                     JqMapperProcessor.BuilderInfo builder,
                                     List<String> required, io.hyperfoil.tools.jjq.mapper.JqOrder.Spec order,
-                                    java.util.function.Predicate<String> mappedTypeNames) {
+                                    java.util.function.Predicate<String> mappedTypeNames,
+                                    java.util.function.Function<String, java.util.List<String[]>> enumWireResolver) {
         var sb = new StringBuilder(1024);
+        EnumWires wires = new EnumWires(enumWireResolver);
 
         if (!packageName.isEmpty()) {
             sb.append("package ").append(packageName).append(";\n\n");
@@ -2278,7 +2308,7 @@ final class MappingCodeGenerator {
                 String readExpr = resolvePojoReadExpr(prop);
                 if (readExpr == null) continue;
                 sb.append("            .putUnchecked(\"").append(escapeJava(prop.jsonName())).append("\", ");
-                generateSerializationValueForPojo(sb, prop, readExpr);
+                generateSerializationValueForPojo(sb, prop, readExpr, wires);
                 sb.append(")\n");
             }
             sb.append("            .build();\n");
@@ -2290,7 +2320,7 @@ final class MappingCodeGenerator {
                 String readExpr = resolvePojoReadExpr(prop);
                 if (readExpr == null) continue;
                 sb.append("            .putUnchecked(\"").append(escapeJava(prop.jsonName())).append("\", ");
-                generateSerializationValueForPojo(sb, prop, readExpr);
+                generateSerializationValueForPojo(sb, prop, readExpr, wires);
                 sb.append(")\n");
             }
             sb.append("            ;\n");
@@ -2305,10 +2335,10 @@ final class MappingCodeGenerator {
                 if (readExpr == null) continue;
                 if ("ALWAYS".equals(prop.inclusion())) {
                     sb.append("        _b.putUnchecked(\"").append(escapeJava(prop.jsonName())).append("\", ");
-                    generateSerializationValueForPojo(sb, prop, readExpr);
+                    generateSerializationValueForPojo(sb, prop, readExpr, wires);
                     sb.append(");\n");
                 } else {
-                    generatePojoInclusionCheck(sb, prop, readExpr);
+                    generatePojoInclusionCheck(sb, prop, readExpr, wires);
                 }
             }
             if (anyInfo.hasGetter()) {
@@ -2320,7 +2350,7 @@ final class MappingCodeGenerator {
         sb.append("    }\n\n");
 
         // appendJson — direct-to-JSON, bypasses JqValue tree
-        generateAppendJsonForPojo(sb, classSimpleName, properties, anyInfo, mappedTypeNames);
+        generateAppendJsonForPojo(sb, classSimpleName, properties, anyInfo, mappedTypeNames, wires);
         boolean buffered = !anyInfo.hasGetter() && properties.stream()
                 .filter(p -> !p.ignored() && !p.skipSerialize())
                 .allMatch(p -> p.converterClass() == null && p.adapter() == null && !p.stringShape()
@@ -2328,11 +2358,15 @@ final class MappingCodeGenerator {
                                 || isDirectBufferedType(p.typeName(), p.nestedMapped(), mappedTypeNames)));
         if (buffered) {
             emitBufferedWriterOptIn(sb);
-            generateAppendJsonForPojo(sb, classSimpleName, properties, anyInfo, "CharOutput", mappedTypeNames);
+            generateAppendJsonForPojo(sb, classSimpleName, properties, anyInfo, "CharOutput", mappedTypeNames, wires);
         }
 
         // appendJsonBytes — direct-to-bytes, bypasses JqValue tree
-        generateAppendJsonBytesForPojo(sb, classSimpleName, properties, anyInfo, mappedTypeNames);
+        generateAppendJsonBytesForPojo(sb, classSimpleName, properties, anyInfo, mappedTypeNames, wires);
+
+        // Body seams for the polymorphic wrapper; see the record path.
+        generateAppendJsonBodyForPojo(sb, classSimpleName, properties, anyInfo, mappedTypeNames, wires);
+        generateAppendJsonBytesBodyForPojo(sb, classSimpleName, properties, anyInfo, mappedTypeNames, wires);
 
         // type()
         sb.append("    @Override\n");
@@ -2340,6 +2374,7 @@ final class MappingCodeGenerator {
         sb.append("        return ").append(classSimpleName).append(".class;\n");
         sb.append("    }\n");
 
+        wires.emitHelpers(sb);
         sb.append("}\n");
         return sb.toString();
     }
@@ -2350,14 +2385,14 @@ final class MappingCodeGenerator {
     private static void generateAppendJsonForPojo(StringBuilder sb, String classSimpleName,
                                                     List<JqMapperProcessor.PropertyInfo> properties,
                                                     JqMapperProcessor.AnyInfo anyInfo,
-                                                    java.util.function.Predicate<String> mappedTypeNames) {
-        generateAppendJsonForPojo(sb, classSimpleName, properties, anyInfo, "StringBuilder", mappedTypeNames);
+                                                    java.util.function.Predicate<String> mappedTypeNames, EnumWires wires) {
+        generateAppendJsonForPojo(sb, classSimpleName, properties, anyInfo, "StringBuilder", mappedTypeNames, wires);
     }
 
     private static void generateAppendJsonForPojo(StringBuilder sb, String classSimpleName,
                                                     List<JqMapperProcessor.PropertyInfo> properties,
                                                     JqMapperProcessor.AnyInfo anyInfo, String outputType,
-                                                    java.util.function.Predicate<String> mappedTypeNames) {
+                                                    java.util.function.Predicate<String> mappedTypeNames, EnumWires wires) {
         boolean hasInclusion = properties.stream()
                 .anyMatch(p -> !p.ignored() && !"ALWAYS".equals(p.inclusion()));
         boolean fuse = !hasInclusion && properties.stream()
@@ -2384,7 +2419,7 @@ final class MappingCodeGenerator {
                 if (!first && !fuse) sb.append("        _sb.append(',');\n");
                 sb.append("        _sb.append(").append(fuse ? "KEYF_" : "KEY_")
                   .append(prop.name().toUpperCase()).append(");\n");
-                appendJsonValueForPojo(sb, prop, readExpr, mappedTypeNames);
+                appendJsonValueForPojo(sb, prop, readExpr, mappedTypeNames, wires);
                 first = false;
             }
         } else {
@@ -2396,9 +2431,9 @@ final class MappingCodeGenerator {
                 if ("ALWAYS".equals(prop.inclusion())) {
                     sb.append("        if (_sep) _sb.append(','); _sep = true;\n");
                     sb.append("        _sb.append(KEY_").append(prop.name().toUpperCase()).append(");\n");
-                    appendJsonValueForPojo(sb, prop, readExpr, mappedTypeNames);
+                    appendJsonValueForPojo(sb, prop, readExpr, mappedTypeNames, wires);
                 } else {
-                    appendJsonFieldWithInclusionForPojo(sb, prop, readExpr, mappedTypeNames);
+                    appendJsonFieldWithInclusionForPojo(sb, prop, readExpr, mappedTypeNames, wires);
                 }
             }
         }
@@ -2413,7 +2448,7 @@ final class MappingCodeGenerator {
     private static void generateAppendJsonBytesForPojo(StringBuilder sb, String classSimpleName,
                                                          List<JqMapperProcessor.PropertyInfo> properties,
                                                          JqMapperProcessor.AnyInfo anyInfo,
-                                                         java.util.function.Predicate<String> mappedTypeNames) {
+                                                         java.util.function.Predicate<String> mappedTypeNames, EnumWires wires) {
         boolean hasInclusion = properties.stream()
                 .anyMatch(p -> !p.ignored() && !"ALWAYS".equals(p.inclusion()));
         boolean fuse = !hasInclusion && properties.stream()
@@ -2440,7 +2475,7 @@ final class MappingCodeGenerator {
                 if (!first && !fuse) sb.append("        _out.writeByte(',');\n");
                 sb.append("        _out.writeBytes(").append(fuse ? "KEYFB_" : "KEYB_")
                   .append(prop.name().toUpperCase()).append(");\n");
-                appendJsonBytesValueForPojo(sb, prop, readExpr, mappedTypeNames);
+                appendJsonBytesValueForPojo(sb, prop, readExpr, mappedTypeNames, wires);
                 first = false;
             }
         } else {
@@ -2452,9 +2487,9 @@ final class MappingCodeGenerator {
                 if ("ALWAYS".equals(prop.inclusion())) {
                     sb.append("        if (_sep) _out.writeByte(','); _sep = true;\n");
                     sb.append("        _out.writeBytes(KEYB_").append(prop.name().toUpperCase()).append(");\n");
-                    appendJsonBytesValueForPojo(sb, prop, readExpr, mappedTypeNames);
+                    appendJsonBytesValueForPojo(sb, prop, readExpr, mappedTypeNames, wires);
                 } else {
-                    appendJsonBytesFieldWithInclusionForPojo(sb, prop, readExpr, mappedTypeNames);
+                    appendJsonBytesFieldWithInclusionForPojo(sb, prop, readExpr, mappedTypeNames, wires);
                 }
             }
         }
@@ -2466,7 +2501,7 @@ final class MappingCodeGenerator {
     /** Append JSON bytes for a POJO field value. */
     private static void appendJsonBytesValueForPojo(StringBuilder sb,
                                                      JqMapperProcessor.PropertyInfo prop, String readExpr,
-                                                     java.util.function.Predicate<String> mappedTypeNames) {
+                                                     java.util.function.Predicate<String> mappedTypeNames, EnumWires wires) {
         // Custom converter — must go through JqValue (null-safe via appendJqValue)
         if (prop.converterClass() != null) {
             sb.append("        io.hyperfoil.tools.jjq.value.JqValues.appendJqValue(_out, ((io.hyperfoil.tools.jjq.mapper.ValueConverter) ")
@@ -2525,18 +2560,22 @@ final class MappingCodeGenerator {
                 if (isStreamedContainer(typeName)) {
                     // List/Set/Map/Optional — stream elements directly instead of
                     // building the container tree (issue #214).
-                    appendContainerBytesValue(sb, typeName, readExpr, mappedTypeNames);
+                    appendContainerBytesValue(sb, typeName, readExpr, mappedTypeNames, wires);
                 } else if (typeName.equals("io.hyperfoil.tools.jjq.value.JqValue")
                     || typeName.equals("JqValue")
                     || typeName.startsWith("io.hyperfoil.tools.jjq.value.Jq")) {
                     sb.append("        io.hyperfoil.tools.jjq.value.JqValues.appendJqValue(_out, ").append(readExpr).append(");\n");
+                } else if (wires.base(prop.typeName()) != null) {
+                    // Statically-plain enum — baked wire switch.
+                    sb.append("        ").append(wires.base(prop.typeName()))
+                      .append("B(_out, ").append(readExpr).append(");\n");
                 } else if (prop.nestedRecord() || prop.nestedMapped()) {
                     // Nested @JqMapped type — recurse into its generated emitter via the
                     // mapper (cache hit, no tree). Null-safe: renders JSON null.
                     sb.append("        mapper.appendJsonBytes(").append(readExpr).append(", _out);\n");
                 } else {
-                    // Enums, lists, maps, optionals, unmapped POJOs —
-                    // fall back to TypeConverter for now
+                    // Handled enums, lists, maps, optionals, unmapped POJOs —
+                    // fall back to TypeConverter
                     sb.append("        io.hyperfoil.tools.jjq.mapper.TypeConverter.toJqValue(")
                       .append(readExpr).append(", mapper).appendToBytes(_out);\n");
                 }
@@ -2547,28 +2586,28 @@ final class MappingCodeGenerator {
     /** Append a POJO field with inclusion check as bytes. */
     private static void appendJsonBytesFieldWithInclusionForPojo(StringBuilder sb,
                                                                   JqMapperProcessor.PropertyInfo prop, String readExpr,
-                                                                  java.util.function.Predicate<String> mappedTypeNames) {
+                                                                  java.util.function.Predicate<String> mappedTypeNames, EnumWires wires) {
         String local = "_f_" + prop.name();
         sb.append("        var ").append(local).append(" = ").append(readExpr).append(";\n");
         String condition = inclusionCondition(prop.inclusion(), local, prop.typeName());
         if ("true".equals(condition)) {
             sb.append("        if (_sep) _out.writeByte(','); _sep = true;\n");
             sb.append("        _out.writeBytes(KEYB_").append(prop.name().toUpperCase()).append(");\n");
-            appendJsonBytesValueForPojo(sb, prop, local, mappedTypeNames);
+            appendJsonBytesValueForPojo(sb, prop, local, mappedTypeNames, wires);
             return;
         }
         sb.append("        if (").append(condition).append(") {\n");
         sb.append("            if (_sep) _out.writeByte(','); _sep = true;\n");
         sb.append("            _out.writeBytes(KEYB_").append(prop.name().toUpperCase()).append(");\n");
         sb.append("    ");
-        appendJsonBytesValueForPojo(sb, prop, local, mappedTypeNames);
+        appendJsonBytesValueForPojo(sb, prop, local, mappedTypeNames, wires);
         sb.append("        }\n");
     }
 
     /** Append JSON value for a POJO field. */
     private static void appendJsonValueForPojo(StringBuilder sb,
                                                 JqMapperProcessor.PropertyInfo prop, String readExpr,
-                                                java.util.function.Predicate<String> mappedTypeNames) {
+                                                java.util.function.Predicate<String> mappedTypeNames, EnumWires wires) {
         // Custom converter — must go through JqValue (null-safe via appendJqValue)
         if (prop.converterClass() != null) {
             sb.append("        io.hyperfoil.tools.jjq.value.JqValues.appendJqValue(_sb, ((io.hyperfoil.tools.jjq.mapper.ValueConverter) ")
@@ -2627,18 +2666,22 @@ final class MappingCodeGenerator {
                 if (isStreamedContainer(typeName)) {
                     // List/Set/Map/Optional — stream elements directly instead of
                     // building the container tree (issue #214).
-                    appendContainerValue(sb, typeName, readExpr, mappedTypeNames);
+                    appendContainerValue(sb, typeName, readExpr, mappedTypeNames, wires);
                 } else if (typeName.equals("io.hyperfoil.tools.jjq.value.JqValue")
                     || typeName.equals("JqValue")
                     || typeName.startsWith("io.hyperfoil.tools.jjq.value.Jq")) {
                     sb.append("        io.hyperfoil.tools.jjq.value.JqValues.appendJqValue(_sb, ").append(readExpr).append(");\n");
+                } else if (wires.base(prop.typeName()) != null) {
+                    // Statically-plain enum — baked wire switch.
+                    sb.append("        ").append(wires.base(prop.typeName()))
+                      .append("(_sb, ").append(readExpr).append(");\n");
                 } else if (prop.nestedRecord() || prop.nestedMapped()) {
                     // Nested @JqMapped type — recurse into its generated emitter via the
                     // mapper (cache hit, no tree). Null-safe: renders JSON null.
                     sb.append("        mapper.appendJson(").append(readExpr).append(", _sb);\n");
                 } else {
-                    // Enums, lists, maps, optionals, unmapped POJOs —
-                    // fall back to TypeConverter for now
+                    // Handled enums, lists, maps, optionals, unmapped POJOs —
+                    // fall back to TypeConverter
                     sb.append("        io.hyperfoil.tools.jjq.mapper.TypeConverter.toJqValue(")
                       .append(readExpr).append(", mapper).appendTo(_sb);\n");
                 }
@@ -2649,21 +2692,21 @@ final class MappingCodeGenerator {
     /** Append a POJO field with inclusion check in appendJson. */
     private static void appendJsonFieldWithInclusionForPojo(StringBuilder sb,
                                                              JqMapperProcessor.PropertyInfo prop, String readExpr,
-                                                             java.util.function.Predicate<String> mappedTypeNames) {
+                                                             java.util.function.Predicate<String> mappedTypeNames, EnumWires wires) {
         String local = "_f_" + prop.name();
         sb.append("        var ").append(local).append(" = ").append(readExpr).append(";\n");
         String condition = inclusionCondition(prop.inclusion(), local, prop.typeName());
         if ("true".equals(condition)) {
         sb.append("        if (_sep) _sb.append(','); _sep = true;\n");
         sb.append("        _sb.append(KEY_").append(prop.name().toUpperCase()).append(");\n");
-        appendJsonValueForPojo(sb, prop, local, mappedTypeNames);
+        appendJsonValueForPojo(sb, prop, local, mappedTypeNames, wires);
         return;
         }
         sb.append("        if (").append(condition).append(") {\n");
         sb.append("            if (_sep) _sb.append(','); _sep = true;\n");
         sb.append("            _sb.append(KEY_").append(prop.name().toUpperCase()).append(");\n");
         sb.append("    ");
-        appendJsonValueForPojo(sb, prop, local, mappedTypeNames);
+        appendJsonValueForPojo(sb, prop, local, mappedTypeNames, wires);
         sb.append("        }\n");
     }
 
@@ -2890,19 +2933,21 @@ final class MappingCodeGenerator {
 
     /** Generate an inclusion-conditional put for a POJO property. */
     private static void generatePojoInclusionCheck(StringBuilder sb,
-                                                    JqMapperProcessor.PropertyInfo prop, String readExpr) {
+                                                    JqMapperProcessor.PropertyInfo prop, String readExpr,
+                                                    EnumWires wires) {
         String local = "_f_" + prop.name();
         sb.append("        var ").append(local).append(" = ").append(readExpr).append(";\n");
         String condition = inclusionCondition(prop.inclusion(), local, prop.typeName());
         if (!"true".equals(condition)) sb.append("        if (").append(condition).append(") ");
         sb.append("_b.putUnchecked(\"").append(escapeJava(prop.jsonName())).append("\", ");
-        generateSerializationValueForPojo(sb, prop, local);
+        generateSerializationValueForPojo(sb, prop, local, wires);
         sb.append(");\n");
     }
 
     /** Generate the serialization value expression for a POJO field. */
     private static void generateSerializationValueForPojo(StringBuilder sb,
-                                                           JqMapperProcessor.PropertyInfo prop, String readExpr) {
+                                                           JqMapperProcessor.PropertyInfo prop, String readExpr,
+                                                           EnumWires wires) {
         // Custom converter takes priority (mirrors record path)
         if (prop.converterClass() != null) {
             sb.append("((io.hyperfoil.tools.jjq.mapper.ValueConverter) ")
@@ -2966,8 +3011,17 @@ final class MappingCodeGenerator {
                     "java.time.Year", "java.time.YearMonth", "java.time.MonthDay",
                     "java.time.OffsetTime", "java.time.ZoneId", "java.time.ZoneOffset" ->
                 sb.append(readExpr).append(" == null ? JqNull.NULL : JqString.of(").append(readExpr).append(".toString())");
-            default -> sb.append("io.hyperfoil.tools.jjq.mapper.TypeConverter.toJqValue(")
-                         .append(readExpr).append(", mapper)");
+            default -> {
+                String wireBase = wires.base(prop.typeName());
+                if (wireBase != null) {
+                    // Statically-plain enum — shared wire constants, no dispatch.
+                    sb.append(wireBase).append("J(").append(readExpr).append(")");
+                } else {
+                    // Records, Lists, Maps, Optionals, handled enums — delegate to TypeConverter
+                    sb.append("io.hyperfoil.tools.jjq.mapper.TypeConverter.toJqValue(")
+                      .append(readExpr).append(", mapper)");
+                }
+            }
         }
     }
 
@@ -3022,5 +3076,224 @@ final class MappingCodeGenerator {
         sb.append("    }\n");
         sb.append("}\n");
         return sb.toString();
+    }
+
+    /**
+     * Generate the brace-less StringBuilder body emitter for the polymorphic
+     * wrapper: the separator-flag field emission (always {@code _sep}-based,
+     * like the inclusion-filtered appendJson), returning whether anything
+     * was written so the caller can place the discriminator separator.
+     * Mappings with any-getters keep the tree (no seam).
+     */
+    private static void generateAppendJsonBody(StringBuilder sb, String recordSimpleName,
+            List<JqMapperProcessor.ComponentInfo> components,
+            JqMapperProcessor.AnyInfo anyInfo,
+            java.util.function.Predicate<String> mappedTypeNames, EnumWires wires) {
+        if (anyInfo.hasGetter()) return;
+        sb.append("    @Override\n");
+        sb.append("    protected boolean supportsAppendJsonBody() { return true; }\n\n");
+        sb.append("    @Override\n");
+        sb.append("    protected boolean appendJsonBody(").append(recordSimpleName)
+          .append(" instance, java.lang.StringBuilder _sb, JqMapper mapper) {\n");
+        sb.append("        boolean _sep = false;\n");
+        for (var comp : components) {
+            if (comp.ignored() || comp.skipSerialize()) continue;
+            String accessor = "instance." + comp.name() + "()";
+            if ("ALWAYS".equals(comp.inclusion())) {
+                sb.append("        if (_sep) _sb.append(','); _sep = true;\n");
+                sb.append("        _sb.append(KEY_").append(comp.name().toUpperCase()).append(");\n");
+                appendJsonValue(sb, comp, accessor, mappedTypeNames, wires);
+            } else {
+                appendJsonFieldWithInclusion(sb, comp, accessor, mappedTypeNames, wires);
+            }
+        }
+        sb.append("        return _sep;\n");
+        sb.append("    }\n\n");
+    }
+
+    /** Bytes twin of {@link #generateAppendJsonBody}. */
+    private static void generateAppendJsonBytesBody(StringBuilder sb, String recordSimpleName,
+            List<JqMapperProcessor.ComponentInfo> components,
+            JqMapperProcessor.AnyInfo anyInfo,
+            java.util.function.Predicate<String> mappedTypeNames, EnumWires wires) {
+        if (anyInfo.hasGetter()) return;
+        sb.append("    @Override\n");
+        sb.append("    protected boolean appendJsonBytesBody(").append(recordSimpleName)
+          .append(" instance, io.hyperfoil.tools.jjq.value.BytOutput _out, JqMapper mapper) {\n");
+        sb.append("        boolean _sep = false;\n");
+        for (var comp : components) {
+            if (comp.ignored() || comp.skipSerialize()) continue;
+            String accessor = "instance." + comp.name() + "()";
+            if ("ALWAYS".equals(comp.inclusion())) {
+                sb.append("        if (_sep) _out.writeByte(','); _sep = true;\n");
+                sb.append("        _out.writeBytes(KEYB_").append(comp.name().toUpperCase()).append(");\n");
+                appendJsonBytesValue(sb, comp, accessor, mappedTypeNames, wires);
+            } else {
+                appendJsonBytesFieldWithInclusion(sb, comp, accessor, mappedTypeNames, wires);
+            }
+        }
+        sb.append("        return _sep;\n");
+        sb.append("    }\n\n");
+    }
+
+    /** POJO twin of {@link #generateAppendJsonBody}. */
+    private static void generateAppendJsonBodyForPojo(StringBuilder sb, String classSimpleName,
+            List<JqMapperProcessor.PropertyInfo> properties,
+            JqMapperProcessor.AnyInfo anyInfo,
+            java.util.function.Predicate<String> mappedTypeNames, EnumWires wires) {
+        if (anyInfo.hasGetter()) return;
+        sb.append("    @Override\n");
+        sb.append("    protected boolean supportsAppendJsonBody() { return true; }\n\n");
+        sb.append("    @Override\n");
+        sb.append("    protected boolean appendJsonBody(").append(classSimpleName)
+          .append(" instance, java.lang.StringBuilder _sb, JqMapper mapper) {\n");
+        sb.append("        boolean _sep = false;\n");
+        for (var prop : properties) {
+            if (prop.ignored() || prop.skipSerialize()) continue;
+            String readExpr = resolvePojoReadExpr(prop);
+            if (readExpr == null) continue;
+            if ("ALWAYS".equals(prop.inclusion())) {
+                sb.append("        if (_sep) _sb.append(','); _sep = true;\n");
+                sb.append("        _sb.append(KEY_").append(prop.name().toUpperCase()).append(");\n");
+                appendJsonValueForPojo(sb, prop, readExpr, mappedTypeNames, wires);
+            } else {
+                appendJsonFieldWithInclusionForPojo(sb, prop, readExpr, mappedTypeNames, wires);
+            }
+        }
+        sb.append("        return _sep;\n");
+        sb.append("    }\n\n");
+    }
+
+    /** POJO bytes twin of {@link #generateAppendJsonBody}. */
+    private static void generateAppendJsonBytesBodyForPojo(StringBuilder sb, String classSimpleName,
+            List<JqMapperProcessor.PropertyInfo> properties,
+            JqMapperProcessor.AnyInfo anyInfo,
+            java.util.function.Predicate<String> mappedTypeNames, EnumWires wires) {
+        if (anyInfo.hasGetter()) return;
+        sb.append("    @Override\n");
+        sb.append("    protected boolean appendJsonBytesBody(").append(classSimpleName)
+          .append(" instance, io.hyperfoil.tools.jjq.value.BytOutput _out, JqMapper mapper) {\n");
+        sb.append("        boolean _sep = false;\n");
+        for (var prop : properties) {
+            if (prop.ignored() || prop.skipSerialize()) continue;
+            String readExpr = resolvePojoReadExpr(prop);
+            if (readExpr == null) continue;
+            if ("ALWAYS".equals(prop.inclusion())) {
+                sb.append("        if (_sep) _out.writeByte(','); _sep = true;\n");
+                sb.append("        _out.writeBytes(KEYB_").append(prop.name().toUpperCase()).append(");\n");
+                appendJsonBytesValueForPojo(sb, prop, readExpr, mappedTypeNames, wires);
+            } else {
+                appendJsonBytesFieldWithInclusionForPojo(sb, prop, readExpr, mappedTypeNames, wires);
+            }
+        }
+        sb.append("        return _sep;\n");
+        sb.append("    }\n\n");
+    }
+
+    /**
+     * Resolved wire tables for the enum types this mapping serializes:
+     * the processor resolves statically-plain enums (native
+     * {@code @JqName} wire names or constant names — no bridge hooks),
+     * and the value emitters register the ones they use so the baked
+     * helper methods land in the generated class. Each helper overload
+     * writes precomputed quoted wire values; the default arm re-renders
+     * {@code name()} so an enum that gained constants under stale
+     * incremental compilation degrades to the runtime path's terminal
+     * fallback instead of dropping the field.
+     */
+    static final class EnumWires {
+        private final java.util.function.Function<String, java.util.List<String[]>> resolver;
+        private final java.util.Map<String, java.util.List<String[]>> used = new java.util.LinkedHashMap<>();
+        private final java.util.Map<String, String> helperBases = new java.util.LinkedHashMap<>();
+        private final java.util.Set<String> takenNames = new java.util.LinkedHashSet<>();
+
+        EnumWires(java.util.function.Function<String, java.util.List<String[]>> resolver) {
+            this.resolver = resolver;
+        }
+
+        /**
+         * Helper base name for a bakeable enum type, or null (the caller
+         * keeps the runtime fallback). Registers the type on first use;
+         * repeated lookups are cached.
+         */
+        String base(String typeName) {
+            if (typeName == null || typeName.indexOf('<') >= 0 || typeName.endsWith("[]")) return null;
+            if (used.containsKey(typeName)) return helperBases.get(typeName);
+            java.util.List<String[]> rows = resolver.apply(typeName);
+            if (rows == null || rows.isEmpty()) {
+                used.put(typeName, null);
+                return null;
+            }
+            String simple = typeName.substring(typeName.lastIndexOf('.') + 1);
+            String base = "wire$" + simple.replace('$', '_');
+            while (!takenNames.add(base)) base = base + "$";
+            used.put(typeName, rows);
+            helperBases.put(typeName, base);
+            return base;
+        }
+
+        /** Emit the shared constants and helper methods for every used enum. */
+        void emitHelpers(StringBuilder sb) {
+            for (var entry : used.entrySet()) {
+                String enumType = entry.getKey();
+                java.util.List<String[]> rows = entry.getValue();
+                if (rows == null) continue;
+                String base = helperBases.get(enumType);
+                sb.append("\n");
+                for (String[] row : rows) {
+                    String suffix = base + "$" + row[0];
+                    sb.append("    private static final io.hyperfoil.tools.jjq.value.JqValue WV$")
+                      .append(suffix).append(" = io.hyperfoil.tools.jjq.value.JqString.of(\"")
+                      .append(escapeJava(row[1])).append("\");\n");
+                    sb.append("    private static final String W$").append(suffix)
+                      .append(" = io.hyperfoil.tools.jjq.mapper.GeneratedMapping.quotedWire(\"")
+                      .append(escapeJava(row[1])).append("\");\n");
+                    sb.append("    private static final byte[] WB$").append(suffix)
+                      .append(" = io.hyperfoil.tools.jjq.mapper.GeneratedMapping.quotedWireBytes(\"")
+                      .append(escapeJava(row[1])).append("\");\n");
+                }
+                // StringBuilder and CharOutput overloads: the shared value
+                // emission text instantiates both output types, and every
+                // helper it calls (append) exists for both.
+                for (String output : new String[] {"java.lang.StringBuilder",
+                        "io.hyperfoil.tools.jjq.value.CharOutput"}) {
+                    sb.append("\n    private static void ").append(base).append("(").append(output)
+                      .append(" _sb, ").append(enumType).append(" _v) {\n");
+                    sb.append("        if (_v == null) { _sb.append(\"null\"); return; }\n");
+                    sb.append("        switch (_v) {\n");
+                    for (String[] row : rows) {
+                        sb.append("            case ").append(row[0]).append(" -> _sb.append(W$")
+                          .append(base).append("$").append(row[0]).append(");\n");
+                    }
+                    sb.append("            default -> io.hyperfoil.tools.jjq.value.JqValues.appendJsonString(_sb, _v.name());\n");
+                    sb.append("        }\n");
+                    sb.append("    }\n");
+                }
+                // Bytes overload.
+                sb.append("\n    private static void ").append(base)
+                  .append("B(io.hyperfoil.tools.jjq.value.BytOutput _out, ").append(enumType).append(" _v) {\n");
+                sb.append("        if (_v == null) { _out.writeNull(); return; }\n");
+                sb.append("        switch (_v) {\n");
+                for (String[] row : rows) {
+                    sb.append("            case ").append(row[0]).append(" -> _out.writeBytes(WB$")
+                      .append(base).append("$").append(row[0]).append(");\n");
+                }
+                sb.append("            default -> io.hyperfoil.tools.jjq.value.JqValues.appendJsonString(_out, _v.name());\n");
+                sb.append("        }\n");
+                sb.append("    }\n");
+                // Tree (JqValue) helper: shared JqString constants, no dispatch.
+                sb.append("\n    private static io.hyperfoil.tools.jjq.value.JqValue ").append(base)
+                  .append("J(").append(enumType).append(" _v) {\n");
+                sb.append("        if (_v == null) return io.hyperfoil.tools.jjq.value.JqNull.NULL;\n");
+                sb.append("        return switch (_v) {\n");
+                for (String[] row : rows) {
+                    sb.append("            case ").append(row[0]).append(" -> WV$")
+                      .append(base).append("$").append(row[0]).append(";\n");
+                }
+                sb.append("            default -> io.hyperfoil.tools.jjq.value.JqString.of(_v.name());\n");
+                sb.append("        };\n");
+                sb.append("    }\n");
+            }
+        }
     }
 }

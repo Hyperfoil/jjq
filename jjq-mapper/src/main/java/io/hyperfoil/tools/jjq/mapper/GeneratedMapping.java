@@ -161,6 +161,81 @@ public abstract non-sealed class GeneratedMapping<T> implements Mapping<T> {
     }
 
     /**
+     * Precomputed quoted JSON string for an enum wire value, for generated
+     * serializers (the wire-name counterpart of {@link #jsonKey(String)},
+     * minus the colon). Computed once at class-init with the same escaping
+     * as the tree path, so baked wire names serialize identically on every
+     * path.
+     *
+     * @param wire the raw wire value
+     * @return the quoted wire value
+     */
+    protected static String quotedWire(String wire) {
+        StringBuilder sb = new StringBuilder(wire.length() + 3);
+        io.hyperfoil.tools.jjq.value.JqValues.appendJsonString(sb, wire);
+        return sb.toString();
+    }
+
+    /**
+     * Precomputed quoted JSON string as UTF-8 bytes for an enum wire value;
+     * see {@link #quotedWire(String)}.
+     *
+     * @param wire the raw wire value
+     * @return a freshly allocated quoted wire value
+     */
+    protected static byte[] quotedWireBytes(String wire) {
+        io.hyperfoil.tools.jjq.value.BytOutput out =
+                new io.hyperfoil.tools.jjq.value.BytOutput(wire.length() * 3 + 3);
+        io.hyperfoil.tools.jjq.value.JqValues.appendJsonString(out, wire);
+        return out.toByteArray();
+    }
+
+    /**
+     * Whether this mapping provides the brace-less body emitters
+     * {@link #appendJsonBody} and {@link #appendJsonBytesBody}: generated
+     * mappings with direct emitters override this to true. The
+     * polymorphic wrapper consults it before streaming (mappings with
+     * any-getters and legacy pre-seam classes keep the injected tree).
+     *
+     * @return true when the body emitters are available
+     */
+    protected boolean supportsAppendJsonBody() {
+        return false;
+    }
+
+    /**
+     * Emit the fields of one object WITHOUT the enclosing braces: the
+     * separator-flag emission shared with inclusion-filtered appendJson,
+     * so a wrapper can frame the output itself (the polymorphic wrapper
+     * writes the discriminator after the body, matching the tree path's
+     * append-last injection order).
+     *
+     * @param instance the value to serialize
+     * @param sb       the output buffer
+     * @param mapper   the application mapper
+     * @return true when at least one field was emitted (the caller's
+     *         separator decision)
+     */
+    protected boolean appendJsonBody(T instance, StringBuilder sb, JqMapper mapper) {
+        throw new UnsupportedOperationException(
+                "This mapping does not support body serialization: " + getClass().getName());
+    }
+
+    /**
+     * Bytes twin of {@link #appendJsonBody}; same contract.
+     *
+     * @param instance the value to serialize
+     * @param out      the output buffer
+     * @param mapper   the application mapper
+     * @return true when at least one field was emitted
+     */
+    protected boolean appendJsonBytesBody(T instance, io.hyperfoil.tools.jjq.value.BytOutput out,
+            JqMapper mapper) {
+        throw new UnsupportedOperationException(
+                "This mapping does not support body serialization: " + getClass().getName());
+    }
+
+    /**
      * Emit any-getter extras into a builder after mapped fields (generated-code
      * counterpart of the reflection path). {@code JqObject} entries are used
      * directly; {@code Map} values are converted ({@code null} becomes JSON

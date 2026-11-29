@@ -100,6 +100,44 @@ public final class BenchmarkRecords {
         public void setCountry(String country) { this.country = country; }
     }
 
+    /** Statically-plain enums for the wire-baking fixture. */
+    public enum GenColor { RED, GREEN, BLUE }
+
+    public enum GenTier {
+        @io.hyperfoil.tools.jjq.mapper.JqName("pro-tier") PRO,
+        BASIC
+    }
+
+    /** Enum fixture: plain and wire-named enum fields plus elements. */
+    @JqMapped
+    public record GenEnumsRecord(String name, GenColor color, GenTier tier,
+            java.util.List<GenColor> colors, java.util.List<GenTier> tiers) {}
+
+    /** Reflection twin of {@link GenEnumsRecord} (no generated mapping). */
+    public record EnumsRecord(String name, GenColor color, GenTier tier,
+            java.util.List<GenColor> colors, java.util.List<GenTier> tiers) {}
+
+    /** Polymorphic family for the wrapper-streaming fixture. */
+    public sealed interface GenShape permits GenCircle, GenSquare {}
+
+    @JqMapped
+    public record GenCircle(double radius, String label) implements GenShape {}
+
+    @JqMapped
+    public record GenSquare(double side, String label) implements GenShape {}
+
+    @JqMapped
+    public record GenDrawing(String title, java.util.List<GenShape> shapes) {}
+
+    /** Reflection twin of the poly family (no generated mappings). */
+    public sealed interface Shape permits Circle, Square {}
+
+    public record Circle(double radius, String label) implements Shape {}
+
+    public record Square(double side, String label) implements Shape {}
+
+    public record Drawing(String title, java.util.List<Shape> shapes) {}
+
     /** POJO with a nested @JqMapped POJO field. */
     @JqMapped
     public static class PojoPerson {
