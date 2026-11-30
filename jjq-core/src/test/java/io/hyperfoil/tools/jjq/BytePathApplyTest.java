@@ -53,10 +53,14 @@ class BytePathApplyTest {
         assertTrue(JqProgram.compile(". | length").hasBytePathPlan());
         assertTrue(JqProgram.compile(".items | length").hasBytePathPlan());
         assertTrue(JqProgram.compile(".a.b[0].c | length").hasBytePathPlan());
+        assertTrue(JqProgram.compile("keys").hasBytePathPlan());
+        assertTrue(JqProgram.compile(".items | keys").hasBytePathPlan());
+        assertTrue(JqProgram.compile(".a[0].b | keys").hasBytePathPlan());
 
         // Unsupported shapes decline cleanly and fall back
         assertFalse(JqProgram.compile(".").hasBytePathPlan());
         assertFalse(JqProgram.compile("length | .a").hasBytePathPlan());
+        assertFalse(JqProgram.compile("keys_unsorted").hasBytePathPlan());
         assertFalse(JqProgram.compile(".[-1]").hasBytePathPlan());
         assertFalse(JqProgram.compile("[.[] | select(. > 5) | . * 2]").hasBytePathPlan());
         assertFalse(JqProgram.compile("reduce .[] as $x (0; . + $x)").hasBytePathPlan());
@@ -205,6 +209,67 @@ class BytePathApplyTest {
     }
 
     @Test
+    void keysShapeParity() {
+        // Objects: keys parsed (escapes decode), values skipped, sorted
+        // in the same natural order as JqObject.sortedKeys.
+        assertMatchesEager(".o | keys", "{\"o\":{\"b\":1,\"a\":2,\"c\":3}}");
+        assertMatchesEager(".o | keys", "{\"o\":{}}");
+        assertMatchesEager("keys", "{\"b\":1,\"a\":2}");
+        assertMatchesEager("keys", "{}");
+        // Duplicate keys kept, matching lenient JqObject semantics.
+        assertMatchesEager(".o | keys", "{\"o\":{\"a\":1,\"a\":2}}");
+        // Escaped and Unicode keys decode identically to a full parse.
+        assertMatchesEager(".o | keys", "{\"o\":{\"\\u0061\":1,\"b\":2}}");
+        assertMatchesEager(".o | keys", "{\"o\":{\"café\":1,\"apple\":2,\"😀\":3}}");
+        // Natural String order: "" < "0" < "A" < "B" < "a".
+        assertMatchesEager(".o | keys", "{\"o\":{\"B\":1,\"a\":2,\"A\":3,\"\":4,\"0\":5}}");
+        // Arrays: index range [0, n-1] from a raw count.
+        assertMatchesEager(".o | keys", "{\"o\":[10,20,30]}");
+        assertMatchesEager(".o | keys", "{\"o\":[]}");
+        assertMatchesEager("keys", "[1,[2,3],{\"k\":1}]");
+        // Index steps in the prefix chain.
+        assertMatchesEager(".a[0].b | keys", "{\"a\":[{\"b\":{\"y\":1,\"x\":2}}]}");
+        // Root with surrounding whitespace.
+        assertMatchesEager(". | keys", "  {\"a\":1}  ");
+        // Nested values skipped structurally while keys extract.
+        assertMatchesEager(".o | keys",
+                "{\"o\":{\"a\":{\"deep\":[1,2]},\"b\":\"skipped\",\"c\":null}}");
+    }
+
+    @Test
+    void keysShapeFallsBackForExactErrorSemantics() {
+        // Null targets (missing chains and explicit nulls) and scalars
+        // all error in jq — identical class and message via fallback.
+        assertErrorMatchesEager(".missing | keys", "{\"a\":1}");
+        assertErrorMatchesEager(".missing.deep | keys", "{\"a\":1}");
+        assertErrorMatchesEager(".o | keys", "{\"o\":null}");
+        assertErrorMatchesEager(".o | keys", "{\"o\":\"str\"}");
+        assertErrorMatchesEager(".o | keys", "{\"o\":42}");
+        assertErrorMatchesEager(".o | keys", "{\"o\":true}");
+        // Array trailing commas lean on the lenient parser (fallback).
+        assertMatchesEager(".o | keys", "{\"o\":[1,2,]}");
+        // Object trailing commas are lenient errors — identical.
+        assertErrorMatchesEager("keys", "{\"a\":1,}");
+        // Indexing errors surface identically through the fallback.
+        assertErrorMatchesEager(".a | keys", "[1,2]");
+    }
+
+    @Test
+    void keysShapeEarlyStopWithoutFullParse() {
+        // Extraction stops at the closing brace: trailing garbage never
+        // parses, proving the fast path ran.
+        byte[] bytes = "{\"o\":{\"b\":1,\"a\":2,\"c\":3},\"broken\":".getBytes(StandardCharsets.UTF_8);
+        JqProgram prog = JqProgram.compile(".o | keys");
+        assertTrue(prog.hasBytePathPlan());
+        assertEquals("[\"a\",\"b\",\"c\"]", prog.apply(bytes).toJsonString());
+
+        byte[] arrBytes = "[1,[2,3],{\"k\":1}] trailing".getBytes(StandardCharsets.UTF_8);
+        JqProgram arr = JqProgram.compile("keys");
+        assertTrue(arr.hasBytePathPlan());
+        assertEquals("[0,1,2]", arr.apply(arrBytes).toJsonString());
+    }
+
+    @Test
     void escapedKeysAndUnicodeFallBackCleanly() {
         // Escaped key on wire matching target name
         assertMatchesEager(".user", "{\"\\u0075ser\":\"bob\"}");
@@ -261,7 +326,9 @@ class BytePathApplyTest {
                 ".autobench_workload.data[0].pcp_time_series[0]",
                 ".autobench_workload.data[0].pcp_time_series | length",
                 ".stressng_workload.data | length",
-                "length"
+                "length",
+                ".autobench_workload.data[0].pcp_time_series[0] | keys",
+                "keys"
             };
             for (String expr : prodExprs) {
                 JqProgram p = JqProgram.compile(expr);

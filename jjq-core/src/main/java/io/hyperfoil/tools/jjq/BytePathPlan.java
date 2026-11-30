@@ -38,7 +38,7 @@ final class BytePathPlan {
     private static final byte[][] EMPTY_FIELDS = new byte[0][];
     private static final int[] EMPTY_INDICES = new int[0];
 
-    enum Kind { CHAIN, COLLECT_FIELD, OBJECT_CONSTRUCT, LENGTH }
+    enum Kind { CHAIN, COLLECT_FIELD, OBJECT_CONSTRUCT, LENGTH, KEYS }
 
     final Kind kind;
     // Primary steps (for CHAIN) or prefix steps (for COLLECT_FIELD / OBJECT_CONSTRUCT)
@@ -72,6 +72,7 @@ final class BytePathPlan {
             case OBJECT_CONSTRUCT -> JqValues.extractObjectFields(bytes, offset, length,
                     fields, indices, outKeys, srcFields);
             case LENGTH -> JqValues.lengthFromBytes(bytes, offset, length, fields, indices);
+            case KEYS -> JqValues.keysFromBytes(bytes, offset, length, fields, indices);
         };
     }
 
@@ -83,9 +84,11 @@ final class BytePathPlan {
                     null, null, null, null);
         }
 
-        // 1b. Try length over a chain (or the root): .a.b | length, length
-        BytePathPlan length = tryCompileLength(ast);
+        // 1b. Zero-arg builtins over a chain (or the root).
+        BytePathPlan length = tryCompileBuiltinTail(ast, "length", Kind.LENGTH);
         if (length != null) return length;
+        BytePathPlan keys = tryCompileBuiltinTail(ast, "keys", Kind.KEYS);
+        if (keys != null) return keys;
 
         // 2. Try collect-field: [.prefix[] | .tail] / [.prefix[].tail]
         if (ast instanceof JqExpr.ArrayConstructExpr arr && arr.body() != null) {
@@ -98,20 +101,21 @@ final class BytePathPlan {
     }
 
     /**
-     * Detect {@code <chain> | length} or bare {@code length}: the prefix is
-     * a plain field/index chain (empty for the root document). Scalars at
-     * the target fall back so the VM applies the exact jq semantics
-     * (numbers take absolute value; booleans error).
+     * Detect {@code <chain> | <builtin>} or bare {@code <builtin>} for a
+     * zero-argument builtin: the prefix is a plain field/index chain
+     * (empty for the root document). Scalars at the target fall back so
+     * the VM applies the exact jq semantics (numbers take absolute
+     * value; booleans error; null has no keys).
      */
-    private static BytePathPlan tryCompileLength(JqExpr ast) {
+    private static BytePathPlan tryCompileBuiltinTail(JqExpr ast, String builtin, Kind kind) {
         JqExpr prefixExpr = null;
         if (ast instanceof JqExpr.PipeExpr pipe
                 && pipe.right() instanceof JqExpr.FuncCallExpr call
-                && call.name().equals("length") && call.args().isEmpty()) {
+                && call.name().equals(builtin) && call.args().isEmpty()) {
             prefixExpr = pipe.left();
         } else if (ast instanceof JqExpr.FuncCallExpr call
-                && call.name().equals("length") && call.args().isEmpty()) {
-            // bare length: the whole document is the target
+                && call.name().equals(builtin) && call.args().isEmpty()) {
+            // bare builtin: the whole document is the target
         } else {
             return null;
         }
@@ -119,7 +123,7 @@ final class BytePathPlan {
         if (prefixExpr != null && !(prefixExpr instanceof JqExpr.IdentityExpr)) {
             if (!extractChain(prefixExpr, prefix)) return null;
         }
-        return new BytePathPlan(Kind.LENGTH,
+        return new BytePathPlan(kind,
                 prefix.isEmpty() ? EMPTY_FIELDS : prefix.toFields(),
                 prefix.isEmpty() ? EMPTY_INDICES : prefix.toIndices(),
                 null, null, null, null);

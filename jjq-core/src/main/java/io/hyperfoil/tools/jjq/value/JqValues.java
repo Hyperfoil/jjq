@@ -3441,6 +3441,12 @@ public final class JqValues {
         return JsonByteSkipper.extractLength(bytes, offset, length, prefixFields, prefixIndices);
     }
 
+    /** @hidden */
+    public static JqValue keysFromBytes(byte[] bytes, int offset, int length,
+                                        byte[][] prefixFields, int[] prefixIndices) {
+        return JsonByteSkipper.extractKeys(bytes, offset, length, prefixFields, prefixIndices);
+    }
+
     static JqValue parseValueBytes(JsonByteReader r, int depth) {
         r.skipWs();
         // Single diversion keeps this hot dispatch at baseline size: the JIT

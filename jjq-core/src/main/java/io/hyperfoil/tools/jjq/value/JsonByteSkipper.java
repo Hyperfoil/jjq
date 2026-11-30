@@ -64,6 +64,84 @@ final class JsonByteSkipper {
     }
 
     /**
+     * Navigate optional prefix steps, then extract {@code keys} from the
+     * target without materializing its values: object keys are parsed
+     * (escapes decode exactly like the lenient parser) while their values
+     * are skipped structurally, then sorted with the same natural order
+     * as {@code JqObject.sortedKeys}; array targets emit the index range
+     * {@code [0, ..., n-1]} from a raw count. Nulls and scalars return
+     * {@code null} so the fallback produces the exact jq errors
+     * ("null has no keys", "number has no keys", ...).
+     */
+    static JqValue extractKeys(byte[] bytes, int offset, int length,
+                               byte[][] prefixFields, int[] prefixIndices) {
+        int end = offset + length;
+        int pos = skipLeadingWsAndBom(bytes, offset, end);
+        if (pos >= end) return null;
+        JsonByteSkipKernel kernel = resolveKernel();
+
+        if (prefixFields.length > 0) {
+            pos = navigateChain(bytes, pos, end, prefixFields, prefixIndices, kernel);
+            if (pos < 0) return null; // NOT_FOUND (null errors) or FALLBACK
+        }
+        if (pos >= end) return null;
+        int p = skipWs(bytes, pos, end);
+        if (p >= end) return null;
+        byte b = bytes[p];
+        if (b == '[') {
+            long count = countArray(bytes, p, end, kernel);
+            if (count < 0) return null;
+            JqValue[] indices = new JqValue[(int) count];
+            for (int i = 0; i < count; i++) indices[i] = JqNumber.of(i);
+            return JqArray.ofTrusted(indices);
+        }
+        if (b == '{') return objectKeys(bytes, p, end, kernel);
+        return null; // null and scalars: exact errors via fallback
+    }
+
+    /**
+     * Extract the keys of the object at {@code objPos}: each key string is
+     * materialized (so escapes and Unicode decode identically to a full
+     * parse) while its value is skipped. Duplicate keys are kept, matching
+     * lenient {@code JqObject} semantics. Trailing commas decline.
+     */
+    private static JqValue objectKeys(byte[] d, int objPos, int end,
+                                      JsonByteSkipKernel kernel) {
+        int p = skipWs(d, objPos + 1, end);
+        if (p >= end) return null;
+        if (d[p] == '}') return JqArray.EMPTY;
+        var reader = new JqValues.JsonByteReader(d, p, end);
+        var keys = new java.util.ArrayList<String>();
+        while (true) {
+            if (p >= end || d[p] != '"') return null;
+            reader.pos = p;
+            JqValue key = JqValues.parseValueBytes(reader, 0);
+            if (!(key instanceof JqString s)) return null;
+            keys.add(s.stringValue());
+            p = reader.pos;
+            p = skipWs(d, p, end);
+            if (p >= end || d[p] != ':') return null;
+            p = skipWs(d, p + 1, end);
+            if (p >= end) return null;
+            int afterVal = skipValue(d, p, end, kernel);
+            if (afterVal < 0) return null;
+            p = skipWs(d, afterVal, end);
+            if (p >= end) return null;
+            byte sep = d[p];
+            if (sep == '}') break;
+            if (sep != ',') return null;
+            p = skipWs(d, p + 1, end);
+            if (p >= end) return null;
+            if (d[p] == '}') return null; // trailing comma: lenient errors on objects
+        }
+        String[] sorted = keys.toArray(new String[0]);
+        java.util.Arrays.sort(sorted); // same natural order as JqObject.sortedKeys()
+        JqValue[] wrapped = new JqValue[sorted.length];
+        for (int i = 0; i < sorted.length; i++) wrapped[i] = JqString.of(sorted[i]);
+        return JqArray.ofTrusted(wrapped);
+    }
+
+    /**
      * Navigate optional prefix steps, then count the target without
      * materializing it: array elements or object entries are skipped
      * structurally and counted (the vector kernel accelerates the
@@ -96,32 +174,39 @@ final class JsonByteSkipper {
             JqValue v = JqValues.parseValueBytes(reader, 0);
             return v instanceof JqString s ? JqNumber.of(s.length()) : null;
         }
-        if (b == '[') return countArrayElements(bytes, p, end, kernel);
+        if (b == '[') {
+            long count = countArray(bytes, p, end, kernel);
+            return count < 0 ? null : JqNumber.of(count);
+        }
         if (b == '{') return countObjectEntries(bytes, p, end, kernel);
         return null; // numbers, booleans: VM semantics via fallback
     }
 
-    /** Count comma-separated values inside the array at {@code arrPos}.
-     * Anything the strict-shaped loop does not recognize declines. */
-    private static JqValue countArrayElements(byte[] d, int arrPos, int end,
-                                              JsonByteSkipKernel kernel) {
+    /**
+     * Count comma-separated values inside the array starting after the
+     * {@code '['} at {@code arrPos}. Anything the strict-shaped loop does
+     * not recognize (including trailing commas, which the lenient parser
+     * tolerates by adding an element) declines with -1.
+     */
+    private static long countArray(byte[] d, int arrPos, int end,
+                                   JsonByteSkipKernel kernel) {
         int p = skipWs(d, arrPos + 1, end);
-        if (p >= end) return null;
-        if (d[p] == ']') return JqNumber.of(0);
+        if (p >= end) return -1;
+        if (d[p] == ']') return 0;
         long count = 0;
         while (true) {
             int afterVal = skipValue(d, p, end, kernel);
-            if (afterVal < 0) return null;
+            if (afterVal < 0) return -1;
             count++;
-            if (count > Integer.MAX_VALUE) return null;
+            if (count > Integer.MAX_VALUE) return -1;
             p = skipWs(d, afterVal, end);
-            if (p >= end) return null;
+            if (p >= end) return -1;
             byte sep = d[p];
-            if (sep == ']') return JqNumber.of(count);
-            if (sep != ',') return null;
+            if (sep == ']') return count;
+            if (sep != ',') return -1;
             p = skipWs(d, p + 1, end);
-            if (p >= end) return null;
-            if (d[p] == ']') return null; // trailing comma: lenient semantics differ
+            if (p >= end) return -1;
+            if (d[p] == ']') return -1; // trailing comma: lenient semantics differ
         }
     }
 
