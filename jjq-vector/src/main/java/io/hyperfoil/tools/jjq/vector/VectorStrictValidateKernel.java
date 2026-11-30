@@ -12,19 +12,27 @@ import jdk.incubator.vector.VectorSpecies;
  *
  * <p>Two complementary mechanisms:</p>
  *
- * <p><b>Layer 1 — KV-run fast path</b> ({@link #validateObject}): when
- * an object's interior is compact (no whitespace between tokens) and
- * every value is a string, entire 64-byte blocks are proven valid in
- * pure bitmask algebra — no per-token loop, no branches per string.
- * From the quote mask and prefix-XOR in-string mask, five conditions
- * check that: only {@code :} and {@code ,} appear outside strings,
- * every delimiter immediately follows a closing quote, every opening
- * quote immediately follows a delimiter, and colons/commas alternate.
- * A passing block costs ~15 cycles (versus ~280 for the general
- * walk's per-token work); on the 14 MB production fixture, 96.7% of
- * blocks qualify. Any block containing a number, nested container,
- * whitespace, backslash or non-ASCII byte breaks the run and hands
- * off to the general path at the exact boundary state.</p>
+ * <p><b>Layer 1 — unified KV-run fast path</b> ({@link #validateObject}):
+ * when an object's interior is compact (no whitespace between tokens)
+ * and every value is a string, integer, or decimal, entire 64-byte
+ * blocks are proven valid in pure bitmask algebra — no per-token loop,
+ * no branches per value. String-only blocks use the original five
+ * conditions; numeric values add value-shape conditions (alphabet,
+ * sign-at-start, dot-after-digit, digit-after-dot, no leading zeros,
+ * one dot per value via a per-dot walk). The conditions are pinned by
+ * the KV cycle from both directions: after every comma comes a key
+ * open, after every colon a value start, digit-run ends and value
+ * closes are followed by separators, and colons/commas alternate. A
+ * passing block costs ~15 cycles (versus ~280 for the general walk's
+ * per-token work); on the 14 MB production fixture, 96.7% of blocks
+ * qualify, and compact numeric telemetry (previously 0% coverage)
+ * now engages too. Any block containing a nested container, boolean,
+ * null, whitespace, backslash or non-ASCII byte stops the run at the
+ * exact boundary state — or, when the first violating byte is the
+ * object's closing brace with a completed value before it, closes the
+ * object inline (the clean-close path, which lets sub-block-length
+ * objects like the ~73-byte entries of numbers-1mb prove in a single
+ * masked window).</p>
  *
  * <p><b>Layer 2 — general fallback</b>: the standard recursive walk
  * with vector string scanning (one 64-byte vector load per string
@@ -261,6 +269,247 @@ public final class VectorStrictValidateKernel implements JsonStrictValidateKerne
                     p = skipWs(d, p + 1, end);
                     if (p >= end) return -1;
                     continue;
+                }
+                // Fast path did not advance — fall through to general path.
+            }
+
+            // === NUMERIC KV-RUN FAST PATH ===
+            // Same gate, attempted only when the string run above declined:
+            // compact objects with integer or decimal values (and mixed
+            // string values — the unified subset conditions generalize).
+            // Fresh carries per run: the gate's comma seeds prevComma.
+            if (p > 0 && d[p - 1] == ',' && d[p] == '"' && p + STEP <= end) {
+                int runStart = p;
+                boolean inStr = false, prevCloseQ = false, prevColon = false;
+                boolean prevComma = true; // the gate's comma
+                boolean prevNum = false, prevDot = false, prevSign = false;
+                boolean prevValStartZero = false;
+                boolean expColon = true;
+                boolean dotPending = false, delimSinceDot = true;
+                boolean numeric = false; // string run until numeric content
+                int strOpen = -1, valStart = -1;
+                int fp = p;
+
+                while (fp + STEP <= end) {
+                    ByteVector v = ByteVector.fromArray(SPECIES, d, fp);
+                    long stop = v.compare(VectorOperators.LT, (byte) 0)
+                            .or(v.compare(VectorOperators.EQ, (byte) '\\'))
+                            .toLong();
+                    if (stop != 0) break;
+
+                    long quotes = v.compare(VectorOperators.EQ, (byte) '"').toLong();
+                    long inStrM = prefixXor(quotes);
+                    if (inStr) inStrM ^= BLOCK_MASK;
+                    long openQ = quotes & inStrM;
+                    long closeQ = quotes & ~inStrM;
+                    long outside = (~inStrM & ~quotes) & BLOCK_MASK;
+                    long delims = v.compare(VectorOperators.EQ, (byte) ':')
+                            .or(v.compare(VectorOperators.EQ, (byte) ','))
+                            .toLong() & outside;
+                    long colons = v.compare(VectorOperators.EQ, (byte) ':').toLong() & outside;
+                    long commas = delims & ~colons;
+
+                    if (!numeric && delims == outside) {
+                        // === STRING RUN: the original rigid-cycle
+                        // equalities, byte-identical cost. (prevNum is
+                        // always false here, so the carry is the original
+                        // prevCloseQ form.)
+                        if ((((closeQ << 1) & BLOCK_MASK) | (prevCloseQ ? 1L : 0L)) != delims) break;
+                        if ((((delims << 1) & BLOCK_MASK)
+                                | ((prevColon || prevComma) ? 1L : 0L)) != openQ) break;
+                        long pfx = prefixXor(delims);
+                        if (colons != (expColon ? (delims & pfx) : (delims & ~pfx))) break;
+                    } else {
+                        // === NUMERIC RUN: unified subset conditions over
+                        // string and numeric values. Entered when a block
+                        // has non-delim content (digits, sign, dot, or the
+                        // object close); once entered, string blocks stay
+                        // here too (the conditions generalize).
+                        numeric = true;
+                        long num = v.compare(VectorOperators.GE, (byte) '0')
+                                .and(v.compare(VectorOperators.LE, (byte) '9')).toLong() & outside;
+                        long sign = v.compare(VectorOperators.EQ, (byte) '-').toLong() & outside;
+                        long dot = v.compare(VectorOperators.EQ, (byte) '.').toLong() & outside;
+                        long zeros = num & v.compare(VectorOperators.EQ, (byte) '0').toLong();
+
+                        // U1: outside bytes are only delims, digits, sign,
+                        // dot. A '}' as the FIRST violating byte is the
+                        // object close (clean-close); anything else declines.
+                        long bad = outside & ~(delims | num | sign | dot);
+                        boolean closing = false;
+                        long vm = BLOCK_MASK;
+                        int stopPos = STEP;
+                        if (bad != 0) {
+                            stopPos = Long.numberOfTrailingZeros(bad);
+                            if (d[fp + stopPos] != '}') break;
+                            closing = true;
+                            vm = (1L << stopPos) - 1;
+                        }
+                        boolean stopAt0 = closing && stopPos == 0;
+
+                        // U4: colon/comma alternation.
+                        long pfx = prefixXor(delims);
+                        if ((colons & vm) != ((expColon ? delims & pfx : delims & ~pfx) & vm)) break;
+
+                        // "After X" masks (lane 0 from carries), masked to
+                        // the valid prefix.
+                        long afterDelim = ((delims << 1) | ((prevColon || prevComma) ? 1L : 0L)) & vm;
+                        long afterColon = ((colons << 1) | (prevColon ? 1L : 0L)) & vm;
+                        long afterComma = ((commas << 1) | (prevComma ? 1L : 0L)) & vm;
+                        long afterClose = ((closeQ << 1) | (prevCloseQ ? 1L : 0L)) & vm;
+                        long afterVal = (((num | closeQ) << 1)
+                                | ((prevNum || prevCloseQ) ? 1L : 0L)) & vm;
+                        long afterNum = ((num << 1) | (prevNum ? 1L : 0L)) & vm;
+
+                        // U2': opens only after delims.
+                        if ((openQ & vm & ~afterDelim) != 0) break;
+                        // C-comma: after every comma comes a key open.
+                        if ((afterComma & ~openQ) != 0) break;
+                        // C-colon: after every colon comes a value start.
+                        if ((afterColon & ~(num | sign | openQ)) != 0) break;
+                        // U3': colons only after key closes.
+                        if ((colons & vm & ~afterClose) != 0) break;
+                        // U3'': closes are followed by delims (or close).
+                        long closeFollow = ((delims >>> 1) & vm)
+                                | (closing ? (1L << (stopPos - 1)) : 0L) | (stopAt0 ? 1L : 0L);
+                        if ((closeQ & vm & ~closeFollow) != 0) break;
+                        if (prevCloseQ && !stopAt0 && (vm & 1L) != 0
+                                && ((colons | commas) & 1L) == 0) break;
+                        // U5': commas only after completed values.
+                        if ((commas & vm & ~afterVal) != 0) break;
+                        // numEnd: digit-run ends are followed by commas,
+                        // dots (fraction starts), or the close.
+                        long numEnds = num & ~(num >>> 1) & vm;
+                        long numTerm = (((commas | dot) >>> 1) & vm)
+                                | (closing ? (1L << (stopPos - 1)) : 0L) | (stopAt0 ? 1L : 0L);
+                        if ((numEnds & ~numTerm) != 0) break;
+                        if (prevNum && !stopAt0 && (vm & 1L) != 0
+                                && (num & 1L) == 0 && (commas & 1L) == 0 && (dot & 1L) == 0) break;
+                        // V2': signs only at value starts.
+                        if ((sign & vm & ~afterColon) != 0) break;
+                        // V3': dots only after digits.
+                        if ((dot & vm & ~afterNum) != 0) break;
+                        // V4: dots followed by digits.
+                        if ((((dot << 1) & ~num) & vm) != 0) break;
+                        if (prevDot && !stopAt0 && (vm & 1L) != 0 && (num & 1L) == 0) break;
+                        // V5: no leading zeros at value starts.
+                        long valStartPos = ((colons | sign) << 1) & vm;
+                        if ((zeros & valStartPos & ((num >>> 1) & vm)) != 0) break;
+                        if (prevValStartZero && (vm & 1L) != 0 && (num & 1L) != 0) break;
+                        // V6: at most one dot per value.
+                        if (!dotsUnique(dot & vm, delims & vm, dotPending, delimSinceDot)) break;
+
+                        if (closing) {
+                            // Only a prefix ending at a completed value may
+                            // close the object.
+                            long lastVal = (num | closeQ) & vm;
+                            if (stopPos == 0 || lastVal == 0
+                                    || Long.highestOneBit(lastVal) != (1L << (stopPos - 1))) {
+                                break;
+                            }
+                            return fp + stopPos + 1;
+                        }
+
+                        // Numeric-block carries.
+                        if (dot != 0) {
+                            long lastDelim = Long.highestOneBit(delims);
+                            long dotsAfterLastDelim = lastDelim != 0
+                                    ? (dot & ~(lastDelim | (lastDelim - 1))) : dot;
+                            if (dotsAfterLastDelim != 0) {
+                                dotPending = true;
+                                delimSinceDot = false;
+                            }
+                        }
+                        if (delims != 0) delimSinceDot = true;
+                        prevNum = (num & TOP_BIT) != 0;
+                        prevDot = (dot & TOP_BIT) != 0;
+                        prevSign = (sign & TOP_BIT) != 0;
+                        prevValStartZero = (zeros & TOP_BIT) != 0
+                                && ((colons | sign) & (TOP_BIT >>> 1)) != 0;
+                    }
+
+                    // Shared carries (both tiers).
+                    if (openQ != 0) {
+                        strOpen = fp + (Long.SIZE - 1 - Long.numberOfLeadingZeros(openQ));
+                    }
+                    if (colons != 0) {
+                        valStart = fp + (Long.SIZE - 1 - Long.numberOfLeadingZeros(colons)) + 1;
+                    }
+                    inStr ^= (Long.bitCount(quotes) & 1) != 0;
+                    prevCloseQ = (closeQ & TOP_BIT) != 0;
+                    prevColon = (colons & TOP_BIT) != 0;
+                    prevComma = (commas & TOP_BIT) != 0;
+                    expColon ^= (Long.bitCount(delims) & 1) != 0;
+                    fp += STEP;
+                }
+
+                if (fp > p) {
+                    p = fp;
+                    // Exit machine: resume the general parse from the
+                    // boundary state. Mid-numeric exits revalidate the
+                    // whole value from its start (valStart).
+                    boolean declined = false;
+                    if (inStr) {
+                        p = validateString(d, strOpen, end);
+                        if (p < 0) return -1;
+                        prevCloseQ = true;
+                    }
+                    if (prevCloseQ) {
+                        if (expColon) {
+                            // A key string just closed: expect ':'.
+                            p = skipWs(d, p, end);
+                            if (p >= end || d[p] != ':') return -1;
+                            p = skipWs(d, p + 1, end);
+                            if (p >= end) return -1;
+                            // Fall through to value validation below.
+                        } else {
+                            // A value string just closed: expect ',' or '}'.
+                            p = skipWs(d, p, end);
+                            if (p >= end) return -1;
+                            if (d[p] == '}') return p + 1;
+                            if (d[p] != ',') return -1;
+                            p = skipWs(d, p + 1, end);
+                            if (p >= end) return -1;
+                            continue; // at "expect key"
+                        }
+                    } else if (prevColon) {
+                        // After ':': at "expect value" — fall through.
+                    } else if (prevNum || prevDot || prevSign) {
+                        // Mid-numeric-value: revalidate from the value
+                        // start (covers digits, dots, and signs).
+                        if (valStart < 0) return -1;
+                        p = validateNumber(d, valStart, end);
+                        if (p < 0) return -1;
+                        p = skipWs(d, p, end);
+                        if (p >= end) return -1;
+                        if (d[p] == '}') return p + 1;
+                        if (d[p] != ',') return -1;
+                        p = skipWs(d, p + 1, end);
+                        if (p >= end) return -1;
+                        continue; // at "expect key"
+                    } else if (prevComma) {
+                        continue; // at "expect key"
+                    } else {
+                        // Unreachable: U1 restricts outside bytes to
+                        // delims, digits, sign and dot, and every class
+                        // has an exit state above. Decline defensively —
+                        // the general path re-walks from the run start.
+                        p = runStart;
+                        declined = true;
+                    }
+                    if (!declined) {
+                        // At "expect value": validate it, then handle ',' or '}'.
+                        p = validateValue(d, p, end, level, maxDepth);
+                        if (p < 0) return -1;
+                        p = skipWs(d, p, end);
+                        if (p >= end) return -1;
+                        if (d[p] == '}') return p + 1;
+                        if (d[p] != ',') return -1;
+                        p = skipWs(d, p + 1, end);
+                        if (p >= end) return -1;
+                        continue;
+                    }
+                    // Declined: fall through to the general path.
                 }
                 // Fast path did not advance — fall through to general path.
             }
@@ -536,5 +785,33 @@ public final class VectorStrictValidateKernel implements JsonStrictValidateKerne
         x ^= x << 16;
         x ^= x << 32;
         return x;
+    }
+
+    /**
+     * V6: at most one dot per value. Two dots share a value iff they are
+     * adjacent in bit order with no delimiter between them (keys and
+     * their quotes sit between values). Walks the block's dots against
+     * the already-computed delimiter mask; the carries handle a dot
+     * pending from the previous block.
+     */
+    static boolean dotsUnique(long dot, long delims,
+                              boolean dotPendingCarry, boolean delimSinceDotCarry) {
+        if (dot == 0) return true;
+        long d = dot;
+        boolean pending = dotPendingCarry && !delimSinceDotCarry;
+        int prevQ = -1;
+        while (d != 0) {
+            int q = Long.numberOfTrailingZeros(d);
+            d &= d - 1;
+            if (pending) {
+                long window = prevQ < 0
+                        ? delims & ((1L << q) - 1)
+                        : delims & ((1L << q) - 1) & ~((1L << (prevQ + 1)) - 1);
+                if (window == 0) return false;
+            }
+            pending = true;
+            prevQ = q;
+        }
+        return true;
     }
 }

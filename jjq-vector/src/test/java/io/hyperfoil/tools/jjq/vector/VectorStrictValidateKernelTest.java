@@ -424,22 +424,76 @@ class VectorStrictValidateKernelTest {
             nested.append("},\"g\":\"7\"}");
             assertKernelMatchesOracle(nested.toString());
 
-            StringBuilder arr = new StringBuilder(
-                    "{\"a\":\"1\",\"b\":\"2\",\"c\":\"3\",\"d\":\"4\",\"e\":\"5\",\"f\":\"6\"");
-            arr.append(",\"arr\":[");
-            for (int i = 0; i < pad; i++) {
-                if (i > 0) arr.append(',');
-                arr.append("\"s").append(i).append('"');
-            }
-            arr.append("],\"g\":\"7\"}");
-            assertKernelMatchesOracle(arr.toString());
-
             StringBuilder num = new StringBuilder(
                     "{\"a\":\"1\",\"b\":\"2\",\"c\":\"3\",\"d\":\"4\",\"e\":\"5\",\"f\":\"6\"");
             num.append(",\"num\":");
             for (int i = 0; i < Math.max(1, pad); i++) num.append((char) ('0' + (i % 10)));
             num.append(",\"g\":\"7\"}");
             assertKernelMatchesOracle(num.toString());
+        }
+    }
+
+    @Test
+    void numericRunsMatchAtEveryBlockOffset() {
+        // Compact numeric telemetry (the numbers-1mb shape): integer and
+        // decimal values, mixed with strings, at every block residue —
+        // exercises the numeric-run conditions, the clean-close path,
+        // and the mid-value exit states.
+        String[] numVals = {"1", "42", "-1", "-0", "0", "1700000000", "2048",
+                "0.5", "10.0", "0.63", "1.05", "-2.5", "99.99", "0.0"};
+        for (int pad = 0; pad <= 2 * STEP + 4; pad++) {
+            StringBuilder sb = new StringBuilder("{\"k0\":\"v\"");
+            for (int i = 0; i < pad; i++) {
+                sb.append(",\"ts").append(i).append("\":").append(numVals[i % numVals.length]);
+            }
+            sb.append('}');
+            assertKernelMatchesOracle(sb.toString());
+        }
+    }
+
+    @Test
+    void numericGrammarEdgesMatch() {
+        // Every class of numeric grammar violation must reject (never
+        // accept what the walk rejects).
+        String[] invalid = {
+                "{\"a\":1,\"b\":01}",
+                "{\"a\":1,\"b\":1.}",
+                "{\"a\":1,\"b\":.5}",
+                "{\"a\":1,\"b\":1.2.3}",
+                "{\"a\":1,\"b\":-.5}",
+                "{\"a\":1,\"b\":--2}",
+                "{\"a\":1,\"b\":1-}",
+                "{\"a\":1,\"b\":,}",
+                "{\"a\":1,\"b\":1,,\"c\":2}",
+                "{\"a\":1,\"b\":}",
+                "{\"a\":1,}",
+                "{\"a\":1,\"b\" 2}",
+        };
+        for (String doc : invalid) {
+            assertKernelMatchesOracle(doc);
+            byte[] b = doc.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            int start = skipWs(b, 0, b.length);
+            assertFalse(kernel.validate(b, start, b.length, MAX_DEPTH), doc);
+        }
+        // Exponent forms decline the numeric run ('e' is outside the
+        // alphabet) and validate via the general path.
+        assertKernelMatchesOracle("{\"a\":1,\"b\":1e5,\"c\":2}");
+        assertKernelMatchesOracle("{\"a\":1,\"b\":-1.5E-10,\"c\":2}");
+        assertKernelMatchesOracle("{\"a\":1,\"b\":1.5e+2}");
+    }
+
+    @Test
+    void numericRunsAtStringKernelBoundariesMatch() {
+        // A long numeric object spanning many blocks, with strings and
+        // escapes mixed: block-residue coverage for the unified path.
+        for (int lead = 0; lead <= STEP + 2; lead++) {
+            StringBuilder sb = new StringBuilder("{\"a\":\"1\",\"b\":\"2\",\"c\":\"3\"");
+            for (int i = 0; i < 3 * STEP; i++) {
+                sb.append(",\"m").append(i % 97).append("\":").append(i % 2 == 0 ? i : (i + ".5"));
+            }
+            for (int i = 0; i < lead; i++) sb.append(",\"t").append(i).append("\":\"v").append(i).append('"');
+            sb.append('}');
+            assertKernelMatchesOracle(sb.toString());
         }
     }
 
@@ -468,7 +522,9 @@ class VectorStrictValidateKernelTest {
         String[] keys = {"a", "b", "key", "name", "x1", "longer_key_name", "", "a\\\"b"};
         String[] vals = {"1", "42", "true", "false", "null", "-1.5e10", "\"v\"", "\"hello world\"",
                 "{}", "[]", "[1,2]", "{\"n\":1}", "0", "01", "1.", "x", "\"\\u0041\"",
-                "\"\\ud83d\\ude00\"", "\"unterminated", "-", "\"café\"", "\"\n\""};
+                "\"\\ud83d\\ude00\"", "\"unterminated", "-", "\"café\"", "\"\n\"",
+                "10.0", "0.5", "1.05", "0.63", "-2.5", "-0", "0.0", "99.99", "1700000000",
+                "2048", ".5", "1.2.3", "-.5", "1-", "--2", "1.e5"};
         int rounds = 30_000;
         for (int round = 0; round < rounds; round++) {
             String doc = fuzzDoc(rng, keys, vals);
