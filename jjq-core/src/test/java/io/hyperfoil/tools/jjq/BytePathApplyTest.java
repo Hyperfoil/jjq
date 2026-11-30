@@ -65,6 +65,11 @@ class BytePathApplyTest {
         assertTrue(JqProgram.compile("has(\"a\")").hasBytePathPlan());
         assertTrue(JqProgram.compile(".cfg | has(\"build\")").hasBytePathPlan());
         assertTrue(JqProgram.compile(".items | has(0)").hasBytePathPlan());
+        assertTrue(JqProgram.compile("[.items[] | select(.status == \"ok\") | .id]").hasBytePathPlan());
+        assertTrue(JqProgram.compile("[.items[] | select(.status != \"bad\") | {id, name}]").hasBytePathPlan());
+        assertTrue(JqProgram.compile("[.items[] | select(.score >= -5)]").hasBytePathPlan());
+        assertTrue(JqProgram.compile("[.items[] | select(\"ok\" == .meta.status) | .meta.id]").hasBytePathPlan());
+        assertTrue(JqProgram.compile("[.[] | select(. > 5)]").hasBytePathPlan());
 
         // Unsupported shapes decline cleanly and fall back
         assertFalse(JqProgram.compile(".").hasBytePathPlan());
@@ -73,6 +78,9 @@ class BytePathApplyTest {
         assertFalse(JqProgram.compile("has(-1)").hasBytePathPlan());
         assertFalse(JqProgram.compile("has(1.5)").hasBytePathPlan());
         assertFalse(JqProgram.compile("has(.k)").hasBytePathPlan());
+        assertFalse(JqProgram.compile("[.items[] | select(.a == .b) | .id]").hasBytePathPlan());
+        assertFalse(JqProgram.compile("[.items[] | select(1 == 1) | .id]").hasBytePathPlan());
+        assertFalse(JqProgram.compile("[.items[] | select(.a) | .id]").hasBytePathPlan());
         assertFalse(JqProgram.compile("[.items[] | {a} | .a]").hasBytePathPlan());
         assertFalse(JqProgram.compile("[.items[] | .a | {b}]").hasBytePathPlan());
         assertFalse(JqProgram.compile(".[-1]").hasBytePathPlan());
@@ -415,6 +423,55 @@ class BytePathApplyTest {
     }
 
     @Test
+    void collectSelectShapeParityAndEarlyStop() {
+        String json = "{\"items\":["
+                + "{\"id\":1,\"status\":\"ok\",\"score\":10,\"active\":true,\"meta\":{\"tag\":\"a\"}},"
+                + "{\"id\":2,\"status\":\"err\",\"score\":-5,\"active\":false,\"meta\":{\"tag\":\"b\"}},"
+                + "{\"id\":3,\"status\":\"\\u006fk\",\"score\":10.0,\"active\":null,\"meta\":{\"tag\":\"a\"}},"
+                + "{\"id\":4,\"status\":99,\"score\":0,\"meta\":{}},"
+                + "null"
+                + "],\"nums\":[-10,0,3,5,6,20],\"strs\":[\"a\",\"\\u0061\",\"b\",1]}";
+        // String == / != including escaped wire string and non-string value in same field
+        assertMatchesEager("[.items[] | select(.status == \"ok\") | .id]", json);
+        assertMatchesEager("[.items[] | select(.status != \"ok\") | .id]", json);
+        assertMatchesEager("[.items[] | select(\"ok\" == .status) | {id, score}]", json);
+        // Numeric comparisons including negative constant and 10 == 10.0
+        assertMatchesEager("[.items[] | select(.score == 10) | .id]", json);
+        assertMatchesEager("[.items[] | select(.score > 0) | .id]", json);
+        assertMatchesEager("[.items[] | select(.score >= -5) | .id]", json);
+        assertMatchesEager("[.items[] | select(.score < 0) | .id]", json);
+        assertMatchesEager("[.items[] | select(-5 <= .score) | .id]", json);
+        // Boolean and null predicates (including null element matching == null)
+        assertMatchesEager("[.items[] | select(.active == true) | .id]", json);
+        assertMatchesEager("[.items[] | select(.active == null) | .id]", json);
+        assertMatchesEager("[.items[] | select(.active == null) | {id}]", json);
+        // Identity tail (emit whole matched element)
+        assertMatchesEager("[.items[] | select(.status == \"ok\")]", json);
+        assertMatchesEager("[.items[] | select(.active == null)]", json);
+        // Nested predicate chain + nested tail chain
+        assertMatchesEager("[.items[] | select(.meta.tag == \"a\") | .meta.tag]", json);
+        // Bare element predicates on scalar arrays
+        assertMatchesEager("[.nums[] | select(. > 3)]", json);
+        assertMatchesEager("[.nums[] | select(. <= 0)]", json);
+        assertMatchesEager("[.strs[] | select(. == \"a\")]", json);
+        assertMatchesEager("[.strs[] | select(. != \"a\")]", json);
+        // Empty array; missing prefix throws "Cannot iterate over null" identically
+        assertMatchesEager("[.empty[] | select(.a == 1) | .b]", "{\"empty\":[]}");
+        assertErrorMatchesEager("[.missing[] | select(.a == 1) | .b]", json);
+        // Error parity: scalar element indexed by predicate, non-array prefix, trailing comma
+        assertErrorMatchesEager("[.items[] | select(.k == 1) | .v]", "{\"items\":[1,2]}");
+        assertErrorMatchesEager("[.items[] | select(.k == 1) | .v]", "{\"items\":{\"a\":1}}");
+        assertMatchesEager("[.nums[] | select(. >= 0)]", "{\"nums\":[-1,2,]}");
+
+        // Early-stop proof: trailing garbage after array never parses
+        byte[] trailing = "{\"items\":[{\"k\":\"skip\",\"big\":{\"x\":[1,2,3]}},{\"k\":\"hit\",\"v\":42}],\"broken\":"
+                .getBytes(StandardCharsets.UTF_8);
+        JqProgram prog = JqProgram.compile("[.items[] | select(.k == \"hit\") | .v]");
+        assertTrue(prog.hasBytePathPlan());
+        assertEquals("[42]", prog.apply(trailing).toJsonString());
+    }
+
+    @Test
     void escapedKeysAndUnicodeFallBackCleanly() {
         // Escaped key on wire matching target name
         assertMatchesEager(".user", "{\"\\u0075ser\":\"bob\"}");
@@ -497,12 +554,28 @@ class BytePathApplyTest {
             String[] twExprs = {
                 ".search_metadata.count",
                 ".statuses[0].user.screen_name",
-                "[.statuses[] | .id]"
+                "[.statuses[] | .id]",
+                "[.statuses[] | select(.metadata.iso_language_code == \"ja\") | .id]",
+                "[.statuses[] | select(.retweet_count > 0) | {id, retweet_count}]"
             };
             for (String expr : twExprs) {
                 JqProgram p = JqProgram.compile(expr);
                 assertTrue(p.hasBytePathPlan(), "Expected BytePathPlan for: " + expr);
                 assertEquals(p.apply(parsedTw), p.apply(twBytes), "Twitter parity failed for: " + expr);
+            }
+        }
+        Path numbers = benchData.resolve("numbers-1mb.json");
+        if (Files.exists(numbers)) {
+            byte[] numBytes = Files.readAllBytes(numbers);
+            JqValue parsedNum = JqValues.parse(numBytes);
+            String[] numExprs = {
+                "[.[] | select(.err > 0) | .ts]",
+                "[.[] | select(.cpu >= 50) | {ts, cpu}]"
+            };
+            for (String expr : numExprs) {
+                JqProgram p = JqProgram.compile(expr);
+                assertTrue(p.hasBytePathPlan(), "Expected BytePathPlan for: " + expr);
+                assertEquals(p.apply(parsedNum), p.apply(numBytes), "Numbers parity failed for: " + expr);
             }
         }
     }

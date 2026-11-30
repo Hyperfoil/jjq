@@ -2825,6 +2825,18 @@ public final class JqValues {
                 prefixFields, prefixIndices, targetKey, targetIndex);
     }
 
+    /** @hidden */
+    public static JqValue extractCollectSelect(byte[] bytes, int offset, int length,
+                                               byte[][] prefixFields, int[] prefixIndices,
+                                               byte[][] predFields, int[] predIndices,
+                                               int predOp, JqValue predConst, byte[] predStringBytes,
+                                               byte[][] tailFields, int[] tailIndices,
+                                               String[] outKeys, byte[][] srcFields) {
+        return JsonByteSkipper.extractCollectSelect(bytes, offset, length,
+                prefixFields, prefixIndices, predFields, predIndices, predOp, predConst, predStringBytes,
+                tailFields, tailIndices, outKeys, srcFields);
+    }
+
     static JqValue parseValueBytes(JsonByteReader r, int depth) {
         r.skipWs();
         // Single diversion keeps this hot dispatch at baseline size: the JIT
