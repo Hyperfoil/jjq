@@ -1,0 +1,500 @@
+package io.hyperfoil.tools.jjq.vector;
+
+import io.hyperfoil.tools.jjq.value.JsonStrictValidateKernel;
+import jdk.incubator.vector.ByteVector;
+import jdk.incubator.vector.VectorOperators;
+import jdk.incubator.vector.VectorSpecies;
+
+/**
+ * Vector API whole-document strict JSON validator (issue #211 Phase 4
+ * follow-up).
+ *
+ * <p>Two complementary mechanisms:</p>
+ *
+ * <p><b>Layer 1 — KV-run fast path</b> ({@link #validateObject}): when
+ * an object's interior is compact (no whitespace between tokens) and
+ * every value is a string, entire 64-byte blocks are proven valid in
+ * pure bitmask algebra — no per-token loop, no branches per string.
+ * From the quote mask and prefix-XOR in-string mask, five conditions
+ * check that: only {@code :} and {@code ,} appear outside strings,
+ * every delimiter immediately follows a closing quote, every opening
+ * quote immediately follows a delimiter, and colons/commas alternate.
+ * A passing block costs ~15 cycles (versus ~280 for the general
+ * walk's per-token work); on the 14 MB production fixture, 96.7% of
+ * blocks qualify. Any block containing a number, nested container,
+ * whitespace, backslash or non-ASCII byte breaks the run and hands
+ * off to the general path at the exact boundary state.</p>
+ *
+ * <p><b>Layer 2 — general fallback</b>: the standard recursive walk
+ * with vector string scanning (one 64-byte vector load per string
+ * instead of the scalar SWAR's 8-byte steps) for everything the fast
+ * path declines.</p>
+ *
+ * <p><b>Engage gate</b>: a four-block compactness probe runs before
+ * any walking. Pretty-printed, escape-bearing and non-ASCII-headed
+ * documents — shapes where the fast path cannot engage and the
+ * general walk has no edge over the caller's — decline upfront so
+ * the caller's own walk serves them unchanged.</p>
+ *
+ * <p>The kernel only positively validates; every rejection or decline
+ * returns {@code false} so the caller's scalar walk produces the
+ * definitive answer and error. Acceptance divergence from the scalar
+ * walk is impossible by construction: the fast path proves blocks with
+ * exact bitmask equalities, and the general path mirrors the walk's
+ * grammar check-for-check.</p>
+ */
+public final class VectorStrictValidateKernel implements JsonStrictValidateKernel {
+
+    // Block algebra packs one lane per bit into a long, so the block
+    // species is capped at 64 lanes: on a future wider platform the
+    // preferred species would silently truncate in Mask.toLong().
+    private static final VectorSpecies<Byte> SPECIES = blockSpecies();
+    private static final int STEP = SPECIES.length();
+    private static final long BLOCK_MASK = STEP >= 64 ? -1L : ((1L << STEP) - 1);
+    private static final long TOP_BIT = 1L << (STEP - 1);
+
+    private static VectorSpecies<Byte> blockSpecies() {
+        VectorSpecies<Byte> preferred = VectorSupport.preferredSpecies();
+        return preferred.length() <= 64 ? preferred : ByteVector.SPECIES_64;
+    }
+
+    @Override
+    public boolean isEnabled() {
+        return VectorKernels.isSupported();
+    }
+
+    @Override
+    public boolean validate(byte[] d, int start, int end, int maxDepth) {
+        // Compactness probe: the KV-run fast path only pays on compact
+        // input, and this kernel's general walk is marginally slower
+        // than the caller's walk on pretty-printed or escape-bearing
+        // documents. Decline those upfront (four vector loads) so the
+        // caller's walk serves them at its own speed. Compact heads
+        // proceed to full validation. Any decline is sound — the
+        // caller re-walks and produces the definitive answer.
+        if (!compactHead(d, start, end)) return false;
+        int p = validateValue(d, start, end, 0, maxDepth);
+        return p >= 0 && skipWs(d, p, end) == end;
+    }
+
+    /**
+     * True when the document's first blocks look compact: pure ASCII,
+     * no backslashes anywhere, and no whitespace, control or non-ASCII
+     * byte outside strings (one signed {@code < 0x21} compare catches
+     * all three classes). Pretty-printed and escape-bearing heads
+     * decline; string-spanning boundaries carry the in-string parity
+     * across blocks. Documents shorter than one block pass trivially.
+     */
+    static boolean compactHead(byte[] d, int start, int end) {
+        int q = start;
+        int blocks = 0;
+        boolean inStr = false;
+        while (q + STEP <= end && blocks < 4) {
+            ByteVector v = ByteVector.fromArray(SPECIES, d, q);
+            if (v.compare(VectorOperators.EQ, (byte) '\\').toLong() != 0) {
+                return false; // escape-bearing head
+            }
+            long quotes = v.compare(VectorOperators.EQ, (byte) '"').toLong();
+            long inStrM = prefixXor(quotes);
+            if (inStr) inStrM ^= BLOCK_MASK;
+            long low = v.compare(VectorOperators.LT, (byte) 0x21).toLong();
+            if ((low & ~inStrM & BLOCK_MASK) != 0) {
+                return false; // whitespace, control or non-ASCII outside strings
+            }
+            inStr ^= (Long.bitCount(quotes) & 1) != 0;
+            q += STEP;
+            blocks++;
+        }
+        return true;
+    }
+
+    // ==================================================================
+    // Value dispatch
+    // ==================================================================
+
+    private static int validateValue(byte[] d, int p, int end, int level, int maxDepth) {
+        if (p >= end) return -1;
+        byte b = d[p];
+        switch (b) {
+            case '{': return validateObject(d, p, end, level + 1, maxDepth);
+            case '[': return validateArray(d, p, end, level + 1, maxDepth);
+            case '"': return validateString(d, p, end);
+            case 't': return expect(d, p, end, "true");
+            case 'f': return expect(d, p, end, "false");
+            case 'n': return expect(d, p, end, "null");
+            default:
+                return (b == '-' || (b >= '0' && b <= '9')) ? validateNumber(d, p, end) : -1;
+        }
+    }
+
+    // ==================================================================
+    // Object validation with KV-run fast path
+    // ==================================================================
+
+    private static int validateObject(byte[] d, int p, int end, int level, int maxDepth) {
+        if (level > maxDepth) return -1;
+        p++; // consume '{'
+        p = skipWs(d, p, end);
+        if (p >= end) return -1;
+        if (d[p] == '}') return p + 1;
+
+        while (true) {
+            // === KV-RUN FAST PATH ===
+            // Gate: only attempt when compact (prev byte ',' and current '"').
+            // Fused into this method on purpose: extracting it made the
+            // run non-inlinable and cost 15-20% on both fixtures.
+            if (p > 0 && d[p - 1] == ',' && d[p] == '"' && p + STEP <= end) {
+                boolean inStr = false, prevCloseQ = false, prevDelim = true, expColon = true;
+                int strOpen = -1;
+                int fp = p;
+
+                while (fp + STEP <= end) {
+                    ByteVector v = ByteVector.fromArray(SPECIES, d, fp);
+                    long nonAscii = v.compare(VectorOperators.LT, (byte) 0).toLong();
+                    if (nonAscii != 0) break;
+                    long backs = v.compare(VectorOperators.EQ, (byte) '\\').toLong();
+                    if (backs != 0) break;
+
+                    long quotes = v.compare(VectorOperators.EQ, (byte) '"').toLong();
+                    long inStrM = prefixXor(quotes);
+                    if (inStr) inStrM ^= BLOCK_MASK;
+                    long openQ = quotes & inStrM;
+                    long closeQ = quotes & ~inStrM;
+                    long outside = (~inStrM & ~quotes) & BLOCK_MASK;
+                    long colons = v.compare(VectorOperators.EQ, (byte) ':').toLong() & outside;
+                    long commas = v.compare(VectorOperators.EQ, (byte) ',').toLong() & outside;
+                    long delims = colons | commas;
+
+                    // Cond 1: pure ASCII, no backslashes (checked above).
+                    // Cond 2: only ':' and ',' outside strings.
+                    if (delims != outside) break;
+                    // Cond 3: every delim immediately follows a closing quote,
+                    // and every position after a close is a delim.
+                    if ((((closeQ << 1) & BLOCK_MASK) | (prevCloseQ ? 1L : 0L)) != delims) break;
+                    // Cond 4: every opening quote immediately follows a delim,
+                    // and every position after a delim is an opening quote.
+                    if ((((delims << 1) & BLOCK_MASK) | (prevDelim ? 1L : 0L)) != openQ) break;
+                    // Cond 5: colons and commas alternate (first delim type
+                    // determined by the expectColon carry).
+                    long pfx = prefixXor(delims);
+                    if (colons != (expColon ? (delims & pfx) : (delims & ~pfx))) break;
+
+                    // Block proven — update carries.
+                    if (openQ != 0) {
+                        // Highest set bit: numberOfLeadingZeros counts
+                        // from bit 63 regardless of species width, so the
+                        // lane index is 63 - nlz (NOT STEP - 1 - nlz).
+                        strOpen = fp + (Long.SIZE - 1 - Long.numberOfLeadingZeros(openQ));
+                    }
+                    inStr ^= (Long.bitCount(quotes) & 1) != 0;
+                    prevCloseQ = (closeQ & TOP_BIT) != 0;
+                    prevDelim = (delims & TOP_BIT) != 0;
+                    expColon ^= (Long.bitCount(delims) & 1) != 0;
+                    fp += STEP;
+                }
+
+                if (fp > p) {
+                    p = fp;
+                    // Transition from the fast path's boundary state to the
+                    // general parse. The four exit states map to known
+                    // positions in the KV cycle; at most one value still
+                    // needs validating before the loop resumes at
+                    // "expect key".
+                    if (inStr) {
+                        // A string is still open: its opening quote is at
+                        // strOpen (tracked through the fast-path blocks).
+                        p = validateString(d, strOpen, end);
+                        if (p < 0) return -1;
+                        prevCloseQ = true;
+                    }
+                    if (prevCloseQ) {
+                        if (expColon) {
+                            // A key string just closed: expect ':'.
+                            p = skipWs(d, p, end);
+                            if (p >= end || d[p] != ':') return -1;
+                            p = skipWs(d, p + 1, end);
+                            if (p >= end) return -1;
+                            // Fall through to value validation below.
+                        } else {
+                            // A value string just closed: expect ',' or '}'.
+                            p = skipWs(d, p, end);
+                            if (p >= end) return -1;
+                            if (d[p] == '}') return p + 1;
+                            if (d[p] != ',') return -1;
+                            p = skipWs(d, p + 1, end);
+                            if (p >= end) return -1;
+                            continue; // at "expect key"
+                        }
+                    } else if (prevDelim && !expColon) {
+                        // After ':': at "expect value" — fall through.
+                    } else {
+                        // After ',': at "expect key". (The fourth
+                        // combination — no close and no delim at a proven
+                        // block's last byte — is unreachable: outside-string
+                        // bytes are only ':' and ',', so the last byte is a
+                        // close, a delim, or in-string.)
+                        continue;
+                    }
+                    // At "expect value": validate it, then handle ',' or '}'.
+                    p = validateValue(d, p, end, level, maxDepth);
+                    if (p < 0) return -1;
+                    p = skipWs(d, p, end);
+                    if (p >= end) return -1;
+                    if (d[p] == '}') return p + 1;
+                    if (d[p] != ',') return -1;
+                    p = skipWs(d, p + 1, end);
+                    if (p >= end) return -1;
+                    continue;
+                }
+                // Fast path did not advance — fall through to general path.
+            }
+
+            // === GENERAL PATH ===
+            if (p >= end || d[p] != '"') return -1;
+            p = validateString(d, p, end);
+            if (p < 0) return -1;
+            p = skipWs(d, p, end);
+            if (p >= end || d[p] != ':') return -1;
+            p = skipWs(d, p + 1, end);
+            if (p >= end) return -1;
+            p = validateValue(d, p, end, level, maxDepth);
+            if (p < 0) return -1;
+            p = skipWs(d, p, end);
+            if (p >= end) return -1;
+            byte sep = d[p];
+            if (sep == '}') return p + 1;
+            if (sep != ',') return -1;
+            p = skipWs(d, p + 1, end);
+            if (p >= end) return -1;
+        }
+    }
+
+    // ==================================================================
+    // Array validation (general path)
+    // ==================================================================
+
+    private static int validateArray(byte[] d, int p, int end, int level, int maxDepth) {
+        if (level > maxDepth) return -1;
+        p++; // consume '['
+        p = skipWs(d, p, end);
+        if (p >= end) return -1;
+        if (d[p] == ']') return p + 1;
+        while (true) {
+            p = validateValue(d, p, end, level, maxDepth);
+            if (p < 0) return -1;
+            p = skipWs(d, p, end);
+            if (p >= end) return -1;
+            byte sep = d[p];
+            if (sep == ']') return p + 1;
+            if (sep != ',') return -1;
+            p = skipWs(d, p + 1, end);
+            if (p >= end || d[p] == ']') return -1;
+        }
+    }
+
+    // ==================================================================
+    // String validation (vector fast path for clean, scalar for escapes)
+    // ==================================================================
+
+    /**
+     * Validate a string starting at its opening quote. Clean strings use
+     * one vector load per 64 bytes; escape-bearing strings fall to the
+     * SWAR path which owns all escape validation (paired surrogates
+     * included).
+     *
+     * @return the offset past the closing quote, or -1
+     */
+    static int validateString(byte[] d, int pos, int end) {
+        int p = pos + 1;
+        while (p + STEP <= end) {
+            ByteVector v = ByteVector.fromArray(SPECIES, d, p);
+            long hit = v.compare(VectorOperators.EQ, (byte) '"').toLong()
+                    | v.compare(VectorOperators.EQ, (byte) '\\').toLong();
+            if (hit != 0) {
+                int idx = Long.numberOfTrailingZeros(hit);
+                if (d[p + idx] == '"') return p + idx + 1;
+                // Backslash: revalidate scalar (escape validation).
+                return validateStringScalar(d, pos, end);
+            }
+            p += STEP;
+        }
+        while (p < end) {
+            if (d[p] == '"') return p + 1;
+            if (d[p] == '\\') return validateStringScalar(d, pos, end);
+            p++;
+        }
+        return -1; // unterminated
+    }
+
+    /**
+     * SWAR string validation with full escape checking. Mirrors
+     * {@code StrictByteValidator.validateStringScalar} (8-byte steps,
+     * escape validation inline) — keep in sync. The differential fuzz
+     * pins agreement against a byte-wise oracle.
+     */
+    static int validateStringScalar(byte[] d, int pos, int end) {
+        int p = pos + 1;
+        while (p + 8 <= end) {
+            long word = loadLong(d, p);
+            long hit = applyPattern(word, QUOTE_PATTERN)
+                     | applyPattern(word, BACKSLASH_PATTERN);
+            if (hit != 0) {
+                p += Long.numberOfTrailingZeros(hit) >>> 3;
+                if (d[p] == '"') return p + 1;
+                p = validateEscape(d, p + 1, end);
+                if (p < 0) return -1;
+                continue;
+            }
+            p += 8;
+        }
+        while (p < end) {
+            byte b = d[p];
+            if (b == '"') return p + 1;
+            if (b == '\\') {
+                p = validateEscape(d, p + 1, end);
+                if (p < 0) return -1;
+                continue;
+            }
+            p++;
+        }
+        return -1;
+    }
+
+    /**
+     * Escape validation with surrogate pairing. Mirrors
+     * {@code StrictByteValidator.validateEscape} — keep in sync.
+     */
+    private static int validateEscape(byte[] d, int p, int end) {
+        if (p >= end) return -1;
+        int e = d[p] & 0xFF;
+        switch (e) {
+            case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
+                return p + 1;
+            case 'u': {
+                if (p + 5 > end) return -1;
+                for (int i = 1; i <= 4; i++) {
+                    if (!isHex(d[p + i] & 0xFF)) return -1;
+                }
+                int unit = (hexVal(d[p + 1]) << 12) | (hexVal(d[p + 2]) << 8)
+                        | (hexVal(d[p + 3]) << 4) | hexVal(d[p + 4]);
+                if (unit >= 0xD800 && unit <= 0xDBFF) {
+                    if (p + 11 > end || d[p + 5] != '\\' || d[p + 6] != 'u'
+                            || !isHex(d[p + 7] & 0xFF) || !isHex(d[p + 8] & 0xFF)
+                            || !isHex(d[p + 9] & 0xFF) || !isHex(d[p + 10] & 0xFF)) {
+                        return -1;
+                    }
+                    int low = (hexVal(d[p + 7]) << 12) | (hexVal(d[p + 8]) << 8)
+                            | (hexVal(d[p + 9]) << 4) | hexVal(d[p + 10]);
+                    if (low < 0xDC00 || low > 0xDFFF) return -1;
+                    return p + 11;
+                }
+                if (unit >= 0xDC00 && unit <= 0xDFFF) return -1;
+                return p + 5;
+            }
+            default:
+                return -1;
+        }
+    }
+
+    // ==================================================================
+    // Number validation (mirrors StrictByteValidator — keep in sync)
+    // ==================================================================
+
+    static int validateNumber(byte[] d, int p, int end) {
+        if (d[p] == '-') {
+            p++;
+            if (p >= end) return -1;
+        }
+        if (d[p] == '0') {
+            p++;
+        } else if (d[p] >= '1' && d[p] <= '9') {
+            while (p < end && isDigit(d[p])) p++;
+        } else {
+            return -1;
+        }
+        if (p < end && isDigit(d[p])) return -1; // leading zero
+        if (p < end && d[p] == '.') {
+            p++;
+            int frac = 0;
+            while (p < end && isDigit(d[p])) { p++; frac++; }
+            if (frac == 0) return -1;
+        }
+        if (p < end && (d[p] == 'e' || d[p] == 'E')) {
+            p++;
+            if (p < end && (d[p] == '+' || d[p] == '-')) p++;
+            int exp = 0;
+            while (p < end && isDigit(d[p])) { p++; exp++; }
+            if (exp == 0) return -1;
+        }
+        return p;
+    }
+
+    // ==================================================================
+    // Scalar helpers
+    // ==================================================================
+
+    // SWAR quote/backslash patterns, replicated from jjq-core's
+    // package-private SwarUtil (Netty/Lemire zero-byte detection) —
+    // keep in sync; the differential fuzz pins agreement.
+    private static final java.lang.invoke.VarHandle LONG_HANDLE =
+            java.lang.invoke.MethodHandles.byteArrayViewVarHandle(
+                    long[].class, java.nio.ByteOrder.LITTLE_ENDIAN);
+    private static final long QUOTE_PATTERN = compilePattern((byte) '"');
+    private static final long BACKSLASH_PATTERN = compilePattern((byte) '\\');
+
+    static long compilePattern(byte b) {
+        return (b & 0xFFL) * 0x101010101010101L;
+    }
+
+    static long applyPattern(long word, long pattern) {
+        long input = word ^ pattern;
+        long tmp = (input & 0x7F7F7F7F7F7F7F7FL) + 0x7F7F7F7F7F7F7F7FL;
+        return ~(tmp | input | 0x7F7F7F7F7F7F7F7FL);
+    }
+
+    static long loadLong(byte[] d, int offset) {
+        return (long) LONG_HANDLE.get(d, offset);
+    }
+
+    static int expect(byte[] d, int p, int end, String lit) {
+        if (p + lit.length() > end) return -1;
+        for (int i = 0; i < lit.length(); i++) {
+            if ((d[p + i] & 0xFF) != lit.charAt(i)) return -1;
+        }
+        return p + lit.length();
+    }
+
+    static int skipWs(byte[] d, int p, int end) {
+        while (p < end) {
+            byte b = d[p];
+            if (b != ' ' && b != '\n' && b != '\r' && b != '\t') break;
+            p++;
+        }
+        return p;
+    }
+
+    static boolean isDigit(byte b) { return b >= '0' && b <= '9'; }
+    static boolean isHex(int b) {
+        return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F');
+    }
+    static int hexVal(byte b) {
+        int v = b & 0xFF;
+        if (v <= '9') return v - '0';
+        if (v <= 'F') return v - 'A' + 10;
+        return v - 'a' + 10;
+    }
+
+    /**
+     * Hillis-Steele prefix XOR: bit i of the result is the XOR of bits
+     * 0..i of the input, giving the in-string parity at each position.
+     */
+    static long prefixXor(long x) {
+        x ^= x << 1;
+        x ^= x << 2;
+        x ^= x << 4;
+        x ^= x << 8;
+        x ^= x << 16;
+        x ^= x << 32;
+        return x;
+    }
+}

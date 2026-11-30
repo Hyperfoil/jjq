@@ -1,0 +1,61 @@
+package io.hyperfoil.tools.jjq.value;
+
+/**
+ * Optional service-provider interface for accelerating whole-document
+ * strict JSON validation (issue #211 Phase 4 follow-up).
+ *
+ * <p>Implemented by the opt-in {@code jjq-vector} module (JDK 27+,
+ * Vector API) and discovered via {@link java.util.ServiceLoader}. This
+ * interface lives in {@code jjq-core} so the core module keeps zero
+ * compile-time dependencies: when no implementation is on the classpath
+ * (the default, including GraalVM native images without the vector
+ * module), {@code jjq-core} runs its portable scalar walk
+ * unchanged.</p>
+ *
+ * <p>Not intended for direct use by application code.</p>
+ */
+public interface JsonStrictValidateKernel {
+
+    /**
+     * True when the accelerated path may run. Read dynamically so
+     * callers and tests can toggle implementations at runtime (for
+     * example via {@code -Djjq.vector.enabled=false}).
+     */
+    boolean isEnabled();
+
+    /**
+     * Validate that {@code [start, end)} holds exactly one strict-valid
+     * JSON value (modulo duplicate keys, which the caller handles by
+     * policy), with nesting at most {@code maxDepth}.
+     *
+     * <p>Pre-conditions (the caller checks before dispatching):</p>
+     * <ul>
+     *   <li>UTF-8 validity already established</li>
+     *   <li>BOM already rejected</li>
+     *   <li>Empty/whitespace-only range already rejected</li>
+     *   <li>{@code start} points at the first non-whitespace byte</li>
+     * </ul>
+     *
+     * <p>Contract — identical to {@code StrictByteValidator.validate}'s
+     * walk:</p>
+     * <ul>
+     *   <li>{@code true} only when the range positively holds one
+     *       strict-valid JSON value with trailing whitespace only</li>
+     *   <li>{@code false} when the range is invalid OR the kernel
+     *       declines (the caller then runs the existing scalar walk,
+     *       which produces the definitive answer and error)</li>
+     * </ul>
+     *
+     * <p>The kernel must never accept anything the scalar walk rejects
+     * (acceptance divergence would push invalid documents through the
+     * TRUST_UNIQUE fast path); extra rejections are safe, just
+     * slower.</p>
+     *
+     * @param bytes    the UTF-8 JSON buffer
+     * @param start    first non-whitespace byte of the value
+     * @param end      one past the last byte of the range
+     * @param maxDepth maximum tolerated nesting depth
+     * @return true when the range holds one strict-valid value
+     */
+    boolean validate(byte[] bytes, int start, int end, int maxDepth);
+}

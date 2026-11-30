@@ -1,0 +1,648 @@
+package io.hyperfoil.tools.jjq.vector;
+
+import io.hyperfoil.tools.jjq.value.JsonStrictValidateKernel;
+import io.hyperfoil.tools.jjq.value.JqValues;
+import io.hyperfoil.tools.jjq.value.ParseOptions;
+import org.junit.jupiter.api.Test;
+
+import java.nio.charset.StandardCharsets;
+import java.util.Random;
+import java.util.ServiceLoader;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+/**
+ * Differential pin for the vector whole-document strict validator
+ * (issue #211 Phase 4 follow-up). On compact-headed documents the
+ * kernel is a complete grammar mirror of the scalar walk, so kernel
+ * and oracle must agree exactly (not just one-directionally) on
+ * every shape: compact KV runs that engage the block fast path,
+ * block-boundary transitions at every species residue, and malformed
+ * separators. Pretty-printed, escape-bearing and non-ASCII heads
+ * decline upfront (the compactness probe) and must return false.
+ * The end-to-end differential additionally drives
+ * {@code JqValues.strictValidate} with the module enabled and
+ * disabled — the dispatch in {@code StrictByteValidator} must not
+ * change a single decision.
+ */
+class VectorStrictValidateKernelTest {
+
+    private static final ParseOptions TRUST_UNIQUE =
+            ParseOptions.defaults().withDuplicatePolicy(ParseOptions.DuplicatePolicy.TRUST_UNIQUE);
+    private static final int MAX_DEPTH = 10_000;
+
+    private final VectorStrictValidateKernel kernel = new VectorStrictValidateKernel();
+    private static final int STEP = VectorSupport.preferredSpecies().length();
+
+    // ------------------------------------------------------------------
+    // Scalar oracle: mirrors StrictByteValidator's kernel-less walk
+    // (grammar only — UTF-8, BOM and emptiness are the caller's
+    // pre-checks and deliberately absent here, matching the SPI's
+    // pre-condition contract).
+    // ------------------------------------------------------------------
+
+    private static boolean oracle(byte[] d, int start, int end, int maxDepth) {
+        int p = oracleValue(d, start, end, 0, maxDepth);
+        if (p < 0) return false;
+        p = skipWs(d, p, end);
+        return p == end;
+    }
+
+    private static int oracleValue(byte[] d, int p, int end, int level, int maxDepth) {
+        if (p >= end) return -1;
+        byte b = d[p];
+        switch (b) {
+            case '{': return oracleObject(d, p, end, level + 1, maxDepth);
+            case '[': return oracleArray(d, p, end, level + 1, maxDepth);
+            case '"': return oracleString(d, p, end);
+            case 't': return expect(d, p, end, "true");
+            case 'f': return expect(d, p, end, "false");
+            case 'n': return expect(d, p, end, "null");
+            default:
+                return (b == '-' || (b >= '0' && b <= '9')) ? oracleNumber(d, p, end) : -1;
+        }
+    }
+
+    private static int oracleObject(byte[] d, int p, int end, int level, int maxDepth) {
+        if (level > maxDepth) return -1;
+        p = skipWs(d, p + 1, end);
+        if (p >= end) return -1;
+        if (d[p] == '}') return p + 1;
+        while (true) {
+            if (p >= end || d[p] != '"') return -1;
+            p = oracleString(d, p, end);
+            if (p < 0) return -1;
+            p = skipWs(d, p, end);
+            if (p >= end || d[p] != ':') return -1;
+            p = skipWs(d, p + 1, end);
+            if (p >= end) return -1;
+            p = oracleValue(d, p, end, level, maxDepth);
+            if (p < 0) return -1;
+            p = skipWs(d, p, end);
+            if (p >= end) return -1;
+            byte sep = d[p];
+            if (sep == '}') return p + 1;
+            if (sep != ',') return -1;
+            p = skipWs(d, p + 1, end);
+            if (p >= end) return -1;
+        }
+    }
+
+    private static int oracleArray(byte[] d, int p, int end, int level, int maxDepth) {
+        if (level > maxDepth) return -1;
+        p = skipWs(d, p + 1, end);
+        if (p >= end) return -1;
+        if (d[p] == ']') return p + 1;
+        while (true) {
+            p = oracleValue(d, p, end, level, maxDepth);
+            if (p < 0) return -1;
+            p = skipWs(d, p, end);
+            if (p >= end) return -1;
+            byte sep = d[p];
+            if (sep == ']') return p + 1;
+            if (sep != ',') return -1;
+            p = skipWs(d, p + 1, end);
+            if (p >= end || d[p] == ']') return -1;
+        }
+    }
+
+    private static int oracleString(byte[] d, int pos, int end) {
+        int p = pos + 1;
+        while (p < end) {
+            byte b = d[p];
+            if (b == '"') return p + 1;
+            if (b == '\\') {
+                p = oracleEscape(d, p + 1, end);
+                if (p < 0) return -1;
+                continue;
+            }
+            p++;
+        }
+        return -1;
+    }
+
+    private static int oracleEscape(byte[] d, int p, int end) {
+        if (p >= end) return -1;
+        int e = d[p] & 0xFF;
+        switch (e) {
+            case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
+                return p + 1;
+            case 'u': {
+                if (p + 5 > end) return -1;
+                for (int i = 1; i <= 4; i++) {
+                    if (!isHex(d[p + i] & 0xFF)) return -1;
+                }
+                int unit = (hexVal(d[p + 1]) << 12) | (hexVal(d[p + 2]) << 8)
+                        | (hexVal(d[p + 3]) << 4) | hexVal(d[p + 4]);
+                if (unit >= 0xD800 && unit <= 0xDBFF) {
+                    if (p + 11 > end || d[p + 5] != '\\' || d[p + 6] != 'u'
+                            || !isHex(d[p + 7] & 0xFF) || !isHex(d[p + 8] & 0xFF)
+                            || !isHex(d[p + 9] & 0xFF) || !isHex(d[p + 10] & 0xFF)) {
+                        return -1;
+                    }
+                    int low = (hexVal(d[p + 7]) << 12) | (hexVal(d[p + 8]) << 8)
+                            | (hexVal(d[p + 9]) << 4) | hexVal(d[p + 10]);
+                    if (low < 0xDC00 || low > 0xDFFF) return -1;
+                    return p + 11;
+                }
+                if (unit >= 0xDC00 && unit <= 0xDFFF) return -1;
+                return p + 5;
+            }
+            default:
+                return -1;
+        }
+    }
+
+    private static int oracleNumber(byte[] d, int p, int end) {
+        if (d[p] == '-') {
+            p++;
+            if (p >= end) return -1;
+        }
+        if (d[p] == '0') {
+            p++;
+        } else if (d[p] >= '1' && d[p] <= '9') {
+            while (p < end && isDigit(d[p])) p++;
+        } else {
+            return -1;
+        }
+        if (p < end && isDigit(d[p])) return -1;
+        if (p < end && d[p] == '.') {
+            p++;
+            int frac = 0;
+            while (p < end && isDigit(d[p])) { p++; frac++; }
+            if (frac == 0) return -1;
+        }
+        if (p < end && (d[p] == 'e' || d[p] == 'E')) {
+            p++;
+            if (p < end && (d[p] == '+' || d[p] == '-')) p++;
+            int exp = 0;
+            while (p < end && isDigit(d[p])) { p++; exp++; }
+            if (exp == 0) return -1;
+        }
+        return p;
+    }
+
+    private static int expect(byte[] d, int p, int end, String literal) {
+        if (p + literal.length() > end) return -1;
+        for (int i = 0; i < literal.length(); i++) {
+            if ((d[p + i] & 0xFF) != literal.charAt(i)) return -1;
+        }
+        return p + literal.length();
+    }
+
+    private static int skipWs(byte[] d, int p, int end) {
+        while (p < end) {
+            byte b = d[p];
+            if (b != ' ' && b != '\n' && b != '\r' && b != '\t') break;
+            p++;
+        }
+        return p;
+    }
+
+    private static boolean isDigit(byte b) { return b >= '0' && b <= '9'; }
+
+    private static boolean isHex(int b) {
+        return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F');
+    }
+
+    private static int hexVal(byte b) {
+        int v = b & 0xFF;
+        if (v <= '9') return v - '0';
+        if (v <= 'F') return v - 'A' + 10;
+        return v - 'a' + 10;
+    }
+
+    // ------------------------------------------------------------------
+    // Differential harness
+    // ------------------------------------------------------------------
+
+    private void assertKernelMatchesOracle(String doc) {
+        byte[] b = doc.getBytes(StandardCharsets.UTF_8);
+        assertKernelMatchesOracle(b);
+    }
+
+    private void assertKernelMatchesOracle(byte[] b) {
+        int start = skipWs(b, 0, b.length);
+        // The kernel validates compact-headed documents and declines
+        // the rest (probe heuristic); declines are always false.
+        boolean expected = VectorStrictValidateKernel.compactHead(b, start, b.length)
+                && oracle(b, start, b.length, MAX_DEPTH);
+        boolean actual = kernel.validate(b, start, b.length, MAX_DEPTH);
+        assertEquals(expected, actual,
+                "at start=" + start + " in [" + new String(b, StandardCharsets.ISO_8859_1) + "]");
+    }
+
+    // ------------------------------------------------------------------
+    // Curated documents
+    // ------------------------------------------------------------------
+
+    @Test
+    void validDocumentsMatch() {
+        assertKernelMatchesOracle("{}");
+        assertKernelMatchesOracle("[]");
+        assertKernelMatchesOracle("null");
+        assertKernelMatchesOracle("true");
+        assertKernelMatchesOracle("false");
+        assertKernelMatchesOracle("0");
+        assertKernelMatchesOracle("-0");
+        assertKernelMatchesOracle("123");
+        assertKernelMatchesOracle("-12.5e+10");
+        assertKernelMatchesOracle("\"\"");
+        assertKernelMatchesOracle("\"hello\"");
+        assertKernelMatchesOracle("\"\\ud83d\\ude00\"");
+        // Compact KV run — the fast path's target shape.
+        assertKernelMatchesOracle("{\"k1\":\"v1\",\"k2\":\"v2\",\"k3\":\"v3\"}");
+        assertKernelMatchesOracle("{\"a\":\"1\",\"b\":\"2\",\"nested\":{\"x\":\"y\"},\"c\":\"3\"}");
+        assertKernelMatchesOracle("{\"a\":[\"1\",\"2\"],\"b\":\"3\"}");
+        // Pretty-printed: fast path declines, general path serves.
+        assertKernelMatchesOracle("  {\n  \"a\" : \"1\",\n  \"b\" : [ 1, 2 ]\n}\n");
+        // Escapes and non-ASCII content in the general path.
+        assertKernelMatchesOracle("{\"a\":\"x\\n\\u0041\",\"b\":\"café 😀\"}");
+        // Duplicate keys are a policy question, not grammar.
+        assertKernelMatchesOracle("{\"a\":1,\"a\":2}");
+        // Raw control characters inside strings are accepted like the walk.
+        assertKernelMatchesOracle("{\"a\":\"x\ny\"}");
+        // Deep nesting within depth.
+        assertKernelMatchesOracle("{\"a\":{\"b\":{\"c\":{\"d\":[1,[2,[3]]]}}}}");
+    }
+
+    @Test
+    void invalidDocumentsMatch() {
+        assertKernelMatchesOracle("");
+        assertKernelMatchesOracle("   ");
+        assertKernelMatchesOracle("{");
+        assertKernelMatchesOracle("}");
+        separatorErrorsMatchAndReject();
+    }
+
+    private void separatorErrorsMatchAndReject() {
+        // Separator placement errors the fast path's bitmask conditions
+        // must catch (never accept what the walk rejects).
+        String[] invalid = {
+                "{\"a\":\"1\",\"b\":\"2\",\"c\":}",
+                "{\"a\":\"1\",\"b\":\"2\",\"c\"\"d\":1}",
+                "{\"a\":\"1\",\"b\":\"2\",,\"c\":1}",
+                "{\"a\":\"1\",\"b\":\"2\",\"c\"::\"d\"}",
+                "{\"a\":\"1\",\"b\":\"2\",\"c\":\"d\"\"e\":1}",
+                "{\"a\":\"1\",\"b\":\"2\",\"c\":,}",
+                "{\"a\":\"1\"\"b\":\"2\"}",
+                "{\"a\":\"1\",\"b\":\"2\",}",
+                "{\"a\":\"1\",\"b\":\"2\" \"c\":\"3\"}",
+                "{\"a\":}",
+                "{:\"a\":1}",
+                "{\"a\"\"b\":1}",
+                "{\"a\":1\"b\":2}",
+                "[1,2,]"};
+        for (String doc : invalid) {
+            assertKernelMatchesOracle(doc);
+            byte[] b = doc.getBytes(StandardCharsets.UTF_8);
+            int start = skipWs(b, 0, b.length);
+            assertFalse(kernel.validate(b, start, b.length, MAX_DEPTH), doc);
+            assertFalse(oracle(b, start, b.length, MAX_DEPTH), doc);
+        }
+    }
+
+    @Test
+    void depthLimitMatches() {
+        byte[] deep = utf8("{\"a\":".repeat(64) + "1" + "}".repeat(64));
+        int start = skipWs(deep, 0, deep.length);
+        assertTrue(kernel.validate(deep, start, deep.length, 100));
+        assertTrue(oracle(deep, start, deep.length, 100));
+        assertFalse(kernel.validate(deep, start, deep.length, 8));
+        assertFalse(oracle(deep, start, deep.length, 8));
+    }
+
+    @Test
+    void nonUtf8BytesAreGrammarOnlyAtKernelLevel() {
+        // The kernel never checks UTF-8 (the caller does, before
+        // dispatch) — raw high bytes inside strings are a grammar
+        // non-event, and the oracle agrees.
+        byte[] b = {'{', '"', 'a', '"', ':', '"', (byte) 0xFF, (byte) 0xFE, '"', '}'};
+        int start = skipWs(b, 0, b.length);
+        assertKernelMatchesOracle(b);
+        assertTrue(kernel.validate(b, start, b.length, MAX_DEPTH));
+    }
+
+    // ------------------------------------------------------------------
+    // Block-boundary transitions at every species residue
+    // ------------------------------------------------------------------
+
+    @Test
+    void kvRunsAtEveryBlockOffsetMatch() {
+        // A KV run preceded by padding shifts every block boundary
+        // across the run; pads 0..2*STEP+4 cover whole-block phases
+        // and residues on every species width.
+        for (int pad = 0; pad <= 2 * STEP + 4; pad++) {
+            StringBuilder sb = new StringBuilder("{\"pad\":\"");
+            for (int i = 0; i < pad; i++) sb.append('p');
+            sb.append("\",\"k1\":\"v1\",\"k2\":\"v2\",\"k3\":\"v3\",")
+              .append("\"k4\":\"v4\",\"k5\":\"v5\",\"k6\":\"v6\"}");
+            assertKernelMatchesOracle(sb.toString());
+        }
+    }
+
+    @Test
+    void stringsSpanningBlockBoundariesMatch() {
+        for (int strLen = STEP - 8; strLen <= 3 * STEP + 8; strLen += 7) {
+            StringBuilder sb = new StringBuilder("{\"a\":\"1\",\"b\":\"2\",\"long\":\"");
+            for (int i = 0; i < strLen; i++) sb.append('x');
+            sb.append("\",\"c\":\"3\",\"d\":\"4\"}");
+            assertKernelMatchesOracle(sb.toString());
+        }
+    }
+
+    @Test
+    void objectCloseAtBlockBoundariesMatch() {
+        for (int pad = 0; pad <= 2 * STEP + 4; pad++) {
+            StringBuilder sb = new StringBuilder("{");
+            for (int i = 0; i < 20; i++) {
+                if (i > 0) sb.append(',');
+                sb.append("\"k").append(i).append("\":\"v").append(i).append('"');
+            }
+            sb.append(",\"pad\":\"");
+            for (int i = 0; i < pad; i++) sb.append('p');
+            sb.append("\"}");
+            assertKernelMatchesOracle(sb.toString());
+        }
+    }
+
+    @Test
+    void midKeyTransitionsMatch() {
+        for (int keyLen = 1; keyLen <= STEP + 16; keyLen += 3) {
+            StringBuilder sb = new StringBuilder(
+                    "{\"a\":\"1\",\"b\":\"2\",\"c\":\"3\",\"d\":\"4\",\"e\":\"5\"");
+            sb.append(",\"");
+            for (int i = 0; i < keyLen; i++) sb.append('k');
+            sb.append("\":\"val\"}");
+            assertKernelMatchesOracle(sb.toString());
+        }
+    }
+
+    @Test
+    void transitionsToNestedValuesMatch() {
+        // Nested objects, arrays and numbers break the KV run; the
+        // boundary state must hand off correctly at every pad.
+        for (int pad = 0; pad <= STEP + 4; pad += 3) {
+            StringBuilder nested = new StringBuilder(
+                    "{\"a\":\"1\",\"b\":\"2\",\"c\":\"3\",\"d\":\"4\",\"e\":\"5\",\"f\":\"6\"");
+            nested.append(",\"nested\":{");
+            for (int i = 0; i < pad; i++) {
+                if (i > 0) nested.append(',');
+                nested.append("\"n").append(i).append("\":\"m").append(i).append('"');
+            }
+            nested.append("},\"g\":\"7\"}");
+            assertKernelMatchesOracle(nested.toString());
+
+            StringBuilder arr = new StringBuilder(
+                    "{\"a\":\"1\",\"b\":\"2\",\"c\":\"3\",\"d\":\"4\",\"e\":\"5\",\"f\":\"6\"");
+            arr.append(",\"arr\":[");
+            for (int i = 0; i < pad; i++) {
+                if (i > 0) arr.append(',');
+                arr.append("\"s").append(i).append('"');
+            }
+            arr.append("],\"g\":\"7\"}");
+            assertKernelMatchesOracle(arr.toString());
+
+            StringBuilder num = new StringBuilder(
+                    "{\"a\":\"1\",\"b\":\"2\",\"c\":\"3\",\"d\":\"4\",\"e\":\"5\",\"f\":\"6\"");
+            num.append(",\"num\":");
+            for (int i = 0; i < Math.max(1, pad); i++) num.append((char) ('0' + (i % 10)));
+            num.append(",\"g\":\"7\"}");
+            assertKernelMatchesOracle(num.toString());
+        }
+    }
+
+    @Test
+    void emptyStringsInsideRunsMatch() {
+        assertKernelMatchesOracle(
+                "{\"a\":\"1\",\"b\":\"\",\"c\":\"3\",\"d\":\"\",\"e\":\"\"}");
+        assertKernelMatchesOracle("{\"a\":\"\",\"b\":\"\"}");
+        for (int pad = 0; pad <= STEP; pad++) {
+            StringBuilder sb = new StringBuilder(
+                    "{\"a\":\"1\",\"b\":\"2\",\"c\":\"3\",\"d\":\"4\",\"e\":\"5\"");
+            sb.append(",\"f\":\"");
+            for (int i = 0; i < pad; i++) sb.append('x');
+            sb.append("\",\"g\":\"\"}");
+            assertKernelMatchesOracle(sb.toString());
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Randomized differential fuzz
+    // ------------------------------------------------------------------
+
+    @Test
+    void randomizedDifferentialFuzz() {
+        Random rng = new Random(0xB10C);
+        String[] keys = {"a", "b", "key", "name", "x1", "longer_key_name", "", "a\\\"b"};
+        String[] vals = {"1", "42", "true", "false", "null", "-1.5e10", "\"v\"", "\"hello world\"",
+                "{}", "[]", "[1,2]", "{\"n\":1}", "0", "01", "1.", "x", "\"\\u0041\"",
+                "\"\\ud83d\\ude00\"", "\"unterminated", "-", "\"café\"", "\"\n\""};
+        int rounds = 30_000;
+        for (int round = 0; round < rounds; round++) {
+            String doc = fuzzDoc(rng, keys, vals);
+            byte[] b = doc.getBytes(StandardCharsets.UTF_8);
+            int start = skipWs(b, 0, b.length);
+            boolean expected = VectorStrictValidateKernel.compactHead(b, start, b.length)
+                    && oracle(b, start, b.length, MAX_DEPTH);
+            boolean actual = kernel.validate(b, start, b.length, MAX_DEPTH);
+            if (expected != actual) {
+                assertEquals(expected, actual, "round=" + round + " doc=[" + doc + "]");
+            }
+        }
+    }
+
+    /** Compact-biased document generator: mostly KV runs (fast-path
+     * shapes), occasional pretty-printing, arrays, escapes, mutations. */
+    private static String fuzzDoc(Random rng, String[] keys, String[] vals) {
+        StringBuilder sb = new StringBuilder();
+        boolean topLevelArray = rng.nextInt(6) == 0;
+        if (topLevelArray) {
+            sb.append('[');
+            int n = rng.nextInt(10);
+            for (int i = 0; i < n; i++) {
+                if (i > 0) sb.append(',');
+                sb.append('"').append(keys[rng.nextInt(keys.length)]).append('"')
+                  .append(':').append(vals[rng.nextInt(vals.length)]);
+            }
+            sb.append(']');
+        } else {
+            sb.append('{');
+            int n = rng.nextInt(14);
+            for (int i = 0; i < n; i++) {
+                if (i > 0) sb.append(',');
+                if (rng.nextInt(16) == 0) sb.append(' ');
+                sb.append('"').append(keys[rng.nextInt(keys.length)]).append('"');
+                if (rng.nextInt(16) == 0) sb.append(' ');
+                sb.append(':');
+                if (rng.nextInt(16) == 0) sb.append(' ');
+                sb.append(vals[rng.nextInt(vals.length)]);
+            }
+            sb.append('}');
+        }
+        String doc = sb.toString();
+        if (rng.nextInt(3) == 0) {
+            int pos = rng.nextInt(doc.length());
+            char c = switch (rng.nextInt(8)) {
+                case 0 -> ',';
+                case 1 -> ':';
+                case 2 -> '"';
+                case 3 -> '{';
+                case 4 -> '}';
+                case 5 -> '[';
+                case 6 -> ']';
+                default -> (char) ('a' + rng.nextInt(26));
+            };
+            doc = doc.substring(0, pos) + c + doc.substring(Math.min(pos + 1, doc.length()));
+        }
+        return doc;
+    }
+
+    // ------------------------------------------------------------------
+    // Compactness probe
+    // ------------------------------------------------------------------
+
+    private static boolean probeHead(String doc) {
+        byte[] b = utf8(doc);
+        return VectorStrictValidateKernel.compactHead(b, skipWs(b, 0, b.length), b.length);
+    }
+
+    @Test
+    void compactHeadProbeDecidesEngagement() {
+        // Compact heads pass — including real multi-block ones.
+        assertTrue(probeHead("{\"a\":\"1\",\"b\":\"2\""));
+        assertTrue(probeHead(padPast("{\"a\":\"1\"")));
+        assertTrue(probeHead(padPast("[1,2,3]")));
+        // Pretty-printed heads decline: whitespace outside strings.
+        assertFalse(probeHead(padPast("{\n  \"a\": \"1\"\n}")));
+        assertFalse(probeHead(padPast("{\"a\" : 1}")));
+        assertFalse(probeHead(padPast("[1, 2]")));
+        // Escape-bearing heads decline, even when the escape is inside
+        // a string (the in-string parity is unreliable past a backslash).
+        assertFalse(probeHead(padPast("{\"a\":\"x\\n\"}")));
+        assertFalse(probeHead(padPast("{\"a\\\"b\":1}")));
+        // Raw control characters outside strings decline (one signed
+        // < 0x21 compare catches whitespace, controls and non-ASCII).
+        assertFalse(probeHead(padPast("{\"a\":1\u0000}")));
+        // Whitespace inside strings does not decline.
+        assertTrue(probeHead(padPast("{\"a\":\"x y  z\"")));
+        // A string spanning probe blocks carries in-string parity:
+        // raw spaces inside a long string never decline the probe.
+        StringBuilder span = new StringBuilder("{\"k\":\"");
+        for (int i = 0; i < 3 * STEP; i++) span.append(' ');
+        span.append("\",\"a\":\"1\"}");
+        assertTrue(probeHead(span.toString()));
+        // Tiny documents pass trivially (no full block to inspect).
+        assertTrue(probeHead("{}"));
+        assertTrue(probeHead("1"));
+        assertTrue(probeHead("\"s\""));
+    }
+
+    /** Pad a head with compact KV pairs past the probe window so the
+     * probe actually inspects the head's bytes. */
+    private static String padPast(String head) {
+        StringBuilder sb = new StringBuilder(head);
+        int i = 0;
+        while (sb.length() < 5 * STEP) {
+            sb.append("\"k").append(i++).append("\":\"v\",");
+        }
+        return sb.toString();
+    }
+
+    // ------------------------------------------------------------------
+    // End-to-end: dispatch must not change any decision
+    // ------------------------------------------------------------------
+
+    @Test
+    void strictValidateDecisionsMatchWithModuleEnabledAndDisabled() {
+        // strictValidate runs the caller's pre-checks (UTF-8, BOM,
+        // emptiness) then dispatches to the kernel when enabled and
+        // the scalar walk when not — every decision must be identical.
+        Random rng = new Random(0xE2E2);
+        String[] keys = {"a", "b", "key", "n", "", "k\\\"q"};
+        String[] vals = {"1", "true", "null", "-2.5e3", "\"v\"", "\"\\u00e9\"", "{}", "[1]",
+                "\"x\"", "01", "\"unterminated", "\"\\ud83d\\ude00\""};
+        for (int round = 0; round < 5_000; round++) {
+            String doc = fuzzDoc(rng, keys, vals);
+            byte[] b = doc.getBytes(StandardCharsets.UTF_8);
+            boolean enabled = JqValues.strictValidate(b, 0, b.length, TRUST_UNIQUE);
+            boolean disabled = withVectorDisabled(
+                    () -> JqValues.strictValidate(b, 0, b.length, TRUST_UNIQUE));
+            if (enabled != disabled) {
+                assertEquals(disabled, enabled, "round=" + round + " doc=[" + doc + "]");
+            }
+        }
+    }
+
+    @Test
+    void largeCompactDocumentValidatesEndToEnd() {
+        // A document large enough that the fast path engages across
+        // many blocks, driven through the real dispatch.
+        StringBuilder sb = new StringBuilder("{");
+        for (int i = 0; i < 5_000; i++) {
+            if (i > 0) sb.append(',');
+            sb.append("\"key").append(i).append("\":\"value").append(i).append('"');
+        }
+        sb.append('}');
+        byte[] b = utf8(sb.toString());
+        assertTrue(JqValues.strictValidate(b, 0, b.length, TRUST_UNIQUE));
+        assertTrue(withVectorDisabled(() -> JqValues.strictValidate(b, 0, b.length, TRUST_UNIQUE)));
+    }
+
+    // ------------------------------------------------------------------
+    // Registration and toggle
+    // ------------------------------------------------------------------
+
+    @Test
+    void serviceLoaderRouteResolves() {
+        var it = ServiceLoader.load(JsonStrictValidateKernel.class).iterator();
+        assertTrue(it.hasNext(), "jjq-vector must register the strict kernel");
+        JsonStrictValidateKernel loaded = it.next();
+        assertNotNull(loaded);
+        assertTrue(loaded instanceof VectorStrictValidateKernel);
+    }
+
+    @Test
+    void disabledKernelIsReportedDisabled() {
+        String previous = System.getProperty(VectorKernels.ENABLE_PROPERTY);
+        try {
+            System.setProperty(VectorKernels.ENABLE_PROPERTY, "false");
+            assertFalse(kernel.isEnabled());
+        } finally {
+            if (previous == null) {
+                System.clearProperty(VectorKernels.ENABLE_PROPERTY);
+            } else {
+                System.setProperty(VectorKernels.ENABLE_PROPERTY, previous);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Helpers
+    // ------------------------------------------------------------------
+
+    private interface BoolCall {
+        boolean run();
+    }
+
+    private static boolean withVectorDisabled(BoolCall call) {
+        String previous = System.getProperty(VectorKernels.ENABLE_PROPERTY);
+        System.setProperty(VectorKernels.ENABLE_PROPERTY, "false");
+        try {
+            return call.run();
+        } finally {
+            if (previous == null) {
+                System.clearProperty(VectorKernels.ENABLE_PROPERTY);
+            } else {
+                System.setProperty(VectorKernels.ENABLE_PROPERTY, previous);
+            }
+        }
+    }
+
+    private static byte[] utf8(String s) {
+        return s.getBytes(StandardCharsets.UTF_8);
+    }
+}

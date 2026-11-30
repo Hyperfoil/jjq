@@ -41,6 +41,27 @@ final class StrictByteValidator {
         }
     }
 
+    /**
+     * Optional accelerated whole-document validator (jjq-vector, issue
+     * #211 Phase 4 follow-up), discovered once. Null when the module
+     * is absent. The kernel validates the complete document with a
+     * block-windowed SIMD pass — KV-run fast path for compact
+     * string-heavy JSON plus a general fallback — and only positively
+     * valid documents return true; anything else falls to the walk
+     * below. The kernel can never accept what the walk rejects (the
+     * gate contract), so acceptance divergence is impossible.
+     */
+    private static final JsonStrictValidateKernel STRICT_KERNEL = loadStrictKernel();
+
+    private static JsonStrictValidateKernel loadStrictKernel() {
+        try {
+            var it = java.util.ServiceLoader.load(JsonStrictValidateKernel.class).iterator();
+            return it.hasNext() ? it.next() : null;
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
     private StrictByteValidator() {}
 
     /**
@@ -57,6 +78,14 @@ final class StrictByteValidator {
             return false; // BOM: let the full parser apply BomPolicy
         }
         int maxDepth = options.maxDepth();
+        // Whole-document kernel first: when it positively validates, the
+        // walk below never runs. Declines (non-compact JSON, escapes,
+        // module absent) and rejections both fall through.
+        JsonStrictValidateKernel strict = STRICT_KERNEL;
+        if (strict != null && strict.isEnabled()
+                && strict.validate(d, p, end, maxDepth)) {
+            return true;
+        }
         // Resolve the accelerated clean-string kernel ONCE per document:
         // the dynamic enabled check reads a system property, far too
         // costly to repeat per string (hundreds of thousands of calls).
