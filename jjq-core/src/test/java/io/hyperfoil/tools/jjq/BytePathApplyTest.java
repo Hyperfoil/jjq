@@ -24,6 +24,18 @@ class BytePathApplyTest {
         assertEquals(expected.toJsonString(), actual.toJsonString(), "JSON mismatch for expr: " + expr);
     }
 
+    /** Both compositions throw the same runtime exception and message. */
+    private static void assertErrorMatchesEager(String expr, String json) {
+        JqProgram prog = JqProgram.compile(expr);
+        byte[] bytes = json.getBytes(StandardCharsets.UTF_8);
+        RuntimeException eager = assertThrows(RuntimeException.class,
+                () -> prog.apply(JqValues.parse(bytes)));
+        RuntimeException onDemand = assertThrows(RuntimeException.class,
+                () -> prog.apply(bytes));
+        assertEquals(eager.getClass(), onDemand.getClass(), "Exception class for: " + expr);
+        assertEquals(eager.getMessage(), onDemand.getMessage(), "Exception message for: " + expr);
+    }
+
     @Test
     void routePinningForSupportedAndUnsupportedShapes() {
         // Supported shapes must compile a BytePathPlan
@@ -37,10 +49,14 @@ class BytePathApplyTest {
         assertTrue(JqProgram.compile(".rhivos_config | {build, model, kernel, architecture}").hasBytePathPlan());
         assertTrue(JqProgram.compile("{x: .a, y: .b}").hasBytePathPlan());
         assertTrue(JqProgram.compile(".search_metadata.count").hasBytePathPlan());
+        assertTrue(JqProgram.compile("length").hasBytePathPlan());
+        assertTrue(JqProgram.compile(". | length").hasBytePathPlan());
+        assertTrue(JqProgram.compile(".items | length").hasBytePathPlan());
+        assertTrue(JqProgram.compile(".a.b[0].c | length").hasBytePathPlan());
 
         // Unsupported shapes decline cleanly and fall back
         assertFalse(JqProgram.compile(".").hasBytePathPlan());
-        assertFalse(JqProgram.compile("length").hasBytePathPlan());
+        assertFalse(JqProgram.compile("length | .a").hasBytePathPlan());
         assertFalse(JqProgram.compile(".[-1]").hasBytePathPlan());
         assertFalse(JqProgram.compile("[.[] | select(. > 5) | . * 2]").hasBytePathPlan());
         assertFalse(JqProgram.compile("reduce .[] as $x (0; . + $x)").hasBytePathPlan());
@@ -115,6 +131,80 @@ class BytePathApplyTest {
     }
 
     @Test
+    void lengthShapeParity() {
+        // Arrays: counted structurally, never materialized.
+        assertMatchesEager(".items | length", "{\"items\":[1,2,3]}");
+        assertMatchesEager(".items | length", "{\"items\":[]}");
+        assertMatchesEager(".items | length",
+                "{\"items\":[{\"a\":1},{\"b\":2},[3],\"x\",null,true]}");
+        assertMatchesEager("length", "[1,2,3,4,5]");
+        assertMatchesEager("length", "[]");
+        // Objects: entries counted on raw bytes (duplicates included,
+        // matching lenient JqObject.size()).
+        assertMatchesEager("length", "{\"a\":1,\"b\":2}");
+        assertMatchesEager("length", "{}");
+        assertMatchesEager("length", "{\"a\":1,\"a\":2}");
+        // Escaped keys still count (skipped, not matched).
+        assertMatchesEager("length", "{\"\\u0061\":1,\"b\":2}");
+        // Strings: materialize the single value, UTF-16 length parity.
+        assertMatchesEager("length", "\"hello\"");
+        assertMatchesEager(".a | length", "{\"a\":\"café 😀\"}");
+        // null targets: missing chains and explicit nulls are length 0.
+        assertMatchesEager(".missing | length", "{\"a\":1}");
+        assertMatchesEager(".missing.deep | length", "{\"a\":1}");
+        assertMatchesEager(".a | length", "{\"a\":null}");
+        // Index steps in the prefix chain.
+        assertMatchesEager(".[1] | length", "[1,{\"x\":1,\"y\":2}]");
+        assertMatchesEager(".a[0].b | length", "{\"a\":[{\"b\":[1,2,3]}]}");
+        // Root with surrounding whitespace.
+        assertMatchesEager(". | length", "  [1,2]  ");
+        // Nested containers skipped whole while counting.
+        assertMatchesEager(".data | length",
+                "{\"data\":[{\"k\":[1,2,3]},{\"k\":[4]},{\"k\":[5,6]}]}");
+    }
+
+    @Test
+    void lengthShapeFallsBackForExactScalarSemantics() {
+        // Numbers take absolute value, decimals pass through — the VM
+        // path via fallback reproduces each exactly.
+        assertMatchesEager(".a | length", "{\"a\":42}");
+        assertMatchesEager(".a | length", "{\"a\":-42}");
+        assertMatchesEager(".a | length", "{\"a\":1.5}");
+        // Booleans error identically through the fallback.
+        assertErrorMatchesEager(".a | length", "{\"a\":true}");
+        assertErrorMatchesEager(".a | length", "{\"a\":false}");
+        // Trailing commas lean on the lenient parser (fallback) so the
+        // tolerated extra element is counted exactly like eager.
+        assertMatchesEager(".a | length", "{\"a\":[1,2,]}");
+        // Object trailing commas are lenient errors — identical through
+        // the fallback.
+        assertErrorMatchesEager("length", "{\"a\":1,}");
+        // Indexing errors surface identically through the fallback.
+        JqProgram bad = JqProgram.compile(".a | length");
+        byte[] arrRoot = "[1,2]".getBytes(StandardCharsets.UTF_8);
+        JqException eager = assertThrows(JqException.class,
+                () -> bad.apply(JqValues.parse(arrRoot)));
+        JqException onDemand = assertThrows(JqException.class,
+                () -> bad.apply(arrRoot));
+        assertEquals(eager.getMessage(), onDemand.getMessage());
+    }
+
+    @Test
+    void lengthShapeEarlyStopWithoutFullParse() {
+        // Counting stops at the closing bracket: trailing garbage never
+        // parses, proving the fast path ran.
+        byte[] bytes = "{\"items\":[1,2,3],\"broken\":".getBytes(StandardCharsets.UTF_8);
+        JqProgram prog = JqProgram.compile(".items | length");
+        assertTrue(prog.hasBytePathPlan());
+        assertEquals(JqNumber.of(3), prog.apply(bytes));
+
+        byte[] rootBytes = "[1,2] trailing-garbage".getBytes(StandardCharsets.UTF_8);
+        JqProgram root = JqProgram.compile("length");
+        assertTrue(root.hasBytePathPlan());
+        assertEquals(JqNumber.of(2), root.apply(rootBytes));
+    }
+
+    @Test
     void escapedKeysAndUnicodeFallBackCleanly() {
         // Escaped key on wire matching target name
         assertMatchesEager(".user", "{\"\\u0075ser\":\"bob\"}");
@@ -168,7 +258,10 @@ class BytePathApplyTest {
                 "[.autobench_workload.data[0].pcp_time_series[] | .[\"mem.util.used\"]]",
                 "{user, uuid, run_id, start_time, end_time}",
                 ".rhivos_config | {build, model, kernel, architecture}",
-                ".autobench_workload.data[0].pcp_time_series[0]"
+                ".autobench_workload.data[0].pcp_time_series[0]",
+                ".autobench_workload.data[0].pcp_time_series | length",
+                ".stressng_workload.data | length",
+                "length"
             };
             for (String expr : prodExprs) {
                 JqProgram p = JqProgram.compile(expr);

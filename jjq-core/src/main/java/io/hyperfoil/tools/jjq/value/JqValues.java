@@ -3435,6 +3435,12 @@ public final class JqValues {
         return StrictByteValidator.validate(bytes, offset, length, options);
     }
 
+    /** @hidden */
+    public static JqValue lengthFromBytes(byte[] bytes, int offset, int length,
+                                          byte[][] prefixFields, int[] prefixIndices) {
+        return JsonByteSkipper.extractLength(bytes, offset, length, prefixFields, prefixIndices);
+    }
+
     static JqValue parseValueBytes(JsonByteReader r, int depth) {
         r.skipWs();
         // Single diversion keeps this hot dispatch at baseline size: the JIT

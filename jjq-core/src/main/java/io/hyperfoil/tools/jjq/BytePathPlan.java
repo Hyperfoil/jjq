@@ -14,7 +14,7 @@ import java.util.List;
  * Compile-time path plan for on-demand {@link JqProgram#apply(byte[])}
  * extraction (issue #211).
  *
- * <p>Recognizes four dominant query shapes from the immutable AST once at
+ * <p>Recognizes five dominant query shapes from the immutable AST once at
  * {@link JqProgram} construction time:</p>
  * <ul>
  *   <li>{@link Kind#CHAIN}: chained field accesses and non-negative array
@@ -25,6 +25,9 @@ import java.util.List;
  *   <li>{@link Kind#OBJECT_CONSTRUCT}: optional prefix path followed by a
  *       flat object projection of distinct output keys sourced from single
  *       field lookups (e.g. {@code {user, uuid}}, {@code .cfg | {a, b}})</li>
+ *   <li>{@link Kind#LENGTH}: optional prefix path followed by {@code length}
+ *       (e.g. {@code .items | length}, bare {@code length}) — container
+ *       sizes are counted on raw bytes without materializing elements</li>
  * </ul>
  * <p>Returns {@code null} from {@link #compile(JqExpr)} for any expression
  * outside these shapes or containing escapable characters in a key name,
@@ -35,7 +38,7 @@ final class BytePathPlan {
     private static final byte[][] EMPTY_FIELDS = new byte[0][];
     private static final int[] EMPTY_INDICES = new int[0];
 
-    enum Kind { CHAIN, COLLECT_FIELD, OBJECT_CONSTRUCT }
+    enum Kind { CHAIN, COLLECT_FIELD, OBJECT_CONSTRUCT, LENGTH }
 
     final Kind kind;
     // Primary steps (for CHAIN) or prefix steps (for COLLECT_FIELD / OBJECT_CONSTRUCT)
@@ -68,6 +71,7 @@ final class BytePathPlan {
                     fields, indices, tailFields, tailIndices);
             case OBJECT_CONSTRUCT -> JqValues.extractObjectFields(bytes, offset, length,
                     fields, indices, outKeys, srcFields);
+            case LENGTH -> JqValues.lengthFromBytes(bytes, offset, length, fields, indices);
         };
     }
 
@@ -79,6 +83,10 @@ final class BytePathPlan {
                     null, null, null, null);
         }
 
+        // 1b. Try length over a chain (or the root): .a.b | length, length
+        BytePathPlan length = tryCompileLength(ast);
+        if (length != null) return length;
+
         // 2. Try collect-field: [.prefix[] | .tail] / [.prefix[].tail]
         if (ast instanceof JqExpr.ArrayConstructExpr arr && arr.body() != null) {
             BytePathPlan collect = tryCompileCollectField(arr.body());
@@ -87,6 +95,34 @@ final class BytePathPlan {
 
         // 3. Try flat object projection: {a, b} or .prefix | {a, b}
         return tryCompileObjectConstruct(ast);
+    }
+
+    /**
+     * Detect {@code <chain> | length} or bare {@code length}: the prefix is
+     * a plain field/index chain (empty for the root document). Scalars at
+     * the target fall back so the VM applies the exact jq semantics
+     * (numbers take absolute value; booleans error).
+     */
+    private static BytePathPlan tryCompileLength(JqExpr ast) {
+        JqExpr prefixExpr = null;
+        if (ast instanceof JqExpr.PipeExpr pipe
+                && pipe.right() instanceof JqExpr.FuncCallExpr call
+                && call.name().equals("length") && call.args().isEmpty()) {
+            prefixExpr = pipe.left();
+        } else if (ast instanceof JqExpr.FuncCallExpr call
+                && call.name().equals("length") && call.args().isEmpty()) {
+            // bare length: the whole document is the target
+        } else {
+            return null;
+        }
+        StepList prefix = new StepList();
+        if (prefixExpr != null && !(prefixExpr instanceof JqExpr.IdentityExpr)) {
+            if (!extractChain(prefixExpr, prefix)) return null;
+        }
+        return new BytePathPlan(Kind.LENGTH,
+                prefix.isEmpty() ? EMPTY_FIELDS : prefix.toFields(),
+                prefix.isEmpty() ? EMPTY_INDICES : prefix.toIndices(),
+                null, null, null, null);
     }
 
     private static BytePathPlan tryCompileCollectField(JqExpr body) {
