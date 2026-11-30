@@ -26,13 +26,13 @@ public interface JsonStrictValidateKernel {
     /**
      * Validate that {@code [start, end)} holds exactly one strict-valid
      * JSON value (modulo duplicate keys, which the caller handles by
-     * policy), with nesting at most {@code maxDepth}.
+     * policy) in valid UTF-8, with nesting at most {@code maxDepth}.
      *
      * <p>Pre-conditions (the caller checks before dispatching):</p>
      * <ul>
-     *   <li>UTF-8 validity already established</li>
      *   <li>BOM already rejected</li>
      *   <li>Empty/whitespace-only range already rejected</li>
+     *   <li>Raw-NUL policy already applied by the caller's scan</li>
      *   <li>{@code start} points at the first non-whitespace byte</li>
      * </ul>
      *
@@ -40,10 +40,15 @@ public interface JsonStrictValidateKernel {
      * walk:</p>
      * <ul>
      *   <li>{@code true} only when the range positively holds one
-     *       strict-valid JSON value with trailing whitespace only</li>
-     *   <li>{@code false} when the range is invalid OR the kernel
-     *       declines (the caller then runs the existing scalar walk,
-     *       which produces the definitive answer and error)</li>
+     *       strict-valid JSON value with trailing whitespace only,
+     *       <b>and</b> the range is valid UTF-8 — the kernel owns UTF-8
+     *       soundness of its acceptance (the caller does NOT pre-validate
+     *       UTF-8 before dispatching, so a kernel {@code true} skips the
+     *       caller's UTF-8 pass entirely)</li>
+     *   <li>{@code false} when the range is invalid, not valid UTF-8,
+     *       OR the kernel declines (the caller then runs its UTF-8
+     *       pre-pass and scalar walk, which produce the definitive
+     *       answer and error)</li>
      * </ul>
      *
      * <p>The kernel must never accept anything the scalar walk rejects
@@ -55,7 +60,7 @@ public interface JsonStrictValidateKernel {
      * @param start    first non-whitespace byte of the value
      * @param end      one past the last byte of the range
      * @param maxDepth maximum tolerated nesting depth
-     * @return true when the range holds one strict-valid value
+     * @return true when the range holds one strict-valid UTF-8 value
      */
     boolean validate(byte[] bytes, int start, int end, int maxDepth);
 }

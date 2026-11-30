@@ -1,6 +1,7 @@
 package io.hyperfoil.tools.jjq.vector;
 
 import io.hyperfoil.tools.jjq.value.JsonStrictValidateKernel;
+import io.hyperfoil.tools.jjq.value.Utf8;
 import jdk.incubator.vector.ByteVector;
 import jdk.incubator.vector.VectorOperators;
 import jdk.incubator.vector.VectorSpecies;
@@ -35,6 +36,14 @@ import jdk.incubator.vector.VectorSpecies;
  * documents — shapes where the fast path cannot engage and the
  * general walk has no edge over the caller's — decline upfront so
  * the caller's own walk serves them unchanged.</p>
+ *
+ * <p><b>UTF-8 responsibility</b>: the kernel runs BEFORE the caller's
+ * UTF-8 pre-pass and its {@code true} implies the range is valid
+ * UTF-8. Fast-path blocks prove pure ASCII (condition 1); the general
+ * path validates the exact byte range of any string containing high
+ * bytes via the public {@link Utf8#validate} at its close quote — so
+ * compact input is proven grammar-and-UTF-8 in a single pass over the
+ * bytes, and pure-ASCII documents never pay a UTF-8 pass at all.</p>
  *
  * <p>The kernel only positively validates; every rejection or decline
  * returns {@code false} so the caller's scalar walk produces the
@@ -297,51 +306,70 @@ public final class VectorStrictValidateKernel implements JsonStrictValidateKerne
     // ==================================================================
 
     /**
-     * Validate a string starting at its opening quote. Clean strings use
-     * one vector load per 64 bytes; escape-bearing strings fall to the
-     * SWAR path which owns all escape validation (paired surrogates
-     * included).
+     * Validate a string starting at its opening quote. Clean ASCII
+     * strings use one vector load per 64 bytes and return directly at
+     * the closing quote. Backslashes AND non-ASCII bytes delegate to
+     * the scalar path, which owns escape validation (paired surrogates
+     * included) and UTF-8 sequence validation — so the hot loop carries
+     * no UTF-8 state (a live sawHigh-style flag here flipped
+     * validateObject's inlined block loop into a spilling compilation,
+     * a measured 19% bimodal regression).
      *
-     * @return the offset past the closing quote, or -1
+     * @return the offset past the closing quote, or -1 (invalid grammar,
+     *         invalid UTF-8, or unterminated)
      */
     static int validateString(byte[] d, int pos, int end) {
         int p = pos + 1;
         while (p + STEP <= end) {
             ByteVector v = ByteVector.fromArray(SPECIES, d, p);
-            long hit = v.compare(VectorOperators.EQ, (byte) '"').toLong()
-                    | v.compare(VectorOperators.EQ, (byte) '\\').toLong();
+            long hit = v.compare(VectorOperators.EQ, (byte) '"')
+                    .or(v.compare(VectorOperators.EQ, (byte) '\\'))
+                    .or(v.compare(VectorOperators.LT, (byte) 0))
+                    .toLong();
             if (hit != 0) {
                 int idx = Long.numberOfTrailingZeros(hit);
                 if (d[p + idx] == '"') return p + idx + 1;
-                // Backslash: revalidate scalar (escape validation).
+                // Backslash or non-ASCII: revalidate scalar (escapes
+                // and UTF-8 sequences).
                 return validateStringScalar(d, pos, end);
             }
             p += STEP;
         }
         while (p < end) {
-            if (d[p] == '"') return p + 1;
-            if (d[p] == '\\') return validateStringScalar(d, pos, end);
+            byte b = d[p];
+            if (b == '"') return p + 1;
+            if (b == '\\' || b < 0) return validateStringScalar(d, pos, end);
             p++;
         }
         return -1; // unterminated
     }
 
     /**
-     * SWAR string validation with full escape checking. Mirrors
-     * {@code StrictByteValidator.validateStringScalar} (8-byte steps,
-     * escape validation inline) — keep in sync. The differential fuzz
-     * pins agreement against a byte-wise oracle.
+     * Scalar string validation with full escape and UTF-8 checking.
+     * Mirrors {@code StrictByteValidator.validateStringScalar}'s SWAR
+     * stepping (escape validation inline) — keep in sync; the
+     * differential fuzz pins agreement against a byte-wise oracle.
+     * Non-ASCII sequences validate through the public
+     * {@link Utf8#sequenceEnd} (the single source of sequence rules);
+     * valid multi-byte content in a compact document therefore accepts
+     * without any whole-document UTF-8 pass.
      */
     static int validateStringScalar(byte[] d, int pos, int end) {
         int p = pos + 1;
         while (p + 8 <= end) {
             long word = loadLong(d, p);
             long hit = applyPattern(word, QUOTE_PATTERN)
-                     | applyPattern(word, BACKSLASH_PATTERN);
+                     | applyPattern(word, BACKSLASH_PATTERN)
+                     | (word & HIGH_BYTE_MASK);
             if (hit != 0) {
                 p += Long.numberOfTrailingZeros(hit) >>> 3;
-                if (d[p] == '"') return p + 1;
-                p = validateEscape(d, p + 1, end);
+                byte b = d[p];
+                if (b == '"') return p + 1;
+                if (b == '\\') {
+                    p = validateEscape(d, p + 1, end);
+                } else {
+                    p = Utf8.sequenceEnd(d, p, end);
+                }
                 if (p < 0) return -1;
                 continue;
             }
@@ -352,10 +380,13 @@ public final class VectorStrictValidateKernel implements JsonStrictValidateKerne
             if (b == '"') return p + 1;
             if (b == '\\') {
                 p = validateEscape(d, p + 1, end);
-                if (p < 0) return -1;
+            } else if (b < 0) {
+                p = Utf8.sequenceEnd(d, p, end);
+            } else {
+                p++;
                 continue;
             }
-            p++;
+            if (p < 0) return -1;
         }
         return -1;
     }
@@ -441,6 +472,8 @@ public final class VectorStrictValidateKernel implements JsonStrictValidateKerne
                     long[].class, java.nio.ByteOrder.LITTLE_ENDIAN);
     private static final long QUOTE_PATTERN = compilePattern((byte) '"');
     private static final long BACKSLASH_PATTERN = compilePattern((byte) '\\');
+    /** Any byte with the high bit set (non-ASCII) in a SWAR word. */
+    private static final long HIGH_BYTE_MASK = 0x8080808080808080L;
 
     static long compilePattern(byte b) {
         return (b & 0xFFL) * 0x101010101010101L;

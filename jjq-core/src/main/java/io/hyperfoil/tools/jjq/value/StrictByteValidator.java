@@ -12,15 +12,18 @@ package io.hyperfoil.tools.jjq.value;
  * parser rejects (a rejection superset) — extra rejections are safe, just
  * slower.</p>
  *
- * <p>Checks: UTF-8 validity (upfront), strict number grammar, exact literal
- * spelling, separator placement, container termination, nesting depth,
- * trailing content, escape-sequence validity, and conservative surrogate
- * handling (paired surrogate escapes pass; unpaired ones reject so the full
- * parser applies the configured policy). Raw control characters inside
- * strings are accepted, mirroring the strict parser. BOMs always reject
- * here so the full parser applies {@code BomPolicy} exactly, and raw NULs
- * reject under {@code NulPolicy.REJECT} so the full parser applies that
- * policy with its exact positioned error.</p>
+ * <p>Checks: whole-document kernel (UTF-8 and grammar in one pass for
+ * compact input, when the jjq-vector module is present), then — on
+ * decline — UTF-8 validity (upfront), strict number grammar, exact
+ * literal spelling, separator placement, container termination,
+ * nesting depth, trailing content, escape-sequence validity, and
+ * conservative surrogate handling (paired surrogate escapes pass;
+ * unpaired ones reject so the full parser applies the configured
+ * policy). Raw control characters inside strings are accepted,
+ * mirroring the strict parser. BOMs always reject here so the full
+ * parser applies {@code BomPolicy} exactly, and raw NULs reject under
+ * {@code NulPolicy.REJECT} so the full parser applies that policy
+ * with its exact positioned error.</p>
  */
 final class StrictByteValidator {
 
@@ -71,15 +74,6 @@ final class StrictByteValidator {
      *         (modulo duplicate keys, which the caller must handle by policy)
      */
     static boolean validate(byte[] d, int offset, int length, ParseOptions options) {
-        if (Utf8.validate(d, offset, length) >= 0) return false;
-        if (options.nulPolicy() == ParseOptions.NulPolicy.REJECT) {
-            // Mirror the parser's upfront scan (same order: UTF-8, then
-            // NUL): any NUL in the region declines so the full parse
-            // applies the policy with its exact positioned error.
-            for (int i = offset, end = offset + length; i < end; i++) {
-                if (d[i] == 0) return false;
-            }
-        }
         int end = offset + length;
         int p = skipWs(d, offset, end);
         if (p >= end) return false; // empty: full parser binds JqNull
@@ -87,15 +81,29 @@ final class StrictByteValidator {
                 && (d[p + 1] & 0xFF) == 0xBB && (d[p + 2] & 0xFF) == 0xBF) {
             return false; // BOM: let the full parser apply BomPolicy
         }
+        if (options.nulPolicy() == ParseOptions.NulPolicy.REJECT) {
+            // Mirror the parser's upfront scan: any NUL in the region
+            // declines so the full parse applies the policy with its
+            // exact positioned error. Runs before the kernel, which
+            // treats NULs as grammar-legal string content.
+            for (int i = offset; i < end; i++) {
+                if (d[i] == 0) return false;
+            }
+        }
         int maxDepth = options.maxDepth();
-        // Whole-document kernel first: when it positively validates, the
-        // walk below never runs. Declines (non-compact JSON, escapes,
-        // module absent) and rejections both fall through.
+        // Whole-document kernel FIRST: for compact input it proves UTF-8
+        // validity and grammar in ONE pass over the bytes (fast-path
+        // blocks are pure ASCII; the general path validates any string
+        // containing high bytes), so pure-ASCII documents never pay the
+        // UTF-8 pre-pass below. Declines (pretty-printed, escape-bearing
+        // heads, module absent) fall through to the pre-pass and the
+        // walk — the exact pre-kernel behavior.
         JsonStrictValidateKernel strict = STRICT_KERNEL;
         if (strict != null && strict.isEnabled()
                 && strict.validate(d, p, end, maxDepth)) {
             return true;
         }
+        if (Utf8.validate(d, offset, length) >= 0) return false;
         // Resolve the accelerated clean-string kernel ONCE per document:
         // the dynamic enabled check reads a system property, far too
         // costly to repeat per string (hundreds of thousands of calls).

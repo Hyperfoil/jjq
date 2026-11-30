@@ -3,6 +3,7 @@ package io.hyperfoil.tools.jjq.vector;
 import io.hyperfoil.tools.jjq.value.JsonStrictValidateKernel;
 import io.hyperfoil.tools.jjq.value.JqValues;
 import io.hyperfoil.tools.jjq.value.ParseOptions;
+import io.hyperfoil.tools.jjq.value.Utf8;
 import org.junit.jupiter.api.Test;
 
 import java.nio.charset.StandardCharsets;
@@ -226,9 +227,11 @@ class VectorStrictValidateKernelTest {
 
     private void assertKernelMatchesOracle(byte[] b) {
         int start = skipWs(b, 0, b.length);
-        // The kernel validates compact-headed documents and declines
-        // the rest (probe heuristic); declines are always false.
+        // The kernel validates compact-headed, UTF-8-valid documents and
+        // declines the rest (probe heuristic or invalid UTF-8); declines
+        // are always false.
         boolean expected = VectorStrictValidateKernel.compactHead(b, start, b.length)
+                && Utf8.validate(b, start, b.length - start) < 0
                 && oracle(b, start, b.length, MAX_DEPTH);
         boolean actual = kernel.validate(b, start, b.length, MAX_DEPTH);
         assertEquals(expected, actual,
@@ -257,6 +260,11 @@ class VectorStrictValidateKernelTest {
         assertKernelMatchesOracle("{\"k1\":\"v1\",\"k2\":\"v2\",\"k3\":\"v3\"}");
         assertKernelMatchesOracle("{\"a\":\"1\",\"b\":\"2\",\"nested\":{\"x\":\"y\"},\"c\":\"3\"}");
         assertKernelMatchesOracle("{\"a\":[\"1\",\"2\"],\"b\":\"3\"}");
+        // Compact doc with multi-byte UTF-8 beyond the head: the probe
+        // passes (unicode lives inside strings), the fast path breaks at
+        // the high byte, and the general path validates the string's
+        // UTF-8 range and accepts — the single-pass fusion path.
+        assertKernelMatchesOracle("{\"a\":\"1\",\"b\":\"2\",\"uni\":\"café 😀\",\"c\":\"3\"}");
         // Pretty-printed: fast path declines, general path serves.
         assertKernelMatchesOracle("  {\n  \"a\" : \"1\",\n  \"b\" : [ 1, 2 ]\n}\n");
         // Escapes and non-ASCII content in the general path.
@@ -316,14 +324,34 @@ class VectorStrictValidateKernelTest {
     }
 
     @Test
-    void nonUtf8BytesAreGrammarOnlyAtKernelLevel() {
-        // The kernel never checks UTF-8 (the caller does, before
-        // dispatch) — raw high bytes inside strings are a grammar
-        // non-event, and the oracle agrees.
-        byte[] b = {'{', '"', 'a', '"', ':', '"', (byte) 0xFF, (byte) 0xFE, '"', '}'};
-        int start = skipWs(b, 0, b.length);
-        assertKernelMatchesOracle(b);
-        assertTrue(kernel.validate(b, start, b.length, MAX_DEPTH));
+    void utf8InsideStringsIsKernelValidated() {
+        // The kernel owns UTF-8 soundness of its acceptance (the caller
+        // dispatches before its own UTF-8 pre-pass): compact docs with
+        // valid multi-byte content accept via the string-range check,
+        // invalid sequences reject.
+        assertKernelMatchesOracle("{\"a\":\"1\",\"b\":\"2\",\"uni\":\"café 😀\",\"c\":\"3\"}");
+        assertKernelMatchesOracle("{\"a\":\"1\",\"b\":\"2\",\"key😀\":\"v\",\"c\":\"3\"}");
+        byte[][] invalid = {
+                // Lone continuation byte in a string.
+                {'{', '"', 'a', '"', ':', '"', 'x', (byte) 0xFF, '"', '}'},
+                // Truncated 2-byte sequence (C3 needs a continuation).
+                {'{', '"', 'a', '"', ':', '"', 'x', (byte) 0xC3, '"', '}'},
+                // Overlong 3-byte encoding (E0 requires second >= A0).
+                {'{', '"', 'a', '"', ':', '"', 'x', (byte) 0xE0, (byte) 0x80,
+                        (byte) 0x80, '"', '}'},
+                // UTF-8-encoded surrogate (ED requires second <= 9F).
+                {'{', '"', 'a', '"', ':', '"', 'x', (byte) 0xED, (byte) 0xA0,
+                        (byte) 0x80, '"', '}'},
+        };
+        for (byte[] b : invalid) {
+            int start = skipWs(b, 0, b.length);
+            assertFalse(kernel.validate(b, start, b.length, MAX_DEPTH),
+                    "invalid UTF-8 accepted: [" + new String(b, StandardCharsets.ISO_8859_1) + "]");
+            // The rejection is UTF-8, not grammar: the oracle (grammar
+            // only) accepts each doc, and the range fails Utf8.validate.
+            assertTrue(oracle(b, start, b.length, MAX_DEPTH), "expected grammar-valid");
+            assertTrue(Utf8.validate(b, start, b.length - start) >= 0, "expected UTF-8-invalid");
+        }
     }
 
     // ------------------------------------------------------------------
@@ -447,6 +475,7 @@ class VectorStrictValidateKernelTest {
             byte[] b = doc.getBytes(StandardCharsets.UTF_8);
             int start = skipWs(b, 0, b.length);
             boolean expected = VectorStrictValidateKernel.compactHead(b, start, b.length)
+                    && Utf8.validate(b, start, b.length - start) < 0
                     && oracle(b, start, b.length, MAX_DEPTH);
             boolean actual = kernel.validate(b, start, b.length, MAX_DEPTH);
             if (expected != actual) {
@@ -590,6 +619,28 @@ class VectorStrictValidateKernelTest {
         byte[] b = utf8(sb.toString());
         assertTrue(JqValues.strictValidate(b, 0, b.length, TRUST_UNIQUE));
         assertTrue(withVectorDisabled(() -> JqValues.strictValidate(b, 0, b.length, TRUST_UNIQUE)));
+    }
+
+    @Test
+    void strictValidateUtf8DecisionsMatchWithModuleEnabledAndDisabled() {
+        // The dispatch reorder (kernel before the caller's UTF-8 pass)
+        // must not change a single decision: valid multi-byte content
+        // accepts through the kernel's inline validation, invalid UTF-8
+        // declines at the kernel and again at the caller's pre-pass.
+        byte[][] docs = {
+                utf8("{\"a\":\"1\",\"b\":\"2\",\"uni\":\"café 😀\",\"c\":\"3\"}"),
+                {'{', '"', 'a', '"', ':', '"', 'x', (byte) 0xFF, '"', '}'},
+                {'{', '"', 'a', '"', ':', '"', 'x', (byte) 0xC3, '"', '}'},
+                {'{', '"', 'a', '"', ':', '"', 'x', (byte) 0xE0, (byte) 0x80,
+                        (byte) 0x80, '"', '}'},
+        };
+        for (byte[] b : docs) {
+            boolean enabled = JqValues.strictValidate(b, 0, b.length, TRUST_UNIQUE);
+            boolean disabled = withVectorDisabled(
+                    () -> JqValues.strictValidate(b, 0, b.length, TRUST_UNIQUE));
+            assertEquals(disabled, enabled,
+                    "doc=[" + new String(b, StandardCharsets.ISO_8859_1) + "]");
+        }
     }
 
     // ------------------------------------------------------------------

@@ -87,17 +87,17 @@ public final class Utf8 {
     /**
      * Validate the single UTF-8 sequence starting at {@code i} and return
      * the offset just past it, or -1 when malformed. Shared with
-     * {@code StructuralIndexer} so the sequence rules exist in exactly one
-     * place (issue #190); each caller translates -1 into its own error
-     * form. Truncated sequences report -1 and the caller reports {@code i}
-     * as the lead offset.
+     * {@code StructuralIndexer} and the jjq-vector strict kernel (issue
+     * #211) so the sequence rules exist in exactly one place; each caller
+     * translates -1 into its own error form. Truncated sequences report
+     * -1 and the caller reports {@code i} as the lead offset.
      *
      * @param bytes the buffer
      * @param i     the sequence lead byte
      * @param end   one past the last byte of the range
      * @return the offset past the sequence, or -1 when malformed
      */
-    static int sequenceEnd(byte[] bytes, int i, int end) {
+    public static int sequenceEnd(byte[] bytes, int i, int end) {
         int b = bytes[i] & 0xFF;
         if (b < 0xC2) return -1; // continuation byte or overlong C0/C1
         if (b < 0xE0) {
