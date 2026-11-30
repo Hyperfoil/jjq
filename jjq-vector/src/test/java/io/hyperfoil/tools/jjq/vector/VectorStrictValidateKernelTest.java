@@ -315,8 +315,12 @@ class VectorStrictValidateKernelTest {
 
     @Test
     void depthLimitMatches() {
-        byte[] deep = utf8("{\"a\":".repeat(64) + "1" + "}".repeat(64));
+        // Place the deep nesting after a compact KV prefix so compactHead
+        // engages and the kernel's own maxDepth check is exercised.
+        String prefix = "{\"pad\":\"" + "x".repeat(4 * STEP) + "\",\"deep\":";
+        byte[] deep = utf8(prefix + "{\"a\":".repeat(64) + "1" + "}".repeat(64) + "}");
         int start = skipWs(deep, 0, deep.length);
+        assertTrue(VectorStrictValidateKernel.compactHead(deep, start, deep.length));
         assertTrue(kernel.validate(deep, start, deep.length, 100));
         assertTrue(oracle(deep, start, deep.length, 100));
         assertFalse(kernel.validate(deep, start, deep.length, 8));
@@ -624,6 +628,12 @@ class VectorStrictValidateKernelTest {
         assertTrue(probeHead("{}"));
         assertTrue(probeHead("1"));
         assertTrue(probeHead("\"s\""));
+        // Dense tiny containers (>= 8 opens in 4 blocks, nested-1mb shape) decline.
+        assertFalse(probeHead(padPast("{\"a\":{\"b\":{\"c\":{\"d\":{\"e\":{\"f\":{\"g\":{\"h\":1}}}}}}}}")));
+        // Literal-dense objects (>= 3 true/false/null in 4 blocks, wide-1mb shape) decline.
+        assertFalse(probeHead(padPast("{\"a\":true,\"b\":false,\"c\":null,\"d\":1,")));
+        // Flat scalar arrays with literals (no '{' in head, flat-1mb shape) stay accepted.
+        assertTrue(probeHead("[" + "1,false,null,true,\"x\",".repeat(30) + "0]"));
     }
 
     /** Pad a head with compact KV pairs past the probe window so the

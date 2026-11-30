@@ -95,16 +95,27 @@ public final class VectorStrictValidateKernel implements JsonStrictValidateKerne
     }
 
     /**
-     * True when the document's first blocks look compact: pure ASCII,
-     * no backslashes anywhere, and no whitespace, control or non-ASCII
-     * byte outside strings (one signed {@code < 0x21} compare catches
-     * all three classes). Pretty-printed and escape-bearing heads
-     * decline; string-spanning boundaries carry the in-string parity
-     * across blocks. Documents shorter than one block pass trivially.
+     * True when the document's first blocks look suited to this kernel:
+     * pure ASCII, no backslashes anywhere, no whitespace, control or
+     * non-ASCII byte outside strings (one signed {@code < 0x21} compare
+     * catches all three classes), and — when at least four blocks are
+     * inspected — neither dense small containers ({@code openCount >= 8},
+     * mean &lt; 32 bytes/container, e.g. {@code nested-1mb}) nor
+     * literal-dense objects ({@code hasObject && litCount >= 3}, ~1+
+     * {@code true}/{@code false}/{@code null} per block inside objects,
+     * e.g. {@code wide-1mb}). Both shapes break every 64-byte KV run and
+     * otherwise pay a ~55% failed-gate tax versus the caller's lean walk
+     * plus vector string scanner. Flat scalar arrays (no {@code '{'} in
+     * the head) never enter {@code validateObject} and keep single-pass
+     * UTF-8 validation. Documents shorter than four blocks pass the
+     * density checks trivially.
      */
     static boolean compactHead(byte[] d, int start, int end) {
         int q = start;
         int blocks = 0;
+        int openCount = 0;
+        int litCount = 0;
+        boolean hasObject = false;
         boolean inStr = false;
         while (q + STEP <= end && blocks < 4) {
             ByteVector v = ByteVector.fromArray(SPECIES, d, q);
@@ -114,15 +125,25 @@ public final class VectorStrictValidateKernel implements JsonStrictValidateKerne
             long quotes = v.compare(VectorOperators.EQ, (byte) '"').toLong();
             long inStrM = prefixXor(quotes);
             if (inStr) inStrM ^= BLOCK_MASK;
+            long outside = ~inStrM & BLOCK_MASK;
             long low = v.compare(VectorOperators.LT, (byte) 0x21).toLong();
-            if ((low & ~inStrM & BLOCK_MASK) != 0) {
+            if ((low & outside) != 0) {
                 return false; // whitespace, control or non-ASCII outside strings
             }
+            long objOpens = v.compare(VectorOperators.EQ, (byte) '{').toLong() & outside;
+            if (objOpens != 0) hasObject = true;
+            long arrOpens = v.compare(VectorOperators.EQ, (byte) '[').toLong() & outside;
+            openCount += Long.bitCount(objOpens | arrOpens);
+            long lits = v.compare(VectorOperators.EQ, (byte) 't')
+                    .or(v.compare(VectorOperators.EQ, (byte) 'f'))
+                    .or(v.compare(VectorOperators.EQ, (byte) 'n'))
+                    .toLong() & outside;
+            litCount += Long.bitCount(lits);
             inStr ^= (Long.bitCount(quotes) & 1) != 0;
             q += STEP;
             blocks++;
         }
-        return true;
+        return blocks < 4 || (openCount < 8 && (!hasObject || litCount < 3));
     }
 
     // ==================================================================
