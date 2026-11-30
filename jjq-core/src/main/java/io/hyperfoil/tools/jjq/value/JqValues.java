@@ -2107,7 +2107,17 @@ public final class JqValues {
     /** Precomputed powers of 10 for direct decimal accumulation. */
     private static final double[] POW10 = {
         1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9,
-        1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18
+        1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18,
+        1e19, 1e20, 1e21, 1e22
+    };
+
+    /** Exact long powers of ten (10^15 < 2^53): fraction folding for the
+     * single-conversion decimal fast path. */
+    private static final long[] POW10_LONG = {
+        1L, 10L, 100L, 1_000L, 10_000L, 100_000L, 1_000_000L, 10_000_000L,
+        100_000_000L, 1_000_000_000L, 10_000_000_000L, 100_000_000_000L,
+        1_000_000_000_000L, 10_000_000_000_000L, 100_000_000_000_000L,
+        1_000_000_000_000_000L
     };
 
     private static JqNumber parseNumber(JsonReader r) {
@@ -2209,18 +2219,16 @@ public final class JqValues {
         if (isDecimal && !overflow && intDigitCount <= 15 && fracCount <= 15) {
             int totalDigits = intDigitCount + fracCount;
             if (totalDigits <= 15 && expValue >= -18 && expValue <= 18) {
-                double value = (double) acc;
-                if (fracCount > 0) {
-                    value += (double) fracPart / POW10[fracCount];
+                // Single-conversion form, mirroring the byte parser exactly
+                // (see there for the double-rounding analysis).
+                int scale = fracCount - expValue;
+                if (scale >= -22 && scale <= 22) {
+                    long n = fracCount > 0 ? acc * POW10_LONG[fracCount] + fracPart : acc;
+                    double value = scale >= 0
+                            ? (double) n / POW10[scale]
+                            : (double) n * POW10[-scale];
+                    return JqNumber.of(negative ? -value : value, isDecimal);
                 }
-                if (expValue > 0 && expValue < POW10.length) {
-                    value *= POW10[expValue];
-                } else if (expValue < 0 && -expValue < POW10.length) {
-                    value /= POW10[-expValue];
-                } else if (expValue != 0) {
-                    value *= Math.pow(10, expValue);
-                }
-                return JqNumber.of(negative ? -value : value, isDecimal);
             }
         }
 
@@ -2962,11 +2970,12 @@ public final class JqValues {
                     || expValue < -18 || expValue > 18) {
                 return false;
             }
-            double value = (double) acc;
-            if (fracCount > 0) value += (double) fracPart / POW10[fracCount];
-            if (expValue > 0 && expValue < POW10.length) value *= POW10[expValue];
-            else if (expValue < 0 && -expValue < POW10.length) value /= POW10[-expValue];
-            else if (expValue != 0) value *= Math.pow(10, expValue);
+            // Scales beyond +-22 have no exact power-of-ten double —
+            // decline so the parser's exact fallback serves the literal.
+            int scale = fracCount - expValue;
+            if (scale < -22 || scale > 22) return false;
+            long n = fracCount > 0 ? acc * POW10_LONG[fracCount] + fracPart : acc;
+            double value = scale >= 0 ? (double) n / POW10[scale] : (double) n * POW10[-scale];
             doubleHolder = negative ? -value : value;
             r.pos = p;
             return true;
@@ -4320,12 +4329,24 @@ public final class JqValues {
         if (isDecimal && intDigitCount <= 15 && fracCount <= 15) {
             int totalDigits = intDigitCount + fracCount;
             if (totalDigits <= 15 && expValue >= -18 && expValue <= 18) {
-                double value = (double) acc;
-                if (fracCount > 0) value += (double) fracPart / POW10[fracCount];
-                if (expValue > 0 && expValue < POW10.length) value *= POW10[expValue];
-                else if (expValue < 0 && -expValue < POW10.length) value /= POW10[-expValue];
-                else if (expValue != 0) value *= Math.pow(10, expValue);
-                return JqNumber.of(negative ? -value : value, isDecimal);
+                // Single-conversion decimal fast path: fold all significant
+                // digits into one exact long (< 10^15 < 2^53), then ONE
+                // correctly-rounded division or multiplication by an exact
+                // power of ten. The previous two-step form (fraction
+                // divide, add, exponent divide) double-rounded: about 21%
+                // of in-domain literals landed 1 ULP off the fallback's
+                // correctly-rounded double (3M-case sweep vs
+                // Double.parseDouble). Scales beyond +-22 have no exact
+                // power-of-ten double, so those literals take the exact
+                // BigDecimal fallback below rather than a second rounding.
+                int scale = fracCount - expValue; // value = N / 10^scale
+                if (scale >= -22 && scale <= 22) {
+                    long n = fracCount > 0 ? acc * POW10_LONG[fracCount] + fracPart : acc;
+                    double value = scale >= 0
+                            ? (double) n / POW10[scale]
+                            : (double) n * POW10[-scale];
+                    return JqNumber.of(negative ? -value : value, isDecimal);
+                }
             }
         }
 

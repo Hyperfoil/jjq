@@ -12,6 +12,74 @@ import static org.junit.jupiter.api.Assertions.*;
 class NumberParsingBoundaryTest {
 
     @Test
+    void decimalFastPathMatchesCorrectlyRoundedReference() {
+        Random r = new Random(0xD2C1A1);
+        // Structured boundaries: every (fracCount, exponent) corner in the
+        // fast-path domain against extreme significands, including the
+        // exact-power boundaries (scale = fracCount - exponent = +-22) and
+        // the fallback sliver beyond them.
+        long[] accs = {1, 9, 99, 123456789, 99999999999999L, 31415926535897L};
+        for (int k = 0; k <= 15; k++) {
+            for (int e = -18; e <= 18; e++) {
+                for (long acc : accs) {
+                    if (Long.toString(acc).length() + k > 15) continue;
+                    assertFastDecimalEqualsReference(acc, 0, k, e);
+                    assertFastDecimalEqualsReference(acc, maxFrac(k), k, e);
+                    assertFastDecimalEqualsReference(acc, r.nextLong() & (maxFrac(k) - 1), k, e);
+                }
+            }
+        }
+        // Random sweep over the whole domain (seeds the sliver too).
+        for (int i = 0; i < 200_000; i++) {
+            int intDig = r.nextInt(15) + 1;
+            int k = intDig >= 15 ? 0 : r.nextInt(15 - intDig) + 1;
+            int e = r.nextInt(37) - 18;
+            long acc = digits(r, intDig);
+            long fp = k == 0 ? 0 : digits(r, k);
+            assertFastDecimalEqualsReference(acc, fp, k, e);
+        }
+        // Known double-rounding class from the old two-step form: these
+        // literals landed 1 ULP off before the single-conversion fix.
+        assertFastDecimalEqualsReference(0, 1, 1, -18); // 0.1e-18
+        assertFastDecimalEqualsReference(1, 0, 1, -18); // 1.0e-18
+        assertFastDecimalEqualsReference(9100369612L, 499029, 6, -14);
+        assertFastDecimalEqualsReference(9803480898137L, 125, 3, 18);
+    }
+
+    private static long maxFrac(int k) {
+        long v = 1;
+        for (int i = 0; i < k; i++) v *= 10;
+        return v - 1;
+    }
+
+    private static long digits(Random r, int count) {
+        long v = r.nextInt(9) + 1;
+        for (int i = 1; i < count; i++) v = v * 10 + r.nextInt(10);
+        return v;
+    }
+
+    /** The fast path (and the sliver fallback) must produce exactly
+     * Double.parseDouble's correctly-rounded double for the literal. */
+    private static void assertFastDecimalEqualsReference(long acc, long fp, int k, int e) {
+        StringBuilder sb = new StringBuilder();
+        sb.append(acc);
+        if (k > 0) {
+            sb.append('.');
+            String f = Long.toString(fp);
+            for (int i = f.length(); i < k; i++) sb.append('0');
+            sb.append(f);
+        }
+        if (e != 0) sb.append('e').append(e);
+        String literal = sb.toString();
+        double expected = Double.parseDouble(literal);
+        JqValue parsed = JqValues.parseStrict(literal.getBytes(StandardCharsets.UTF_8));
+        assertTrue(parsed instanceof JqNumber, literal);
+        double actual = ((JqNumber) parsed).doubleValue();
+        assertEquals(Double.doubleToRawLongBits(expected), Double.doubleToRawLongBits(actual),
+                "1-ULP divergence from correctly-rounded for " + literal);
+    }
+
+    @Test
     void largeIntegerBoundariesStayExact() {
         BigInteger min = BigInteger.valueOf(Long.MIN_VALUE);
         BigInteger max = BigInteger.valueOf(Long.MAX_VALUE);
