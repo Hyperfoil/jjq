@@ -28,6 +28,13 @@ import java.util.List;
  *   <li>{@link Kind#LENGTH}: optional prefix path followed by {@code length}
  *       (e.g. {@code .items | length}, bare {@code length}) — container
  *       sizes are counted on raw bytes without materializing elements</li>
+ *   <li>{@link Kind#KEYS}: optional prefix path followed by {@code keys}
+ *       (e.g. {@code .entry | keys}, bare {@code keys}) — object keys are
+ *       extracted while values skip; array targets emit their index range</li>
+ *   <li>{@link Kind#COLLECT_OBJECT}: array iteration projecting each element
+ *       through a flat object construct (e.g.
+ *       {@code [.items[] | {id, name}]}) — per element the projection stops
+ *       once every field matched and the rest skips structurally</li>
  * </ul>
  * <p>Returns {@code null} from {@link #compile(JqExpr)} for any expression
  * outside these shapes or containing escapable characters in a key name,
@@ -38,7 +45,7 @@ final class BytePathPlan {
     private static final byte[][] EMPTY_FIELDS = new byte[0][];
     private static final int[] EMPTY_INDICES = new int[0];
 
-    enum Kind { CHAIN, COLLECT_FIELD, OBJECT_CONSTRUCT, LENGTH, KEYS }
+    enum Kind { CHAIN, COLLECT_FIELD, OBJECT_CONSTRUCT, LENGTH, KEYS, COLLECT_OBJECT }
 
     final Kind kind;
     // Primary steps (for CHAIN) or prefix steps (for COLLECT_FIELD / OBJECT_CONSTRUCT)
@@ -71,6 +78,8 @@ final class BytePathPlan {
                     fields, indices, tailFields, tailIndices);
             case OBJECT_CONSTRUCT -> JqValues.extractObjectFields(bytes, offset, length,
                     fields, indices, outKeys, srcFields);
+            case COLLECT_OBJECT -> JqValues.extractCollectObject(bytes, offset, length,
+                    fields, indices, outKeys, srcFields);
             case LENGTH -> JqValues.lengthFromBytes(bytes, offset, length, fields, indices);
             case KEYS -> JqValues.keysFromBytes(bytes, offset, length, fields, indices);
         };
@@ -92,6 +101,8 @@ final class BytePathPlan {
 
         // 2. Try collect-field: [.prefix[] | .tail] / [.prefix[].tail]
         if (ast instanceof JqExpr.ArrayConstructExpr arr && arr.body() != null) {
+            BytePathPlan collectObject = tryCompileCollectObject(arr.body());
+            if (collectObject != null) return collectObject;
             BytePathPlan collect = tryCompileCollectField(arr.body());
             if (collect != null) return collect;
         }
@@ -129,8 +140,39 @@ final class BytePathPlan {
                 null, null, null, null);
     }
 
-    private static BytePathPlan tryCompileCollectField(JqExpr body) {
-        // Walk left-associative PipeExpr chain to locate the single IterateExpr:
+    /**
+     * Detect the collect-object shape {@code [.prefix[] | {a, b}]}: an
+     * iteration over a field/index chain whose single tail part is a flat
+     * object projection of single-field lookups. The projection compiles
+     * through the same entry as {@code OBJECT_CONSTRUCT} (empty prefix —
+     * it applies per element); per-element output objects share the
+     * projection's output keys.
+     */
+    private static BytePathPlan tryCompileCollectObject(JqExpr body) {
+        List<JqExpr> rightParts = new ArrayList<>();
+        JqExpr cur = body;
+        while (cur instanceof JqExpr.PipeExpr p) {
+            rightParts.add(p.right());
+            cur = p.left();
+        }
+        if (!(cur instanceof JqExpr.IterateExpr iter)
+                || rightParts.size() != 1
+                || !(rightParts.get(0) instanceof JqExpr.ObjectConstructExpr)) {
+            return null;
+        }
+        StepList prefix = new StepList();
+        if (iter.expr() != null && !(iter.expr() instanceof JqExpr.IdentityExpr)) {
+            if (!extractChain(iter.expr(), prefix)) return null;
+        }
+        BytePathPlan projection = tryCompileObjectConstruct(rightParts.get(0));
+        if (projection == null || projection.kind != Kind.OBJECT_CONSTRUCT) return null;
+        return new BytePathPlan(Kind.COLLECT_OBJECT,
+                prefix.isEmpty() ? EMPTY_FIELDS : prefix.toFields(),
+                prefix.isEmpty() ? EMPTY_INDICES : prefix.toIndices(),
+                null, null, projection.outKeys, projection.srcFields);
+    }
+
+    private static BytePathPlan tryCompileCollectField(JqExpr body) {        // Walk left-associative PipeExpr chain to locate the single IterateExpr:
         //   PipeExpr(PipeExpr(IterateExpr(prefix), step1), step2)
         // Also handle IndexExpr(IterateExpr(prefix), LiteralExpr(JqString))
         List<JqExpr> rightParts = new ArrayList<>();

@@ -358,34 +358,51 @@ final class JsonByteSkipper {
             }
         }
         if (pos >= end) return null;
-        if (isNullLiteral(bytes, pos, end)) {
-            JqValue[] nulls = new JqValue[outKeys.length];
-            Arrays.fill(nulls, JqNull.NULL);
-            return JqObject.ofArrays(outKeys, nulls, outKeys.length);
-        }
-        if (bytes[pos] != '{') return null;
+        return extractObjectAt(bytes, pos, end, kernel, outKeys, srcFields);
+    }
 
+    /**
+     * Extract a fixed set of fields from the object (or null literal) at
+     * {@code pos}: keys are matched on raw bytes, matched values
+     * materialize, unmatched values skip structurally, and the scan stops
+     * early once every distinct requested source field has matched. A
+     * null literal projects to all-null fields like jq. Returns
+     * {@code null} for non-object scalars and anything the loop does not
+     * recognize (escaped wire keys, malformed input) — callers translate
+     * that into fallback.
+     */
+    private static JqObject extractObjectAt(byte[] d, int pos, int end,
+                                            JsonByteSkipKernel kernel,
+                                            String[] outKeys, byte[][] srcFields) {
         int n = outKeys.length;
+        if (pos >= end) return null;
+        if (isNullLiteral(d, pos, end)) {
+            JqValue[] nulls = new JqValue[n];
+            Arrays.fill(nulls, JqNull.NULL);
+            return JqObject.ofArrays(outKeys, nulls, n);
+        }
+        if (d[pos] != '{') return null;
+
         JqValue[] values = new JqValue[n];
         int remaining = n;
-        int p = skipWs(bytes, pos + 1, end);
+        int p = skipWs(d, pos + 1, end);
         if (p >= end) return null;
-        if (bytes[p] == '}') {
+        if (d[p] == '}') {
             Arrays.fill(values, JqNull.NULL);
             return JqObject.ofArrays(outKeys, values, n);
         }
 
-        var reader = new JqValues.JsonByteReader(bytes, p, end);
+        var reader = new JqValues.JsonByteReader(d, p, end);
         while (true) {
-            if (p >= end || bytes[p] != '"') return null;
+            if (p >= end || d[p] != '"') return null;
             int keyStart = p + 1;
-            int afterQuote = skipUnescapedKey(bytes, p, end);
+            int afterQuote = skipUnescapedKey(d, p, end);
             if (afterQuote < 0) return null;
             int keyLen = (afterQuote - 1) - keyStart;
 
-            int colonPos = skipWs(bytes, afterQuote, end);
-            if (colonPos >= end || bytes[colonPos] != ':') return null;
-            int valStart = skipWs(bytes, colonPos + 1, end);
+            int colonPos = skipWs(d, afterQuote, end);
+            if (colonPos >= end || d[colonPos] != ':') return null;
+            int valStart = skipWs(d, colonPos + 1, end);
             if (valStart >= end) return null;
 
             int matchedSlot = -1;
@@ -393,7 +410,7 @@ final class JsonByteSkipper {
                 if (values[j] != null) continue;
                 byte[] expected = srcFields[j];
                 if (expected.length == keyLen
-                        && Arrays.equals(bytes, keyStart, keyStart + keyLen, expected, 0, keyLen)) {
+                        && Arrays.equals(d, keyStart, keyStart + keyLen, expected, 0, keyLen)) {
                     matchedSlot = j;
                     break;
                 }
@@ -418,13 +435,13 @@ final class JsonByteSkipper {
                 }
                 p = reader.pos;
             } else {
-                p = skipValue(bytes, valStart, end, kernel);
+                p = skipValue(d, valStart, end, kernel);
                 if (p < 0) return null;
             }
 
-            p = skipWs(bytes, p, end);
+            p = skipWs(d, p, end);
             if (p >= end) return null;
-            byte sep = bytes[p];
+            byte sep = d[p];
             if (sep == '}') {
                 for (int j = 0; j < n; j++) {
                     if (values[j] == null) values[j] = JqNull.NULL;
@@ -432,7 +449,65 @@ final class JsonByteSkipper {
                 return JqObject.ofArrays(outKeys, values, n);
             }
             if (sep != ',') return null;
+            p = skipWs(d, p + 1, end);
+        }
+    }
+
+    /**
+     * Navigate optional prefix steps to an array, then project each element
+     * through a fixed set of fields (the collect-object shape
+     * {@code [.prefix[] | {a, b}]}): per element the projection stops as
+     * soon as every requested field matched and the rest of the element
+     * skips structurally (the vector kernel accelerates the skipping);
+     * null elements project to all-null objects like jq. Non-object
+     * elements and anything the loop does not recognize return
+     * {@code null} to signal fallback.
+     */
+    static JqValue extractCollectObject(byte[] bytes, int offset, int length,
+                                        byte[][] prefixFields, int[] prefixIndices,
+                                        String[] outKeys, byte[][] srcFields) {
+        int end = offset + length;
+        int pos = skipLeadingWsAndBom(bytes, offset, end);
+        if (pos >= end) return null;
+        JsonByteSkipKernel kernel = resolveKernel();
+
+        if (prefixFields.length > 0) {
+            pos = navigateChain(bytes, pos, end, prefixFields, prefixIndices, kernel);
+            if (pos < 0) return null; // NOT_FOUND or FALLBACK -> exact empty/error semantics
+        }
+        if (pos >= end || bytes[pos] != '[') return null;
+
+        int p = skipWs(bytes, pos + 1, end);
+        if (p >= end) return null;
+        if (bytes[p] == ']') return JqArray.EMPTY;
+
+        var builder = JqArray.arrayBuilder(16);
+        while (true) {
+            JqObject obj;
+            if (isNullLiteral(bytes, p, end)) {
+                obj = extractObjectAt(bytes, p, end, kernel, outKeys, srcFields);
+                p += 4;
+            } else if (bytes[p] == '{') {
+                obj = extractObjectAt(bytes, p, end, kernel, outKeys, srcFields);
+                if (obj == null) return null;
+                p = skipContainer(bytes, p, end, kernel);
+                if (p < 0) return null;
+            } else {
+                return null; // scalar/array elements: exact errors via fallback
+            }
+            if (obj == null) return null;
+            builder.add(obj);
+
+            p = skipWs(bytes, p, end);
+            if (p >= end) return null;
+            byte sep = bytes[p];
+            if (sep == ']') {
+                return builder.build();
+            }
+            if (sep != ',') return null;
             p = skipWs(bytes, p + 1, end);
+            if (p >= end) return null;
+            if (bytes[p] == ']') return null; // trailing comma: lenient semantics differ
         }
     }
 

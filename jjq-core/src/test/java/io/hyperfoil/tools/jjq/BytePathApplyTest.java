@@ -56,11 +56,16 @@ class BytePathApplyTest {
         assertTrue(JqProgram.compile("keys").hasBytePathPlan());
         assertTrue(JqProgram.compile(".items | keys").hasBytePathPlan());
         assertTrue(JqProgram.compile(".a[0].b | keys").hasBytePathPlan());
+        assertTrue(JqProgram.compile("[.items[] | {a, b}]").hasBytePathPlan());
+        assertTrue(JqProgram.compile("[.cfg.items[] | {a: .x, b: .y}]").hasBytePathPlan());
+        assertTrue(JqProgram.compile("[.items[0].sub[] | {a}]").hasBytePathPlan());
 
         // Unsupported shapes decline cleanly and fall back
         assertFalse(JqProgram.compile(".").hasBytePathPlan());
         assertFalse(JqProgram.compile("length | .a").hasBytePathPlan());
         assertFalse(JqProgram.compile("keys_unsorted").hasBytePathPlan());
+        assertFalse(JqProgram.compile("[.items[] | {a} | .a]").hasBytePathPlan());
+        assertFalse(JqProgram.compile("[.items[] | .a | {b}]").hasBytePathPlan());
         assertFalse(JqProgram.compile(".[-1]").hasBytePathPlan());
         assertFalse(JqProgram.compile("[.[] | select(. > 5) | . * 2]").hasBytePathPlan());
         assertFalse(JqProgram.compile("reduce .[] as $x (0; . + $x)").hasBytePathPlan());
@@ -270,6 +275,60 @@ class BytePathApplyTest {
     }
 
     @Test
+    void collectObjectShapeParity() {
+        // Per-element projection: matched fields materialize, unmatched
+        // become nulls, non-matching keys skip structurally.
+        assertMatchesEager("[.items[] | {a, b}]",
+                "{\"items\":[{\"a\":1,\"x\":9,\"b\":2},{\"b\":3},{\"a\":4}]}");
+        assertMatchesEager("[.items[] | {a, b}]", "{\"items\":[]}");
+        // null elements project to all-null objects like jq.
+        assertMatchesEager("[.items[] | {a, b}]", "{\"items\":[null,null]}");
+        // Renamed and aliased outputs, quoted keys.
+        assertMatchesEager("[.items[] | {a: .x, b: .y}]", "{\"items\":[{\"x\":1,\"y\":2}]}");
+        assertMatchesEager("[.items[] | {a, a2: .a}]", "{\"items\":[{\"a\":1}]}");
+        assertMatchesEager("[.items[] | {\"mem.util.used\"}]",
+                "{\"items\":[{\"timestamp\":1,\"mem.util.used\":42,\"extra\":9}]}");
+        // Prefix chains including index steps.
+        assertMatchesEager("[.cfg.items[] | {a}]", "{\"cfg\":{\"items\":[{\"a\":1}]}}");
+        assertMatchesEager("[.items[0].sub[] | {a}]", "{\"items\":[{\"sub\":[{\"a\":1}]}]}");
+        // Missing or null prefix arrays iterate to nothing.
+        assertMatchesEager("[.missing[] | {a}]", "{\"a\":1}");
+        assertMatchesEager("[.items[] | {a}]", "{\"items\":null}");
+    }
+
+    @Test
+    void collectObjectShapeFallsBackForExactSemantics() {
+        // Non-object elements and non-array prefixes error exactly.
+        assertErrorMatchesEager("[.items[] | {a, b}]", "{\"items\":[{\"a\":1},\"str\",{\"b\":2}]}");
+        assertErrorMatchesEager("[.items[] | {a}]", "{\"items\":{\"not\":\"array\"}}");
+        // Trailing commas lean on the lenient parser (adds a 0 element,
+        // which then errors under the projection) — identical via fallback.
+        assertErrorMatchesEager("[.items[] | {a}]", "{\"items\":[{\"a\":1},]}");
+    }
+
+    @Test
+    void collectObjectShapeEarlyStopWithoutFullParse() {
+        // Projection stops at the closing bracket of the array; trailing
+        // garbage never parses, proving the fast path ran.
+        byte[] bytes = "{\"items\":[{\"a\":1,\"x\":9,\"b\":2},{\"b\":3}],\"broken\":"
+                .getBytes(StandardCharsets.UTF_8);
+        JqProgram prog = JqProgram.compile("[.items[] | {a, b}]");
+        assertTrue(prog.hasBytePathPlan());
+        assertEquals("[{\"a\":1,\"b\":2},{\"a\":null,\"b\":3}]", prog.apply(bytes).toJsonString());
+
+        // Early stop inside an element: a huge filler value after the last
+        // needed key is skipped structurally, and trailing garbage after
+        // the array never parses.
+        StringBuilder sb = new StringBuilder("{\"items\":[{\"a\":1,\"filler\":\"");
+        for (int i = 0; i < 10_000; i++) sb.append('x');
+        sb.append("\"}] garbage-after");
+        JqProgram early = JqProgram.compile("[.items[] | {a}]");
+        assertTrue(early.hasBytePathPlan());
+        assertEquals("[{\"a\":1}]", early.apply(sb.toString().getBytes(StandardCharsets.UTF_8))
+                .toJsonString());
+    }
+
+    @Test
     void escapedKeysAndUnicodeFallBackCleanly() {
         // Escaped key on wire matching target name
         assertMatchesEager(".user", "{\"\\u0075ser\":\"bob\"}");
@@ -328,7 +387,9 @@ class BytePathApplyTest {
                 ".stressng_workload.data | length",
                 "length",
                 ".autobench_workload.data[0].pcp_time_series[0] | keys",
-                "keys"
+                "keys",
+                "[.stressng_workload.data[] | {sample_uuid, test_results}]",
+                "[.autobench_workload.data[0].pcp_time_series[] | {\"mem.util.used\"}]"
             };
             for (String expr : prodExprs) {
                 JqProgram p = JqProgram.compile(expr);
