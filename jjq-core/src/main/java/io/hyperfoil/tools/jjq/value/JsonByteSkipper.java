@@ -18,6 +18,14 @@ final class JsonByteSkipper {
     private static final int NOT_FOUND = -1;
     private static final int FALLBACK = -2;
 
+    // Pre-allocated type strings so extractType allocates zero objects.
+    private static final JqString TYPE_NULL = JqString.of("null");
+    private static final JqString TYPE_BOOLEAN = JqString.of("boolean");
+    private static final JqString TYPE_NUMBER = JqString.of("number");
+    private static final JqString TYPE_STRING = JqString.of("string");
+    private static final JqString TYPE_ARRAY = JqString.of("array");
+    private static final JqString TYPE_OBJECT = JqString.of("object");
+
     /**
      * Optional accelerated container skipper (jjq-vector, issue #211
      * Phase 3B), discovered once. Null when the module is absent — the
@@ -731,6 +739,96 @@ final class JsonByteSkipper {
             p++;
         }
         return p;
+    }
+
+    /**
+     * Navigate optional prefix steps, then return the jq {@code type} name
+     * of the target by inspecting its leading byte — zero allocation and no
+     * materialization of the target container or string. Missing prefix
+     * targets evaluate to {@code "null"}. Unusual lenient spellings (e.g.
+     * {@code NaN}/{@code Infinity}) or malformed starts decline to fallback.
+     */
+    static JqValue extractType(byte[] bytes, int offset, int length,
+                               byte[][] prefixFields, int[] prefixIndices) {
+        int end = offset + length;
+        int pos = skipLeadingWsAndBom(bytes, offset, end);
+        if (pos >= end) return null;
+        JsonByteSkipKernel kernel = resolveKernel();
+
+        if (prefixFields.length > 0) {
+            pos = navigateChain(bytes, pos, end, prefixFields, prefixIndices, kernel);
+            if (pos == FALLBACK) return null;
+            if (pos == NOT_FOUND) return TYPE_NULL;
+        }
+        if (pos >= end) return null;
+        int p = skipWs(bytes, pos, end);
+        if (p >= end) return null;
+        byte b = bytes[p];
+        return switch (b) {
+            case '{' -> TYPE_OBJECT;
+            case '[' -> TYPE_ARRAY;
+            case '"' -> TYPE_STRING;
+            case 't' -> isTrueLiteral(bytes, p, end) ? TYPE_BOOLEAN : null;
+            case 'f' -> isFalseLiteral(bytes, p, end) ? TYPE_BOOLEAN : null;
+            case 'n' -> isNullLiteral(bytes, p, end) ? TYPE_NULL : null;
+            default -> (b == '-' || (b >= '0' && b <= '9')) ? TYPE_NUMBER : null;
+        };
+    }
+
+    /**
+     * Navigate optional prefix steps, then test {@code has("k")} on an object
+     * or {@code has(i)} on an array without materializing any value: stops at
+     * the first matching key or array slot. Null targets, type mismatches
+     * (e.g. {@code has("k")} on an array or scalar), escaped wire keys, and
+     * trailing commas decline so the VM path produces exact results/errors.
+     */
+    static JqValue extractHas(byte[] bytes, int offset, int length,
+                              byte[][] prefixFields, int[] prefixIndices,
+                              byte[] targetKey, int targetIndex) {
+        int end = offset + length;
+        int pos = skipLeadingWsAndBom(bytes, offset, end);
+        if (pos >= end) return null;
+        JsonByteSkipKernel kernel = resolveKernel();
+
+        if (prefixFields.length > 0) {
+            pos = navigateChain(bytes, pos, end, prefixFields, prefixIndices, kernel);
+            if (pos < 0) return null; // NOT_FOUND (null errors) or FALLBACK
+        }
+        if (pos >= end) return null;
+        int p = skipWs(bytes, pos, end);
+        if (p >= end) return null;
+        if (targetKey != null) {
+            if (bytes[p] != '{') return null;
+            int found = findFieldValue(bytes, p, end, targetKey, kernel);
+            if (found == FALLBACK) return null;
+            return found >= 0 ? JqBoolean.TRUE : JqBoolean.FALSE;
+        }
+        if (bytes[p] != '[') return null;
+        int found = findArrayElement(bytes, p, end, targetIndex, kernel);
+        if (found == FALLBACK) return null;
+        if (found >= 0 && bytes[found] == ']') return null; // trailing comma: lenient semantics differ
+        return found >= 0 ? JqBoolean.TRUE : JqBoolean.FALSE;
+    }
+
+    private static boolean isTrueLiteral(byte[] d, int p, int end) {
+        if (p + 4 > end || d[p] != 't' || d[p + 1] != 'r' || d[p + 2] != 'u' || d[p + 3] != 'e') {
+            return false;
+        }
+        if (p + 4 == end) return true;
+        byte next = d[p + 4];
+        return next == ',' || next == '}' || next == ']'
+                || next == ' ' || next == '\n' || next == '\r' || next == '\t';
+    }
+
+    private static boolean isFalseLiteral(byte[] d, int p, int end) {
+        if (p + 5 > end || d[p] != 'f' || d[p + 1] != 'a' || d[p + 2] != 'l'
+                || d[p + 3] != 's' || d[p + 4] != 'e') {
+            return false;
+        }
+        if (p + 5 == end) return true;
+        byte next = d[p + 5];
+        return next == ',' || next == '}' || next == ']'
+                || next == ' ' || next == '\n' || next == '\r' || next == '\t';
     }
 
     private static boolean isNullLiteral(byte[] d, int p, int end) {

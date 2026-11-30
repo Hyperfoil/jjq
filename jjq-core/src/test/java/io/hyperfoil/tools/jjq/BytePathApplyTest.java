@@ -59,11 +59,20 @@ class BytePathApplyTest {
         assertTrue(JqProgram.compile("[.items[] | {a, b}]").hasBytePathPlan());
         assertTrue(JqProgram.compile("[.cfg.items[] | {a: .x, b: .y}]").hasBytePathPlan());
         assertTrue(JqProgram.compile("[.items[0].sub[] | {a}]").hasBytePathPlan());
+        assertTrue(JqProgram.compile("type").hasBytePathPlan());
+        assertTrue(JqProgram.compile(". | type").hasBytePathPlan());
+        assertTrue(JqProgram.compile(".a.b[0] | type").hasBytePathPlan());
+        assertTrue(JqProgram.compile("has(\"a\")").hasBytePathPlan());
+        assertTrue(JqProgram.compile(".cfg | has(\"build\")").hasBytePathPlan());
+        assertTrue(JqProgram.compile(".items | has(0)").hasBytePathPlan());
 
         // Unsupported shapes decline cleanly and fall back
         assertFalse(JqProgram.compile(".").hasBytePathPlan());
         assertFalse(JqProgram.compile("length | .a").hasBytePathPlan());
         assertFalse(JqProgram.compile("keys_unsorted").hasBytePathPlan());
+        assertFalse(JqProgram.compile("has(-1)").hasBytePathPlan());
+        assertFalse(JqProgram.compile("has(1.5)").hasBytePathPlan());
+        assertFalse(JqProgram.compile("has(.k)").hasBytePathPlan());
         assertFalse(JqProgram.compile("[.items[] | {a} | .a]").hasBytePathPlan());
         assertFalse(JqProgram.compile("[.items[] | .a | {b}]").hasBytePathPlan());
         assertFalse(JqProgram.compile(".[-1]").hasBytePathPlan());
@@ -329,6 +338,83 @@ class BytePathApplyTest {
     }
 
     @Test
+    void typeShapeParityAndEarlyStop() {
+        String json = "{\"o\":{\"k\":1},\"a\":[1,2],\"s\":\"hi\",\"n\":42,\"neg\":-3.5,"
+                + "\"t\":true,\"f\":false,\"z\":null}";
+        assertMatchesEager("type", json);
+        assertMatchesEager(". | type", json);
+        assertMatchesEager(".o | type", json);
+        assertMatchesEager(".a | type", json);
+        assertMatchesEager(".s | type", json);
+        assertMatchesEager(".n | type", json);
+        assertMatchesEager(".neg | type", json);
+        assertMatchesEager(".t | type", json);
+        assertMatchesEager(".f | type", json);
+        assertMatchesEager(".z | type", json);
+        assertMatchesEager(".missing | type", json);
+        assertMatchesEager(".missing.deep | type", json);
+        assertMatchesEager(".a[0] | type", json);
+        assertMatchesEager(".a[9] | type", json);
+        // Bare scalars at root
+        assertMatchesEager("type", "[1,2]");
+        assertMatchesEager("type", "\"abc\"");
+        assertMatchesEager("type", "0");
+        assertMatchesEager("type", "true");
+        assertMatchesEager("type", "false");
+        assertMatchesEager("type", "null");
+        // Unusual lenient spelling declines and still matches eager
+        assertMatchesEager("type", "NaN");
+        // Indexing error parity via fallback
+        assertErrorMatchesEager(".a | type", "[1,2]");
+
+        // Early-stop proof: leading byte alone determines type without parsing the target
+        byte[] brokenObj = "{\"o\":{broken".getBytes(StandardCharsets.UTF_8);
+        JqProgram prog = JqProgram.compile(".o | type");
+        assertTrue(prog.hasBytePathPlan());
+        assertEquals(JqString.of("object"), prog.apply(brokenObj));
+    }
+
+    @Test
+    void hasShapeParityAndEarlyStop() {
+        String json = "{\"cfg\":{\"build\":\"b1\",\"nullVal\":null,\"nested\":{\"deep\":1}},"
+                + "\"arr\":[10,20,30],\"emptyObj\":{},\"emptyArr\":[]}";
+        assertMatchesEager("has(\"cfg\")", json);
+        assertMatchesEager("has(\"missing\")", json);
+        assertMatchesEager(".cfg | has(\"build\")", json);
+        assertMatchesEager(".cfg | has(\"nullVal\")", json); // present null is true
+        assertMatchesEager(".cfg | has(\"absent\")", json);
+        assertMatchesEager(".cfg | has(\"deep\")", json); // nested key must not match outer object
+        assertMatchesEager(".emptyObj | has(\"a\")", json);
+        assertMatchesEager(".arr | has(0)", json);
+        assertMatchesEager(".arr | has(2)", json);
+        assertMatchesEager(".arr | has(3)", json);
+        assertMatchesEager(".emptyArr | has(0)", json);
+        // Escaped wire key declines to fallback and still matches
+        assertMatchesEager("has(\"user\")", "{\"\\u0075ser\":\"bob\"}");
+        // Trailing comma in array declines to fallback and matches lenient count
+        assertMatchesEager(".arr | has(2)", "{\"arr\":[1,2,]}");
+        // Error parity for null targets and type mismatches
+        assertErrorMatchesEager(".missing | has(\"a\")", json);
+        assertErrorMatchesEager(".cfg.nullVal | has(\"a\")", json);
+        assertErrorMatchesEager(".arr | has(\"a\")", json);
+        assertErrorMatchesEager(".cfg.build | has(\"a\")", json);
+        assertErrorMatchesEager(".cfg.build | has(0)", json);
+        // Object with int arg declines to fallback and matches
+        assertMatchesEager("has(0)", "{\"0\":\"x\"}");
+
+        // Early-stop proof: stops at matching key without parsing its value or trailing garbage
+        byte[] earlyObj = "{\"a\":{unterminated".getBytes(StandardCharsets.UTF_8);
+        JqProgram hasA = JqProgram.compile("has(\"a\")");
+        assertTrue(hasA.hasBytePathPlan());
+        assertEquals(JqBoolean.TRUE, hasA.apply(earlyObj));
+
+        byte[] earlyArr = "[1,2,broken".getBytes(StandardCharsets.UTF_8);
+        JqProgram has1 = JqProgram.compile("has(1)");
+        assertTrue(has1.hasBytePathPlan());
+        assertEquals(JqBoolean.TRUE, has1.apply(earlyArr));
+    }
+
+    @Test
     void escapedKeysAndUnicodeFallBackCleanly() {
         // Escaped key on wire matching target name
         assertMatchesEager(".user", "{\"\\u0075ser\":\"bob\"}");
@@ -389,7 +475,11 @@ class BytePathApplyTest {
                 ".autobench_workload.data[0].pcp_time_series[0] | keys",
                 "keys",
                 "[.stressng_workload.data[] | {sample_uuid, test_results}]",
-                "[.autobench_workload.data[0].pcp_time_series[] | {\"mem.util.used\"}]"
+                "[.autobench_workload.data[0].pcp_time_series[] | {\"mem.util.used\"}]",
+                ".autobench_workload.data[0].pcp_time_series | type",
+                ".rhivos_config | has(\"kernel\")",
+                ".rhivos_config | has(\"nonexistent\")",
+                ".autobench_workload.data[0].pcp_time_series | has(100)"
             };
             for (String expr : prodExprs) {
                 JqProgram p = JqProgram.compile(expr);

@@ -35,6 +35,12 @@ import java.util.List;
  *       through a flat object construct (e.g.
  *       {@code [.items[] | {id, name}]}) — per element the projection stops
  *       once every field matched and the rest skips structurally</li>
+ *   <li>{@link Kind#TYPE}: optional prefix path followed by {@code type}
+ *       (e.g. {@code .user | type}, bare {@code type}) — inspects the target's
+ *       leading byte with zero allocation</li>
+ *   <li>{@link Kind#HAS}: optional prefix path followed by {@code has("k")}
+ *       or {@code has(i)} — scans object keys or array slots on raw bytes and
+ *       stops at the match without parsing its value</li>
  * </ul>
  * <p>Returns {@code null} from {@link #compile(JqExpr)} for any expression
  * outside these shapes or containing escapable characters in a key name,
@@ -45,7 +51,7 @@ final class BytePathPlan {
     private static final byte[][] EMPTY_FIELDS = new byte[0][];
     private static final int[] EMPTY_INDICES = new int[0];
 
-    enum Kind { CHAIN, COLLECT_FIELD, OBJECT_CONSTRUCT, LENGTH, KEYS, COLLECT_OBJECT }
+    enum Kind { CHAIN, COLLECT_FIELD, OBJECT_CONSTRUCT, LENGTH, KEYS, COLLECT_OBJECT, TYPE, HAS }
 
     final Kind kind;
     // Primary steps (for CHAIN) or prefix steps (for COLLECT_FIELD / OBJECT_CONSTRUCT)
@@ -82,6 +88,9 @@ final class BytePathPlan {
                     fields, indices, outKeys, srcFields);
             case LENGTH -> JqValues.lengthFromBytes(bytes, offset, length, fields, indices);
             case KEYS -> JqValues.keysFromBytes(bytes, offset, length, fields, indices);
+            case TYPE -> JqValues.typeFromBytes(bytes, offset, length, fields, indices);
+            case HAS -> JqValues.hasFromBytes(bytes, offset, length, fields, indices,
+                    tailFields[0], tailIndices[0]);
         };
     }
 
@@ -93,11 +102,15 @@ final class BytePathPlan {
                     null, null, null, null);
         }
 
-        // 1b. Zero-arg builtins over a chain (or the root).
+        // 1b. Zero-arg and single-literal builtins over a chain (or the root).
         BytePathPlan length = tryCompileBuiltinTail(ast, "length", Kind.LENGTH);
         if (length != null) return length;
         BytePathPlan keys = tryCompileBuiltinTail(ast, "keys", Kind.KEYS);
         if (keys != null) return keys;
+        BytePathPlan type = tryCompileBuiltinTail(ast, "type", Kind.TYPE);
+        if (type != null) return type;
+        BytePathPlan has = tryCompileHas(ast);
+        if (has != null) return has;
 
         // 2. Try collect-field: [.prefix[] | .tail] / [.prefix[].tail]
         if (ast instanceof JqExpr.ArrayConstructExpr arr && arr.body() != null) {
@@ -138,6 +151,52 @@ final class BytePathPlan {
                 prefix.isEmpty() ? EMPTY_FIELDS : prefix.toFields(),
                 prefix.isEmpty() ? EMPTY_INDICES : prefix.toIndices(),
                 null, null, null, null);
+    }
+
+    /**
+     * Detect {@code <chain> | has(<lit>)} or bare {@code has(<lit>)} where
+     * {@code <lit>} is a clean string key or non-negative integer index.
+     * Negative indices, floats, non-literal arguments, and escapable key
+     * strings decline so the VM path runs unchanged.
+     */
+    private static BytePathPlan tryCompileHas(JqExpr ast) {
+        JqExpr prefixExpr = null;
+        JqExpr.FuncCallExpr call;
+        if (ast instanceof JqExpr.PipeExpr pipe
+                && pipe.right() instanceof JqExpr.FuncCallExpr c
+                && c.name().equals("has") && c.args().size() == 1) {
+            prefixExpr = pipe.left();
+            call = c;
+        } else if (ast instanceof JqExpr.FuncCallExpr c
+                && c.name().equals("has") && c.args().size() == 1) {
+            call = c;
+        } else {
+            return null;
+        }
+        if (!(call.args().getFirst() instanceof JqExpr.LiteralExpr lit)) {
+            return null;
+        }
+        byte[] targetKey = null;
+        int targetIndex = -1;
+        JqValue arg = lit.value();
+        if (arg instanceof JqString s) {
+            targetKey = JqValues.cleanUtf8Key(s.stringValue());
+            if (targetKey == null) return null;
+        } else if (arg instanceof JqNumber n && n.isLongBacked()) {
+            long l = n.longValue();
+            if (l < 0 || l > Integer.MAX_VALUE) return null;
+            targetIndex = (int) l;
+        } else {
+            return null;
+        }
+        StepList prefix = new StepList();
+        if (prefixExpr != null && !(prefixExpr instanceof JqExpr.IdentityExpr)) {
+            if (!extractChain(prefixExpr, prefix)) return null;
+        }
+        return new BytePathPlan(Kind.HAS,
+                prefix.isEmpty() ? EMPTY_FIELDS : prefix.toFields(),
+                prefix.isEmpty() ? EMPTY_INDICES : prefix.toIndices(),
+                new byte[][]{targetKey}, new int[]{targetIndex}, null, null);
     }
 
     /**
