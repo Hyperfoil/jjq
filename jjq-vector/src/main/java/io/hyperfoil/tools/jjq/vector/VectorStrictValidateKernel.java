@@ -159,10 +159,15 @@ public final class VectorStrictValidateKernel implements JsonStrictValidateKerne
 
                 while (fp + STEP <= end) {
                     ByteVector v = ByteVector.fromArray(SPECIES, d, fp);
-                    long nonAscii = v.compare(VectorOperators.LT, (byte) 0).toLong();
-                    if (nonAscii != 0) break;
-                    long backs = v.compare(VectorOperators.EQ, (byte) '\\').toLong();
-                    if (backs != 0) break;
+                    // Break-check and delimiter classes fold at the MASK
+                    // level so each class pays one toLong (the mask->long
+                    // conversion dominates this loop's profile); commas
+                    // derive from delims because ':' and ',' are disjoint
+                    // byte classes.
+                    long stop = v.compare(VectorOperators.LT, (byte) 0)
+                            .or(v.compare(VectorOperators.EQ, (byte) '\\'))
+                            .toLong();
+                    if (stop != 0) break;
 
                     long quotes = v.compare(VectorOperators.EQ, (byte) '"').toLong();
                     long inStrM = prefixXor(quotes);
@@ -170,9 +175,11 @@ public final class VectorStrictValidateKernel implements JsonStrictValidateKerne
                     long openQ = quotes & inStrM;
                     long closeQ = quotes & ~inStrM;
                     long outside = (~inStrM & ~quotes) & BLOCK_MASK;
+                    long delims = v.compare(VectorOperators.EQ, (byte) ':')
+                            .or(v.compare(VectorOperators.EQ, (byte) ','))
+                            .toLong() & outside;
                     long colons = v.compare(VectorOperators.EQ, (byte) ':').toLong() & outside;
-                    long commas = v.compare(VectorOperators.EQ, (byte) ',').toLong() & outside;
-                    long delims = colons | commas;
+                    long commas = delims & ~colons;
 
                     // Cond 1: pure ASCII, no backslashes (checked above).
                     // Cond 2: only ':' and ',' outside strings.

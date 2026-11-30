@@ -33,8 +33,11 @@ public final class VectorStringValidateKernel implements JsonStringValidateKerne
         int p = pos + 1;
         while (p + STEP <= end) {
             ByteVector v = ByteVector.fromArray(SPECIES, d, p);
-            long hit = v.compare(VectorOperators.EQ, (byte) '"').toLong()
-                    | v.compare(VectorOperators.EQ, (byte) '\\').toLong();
+            // One mask-level OR feeds a single toLong (the per-call
+            // mask->long conversion dominates profiles of these loops).
+            long hit = v.compare(VectorOperators.EQ, (byte) '"')
+                    .or(v.compare(VectorOperators.EQ, (byte) '\\'))
+                    .toLong();
             if (hit != 0) {
                 int idx = Long.numberOfTrailingZeros(hit);
                 return d[p + idx] == '"' ? p + idx + 1 : DECLINED;

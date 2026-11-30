@@ -44,10 +44,14 @@ public final class VectorByteSkipKernel implements JsonByteSkipKernel {
             ByteVector v = ByteVector.fromArray(SPECIES, d, p);
             if (!pendingEscape && v.compare(VectorOperators.EQ, (byte) '\\').toLong() == 0) {
                 long quotes = v.compare(VectorOperators.EQ, (byte) '"').toLong();
-                long opens = v.compare(VectorOperators.EQ, (byte) '{').toLong()
-                        | v.compare(VectorOperators.EQ, (byte) '[').toLong();
-                long closes = v.compare(VectorOperators.EQ, (byte) '}').toLong()
-                        | v.compare(VectorOperators.EQ, (byte) ']').toLong();
+                // Mask-level ORs feed one toLong per class (opens, closes)
+                // instead of two each.
+                long opens = v.compare(VectorOperators.EQ, (byte) '{')
+                        .or(v.compare(VectorOperators.EQ, (byte) '['))
+                        .toLong();
+                long closes = v.compare(VectorOperators.EQ, (byte) '}')
+                        .or(v.compare(VectorOperators.EQ, (byte) ']'))
+                        .toLong();
                 long inStringMask = prefixXor(quotes);
                 if (inString) inStringMask ^= BLOCK_MASK;
                 long openMask = opens & ~inStringMask;
