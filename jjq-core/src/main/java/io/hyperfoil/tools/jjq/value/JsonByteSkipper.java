@@ -22,7 +22,10 @@ final class JsonByteSkipper {
      * Optional accelerated container skipper (jjq-vector, issue #211
      * Phase 3B), discovered once. Null when the module is absent — the
      * scalar SWAR path below then runs unchanged, keeping jjq-core
-     * dependency-free.
+     * dependency-free. The enabled check reads a system property, so
+     * each public entry point resolves it ONCE per extraction and
+     * threads the resolved reference down (null = scalar), never per
+     * skipped container.
      */
     private static final JsonByteSkipKernel VECTOR_KERNEL = loadVectorKernel();
 
@@ -33,6 +36,13 @@ final class JsonByteSkipper {
         } catch (Throwable t) {
             return null;
         }
+    }
+
+    /** Resolve the vector kernel for one extraction: null when absent,
+     * disabled, or the scalar fallback is requested. */
+    private static JsonByteSkipKernel resolveKernel() {
+        JsonByteSkipKernel kernel = VECTOR_KERNEL;
+        return kernel != null && kernel.isEnabled() ? kernel : null;
     }
 
     private JsonByteSkipper() {}
@@ -63,8 +73,9 @@ final class JsonByteSkipper {
         int end = offset + length;
         int pos = skipLeadingWsAndBom(bytes, offset, end);
         if (pos >= end) return null;
+        JsonByteSkipKernel kernel = resolveKernel();
 
-        int targetPos = navigateChain(bytes, pos, end, fieldSteps, indexSteps);
+        int targetPos = navigateChain(bytes, pos, end, fieldSteps, indexSteps, kernel);
         if (targetPos == FALLBACK) return null;
         if (targetPos == NOT_FOUND) return JqNull.NULL;
 
@@ -83,9 +94,10 @@ final class JsonByteSkipper {
         int end = offset + length;
         int pos = skipLeadingWsAndBom(bytes, offset, end);
         if (pos >= end) return null;
+        JsonByteSkipKernel kernel = resolveKernel();
 
         if (prefixFields.length > 0) {
-            pos = navigateChain(bytes, pos, end, prefixFields, prefixIndices);
+            pos = navigateChain(bytes, pos, end, prefixFields, prefixIndices, kernel);
             if (pos < 0) return null; // NOT_FOUND or FALLBACK -> preserve exact error/empty semantics
         }
         if (pos >= end || bytes[pos] != '[') return null;
@@ -101,23 +113,23 @@ final class JsonByteSkipper {
 
         while (true) {
             if (singleFieldTail && bytes[p] == '{') {
-                int valPos = findFieldValue(bytes, p, end, singleField);
+                int valPos = findFieldValue(bytes, p, end, singleField, kernel);
                 if (valPos == FALLBACK) return null;
                 if (valPos == NOT_FOUND) {
                     builder.add(JqNull.NULL);
-                    p = skipContainer(bytes, p, end);
+                    p = skipContainer(bytes, p, end, kernel);
                     if (p < 0) return null;
                 } else {
                     reader.pos = valPos;
                     builder.add(JqValues.parseValueBytes(reader, 0));
-                    p = skipToContainerEnd(bytes, reader.pos, end);
+                    p = skipToContainerEnd(bytes, reader.pos, end, kernel);
                     if (p < 0) return null;
                 }
             } else if (isNullLiteral(bytes, p, end)) {
                 builder.add(JqNull.NULL);
                 p += 4;
             } else if (!singleFieldTail && (bytes[p] == '{' || bytes[p] == '[')) {
-                int valPos = navigateChain(bytes, p, end, tailFields, tailIndices);
+                int valPos = navigateChain(bytes, p, end, tailFields, tailIndices, kernel);
                 if (valPos == FALLBACK) return null;
                 if (valPos == NOT_FOUND) {
                     builder.add(JqNull.NULL);
@@ -125,7 +137,7 @@ final class JsonByteSkipper {
                     reader.pos = valPos;
                     builder.add(JqValues.parseValueBytes(reader, 0));
                 }
-                p = skipContainer(bytes, p, end);
+                p = skipContainer(bytes, p, end, kernel);
                 if (p < 0) return null;
             } else {
                 return null;
@@ -155,9 +167,10 @@ final class JsonByteSkipper {
         int end = offset + length;
         int pos = skipLeadingWsAndBom(bytes, offset, end);
         if (pos >= end) return null;
+        JsonByteSkipKernel kernel = resolveKernel();
 
         if (prefixFields.length > 0) {
-            pos = navigateChain(bytes, pos, end, prefixFields, prefixIndices);
+            pos = navigateChain(bytes, pos, end, prefixFields, prefixIndices, kernel);
             if (pos == FALLBACK) return null;
             if (pos == NOT_FOUND) {
                 JqValue[] nulls = new JqValue[outKeys.length];
@@ -226,7 +239,7 @@ final class JsonByteSkipper {
                 }
                 p = reader.pos;
             } else {
-                p = skipValue(bytes, valStart, end);
+                p = skipValue(bytes, valStart, end, kernel);
                 if (p < 0) return null;
             }
 
@@ -245,14 +258,15 @@ final class JsonByteSkipper {
     }
 
     private static int navigateChain(byte[] d, int pos, int end,
-                                     byte[][] fieldSteps, int[] indexSteps) {
+                                     byte[][] fieldSteps, int[] indexSteps,
+                                     JsonByteSkipKernel kernel) {
         int p = pos;
         for (int s = 0; s < fieldSteps.length; s++) {
             byte[] field = fieldSteps[s];
             if (field != null) {
-                p = findFieldValue(d, p, end, field);
+                p = findFieldValue(d, p, end, field, kernel);
             } else {
-                p = findArrayElement(d, p, end, indexSteps[s]);
+                p = findArrayElement(d, p, end, indexSteps[s], kernel);
             }
             if (p < 0) return p; // NOT_FOUND or FALLBACK
         }
@@ -264,7 +278,8 @@ final class JsonByteSkipper {
      * {@code objPos}. Returns {@link #NOT_FOUND} when absent (or on {@code null}),
      * or {@link #FALLBACK} on non-object, escaped wire key, or malformed input.
      */
-    private static int findFieldValue(byte[] d, int objPos, int end, byte[] target) {
+    private static int findFieldValue(byte[] d, int objPos, int end, byte[] target,
+                                      JsonByteSkipKernel kernel) {
         if (objPos >= end) return FALLBACK;
         byte first = d[objPos];
         if (first != '{') {
@@ -291,7 +306,7 @@ final class JsonByteSkipper {
             if (afterQuote < 0) return FALLBACK;
             int colon = skipWs(d, afterQuote, end);
             if (colon >= end || d[colon] != ':') return FALLBACK;
-            int afterVal = skipValue(d, colon + 1, end);
+            int afterVal = skipValue(d, colon + 1, end, kernel);
             if (afterVal < 0) return FALLBACK;
             p = skipWs(d, afterVal, end);
             if (p >= end) return FALLBACK;
@@ -307,7 +322,8 @@ final class JsonByteSkipper {
      * JSON array at {@code arrPos}. Returns {@link #NOT_FOUND} when out of
      * bounds (or on {@code null}), or {@link #FALLBACK} on non-array/malformed.
      */
-    private static int findArrayElement(byte[] d, int arrPos, int end, int targetIndex) {
+    private static int findArrayElement(byte[] d, int arrPos, int end, int targetIndex,
+                                        JsonByteSkipKernel kernel) {
         if (arrPos >= end) return FALLBACK;
         byte first = d[arrPos];
         if (first != '[') {
@@ -320,7 +336,7 @@ final class JsonByteSkipper {
         int idx = 0;
         while (true) {
             if (idx == targetIndex) return p;
-            int afterVal = skipValue(d, p, end);
+            int afterVal = skipValue(d, p, end, kernel);
             if (afterVal < 0) return FALLBACK;
             p = skipWs(d, afterVal, end);
             if (p >= end) return FALLBACK;
@@ -390,18 +406,18 @@ final class JsonByteSkipper {
     }
 
     /** Skip a JSON object or array starting at its opening {@code '{'} or {@code '['}. */
-    static int skipContainer(byte[] d, int pos, int end) {
-        return skipToContainerEnd(d, pos + 1, end);
+    static int skipContainer(byte[] d, int pos, int end, JsonByteSkipKernel kernel) {
+        return skipToContainerEnd(d, pos + 1, end, kernel);
     }
 
     /**
      * Advance from inside an already-open container (depth = 1) to the byte
      * immediately past its matching closing brace/bracket. Dispatches to the
-     * optional jjq-vector kernel when present and enabled.
+     * jjq-vector kernel resolved by the caller's entry point (null = scalar).
      */
-    private static int skipToContainerEnd(byte[] d, int startPos, int end) {
-        JsonByteSkipKernel kernel = VECTOR_KERNEL;
-        if (kernel != null && kernel.isEnabled()) {
+    private static int skipToContainerEnd(byte[] d, int startPos, int end,
+                                          JsonByteSkipKernel kernel) {
+        if (kernel != null) {
             return kernel.skipToContainerEnd(d, startPos, end, JqValues.MAX_PARSE_DEPTH);
         }
         return skipToContainerEndScalar(d, startPos, end);
@@ -428,12 +444,12 @@ final class JsonByteSkipper {
     }
 
     /** Skip any JSON value starting at or after {@code pos}. */
-    static int skipValue(byte[] d, int pos, int end) {
+    static int skipValue(byte[] d, int pos, int end, JsonByteSkipKernel kernel) {
         int p = skipWs(d, pos, end);
         if (p >= end) return FALLBACK;
         byte b = d[p];
         if (b == '"') return skipString(d, p, end);
-        if (b == '{' || b == '[') return skipContainer(d, p, end);
+        if (b == '{' || b == '[') return skipContainer(d, p, end, kernel);
         int start = p;
         while (p < end) {
             byte c = d[p];

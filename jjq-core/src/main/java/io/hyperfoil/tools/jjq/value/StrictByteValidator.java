@@ -18,7 +18,9 @@ package io.hyperfoil.tools.jjq.value;
  * handling (paired surrogate escapes pass; unpaired ones reject so the full
  * parser applies the configured policy). Raw control characters inside
  * strings are accepted, mirroring the strict parser. BOMs always reject
- * here so the full parser applies {@code BomPolicy} exactly.</p>
+ * here so the full parser applies {@code BomPolicy} exactly, and raw NULs
+ * reject under {@code NulPolicy.REJECT} so the full parser applies that
+ * policy with its exact positioned error.</p>
  */
 final class StrictByteValidator {
 
@@ -70,6 +72,14 @@ final class StrictByteValidator {
      */
     static boolean validate(byte[] d, int offset, int length, ParseOptions options) {
         if (Utf8.validate(d, offset, length) >= 0) return false;
+        if (options.nulPolicy() == ParseOptions.NulPolicy.REJECT) {
+            // Mirror the parser's upfront scan (same order: UTF-8, then
+            // NUL): any NUL in the region declines so the full parse
+            // applies the policy with its exact positioned error.
+            for (int i = offset, end = offset + length; i < end; i++) {
+                if (d[i] == 0) return false;
+            }
+        }
         int end = offset + length;
         int p = skipWs(d, offset, end);
         if (p >= end) return false; // empty: full parser binds JqNull

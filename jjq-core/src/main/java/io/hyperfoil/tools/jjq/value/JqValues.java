@@ -1462,10 +1462,24 @@ public final class JqValues {
     }
 
     /**
-     * Strict-parse a region of a UTF-8 byte array. Same grammar and options
-     * as {@link #parseStrict(byte[], ParseOptions)}.
+     * Strict-parse a region of a UTF-8 byte array. Same grammar, options,
+     * and upfront checks as {@link #parseStrict(byte[], ParseOptions)} —
+     * UTF-8 validity and the raw-NUL policy — with positions reported
+     * relative to the region.
      */
     public static JqValue parseStrict(byte[] bytes, int offset, int length, ParseOptions options) {
+        int bad = Utf8.validate(bytes, offset, length);
+        if (bad >= 0) throw utf8Error(bytes, offset, bad);
+        if (options.nulPolicy() == ParseOptions.NulPolicy.REJECT) {
+            int end = offset + length;
+            for (int i = offset; i < end; i++) {
+                if (bytes[i] == 0) {
+                    StringBuilder sb = new StringBuilder("NUL byte rejected");
+                    appendPosition(sb, bytes, offset, i);
+                    throw new IllegalArgumentException(sb.toString());
+                }
+            }
+        }
         return parseStrictBytes(bytes, offset, length, null, options, null);
     }
 

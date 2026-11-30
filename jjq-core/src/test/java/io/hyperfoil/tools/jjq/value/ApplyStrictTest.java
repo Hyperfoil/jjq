@@ -194,6 +194,74 @@ class ApplyStrictTest {
         }
     }
 
+    // ------------------------------------------------------------------
+    // Upfront policy checks: region overload, gate, and end-to-end parity
+    // ------------------------------------------------------------------
+
+    @Test
+    void regionStrictParseValidatesUtf8LikeWholeArray() {
+        byte[] b = {'"', (byte) 0xFF, '"'};
+        IllegalArgumentException whole = assertThrows(IllegalArgumentException.class,
+                () -> JqValues.parseStrict(b, TRUST_UNIQUE));
+        IllegalArgumentException region = assertThrows(IllegalArgumentException.class,
+                () -> JqValues.parseStrict(b, 0, b.length, TRUST_UNIQUE));
+        assertEquals(whole.getMessage(), region.getMessage());
+        // Positions are region-relative: the same doc nested after padding
+        // reports the same column.
+        byte[] padded = new byte[b.length + 2];
+        padded[0] = ' ';
+        padded[1] = ' ';
+        System.arraycopy(b, 0, padded, 2, b.length);
+        IllegalArgumentException shifted = assertThrows(IllegalArgumentException.class,
+                () -> JqValues.parseStrict(padded, 2, b.length, TRUST_UNIQUE));
+        assertEquals(whole.getMessage(), shifted.getMessage());
+    }
+
+    @Test
+    void regionStrictParseAppliesNulPolicyLikeWholeArray() {
+        byte[] b = {'{', '"', 'k', '"', ':', '"', 'v', 0, '"', '}'};
+        ParseOptions reject = TRUST_UNIQUE.withNulPolicy(ParseOptions.NulPolicy.REJECT);
+        IllegalArgumentException whole = assertThrows(IllegalArgumentException.class,
+                () -> JqValues.parseStrict(b, reject));
+        IllegalArgumentException region = assertThrows(IllegalArgumentException.class,
+                () -> JqValues.parseStrict(b, 0, b.length, reject));
+        assertEquals(whole.getMessage(), region.getMessage());
+        // Default ALLOW policy still binds the NUL like any content.
+        assertNotNull(JqValues.parseStrict(b, 0, b.length, TRUST_UNIQUE));
+    }
+
+    @Test
+    void validatorDeclinesNulOnlyUnderRejectPolicy() {
+        byte[] b = {'{', '"', 'k', '"', ':', '"', 'v', 0, '"', '}'};
+        // Default ALLOW: grammar-only, NUL is string content — gate accepts.
+        assertTrue(StrictByteValidator.validate(b, 0, b.length, TRUST_UNIQUE));
+        // REJECT: any NUL in the region declines so the full parse
+        // applies the policy with its exact positioned error.
+        assertFalse(StrictByteValidator.validate(b, 0, b.length,
+                TRUST_UNIQUE.withNulPolicy(ParseOptions.NulPolicy.REJECT)));
+    }
+
+    @Test
+    void strictParityUnderNulRejectPolicy() {
+        // Gate declines; the region fallback throws the exact whole-array
+        // error, for both the fast-path and eager compositions.
+        assertStrictErrorParity(".k", "{\"k\":\"v\u0000\"}",
+                TRUST_UNIQUE.withNulPolicy(ParseOptions.NulPolicy.REJECT));
+        // Default policy: the NUL is content and the fast path still engages.
+        assertStrictParity(".k", "{\"k\":\"v\u0000\"}", TRUST_UNIQUE);
+    }
+
+    @Test
+    void applyStrictReportsInvalidUtf8Exactly() {
+        byte[] b = {'{', '"', 'k', '"', ':', '"', (byte) 0xFF, '"', '}'};
+        JqProgram prog = JqProgram.compile(".k");
+        IllegalArgumentException eager = assertThrows(IllegalArgumentException.class,
+                () -> prog.apply(JqValues.parseStrict(b, TRUST_UNIQUE)));
+        IllegalArgumentException onDemand = assertThrows(IllegalArgumentException.class,
+                () -> prog.applyStrict(b, TRUST_UNIQUE));
+        assertEquals(eager.getMessage(), onDemand.getMessage());
+    }
+
     @Test
     void strictNonZeroSliceAndEmptyInput() {
         JqProgram prog = JqProgram.compile(".user");
