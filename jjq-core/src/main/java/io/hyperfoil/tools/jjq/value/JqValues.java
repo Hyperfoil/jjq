@@ -1445,17 +1445,6 @@ public final class JqValues {
                 "Invalid JSON value at offset " + offset);
     }
 
-    /** Index of the first non-whitespace char (cold paths only). */
-    private static int firstNonWs(String text) {
-        int i = 0;
-        while (i < text.length()) {
-            char c = text.charAt(i);
-            if (c != ' ' && c != '\t' && c != '\n' && c != '\r') return i;
-            i++;
-        }
-        return i;
-    }
-
     /** ` at line L, column C` for a char index (cold error paths only). */
     private static String lineColOf(String text, int index) {
         int line = 1;

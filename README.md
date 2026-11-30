@@ -41,7 +41,7 @@ jjq provides a complete jq filter engine with zero native dependencies, making i
 | `jjq-jsonata` | Compile-time [JSONata](https://jsonata.org)-to-jq transpiler — 468/1219 conformance tests passing |
 | `jjq-jsonpath` | SQL/JSON path to jq converter with lax/strict mode support — 300/558 conformance (error agreement included) |
 | `jjq-cli` | Command-line interface (zero dependencies, GraalVM native-image ready) |
-| `jjq-vector` | Optional SIMD kernels (JDK 27+) — Vector API container skipper for on-demand extraction, ServiceLoader-discovered, scalar fallback always present |
+| `jjq-vector` | Optional SIMD kernels (JDK 27+) — Vector API container skipper, single-pass strict validator, string validator, and escape copier, ServiceLoader-discovered, scalar fallbacks always present |
 | `jjq-test-suite` | 466 conformance tests + 525 upstream jq tests (96.0% passing) |
 | `jjq-benchmark` | JMH benchmarks vs Jackson 3.2.3: parsing, serialization, mapper, allocation profiling |
 
@@ -259,8 +259,12 @@ JqValue user2 = extractUser.apply(jsonBytes, offset, length);
 
 Supported shapes (recognized at compile time): field access, chained
 field/index paths (`.a.b[0].c`), array field collection
-(`[.items[] | .field]`, multi-step tails), and flat object projections
-(`{a, b}` / `.cfg | {a, b}`). Anything else — plus escaped wire keys or
+(`[.items[] | .field]`, multi-step tails), flat object projections
+(`{a, b}` / `.cfg | {a, b}`), array collect-projections
+(`[.items[] | {a, b}]`), filtered collections
+(`[.items[] | select(.k == "const") | .v]` / `{a, b}` across all six
+comparisons), and builtin tails (`length`, `keys`, `type`, `has("k")`,
+`has(i)`). Anything else — plus escaped wire keys or
 malformed input — falls back transparently to
 `apply(JqValues.parse(json))`, so results and errors always match the
 eager path. Lenient semantics: extraction stops once the matches are
@@ -276,8 +280,9 @@ is `TRUST_UNIQUE` (the caller's uniqueness guarantee):
 ParseOptions options = ParseOptions.defaults()
     .withDuplicatePolicy(ParseOptions.DuplicatePolicy.TRUST_UNIQUE);
 
-// 14MB document, whole-document strict validation included: ~5.2 ms
-// (eager strict parse + apply: ~12.5 ms and 12 MB of tree)
+// 14MB document, whole-document strict validation included:
+// ~4.7-5.5 ms scalar, ~1.4-1.7 ms with jjq-vector
+// (eager strict parse + apply: ~10.3 ms and 12 MB of tree)
 JqValue user = extractUser.applyStrict(jsonBytes, options);
 ```
 
@@ -286,10 +291,11 @@ composes a full strict parse — duplicate detection requires touching
 every key.
 
 **Optional SIMD acceleration** — adding the `jjq-vector` module (JDK 27+)
-and the `--add-modules jdk.incubator.vector` JVM flag speeds up subtree
-skipping in both variants by 5.9–8.2x with zero code changes (see
-[`jjq-vector/README.md`](jjq-vector/README.md)). Without it, everything
-runs on the scalar SWAR path.
+and the `--add-modules jdk.incubator.vector` JVM flag accelerates subtree
+skipping (5.9–8.2×), single-pass strict validation (~3× on compact docs,
+~2× on numeric telemetry), and long-string escape scanning with zero code
+changes (see [`jjq-vector/README.md`](jjq-vector/README.md)). Without it,
+everything runs on the scalar SWAR path.
 
 ### Parse from InputStream
 
@@ -650,7 +656,7 @@ jjq's byte[] parser is **1.7-2.6x faster than Jackson 3** across all input types
 | `[.stressng_workload.data[] \| .sample_uuid]` | 10.2 ms | **109 us** | **93x** | 12.08 MB → **342 B** |
 | `[.pcp_time_series[] \| .["mem.util.used"]]` (502 entries) | 10.1 ms | **286 us** | **35x** | 12.08 MB → **21.7 KB** |
 
-Skipped subtrees are never parsed into `JqValue` trees — only the matched values materialize. The same queries through `applyStrict(bytes, TRUST_UNIQUE)` (whole-document strict validation included) run in **~5.2 ms**, a **2.2-2.6x** speedup over eager strict parse + apply with the same near-zero allocation.
+Skipped subtrees are never parsed into `JqValue` trees — only the matched values materialize. The same queries through `applyStrict(bytes, TRUST_UNIQUE)` (whole-document strict validation included) run in **~4.7–5.5 ms** on the scalar path and **~1.4–1.7 ms** with `jjq-vector` (**6–7×** over eager strict parse + apply) with the same near-zero allocation. Additional on-demand shapes (`length`, `keys`, `type`, `has("k")`, `[.arr[] | {a, b}]`, and `[.arr[] | select(...) | ...]`) achieve **10–528×** speedups over eager parse + apply on the same 14 MB document.
 
 ### Production Query Execution on 14MB Document
 
@@ -771,7 +777,7 @@ All JqValue types implement `Serializable` for Hibernate second-level cache supp
 - **Vectorized schema key matching** — opt-in `CompiledKeys` parsing matches expected keys with `Arrays.equals` (C2 `vectorizedMismatch` intrinsic) plus a closing-quote check; keys containing escapable characters decline to the full path
 - **Bulk UTF-8 validation** — `Utf8.validate` resumes 32-byte SWAR ASCII skipping after multibyte sequences (5x on early-Unicode, 2.3x on mixed documents like twitter.json) while staying on the straight scalar path across dense Unicode
 - **On-demand path extraction** (`JqProgram.apply(byte[])`) — compile-time path plans (`BytePathPlan`) drive a zero-allocation SWAR skipper (`JsonByteSkipper`) that walks raw bytes, skipping unmatched strings and containers structurally and materializing only matched values. Strict variant (`applyStrict`) gates the fast path with a whole-document grammar validator (`StrictByteValidator`) that falls back to the full strict parser on any rejection, keeping results and errors identical
-- **Optional SIMD container skipper** — `jjq-vector` (JDK 27+, opt-in) registers a Vector API kernel via `ServiceLoader` that classifies quotes/backslashes/braces into bitmasks per 64-byte vector, computes the in-string mask with a prefix-XOR scan, and updates container depth in aggregate per block (5.9-8.2x over the SWAR skipper; scan rates of 12-24 GB/s). `jjq-core` stays dependency-free: without the module, the scalar path runs unchanged
+- **Optional SIMD kernels** — `jjq-vector` (JDK 27+, opt-in) registers four Vector API kernels via `ServiceLoader`: a container skipper (5.9–8.2× over SWAR; 12–24 GB/s), a single-pass block-windowed strict validator for compact string and numeric KV runs (~3× over scalar on 14 MB string docs, ~2× on numeric telemetry), a clean-string validator for declined documents, and an escape-copy kernel for long strings. `jjq-core` stays dependency-free: without the module, the scalar paths run unchanged
 - **Direct digit accumulation** — integers and decimals parsed to `long`/`double` without `BigDecimal` or `substring()` for numbers with ≤15 significant digits
 - **Thread-local buffer reuse** — both char-based (StringBuilder) and byte-based (BytOutput) serialization buffers grow once and are reused across calls
 - **Direct byte serialization** (`JqValues.serializeToBytes(JqValue)`) — serializes directly to UTF-8 bytes without intermediate String. Deferred-bytes strings copy raw source bytes (zero encoding). Interned field names use pre-computed byte forms. Numbers serialize directly to ASCII digits.

@@ -7,16 +7,19 @@ accelerated path has a scalar fallback that is always present and always tested.
 
 ## What it accelerates
 
-| Kernel | Accelerates | Measured effect |
-|---|---|---|
-| `VectorByteSkipKernel` | Container skipping in on-demand extraction — `JqProgram.apply(byte[])` and `applyStrict(byte[], ParseOptions)` when skipping large subtrees | **5.9–8.2x** over the scalar SWAR skipper; `.search_metadata.count` on a 631KB twitter.json drops 307 → 50 us (12.7 GB/s scan); 14MB production queries drop to 22–286 us |
-| `VectorKernels.scanFirstEscape` | First-escape scanning in string serialization | 13.3x on 4KB clean strings, ties on escape-dense (scalar fallback shape) |
+| Kernel | SPI | Accelerates | Measured effect (Temurin 27, 3 forks) |
+|---|---|---|---|
+| `VectorByteSkipKernel` | `JsonByteSkipKernel` | Container skipping in `JqProgram.apply(byte[])` and `applyStrict(byte[], ParseOptions)` | **5.9–8.2×** over scalar SWAR; `.search_metadata.count` on 631 KB `twitter.json` drops 307 → 50 µs (12.7 GB/s); 14 MB prod queries drop to 18–245 µs |
+| `VectorStrictValidateKernel` | `JsonStrictValidateKernel` | Single-pass whole-document strict validation (grammar + UTF-8) in `applyStrict(byte[], ParseOptions)` | 14 MB prod drops **4.9 ms → 1.43–1.68 ms (~3× vs scalar, ~6–7× vs eager strict parse)**; 1 MB numeric telemetry (`numbers-1mb`) drops **1.03 ms → 514 µs (2×)**; non-compact / dense-nested / literal-dense heads decline cleanly via the 4-block head probe |
+| `VectorStringValidateKernel` | `JsonStringValidateKernel` | Clean-string scanning in `StrictByteValidator` when the whole-document kernel declines (pretty-printed, escaped, or dense-nested docs) | **−10% to −12%** on declined `applyStrict` documents (`twitter.json`, `nested-1mb`, `wide-1mb`); escape validation stays scalar |
+| `VectorEscapeCopyKernel` | `JsonEscapeCopyKernel` | Clean-prefix scanning and copying for long strings in `BytOutput` / `CharOutput` serialization | Speeds up long clean ASCII strings; short and escape-dense strings stay on the scalar path |
+| `VectorKernels.scanFirstEscape` | *(direct utility)* | First-escape scanning over raw byte ranges | **13.3×** on 4 KB clean strings, ties on escape-dense |
 
-The biggest wins come from queries that skip a lot: a field near the end of
-a large document, or a projection that touches a small slice of a big tree.
-Short skips and tiny documents stay on the scalar path — the kernel engages
-per skip call only when it is enabled and the species is usable, so there is
-no fixed overhead when it cannot help.
+The biggest wins come from queries that skip large subtrees (`apply(byte[])`) or
+validate compact documents without building a tree (`applyStrict(byte[], ParseOptions)`
+under `TRUST_UNIQUE`). Short skips, tiny documents, and shapes where SIMD setup cannot
+amortize stay on the scalar path — each kernel gates engagement so there is no fixed
+overhead when it cannot help.
 
 ## Requirements
 
@@ -137,10 +140,11 @@ exactly that to prove both arms agree).
 
 ## What happens without it
 
-`jjq-core` alone is fully functional: the `JsonByteSkipKernel` lookup
-returns nothing and the scalar SWAR skipper handles every call. GraalVM
-native images and any JDK below 27 are unaffected. The only cost of
-omitting the module is the SIMD speedups above.
+`jjq-core` alone is fully functional: all four `ServiceLoader` lookups
+(`JsonByteSkipKernel`, `JsonStrictValidateKernel`, `JsonStringValidateKernel`,
+`JsonEscapeCopyKernel`) return nothing and the scalar SWAR paths handle every
+call. GraalVM native images and any JDK below 27 are unaffected. The only cost
+of omitting the module is the SIMD speedups above.
 
 ## Verification discipline (non-negotiable)
 
