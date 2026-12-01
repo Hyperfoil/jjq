@@ -115,10 +115,12 @@ class DirectReaderAliasTest {
         // The same key twice (primary or alias) is a duplicate.
         assertTrue(drive(reader, "{\"name\":\"a\",\"name\":\"b\"}").fellBack());
         assertTrue(drive(reader, "{\"fn\":\"a\",\"fn\":\"b\"}").fellBack());
-        // Unknown keys fall back for the tree's unknown-key policy.
+        // Unknown keys are skipped directly under default IGNORE_UNKNOWN;
+        // duplicate unknown keys still fall back for exact positioned errors.
         Outcome unknown = drive(reader, "{\"name\":\"a\",\"zz\":1}");
-        assertTrue(unknown.fellBack());
+        assertFalse(unknown.fellBack());
         assertEquals(new Aliased("a", 0), unknown.value());
+        assertTrue(drive(reader, "{\"name\":\"a\",\"zz\":1,\"zz\":2}").fellBack());
     }
 
     @Test
@@ -152,10 +154,12 @@ class DirectReaderAliasTest {
                 readDirect(reader, "{\"yrs\":41,\"tag\":\"t\",\"full_name\":\"ann\",\"age\":3,"
                         + "\"score\":100,\"active\":true,\"note\":\"n\",\"label\":\"l\","
                         + "\"kind\":\"k\",\"group\":\"g\"}"));
-        // Unknown key falls back through the table's empty slot.
+        // Unknown key is skipped directly through the table's empty slot;
+        // duplicate unknown key still falls back.
         Outcome unknown = drive(reader, "{\"name\":\"ann\",\"zz\":1}");
-        assertTrue(unknown.fellBack());
+        assertFalse(unknown.fellBack());
         assertEquals(new WideAliased("ann", 0, 0L, false, null, null, null, null, null, null, 0),
                 unknown.value());
+        assertTrue(drive(reader, "{\"name\":\"ann\",\"zz\":1,\"zz\":2}").fellBack());
     }
 }

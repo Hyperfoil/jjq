@@ -248,7 +248,8 @@ class DirectReaderPojoTest {
         DirectReader<Object> reader = reader(ApiHero.class);
         for (String doc : new String[] {
                 "{\"id\":1,\"name\":\"a\"}",                     // absent optionals
-                "{\"unknown\":1,\"name\":\"a\"}",                // unknown key: fallback
+                "{\"unknown\":1,\"name\":\"a\"}",                // unknown key: skipped directly
+                "{\"unknown\":1,\"unknown\":2,\"name\":\"a\"}",  // duplicate unknown: fallback
                 "{\"id\":1,\"id\":2}",                           // duplicate: fallback
                 "{\"id\":1.5}",                                  // coercion: fallback
                 "  {\"id\"  :  1  ,  \"name\":\"spaced\"}",      // whitespace is fine
@@ -256,8 +257,10 @@ class DirectReaderPojoTest {
             Outcome outcome = drive(reader, doc);
             Outcome treeOutcome = treeOnly(reader.type(), doc);
             assertEquals(treeOutcome.value(), outcome.value(), doc);
-            if (doc.contains("unknown") || doc.contains("1.5") || doc.contains("\"id\":2")) {
+            if (doc.contains("\"unknown\":2") || doc.contains("1.5") || doc.contains("\"id\":2")) {
                 assertTrue(outcome.fellBack(), doc);
+            } else {
+                assertFalse(outcome.fellBack(), doc);
             }
         }
     }

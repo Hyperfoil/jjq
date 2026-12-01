@@ -1054,6 +1054,8 @@ public class JjqProcessor {
         MethodDesc mReadBool = MethodDesc.of(JqValues.JqCursor.class, "readBoolean", boolean.class);
         MethodDesc mBoolValue = MethodDesc.of(JqValues.JqCursor.class, "booleanValue", boolean.class);
         MethodDesc mReadNull = MethodDesc.of(JqValues.JqCursor.class, "readNull", boolean.class);
+        MethodDesc mSkipUnknown = MethodDesc.of(JqValues.JqCursor.class, "skipUnknownField", boolean.class);
+        MethodDesc mFailOnUnknown = MethodDesc.of(JqMapper.class, "isFailOnUnknownProperties", boolean.class);
         MethodDesc mEnd = MethodDesc.of(JqValues.JqCursor.class, "endInput", boolean.class);
         Const cString = Const.of(EnumDesc.of(kindDesc, "STRING"));
         Const cNumber = Const.of(EnumDesc.of(kindDesc, "NUMBER"));
@@ -1252,42 +1254,50 @@ public class JjqProcessor {
                             : body.invokeVirtual(mIndex, cursor,
                                     body.get(self.field(keysDesc)),
                                     body.get(self.field(hashesDesc))));
-                    body.if_(body.lt(key, 0), t -> t.throw_(t.getStaticField(FALLBACK_INSTANCE)));
-                    // Aliased readers map the matched key slot to its
-                    // field; the duplicate check and dispatch switch on the
-                    // FIELD, so a primary-plus-alias double spelling of one
-                    // field falls back (the tree path's last-wins is not
-                    // expressible as presence bits) while alias-only
-                    // documents bind directly. Readers without aliases keep
-                    // key == field index, byte-identical to the historical
-                    // dispatch.
-                    LocalVar slot = hasAliases
-                            ? body.localVar("fk", body.get(self.field(keyToFieldDesc)).elem(key))
-                            : key;
-                    LocalVar bit = body.localVar("bit", body.shl(Const.of(1L), slot));
-                    body.if_(body.ne(body.and(seenBits, bit), Const.of(0L)),
-                            t -> t.throw_(t.getStaticField(FALLBACK_INSTANCE)));
-                    body.set(seenBits, body.or(seenBits, bit));
-                    body.switch_(slot, sc -> {
-                        for (int i = 0; i < fields.size(); i++) {
-                            if (grouped) {
-                                int fi = i;
-                                sc.caseOf(i, b -> {
-                                    b.set(values.get(fi), hasNested
-                                            ? b.invokeVirtual(fieldReaders.get(fi), self, cursor, mapper)
-                                            : b.invokeVirtual(fieldReaders.get(fi), self, cursor));
-                                });
-                            } else {
-                                emitFieldCase(sc, i, fields.get(i), cursor, values.get(i),
-                                        self, mapper, nestedReaderFields, arrayTemplateFields,
-                                        wireEnumHelpers,
-                                        cNull,
-                                        mColon, mPeek, cString, cNumber, cTrue, cFalse,
-                                        mReadString, mReadLong, mLongValue, mReadInt,
-                                        mIntValue, mReadBool, mBoolValue, mReadNull);
+                    body.ifElse(body.lt(key, 0), t -> {
+                        t.if_(t.ne(key, Const.of(JqValues.JqCursor.UNKNOWN_FIELD)),
+                                f -> f.throw_(f.getStaticField(FALLBACK_INSTANCE)));
+                        t.if_(t.isNotNull(mapper), nn -> nn.if_(
+                                nn.invokeVirtual(mFailOnUnknown, mapper),
+                                f -> f.throw_(f.getStaticField(FALLBACK_INSTANCE))));
+                        ifNotFallback(t, t.invokeVirtual(mSkipUnknown, cursor));
+                    }, e -> {
+                        // Aliased readers map the matched key slot to its
+                        // field; the duplicate check and dispatch switch on the
+                        // FIELD, so a primary-plus-alias double spelling of one
+                        // field falls back (the tree path's last-wins is not
+                        // expressible as presence bits) while alias-only
+                        // documents bind directly. Readers without aliases keep
+                        // key == field index, byte-identical to the historical
+                        // dispatch.
+                        LocalVar slot = hasAliases
+                                ? e.localVar("fk", e.get(self.field(keyToFieldDesc)).elem(key))
+                                : key;
+                        LocalVar bit = e.localVar("bit", e.shl(Const.of(1L), slot));
+                        e.if_(e.ne(e.and(seenBits, bit), Const.of(0L)),
+                                t -> t.throw_(t.getStaticField(FALLBACK_INSTANCE)));
+                        e.set(seenBits, e.or(seenBits, bit));
+                        e.switch_(slot, sc -> {
+                            for (int i = 0; i < fields.size(); i++) {
+                                if (grouped) {
+                                    int fi = i;
+                                    sc.caseOf(i, b -> {
+                                        b.set(values.get(fi), hasNested
+                                                ? b.invokeVirtual(fieldReaders.get(fi), self, cursor, mapper)
+                                                : b.invokeVirtual(fieldReaders.get(fi), self, cursor));
+                                    });
+                                } else {
+                                    emitFieldCase(sc, i, fields.get(i), cursor, values.get(i),
+                                            self, mapper, nestedReaderFields, arrayTemplateFields,
+                                            wireEnumHelpers,
+                                            cNull,
+                                            mColon, mPeek, cString, cNumber, cTrue, cFalse,
+                                            mReadString, mReadLong, mLongValue, mReadInt,
+                                            mIntValue, mReadBool, mBoolValue, mReadNull);
+                                }
                             }
-                        }
-                        sc.default_(b -> b.throw_(b.getStaticField(FALLBACK_INSTANCE)));
+                            sc.default_(b -> b.throw_(b.getStaticField(FALLBACK_INSTANCE)));
+                        });
                     });
                 });
                 return new ReaderLoopState(values, seenBits);

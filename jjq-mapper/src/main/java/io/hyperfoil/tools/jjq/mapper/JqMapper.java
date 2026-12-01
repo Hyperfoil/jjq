@@ -684,7 +684,9 @@ public final class JqMapper {
 
     /**
      * Deserialize a JSON byte array to a Java record.
-     * Uses the byte[]-based parser for maximum performance.
+     * Consults a registered {@link DirectReader} first (single-pass zero-tree
+     * decoding on canonical JSON), falling back transparently to lenient
+     * {@link JqValues#parse(byte[])} on any non-canonical or lenient input.
      *
      * @param json the JSON bytes to parse and deserialize
      * @param type the target record class
@@ -692,6 +694,16 @@ public final class JqMapper {
      * @return a new instance of the record class
      */
     public <T> T fromJson(byte[] json, Class<T> type) {
+        if (json != null && json.length > 0) {
+            DirectReader<T> reader = directReaderFor(type);
+            if (reader != null) {
+                try {
+                    return reader.read(json, this);
+                } catch (DirectReadFallbackException | IllegalArgumentException e) {
+                    // Fall through to lenient parse + bind for lenient quirks.
+                }
+            }
+        }
         return fromJqValue(JqValues.parse(json), type);
     }
 
@@ -745,6 +757,8 @@ public final class JqMapper {
 
     /**
      * Deserialize a JSON byte array using a generic type.
+     * Consults registered {@link DirectReader}s (single, list, or array) first
+     * on canonical JSON, falling back transparently to lenient parsing.
      *
      * @param json the JSON bytes to parse and deserialize
      * @param type the target generic type
@@ -752,7 +766,39 @@ public final class JqMapper {
      * @return the deserialized value
      * @see #fromJqValue(JqValue, Type)
      */
+    @SuppressWarnings({"unchecked", "rawtypes"})
     public <T> T fromJson(byte[] json, Type type) {
+        if (json != null && json.length > 0) {
+            if (type instanceof Class<?> cls) {
+                if (cls.isArray()) {
+                    Class<?> element = cls.getComponentType();
+                    if (!element.isPrimitive()) {
+                        DirectReader<?> reader = directArrayReaderFor(element);
+                        if (reader != null) {
+                            try {
+                                return (T) reader.read(json, this);
+                            } catch (DirectReadFallbackException | IllegalArgumentException e) {
+                                // Fall through to lenient parse + bind.
+                            }
+                        }
+                    }
+                } else {
+                    return fromJson(json, (Class<T>) cls);
+                }
+            } else if (type instanceof ParameterizedType pt
+                    && pt.getRawType() == List.class
+                    && pt.getActualTypeArguments().length == 1
+                    && pt.getActualTypeArguments()[0] instanceof Class<?> element) {
+                DirectReader<List<?>> reader = directListReaderFor((Class) element);
+                if (reader != null) {
+                    try {
+                        return (T) reader.read(json, this);
+                    } catch (DirectReadFallbackException | IllegalArgumentException e) {
+                        // Fall through to lenient parse + bind.
+                    }
+                }
+            }
+        }
         return fromJqValue(JqValues.parse(json), type);
     }
 

@@ -186,21 +186,13 @@ class DirectReaderNestedTest {
     @Test
     void nestedFailuresFallBackForFullPathErrors() throws Throwable {
         DirectReader<?> reader = loadNestedReader(Outer.class, oracle);
-        // Unknown key inside the nested object: the reader falls back and
-        // the outcome IS the tree's own for the same document (the default
-        // mapper ignores unknown keys, so the tree binds — with the full
-        // nested path when it does fail).
+        // Unknown key inside the nested object is skipped directly under default
+        // IGNORE_UNKNOWN while duplicate unknown keys still fall back.
         String doc = "{\"name\":\"ann\",\"inner\":{\"a\":\"x\",\"b\":1,\"zz\":1}}";
         Outcome unknown = drive(reader, doc);
-        assertTrue(unknown.fellBack());
-        Object treeOutcome;
-        try {
-            treeOutcome = oracle.fromJqValue(JqValues.parseStrict(doc.getBytes(StandardCharsets.UTF_8)),
-                    Outer.class);
-        } catch (RuntimeException ex) {
-            treeOutcome = ex.getClass().getName() + ": " + ex.getMessage();
-        }
-        assertEquals(treeOutcome, unknown.value());
+        assertFalse(unknown.fellBack());
+        assertEquals(new Outer("ann", new Inner("x", 1), null, false), unknown.value());
+        assertTrue(drive(reader, "{\"name\":\"ann\",\"inner\":{\"a\":\"x\",\"zz\":1,\"zz\":2}}").fellBack());
         // Shape mismatch inside the nested object: the tree's error carries
         // the full nested path.
         String mismatchDoc = "{\"name\":\"ann\",\"inner\":{\"a\":{}}}";

@@ -138,4 +138,35 @@ class JqMapperStrictTest {
         assertThrows(IllegalArgumentException.class,
                 () -> mapper2.fromJsonStrict(bytes("{bad"), Flat.class));
     }
+
+    @Test
+    void lenientFromJsonBytesConsultsDirectReaderAndFallsBackOnQuirks() {
+        var calls = new java.util.concurrent.atomic.AtomicInteger();
+        DirectReader<Flat> reader = new DirectReader<>() {
+            @Override
+            public Class<Flat> type() {
+                return Flat.class;
+            }
+
+            @Override
+            public Flat read(byte[] json, JqMapper mapper) {
+                calls.incrementAndGet();
+                // Succeed on canonical input, throw IllegalArgumentException on lenient quirks
+                if (new String(json, StandardCharsets.UTF_8).contains("trailing")) {
+                    throw new IllegalArgumentException("trailing content");
+                }
+                return new Flat("direct", 7);
+            }
+        };
+        JqMapper mapper = JqMapper.builder().registerDirectReader(reader).build();
+        assertEquals(new Flat("direct", 7), mapper.fromJson(bytes("{\"name\":\"a\",\"age\":1}"), Flat.class));
+        assertEquals(1, calls.get());
+        // Generic Type overload also consults DirectReader
+        assertEquals(new Flat("direct", 7),
+                mapper.fromJson(bytes("{\"name\":\"a\",\"age\":1}"), (java.lang.reflect.Type) Flat.class));
+        assertEquals(2, calls.get());
+        // Lenient quirk falls back cleanly to lenient JqValues.parse
+        assertEquals(new Flat("a", 1), mapper.fromJson(bytes("{\"name\":\"a\",\"age\":1} trailing"), Flat.class));
+        assertEquals(3, calls.get());
+    }
 }

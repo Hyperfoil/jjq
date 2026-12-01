@@ -849,4 +849,91 @@ class JqCursorTest {
                 "cursor " + cursorBytes / 20_000 + " B/op vs parseStrict "
                         + strictBytes / 20_000 + " B/op");
     }
+
+    @Test
+    void skipUnknownFieldStrictlyValidatesAndRejectsDuplicates() {
+        byte[][] known = wires(new String[]{"name", "age"});
+        int[] hashes = new int[known.length];
+        for (int i = 0; i < known.length; i++) {
+            hashes[i] = JqValues.hashFieldName(known[i], 0, known[i].length);
+        }
+
+        // Helper driving fieldIndexHashed + skipUnknownField
+        java.util.function.Function<String, String> readName = doc -> {
+            JqValues.JqCursor c = JqValues.strictCursor(bytes(doc));
+            if (!c.beginDocument() || !c.beginObject()) return "FALLBACK";
+            String name = null;
+            while (c.nextField()) {
+                int idx = c.fieldIndexHashed(known, hashes);
+                if (idx == JqValues.JqCursor.UNKNOWN_FIELD) {
+                    if (!c.skipUnknownField()) return "FALLBACK";
+                    continue;
+                }
+                if (idx < 0) return "FALLBACK";
+                if (!c.expectColon()) return "FALLBACK";
+                if (idx == 0) {
+                    name = c.readString();
+                    if (name == null) return "FALLBACK";
+                } else {
+                    if (!c.readInt()) return "FALLBACK";
+                }
+            }
+            return c.endInput() ? name : "FALLBACK";
+        };
+
+        // Valid unknown scalars, escaped strings, valid surrogate pairs, nested arrays and objects
+        String rich = "{\"u_str\":\"hi \\\"esc\\\" \\u0041 \\uD83D\\uDE00\","
+                + "\"u_num\":-12.5e+3,\"u_bool\":true,\"u_false\":false,\"u_null\":null,"
+                + "\"u_arr\":[1,[2,{\"k\":\"v\"}],\"x\",{}],"
+                + "\"u_obj\":{\"a\":1,\"b\":[true,null],\"c\":{\"d\":\"ok\"}},"
+                + "\"name\":\"alice\",\"age\":30}";
+        assertEquals("alice", readName.apply(rich));
+
+        // Duplicate unknown key, nested duplicate key, escaped nested key, malformed skipped values,
+        // unpaired surrogate, >32 unknown keys -> all must decline to fallback cleanly
+        String[] mustFallback = {
+                "{\"u\":1,\"u\":2,\"name\":\"a\"}",
+                "{\"u\":{\"k\":1,\"k\":2},\"name\":\"a\"}",
+                "{\"u\":{\"\\u006b\":1},\"name\":\"a\"}",
+                "{\"u\":01,\"name\":\"a\"}",
+                "{\"u\":1.,\"name\":\"a\"}",
+                "{\"u\":1e,\"name\":\"a\"}",
+                "{\"u\":tru,\"name\":\"a\"}",
+                "{\"u\":[1,],\"name\":\"a\"}",
+                "{\"u\":{\"a\":1,},\"name\":\"a\"}",
+                "{\"u\":\"\\uD83D\",\"name\":\"a\"}",
+                "{\"u\":\"\\x\",\"name\":\"a\"}",
+                "{\"u\":true123,\"name\":\"a\"}"
+        };
+        for (String bad : mustFallback) {
+            assertEquals("FALLBACK", readName.apply(bad), "Expected fallback for: " + bad);
+        }
+
+        // > 32 unknown keys declines cleanly
+        StringBuilder many = new StringBuilder("{\"name\":\"alice\"");
+        for (int i = 0; i < 33; i++) many.append(",\"u").append(i).append("\":").append(i);
+        many.append('}');
+        assertEquals("FALLBACK", readName.apply(many.toString()));
+
+        // Sibling nested objects can reuse the same unknown key name without false duplicate detection
+        byte[] arrDoc = bytes("[{\"x\":1,\"name\":\"a\"},{\"x\":2,\"name\":\"b\"}]");
+        JqValues.JqCursor ac = JqValues.strictCursor(arrDoc);
+        assertTrue(ac.beginDocument() && ac.beginArray());
+        java.util.List<String> names = new java.util.ArrayList<>();
+        while (ac.nextElement()) {
+            assertTrue(ac.beginObject());
+            while (ac.nextField()) {
+                int idx = ac.fieldIndexHashed(known, hashes);
+                if (idx == JqValues.JqCursor.UNKNOWN_FIELD) {
+                    assertTrue(ac.skipUnknownField());
+                } else {
+                    assertEquals(0, idx);
+                    assertTrue(ac.expectColon());
+                    names.add(ac.readString());
+                }
+            }
+        }
+        assertTrue(ac.endInput());
+        assertEquals(java.util.List.of("a", "b"), names);
+    }
 }

@@ -353,7 +353,11 @@ class DirectReaderGenerationTest {
                     JqValues.parseStrict(doc.getBytes(StandardCharsets.UTF_8)), Wide40.class);
             assertEquals(expected, readDirect(reader, doc));
         }
-        assertFallback(reader, wide40Doc(false, false).replace("}", ",\"zz\":1}"));
+        String withUnknown = wide40Doc(false, false).replace("}", ",\"zz\":1}");
+        Object expectedUnknown = oracle.fromJqValue(
+                JqValues.parseStrict(withUnknown.getBytes(StandardCharsets.UTF_8)), Wide40.class);
+        assertEquals(expectedUnknown, readDirect(reader, withUnknown));
+        assertFallback(reader, wide40Doc(false, false).replace("}", ",\"zz\":1,\"zz\":2}"));
         assertFallback(reader, "{\"f00\":\"a\",\"f00\":\"b\"}");
     }
 
@@ -362,10 +366,10 @@ class DirectReaderGenerationTest {
         DirectReader<?> reader = loadReader(Renamed.class);
         assertEquals(new Renamed("ann", 3),
                 readDirect(reader, "{\"user_name\":\"ann\",\"age\":3}"));
-        // The Java name alone is unknown on the fast path; the existing path
-        // reports it the same way (ignored by the default mapper).
-        Outcome outcome = assertFallback(reader, "{\"userName\":\"ann\",\"age\":3}");
-        assertEquals(new Renamed(null, 3), outcome.value());
+        // The Java name alone is an unknown key: ignored directly by the default
+        // mapper, leaving the renamed field at its default value.
+        assertEquals(new Renamed(null, 3),
+                readDirect(reader, "{\"userName\":\"ann\",\"age\":3}"));
     }
 
     @Test
@@ -445,7 +449,7 @@ class DirectReaderGenerationTest {
             "{\"name\":\"a\",\"age\":\"42\",\"score\":2,\"active\":false}",
             "{\"name\":\"a\",\"age\":1,\"score\":2,\"active\":1}",
             "{\"name\":\"a\",\"age\":1.5,\"score\":2,\"active\":false}",
-            "{\"name\":\"a\",\"age\":1,\"score\":2,\"active\":false,\"extra\":1}",
+            "{\"name\":\"a\",\"age\":1,\"score\":2,\"active\":false,\"extra\":1,\"extra\":2}",
             "{\"name\":\"a\",\"age\":[1],\"score\":2,\"active\":false}",
             "{\"name\":\"a\",\"age\":{\"n\":1},\"score\":2,\"active\":false}",
             "{\"name\":\"a\",\"age\":1,\"score\":2,\"active\":false,\"age\":3}",
@@ -474,12 +478,17 @@ class DirectReaderGenerationTest {
     }
 
     @Test
-    void strictUnknownPolicyFallsBackIdentically() {
-        BindingSchema schema = JqMapper.builder().failOnUnknownProperties(true).build()
-                .bindingSchemaFor(FlatOrder.class);
-        assertTrue(schema.eligibleForDirectReader());
-        // Unknown keys never complete; the strict mapper then reports them.
+    void strictUnknownPolicyFallsBackIdentically() throws Throwable {
         JqMapper strict = JqMapper.builder().failOnUnknownProperties(true).build();
+        BindingSchema schema = strict.bindingSchemaFor(FlatOrder.class);
+        assertTrue(schema.eligibleForDirectReader());
+        DirectReader<?> reader = loadReader(FlatOrder.class);
+        // Under default IGNORE_UNKNOWN, unknown fields (including nested objects/arrays) skip directly.
+        assertEquals(new FlatOrder("a", 1, 2L, false, null),
+                readDirect(reader, "{\"name\":\"a\",\"bogus\":{\"x\":[1,true,null,\"s\"]},\"age\":1,\"score\":2,\"active\":false}"));
+        // Under FAIL_ON_UNKNOWN, the reader falls back so the strict mapper reports the unknown key.
+        assertThrows(DirectReadFallbackException.class,
+                () -> reader.read(bytes("{\"name\":\"a\",\"bogus\":1}"), strict));
         JqMapperException e = assertThrows(JqMapperException.class, () -> strict.fromJqValue(
                 JqValues.parseStrict(bytes("{\"name\":\"a\",\"bogus\":1}")), FlatOrder.class));
         assertTrue(e.getMessage().contains("\"bogus\""), e.getMessage());

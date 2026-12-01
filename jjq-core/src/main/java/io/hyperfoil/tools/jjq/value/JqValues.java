@@ -1709,12 +1709,24 @@ public final class JqValues {
             OTHER
         }
 
+        /** Return code from {@link #fieldIndexHashed}/{@link #fieldIndexTable} requesting fallback. */
+        public static final int FALLBACK_FIELD = -1;
+        /**
+         * Return code from {@link #fieldIndexHashed}/{@link #fieldIndexTable}
+         * when a clean unescaped key did not match any known field. The cursor
+         * is positioned right after the closing quote; call
+         * {@link #skipUnknownField()} to skip the key's value under
+         * {@code IGNORE_UNKNOWN}, or fall back under {@code FAIL_ON_UNKNOWN}.
+         */
+        public static final int UNKNOWN_FIELD = -2;
+
         private final JsonByteReader r;
         private final ParseOptions options;
         /** True once a value was read and the next field needs a comma. */
         private boolean commaRequired;
         /** True once an array element was decoded and a separator must follow. */
         private boolean arrayCommaRequired;
+        private int objectDepth;
         private long longHolder;
         private int intHolder;
         private boolean boolHolder;
@@ -1855,6 +1867,7 @@ public final class JqValues {
             r.pos++;
             commaRequired = false;
             positionalHint = 0;
+            objectDepth++;
             return true;
         }
 
@@ -1874,6 +1887,14 @@ public final class JqValues {
             r.skipWs();
             if (r.pos < r.end && (r.data[r.pos] & 0xFF) == '}') {
                 r.pos++;
+                if (r.unknown != null) {
+                    if (objectDepth == 1) {
+                        r.unknown.d1Count = 0;
+                    } else if (r.unknown.deepCounts != null && objectDepth < r.unknown.deepCounts.length) {
+                        r.unknown.deepCounts[objectDepth] = 0;
+                    }
+                }
+                objectDepth--;
                 // A completed object restores the separator expectation an
                 // ENCLOSING object loop suspended when it entered this
                 // value: nested element decodes run on the same cursor,
@@ -1972,7 +1993,9 @@ public final class JqValues {
                     return i;
                 }
             }
-            return -1;
+            r.recordUnknownSpan(start, len);
+            r.pos = p + 1;
+            return UNKNOWN_FIELD;
         }
 
         /**
@@ -2025,7 +2048,11 @@ public final class JqValues {
             int slot = mix(h) & mask;
             while (true) {
                 int idx = slots[slot];
-                if (idx == 0) return -1;
+                if (idx == 0) {
+                    r.recordUnknownSpan(start, len);
+                    r.pos = p + 1;
+                    return UNKNOWN_FIELD;
+                }
                 idx--;
                 if (hashes[idx] == h && keyEquals(d, start, known[idx], len)) {
                     r.pos = p + 1;
@@ -2033,6 +2060,322 @@ public final class JqValues {
                     return idx;
                 }
                 slot = (slot + 1) & mask;
+            }
+        }
+
+        /**
+         * Strictly validate and skip the colon and value of an unknown field
+         * just reported as {@link #UNKNOWN_FIELD} by {@link #fieldIndexHashed}
+         * or {@link #fieldIndexTable}.
+         *
+         * <p>Tracks unknown keys per object depth (up to 32 per object) so
+         * duplicate unknown keys and malformed or duplicate-bearing nested
+         * values still decline ({@code false}) to the full strict parser for
+         * exact positioned error reporting. Allocates nothing on documents
+         * without unknown fields.</p>
+         *
+         * @return {@code true} if the unknown field and its value were
+         *         strictly validated and skipped; {@code false} to fall back
+         */
+        public boolean skipUnknownField() {
+            int depth = this.objectDepth;
+            if (depth <= 0 || depth >= 32) return false;
+            UnknownState u = r.unknown;
+            if (u == null) return false;
+            byte[] d = r.data;
+            int uStart = u.lastStart;
+            int uLen = u.lastLen;
+            long packed = ((long) uStart << 32) | (uLen & 0xFFFFFFFFL);
+            if (depth == 1) {
+                int c = u.d1Count;
+                if (c == 0) {
+                    u.d1Key0 = packed;
+                    u.d1Count = 1;
+                } else if (c == 1) {
+                    if (sameSpan(d, u.d1Key0, uStart, uLen)) return false;
+                    u.d1Key1 = packed;
+                    u.d1Count = 2;
+                } else {
+                    if (c >= 32) return false;
+                    if (sameSpan(d, u.d1Key0, uStart, uLen)
+                            || sameSpan(d, u.d1Key1, uStart, uLen)) return false;
+                    long[] more = u.d1More;
+                    if (more == null) {
+                        more = new long[30];
+                        u.d1More = more;
+                    } else {
+                        for (int j = 0; j < c - 2; j++) {
+                            if (sameSpan(d, more[j], uStart, uLen)) return false;
+                        }
+                    }
+                    more[c - 2] = packed;
+                    u.d1Count = c + 1;
+                }
+            } else {
+                if (u.deepCounts == null) {
+                    u.deepCounts = new int[32];
+                    u.deepKeys = new long[32][];
+                }
+                int count = u.deepCounts[depth];
+                if (count >= 32) return false;
+                long[] seen = u.deepKeys[depth];
+                if (seen == null) {
+                    seen = new long[32];
+                    u.deepKeys[depth] = seen;
+                }
+                for (int j = 0; j < count; j++) {
+                    if (sameSpan(d, seen[j], uStart, uLen)) return false;
+                }
+                seen[count] = packed;
+                u.deepCounts[depth] = count + 1;
+            }
+            if (!expectColon()) return false;
+            return skipStrictValue(depth);
+        }
+
+        private static boolean sameSpan(byte[] d, long packed, int start, int len) {
+            int prevLen = (int) packed;
+            if (prevLen != len) return false;
+            int prevStart = (int) (packed >>> 32);
+            return java.util.Arrays.equals(d, prevStart, prevStart + prevLen, d, start, start + len);
+        }
+
+        static final class UnknownState {
+            int lastStart;
+            int lastLen;
+            int d1Count;
+            long d1Key0;
+            long d1Key1;
+            long[] d1More;
+            int[] deepCounts;
+            long[][] deepKeys;
+        }
+
+        private boolean skipStrictValue(int depth) {
+            JsonByteReader r = this.r;
+            r.skipWs();
+            int p = r.pos;
+            int end = r.end;
+            if (p >= end) return false;
+            byte[] d = r.data;
+            byte b = d[p];
+            return switch (b) {
+                case '"' -> skipStrictString(r);
+                case 't' -> {
+                    if (p + 4 <= end && d[p + 1] == 'r' && d[p + 2] == 'u' && d[p + 3] == 'e') {
+                        r.pos = p + 4;
+                        yield true;
+                    }
+                    yield false;
+                }
+                case 'f' -> {
+                    if (p + 5 <= end && d[p + 1] == 'a' && d[p + 2] == 'l'
+                            && d[p + 3] == 's' && d[p + 4] == 'e') {
+                        r.pos = p + 5;
+                        yield true;
+                    }
+                    yield false;
+                }
+                case 'n' -> {
+                    if (p + 4 <= end && d[p + 1] == 'u' && d[p + 2] == 'l' && d[p + 3] == 'l') {
+                        r.pos = p + 4;
+                        yield true;
+                    }
+                    yield false;
+                }
+                case '[' -> skipStrictArray(depth);
+                case '{' -> skipStrictObject(depth);
+                default -> (b == '-' || (b >= '0' && b <= '9')) && skipStrictNumber(r);
+            };
+        }
+
+        private boolean skipStrictString(JsonByteReader r) {
+            byte[] d = r.data;
+            int p = r.pos + 1;
+            int end = r.end;
+            while (true) {
+                while (p + 8 <= end) {
+                    long word = SwarUtil.loadLong(d, p);
+                    long hit = SwarUtil.applyPattern(word, SwarUtil.QUOTE_PATTERN)
+                            | SwarUtil.applyPattern(word, SwarUtil.BACKSLASH_PATTERN);
+                    if (hit == 0) {
+                        p += 8;
+                        continue;
+                    }
+                    p += SwarUtil.getIndex(hit);
+                    break;
+                }
+                if (p >= end) return false;
+                byte b = d[p];
+                if (b == '"') {
+                    r.pos = p + 1;
+                    return true;
+                }
+                if (b == '\\') {
+                    p++;
+                    if (p >= end) return false;
+                    byte esc = d[p++];
+                    switch (esc) {
+                        case '"', '\\', '/', 'b', 'f', 'n', 'r', 't' -> {}
+                        case 'u' -> {
+                            if (p + 4 > end) return false;
+                            int code = parseHex4(d, p);
+                            if (code < 0) return false;
+                            p += 4;
+                            if (code >= 0xD800 && code <= 0xDBFF) {
+                                if (p + 6 <= end && d[p] == '\\' && d[p + 1] == 'u') {
+                                    int low = parseHex4(d, p + 2);
+                                    if (low >= 0xDC00 && low <= 0xDFFF) {
+                                        p += 6;
+                                    } else if (!r.loneReplace) {
+                                        return false;
+                                    }
+                                } else if (!r.loneReplace) {
+                                    return false;
+                                }
+                            } else if (code >= 0xDC00 && code <= 0xDFFF && !r.loneReplace) {
+                                return false;
+                            }
+                        }
+                        default -> { return false; }
+                    }
+                } else {
+                    p++;
+                }
+            }
+        }
+
+        private static int parseHex4(byte[] d, int p) {
+            int h0 = hexDigit(d[p]);
+            int h1 = hexDigit(d[p + 1]);
+            int h2 = hexDigit(d[p + 2]);
+            int h3 = hexDigit(d[p + 3]);
+            if ((h0 | h1 | h2 | h3) < 0) return -1;
+            return (h0 << 12) | (h1 << 8) | (h2 << 4) | h3;
+        }
+
+        private static int hexDigit(byte b) {
+            if (b >= '0' && b <= '9') return b - '0';
+            if (b >= 'a' && b <= 'f') return b - 'a' + 10;
+            if (b >= 'A' && b <= 'F') return b - 'A' + 10;
+            return -1;
+        }
+
+        private static boolean skipStrictNumber(JsonByteReader r) {
+            byte[] d = r.data;
+            int p = r.pos;
+            int end = r.end;
+            if (d[p] == '-') {
+                p++;
+                if (p >= end) return false;
+            }
+            byte b = d[p];
+            if (b == '0') {
+                p++;
+                if (p < end && d[p] >= '0' && d[p] <= '9') return false;
+            } else if (b >= '1' && b <= '9') {
+                p++;
+                while (p < end && d[p] >= '0' && d[p] <= '9') p++;
+            } else {
+                return false;
+            }
+            if (p < end && d[p] == '.') {
+                p++;
+                int frac = p;
+                while (p < end && d[p] >= '0' && d[p] <= '9') p++;
+                if (p == frac) return false;
+            }
+            if (p < end && (d[p] == 'e' || d[p] == 'E')) {
+                p++;
+                if (p < end && (d[p] == '+' || d[p] == '-')) p++;
+                int exp = p;
+                while (p < end && d[p] >= '0' && d[p] <= '9') p++;
+                if (p == exp) return false;
+            }
+            r.pos = p;
+            return true;
+        }
+
+        private boolean skipStrictArray(int depth) {
+            JsonByteReader r = this.r;
+            if (depth + 1 > r.maxDepth) return false;
+            r.pos++; // skip '['
+            r.skipWs();
+            if (r.pos >= r.end) return false;
+            if (r.data[r.pos] == ']') {
+                r.pos++;
+                return true;
+            }
+            while (true) {
+                if (!skipStrictValue(depth + 1)) return false;
+                r.skipWs();
+                if (r.pos >= r.end) return false;
+                byte sep = r.data[r.pos++];
+                if (sep == ']') return true;
+                if (sep != ',') return false;
+            }
+        }
+
+        private boolean skipStrictObject(int depth) {
+            JsonByteReader r = this.r;
+            if (depth + 1 > r.maxDepth) return false;
+            byte[] d = r.data;
+            int end = r.end;
+            r.pos++; // skip '{'
+            r.skipWs();
+            if (r.pos >= end) return false;
+            if (d[r.pos] == '}') {
+                r.pos++;
+                return true;
+            }
+            long k0 = 0;
+            long[] moreKeys = null;
+            int kCount = 0;
+            while (true) {
+                r.skipWs();
+                if (r.pos >= end || d[r.pos] != '"') return false;
+                int start = r.pos + 1;
+                int p = start;
+                while (p < end) {
+                    byte c = d[p];
+                    if (c == '"') break;
+                    if (c == '\\') return false; // escaped key -> fallback for exact dup check
+                    p++;
+                }
+                if (p >= end) return false;
+                int len = p - start;
+                if (kCount == 0) {
+                    k0 = ((long) start << 32) | (len & 0xFFFFFFFFL);
+                } else {
+                    if (kCount >= 32) return false;
+                    int s0 = (int) (k0 >>> 32), l0 = (int) k0;
+                    if (l0 == len && java.util.Arrays.equals(d, s0, s0 + l0, d, start, start + len)) {
+                        return false;
+                    }
+                    if (moreKeys != null) {
+                        for (int j = 0; j < kCount - 1; j++) {
+                            long e = moreKeys[j];
+                            int sj = (int) (e >>> 32), lj = (int) e;
+                            if (lj == len && java.util.Arrays.equals(d, sj, sj + lj, d, start, start + len)) {
+                                return false;
+                            }
+                        }
+                    } else {
+                        moreKeys = new long[31];
+                    }
+                    moreKeys[kCount - 1] = ((long) start << 32) | (len & 0xFFFFFFFFL);
+                }
+                kCount++;
+                r.pos = p + 1;
+                r.skipWs();
+                if (r.pos >= end || d[r.pos] != ':') return false;
+                r.pos++;
+                if (!skipStrictValue(depth + 1)) return false;
+                r.skipWs();
+                if (r.pos >= end) return false;
+                byte sep = d[r.pos++];
+                if (sep == '}') return true;
+                if (sep != ',') return false;
             }
         }
 
@@ -2498,6 +2841,19 @@ public final class JqValues {
         // so an exception mid-object cannot poison the next user; dropped
         // when the finished object leaves more slack than MAX_SCRATCH_SLACK.
         private long[][] dupTables;
+        /** Lazy per-depth unknown-key tracker used only by JqCursor when unknown fields appear. */
+        JqCursor.UnknownState unknown;
+
+        void recordUnknownSpan(int start, int len) {
+            JqCursor.UnknownState u = unknown;
+            if (u == null) {
+                u = new JqCursor.UnknownState();
+                unknown = u;
+            }
+            u.lastStart = start;
+            u.lastLen = len;
+        }
+
         JsonByteReader(byte[] data, int offset, int end) {
             this.data = data;
             this.pos = offset;

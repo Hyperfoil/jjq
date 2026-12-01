@@ -145,7 +145,7 @@ public class JqDirectReaderBenchmark {
     /** Canonical shapes complete; everything else falls back or throws. */
     private static boolean expectComplete(String shape) {
         return switch (shape) {
-            case "ordered", "reordered", "partial", "nulls", "escaped", "unicode" -> true;
+            case "ordered", "reordered", "partial", "nulls", "escaped", "unicode", "unknown" -> true;
             default -> false;
         };
     }
