@@ -147,4 +147,55 @@ class JjqCliTest {
         Result off = runStdin("{\"a\":1}\n", "-M", ".a");
         assertEquals("1\n", off.stdout());
     }
+
+    @Test
+    void ndjsonStdinStreamsLiveBeforeEof() throws Exception {
+        // Write one record and flush WITHOUT closing stdin: the CLI must emit
+        // the first line before the second record arrives (proving no readAllBytes).
+        String javaBin = System.getProperty("java.home") + "/bin/java";
+        var proc = new ProcessBuilder(javaBin, "-cp", System.getProperty("java.class.path"),
+                JjqMain.class.getName(), "-r", ".msg")
+                .redirectErrorStream(false)
+                .start();
+        try {
+            OutputStream stdin = proc.getOutputStream();
+            var stdout = new java.io.BufferedReader(
+                    new java.io.InputStreamReader(proc.getInputStream(), StandardCharsets.UTF_8));
+
+            stdin.write("{\"msg\":\"first\"}\n".getBytes(StandardCharsets.UTF_8));
+            stdin.flush();
+            assertEquals("first", stdout.readLine());
+
+            stdin.write("{\"msg\":\"second\"}\n".getBytes(StandardCharsets.UTF_8));
+            stdin.flush();
+            assertEquals("second", stdout.readLine());
+
+            stdin.close();
+            assertNull(stdout.readLine());
+            assertTrue(proc.waitFor(10, TimeUnit.SECONDS));
+            assertEquals(0, proc.exitValue());
+        } finally {
+            proc.destroyForcibly();
+        }
+    }
+
+    @Test
+    void ndjsonFileAndArgStreamingAndSlurp(@TempDir Path dir) throws Exception {
+        Path f1 = dir.resolve("a.ndjson");
+        Path f2 = dir.resolve("b.ndjson");
+        Files.writeString(f1, "{\"id\":1,\"k\":\"x\"}\n{\"id\":2,\"k\":\"y\"}\n");
+        Files.writeString(f2, "{\"id\":3,\"k\":\"z\"}\n");
+
+        Result r1 = runCli(null, "-c", ".id", f1.toString(), f2.toString());
+        assertEquals(0, r1.exit());
+        assertEquals("1\n2\n3\n", r1.stdout());
+
+        Result r2 = runCli(null, "--arg", "want", "y", "select(.k == $want) | .id", f1.toString(), f2.toString());
+        assertEquals(0, r2.exit());
+        assertEquals("2\n", r2.stdout());
+
+        Result r3 = runCli(null, "-s", "-c", "map(.id)", f1.toString(), f2.toString());
+        assertEquals(0, r3.exit());
+        assertEquals("[1,2,3]\n", r3.stdout());
+    }
 }

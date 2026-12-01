@@ -348,7 +348,7 @@ public final class JsonStreamReader implements AutoCloseable {
         } else if (lead == '"') {
             frameString();
         } else if (lead == '}' || lead == ']' || lead == ',' || lead == ':') {
-            throw new IllegalArgumentException("Unexpected '" + (char) (lead & 0xFF) + "' in JSON stream");
+            throw new IllegalArgumentException("Invalid JSON value: unexpected '" + (char) (lead & 0xFF) + "' in stream");
         } else {
             frameScalar();
         }

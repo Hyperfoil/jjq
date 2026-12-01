@@ -145,7 +145,7 @@ public final class JjqMain {
         try {
             JqProgram program = JqProgram.compile(filter);
 
-            // Build environment with --arg and --argjson variables
+            boolean hasEnv = !argVars.isEmpty() || !argJsonVars.isEmpty();
             Environment env = new Environment();
             for (var entry : argVars.entrySet()) {
                 env.setVariable(entry.getKey(), JqString.of(entry.getValue()));
@@ -154,22 +154,64 @@ public final class JjqMain {
                 env.setVariable(entry.getKey(), JqValues.parse(entry.getValue()));
             }
 
-            List<JqValue> inputs = readInputs();
-            boolean anyOutput = false;
-            boolean firstOutput = true;
+            boolean[] anyOutput = {false};
+            boolean[] firstOutput = {true};
 
-            List<JqValue> results = program.applyAll(inputs, env);
-            for (JqValue result : results) {
-                anyOutput = true;
-                printValue(result, firstOutput);
-                firstOutput = false;
+            if (!nullInput && !slurp && !rawInput && !yamlInput()) {
+                // True streaming JSON path: O(single-record) memory, zero double
+                // UTF-8 encode/decode, live flushing on pipes, and per-record
+                // BytePathPlan on-demand skipping when no --arg/--argjson vars.
+                if (files.isEmpty()) {
+                    streamJson(program, System.in, hasEnv, env, anyOutput, firstOutput);
+                } else {
+                    for (String file : files) {
+                        if (file.equals("-")) {
+                            streamJson(program, System.in, hasEnv, env, anyOutput, firstOutput);
+                        } else {
+                            try (InputStream in = Files.newInputStream(Path.of(file))) {
+                                streamJson(program, in, hasEnv, env, anyOutput, firstOutput);
+                            }
+                        }
+                    }
+                }
+            } else {
+                List<JqValue> inputs = readInputs();
+                List<JqValue> results = program.applyAll(inputs, env);
+                for (JqValue result : results) {
+                    anyOutput[0] = true;
+                    printValue(result, firstOutput[0]);
+                    firstOutput[0] = false;
+                }
             }
 
-            if (exitStatus && !anyOutput) return 4;
+            if (exitStatus && !anyOutput[0]) return 4;
             return 0;
         } catch (Exception e) {
             System.err.println("jjq: error: " + e.getMessage());
             return 5;
+        }
+    }
+
+    private void streamJson(JqProgram program, InputStream in, boolean hasEnv, Environment env,
+                            boolean[] anyOutput, boolean[] firstOutput) throws IOException {
+        if (!hasEnv) {
+            program.applyStream(in, result -> {
+                anyOutput[0] = true;
+                printValue(result, firstOutput[0]);
+                firstOutput[0] = false;
+                if (joinOutput) System.out.flush();
+            });
+            return;
+        }
+        JsonStreamReader reader = JqValues.stream(in);
+        JqValue input;
+        while ((input = reader.nextValue()) != null) {
+            for (JqValue result : program.applyAll(input, env)) {
+                anyOutput[0] = true;
+                printValue(result, firstOutput[0]);
+                firstOutput[0] = false;
+                if (joinOutput) System.out.flush();
+            }
         }
     }
 
@@ -186,16 +228,18 @@ public final class JjqMain {
             for (String file : files) {
                 if (file.equals("-")) {
                     inputs.addAll(readValuesFromStream(System.in));
+                } else if (!rawInput && !yamlInput()) {
+                    try (InputStream in = Files.newInputStream(Path.of(file))) {
+                        inputs.addAll(JqValues.parseAll(in));
+                    }
                 } else {
                     String content = Files.readString(Path.of(file), StandardCharsets.UTF_8);
                     if (rawInput) {
                         for (String line : content.split("\n", -1)) {
                             inputs.add(JqString.of(line));
                         }
-                    } else if (yamlInput()) {
-                        inputs.addAll(JqYaml.parseAll(content));
                     } else {
-                        inputs.addAll(JqValues.parseAll(content));
+                        inputs.addAll(JqYaml.parseAll(content));
                     }
                 }
             }
@@ -209,6 +253,9 @@ public final class JjqMain {
     }
 
     private List<JqValue> readValuesFromStream(InputStream in) throws IOException {
+        if (!rawInput && !yamlInput()) {
+            return JqValues.parseAll(in);
+        }
         String content = new String(in.readAllBytes(), StandardCharsets.UTF_8);
         if (rawInput) {
             var result = new ArrayList<JqValue>();
@@ -217,10 +264,7 @@ public final class JjqMain {
             }
             return result;
         }
-        if (yamlInput()) {
-            return JqYaml.parseAll(content);
-        }
-        return JqValues.parseAll(content);
+        return JqYaml.parseAll(content);
     }
 
     private void printValue(JqValue value, boolean firstOutput) {
