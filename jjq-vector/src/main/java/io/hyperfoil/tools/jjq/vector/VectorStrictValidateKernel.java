@@ -413,19 +413,22 @@ public final class VectorStrictValidateKernel implements JsonStrictValidateKerne
                         // V4: dots followed by digits.
                         if ((((dot << 1) & ~num) & vm) != 0) break;
                         if (prevDot && !stopAt0 && (vm & 1L) != 0 && (num & 1L) == 0) break;
-                        // V5: no leading zeros at value starts.
-                        long valStartPos = ((colons | sign) << 1) & vm;
+                        // V5: no leading zeros at value starts (lane 0 from
+                        // prevColon/prevSign when ':' or '-' sat at TOP_BIT).
+                        long valStartPos = (((colons | sign) << 1)
+                                | ((prevColon || prevSign) ? 1L : 0L)) & vm;
                         if ((zeros & valStartPos & ((num >>> 1) & vm)) != 0) break;
                         if (prevValStartZero && (vm & 1L) != 0 && (num & 1L) != 0) break;
                         // V6: at most one dot per value.
                         if (!dotsUnique(dot & vm, delims & vm, dotPending, delimSinceDot)) break;
 
                         if (closing) {
-                            // Only a prefix ending at a completed value may
-                            // close the object.
+                            // Only a prefix ending at a completed value (after
+                            // ':', never after a bare key string) may close.
                             long lastVal = (num | closeQ) & vm;
                             if (stopPos == 0 || lastVal == 0
-                                    || Long.highestOneBit(lastVal) != (1L << (stopPos - 1))) {
+                                    || Long.highestOneBit(lastVal) != (1L << (stopPos - 1))
+                                    || expColon != ((Long.bitCount(delims & vm) & 1) != 0)) {
                                 break;
                             }
                             return fp + stopPos + 1;

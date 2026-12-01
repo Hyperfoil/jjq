@@ -71,30 +71,84 @@ class VectorTapeParseKernelTest {
     }
 
     @Test
-    void compactStringHeadProbeGatesEngagement() {
-        // Compact string-KV objects >= 4 blocks engage
+    void compactHeadProbeGatesEngagement() {
+        // Compact string-KV and numeric-KV objects >= 4 blocks engage
         byte[] ok = utf8(padCompactKv("{\"k0\":\"v0\""));
-        assertTrue(VectorTapeParseKernel.compactStringHead(ok, 0, ok.length));
+        assertTrue(VectorTapeParseKernel.compactHead(ok, 0, ok.length));
         assertNotNull(kernel.parse(ok, 0, ok.length, 10_000));
+
+        StringBuilder numHead = new StringBuilder("{\"k0\":0");
+        for (int i = 1; i < 40; i++) numHead.append(",\"k").append(i).append("\":").append(i * 1.5);
+        numHead.append('}');
+        byte[] okNum = utf8(numHead.toString());
+        assertTrue(VectorTapeParseKernel.compactHead(okNum, 0, okNum.length));
+        assertNotNull(kernel.parse(okNum, 0, okNum.length, 10_000));
 
         // Tiny docs (< 4 blocks) decline
         byte[] tiny = utf8("{\"a\":\"1\"}");
-        assertFalse(VectorTapeParseKernel.compactStringHead(tiny, 0, tiny.length));
+        assertFalse(VectorTapeParseKernel.compactHead(tiny, 0, tiny.length));
 
-        // Pretty-printed, escaped, non-ASCII, dense-nested, literal-dense, numeric-dense, flat array all decline
+        // Pretty-printed, escaped, non-ASCII, dense-nested, literal-dense, flat array all decline
         String[] declined = {
                 "{\n  \"a\": \"1\"" + ",\n  \"k\": \"v\"".repeat(30) + "\n}",
                 padCompactKv("{\"a\":\"x\\ny\""),
                 padCompactKv("{\"a\":\"café\""),
                 "{\"a\":".repeat(10) + "\"x\"" + "}".repeat(10) + " ".repeat(20),
                 padCompactKv("{\"a\":true,\"b\":false,\"c\":null"),
-                "{\"a\":1,\"b\":2,\"c\":3,\"d\":4,\"e\":5,\"f\":6,\"g\":7,\"h\":8" + padCompactKv("").substring(0),
                 "[" + "\"x\",".repeat(100) + "\"y\"]"
         };
         for (String s : declined) {
             byte[] b = utf8(s);
-            assertFalse(VectorTapeParseKernel.compactStringHead(b, 0, b.length), "Expected decline: " + s.substring(0, Math.min(40, s.length())));
+            assertFalse(VectorTapeParseKernel.compactHead(b, 0, b.length), "Expected decline: " + s.substring(0, Math.min(40, s.length())));
             assertNull(kernel.parse(b, 0, b.length, 10_000));
+        }
+    }
+
+    @Test
+    void numericKvRunsAtEveryBlockOffsetAndGrammarEdgesMatch() {
+        // Numeric + mixed string/decimal/negative/zero KV runs at every residue 0..2*STEP+4
+        for (int pad = 0; pad <= 2 * STEP + 4; pad++) {
+            StringBuilder sb = new StringBuilder("{\"pad\":\"").append("p".repeat(pad)).append('"');
+            for (int i = 0; i < 30; i++) {
+                sb.append(",\"n").append(i).append("\":");
+                switch (i % 6) {
+                    case 0 -> sb.append(i);
+                    case 1 -> sb.append(-i).append('.').append(i + 1);
+                    case 2 -> sb.append('0');
+                    case 3 -> sb.append("-0.25");
+                    case 4 -> sb.append("\"s").append(i).append('"');
+                    default -> sb.append("1234567890");
+                }
+            }
+            sb.append('}');
+            byte[] b = utf8(sb.toString());
+            assertNotNull(kernel.parse(b, 0, b.length, 10_000), "Kernel must engage for numeric pad=" + pad);
+            assertParityWithToggle(b);
+        }
+
+        // Exponents, nested containers, and clean-close / trailing-key errors inside numeric blocks
+        for (int pad = 0; pad <= STEP + 2; pad++) {
+            StringBuilder pfxSb = new StringBuilder("{\"p\":\"").append("x".repeat(pad)).append('"');
+            int k = 0;
+            while (pfxSb.length() < 4 * STEP + 32) {
+                pfxSb.append(",\"k").append(k).append("\":").append(k);
+                k++;
+            }
+            String pfx = pfxSb.toString();
+            byte[] withExp = utf8(pfx + ",\"ex\":1.5e-10,\"z\":-0}");
+            assertNotNull(kernel.parse(withExp, 0, withExp.length, 10_000), "pad=" + pad);
+            assertParityWithToggle(withExp);
+
+            for (String badTail : new String[]{
+                    ",\"bare\"}", ",\"z\":05,\"t\":1}", ",\"z\":-05,\"t\":1}",
+                    ",\"z\":1.2.3,\"t\":1}", ",\"z\":1.,\"t\":1}", ",\"z\":.5,\"t\":1}",
+                    ",\"z\":--1,\"t\":1}", ",\"z\":1-,\"t\":1}"
+            }) {
+                byte[] bad = utf8(pfx + badTail);
+                assertNull(kernel.parse(bad, 0, bad.length, 10_000),
+                        "Must reject pad=" + pad + " tail=" + badTail);
+                assertThrows(IllegalArgumentException.class, () -> JqValues.parseDocumentStrict(bad, TU));
+            }
         }
     }
 
@@ -218,6 +272,12 @@ class VectorTapeParseKernelTest {
         if (Files.exists(strings)) {
             byte[] bytes = Files.readAllBytes(strings);
             assertNotNull(kernel.parse(bytes, 0, bytes.length, 10_000), "Must engage on strings-1mb.json");
+            assertParityWithToggle(bytes);
+        }
+        Path numbers = bd.resolve("numbers-1mb.json");
+        if (Files.exists(numbers)) {
+            byte[] bytes = Files.readAllBytes(numbers);
+            assertNotNull(kernel.parse(bytes, 0, bytes.length, 10_000), "Must engage on numbers-1mb.json");
             assertParityWithToggle(bytes);
         }
     }

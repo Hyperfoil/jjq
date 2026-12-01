@@ -484,6 +484,19 @@ class VectorStrictValidateKernelTest {
         assertKernelMatchesOracle("{\"a\":1,\"b\":1e5,\"c\":2}");
         assertKernelMatchesOracle("{\"a\":1,\"b\":-1.5E-10,\"c\":2}");
         assertKernelMatchesOracle("{\"a\":1,\"b\":1.5e+2}");
+
+        // Block-boundary numeric grammar pins: bare key before '}' inside a
+        // numeric clean-close block, and leading zero starting at lane 0
+        // right after ':' or '-' at TOP_BIT of the previous block.
+        for (int pad = 0; pad <= STEP + 2; pad++) {
+            String pfx = "{\"p\":\"" + "x".repeat(pad) + "\",\"a\":1,\"b\":2,\"c\":3";
+            for (String tail : new String[]{",\"bare\"}", ",\"z\":05,\"t\":1}", ",\"z\":-05,\"t\":1}"}) {
+                String doc = pfx + tail;
+                byte[] b = doc.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                assertFalse(kernel.validate(b, 0, b.length, MAX_DEPTH),
+                        "Must reject at pad=" + pad + ": " + tail);
+            }
+        }
     }
 
     @Test

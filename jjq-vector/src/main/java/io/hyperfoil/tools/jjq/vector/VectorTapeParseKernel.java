@@ -10,20 +10,20 @@ import java.util.Arrays;
 /**
  * Vector API SIMD tape builder for {@code JqDocument} (issue #218 Phase 3).
  *
- * <p>Proves entire 64-byte blocks of compact string-only KV runs in pure
- * bitmask algebra (identical five conditions to
- * {@link VectorStrictValidateKernel}) and emits {@code long[]} tape words
- * directly from the {@code quotes} bitmask via {@code tzcnt} with a single
- * capacity check per block — skipping per-string SWAR setup, separator
- * dispatch, and fusing UTF-8 validation into the same pass.</p>
+ * <p>Proves entire 64-byte blocks of compact string-only or numeric/mixed
+ * KV runs in pure bitmask algebra (using two separate gated loops matching
+ * {@link VectorStrictValidateKernel} so string-only runs keep four carries
+ * free of register spills) and emits {@code long[]} tape words directly
+ * via {@code tzcnt} with a single capacity check per block — skipping
+ * per-token SWAR setup, separator dispatch, and fusing UTF-8 validation
+ * into the same pass.</p>
  *
- * <p>A four-block head probe ({@link #compactStringHead}) gates engagement:
+ * <p>A four-block head probe ({@link #compactHead}) gates engagement:
  * pretty-printed, escape-bearing, non-ASCII, dense-nested, literal-dense,
- * numeric-heavy, and flat-array heads decline upfront so scalar
- * {@code TapeParser} serves them with zero regression. Any escape,
- * non-ASCII byte, or malformed construct encountered later also declines
- * cleanly with {@code null}, guaranteeing identical results and errors by
- * construction.</p>
+ * and flat-array heads decline upfront so scalar {@code TapeParser} serves
+ * them with zero regression. Any escape, non-ASCII byte, or malformed
+ * construct encountered later also declines cleanly with {@code null},
+ * guaranteeing identical results and errors by construction.</p>
  */
 public final class VectorTapeParseKernel implements JsonTapeParseKernel {
 
@@ -57,23 +57,22 @@ public final class VectorTapeParseKernel implements JsonTapeParseKernel {
 
     @Override
     public Result parse(byte[] bytes, int start, int end, int maxDepth) {
-        if (!compactStringHead(bytes, start, end)) return null;
+        if (!compactHead(bytes, start, end)) return null;
         return new Builder(bytes, start, end, maxDepth).parse();
     }
 
     /**
      * Four-block engagement probe: returns true only when at least four full
-     * blocks exist and the head looks like compact pure-ASCII string-valued
-     * objects (no backslashes, no whitespace/control/non-ASCII outside
-     * strings, at least one {@code '{'}, fewer than 8 container opens, fewer
-     * than 3 boolean/null starters, and fewer than 8 outside digits).
+     * blocks exist and the head looks like compact pure-ASCII objects with
+     * string or numeric values (no backslashes, no non-ASCII, no whitespace or
+     * control bytes outside strings, at least one {@code '{'}, fewer than 8
+     * container opens, and fewer than 3 boolean/null starters).
      */
-    static boolean compactStringHead(byte[] d, int start, int end) {
+    static boolean compactHead(byte[] d, int start, int end) {
         int q = start;
         int blocks = 0;
         int openCount = 0;
         int litCount = 0;
-        int numCount = 0;
         boolean hasObject = false;
         boolean inStr = false;
         while (q + STEP <= end && blocks < 4) {
@@ -100,15 +99,11 @@ public final class VectorTapeParseKernel implements JsonTapeParseKernel {
                     .or(v.compare(VectorOperators.EQ, (byte) 'n'))
                     .toLong() & outside;
             litCount += Long.bitCount(lits);
-            long nums = v.compare(VectorOperators.GE, (byte) '0')
-                    .and(v.compare(VectorOperators.LE, (byte) '9'))
-                    .toLong() & outside;
-            numCount += Long.bitCount(nums);
             inStr ^= (Long.bitCount(quotes) & 1) != 0;
             q += STEP;
             blocks++;
         }
-        return blocks >= 4 && hasObject && openCount < 8 && litCount < 3 && numCount < 8;
+        return blocks >= 4 && hasObject && openCount < 8 && litCount < 3;
     }
 
     private static long packRange(int tag, int start, int len) {
@@ -306,87 +301,351 @@ public final class VectorTapeParseKernel implements JsonTapeParseKernel {
                 return true;
             }
             int count = 0;
+            boolean numMode = false;
             while (true) {
-                // === SIMD STRING KV-RUN TAPE EMITTER ===
-                // Kept lean (4 carries, no clean-close branching) to avoid
-                // register spills inside the 64-byte hot loop.
+                // === SIMD KV-RUN TAPE EMITTERS ===
+                // Two separate gated loops dispatched by numMode (set from the
+                // last general-path value): string-only objects never pay the
+                // numeric loop on short tails, and numeric objects skip the
+                // string probe altogether.
                 if (p > 0 && d[p - 1] == ',' && d[p] == '"' && p + STEP <= end) {
-                    boolean inStr = false, prevCloseQ = false, prevDelim = true, expColon = true;
-                    int curOpen = -1;
-                    int fp = p;
+                    if (!numMode) {
+                        // Lean 4-carry string KV-run emitter (no clean-close
+                        // branching, avoiding register spills in the hot loop).
+                        boolean inStr = false, prevCloseQ = false, prevDelim = true, expColon = true;
+                        int curOpen = -1;
+                        int fp = p;
 
-                    while (fp + STEP <= end) {
-                        ByteVector v = ByteVector.fromArray(SPECIES, d, fp);
-                        long stop = v.compare(VectorOperators.LT, (byte) 0)
-                                .or(v.compare(VectorOperators.EQ, (byte) '\\'))
-                                .toLong();
-                        if (stop != 0) break;
+                        while (fp + STEP <= end) {
+                            ByteVector v = ByteVector.fromArray(SPECIES, d, fp);
+                            long stop = v.compare(VectorOperators.LT, (byte) 0)
+                                    .or(v.compare(VectorOperators.EQ, (byte) '\\'))
+                                    .toLong();
+                            if (stop != 0) break;
 
-                        long quotes = v.compare(VectorOperators.EQ, (byte) '"').toLong();
-                        long inStrM = prefixXor(quotes);
-                        if (inStr) inStrM ^= BLOCK_MASK;
-                        long openQ = quotes & inStrM;
-                        long closeQ = quotes & ~inStrM;
-                        long outside = (~inStrM & ~quotes) & BLOCK_MASK;
-                        long delims = v.compare(VectorOperators.EQ, (byte) ':')
-                                .or(v.compare(VectorOperators.EQ, (byte) ','))
-                                .toLong() & outside;
-                        long colons = v.compare(VectorOperators.EQ, (byte) ':').toLong() & outside;
+                            long quotes = v.compare(VectorOperators.EQ, (byte) '"').toLong();
+                            long inStrM = prefixXor(quotes);
+                            if (inStr) inStrM ^= BLOCK_MASK;
+                            long openQ = quotes & inStrM;
+                            long closeQ = quotes & ~inStrM;
+                            long outside = (~inStrM & ~quotes) & BLOCK_MASK;
+                            long delims = v.compare(VectorOperators.EQ, (byte) ':')
+                                    .or(v.compare(VectorOperators.EQ, (byte) ','))
+                                    .toLong() & outside;
+                            long colons = v.compare(VectorOperators.EQ, (byte) ':').toLong() & outside;
 
-                        if (delims != outside) break;
-                        if ((((closeQ << 1) & BLOCK_MASK) | (prevCloseQ ? 1L : 0L)) != delims) break;
-                        if ((((delims << 1) & BLOCK_MASK) | (prevDelim ? 1L : 0L)) != openQ) break;
-                        long pfx = prefixXor(delims);
-                        if (colons != (expColon ? (delims & pfx) : (delims & ~pfx))) break;
+                            if (delims != outside) break;
+                            if ((((closeQ << 1) & BLOCK_MASK) | (prevCloseQ ? 1L : 0L)) != delims) break;
+                            if ((((delims << 1) & BLOCK_MASK) | (prevDelim ? 1L : 0L)) != openQ) break;
+                            long pfx = prefixXor(delims);
+                            if (colons != (expColon ? (delims & pfx) : (delims & ~pfx))) break;
 
-                        // Block proven: at most 32 strings can close in a 64-byte block.
-                        if (ti + 34 > tape.length) tape = grow(tape, fp);
-                        long q = quotes;
-                        if (inStr && q != 0) {
-                            int c = Long.numberOfTrailingZeros(q);
-                            q &= q - 1;
-                            int s = curOpen + 1;
-                            int len = (fp + c) - s;
-                            if ((len & ~MASK_29) != 0) return false;
-                            tape[ti++] = packRange(TAG_STRING_CLEAN, s, len);
-                        }
-                        while (q != 0) {
-                            int o = Long.numberOfTrailingZeros(q);
-                            q &= q - 1;
-                            if (q == 0) {
-                                curOpen = fp + o;
-                                break;
+                            // Block proven: at most 32 strings can close in a 64-byte block.
+                            if (ti + 34 > tape.length) tape = grow(tape, fp);
+                            long q = quotes;
+                            if (inStr && q != 0) {
+                                int c = Long.numberOfTrailingZeros(q);
+                                q &= q - 1;
+                                int s = curOpen + 1;
+                                int len = (fp + c) - s;
+                                if ((len & ~MASK_29) != 0) return false;
+                                tape[ti++] = packRange(TAG_STRING_CLEAN, s, len);
                             }
-                            int c = Long.numberOfTrailingZeros(q);
-                            q &= q - 1;
-                            tape[ti++] = packRange(TAG_STRING_CLEAN, fp + o + 1, c - o - 1);
+                            while (q != 0) {
+                                int o = Long.numberOfTrailingZeros(q);
+                                q &= q - 1;
+                                if (q == 0) {
+                                    curOpen = fp + o;
+                                    break;
+                                }
+                                int c = Long.numberOfTrailingZeros(q);
+                                q &= q - 1;
+                                tape[ti++] = packRange(TAG_STRING_CLEAN, fp + o + 1, c - o - 1);
+                            }
+                            count += Long.bitCount(delims & ~colons); // commas = completed pairs
+                            inStr ^= (Long.bitCount(quotes) & 1) != 0;
+                            prevCloseQ = (closeQ & TOP_BIT) != 0;
+                            prevDelim = (delims & TOP_BIT) != 0;
+                            expColon ^= (Long.bitCount(delims) & 1) != 0;
+                            fp += STEP;
                         }
-                        count += Long.bitCount(delims & ~colons); // commas = completed pairs
-                        inStr ^= (Long.bitCount(quotes) & 1) != 0;
-                        prevCloseQ = (closeQ & TOP_BIT) != 0;
-                        prevDelim = (delims & TOP_BIT) != 0;
-                        expColon ^= (Long.bitCount(delims) & 1) != 0;
-                        fp += STEP;
-                    }
 
-                    if (fp > p) {
-                        p = fp;
-                        if (inStr) {
-                            int close = scanCleanAsciiString(curOpen);
-                            if (close < 0) return false;
-                            if (ti >= tape.length) tape = grow(tape, close);
-                            tape[ti++] = packRange(TAG_STRING_CLEAN, curOpen + 1, close - curOpen - 1);
-                            p = close + 1;
-                            prevCloseQ = true;
-                        }
-                        if (prevCloseQ) {
-                            if (expColon) {
-                                if (p < end && d[p] <= ' ') p = skipWs(d, p, end);
-                                if (p >= end || d[p] != ':') return false;
-                                p++;
-                                // Fall through to parse the value below.
+                        if (fp > p) {
+                            p = fp;
+                            if (inStr) {
+                                int close = scanCleanAsciiString(curOpen);
+                                if (close < 0) return false;
+                                if (ti >= tape.length) tape = grow(tape, close);
+                                tape[ti++] = packRange(TAG_STRING_CLEAN, curOpen + 1, close - curOpen - 1);
+                                p = close + 1;
+                                prevCloseQ = true;
+                            }
+                            if (prevCloseQ) {
+                                if (expColon) {
+                                    if (p < end && d[p] <= ' ') p = skipWs(d, p, end);
+                                    if (p >= end || d[p] != ':') return false;
+                                    p++;
+                                    // Fall through to parse the value below.
+                                } else {
+                                    count++; // value string just closed
+                                    if (p < end && d[p] <= ' ') p = skipWs(d, p, end);
+                                    if (p >= end) return false;
+                                    if (d[p] == '}') {
+                                        tape[headerIdx] = packContainer(TAG_OBJECT, count, ti);
+                                        this.p = p + 1;
+                                        this.ti = ti;
+                                        return true;
+                                    }
+                                    if (d[p] != ',') return false;
+                                    p++;
+                                    if (p < end && d[p] <= ' ') p = skipWs(d, p, end);
+                                    continue;
+                                }
+                            } else if (prevDelim && !expColon) {
+                                // After ':': expect value — fall through.
                             } else {
-                                count++; // value string just closed
+                                // After ',': expect key (comma already counted).
+                                continue;
+                            }
+                            this.p = p;
+                            this.ti = ti;
+                            if (!parseValue(depth)) return false;
+                            p = this.p;
+                            ti = this.ti;
+                            tape = this.tape;
+                            count++;
+                            if (p < end && d[p] <= ' ') p = skipWs(d, p, end);
+                            if (p >= end) return false;
+                            if (d[p] == '}') {
+                                tape[headerIdx] = packContainer(TAG_OBJECT, count, ti);
+                                this.p = p + 1;
+                                this.ti = ti;
+                                return true;
+                            }
+                            if (d[p] != ',') return false;
+                            p++;
+                            if (p < end && d[p] <= ' ') p = skipWs(d, p, end);
+                            continue;
+                        }
+                    } else {
+                        // Numeric/mixed KV-run tape emitter (with clean-close '}').
+                        boolean inStr = false, prevCloseQ = false, prevColon = false;
+                        boolean prevComma = true; // the gate's comma
+                        boolean prevNum = false, prevDot = false, prevSign = false;
+                        boolean prevValStartZero = false;
+                        boolean expColon = true;
+                        boolean dotPending = false, delimSinceDot = true;
+                        int tokStart = p;
+                        int fp = p;
+
+                        while (fp + STEP <= end) {
+                            ByteVector v = ByteVector.fromArray(SPECIES, d, fp);
+                            long stop = v.compare(VectorOperators.LT, (byte) 0)
+                                    .or(v.compare(VectorOperators.EQ, (byte) '\\'))
+                                    .toLong();
+                            if (stop != 0) break;
+
+                            long quotes = v.compare(VectorOperators.EQ, (byte) '"').toLong();
+                            long inStrM = prefixXor(quotes);
+                            if (inStr) inStrM ^= BLOCK_MASK;
+                            long openQ = quotes & inStrM;
+                            long closeQ = quotes & ~inStrM;
+                            long outside = (~inStrM & ~quotes) & BLOCK_MASK;
+                            long delims = v.compare(VectorOperators.EQ, (byte) ':')
+                                    .or(v.compare(VectorOperators.EQ, (byte) ','))
+                                    .toLong() & outside;
+                            long colons = v.compare(VectorOperators.EQ, (byte) ':').toLong() & outside;
+                            long commas = delims & ~colons;
+
+                            long num = v.compare(VectorOperators.GE, (byte) '0')
+                                    .and(v.compare(VectorOperators.LE, (byte) '9')).toLong() & outside;
+                            long sign = v.compare(VectorOperators.EQ, (byte) '-').toLong() & outside;
+                            long dot = v.compare(VectorOperators.EQ, (byte) '.').toLong() & outside;
+                            long zeros = num & v.compare(VectorOperators.EQ, (byte) '0').toLong();
+
+                            long bad = outside & ~(delims | num | sign | dot);
+                            boolean closing = false;
+                            long vm = BLOCK_MASK;
+                            int stopPos = STEP;
+                            if (bad != 0) {
+                                stopPos = Long.numberOfTrailingZeros(bad);
+                                if (d[fp + stopPos] != '}') break;
+                                closing = true;
+                                vm = (1L << stopPos) - 1;
+                            }
+                            boolean stopAt0 = closing && stopPos == 0;
+
+                            long pfx = prefixXor(delims);
+                            if ((colons & vm) != ((expColon ? delims & pfx : delims & ~pfx) & vm)) break;
+
+                            long afterDelim = ((delims << 1) | ((prevColon || prevComma) ? 1L : 0L)) & vm;
+                            long afterColon = ((colons << 1) | (prevColon ? 1L : 0L)) & vm;
+                            long afterComma = ((commas << 1) | (prevComma ? 1L : 0L)) & vm;
+                            long afterClose = ((closeQ << 1) | (prevCloseQ ? 1L : 0L)) & vm;
+                            long afterVal = (((num | closeQ) << 1)
+                                    | ((prevNum || prevCloseQ) ? 1L : 0L)) & vm;
+                            long afterNum = ((num << 1) | (prevNum ? 1L : 0L)) & vm;
+
+                            if ((openQ & vm & ~afterDelim) != 0) break;
+                            if ((afterComma & ~openQ) != 0) break;
+                            if ((afterColon & ~(num | sign | openQ)) != 0) break;
+                            if ((colons & vm & ~afterClose) != 0) break;
+                            long closeFollow = ((delims >>> 1) & vm)
+                                    | (closing ? (1L << (stopPos - 1)) : 0L) | (stopAt0 ? 1L : 0L);
+                            if ((closeQ & vm & ~closeFollow) != 0) break;
+                            if (prevCloseQ && !stopAt0 && (vm & 1L) != 0
+                                    && ((colons | commas) & 1L) == 0) break;
+                            if ((commas & vm & ~afterVal) != 0) break;
+                            long numEnds = num & ~(num >>> 1) & vm;
+                            long numTerm = (((commas | dot) >>> 1) & vm)
+                                    | (closing ? (1L << (stopPos - 1)) : 0L) | (stopAt0 ? 1L : 0L);
+                            if ((numEnds & ~numTerm) != 0) break;
+                            if (prevNum && !stopAt0 && (vm & 1L) != 0
+                                    && (num & 1L) == 0 && (commas & 1L) == 0 && (dot & 1L) == 0) break;
+                            if ((sign & vm & ~afterColon) != 0) break;
+                            if ((dot & vm & ~afterNum) != 0) break;
+                            if ((((dot << 1) & ~num) & vm) != 0) break;
+                            if (prevDot && !stopAt0 && (vm & 1L) != 0 && (num & 1L) == 0) break;
+                            long valStartPos = (((colons | sign) << 1)
+                                    | ((prevColon || prevSign) ? 1L : 0L)) & vm;
+                            if ((zeros & valStartPos & ((num >>> 1) & vm)) != 0) break;
+                            if (prevValStartZero && (vm & 1L) != 0 && (num & 1L) != 0) break;
+                            if (!VectorStrictValidateKernel.dotsUnique(dot & vm, delims & vm,
+                                    dotPending, delimSinceDot)) break;
+
+                            if (closing) {
+                                long lastVal = (num | closeQ) & vm;
+                                if (stopPos == 0 || lastVal == 0
+                                        || Long.highestOneBit(lastVal) != (1L << (stopPos - 1))
+                                        || expColon != ((Long.bitCount(delims & vm) & 1) != 0)) {
+                                    break;
+                                }
+                            }
+
+                            // Block proven: emit completed keys (at ':') and values (at ',' / '}').
+                            if (ti + 34 > tape.length) tape = grow(tape, fp);
+                            long dm = delims & vm;
+                            boolean emitColon = expColon;
+                            while (dm != 0) {
+                                int b = Long.numberOfTrailingZeros(dm);
+                                dm &= dm - 1;
+                                int pos = fp + b;
+                                if (emitColon) {
+                                    int len = pos - tokStart - 2;
+                                    if ((len & ~MASK_29) != 0) return false;
+                                    tape[ti++] = packRange(TAG_STRING_CLEAN, tokStart + 1, len);
+                                    tokStart = pos + 1;
+                                    emitColon = false;
+                                } else {
+                                    if (d[tokStart] == '"') {
+                                        int len = pos - tokStart - 2;
+                                        if ((len & ~MASK_29) != 0) return false;
+                                        tape[ti++] = packRange(TAG_STRING_CLEAN, tokStart + 1, len);
+                                    } else {
+                                        int len = pos - tokStart;
+                                        if ((len & ~MASK_29) != 0) return false;
+                                        tape[ti++] = packRange(TAG_NUMBER, tokStart, len);
+                                    }
+                                    count++;
+                                    tokStart = pos + 1;
+                                    emitColon = true;
+                                }
+                            }
+                            if (closing) {
+                                int pos = fp + stopPos;
+                                if (d[tokStart] == '"') {
+                                    int len = pos - tokStart - 2;
+                                    if ((len & ~MASK_29) != 0) return false;
+                                    tape[ti++] = packRange(TAG_STRING_CLEAN, tokStart + 1, len);
+                                } else {
+                                    int len = pos - tokStart;
+                                    if ((len & ~MASK_29) != 0) return false;
+                                    tape[ti++] = packRange(TAG_NUMBER, tokStart, len);
+                                }
+                                count++;
+                                tape[headerIdx] = packContainer(TAG_OBJECT, count, ti);
+                                this.p = pos + 1;
+                                this.ti = ti;
+                                return true;
+                            }
+
+                            if (dot != 0) {
+                                long lastDelim = Long.highestOneBit(delims);
+                                long dotsAfterLastDelim = lastDelim != 0
+                                        ? (dot & ~(lastDelim | (lastDelim - 1))) : dot;
+                                if (dotsAfterLastDelim != 0) {
+                                    dotPending = true;
+                                    delimSinceDot = false;
+                                }
+                            }
+                            if (delims != 0) delimSinceDot = true;
+                            prevNum = (num & TOP_BIT) != 0;
+                            prevDot = (dot & TOP_BIT) != 0;
+                            prevSign = (sign & TOP_BIT) != 0;
+                            prevValStartZero = (zeros & TOP_BIT) != 0
+                                    && ((colons | sign) & (TOP_BIT >>> 1)) != 0;
+                            inStr ^= (Long.bitCount(quotes) & 1) != 0;
+                            prevCloseQ = (closeQ & TOP_BIT) != 0;
+                            prevColon = (colons & TOP_BIT) != 0;
+                            prevComma = (commas & TOP_BIT) != 0;
+                            expColon = emitColon;
+                            fp += STEP;
+                        }
+
+                        if (fp > p) {
+                            if (expColon) {
+                                if (prevComma) {
+                                    p = fp;
+                                    continue;
+                                } else if (prevCloseQ) {
+                                    int len = (fp - 1) - (tokStart + 1);
+                                    if ((len & ~MASK_29) != 0) return false;
+                                    if (ti >= tape.length) tape = grow(tape, fp);
+                                    tape[ti++] = packRange(TAG_STRING_CLEAN, tokStart + 1, len);
+                                    p = fp;
+                                    if (p < end && d[p] <= ' ') p = skipWs(d, p, end);
+                                    if (p >= end || d[p] != ':') return false;
+                                    p++;
+                                    this.p = p;
+                                    this.ti = ti;
+                                    if (!parseValue(depth)) return false;
+                                    p = this.p;
+                                    ti = this.ti;
+                                    tape = this.tape;
+                                    count++;
+                                    if (p < end && d[p] <= ' ') p = skipWs(d, p, end);
+                                    if (p >= end) return false;
+                                    if (d[p] == '}') {
+                                        tape[headerIdx] = packContainer(TAG_OBJECT, count, ti);
+                                        this.p = p + 1;
+                                        this.ti = ti;
+                                        return true;
+                                    }
+                                    if (d[p] != ',') return false;
+                                    p++;
+                                    if (p < end && d[p] <= ' ') p = skipWs(d, p, end);
+                                    continue;
+                                } else if (inStr) {
+                                    p = tokStart;
+                                } else {
+                                    return false;
+                                }
+                            } else {
+                                if (prevCloseQ) {
+                                    int len = (fp - 1) - (tokStart + 1);
+                                    if ((len & ~MASK_29) != 0) return false;
+                                    if (ti >= tape.length) tape = grow(tape, fp);
+                                    tape[ti++] = packRange(TAG_STRING_CLEAN, tokStart + 1, len);
+                                    p = fp;
+                                } else {
+                                    this.p = tokStart;
+                                    this.ti = ti;
+                                    if (!parseValue(depth)) return false;
+                                    p = this.p;
+                                    ti = this.ti;
+                                    tape = this.tape;
+                                }
+                                count++;
                                 if (p < end && d[p] <= ' ') p = skipWs(d, p, end);
                                 if (p >= end) return false;
                                 if (d[p] == '}') {
@@ -400,31 +659,7 @@ public final class VectorTapeParseKernel implements JsonTapeParseKernel {
                                 if (p < end && d[p] <= ' ') p = skipWs(d, p, end);
                                 continue;
                             }
-                        } else if (prevDelim && !expColon) {
-                            // After ':': expect value — fall through.
-                        } else {
-                            // After ',': expect key (comma already counted).
-                            continue;
                         }
-                        this.p = p;
-                        this.ti = ti;
-                        if (!parseValue(depth)) return false;
-                        p = this.p;
-                        ti = this.ti;
-                        tape = this.tape;
-                        count++;
-                        if (p < end && d[p] <= ' ') p = skipWs(d, p, end);
-                        if (p >= end) return false;
-                        if (d[p] == '}') {
-                            tape[headerIdx] = packContainer(TAG_OBJECT, count, ti);
-                            this.p = p + 1;
-                            this.ti = ti;
-                            return true;
-                        }
-                        if (d[p] != ',') return false;
-                        p++;
-                        if (p < end && d[p] <= ' ') p = skipWs(d, p, end);
-                        continue;
                     }
                 }
 
@@ -447,11 +682,13 @@ public final class VectorTapeParseKernel implements JsonTapeParseKernel {
                     if (vClose < 0) return false;
                     tape[ti++] = packRange(TAG_STRING_CLEAN, p + 1, vClose - p - 1);
                     p = vClose + 1;
+                    numMode = false;
                 } else if ((vb >= '0' && vb <= '9') || vb == '-') {
                     int numEnd = scanStrictNumber(p);
                     if (numEnd < 0) return false;
                     tape[ti++] = packRange(TAG_NUMBER, p, numEnd - p);
                     p = numEnd;
+                    numMode = true;
                 } else {
                     this.p = p;
                     this.ti = ti;
