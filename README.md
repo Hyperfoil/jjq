@@ -293,9 +293,37 @@ every key.
 **Optional SIMD acceleration** — adding the `jjq-vector` module (JDK 27+)
 and the `--add-modules jdk.incubator.vector` JVM flag accelerates subtree
 skipping (5.9–8.2×), single-pass strict validation (~3× on compact docs,
-~2× on numeric telemetry), and long-string escape scanning with zero code
-changes (see [`jjq-vector/README.md`](jjq-vector/README.md)). Without it,
-everything runs on the scalar SWAR path.
+~2× on numeric telemetry), `JqDocument` tape parsing (~1.7–1.8× over
+scalar), and long-string escape scanning with zero code changes (see
+[`jjq-vector/README.md`](jjq-vector/README.md)). Without it, everything
+runs on the scalar SWAR path.
+
+### Multi-query tape parsing (`JqDocument`)
+
+When running many queries against one document (or caching parsed payloads
+in memory without GC reference-graph overhead), `JqDocument` parses UTF-8
+JSON into a flat primitive `long[]` tape with zero per-node Java object
+allocations:
+
+```java
+// Parse once into a flat long[] tape (zero-copy over jsonBytes)
+JqDocument doc = JqValues.parseDocument(jsonBytes);
+// Or strict with full ParseOptions (UTF-8, BOM, NUL, maxDepth, DuplicatePolicy)
+JqDocument strictDoc = JqValues.parseDocumentStrict(jsonBytes, options);
+
+// Query directly on the tape with O(1) subtree skips & container length
+JqValue user = JqProgram.compile(".user").apply(doc);
+JqValue len = JqProgram.compile(".items | length").apply(doc);
+
+// Direct tape-to-bytes serialization or full tree materialization when needed
+byte[] compact = doc.toJsonBytes();
+JqValue tree = doc.toJqValue();
+```
+
+**Choosing the right parsing path:**
+- **1 sparse query per payload** → `JqProgram.apply(byte[])` / `applyStrict(byte[], ParseOptions)` (no parse tree, near-zero allocation)
+- **Many queries or cached read-only documents** → `JqDocument` (`JqValues.parseDocument*` + `JqProgram.apply(JqDocument)`): on the 14 MB production upload, parsing + 10 queries runs in **4.9 ms** pure scalar (**3.0 ms** with `jjq-vector`) vs **9.8 ms** eager tree and **7.1 ms** repeated scalar `apply(byte[])`, with 1 primitive array and 0 GC object references
+- **Tree mutation, programmatic building, or heavy general jq transforms** → `JqValue` (`JqValues.parse` / `parseStrict`)
 
 ### Parse from InputStream
 

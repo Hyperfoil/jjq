@@ -12,6 +12,7 @@ accelerated path has a scalar fallback that is always present and always tested.
 | `VectorByteSkipKernel` | `JsonByteSkipKernel` | Container skipping in `JqProgram.apply(byte[])` and `applyStrict(byte[], ParseOptions)` | **5.9–8.2×** over scalar SWAR; `.search_metadata.count` on 631 KB `twitter.json` drops 307 → 50 µs (12.7 GB/s); 14 MB prod queries drop to 18–245 µs |
 | `VectorStrictValidateKernel` | `JsonStrictValidateKernel` | Single-pass whole-document strict validation (grammar + UTF-8) in `applyStrict(byte[], ParseOptions)` | 14 MB prod drops **4.9 ms → 1.43–1.68 ms (~3× vs scalar, ~6–7× vs eager strict parse)**; 1 MB numeric telemetry (`numbers-1mb`) drops **1.03 ms → 514 µs (2×)**; non-compact / dense-nested / literal-dense heads decline cleanly via the 4-block head probe |
 | `VectorStringValidateKernel` | `JsonStringValidateKernel` | Clean-string scanning in `StrictByteValidator` when the whole-document kernel declines (pretty-printed, escaped, or dense-nested docs) | **−10% to −12%** on declined `applyStrict` documents (`twitter.json`, `nested-1mb`, `wide-1mb`); escape validation stays scalar |
+| `VectorTapeParseKernel` | `JsonTapeParseKernel` | Single-pass SIMD `JqDocument` tape construction (`parseDocument(byte[])` and `parseDocumentStrict(byte[], TRUST_UNIQUE)`) | 14 MB prod drops **4.90 → 2.96 ms (−39.5%, 4.6 GB/s)** lenient and **5.29 → 2.92 ms (−44.7%, 4.7 GB/s)** strict `TRUST_UNIQUE` (**3.3× faster than eager `parse`**); non-string/numeric/nested/pretty heads decline cleanly via the 4-block head probe |
 | `VectorEscapeCopyKernel` | `JsonEscapeCopyKernel` | Clean-prefix scanning and copying for long strings in `BytOutput` / `CharOutput` serialization | Speeds up long clean ASCII strings; short and escape-dense strings stay on the scalar path |
 | `VectorKernels.scanFirstEscape` | *(direct utility)* | First-escape scanning over raw byte ranges | **13.3×** on 4 KB clean strings, ties on escape-dense |
 
@@ -140,11 +141,11 @@ exactly that to prove both arms agree).
 
 ## What happens without it
 
-`jjq-core` alone is fully functional: all four `ServiceLoader` lookups
+`jjq-core` alone is fully functional: all five `ServiceLoader` lookups
 (`JsonByteSkipKernel`, `JsonStrictValidateKernel`, `JsonStringValidateKernel`,
-`JsonEscapeCopyKernel`) return nothing and the scalar SWAR paths handle every
-call. GraalVM native images and any JDK below 27 are unaffected. The only cost
-of omitting the module is the SIMD speedups above.
+`JsonTapeParseKernel`, `JsonEscapeCopyKernel`) return nothing and the scalar
+SWAR paths handle every call. GraalVM native images and any JDK below 27 are
+unaffected. The only cost of omitting the module is the SIMD speedups above.
 
 ## Verification discipline (non-negotiable)
 

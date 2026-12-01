@@ -1,5 +1,7 @@
 package io.hyperfoil.tools.jjq.value;
 
+import java.io.IOException;
+import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.Objects;
 
@@ -99,9 +101,142 @@ public final class JqDocument {
         return root;
     }
 
-    /** Serialize this document to compact JSON text. */
+    /** Serialize this document to compact JSON text without building a {@link JqValue} tree. */
     public String toJsonString() {
-        return toJqValue().toJsonString();
+        return new String(toJsonBytes(), StandardCharsets.UTF_8);
+    }
+
+    /**
+     * Serialize this document directly to compact UTF-8 JSON bytes by walking
+     * the tape into a pre-sized byte buffer — no {@link JqObject}/{@link JqArray}
+     * or {@link JqString} tree is allocated, and clean string slices copy
+     * straight from the source buffer. Output is byte-identical to
+     * {@link JqValues#serializeToBytes(JqValue) JqValues.serializeToBytes(toJqValue())}.
+     */
+    public byte[] toJsonBytes() {
+        BytOutput out = new BytOutput(new byte[Math.max(32, sourceLength)]);
+        var reader = new JqValues.JsonByteReader(data, sourceOffset, sourceOffset + sourceLength);
+        appendTapeToBytes(out, reader, 0);
+        return out.pos == out.buf.length ? out.buf : out.toByteArray();
+    }
+
+    /**
+     * Write compact UTF-8 JSON directly to {@code out} without building a
+     * {@link JqValue} tree or intermediate {@code String}.
+     */
+    public void writeTo(OutputStream out) throws IOException {
+        Objects.requireNonNull(out, "out");
+        BytOutput buf = new BytOutput(new byte[Math.max(32, sourceLength)]);
+        var reader = new JqValues.JsonByteReader(data, sourceOffset, sourceOffset + sourceLength);
+        appendTapeToBytes(buf, reader, 0);
+        out.write(buf.buf, 0, buf.pos);
+    }
+
+    private void appendTapeToBytes(BytOutput out, JqValues.JsonByteReader reader, int idx) {
+        int resolved = deref(tape, idx);
+        long w = tape[resolved];
+        int tag = (int) (w >>> 60);
+        if (tag == TAG_LONG_RANGE) {
+            int subTag = (int) ((w >>> 30) & MASK_30);
+            int start = (int) (tape[resolved + 1] >>> 32);
+            int len = (int) (tape[resolved + 1] & MASK_32);
+            appendRangeToBytes(out, reader, subTag, start, len);
+            return;
+        }
+        switch (tag) {
+            case TAG_NULL -> out.writeNull();
+            case TAG_FALSE -> out.writeFalse();
+            case TAG_TRUE -> out.writeTrue();
+            case TAG_STRING_CLEAN -> {
+                int start = (int) ((w >>> 29) & MASK_31);
+                int len = (int) (w & MASK_29);
+                out.writeByte('"');
+                out.writeBytes(data, start, len);
+                out.writeByte('"');
+            }
+            case TAG_STRING_ESC -> {
+                int start = (int) ((w >>> 29) & MASK_31);
+                int len = (int) (w & MASK_29);
+                JqString.deferredBytes(data, start, start + len, true, loneReplace).appendToBytes(out);
+            }
+            case TAG_NUMBER -> {
+                int start = (int) ((w >>> 29) & MASK_31);
+                int len = (int) (w & MASK_29);
+                materializeNumber(reader, start, len).appendToBytes(out);
+            }
+            case TAG_OBJECT -> {
+                out.writeByte('{');
+                int endIdx = (int) (w & MASK_30);
+                int i = resolved + 1;
+                boolean first = true;
+                while (i < endIdx) {
+                    long kw = tape[i];
+                    if ((int) (kw >>> 60) == TAG_SKIP) {
+                        i = (int) (kw & MASK_30);
+                        continue;
+                    }
+                    if (!first) out.writeByte(',');
+                    first = false;
+                    appendKeyToBytes(out, i);
+                    out.writeByte(':');
+                    int valIdx = skip(tape, i);
+                    appendTapeToBytes(out, reader, valIdx);
+                    i = skip(tape, valIdx);
+                }
+                out.writeByte('}');
+            }
+            case TAG_ARRAY -> {
+                out.writeByte('[');
+                int endIdx = (int) (w & MASK_30);
+                int i = resolved + 1;
+                boolean first = true;
+                while (i < endIdx) {
+                    if (!first) out.writeByte(',');
+                    first = false;
+                    appendTapeToBytes(out, reader, i);
+                    i = skip(tape, i);
+                }
+                out.writeByte(']');
+            }
+            default -> out.writeNull();
+        }
+    }
+
+    private void appendRangeToBytes(BytOutput out, JqValues.JsonByteReader reader,
+                                    int subTag, int start, int len) {
+        switch (subTag) {
+            case TAG_STRING_CLEAN -> {
+                out.writeByte('"');
+                out.writeBytes(data, start, len);
+                out.writeByte('"');
+            }
+            case TAG_STRING_ESC ->
+                    JqString.deferredBytes(data, start, start + len, true, loneReplace).appendToBytes(out);
+            case TAG_NUMBER -> materializeNumber(reader, start, len).appendToBytes(out);
+            default -> out.writeNull();
+        }
+    }
+
+    private void appendKeyToBytes(BytOutput out, int keyIdx) {
+        long kw = tape[keyIdx];
+        int tag = (int) (kw >>> 60);
+        int start, len;
+        if (tag == TAG_LONG_RANGE) {
+            tag = (int) ((kw >>> 30) & MASK_30);
+            start = (int) (tape[keyIdx + 1] >>> 32);
+            len = (int) (tape[keyIdx + 1] & MASK_32);
+        } else {
+            start = (int) ((kw >>> 29) & MASK_31);
+            len = (int) (kw & MASK_29);
+        }
+        out.writeByte('"');
+        if (tag == TAG_STRING_CLEAN) {
+            out.writeBytes(data, start, len);
+        } else {
+            String raw = new String(data, start, len, StandardCharsets.UTF_8);
+            out.escapeJsonToBytes(JqString.unescapeJson(raw, 0, raw.length()));
+        }
+        out.writeByte('"');
     }
 
     // ==================================================================

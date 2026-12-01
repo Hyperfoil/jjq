@@ -240,6 +240,41 @@ class JqDocumentTest {
             JqDocument doc = JqValues.parseDocumentStrict(bytes, def);
             JqValue eager = JqValues.parseStrict(bytes, def);
             assertEquals(eager, doc.toJqValue(), "Fixture mismatch: " + name);
+            assertArrayEquals(JqValues.serializeToBytes(eager), doc.toJsonBytes(),
+                    "Fixture toJsonBytes mismatch: " + name);
         }
+    }
+
+    @Test
+    void tapeSerializationMatchesTreeByteForByte() throws Exception {
+        ParseOptions keepLast = ParseOptions.defaults()
+                .withDuplicatePolicy(ParseOptions.DuplicatePolicy.KEEP_LAST);
+        ParseOptions loneReplace = ParseOptions.defaults()
+                .withLoneSurrogatePolicy(ParseOptions.LoneSurrogatePolicy.REPLACE);
+
+        String[] docs = {
+                "  {\n  \"a\": 1.0,\n  \"b\": \"hello\",\n  \"c\": \"\\u0041\\n\\t\",\n  \"d\": [true, false, null, -0, 18446744073709551616]\n}\n",
+                "{\"\\u0061\":1,\"caf\\u00e9\":\"\\ud83d\\ude00\"}",
+                "[]", "{}", "null", "true", "false", "42", "\"clean\""
+        };
+        for (String json : docs) {
+            JqDocument doc = JqValues.parseDocumentStrict(utf8(json));
+            byte[] expected = JqValues.serializeToBytes(doc.toJqValue());
+            assertArrayEquals(expected, doc.toJsonBytes(), "toJsonBytes mismatch: " + json);
+            var baos = new java.io.ByteArrayOutputStream();
+            doc.writeTo(baos);
+            assertArrayEquals(expected, baos.toByteArray(), "writeTo mismatch: " + json);
+            assertEquals(doc.toJqValue().toJsonString(), doc.toJsonString(), "toJsonString mismatch: " + json);
+        }
+
+        // KEEP_LAST redirect serialization parity
+        String dup = "{\"a\":1,\"b\":{\"x\":10},\"a\":{\"y\":[1,2]},\"b\":99,\"c\":3}";
+        JqDocument klDoc = JqValues.parseDocumentStrict(utf8(dup), keepLast);
+        assertArrayEquals(JqValues.serializeToBytes(klDoc.toJqValue()), klDoc.toJsonBytes());
+
+        // LoneSurrogatePolicy.REPLACE serialization parity
+        String lone = "{\"s\":\"a\\ud800b\"}";
+        JqDocument lrDoc = JqValues.parseDocumentStrict(utf8(lone), loneReplace);
+        assertArrayEquals(JqValues.serializeToBytes(lrDoc.toJqValue()), lrDoc.toJsonBytes());
     }
 }
