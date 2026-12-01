@@ -97,4 +97,53 @@ public interface DirectReader<T> {
             throw DirectReadFallbackException.INSTANCE;
         }
     }
+
+    /**
+     * Decode a nested mapped object at the cursor's current position using
+     * the mapper's resolved {@link DirectReader} for {@code type}, or fall
+     * back cleanly if none is available or the element fails canonical checks.
+     */
+    static <E> E readNested(Class<E> type,
+            io.hyperfoil.tools.jjq.value.JqValues.JqCursor cursor, JqMapper mapper) {
+        if (mapper == null) throw DirectReadFallbackException.INSTANCE;
+        DirectReader<E> nested = mapper.resolveDirectReader(type);
+        if (nested == null) throw DirectReadFallbackException.INSTANCE;
+        return readElementAt(nested, cursor, mapper);
+    }
+
+    /**
+     * Decode a top-level JSON array directly into a {@link java.util.List}
+     * using {@code elemReader.readAt} per element, bypassing {@code JqValue}
+     * tree allocation.
+     */
+    static <E> java.util.List<E> readList(byte[] json, DirectReader<E> elemReader, JqMapper mapper) {
+        var cursor = JqValues.strictCursor(json);
+        if (!cursor.beginDocument()) throw DirectReadFallbackException.INSTANCE;
+        if (!cursor.beginArray()) throw DirectReadFallbackException.INSTANCE;
+        var list = new java.util.ArrayList<E>();
+        while (cursor.nextElement()) {
+            var pk = cursor.peekValue();
+            if (pk == JqValues.JqCursor.ValueKind.NULL) {
+                if (!cursor.readNull()) throw DirectReadFallbackException.INSTANCE;
+                list.add(null);
+            } else {
+                list.add(readElementAt(elemReader, cursor, mapper));
+            }
+        }
+        if (!cursor.endInput()) throw DirectReadFallbackException.INSTANCE;
+        return list;
+    }
+
+    /**
+     * Decode a top-level JSON array directly into a typed {@code E[]} array
+     * using {@code elemReader.readAt} per element, bypassing {@code JqValue}
+     * tree allocation.
+     */
+    @SuppressWarnings("unchecked")
+    static <E> E[] readArray(byte[] json, Class<E> componentType,
+            DirectReader<E> elemReader, JqMapper mapper) {
+        java.util.List<E> list = readList(json, elemReader, mapper);
+        E[] arr = (E[]) java.lang.reflect.Array.newInstance(componentType, list.size());
+        return list.toArray(arr);
+    }
 }

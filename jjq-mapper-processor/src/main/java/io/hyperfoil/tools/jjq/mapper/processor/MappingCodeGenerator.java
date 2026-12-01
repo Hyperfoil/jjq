@@ -272,6 +272,8 @@ final class MappingCodeGenerator {
             sb.append("    }\n");
         }
 
+        DirectReaderCodeGenerator.emitForRecord(sb, recordSimpleName, components, anyInfo,
+                creator, required, mappedTypeNames, enumWireResolver);
         wires.emitHelpers(sb);
         sb.append("}\n");
         return sb.toString();
@@ -2374,6 +2376,8 @@ final class MappingCodeGenerator {
         sb.append("        return ").append(classSimpleName).append(".class;\n");
         sb.append("    }\n");
 
+        DirectReaderCodeGenerator.emitForPojo(sb, classSimpleName, properties, anyInfo,
+                creator, builder, required, mappedTypeNames, enumWireResolver);
         wires.emitHelpers(sb);
         sb.append("}\n");
         return sb.toString();

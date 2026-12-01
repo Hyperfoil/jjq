@@ -79,6 +79,18 @@ public abstract non-sealed class GeneratedMapping<T> implements Mapping<T> {
     public abstract Class<T> type();
 
     /**
+     * Optional compile-time generated {@link DirectReader} for single-pass
+     * zero-tree bytes-to-target deserialization. Returns {@code null} when
+     * the type is not direct-reader eligible (for example, types with
+     * {@code @JqField} programs, custom converters, creators, or any-setters).
+     *
+     * @return the direct reader singleton, or {@code null}
+     */
+    public DirectReader<T> directReader() {
+        return null;
+    }
+
+    /**
      * Require a scalar (non-container) value for scalar conversion. Returns the
      * value unchanged for nulls and scalars (downstream {@code asX} accessors
      * keep their lenient defaults); throws a shape-mismatch error for arrays

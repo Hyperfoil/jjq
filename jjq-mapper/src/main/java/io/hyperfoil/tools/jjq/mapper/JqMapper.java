@@ -553,6 +553,27 @@ public final class JqMapper {
     }
 
     /**
+     * Resolve the effective direct reader for {@code type}: explicit builder /
+     * Quarkus registration takes priority, followed by the compile-time
+     * {@link GeneratedMapping#directReader()} emitted by
+     * {@code jjq-mapper-processor}.
+     */
+    @SuppressWarnings("unchecked")
+    <T> DirectReader<T> resolveDirectReader(Class<T> type) {
+        DirectReader<T> registered = (DirectReader<T>) directReaders.get(type);
+        if (registered != null) return registered;
+        if (type.isPrimitive() || type.isArray() || type.isInterface() || type.isEnum()
+                || type == String.class || type == Object.class) {
+            return null;
+        }
+        Mapping<T> mapping = getMapping(type);
+        if (mapping instanceof GeneratedMapping<T> gen) {
+            return gen.directReader();
+        }
+        return null;
+    }
+
+    /**
      * Deserialize already-buffered JSON bytes strictly to a Java type,
      * consulting the registered {@link DirectReader}s first: single types
      * by class (exactly {@link #fromJsonStrict(byte[], Class)}),
@@ -573,37 +594,54 @@ public final class JqMapper {
      * @throws IllegalArgumentException on malformed input (positions included)
      * @throws JqMapperException on binding failures (paths included)
      */
+    @SuppressWarnings({"unchecked", "rawtypes"})
     public <T> T fromJsonStrict(byte[] json, Type type) {
         if (type instanceof Class<?> raw && raw.isArray()) {
             Class<?> element = raw.getComponentType();
-            DirectReader<?> reader = directArrayReaderFor(element);
-            if (reader != null && json.length > 0) {
-                try {
-                    @SuppressWarnings("unchecked")
-                    T result = (T) reader.read(json, this);
-                    return result;
-                } catch (DirectReadFallbackException e) {
-                    // Fall through to the generic route.
+            if (json.length > 0 && !element.isPrimitive()) {
+                DirectReader<?> reader = directArrayReaderFor(element);
+                if (reader != null) {
+                    try {
+                        return (T) reader.read(json, this);
+                    } catch (DirectReadFallbackException e) {
+                        // Fall through to the generic route.
+                    }
+                } else {
+                    DirectReader<?> elemReader = resolveDirectReader(element);
+                    if (elemReader != null) {
+                        try {
+                            return (T) DirectReader.readArray(json, (Class) element, (DirectReader) elemReader, this);
+                        } catch (DirectReadFallbackException e) {
+                            // Fall through to the generic route.
+                        }
+                    }
                 }
             }
         }
         if (type instanceof Class<?> raw) {
-            @SuppressWarnings("unchecked")
-            T typed = (T) fromJsonStrict(json, (Class) raw);
-            return typed;
+            return (T) fromJsonStrict(json, (Class) raw);
         }
         if (type instanceof ParameterizedType parameterized
                 && parameterized.getRawType() == java.util.List.class
                 && parameterized.getActualTypeArguments().length == 1
                 && parameterized.getActualTypeArguments()[0] instanceof Class<?> element) {
-            DirectReader<List<?>> reader = directListReaderFor((Class) element);
-            if (reader != null && json.length > 0) {
-                try {
-                    @SuppressWarnings("unchecked")
-                    T result = (T) reader.read(json, this);
-                    return result;
-                } catch (DirectReadFallbackException e) {
-                    // Fall through to the generic route.
+            if (json.length > 0) {
+                DirectReader<List<?>> reader = directListReaderFor((Class) element);
+                if (reader != null) {
+                    try {
+                        return (T) reader.read(json, this);
+                    } catch (DirectReadFallbackException e) {
+                        // Fall through to the generic route.
+                    }
+                } else {
+                    DirectReader<?> elemReader = resolveDirectReader(element);
+                    if (elemReader != null) {
+                        try {
+                            return (T) DirectReader.readList(json, (DirectReader) elemReader, this);
+                        } catch (DirectReadFallbackException e) {
+                            // Fall through to the generic route.
+                        }
+                    }
                 }
             }
         }
@@ -640,7 +678,7 @@ public final class JqMapper {
      */
     public <T> T fromJsonStrict(byte[] json, Class<T> type) {
         if (json.length == 0) return null;
-        DirectReader<T> reader = directReaderFor(type);
+        DirectReader<T> reader = resolveDirectReader(type);
         if (reader != null) {
             try {
                 return reader.read(json, this);
@@ -695,7 +733,7 @@ public final class JqMapper {
      */
     public <T> T fromJson(byte[] json, Class<T> type) {
         if (json != null && json.length > 0) {
-            DirectReader<T> reader = directReaderFor(type);
+            DirectReader<T> reader = resolveDirectReader(type);
             if (reader != null) {
                 try {
                     return reader.read(json, this);
@@ -780,6 +818,15 @@ public final class JqMapper {
                             } catch (DirectReadFallbackException | IllegalArgumentException e) {
                                 // Fall through to lenient parse + bind.
                             }
+                        } else {
+                            DirectReader<?> elemReader = resolveDirectReader(element);
+                            if (elemReader != null) {
+                                try {
+                                    return (T) DirectReader.readArray(json, (Class) element, (DirectReader) elemReader, this);
+                                } catch (DirectReadFallbackException | IllegalArgumentException e) {
+                                    // Fall through to lenient parse + bind.
+                                }
+                            }
                         }
                     }
                 } else {
@@ -795,6 +842,15 @@ public final class JqMapper {
                         return (T) reader.read(json, this);
                     } catch (DirectReadFallbackException | IllegalArgumentException e) {
                         // Fall through to lenient parse + bind.
+                    }
+                } else {
+                    DirectReader<?> elemReader = resolveDirectReader(element);
+                    if (elemReader != null) {
+                        try {
+                            return (T) DirectReader.readList(json, (DirectReader) elemReader, this);
+                        } catch (DirectReadFallbackException | IllegalArgumentException e) {
+                            // Fall through to lenient parse + bind.
+                        }
                     }
                 }
             }
