@@ -1,0 +1,940 @@
+package io.hyperfoil.tools.jjq.value;
+
+import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
+
+import static io.hyperfoil.tools.jjq.value.JqDocument.*;
+
+/**
+ * Pure-scalar SWAR JSON parser producing a {@link JqDocument} primitive
+ * {@code long[]} tape without per-node Java object allocation.
+ *
+ * <p>Uses the same SWAR quote/backslash scanning as {@link JqValues}, keeps
+ * {@code p}/{@code ti}/{@code tape} in locals inside container loops, sizes
+ * the tape with rate-predicted growth on overflow, and validates strict
+ * grammar and duplicate-key policies directly over raw byte slices without
+ * constructing intermediate {@code String} or {@code JqValue} instances.</p>
+ */
+final class TapeParser {
+
+    private static final int DUP_LINEAR_MAX = 32;
+
+    private TapeParser() {}
+
+    static JqDocument parseLenient(byte[] d, int offset, int length) {
+        return new Builder(d, offset, length, false, JqValues.MAX_PARSE_DEPTH,
+                ParseOptions.BomPolicy.STRIP, ParseOptions.DuplicatePolicy.TRUST_UNIQUE, false)
+                .parse();
+    }
+
+    static JqDocument parseStrict(byte[] d, int offset, int length, ParseOptions options) {
+        int bad = Utf8.validate(d, offset, length);
+        if (bad >= 0) throw JqValues.utf8Error(d, offset, bad);
+        if (options.nulPolicy() == ParseOptions.NulPolicy.REJECT) {
+            int end = offset + length;
+            for (int i = offset; i < end; i++) {
+                if (d[i] == 0) {
+                    StringBuilder sb = new StringBuilder("NUL byte rejected");
+                    JqValues.appendPosition(sb, d, offset, i);
+                    throw new IllegalArgumentException(sb.toString());
+                }
+            }
+        }
+        return new Builder(d, offset, length, true, options.maxDepth(),
+                options.bomPolicy(), options.duplicatePolicy(),
+                options.loneSurrogatePolicy() == ParseOptions.LoneSurrogatePolicy.REPLACE)
+                .parse();
+    }
+
+    private static int skipWs(byte[] d, int p, int end) {
+        while (p < end) {
+            byte b = d[p];
+            if (b != ' ' && b != '\n' && b != '\r' && b != '\t') break;
+            p++;
+        }
+        return p;
+    }
+
+    /**
+     * SWAR clean-string scan starting after opening quote. Returns closing
+     * quote offset (>= 0), {@code ~backslashPos} (< 0, != MIN_VALUE) when an
+     * escape is encountered, or {@link Integer#MIN_VALUE} on EOF.
+     */
+    private static int scanCleanString(byte[] d, int start, int end) {
+        int p = start;
+        while (p + 8 <= end) {
+            long word = SwarUtil.loadLong(d, p);
+            long hit = SwarUtil.applyPattern(word, SwarUtil.QUOTE_PATTERN)
+                     | SwarUtil.applyPattern(word, SwarUtil.BACKSLASH_PATTERN);
+            if (hit != 0) {
+                p += SwarUtil.getIndex(hit);
+                return d[p] == '"' ? p : ~p;
+            }
+            p += 8;
+        }
+        while (p < end) {
+            byte b = d[p];
+            if (b == '"') return p;
+            if (b == '\\') return ~p;
+            p++;
+        }
+        return Integer.MIN_VALUE;
+    }
+
+    private static int scanNumberLenient(byte[] d, int p, int end) {
+        while (p < end) {
+            byte c = d[p];
+            if (c == ',' || c == '}' || c == ']' || c <= ' ') break;
+            p++;
+        }
+        return p;
+    }
+
+    private static int hexVal(int b) {
+        if (b >= '0' && b <= '9') return b - '0';
+        if (b >= 'a' && b <= 'f') return b - 'a' + 10;
+        if (b >= 'A' && b <= 'F') return b - 'A' + 10;
+        return -1;
+    }
+
+    /** Fast 64-bit word hash over a raw UTF-8 slice (zero allocation). */
+    private static int hashBytes(byte[] d, int start, int len) {
+        long h;
+        if (len >= 8) {
+            long w0 = SwarUtil.loadLong(d, start);
+            long wLast = SwarUtil.loadLong(d, start + len - 8);
+            long w1 = len > 16 ? SwarUtil.loadLong(d, start + 8) : 0L;
+            h = w0 ^ Long.rotateLeft(wLast, 17) ^ Long.rotateLeft(w1, 33) ^ ((long) len * 0x9E3779B97F4A7C15L);
+        } else {
+            long w = 0L;
+            for (int i = 0; i < len; i++) {
+                w |= (d[start + i] & 0xFFL) << (i << 3);
+            }
+            h = w ^ ((long) len * 0x9E3779B97F4A7C15L);
+        }
+        h ^= h >>> 33;
+        h *= 0xFF51AFD7ED558CCDL;
+        h ^= h >>> 33;
+        h *= 0xC4CEB9FE1A85EC53L;
+        return (int) (h ^ (h >>> 33));
+    }
+
+    private static final class Builder {
+        final byte[] d;
+        final int baseOffset;
+        final int sourceLength;
+        final int end;
+        final boolean strict;
+        final int maxDepth;
+        final ParseOptions.BomPolicy bomPolicy;
+        final ParseOptions.DuplicatePolicy dupPolicy;
+        final boolean trackDup;
+        final boolean loneReplace;
+
+        int base; // positioned-error baseline (after BOM if stripped)
+        int p;
+        long[] tape;
+        int ti;
+
+        // Per-depth reusable scratch for strict duplicate tracking (lazy: null when !trackDup)
+        int[][] linearKeyScratch;
+        long[][] dupTableScratch;
+        // Single-slot longest-wins validated unique key shape (mirrors #194):
+        // holds tape indices of a previously validated duplicate-free object's keys.
+        int[] prevExemptKeys;
+        int prevExemptCount;
+
+        Builder(byte[] d, int offset, int length, boolean strict, int maxDepth,
+                ParseOptions.BomPolicy bomPolicy, ParseOptions.DuplicatePolicy dupPolicy,
+                boolean loneReplace) {
+            this.d = d;
+            this.baseOffset = offset;
+            this.sourceLength = length;
+            this.p = offset;
+            this.base = offset;
+            this.end = offset + length;
+            this.strict = strict;
+            this.maxDepth = maxDepth;
+            this.bomPolicy = bomPolicy;
+            this.dupPolicy = dupPolicy;
+            this.trackDup = strict && dupPolicy != ParseOptions.DuplicatePolicy.TRUST_UNIQUE;
+            this.loneReplace = loneReplace;
+            this.tape = new long[Math.max(16, length >>> 4)];
+            this.ti = 0;
+        }
+
+        private long[] grow(long[] t, int curP) {
+            int consumed = Math.max(1, curP - baseOffset);
+            int remaining = end - curP;
+            int est = remaining > 0
+                    ? (int) Math.min(Integer.MAX_VALUE - 8,
+                        (long) t.length + ((long) t.length * remaining) / consumed + (t.length >>> 3) + 16)
+                    : t.length + (t.length >>> 2) + 16;
+            int newCap = Math.max(t.length + (t.length >>> 1) + 16, est);
+            long[] n = Arrays.copyOf(t, newCap);
+            this.tape = n;
+            return n;
+        }
+
+        private IllegalArgumentException strictError(String msg, int pos) {
+            StringBuilder sb = new StringBuilder(msg);
+            JqValues.appendPosition(sb, d, base, Math.min(pos, end));
+            return new IllegalArgumentException(sb.toString());
+        }
+
+        private int emitRange(long[] t, int curTi, int tag, int start, int len, int curP) {
+            if ((len & ~MASK_29) == 0) {
+                t[curTi] = packRange(tag, start, len);
+                return curTi + 1;
+            }
+            if (curTi + 2 > t.length) t = grow(t, curP);
+            t[curTi] = packContainer(TAG_LONG_RANGE, tag, curTi + 2);
+            t[curTi + 1] = ((long) start << 32) | (len & MASK_32);
+            return curTi + 2;
+        }
+
+        JqDocument parse() {
+            final byte[] d = this.d;
+            final int end = this.end;
+            int p = skipWs(d, this.p, end);
+            if (p >= end) {
+                tape[ti++] = (long) TAG_NULL << 60;
+                return new JqDocument(d, baseOffset, sourceLength, tape, ti, loneReplace, strict);
+            }
+            if (end - p >= 3 && (d[p] & 0xFF) == 0xEF
+                    && (d[p + 1] & 0xFF) == 0xBB && (d[p + 2] & 0xFF) == 0xBF) {
+                if (strict && bomPolicy == ParseOptions.BomPolicy.REJECT) {
+                    StringBuilder sb = new StringBuilder("Byte-order mark (BOM) rejected");
+                    JqValues.appendPosition(sb, d, baseOffset, p);
+                    throw new IllegalArgumentException(sb.toString());
+                }
+                p = skipWs(d, p + 3, end);
+                if (p >= end) {
+                    tape[ti++] = (long) TAG_NULL << 60;
+                    return new JqDocument(d, baseOffset, sourceLength, tape, ti, loneReplace, strict);
+                }
+            }
+            this.p = p;
+            this.base = p;
+            parseValue(0);
+            if (strict) {
+                int tail = skipWs(d, this.p, end);
+                if (tail < end) {
+                    String input = new String(d, baseOffset, sourceLength, StandardCharsets.UTF_8).trim();
+                    throw new IllegalArgumentException(
+                            "Invalid numeric literal at EOF at line 1, column " + input.length()
+                                    + " (while parsing '" + input + "')");
+                }
+            }
+            return new JqDocument(d, baseOffset, sourceLength, tape, ti, loneReplace, strict);
+        }
+
+        private void parseValue(int depth) {
+            final byte[] d = this.d;
+            final int end = this.end;
+            int p = this.p;
+            if (p < end && d[p] <= ' ') p = skipWs(d, p, end);
+            if (p >= end) {
+                if (strict) throw strictError("Unexpected end of input", p);
+                if (ti >= tape.length) grow(tape, p);
+                tape[ti++] = (long) TAG_NULL << 60;
+                this.p = p;
+                return;
+            }
+            byte b = d[p];
+            if (b == '{') { this.p = p; parseObject(depth + 1); return; }
+            if (b == '[') { this.p = p; parseArray(depth + 1); return; }
+            long[] tape = this.tape;
+            int ti = this.ti;
+            if (ti + 2 > tape.length) tape = grow(tape, p);
+            if (b == '"') {
+                int start = p + 1;
+                int close = scanCleanString(d, start, end);
+                if (close >= 0) {
+                    ti = emitRange(tape, ti, TAG_STRING_CLEAN, start, close - start, p);
+                    tape = this.tape;
+                    p = close + 1;
+                } else if (close != Integer.MIN_VALUE) {
+                    int escClose = scanEscapedString(d, ~close, end, false);
+                    ti = emitRange(tape, ti, TAG_STRING_ESC, start, escClose - start, p);
+                    tape = this.tape;
+                    p = escClose + 1;
+                } else {
+                    throw new IllegalArgumentException("Unterminated string");
+                }
+            } else if (b == 't') {
+                p = expectTrue(p);
+                tape[ti++] = (long) TAG_TRUE << 60;
+            } else if (b == 'f') {
+                p = expectFalse(p);
+                tape[ti++] = (long) TAG_FALSE << 60;
+            } else if (b == 'n') {
+                if (!strict && p + 2 < end && d[p + 1] == 'a' && d[p + 2] == 'n') {
+                    ti = emitRange(tape, ti, TAG_NUMBER, p, 3, p);
+                    tape = this.tape;
+                    p += 3;
+                } else {
+                    p = expectNull(p);
+                    tape[ti++] = (long) TAG_NULL << 60;
+                }
+            } else if (b == '\'' && !strict) {
+                throw JqValues.singleQuoteError();
+            } else {
+                int numEnd = scanNumber(p);
+                ti = emitRange(tape, ti, TAG_NUMBER, p, numEnd - p, p);
+                tape = this.tape;
+                p = numEnd;
+            }
+            this.p = p;
+            this.ti = ti;
+        }
+
+        private void parseObject(int depth) {
+            if (depth > maxDepth) throw new IllegalArgumentException("Exceeds depth limit for parsing");
+            final byte[] d = this.d;
+            final int end = this.end;
+            final boolean strict = this.strict;
+            final boolean trackDup = this.trackDup;
+            long[] tape = this.tape;
+            int ti = this.ti;
+            if (ti >= tape.length) tape = grow(tape, this.p);
+            int headerIdx = ti++;
+            int p = this.p + 1; // skip '{'
+            if (p < end && d[p] <= ' ') p = skipWs(d, p, end);
+            if (p < end && d[p] == '}') {
+                tape[headerIdx] = packContainer(TAG_OBJECT, 0, ti);
+                this.p = p + 1;
+                this.ti = ti;
+                return;
+            }
+            int count = 0;
+            int[] linearKeys = null;
+            long[] dupSlots = null;
+            int dupSize = 0;
+            boolean exempt = false;
+            boolean hadDup = false;
+            if (trackDup) {
+                linearKeys = checkoutLinearKeys(depth);
+            }
+            while (true) {
+                if (p < end && d[p] <= ' ') p = skipWs(d, p, end);
+                if (p >= end || d[p] != '"') {
+                    throw new IllegalArgumentException("Expected '\"' for object key");
+                }
+                if (ti + 4 > tape.length) tape = grow(tape, p);
+                int keyByteStart = p;
+                int keyTapeIdx = ti;
+                int kStart = p + 1;
+                int kClose = scanCleanString(d, kStart, end);
+                if (kClose >= 0) {
+                    ti = emitRange(tape, ti, TAG_STRING_CLEAN, kStart, kClose - kStart, p);
+                    tape = this.tape;
+                    p = kClose + 1;
+                } else if (kClose != Integer.MIN_VALUE) {
+                    int escClose = scanEscapedString(d, ~kClose, end, true);
+                    ti = emitRange(tape, ti, TAG_STRING_ESC, kStart, escClose - kStart, p);
+                    tape = this.tape;
+                    p = escClose + 1;
+                } else {
+                    throw new IllegalArgumentException("Unterminated string");
+                }
+
+                // Duplicate detection (strict REJECT / KEEP_LAST only)
+                int dupOrigKeyIdx = -1;
+                if (trackDup) {
+                    // Adopt previous validated unique shape once 2 keys match
+                    if (count == 2 && !hadDup && prevExemptCount > 2
+                            && keysEqual(tape, prevExemptKeys[0], linearKeys[0])
+                            && keysEqual(tape, prevExemptKeys[1], linearKeys[1])) {
+                        exempt = true;
+                    }
+                    if (exempt) {
+                        if (count < prevExemptCount
+                                && keysEqual(tape, prevExemptKeys[count], keyTapeIdx)) {
+                            // Prefix still matches the proven-unique shape: skip tracking
+                        } else {
+                            // Diverged: recover THIS object's prior keys from the tape
+                            exempt = false;
+                            if (count <= DUP_LINEAR_MAX) {
+                                fillOwnKeysFromTape(tape, headerIdx, keyTapeIdx, linearKeys, count);
+                            } else {
+                                dupSlots = promoteFromTape(depth, tape, headerIdx, keyTapeIdx, count);
+                                dupSize = count;
+                            }
+                        }
+                    }
+                    if (!exempt) {
+                        if (dupSlots != null) {
+                            int hash = hashKeyAt(tape, keyTapeIdx);
+                            int mask = dupSlots.length - 1;
+                            int slot = hash & mask;
+                            while (true) {
+                                long entry = dupSlots[slot];
+                                if (entry == 0) {
+                                    dupSlots[slot] = ((long) hash << 32) | (keyTapeIdx + 1);
+                                    if (++dupSize * 4 >= dupSlots.length * 3) {
+                                        dupSlots = growDupSlots(dupSlots, tape);
+                                    }
+                                    break;
+                                }
+                                int existingKeyIdx = (int) entry - 1;
+                                if ((int) (entry >>> 32) == hash
+                                        && keysEqual(tape, existingKeyIdx, keyTapeIdx)) {
+                                    dupOrigKeyIdx = existingKeyIdx;
+                                    break;
+                                }
+                                slot = (slot + 1) & mask;
+                            }
+                        } else {
+                            for (int i = 0; i < count; i++) {
+                                if (keysEqual(tape, linearKeys[i], keyTapeIdx)) {
+                                    dupOrigKeyIdx = linearKeys[i];
+                                    break;
+                                }
+                            }
+                            if (dupOrigKeyIdx < 0) {
+                                if (count < DUP_LINEAR_MAX) {
+                                    linearKeys[count] = keyTapeIdx;
+                                } else {
+                                    dupSlots = promoteDupTable(depth, linearKeys, count, keyTapeIdx, tape);
+                                    dupSize = count + 1;
+                                }
+                            }
+                        }
+                    }
+                    if (dupOrigKeyIdx >= 0) {
+                        hadDup = true;
+                        if (dupPolicy == ParseOptions.DuplicatePolicy.REJECT) {
+                            throw duplicateKeyError(tape, keyTapeIdx, keyByteStart);
+                        }
+                    }
+                }
+
+                if (p < end && d[p] <= ' ') p = skipWs(d, p, end);
+                if (strict && (p >= end || d[p] != ':')) {
+                    throw strictError("Expected ':' in object", p);
+                }
+                p++; // skip ':'
+                if (p < end && d[p] <= ' ') p = skipWs(d, p, end);
+                if (p >= end) {
+                    if (strict) throw strictError("Unexpected end of input", p);
+                    tape[ti++] = (long) TAG_NULL << 60;
+                    if (dupOrigKeyIdx >= 0) {
+                        patchKeepLast(tape, dupOrigKeyIdx, keyTapeIdx, ti - 1, ti);
+                    } else {
+                        count++;
+                    }
+                    break;
+                }
+
+                int valTapeIdx = ti;
+                byte vb = d[p];
+                if (vb == '"') {
+                    int vStart = p + 1;
+                    int vClose = scanCleanString(d, vStart, end);
+                    if (vClose >= 0) {
+                        ti = emitRange(tape, ti, TAG_STRING_CLEAN, vStart, vClose - vStart, p);
+                        tape = this.tape;
+                        p = vClose + 1;
+                    } else if (vClose != Integer.MIN_VALUE) {
+                        int escClose = scanEscapedString(d, ~vClose, end, false);
+                        ti = emitRange(tape, ti, TAG_STRING_ESC, vStart, escClose - vStart, p);
+                        tape = this.tape;
+                        p = escClose + 1;
+                    } else {
+                        throw new IllegalArgumentException("Unterminated string");
+                    }
+                } else if ((vb >= '0' && vb <= '9') || vb == '-') {
+                    int numEnd = scanNumber(p);
+                    ti = emitRange(tape, ti, TAG_NUMBER, p, numEnd - p, p);
+                    tape = this.tape;
+                    p = numEnd;
+                } else if (vb == '{') {
+                    this.p = p; this.ti = ti;
+                    parseObject(depth + 1);
+                    p = this.p; ti = this.ti; tape = this.tape;
+                } else if (vb == '[') {
+                    this.p = p; this.ti = ti;
+                    parseArray(depth + 1);
+                    p = this.p; ti = this.ti; tape = this.tape;
+                } else if (vb == 't') {
+                    p = expectTrue(p);
+                    tape[ti++] = (long) TAG_TRUE << 60;
+                } else if (vb == 'f') {
+                    p = expectFalse(p);
+                    tape[ti++] = (long) TAG_FALSE << 60;
+                } else if (vb == 'n') {
+                    if (!strict && p + 2 < end && d[p + 1] == 'a' && d[p + 2] == 'n') {
+                        ti = emitRange(tape, ti, TAG_NUMBER, p, 3, p);
+                        tape = this.tape;
+                        p += 3;
+                    } else {
+                        p = expectNull(p);
+                        tape[ti++] = (long) TAG_NULL << 60;
+                    }
+                } else if (vb == '\'' && !strict) {
+                    throw JqValues.singleQuoteError();
+                } else {
+                    int numEnd = scanNumber(p);
+                    ti = emitRange(tape, ti, TAG_NUMBER, p, numEnd - p, p);
+                    tape = this.tape;
+                    p = numEnd;
+                }
+
+                if (dupOrigKeyIdx >= 0) {
+                    patchKeepLast(tape, dupOrigKeyIdx, keyTapeIdx, valTapeIdx, ti);
+                } else {
+                    count++;
+                }
+
+                if (p < end && d[p] <= ' ') p = skipWs(d, p, end);
+                if (p >= end) {
+                    if (strict) throw strictError("Unterminated object", p);
+                    break;
+                }
+                byte sep = d[p];
+                if (sep == '}') {
+                    p++;
+                    break;
+                }
+                if (sep != ',') {
+                    if (strict) throw strictError("Expected ',' or '}' in object", p);
+                    break;
+                }
+                p++; // skip ','
+            }
+            if (dupSlots != null) retainDupTable(depth, dupSlots, count);
+            tape[headerIdx] = packContainer(TAG_OBJECT, count, ti);
+            if (trackDup && !hadDup && !exempt && count > 2 && count >= prevExemptCount) {
+                rememberExemptShape(tape, headerIdx, ti, count);
+            }
+            this.p = p;
+            this.ti = ti;
+        }
+
+        private void parseArray(int depth) {
+            if (depth > maxDepth) throw new IllegalArgumentException("Exceeds depth limit for parsing");
+            final byte[] d = this.d;
+            final int end = this.end;
+            final boolean strict = this.strict;
+            long[] tape = this.tape;
+            int ti = this.ti;
+            if (ti >= tape.length) tape = grow(tape, this.p);
+            int headerIdx = ti++;
+            int p = this.p + 1; // skip '['
+            if (p < end && d[p] <= ' ') p = skipWs(d, p, end);
+            if (p < end && d[p] == ']') {
+                tape[headerIdx] = packContainer(TAG_ARRAY, 0, ti);
+                this.p = p + 1;
+                this.ti = ti;
+                return;
+            }
+            if (p >= end) {
+                if (strict) throw strictError("Unterminated array", p);
+                tape[headerIdx] = packContainer(TAG_ARRAY, 0, ti);
+                this.p = p;
+                this.ti = ti;
+                return;
+            }
+            int count = 0;
+            while (true) {
+                if (p < end && d[p] <= ' ') p = skipWs(d, p, end);
+                if (p >= end) {
+                    if (strict) throw strictError("Unexpected end of input", p);
+                    if (ti >= tape.length) tape = grow(tape, p);
+                    tape[ti++] = (long) TAG_NULL << 60;
+                    count++;
+                    break;
+                }
+                byte vb = d[p];
+                if (vb == '{') {
+                    this.p = p; this.ti = ti;
+                    parseObject(depth + 1);
+                    p = this.p; ti = this.ti; tape = this.tape;
+                } else if (vb == '[') {
+                    this.p = p; this.ti = ti;
+                    parseArray(depth + 1);
+                    p = this.p; ti = this.ti; tape = this.tape;
+                } else {
+                    if (ti + 2 > tape.length) tape = grow(tape, p);
+                    if (vb == '"') {
+                        int vStart = p + 1;
+                        int vClose = scanCleanString(d, vStart, end);
+                        if (vClose >= 0) {
+                            ti = emitRange(tape, ti, TAG_STRING_CLEAN, vStart, vClose - vStart, p);
+                            tape = this.tape;
+                            p = vClose + 1;
+                        } else if (vClose != Integer.MIN_VALUE) {
+                            int escClose = scanEscapedString(d, ~vClose, end, false);
+                            ti = emitRange(tape, ti, TAG_STRING_ESC, vStart, escClose - vStart, p);
+                            tape = this.tape;
+                            p = escClose + 1;
+                        } else {
+                            throw new IllegalArgumentException("Unterminated string");
+                        }
+                    } else if ((vb >= '0' && vb <= '9') || vb == '-') {
+                        int numEnd = scanNumber(p);
+                        ti = emitRange(tape, ti, TAG_NUMBER, p, numEnd - p, p);
+                        tape = this.tape;
+                        p = numEnd;
+                    } else if (vb == 't') {
+                        p = expectTrue(p);
+                        tape[ti++] = (long) TAG_TRUE << 60;
+                    } else if (vb == 'f') {
+                        p = expectFalse(p);
+                        tape[ti++] = (long) TAG_FALSE << 60;
+                    } else if (vb == 'n') {
+                        if (!strict && p + 2 < end && d[p + 1] == 'a' && d[p + 2] == 'n') {
+                            ti = emitRange(tape, ti, TAG_NUMBER, p, 3, p);
+                            tape = this.tape;
+                            p += 3;
+                        } else {
+                            p = expectNull(p);
+                            tape[ti++] = (long) TAG_NULL << 60;
+                        }
+                    } else if (vb == '\'' && !strict) {
+                        throw JqValues.singleQuoteError();
+                    } else {
+                        int numEnd = scanNumber(p);
+                        ti = emitRange(tape, ti, TAG_NUMBER, p, numEnd - p, p);
+                        tape = this.tape;
+                        p = numEnd;
+                    }
+                }
+                count++;
+                if (p < end && d[p] <= ' ') p = skipWs(d, p, end);
+                if (p >= end) {
+                    if (strict) throw strictError("Unterminated array", p);
+                    break;
+                }
+                byte sep = d[p];
+                if (sep == ']') {
+                    p++;
+                    break;
+                }
+                if (sep != ',') {
+                    if (strict) throw strictError("Expected ',' or ']' in array", p);
+                    break;
+                }
+                p++; // skip ','
+                if (strict) {
+                    if (p < end && d[p] <= ' ') p = skipWs(d, p, end);
+                    if (p >= end || d[p] == ']') throw strictError("Unexpected end of input", p);
+                }
+            }
+            tape[headerIdx] = packContainer(TAG_ARRAY, count, ti);
+            this.p = p;
+            this.ti = ti;
+        }
+
+        // ------------------------------------------------------------------
+        // Escapes, literals, numbers
+        // ------------------------------------------------------------------
+
+        private int scanEscapedString(byte[] d, int p, int end, boolean forKey) {
+            while (p < end) {
+                byte b = d[p];
+                if (b == '"') return p;
+                if (b == '\\') {
+                    p++;
+                    if (p >= end) {
+                        if (strict) throw strictError("Unterminated escape sequence", p);
+                        throw new IllegalArgumentException("Unterminated string");
+                    }
+                    if (strict) {
+                        p = validateEscape(p, forKey);
+                        continue;
+                    }
+                    if (d[p] == 'u') p += 4;
+                }
+                p++;
+            }
+            throw new IllegalArgumentException("Unterminated string");
+        }
+
+        private int validateEscape(int p, boolean forKey) {
+            int e = d[p] & 0xFF;
+            switch (e) {
+                case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
+                    return p + 1;
+                case 'u': {
+                    if (p + 5 > end) throw strictError("Incomplete unicode escape", p);
+                    int unit = 0;
+                    for (int i = 1; i <= 4; i++) {
+                        int h = hexVal(d[p + i] & 0xFF);
+                        if (h < 0) throw strictError("Invalid hex digit in unicode escape", p + i);
+                        unit = (unit << 4) | h;
+                    }
+                    if (unit >= 0xD800 && unit <= 0xDBFF) {
+                        if (p + 6 < end && d[p + 5] == '\\' && d[p + 6] == 'u') {
+                            if (p + 11 > end) throw strictError("Incomplete unicode escape", p + 6);
+                            int low = 0;
+                            for (int i = 7; i <= 10; i++) {
+                                int h = hexVal(d[p + i] & 0xFF);
+                                if (h < 0) throw strictError("Invalid hex digit in unicode escape", p + i);
+                                low = (low << 4) | h;
+                            }
+                            if (low >= 0xDC00 && low <= 0xDFFF) {
+                                return p + 11;
+                            }
+                            if (!loneReplace || forKey) throw strictError("Unpaired surrogate escape", p);
+                            return p + 5;
+                        }
+                        if (!loneReplace || forKey) throw strictError("Unpaired surrogate escape", p);
+                        return p + 5;
+                    }
+                    if (unit >= 0xDC00 && unit <= 0xDFFF) {
+                        if (!loneReplace || forKey) throw strictError("Unpaired surrogate escape", p);
+                    }
+                    return p + 5;
+                }
+                default:
+                    throw strictError("Invalid escape '\\" + (char) e + "'", p);
+            }
+        }
+
+        private int expectTrue(int p) {
+            if (strict && (p + 4 > end || d[p + 1] != 'r' || d[p + 2] != 'u' || d[p + 3] != 'e')) {
+                throw strictError("Invalid literal, expected 'true'", p);
+            }
+            return p + 4;
+        }
+
+        private int expectFalse(int p) {
+            if (strict && (p + 5 > end || d[p + 1] != 'a' || d[p + 2] != 'l'
+                    || d[p + 3] != 's' || d[p + 4] != 'e')) {
+                throw strictError("Invalid literal, expected 'false'", p);
+            }
+            return p + 5;
+        }
+
+        private int expectNull(int p) {
+            if (strict && (p + 4 > end || d[p + 1] != 'u' || d[p + 2] != 'l' || d[p + 3] != 'l')) {
+                throw strictError("Invalid literal, expected 'null'", p);
+            }
+            return p + 4;
+        }
+
+        private int scanNumber(int p) {
+            if (!strict) {
+                byte b = d[p];
+                if (b == 'N') return Math.min(p + 3, end);
+                if (b == 'I') return Math.min(p + 8, end);
+                if (b == '-' && p + 1 < end) {
+                    if (d[p + 1] == 'I') return Math.min(p + 9, end);
+                    if (d[p + 1] == 'N') return Math.min(p + 4, end);
+                }
+                return scanNumberLenient(d, p, end);
+            }
+            byte b = d[p];
+            if (b == 'N') throw strictError("NaN is not valid JSON", p);
+            if (b == 'I') throw strictError("Infinity is not valid JSON", p);
+            if (b == '-') {
+                p++;
+                if (p >= end) throw strictError("Invalid number", p);
+                if (d[p] == 'I') throw strictError("Infinity is not valid JSON", p);
+                if (d[p] == 'N') throw strictError("NaN is not valid JSON", p);
+            }
+            byte first = d[p];
+            if (first == '0') {
+                p++;
+                if (p < end && d[p] >= '0' && d[p] <= '9') {
+                    throw strictError("Invalid number", p);
+                }
+            } else if (first >= '1' && first <= '9') {
+                p++;
+                while (p < end && d[p] >= '0' && d[p] <= '9') p++;
+            } else {
+                throw strictError("Invalid number", p);
+            }
+            if (p < end && d[p] == '.') {
+                p++;
+                int fracStart = p;
+                while (p < end && d[p] >= '0' && d[p] <= '9') p++;
+                if (p == fracStart) throw strictError("Invalid number", p);
+            }
+            if (p < end && (d[p] == 'e' || d[p] == 'E')) {
+                p++;
+                if (p < end && (d[p] == '+' || d[p] == '-')) p++;
+                int expStart = p;
+                while (p < end && d[p] >= '0' && d[p] <= '9') p++;
+                if (p == expStart) throw strictError("Invalid number", p);
+            }
+            return p;
+        }
+
+        // ------------------------------------------------------------------
+        // Strict duplicate key helpers (zero String alloc for clean keys)
+        // ------------------------------------------------------------------
+
+        private int[] checkoutLinearKeys(int depth) {
+            if (depth >= 32) return new int[DUP_LINEAR_MAX];
+            if (linearKeyScratch == null) linearKeyScratch = new int[32][];
+            int[] arr = linearKeyScratch[depth];
+            if (arr == null) {
+                arr = new int[DUP_LINEAR_MAX];
+                linearKeyScratch[depth] = arr;
+            }
+            return arr;
+        }
+
+        private long[] promoteDupTable(int depth, int[] linearKeys, int count,
+                                       int newKeyIdx, long[] tape) {
+            long[] slots = null;
+            if (depth < 32 && dupTableScratch != null && dupTableScratch[depth] != null) {
+                slots = dupTableScratch[depth];
+                dupTableScratch[depth] = null;
+                Arrays.fill(slots, 0L);
+            }
+            if (slots == null) slots = new long[128];
+            int mask = slots.length - 1;
+            for (int i = 0; i < count; i++) {
+                int kIdx = linearKeys[i];
+                int h = hashKeyAt(tape, kIdx);
+                int s = h & mask;
+                while (slots[s] != 0) s = (s + 1) & mask;
+                slots[s] = ((long) h << 32) | (kIdx + 1);
+            }
+            int h = hashKeyAt(tape, newKeyIdx);
+            int s = h & mask;
+            while (slots[s] != 0) s = (s + 1) & mask;
+            slots[s] = ((long) h << 32) | (newKeyIdx + 1);
+            return slots;
+        }
+
+        private long[] growDupSlots(long[] old, long[] tape) {
+            long[] grown = new long[old.length * 2];
+            int mask = grown.length - 1;
+            for (long entry : old) {
+                if (entry == 0) continue;
+                int h = (int) (entry >>> 32);
+                int s = h & mask;
+                while (grown[s] != 0) s = (s + 1) & mask;
+                grown[s] = entry;
+            }
+            return grown;
+        }
+
+        private void retainDupTable(int depth, long[] slots, int count) {
+            if (depth >= 32 || slots.length > 4096 || slots.length > Math.max(128, count * 4)) {
+                return;
+            }
+            if (dupTableScratch == null) dupTableScratch = new long[32][];
+            dupTableScratch[depth] = slots;
+        }
+
+        /** Record the tape indices of a completed duplicate-free object's keys. */
+        private void rememberExemptShape(long[] tape, int headerIdx, int endIdx, int count) {
+            int[] arr = prevExemptKeys;
+            if (arr == null || arr.length < count) {
+                arr = new int[count];
+                prevExemptKeys = arr;
+            }
+            int out = 0;
+            int i = headerIdx + 1;
+            while (i < endIdx && out < count) {
+                arr[out++] = i;
+                int valIdx = skip(tape, i);
+                i = skip(tape, valIdx);
+            }
+            prevExemptCount = out;
+        }
+
+        /** Recover this object's prior key tape indices into {@code linearKeys} on divergence. */
+        private static void fillOwnKeysFromTape(long[] tape, int headerIdx, int stopBeforeKeyIdx,
+                                                int[] linearKeys, int count) {
+            int out = 0;
+            int i = headerIdx + 1;
+            while (i < stopBeforeKeyIdx && out < count) {
+                linearKeys[out++] = i;
+                int valIdx = skip(tape, i);
+                i = skip(tape, valIdx);
+            }
+        }
+
+        /** Bulk-build a duplicate hash table from this object's own prior keys on late divergence. */
+        private long[] promoteFromTape(int depth, long[] tape, int headerIdx,
+                                       int stopBeforeKeyIdx, int count) {
+            int cap = 128;
+            while (cap * 3 <= count * 4) cap <<= 1;
+            long[] slots = null;
+            if (depth < 32 && dupTableScratch != null && dupTableScratch[depth] != null
+                    && dupTableScratch[depth].length >= cap) {
+                slots = dupTableScratch[depth];
+                dupTableScratch[depth] = null;
+                Arrays.fill(slots, 0L);
+            }
+            if (slots == null) slots = new long[cap];
+            int mask = slots.length - 1;
+            int i = headerIdx + 1;
+            while (i < stopBeforeKeyIdx) {
+                int h = hashKeyAt(tape, i);
+                int s = h & mask;
+                while (slots[s] != 0) s = (s + 1) & mask;
+                slots[s] = ((long) h << 32) | (i + 1);
+                int valIdx = skip(tape, i);
+                i = skip(tape, valIdx);
+            }
+            return slots;
+        }
+
+        private int hashKeyAt(long[] tape, int keyIdx) {
+            int tag = effectiveTag(tape, keyIdx);
+            int start = rangeStart(tape, keyIdx);
+            int len = rangeLen(tape, keyIdx);
+            if (tag == TAG_STRING_CLEAN) {
+                return hashBytes(d, start, len);
+            }
+            byte[] decoded = decodeKeyBytes(start, len);
+            return hashBytes(decoded, 0, decoded.length);
+        }
+
+        private boolean keysEqual(long[] tape, int idx1, int idx2) {
+            int t1 = effectiveTag(tape, idx1);
+            int t2 = effectiveTag(tape, idx2);
+            int s1 = rangeStart(tape, idx1), l1 = rangeLen(tape, idx1);
+            int s2 = rangeStart(tape, idx2), l2 = rangeLen(tape, idx2);
+            if (t1 == TAG_STRING_CLEAN && t2 == TAG_STRING_CLEAN) {
+                return l1 == l2 && Arrays.equals(d, s1, s1 + l1, d, s2, s2 + l2);
+            }
+            byte[] b1 = t1 == TAG_STRING_CLEAN ? Arrays.copyOfRange(d, s1, s1 + l1) : decodeKeyBytes(s1, l1);
+            byte[] b2 = t2 == TAG_STRING_CLEAN ? Arrays.copyOfRange(d, s2, s2 + l2) : decodeKeyBytes(s2, l2);
+            return Arrays.equals(b1, b2);
+        }
+
+        private byte[] decodeKeyBytes(int start, int len) {
+            String raw = new String(d, start, len, StandardCharsets.UTF_8);
+            return JqString.unescapeJson(raw, 0, raw.length()).getBytes(StandardCharsets.UTF_8);
+        }
+
+        private IllegalArgumentException duplicateKeyError(long[] tape, int keyIdx, int keyByteStart) {
+            int tag = effectiveTag(tape, keyIdx);
+            int start = rangeStart(tape, keyIdx);
+            int len = rangeLen(tape, keyIdx);
+            String key = new String(d, start, len, StandardCharsets.UTF_8);
+            if (tag == TAG_STRING_ESC) {
+                key = JqString.unescapeJson(key, 0, key.length());
+            }
+            StringBuilder sb = new StringBuilder("Duplicate key \"");
+            sb.append(key.replace("\\", "\\\\").replace("\"", "\\\""));
+            sb.append('"');
+            JqValues.appendPosition(sb, d, base, Math.min(keyByteStart, end));
+            return new IllegalArgumentException(sb.toString());
+        }
+
+        /**
+         * Patch a duplicate entry under {@code DuplicatePolicy.KEEP_LAST}:
+         * redirect the first-seen key's value slot to {@code newValIdx}
+         * (preserving its original skip target so iteration advances past the
+         * superseded subtree) and mark the duplicate key slot as
+         * {@code TAG_SKIP} jumping past {@code newValEnd}.
+         */
+        private static void patchKeepLast(long[] tape, int origKeyIdx, int dupKeyIdx,
+                                          int newValIdx, int newValEnd) {
+            int origValIdx = skip(tape, origKeyIdx);
+            int origSkip = skip(tape, origValIdx);
+            tape[origValIdx] = packContainer(TAG_REDIRECT, newValIdx, origSkip);
+            tape[dupKeyIdx] = packContainer(TAG_SKIP, 0, newValEnd);
+        }
+    }
+}

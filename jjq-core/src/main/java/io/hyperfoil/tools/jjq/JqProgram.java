@@ -244,6 +244,57 @@ public final class JqProgram {
     }
 
     /**
+     * Execute this program directly against a tape-backed {@link JqDocument}.
+     *
+     * <p>For all compiled {@code BytePathPlan} shapes (field/index chains,
+     * array field collection, object projections, filtered {@code select}
+     * collections, {@code length}, {@code keys}, {@code type}, and {@code has}),
+     * executes directly on the primitive {@code long[]} tape with O(1)
+     * subtree skips and materializes only matched values. Unsupported shapes
+     * or escaped wire keys fall back transparently to
+     * {@code apply(doc.toJqValue())}, guaranteeing identical results and
+     * exceptions.</p>
+     *
+     * @param doc the parsed tape document
+     * @return the first result (or {@link JqNull#NULL} if no output)
+     */
+    public JqValue apply(JqDocument doc) {
+        java.util.Objects.requireNonNull(doc, "doc");
+        if (shape == ProgramShape.IDENTITY) {
+            return doc.toJqValue();
+        }
+        BytePathPlan plan = this.bytePathPlan;
+        if (plan != null) {
+            JqValue extracted = plan.execute(doc);
+            if (extracted != null) {
+                return extracted;
+            }
+        }
+        return apply(doc.toJqValue());
+    }
+
+    /**
+     * Execute this program against a {@link JqDocument} and return all outputs.
+     *
+     * @param doc the parsed tape document
+     * @return list of output values
+     */
+    public List<JqValue> applyAll(JqDocument doc) {
+        java.util.Objects.requireNonNull(doc, "doc");
+        if (shape == ProgramShape.IDENTITY) {
+            return List.of(doc.toJqValue());
+        }
+        BytePathPlan plan = this.bytePathPlan;
+        if (plan != null) {
+            JqValue extracted = plan.execute(doc);
+            if (extracted != null) {
+                return List.of(extracted);
+            }
+        }
+        return applyAll(doc.toJqValue());
+    }
+
+    /**
      * Execute and return all results as a list.
      * Use this when the program may produce multiple outputs (e.g. {@code .[]}).
      * For IDENTITY and FIELD_ACCESS shapes, bypasses the VM entirely.

@@ -1,6 +1,7 @@
 package io.hyperfoil.tools.jjq;
 
 import io.hyperfoil.tools.jjq.ast.JqExpr;
+import io.hyperfoil.tools.jjq.value.JqDocument;
 import io.hyperfoil.tools.jjq.value.JqNumber;
 import io.hyperfoil.tools.jjq.value.JqString;
 import io.hyperfoil.tools.jjq.value.JqValue;
@@ -128,6 +129,27 @@ final class BytePathPlan {
             case HAS -> JqValues.hasFromBytes(bytes, offset, length, fields, indices,
                     tailFields[0], tailIndices[0]);
             case COLLECT_SELECT -> JqValues.extractCollectSelect(bytes, offset, length,
+                    fields, indices, predFields, predIndices, predOp, predConst, predStringBytes,
+                    tailFields, tailIndices, outKeys, srcFields);
+        };
+    }
+
+    /** Execute this plan directly over a {@link JqDocument} tape, or return {@code null} to fall back. */
+    JqValue execute(JqDocument doc) {
+        return switch (kind) {
+            case CHAIN -> JqValues.extractPath(doc, fields, indices);
+            case COLLECT_FIELD -> JqValues.extractCollectField(doc,
+                    fields, indices, tailFields, tailIndices);
+            case OBJECT_CONSTRUCT -> JqValues.extractObjectFields(doc,
+                    fields, indices, outKeys, srcFields);
+            case COLLECT_OBJECT -> JqValues.extractCollectObject(doc,
+                    fields, indices, outKeys, srcFields);
+            case LENGTH -> JqValues.lengthFromDocument(doc, fields, indices);
+            case KEYS -> JqValues.keysFromDocument(doc, fields, indices);
+            case TYPE -> JqValues.typeFromDocument(doc, fields, indices);
+            case HAS -> JqValues.hasFromDocument(doc, fields, indices,
+                    tailFields[0], tailIndices[0]);
+            case COLLECT_SELECT -> JqValues.extractCollectSelect(doc,
                     fields, indices, predFields, predIndices, predOp, predConst, predStringBytes,
                     tailFields, tailIndices, outKeys, srcFields);
         };

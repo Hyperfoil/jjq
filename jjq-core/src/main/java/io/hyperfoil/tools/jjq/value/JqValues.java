@@ -1353,14 +1353,14 @@ public final class JqValues {
     }
 
     /** Malformed-UTF-8 error with line/column for a byte offset (cold path). */
-    private static IllegalArgumentException utf8Error(byte[] bytes, int base, int badOffset) {
+    static IllegalArgumentException utf8Error(byte[] bytes, int base, int badOffset) {
         StringBuilder sb = new StringBuilder("Invalid UTF-8");
         appendPosition(sb, bytes, base, badOffset);
         return new IllegalArgumentException(sb.toString());
     }
 
     /** Append ` at line L, column C` for a byte offset into a helper buffer. */
-    private static void appendPosition(StringBuilder sb, byte[] data, int base, int pos) {
+    static void appendPosition(StringBuilder sb, byte[] data, int base, int pos) {
         int line = 1;
         int lineStart = Math.max(base, 0);
         int stop = Math.min(pos, data.length);
@@ -1428,7 +1428,7 @@ public final class JqValues {
      * out of line so both value dispatches pay only a call-sized arm
      * against the hot-inline budget.
      */
-    private static IllegalArgumentException singleQuoteError() {
+    static IllegalArgumentException singleQuoteError() {
         return new IllegalArgumentException(
                 "Single-quoted strings are not valid JSON; use double quotes");
     }
@@ -2748,6 +2748,72 @@ public final class JqValues {
         else if (value instanceof JqArray arr && arr != JqArray.EMPTY) arr.setSourceLengthBytes(length);
     }
 
+    // ========================================================================
+    //  JqDocument (primitive long[] tape — parse once, query many)
+    // ========================================================================
+
+    /**
+     * Leniently parse UTF-8 JSON bytes into a tape-backed {@link JqDocument}
+     * without allocating per-node {@link JqValue} objects.
+     *
+     * <p>Zero-copy over {@code bytes}: callers must not mutate the array
+     * after parsing. Ideal when executing multiple queries via
+     * {@link io.hyperfoil.tools.jjq.JqProgram#apply(JqDocument)}.</p>
+     */
+    public static JqDocument parseDocument(byte[] bytes) {
+        java.util.Objects.requireNonNull(bytes, "bytes");
+        return TapeParser.parseLenient(bytes, 0, bytes.length);
+    }
+
+    /** Leniently parse a UTF-8 JSON byte slice into a {@link JqDocument}. */
+    public static JqDocument parseDocument(byte[] bytes, int offset, int length) {
+        java.util.Objects.requireNonNull(bytes, "bytes");
+        java.util.Objects.checkFromIndexSize(offset, length, bytes.length);
+        return TapeParser.parseLenient(bytes, offset, length);
+    }
+
+    /** Leniently parse a JSON string into a {@link JqDocument}. */
+    public static JqDocument parseDocument(String json) {
+        java.util.Objects.requireNonNull(json, "json");
+        byte[] bytes = json.getBytes(StandardCharsets.UTF_8);
+        return TapeParser.parseLenient(bytes, 0, bytes.length);
+    }
+
+    /** Strictly parse UTF-8 JSON bytes into a {@link JqDocument} with default options. */
+    public static JqDocument parseDocumentStrict(byte[] bytes) {
+        return parseDocumentStrict(bytes, ParseOptions.defaults());
+    }
+
+    /** Strictly parse UTF-8 JSON bytes into a {@link JqDocument} with configurable options. */
+    public static JqDocument parseDocumentStrict(byte[] bytes, ParseOptions options) {
+        java.util.Objects.requireNonNull(bytes, "bytes");
+        java.util.Objects.requireNonNull(options, "options");
+        return TapeParser.parseStrict(bytes, 0, bytes.length, options);
+    }
+
+    /** Strictly parse a UTF-8 JSON byte slice into a {@link JqDocument}. */
+    public static JqDocument parseDocumentStrict(byte[] bytes, int offset, int length,
+                                                 ParseOptions options) {
+        java.util.Objects.requireNonNull(bytes, "bytes");
+        java.util.Objects.requireNonNull(options, "options");
+        java.util.Objects.checkFromIndexSize(offset, length, bytes.length);
+        return TapeParser.parseStrict(bytes, offset, length, options);
+    }
+
+    /** Strictly parse a JSON string into a {@link JqDocument}. */
+    public static JqDocument parseDocumentStrict(String json, ParseOptions options) {
+        java.util.Objects.requireNonNull(json, "json");
+        java.util.Objects.requireNonNull(options, "options");
+        if (options.nulPolicy() == ParseOptions.NulPolicy.REJECT) {
+            int nul = json.indexOf('\0');
+            if (nul >= 0) {
+                throw new IllegalArgumentException("NUL character rejected" + lineColOf(json, nul));
+            }
+        }
+        byte[] bytes = json.getBytes(StandardCharsets.UTF_8);
+        return TapeParser.parseStrict(bytes, 0, bytes.length, options);
+    }
+
     /** @hidden */
     public static byte[] cleanUtf8Key(String name) {
         return JsonByteSkipper.cleanUtf8Key(name);
@@ -2822,6 +2888,65 @@ public final class JqValues {
                                                byte[][] tailFields, int[] tailIndices,
                                                String[] outKeys, byte[][] srcFields) {
         return JsonByteSkipper.extractCollectSelect(bytes, offset, length,
+                prefixFields, prefixIndices, predFields, predIndices, predOp, predConst, predStringBytes,
+                tailFields, tailIndices, outKeys, srcFields);
+    }
+
+    /** @hidden */
+    public static JqValue extractPath(JqDocument doc, byte[][] fieldSteps, int[] indexSteps) {
+        return TapeNavigator.extractPath(doc, fieldSteps, indexSteps);
+    }
+
+    /** @hidden */
+    public static JqValue extractCollectField(JqDocument doc,
+                                              byte[][] prefixFields, int[] prefixIndices,
+                                              byte[][] tailFields, int[] tailIndices) {
+        return TapeNavigator.extractCollectField(doc, prefixFields, prefixIndices, tailFields, tailIndices);
+    }
+
+    /** @hidden */
+    public static JqValue extractObjectFields(JqDocument doc,
+                                              byte[][] prefixFields, int[] prefixIndices,
+                                              String[] outKeys, byte[][] srcFields) {
+        return TapeNavigator.extractObjectFields(doc, prefixFields, prefixIndices, outKeys, srcFields);
+    }
+
+    /** @hidden */
+    public static JqValue extractCollectObject(JqDocument doc,
+                                               byte[][] prefixFields, int[] prefixIndices,
+                                               String[] outKeys, byte[][] srcFields) {
+        return TapeNavigator.extractCollectObject(doc, prefixFields, prefixIndices, outKeys, srcFields);
+    }
+
+    /** @hidden */
+    public static JqValue lengthFromDocument(JqDocument doc, byte[][] prefixFields, int[] prefixIndices) {
+        return TapeNavigator.extractLength(doc, prefixFields, prefixIndices);
+    }
+
+    /** @hidden */
+    public static JqValue keysFromDocument(JqDocument doc, byte[][] prefixFields, int[] prefixIndices) {
+        return TapeNavigator.extractKeys(doc, prefixFields, prefixIndices);
+    }
+
+    /** @hidden */
+    public static JqValue typeFromDocument(JqDocument doc, byte[][] prefixFields, int[] prefixIndices) {
+        return TapeNavigator.extractType(doc, prefixFields, prefixIndices);
+    }
+
+    /** @hidden */
+    public static JqValue hasFromDocument(JqDocument doc, byte[][] prefixFields, int[] prefixIndices,
+                                          byte[] targetKey, int targetIndex) {
+        return TapeNavigator.extractHas(doc, prefixFields, prefixIndices, targetKey, targetIndex);
+    }
+
+    /** @hidden */
+    public static JqValue extractCollectSelect(JqDocument doc,
+                                               byte[][] prefixFields, int[] prefixIndices,
+                                               byte[][] predFields, int[] predIndices,
+                                               int predOp, JqValue predConst, byte[] predStringBytes,
+                                               byte[][] tailFields, int[] tailIndices,
+                                               String[] outKeys, byte[][] srcFields) {
+        return TapeNavigator.extractCollectSelect(doc,
                 prefixFields, prefixIndices, predFields, predIndices, predOp, predConst, predStringBytes,
                 tailFields, tailIndices, outKeys, srcFields);
     }
@@ -3402,7 +3527,7 @@ public final class JqValues {
      *
      * <p>Multi-slot linear probing (max 4 probes) replaces single-slot eviction.</p>
      */
-    private static String internKeyBytes(byte[] data, int start, int end) {
+    static String internKeyBytes(byte[] data, int start, int end) {
         int keyLen = end - start;
         if (keyLen < 8) {
             return internShortKey(data, start, keyLen, packShortBytes(data, start, keyLen));
@@ -3595,7 +3720,7 @@ public final class JqValues {
         return JqString.unescapeJson(raw, 0, raw.length());
     }
 
-    private static JqNumber parseNumberBytes(JsonByteReader r) {
+    static JqNumber parseNumberBytes(JsonByteReader r) {
         int start = r.pos;
         boolean negative = false;
 
