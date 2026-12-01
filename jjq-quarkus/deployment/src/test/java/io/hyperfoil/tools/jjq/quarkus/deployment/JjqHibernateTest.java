@@ -26,7 +26,7 @@ class JjqHibernateTest {
             .withApplicationRoot(jar -> jar.addClasses(Note.class, NoteText.class))
             .overrideConfigKey("quarkus.datasource.db-kind", "h2")
             .overrideConfigKey("quarkus.datasource.jdbc.url", "jdbc:h2:mem:jjqtest")
-            .overrideConfigKey("quarkus.hibernate-orm.database.generation", "drop-and-create");
+            .overrideConfigKey("quarkus.hibernate-orm.schema-management.strategy", "drop-and-create");
 
     @Inject
     EntityManager em;

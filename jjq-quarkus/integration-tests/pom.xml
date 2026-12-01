@@ -141,11 +141,5 @@
                 <quarkus.package.jar.enabled>false</quarkus.package.jar.enabled>
             </properties>
         </profile>
-        <profile>
-            <id>classic</id>
-            <properties>
-                <jjq.rest.artifact>quarkus-resteasy</jjq.rest.artifact>
-            </properties>
-        </profile>
     </profiles>
 </project>

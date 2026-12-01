@@ -22,18 +22,10 @@ in-process JVM tests and the packaged JVM tests:
 ./mvnw -pl jjq-quarkus/integration-tests -am verify
 ```
 
-The `classic` profile selects `quarkus-resteasy` instead of `quarkus-rest`.
-It builds a separate application variant with the same HTTP contract; the
-two stacks are never dependencies of the same build:
-
-```sh
-./mvnw -pl jjq-quarkus/integration-tests -am clean verify -Pclassic
-```
-
-Use `clean` when switching variants so packaged outputs cannot be mistaken
-for those from a different REST stack. Native builds are opt-in. Select a
-GraalVM installation compatible with Quarkus 3.40.1, for example the installed
-SDKMAN GraalVM CE 25.0.1:
+The `classic` profile was removed with the Quarkus 4 migration: the
+extension now supports Quarkus REST (`quarkus-rest`) only. Native builds
+are opt-in. Select a GraalVM installation compatible with Quarkus 4.0.1,
+for example the installed SDKMAN GraalVM CE 25.0.1:
 
 ```sh
 export JAVA_HOME="$HOME/.sdkman/candidates/java/25.0.1-graalce"
@@ -43,7 +35,6 @@ export PATH="$JAVA_HOME/bin:$PATH"
   -Dquarkus.native.additional-build-args=--exact-reachability-metadata=io.hyperfoil.tools.jjq.quarkus.it
 ```
 
-Use `-Pnative,classic` to run the same native tests with Classic RESTEasy.
 `JjqResourceIT` targets whichever artifact was packaged, not a second
 in-process test application. Both test modes use an ephemeral HTTP port.
 There are no timing assertions or performance claims in these tests.

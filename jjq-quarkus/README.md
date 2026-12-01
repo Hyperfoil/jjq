@@ -26,9 +26,10 @@ dependency order.
   does not survive into native images).
 - `JqMappedMessageBodyReader/Writer`, `JqValueMessageBodyReader/Writer`,
   the `JqValue` param converter, and the `JqBadRequestException` mapper are
-  registered for RESTEasy Reactive and Classic; both stacks share the same
+  registered for Quarkus REST (`quarkus-rest`); the stack shares the same
   injected mapper. `quarkus-jackson` on the classpath fails the build fast
-  (the two JSON extensions are mutually exclusive).
+  (the two JSON extensions are mutually exclusive). RESTEasy Classic
+  (`quarkus-resteasy`) is not supported — use Quarkus REST.
 
 ## Configuration (`quarkus.jjq.*`, build time)
 

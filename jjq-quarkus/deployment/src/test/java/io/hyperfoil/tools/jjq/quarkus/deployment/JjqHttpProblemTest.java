@@ -23,8 +23,8 @@ class JjqHttpProblemTest {
     @RegisterExtension
     static final QuarkusExtensionTest UNIT_TEST = new QuarkusExtensionTest()
             .setForcedDependencies(List.of(
-                    Dependency.of("io.quarkiverse.httpproblem", "quarkus-http-problem", "3.38.2"),
-                    Dependency.of("io.quarkiverse.httpproblem", "quarkus-http-problem-deployment", "3.38.2"),
+                    Dependency.of("io.quarkiverse.httpproblem", "quarkus-http-problem", "4.0.0.Beta2"),
+                    Dependency.of("io.quarkiverse.httpproblem", "quarkus-http-problem-deployment", "4.0.0.Beta2"),
                     Dependency.of("io.quarkus", "quarkus-rest-jsonb", Version.getVersion()),
                     Dependency.of("io.quarkus", "quarkus-rest-jsonb-deployment", Version.getVersion())))
             .withApplicationRoot(jar -> jar.addClasses(Greeting.class, Greeting_JqMapping.class,

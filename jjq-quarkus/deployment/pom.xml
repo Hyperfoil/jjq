@@ -31,17 +31,12 @@
             <artifactId>quarkus-rest-spi-deployment</artifactId>
         </dependency>
         <dependency>
-            <groupId>io.quarkus</groupId>
-            <artifactId>quarkus-resteasy-common-spi</artifactId>
-        </dependency>
-        <dependency>
             <groupId>io.quarkus.gizmo</groupId>
             <artifactId>gizmo2</artifactId>
         </dependency>
         <dependency>
             <groupId>jakarta.ws.rs</groupId>
             <artifactId>jakarta.ws.rs-api</artifactId>
-            <version>${jakarta.ws.rs.version}</version>
             <scope>provided</scope>
         </dependency>
         <!-- Test-only: extension integration tests -->
@@ -60,14 +55,13 @@
             <artifactId>rest-assured</artifactId>
             <scope>test</scope>
         </dependency>
-        <!-- Plain Jackson library for the conflict test's augmentation classpath.
-             Explicit version must match quarkus-bom (jjq root manages an older
-             databind for its own modules). A bare library provides no Quarkus
-             capability, so the positive tests are unaffected. -->
+        <!-- Plain Jackson 3 library for the conflict test's augmentation
+             classpath (version managed by quarkus-bom). A bare library
+             provides no Quarkus capability, so the positive tests are
+             unaffected. -->
         <dependency>
-            <groupId>com.fasterxml.jackson.core</groupId>
+            <groupId>tools.jackson.core</groupId>
             <artifactId>jackson-databind</artifactId>
-            <version>2.21.7</version>
             <scope>test</scope>
         </dependency>
         <dependency>

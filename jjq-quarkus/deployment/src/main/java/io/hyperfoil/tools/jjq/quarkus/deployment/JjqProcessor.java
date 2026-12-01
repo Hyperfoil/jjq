@@ -71,7 +71,6 @@ import io.quarkus.gizmo2.creator.BlockCreator;
 import io.quarkus.gizmo2.desc.ConstructorDesc;
 import io.quarkus.gizmo2.desc.FieldDesc;
 import io.quarkus.gizmo2.desc.MethodDesc;
-import io.quarkus.resteasy.common.spi.ResteasyJaxrsProviderBuildItem;
 import io.quarkus.resteasy.reactive.spi.MessageBodyReaderBuildItem;
 import io.quarkus.resteasy.reactive.spi.MessageBodyWriterBuildItem;
 import io.quarkus.resteasy.reactive.spi.ExceptionMapperBuildItem;
@@ -87,13 +86,12 @@ import jakarta.ws.rs.RuntimeType;
  * <p>Discovers {@code @JqMapped} types via Jandex and pre-registers their
  * generated mappings on a CDI-managed {@link JqMapper} singleton, which the
  * {@code jjq-jakarta} JAX-RS providers pick up through {@code @Inject}.
- * RESTEasy Reactive ({@code quarkus-rest}) discovers the providers as beans
+ * Quarkus REST ({@code quarkus-rest}) discovers the providers as beans
  * through its standard {@code @Provider} scanning; the extension pins them
  * unremovable and adds explicit serialiser entries (application scanning
- * only covers app classes, not providers from dependency jars). RESTEasy
- * Classic needs fully explicit provider registration, and the Hibernate
- * {@code FormatMapper} is wired for Jackson-free applications (the build
- * fails fast when the Jackson extension is present).</p>
+ * only covers app classes, not providers from dependency jars). The
+ * Hibernate {@code FormatMapper} is wired for Jackson-free applications
+ * (the build fails fast when the Jackson extension is present).</p>
  */
 public class JjqProcessor {
 
@@ -169,13 +167,6 @@ public class JjqProcessor {
             "quarkus-rest-jsonb", "quarkus-resteasy-jsonb");
 
     private static final String[] BODY_PROVIDER_CLASSES = {
-            JqMappedMessageBodyReader.class.getName(),
-            JqMappedMessageBodyWriter.class.getName(),
-            JqValueMessageBodyReader.class.getName(),
-            JqValueMessageBodyWriter.class.getName(),
-    };
-
-    private static final String[] PROVIDER_CLASSES = {
             JqMappedMessageBodyReader.class.getName(),
             JqMappedMessageBodyWriter.class.getName(),
             JqValueMessageBodyReader.class.getName(),
@@ -2550,34 +2541,6 @@ public class JjqProcessor {
                         entry.httpMethod(), entry.path(), entry.direction(),
                         entry.javaType(), entry.reason());
             }
-        }
-    }
-
-    @BuildStep
-    void registerClassicProviders(Capabilities capabilities,
-            CurateOutcomeBuildItem curateOutcome,
-            BuildProducer<AdditionalBeanBuildItem> additionalBeans,
-            BuildProducer<ResteasyJaxrsProviderBuildItem> providers) {
-        if (capabilities.isMissing(Capability.RESTEASY)) {
-            return;
-        }
-        additionalBeans.produce(AdditionalBeanBuildItem.builder()
-                .addBeanClasses(List.of(PROVIDER_CLASSES))
-                .setDefaultScope(SINGLETON)
-                .setUnremovable()
-                .build());
-        for (String provider : PROVIDER_CLASSES) {
-            providers.produce(new ResteasyJaxrsProviderBuildItem(provider));
-        }
-        if (problemWriterWanted(curateOutcome.getApplicationModel().getDependencies())) {
-            additionalBeans.produce(AdditionalBeanBuildItem.builder()
-                    .addBeanClasses(List.of(
-                            io.hyperfoil.tools.jjq.jakarta.JqProblemWriter.class.getName()))
-                    .setDefaultScope(SINGLETON)
-                    .setUnremovable()
-                    .build());
-            providers.produce(new ResteasyJaxrsProviderBuildItem(
-                    io.hyperfoil.tools.jjq.jakarta.JqProblemWriter.class.getName()));
         }
     }
 
