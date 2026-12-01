@@ -54,13 +54,15 @@ final class TapeNavigator {
         };
     }
 
-    static JqValue extractKeys(JqDocument doc, byte[][] prefixFields, int[] prefixIndices) {
+    static JqValue extractKeys(JqDocument doc, byte[][] prefixFields, int[] prefixIndices,
+                               boolean sort) {
         int idx = prefixFields.length > 0 ? navigateChain(doc, 0, prefixFields, prefixIndices) : 0;
         if (idx < 0) return null; // NOT_FOUND (null errors) or FALLBACK
         int resolved = deref(doc.tape, idx);
         long w = doc.tape[resolved];
         int tag = (int) (w >>> 60);
         if (tag == TAG_ARRAY) {
+            if (!sort) return null; // keys_unsorted requires object input -> VM error
             int count = (int) ((w >>> 30) & MASK_30);
             if (count == 0) return JqArray.EMPTY;
             JqValue[] indices = new JqValue[count];
@@ -85,7 +87,7 @@ final class TapeNavigator {
                 i = skip(doc.tape, valIdx);
             }
             if (out != count) keys = Arrays.copyOf(keys, out);
-            Arrays.sort(keys);
+            if (sort) Arrays.sort(keys);
             JqValue[] wrapped = new JqValue[keys.length];
             for (int k = 0; k < keys.length; k++) wrapped[k] = JqString.of(keys[k]);
             return JqArray.ofTrusted(wrapped);
@@ -257,6 +259,10 @@ final class TapeNavigator {
             JqValue parsedElem = null;
             if (predIdx == NOT_FOUND) {
                 matched = evalComparison(JqNull.NULL, predOp, predConst);
+            } else if (predOp == 6 || predOp == 7) {
+                int pTag = effectiveTag(tape, deref(tape, predIdx));
+                boolean truthy = (pTag != TAG_NULL && pTag != TAG_FALSE);
+                matched = (predOp == 6) == truthy;
             } else if (stringEqOp) {
                 int pRes = deref(tape, predIdx);
                 int pTag = effectiveTag(tape, pRes);
@@ -311,6 +317,233 @@ final class TapeNavigator {
             i = skip(tape, i);
         }
         return builder.build();
+    }
+
+    static JqValue extractCollectReduce(JqDocument doc, byte[][] prefixFields, int[] prefixIndices,
+                                        byte[][] predFields, int[] predIndices,
+                                        int predOp, JqValue predConst, byte[] predStringBytes,
+                                        byte[][] tailFields, int[] tailIndices,
+                                        int reduceOp) {
+        int arrIdx = prefixFields.length > 0 ? navigateChain(doc, 0, prefixFields, prefixIndices) : 0;
+        if (arrIdx < 0) return null;
+        arrIdx = deref(doc.tape, arrIdx);
+        long header = doc.tape[arrIdx];
+        if ((int) (header >>> 60) != TAG_ARRAY) return null;
+        int count = (int) ((header >>> 30) & MASK_30);
+        if (count == 0) return reduceOp == 3 ? JqNumber.of(0) : JqNull.NULL;
+        int endIdx = (int) (header & MASK_30);
+
+        boolean hasPred = predOp >= 0;
+        boolean emptyPred = hasPred && predFields.length == 0;
+        boolean singlePredField = hasPred && predFields.length == 1 && predFields[0] != null;
+        byte[] predField0 = singlePredField ? predFields[0] : null;
+        boolean hasTail = tailFields != null && tailFields.length > 0;
+        boolean singleTailField = hasTail && tailFields.length == 1 && tailFields[0] != null;
+        byte[] tailField0 = singleTailField ? tailFields[0] : null;
+        boolean stringEqOp = hasPred && predStringBytes != null && (predOp == 0 || predOp == 1);
+
+        var reader = new JqValues.JsonByteReader(doc.data, doc.sourceOffset, doc.sourceOffset + doc.sourceLength);
+        final long[] tape = doc.tape;
+        final byte[] data = doc.data;
+        int cachedPredDelta = -1;
+        int cachedTailDelta = -1;
+        int matchCount = 0;
+        JqValue acc = null;
+        long longAcc = 0;
+        boolean hasLong = false;
+        StringBuilder strAcc = null;
+
+        int i = arrIdx + 1;
+        while (i < endIdx) {
+            int elemIdx = deref(tape, i);
+            int elemTag = effectiveTag(tape, elemIdx);
+
+            boolean matched = true;
+            JqValue parsedElem = null;
+            if (hasPred) {
+                int predIdx;
+                if (emptyPred) {
+                    predIdx = elemIdx;
+                } else if (elemTag == TAG_NULL) {
+                    predIdx = NOT_FOUND;
+                } else if (singlePredField && elemTag == TAG_OBJECT) {
+                    predIdx = findFieldCached(doc, elemIdx, predField0, cachedPredDelta);
+                    if (predIdx == FALLBACK) return null;
+                    if (predIdx >= 0) cachedPredDelta = (predIdx - 1) - elemIdx;
+                } else if (elemTag == TAG_OBJECT || elemTag == TAG_ARRAY) {
+                    predIdx = navigateChain(doc, elemIdx, predFields, predIndices);
+                    if (predIdx == FALLBACK) return null;
+                } else {
+                    return null;
+                }
+
+                if (predIdx == NOT_FOUND) {
+                    matched = evalComparison(JqNull.NULL, predOp, predConst);
+                } else if (predOp == 6 || predOp == 7) {
+                    int pTag = effectiveTag(tape, deref(tape, predIdx));
+                    boolean truthy = (pTag != TAG_NULL && pTag != TAG_FALSE);
+                    matched = (predOp == 6) == truthy;
+                } else if (stringEqOp) {
+                    int pRes = deref(tape, predIdx);
+                    int pTag = effectiveTag(tape, pRes);
+                    if (pTag == TAG_STRING_CLEAN) {
+                        int s = rangeStart(tape, pRes);
+                        int l = rangeLen(tape, pRes);
+                        boolean eq = l == predStringBytes.length
+                                && Arrays.equals(data, s, s + l, predStringBytes, 0, l);
+                        matched = (predOp == 0) == eq;
+                    } else if (pTag == TAG_STRING_ESC) {
+                        JqValue pv = doc.materialize(reader, pRes);
+                        matched = evalComparison(pv, predOp, predConst);
+                        if (emptyPred) parsedElem = pv;
+                    } else {
+                        matched = (predOp == 1);
+                    }
+                } else {
+                    JqValue pv = doc.materialize(reader, predIdx);
+                    matched = evalComparison(pv, predOp, predConst);
+                    if (emptyPred) parsedElem = pv;
+                }
+            }
+
+            if (matched) {
+                if (reduceOp == 3) {
+                    matchCount++;
+                } else {
+                    int targetIdx = NOT_FOUND;
+                    JqValue val = null;
+                    if (hasTail) {
+                        if (elemTag == TAG_NULL) {
+                            val = JqNull.NULL;
+                        } else if (singleTailField && elemTag == TAG_OBJECT) {
+                            int valIdx = findFieldCached(doc, elemIdx, tailField0, cachedTailDelta);
+                            if (valIdx == FALLBACK) return null;
+                            if (valIdx >= 0) {
+                                cachedTailDelta = (valIdx - 1) - elemIdx;
+                                targetIdx = valIdx;
+                            } else {
+                                val = JqNull.NULL;
+                            }
+                        } else if (elemTag == TAG_OBJECT || elemTag == TAG_ARRAY) {
+                            int valIdx = navigateChain(doc, elemIdx, tailFields, tailIndices);
+                            if (valIdx == FALLBACK) return null;
+                            if (valIdx >= 0) targetIdx = valIdx;
+                            else val = JqNull.NULL;
+                        } else {
+                            return null;
+                        }
+                    } else if (parsedElem != null) {
+                        val = parsedElem;
+                    } else {
+                        targetIdx = elemIdx;
+                    }
+
+                    // Zero-allocation primitive long fast path for integer ADD on tape
+                    if (reduceOp == 0 && val == null && (hasLong || acc == null || acc instanceof JqNull)) {
+                        int res = deref(tape, targetIdx);
+                        long tw = tape[res];
+                        if ((int) (tw >>> 60) == TAG_NUMBER) {
+                            int s = (int) ((tw >>> 29) & MASK_31);
+                            int l = (int) (tw & MASK_29);
+                            long parsed = tryParseShortLong(data, s, l);
+                            if (parsed != Long.MIN_VALUE) {
+                                if (!hasLong) {
+                                    longAcc = parsed;
+                                    hasLong = true;
+                                    acc = null;
+                                } else {
+                                    long sum = longAcc + parsed;
+                                    if (((longAcc ^ sum) & (parsed ^ sum)) < 0) {
+                                        acc = JqNumber.of(longAcc).add(JqNumber.of(parsed));
+                                        hasLong = false;
+                                    } else {
+                                        longAcc = sum;
+                                    }
+                                }
+                                i = skip(tape, i);
+                                continue;
+                            }
+                        }
+                    }
+
+                    if (val == null) val = doc.materialize(reader, targetIdx);
+
+                    if (reduceOp == 0) {
+                        if (val instanceof JqNull) {
+                            if (!hasLong && acc == null) acc = JqNull.NULL;
+                        } else if (val instanceof JqNumber n && n.isLongBacked()
+                                && (hasLong || acc == null || acc instanceof JqNull)) {
+                            long v = n.longValue();
+                            if (!hasLong) {
+                                longAcc = v;
+                                hasLong = true;
+                                acc = null;
+                            } else {
+                                long sum = longAcc + v;
+                                if (((longAcc ^ sum) & (v ^ sum)) < 0) {
+                                    acc = JqNumber.of(longAcc).add(n);
+                                    hasLong = false;
+                                } else {
+                                    longAcc = sum;
+                                }
+                            }
+                        } else {
+                            if (hasLong) {
+                                acc = JqNumber.of(longAcc);
+                                hasLong = false;
+                            }
+                            if (acc == null || acc instanceof JqNull) {
+                                acc = val;
+                            } else if (acc instanceof JqNumber a && val instanceof JqNumber b) {
+                                acc = a.add(b);
+                            } else if (strAcc != null && val instanceof JqString s) {
+                                strAcc.append(s.stringValue());
+                            } else if (acc instanceof JqString a && val instanceof JqString b) {
+                                strAcc = new StringBuilder(a.stringValue().length() + b.stringValue().length() + 32);
+                                strAcc.append(a.stringValue()).append(b.stringValue());
+                            } else {
+                                return null; // array/object merge or type error -> exact VM behavior
+                            }
+                        }
+                    } else if (reduceOp == 1) {
+                        if (acc == null || val.compareTo(acc) < 0) acc = val;
+                    } else {
+                        if (acc == null || val.compareTo(acc) > 0) acc = val;
+                    }
+                }
+            }
+
+            i = skip(tape, i);
+        }
+
+        if (reduceOp == 3) return JqNumber.of(matchCount);
+        if (hasLong) return JqNumber.of(longAcc);
+        if (strAcc != null) return JqString.of(strAcc.toString());
+        return acc != null ? acc : JqNull.NULL;
+    }
+
+    /**
+     * Fast-path exact parser for JSON integers with <= 18 digits (excluding
+     * {@code -0}); returns {@code Long.MIN_VALUE} as a sentinel to decline
+     * decimals, exponents, or >18-digit numbers to full {@code materialize}.
+     */
+    private static long tryParseShortLong(byte[] d, int start, int len) {
+        if (len == 0 || len > 18) return Long.MIN_VALUE;
+        int p = start;
+        int end = start + len;
+        boolean neg = false;
+        if (d[p] == '-') {
+            neg = true;
+            p++;
+            if (p >= end || d[p] == '0') return Long.MIN_VALUE; // decline -0 / bare -
+        }
+        long acc = 0;
+        while (p < end) {
+            int digit = d[p++] - '0';
+            if (digit < 0 || digit > 9) return Long.MIN_VALUE;
+            acc = acc * 10 + digit;
+        }
+        return neg ? -acc : acc;
     }
 
     // ==================================================================
@@ -515,6 +748,8 @@ final class TapeNavigator {
             case 3 -> actual.compareTo(expected) <= 0;
             case 4 -> actual.compareTo(expected) > 0;
             case 5 -> actual.compareTo(expected) >= 0;
+            case 6 -> actual.isTruthy();
+            case 7 -> !actual.isTruthy();
             default -> false;
         };
     }

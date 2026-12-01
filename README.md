@@ -257,15 +257,20 @@ JqValue metric = extractMetric.apply(jsonBytes);   // ~0.3 ms, 21.7 KB
 JqValue user2 = extractUser.apply(jsonBytes, offset, length);
 ```
 
-Supported shapes (recognized at compile time): field access, chained
+Supported shapes (recognized at compile time, shared by both
+`apply(byte[])` and `apply(JqDocument)`): field access, chained
 field/index paths (`.a.b[0].c`), array field collection
-(`[.items[] | .field]`, multi-step tails), flat object projections
-(`{a, b}` / `.cfg | {a, b}`), array collect-projections
-(`[.items[] | {a, b}]`), filtered collections
-(`[.items[] | select(.k == "const") | .v]` / `{a, b}` across all six
-comparisons), and builtin tails (`length`, `keys`, `type`, `has("k")`,
-`has(i)`). Anything else — plus escaped wire keys or
-malformed input — falls back transparently to
+(`[.items[] | .field]` / `.items | map(.field)`, multi-step tails),
+flat object projections (`{a, b}` / `.cfg | {a, b}`), array
+collect-projections (`[.items[] | {a, b}]` / `.items | map({a, b})`),
+filtered collections (`[.items[] | select(<pred>) | <tail>]` and
+`map(select(<pred>) | <tail>)` across all six comparisons plus
+truthiness `select(.flag)` / `select(.flag | not)`), streaming array
+reductions (`add`, `min`, `max` over arrays, `map(...)`, or filtered
+streams, plus `[... | select(...)] | length` without allocating an
+intermediate array), and builtin tails (`length`, `keys`,
+`keys_unsorted`, `type`, `has("k")`, `has(i)`). Anything else — plus
+escaped wire keys or malformed input — falls back transparently to
 `apply(JqValues.parse(json))`, so results and errors always match the
 eager path. Lenient semantics: extraction stops once the matches are
 found (trailing bytes are not validated).

@@ -70,21 +70,42 @@ class BytePathApplyTest {
         assertTrue(JqProgram.compile("[.items[] | select(.score >= -5)]").hasBytePathPlan());
         assertTrue(JqProgram.compile("[.items[] | select(\"ok\" == .meta.status) | .meta.id]").hasBytePathPlan());
         assertTrue(JqProgram.compile("[.[] | select(. > 5)]").hasBytePathPlan());
+        assertTrue(JqProgram.compile("keys_unsorted").hasBytePathPlan());
+        assertTrue(JqProgram.compile(".cfg | keys_unsorted").hasBytePathPlan());
+        assertTrue(JqProgram.compile("[.items[] | select(.a) | .id]").hasBytePathPlan());
+        assertTrue(JqProgram.compile("[.items[] | select(.a | not) | {id}]").hasBytePathPlan());
+        assertTrue(JqProgram.compile("[.[] | select(.)]").hasBytePathPlan());
+        assertTrue(JqProgram.compile("[.[] | select(not)]").hasBytePathPlan());
+        assertTrue(JqProgram.compile("map(.id)").hasBytePathPlan());
+        assertTrue(JqProgram.compile(".items | map(.meta.id)").hasBytePathPlan());
+        assertTrue(JqProgram.compile(".items | map({id, name})").hasBytePathPlan());
+        assertTrue(JqProgram.compile(".items | map(select(.active) | .id)").hasBytePathPlan());
+        assertTrue(JqProgram.compile(".items | map(select(.score > 0) | {id})").hasBytePathPlan());
+        assertTrue(JqProgram.compile("add").hasBytePathPlan());
+        assertTrue(JqProgram.compile(".scores | add").hasBytePathPlan());
+        assertTrue(JqProgram.compile(".scores | min").hasBytePathPlan());
+        assertTrue(JqProgram.compile(".scores | max").hasBytePathPlan());
+        assertTrue(JqProgram.compile("[.items[] | .score] | add").hasBytePathPlan());
+        assertTrue(JqProgram.compile(".items | map(.score) | max").hasBytePathPlan());
+        assertTrue(JqProgram.compile("[.items[] | select(.active)] | length").hasBytePathPlan());
+        assertTrue(JqProgram.compile(".items | map(select(.active)) | length").hasBytePathPlan());
+        assertTrue(JqProgram.compile("[.items[] | select(.score > 0) | .score] | add").hasBytePathPlan());
+        assertTrue(JqProgram.compile(".items | map(select(.active) | .score) | min").hasBytePathPlan());
 
         // Unsupported shapes decline cleanly and fall back
         assertFalse(JqProgram.compile(".").hasBytePathPlan());
         assertFalse(JqProgram.compile("length | .a").hasBytePathPlan());
-        assertFalse(JqProgram.compile("keys_unsorted").hasBytePathPlan());
         assertFalse(JqProgram.compile("has(-1)").hasBytePathPlan());
         assertFalse(JqProgram.compile("has(1.5)").hasBytePathPlan());
         assertFalse(JqProgram.compile("has(.k)").hasBytePathPlan());
         assertFalse(JqProgram.compile("[.items[] | select(.a == .b) | .id]").hasBytePathPlan());
         assertFalse(JqProgram.compile("[.items[] | select(1 == 1) | .id]").hasBytePathPlan());
-        assertFalse(JqProgram.compile("[.items[] | select(.a) | .id]").hasBytePathPlan());
+        assertFalse(JqProgram.compile("[.items[] | select(.a | not | not)]").hasBytePathPlan());
         assertFalse(JqProgram.compile("[.items[] | {a} | .a]").hasBytePathPlan());
         assertFalse(JqProgram.compile("[.items[] | .a | {b}]").hasBytePathPlan());
         assertFalse(JqProgram.compile(".[-1]").hasBytePathPlan());
         assertFalse(JqProgram.compile("[.[] | select(. > 5) | . * 2]").hasBytePathPlan());
+        assertFalse(JqProgram.compile(".items | map(.)").hasBytePathPlan());
         assertFalse(JqProgram.compile("reduce .[] as $x (0; . + $x)").hasBytePathPlan());
     }
 
@@ -536,7 +557,13 @@ class BytePathApplyTest {
                 ".autobench_workload.data[0].pcp_time_series | type",
                 ".rhivos_config | has(\"kernel\")",
                 ".rhivos_config | has(\"nonexistent\")",
-                ".autobench_workload.data[0].pcp_time_series | has(100)"
+                ".autobench_workload.data[0].pcp_time_series | has(100)",
+                "keys_unsorted",
+                ".rhivos_config | keys_unsorted",
+                ".stressng_workload.data | map(.sample_uuid)",
+                ".stressng_workload.data | map({sample_uuid, test_results})",
+                ".autobench_workload.data[0].pcp_time_series | map(.\"mem.util.used\") | max",
+                ".autobench_workload.data[0].pcp_time_series | map(.\"mem.util.used\") | min"
             };
             for (String expr : prodExprs) {
                 JqProgram p = JqProgram.compile(expr);
@@ -556,7 +583,10 @@ class BytePathApplyTest {
                 ".statuses[0].user.screen_name",
                 "[.statuses[] | .id]",
                 "[.statuses[] | select(.metadata.iso_language_code == \"ja\") | .id]",
-                "[.statuses[] | select(.retweet_count > 0) | {id, retweet_count}]"
+                "[.statuses[] | select(.retweet_count > 0) | {id, retweet_count}]",
+                ".statuses | map(select(.retweeted | not)) | length",
+                ".statuses | map(.retweet_count) | add",
+                "[.statuses[] | select(.user.verified) | .user.screen_name]"
             };
             for (String expr : twExprs) {
                 JqProgram p = JqProgram.compile(expr);
@@ -570,13 +600,108 @@ class BytePathApplyTest {
             JqValue parsedNum = JqValues.parse(numBytes);
             String[] numExprs = {
                 "[.[] | select(.err > 0) | .ts]",
-                "[.[] | select(.cpu >= 50) | {ts, cpu}]"
+                "[.[] | select(.cpu >= 50) | {ts, cpu}]",
+                "map(select(.err > 0)) | length",
+                "map(.iops) | add",
+                "map(.cpu) | max",
+                "map(select(.err > 0) | .lat) | min"
             };
             for (String expr : numExprs) {
                 JqProgram p = JqProgram.compile(expr);
                 assertTrue(p.hasBytePathPlan(), "Expected BytePathPlan for: " + expr);
                 assertEquals(p.apply(parsedNum), p.apply(numBytes), "Numbers parity failed for: " + expr);
             }
+        }
+    }
+
+    @Test
+    void keysUnsortedMapTruthinessAndReduceParity() {
+        String json = "{\"z\":1,\"a\":2,\"m\":{\"b\":true,\"a\":false},"
+                + "\"items\":["
+                + "{\"id\":1,\"active\":true,\"val\":10,\"tag\":\"a\",\"meta\":{\"ok\":1}},"
+                + "{\"id\":2,\"active\":false,\"val\":25,\"tag\":\"b\",\"meta\":{\"ok\":0}},"
+                + "{\"id\":3,\"active\":null,\"val\":5,\"tag\":\"c\"},"
+                + "{\"id\":4,\"val\":0,\"tag\":\"d\",\"meta\":{\"ok\":\"\"}},"
+                + "{\"id\":5,\"active\":0,\"val\":-3,\"tag\":\"e\",\"meta\":{\"ok\":[]}},"
+                + "{\"id\":6,\"active\":\"\",\"val\":12,\"tag\":\"f\",\"meta\":{\"ok\":{}}},"
+                + "null"
+                + "],"
+                + "\"empty\":[],"
+                + "\"nums\":[0.1,0.2,null,3],"
+                + "\"overflow\":[9000000000000000000,9000000000000000000],"
+                + "\"negZero\":[-0,1],"
+                + "\"strs\":[\"hi\",\" \",null,\"there\"],"
+                + "\"mixed\":[1,\"oops\"],"
+                + "\"bools\":[true,false],"
+                + "\"oneBool\":[true],"
+                + "\"scalars\":[null,false,true,0,\"\",[],{},42]}";
+        byte[] bytes = json.getBytes(StandardCharsets.UTF_8);
+        JqValue tree = JqValues.parse(bytes);
+        JqDocument doc = JqValues.parseDocument(bytes);
+
+        String[] exprs = {
+            "keys_unsorted",
+            ".m | keys_unsorted",
+            ".items | map(.id)",
+            ".items | map(.meta.ok)",
+            ".items | map({id, tag})",
+            "[.items[] | select(.active) | .id]",
+            "[.items[] | select(.active | not) | .id]",
+            "[.items[] | select(.meta.ok) | .id]",
+            "[.items[] | select(.meta.ok | not) | .id]",
+            ".items | map(select(.active) | {id, val})",
+            "[.scalars[] | select(.)]",
+            "[.scalars[] | select(not)]",
+            "[.scalars[] | select(.)] | length",
+            "[.scalars[] | select(not)] | length",
+            ".items | map(select(.active)) | length",
+            ".empty | map(select(.active)) | length",
+            ".nums | add",
+            ".overflow | add",
+            ".negZero | add",
+            ".nums | min",
+            ".nums | max",
+            ".strs | add",
+            ".strs | min",
+            ".strs | max",
+            ".empty | add",
+            ".empty | min",
+            ".empty | max",
+            ".oneBool | add",
+            "[.items[] | .val] | add",
+            "[.items[] | .val] | min",
+            "[.items[] | .val] | max",
+            ".items | map(.val) | add",
+            ".items | map(select(.active) | .val) | add",
+            ".items | map(select(.active) | .val) | min",
+            ".items | map(select(.active) | .val) | max",
+            "[.items[] | select(.val > 0) | .tag] | add"
+        };
+        for (String expr : exprs) {
+            JqProgram p = JqProgram.compile(expr);
+            assertTrue(p.hasBytePathPlan(), "Expected BytePathPlan for: " + expr);
+            JqValue expected = p.apply(tree);
+            assertEquals(expected, p.apply(bytes), "bytes parity failed for: " + expr);
+            assertEquals(expected, p.apply(doc), "doc parity failed for: " + expr);
+        }
+
+        // Error parity (must fall back and throw identical exception type)
+        String[] errExprs = {
+            ".nums | keys_unsorted",
+            ".missing | keys_unsorted",
+            ".m | map(.x)",
+            ".missing | map(.x)",
+            ".mixed | add",
+            ".bools | add",
+            ".m | add",
+            ".m | min",
+            ".m | max"
+        };
+        for (String expr : errExprs) {
+            JqProgram p = JqProgram.compile(expr);
+            assertThrows(RuntimeException.class, () -> p.apply(tree), "tree must throw: " + expr);
+            assertThrows(RuntimeException.class, () -> p.apply(bytes), "bytes must throw: " + expr);
+            assertThrows(RuntimeException.class, () -> p.apply(doc), "doc must throw: " + expr);
         }
     }
 }

@@ -83,6 +83,17 @@ final class JsonByteSkipper {
      */
     static JqValue extractKeys(byte[] bytes, int offset, int length,
                                byte[][] prefixFields, int[] prefixIndices) {
+        return extractKeys(bytes, offset, length, prefixFields, prefixIndices, true);
+    }
+
+    static JqValue extractKeysUnsorted(byte[] bytes, int offset, int length,
+                                       byte[][] prefixFields, int[] prefixIndices) {
+        return extractKeys(bytes, offset, length, prefixFields, prefixIndices, false);
+    }
+
+    private static JqValue extractKeys(byte[] bytes, int offset, int length,
+                                       byte[][] prefixFields, int[] prefixIndices,
+                                       boolean sort) {
         int end = offset + length;
         int pos = skipLeadingWsAndBom(bytes, offset, end);
         if (pos >= end) return null;
@@ -97,13 +108,14 @@ final class JsonByteSkipper {
         if (p >= end) return null;
         byte b = bytes[p];
         if (b == '[') {
+            if (!sort) return null; // keys_unsorted requires object input -> VM error
             long count = countArray(bytes, p, end, kernel);
             if (count < 0) return null;
             JqValue[] indices = new JqValue[(int) count];
             for (int i = 0; i < count; i++) indices[i] = JqNumber.of(i);
             return JqArray.ofTrusted(indices);
         }
-        if (b == '{') return objectKeys(bytes, p, end, kernel);
+        if (b == '{') return objectKeys(bytes, p, end, kernel, sort);
         return null; // null and scalars: exact errors via fallback
     }
 
@@ -114,7 +126,7 @@ final class JsonByteSkipper {
      * lenient {@code JqObject} semantics. Trailing commas decline.
      */
     private static JqValue objectKeys(byte[] d, int objPos, int end,
-                                      JsonByteSkipKernel kernel) {
+                                      JsonByteSkipKernel kernel, boolean sort) {
         int p = skipWs(d, objPos + 1, end);
         if (p >= end) return null;
         if (d[p] == '}') return JqArray.EMPTY;
@@ -142,10 +154,10 @@ final class JsonByteSkipper {
             if (p >= end) return null;
             if (d[p] == '}') return null; // trailing comma: lenient errors on objects
         }
-        String[] sorted = keys.toArray(new String[0]);
-        java.util.Arrays.sort(sorted); // same natural order as JqObject.sortedKeys()
-        JqValue[] wrapped = new JqValue[sorted.length];
-        for (int i = 0; i < sorted.length; i++) wrapped[i] = JqString.of(sorted[i]);
+        String[] arr = keys.toArray(new String[0]);
+        if (sort) java.util.Arrays.sort(arr); // same natural order as JqObject.sortedKeys()
+        JqValue[] wrapped = new JqValue[arr.length];
+        for (int i = 0; i < arr.length; i++) wrapped[i] = JqString.of(arr[i]);
         return JqArray.ofTrusted(wrapped);
     }
 
@@ -804,6 +816,28 @@ final class JsonByteSkipper {
 
             if (predPos == NOT_FOUND) {
                 matched = evalComparison(JqNull.NULL, predOp, predConst);
+            } else if (predOp == 6 || predOp == 7) {
+                byte lead = bytes[predPos];
+                boolean truthy;
+                if (lead == 'f' && isFalseLiteral(bytes, predPos, end)) {
+                    truthy = false;
+                    if (singlePredField && bytes[p] == '{') skipResume = predPos + 5;
+                    else if (emptyPred) parsedElemEnd = predPos + 5;
+                } else if (lead == 'n' && isNullLiteral(bytes, predPos, end)) {
+                    truthy = false;
+                    if (singlePredField && bytes[p] == '{') skipResume = predPos + 4;
+                    else if (emptyPred) parsedElemEnd = predPos + 4;
+                } else if (lead == 't' && isTrueLiteral(bytes, predPos, end)) {
+                    truthy = true;
+                    if (singlePredField && bytes[p] == '{') skipResume = predPos + 4;
+                    else if (emptyPred) parsedElemEnd = predPos + 4;
+                } else if (lead == '"' || lead == '{' || lead == '[' || lead == '-'
+                        || (lead >= '0' && lead <= '9')) {
+                    truthy = true;
+                } else {
+                    return null;
+                }
+                matched = (predOp == 6) == truthy;
             } else if (stringEqOp) {
                 byte lead = bytes[predPos];
                 if (lead == '"') {
@@ -917,6 +951,245 @@ final class JsonByteSkipper {
         }
     }
 
+    /**
+     * Streaming array reduction over raw UTF-8 JSON bytes without building an
+     * intermediate {@link JqArray}: supports {@code add} (0), {@code min} (1),
+     * {@code max} (2), and filtered {@code length} (3) with optional
+     * {@code select} predicate ({@code predOp >= 0}) and optional per-element
+     * tail chain.
+     */
+    static JqValue extractCollectReduce(byte[] bytes, int offset, int length,
+                                        byte[][] prefixFields, int[] prefixIndices,
+                                        byte[][] predFields, int[] predIndices,
+                                        int predOp, JqValue predConst, byte[] predStringBytes,
+                                        byte[][] tailFields, int[] tailIndices,
+                                        int reduceOp) {
+        int end = offset + length;
+        int pos = skipLeadingWsAndBom(bytes, offset, end);
+        if (pos >= end) return null;
+        JsonByteSkipKernel kernel = resolveKernel();
+
+        if (prefixFields.length > 0) {
+            pos = navigateChain(bytes, pos, end, prefixFields, prefixIndices, kernel);
+            if (pos < 0) return null;
+        }
+        if (pos >= end || bytes[pos] != '[') return null;
+
+        int p = skipWs(bytes, pos + 1, end);
+        if (p >= end) return null;
+        if (bytes[p] == ']') return reduceOp == 3 ? JqNumber.of(0) : JqNull.NULL;
+
+        boolean hasPred = predOp >= 0;
+        boolean emptyPred = hasPred && predFields.length == 0;
+        boolean singlePredField = hasPred && predFields.length == 1 && predFields[0] != null;
+        byte[] predField0 = singlePredField ? predFields[0] : null;
+        boolean hasTail = tailFields != null && tailFields.length > 0;
+        boolean singleTailField = hasTail && tailFields.length == 1 && tailFields[0] != null;
+        byte[] tailField0 = singleTailField ? tailFields[0] : null;
+        boolean stringEqOp = hasPred && predStringBytes != null && (predOp == 0 || predOp == 1);
+
+        var reader = new JqValues.JsonByteReader(bytes, p, end);
+        int matchCount = 0;
+        JqValue acc = null;
+        long longAcc = 0;
+        boolean hasLong = false;
+        StringBuilder strAcc = null;
+
+        while (true) {
+            boolean matched = true;
+            int skipResume = -1;
+            JqValue parsedElem = null;
+            int parsedElemEnd = -1;
+
+            if (hasPred) {
+                int predPos;
+                if (emptyPred) {
+                    predPos = p;
+                } else if (isNullLiteral(bytes, p, end)) {
+                    predPos = NOT_FOUND;
+                } else if (singlePredField && bytes[p] == '{') {
+                    predPos = findFieldValue(bytes, p, end, predField0, kernel);
+                    if (predPos == FALLBACK) return null;
+                } else if (bytes[p] == '{' || bytes[p] == '[') {
+                    predPos = navigateChain(bytes, p, end, predFields, predIndices, kernel);
+                    if (predPos == FALLBACK) return null;
+                } else {
+                    return null;
+                }
+
+                if (predPos == NOT_FOUND) {
+                    matched = evalComparison(JqNull.NULL, predOp, predConst);
+                } else if (predOp == 6 || predOp == 7) {
+                    byte lead = bytes[predPos];
+                    boolean truthy;
+                    if (lead == 'f' && isFalseLiteral(bytes, predPos, end)) {
+                        truthy = false;
+                        if (singlePredField && bytes[p] == '{') skipResume = predPos + 5;
+                        else if (emptyPred) parsedElemEnd = predPos + 5;
+                    } else if (lead == 'n' && isNullLiteral(bytes, predPos, end)) {
+                        truthy = false;
+                        if (singlePredField && bytes[p] == '{') skipResume = predPos + 4;
+                        else if (emptyPred) parsedElemEnd = predPos + 4;
+                    } else if (lead == 't' && isTrueLiteral(bytes, predPos, end)) {
+                        truthy = true;
+                        if (singlePredField && bytes[p] == '{') skipResume = predPos + 4;
+                        else if (emptyPred) parsedElemEnd = predPos + 4;
+                    } else if (lead == '"' || lead == '{' || lead == '[' || lead == '-'
+                            || (lead >= '0' && lead <= '9')) {
+                        truthy = true;
+                    } else {
+                        return null;
+                    }
+                    matched = (predOp == 6) == truthy;
+                } else if (stringEqOp) {
+                    byte lead = bytes[predPos];
+                    if (lead == '"') {
+                        int afterQuote = skipUnescapedKey(bytes, predPos, end);
+                        if (afterQuote >= 0) {
+                            int rawLen = (afterQuote - 1) - (predPos + 1);
+                            boolean eq = rawLen == predStringBytes.length
+                                    && Arrays.equals(bytes, predPos + 1, predPos + 1 + rawLen,
+                                            predStringBytes, 0, rawLen);
+                            matched = (predOp == 0) == eq;
+                            if (singlePredField && bytes[p] == '{') skipResume = afterQuote;
+                            else if (emptyPred) parsedElemEnd = afterQuote;
+                        } else {
+                            reader.pos = predPos;
+                            JqValue pv = JqValues.parseValueBytes(reader, 0);
+                            matched = evalComparison(pv, predOp, predConst);
+                            if (singlePredField && bytes[p] == '{') skipResume = reader.pos;
+                            else if (emptyPred) { parsedElem = pv; parsedElemEnd = reader.pos; }
+                        }
+                    } else if (lead == '{' || lead == '[' || lead == '-'
+                            || (lead >= '0' && lead <= '9')
+                            || (lead == 't' && isTrueLiteral(bytes, predPos, end))
+                            || (lead == 'f' && isFalseLiteral(bytes, predPos, end))
+                            || (lead == 'n' && isNullLiteral(bytes, predPos, end))) {
+                        matched = (predOp == 1);
+                    } else {
+                        return null;
+                    }
+                } else {
+                    reader.pos = predPos;
+                    JqValue pv = JqValues.parseValueBytes(reader, 0);
+                    matched = evalComparison(pv, predOp, predConst);
+                    if (singlePredField && bytes[p] == '{') skipResume = reader.pos;
+                    else if (emptyPred) { parsedElem = pv; parsedElemEnd = reader.pos; }
+                }
+            }
+
+            if (!matched || reduceOp == 3) {
+                if (matched) matchCount++;
+                if (skipResume >= 0) {
+                    p = skipToContainerEnd(bytes, skipResume, end, kernel);
+                } else if (parsedElemEnd >= 0) {
+                    p = parsedElemEnd;
+                } else if (bytes[p] == '{' || bytes[p] == '[') {
+                    p = skipContainer(bytes, p, end, kernel);
+                } else {
+                    p = skipValue(bytes, p, end, kernel);
+                }
+                if (p < 0) return null;
+            } else {
+                JqValue val;
+                if (hasTail) {
+                    if (isNullLiteral(bytes, p, end)) {
+                        val = JqNull.NULL;
+                        p += 4;
+                    } else if (singleTailField && bytes[p] == '{') {
+                        int valPos = findFieldValue(bytes, p, end, tailField0, kernel);
+                        if (valPos == FALLBACK) return null;
+                        if (valPos == NOT_FOUND) {
+                            val = JqNull.NULL;
+                            p = skipContainer(bytes, p, end, kernel);
+                        } else {
+                            reader.pos = valPos;
+                            val = JqValues.parseValueBytes(reader, 0);
+                            p = skipToContainerEnd(bytes, reader.pos, end, kernel);
+                        }
+                        if (p < 0) return null;
+                    } else if (bytes[p] == '{' || bytes[p] == '[') {
+                        int valPos = navigateChain(bytes, p, end, tailFields, tailIndices, kernel);
+                        if (valPos == FALLBACK) return null;
+                        if (valPos == NOT_FOUND) {
+                            val = JqNull.NULL;
+                        } else {
+                            reader.pos = valPos;
+                            val = JqValues.parseValueBytes(reader, 0);
+                        }
+                        p = skipContainer(bytes, p, end, kernel);
+                        if (p < 0) return null;
+                    } else {
+                        return null;
+                    }
+                } else if (parsedElem != null) {
+                    val = parsedElem;
+                    p = parsedElemEnd;
+                } else {
+                    reader.pos = p;
+                    val = JqValues.parseValueBytes(reader, 0);
+                    p = reader.pos;
+                }
+
+                if (reduceOp == 0) {
+                    if (val instanceof JqNull) {
+                        if (!hasLong && acc == null) acc = JqNull.NULL;
+                    } else if (val instanceof JqNumber n && n.isLongBacked()
+                            && (hasLong || acc == null || acc instanceof JqNull)) {
+                        long v = n.longValue();
+                        if (!hasLong) {
+                            longAcc = v;
+                            hasLong = true;
+                            acc = null;
+                        } else {
+                            long sum = longAcc + v;
+                            if (((longAcc ^ sum) & (v ^ sum)) < 0) {
+                                acc = JqNumber.of(longAcc).add(n);
+                                hasLong = false;
+                            } else {
+                                longAcc = sum;
+                            }
+                        }
+                    } else {
+                        if (hasLong) {
+                            acc = JqNumber.of(longAcc);
+                            hasLong = false;
+                        }
+                        if (acc == null || acc instanceof JqNull) {
+                            acc = val;
+                        } else if (acc instanceof JqNumber a && val instanceof JqNumber b) {
+                            acc = a.add(b);
+                        } else if (strAcc != null && val instanceof JqString s) {
+                            strAcc.append(s.stringValue());
+                        } else if (acc instanceof JqString a && val instanceof JqString b) {
+                            strAcc = new StringBuilder(a.stringValue().length() + b.stringValue().length() + 32);
+                            strAcc.append(a.stringValue()).append(b.stringValue());
+                        } else {
+                            return null; // array/object merge or type error -> exact VM behavior
+                        }
+                    }
+                } else if (reduceOp == 1) {
+                    if (acc == null || val.compareTo(acc) < 0) acc = val;
+                } else {
+                    if (acc == null || val.compareTo(acc) > 0) acc = val;
+                }
+            }
+
+            p = skipWs(bytes, p, end);
+            if (p >= end) return null;
+            byte sep = bytes[p];
+            if (sep == ']') {
+                if (reduceOp == 3) return JqNumber.of(matchCount);
+                if (hasLong) return JqNumber.of(longAcc);
+                if (strAcc != null) return JqString.of(strAcc.toString());
+                return acc != null ? acc : JqNull.NULL;
+            }
+            if (sep != ',') return null;
+            p = skipWs(bytes, p + 1, end);
+            if (p >= end || bytes[p] == ']') return null;
+        }
+    }
+
     private static boolean evalComparison(JqValue actual, int op, JqValue expected) {
         return switch (op) {
             case 0 -> actual.equals(expected);
@@ -925,6 +1198,8 @@ final class JsonByteSkipper {
             case 3 -> actual.compareTo(expected) <= 0;
             case 4 -> actual.compareTo(expected) > 0;
             case 5 -> actual.compareTo(expected) >= 0;
+            case 6 -> actual.isTruthy();
+            case 7 -> !actual.isTruthy();
             default -> false;
         };
     }

@@ -112,17 +112,21 @@ class JqDocumentQueryTest {
         String json = "{\"a\":1,\"b\":{\"x\":10,\"y\":20},\"a\":{\"nested\":[1,2,3]},"
                 + "\"b\":99,\"c\":\"keep\",\"a\":42}";
         String[] exprs = {
-                ".a", ".b", ".c", "{a, b, c}", "length", "keys",
+                ".a", ".b", ".c", "{a, b, c}", "length", "keys", "keys_unsorted",
                 ".a | type", ".b | type", "has(\"a\")", "has(\"b\")", "has(\"c\")", "has(\"x\")"
         };
         for (String expr : exprs) {
             assertMatchesStrict(expr, json, keepLast);
         }
         // Inside an array of objects with KEEP_LAST duplicates
-        String arr = "[{\"id\":1,\"v\":\"old\",\"v\":\"new\"},{\"id\":2,\"v\":{\"big\":1},\"v\":\"flat\"}]";
+        String arr = "[{\"id\":1,\"v\":\"old\",\"v\":\"new\",\"n\":10},{\"id\":2,\"v\":{\"big\":1},\"v\":\"flat\",\"n\":20}]";
         assertMatchesStrict("[.[] | .v]", arr, keepLast);
+        assertMatchesStrict("map(.v)", arr, keepLast);
         assertMatchesStrict("[.[] | {id, v}]", arr, keepLast);
         assertMatchesStrict("[.[] | select(.v == \"new\") | .id]", arr, keepLast);
+        assertMatchesStrict("map(select(.v == \"new\")) | length", arr, keepLast);
+        assertMatchesStrict("map(.n) | add", arr, keepLast);
+        assertMatchesStrict("map(.n) | max", arr, keepLast);
     }
 
     @Test

@@ -58,40 +58,52 @@ final class BytePathPlan {
     private static final int[] EMPTY_INDICES = new int[0];
 
     enum Kind {
-        CHAIN, COLLECT_FIELD, OBJECT_CONSTRUCT, LENGTH, KEYS, COLLECT_OBJECT,
-        TYPE, HAS, COLLECT_SELECT
+        CHAIN, COLLECT_FIELD, OBJECT_CONSTRUCT, LENGTH, KEYS, KEYS_UNSORTED,
+        COLLECT_OBJECT, TYPE, HAS, COLLECT_SELECT, COLLECT_REDUCE
     }
 
-    // Encoded comparison ops for COLLECT_SELECT (kept as ints to avoid cross-package enum coupling)
+    // Encoded comparison/truthiness ops for COLLECT_SELECT / COLLECT_REDUCE
+    static final int OP_NONE = -1;
     static final int OP_EQ = 0;
     static final int OP_NEQ = 1;
     static final int OP_LT = 2;
     static final int OP_LE = 3;
     static final int OP_GT = 4;
     static final int OP_GE = 5;
+    static final int OP_TRUTHY = 6;
+    static final int OP_FALSY = 7;
+
+    // Encoded reduction ops for COLLECT_REDUCE
+    static final int REDUCE_NONE = -1;
+    static final int REDUCE_ADD = 0;
+    static final int REDUCE_MIN = 1;
+    static final int REDUCE_MAX = 2;
+    static final int REDUCE_COUNT = 3;
 
     final Kind kind;
     // Primary steps (for CHAIN) or prefix steps (for COLLECT_* / OBJECT_CONSTRUCT / builtins)
     final byte[][] fields;
     final int[] indices;
-    // Tail steps for COLLECT_FIELD / COLLECT_SELECT (or single target key/index for HAS)
+    // Tail steps for COLLECT_FIELD / COLLECT_SELECT / COLLECT_REDUCE (or single target key/index for HAS)
     final byte[][] tailFields;
     final int[] tailIndices;
     // Output layout and source wire keys for OBJECT_CONSTRUCT / COLLECT_OBJECT / COLLECT_SELECT
     final String[] outKeys;
     final byte[][] srcFields;
-    // Predicate fields/op/constant for COLLECT_SELECT
+    // Predicate fields/op/constant for COLLECT_SELECT / COLLECT_REDUCE
     final byte[][] predFields;
     final int[] predIndices;
     final int predOp;
     final JqValue predConst;
     final byte[] predStringBytes;
+    // Reduction op for COLLECT_REDUCE
+    final int reduceOp;
 
     private BytePathPlan(Kind kind, byte[][] fields, int[] indices,
                          byte[][] tailFields, int[] tailIndices,
                          String[] outKeys, byte[][] srcFields) {
         this(kind, fields, indices, tailFields, tailIndices, outKeys, srcFields,
-                null, null, -1, null, null);
+                null, null, OP_NONE, null, null, REDUCE_NONE);
     }
 
     private BytePathPlan(Kind kind, byte[][] fields, int[] indices,
@@ -99,6 +111,16 @@ final class BytePathPlan {
                          String[] outKeys, byte[][] srcFields,
                          byte[][] predFields, int[] predIndices,
                          int predOp, JqValue predConst, byte[] predStringBytes) {
+        this(kind, fields, indices, tailFields, tailIndices, outKeys, srcFields,
+                predFields, predIndices, predOp, predConst, predStringBytes, REDUCE_NONE);
+    }
+
+    private BytePathPlan(Kind kind, byte[][] fields, int[] indices,
+                         byte[][] tailFields, int[] tailIndices,
+                         String[] outKeys, byte[][] srcFields,
+                         byte[][] predFields, int[] predIndices,
+                         int predOp, JqValue predConst, byte[] predStringBytes,
+                         int reduceOp) {
         this.kind = kind;
         this.fields = fields;
         this.indices = indices;
@@ -111,6 +133,7 @@ final class BytePathPlan {
         this.predOp = predOp;
         this.predConst = predConst;
         this.predStringBytes = predStringBytes;
+        this.reduceOp = reduceOp;
     }
 
     /** Execute this plan on raw UTF-8 JSON bytes, or return {@code null} to fall back. */
@@ -125,12 +148,16 @@ final class BytePathPlan {
                     fields, indices, outKeys, srcFields);
             case LENGTH -> JqValues.lengthFromBytes(bytes, offset, length, fields, indices);
             case KEYS -> JqValues.keysFromBytes(bytes, offset, length, fields, indices);
+            case KEYS_UNSORTED -> JqValues.keysUnsortedFromBytes(bytes, offset, length, fields, indices);
             case TYPE -> JqValues.typeFromBytes(bytes, offset, length, fields, indices);
             case HAS -> JqValues.hasFromBytes(bytes, offset, length, fields, indices,
                     tailFields[0], tailIndices[0]);
             case COLLECT_SELECT -> JqValues.extractCollectSelect(bytes, offset, length,
                     fields, indices, predFields, predIndices, predOp, predConst, predStringBytes,
                     tailFields, tailIndices, outKeys, srcFields);
+            case COLLECT_REDUCE -> JqValues.extractCollectReduce(bytes, offset, length,
+                    fields, indices, predFields, predIndices, predOp, predConst, predStringBytes,
+                    tailFields, tailIndices, reduceOp);
         };
     }
 
@@ -146,12 +173,16 @@ final class BytePathPlan {
                     fields, indices, outKeys, srcFields);
             case LENGTH -> JqValues.lengthFromDocument(doc, fields, indices);
             case KEYS -> JqValues.keysFromDocument(doc, fields, indices);
+            case KEYS_UNSORTED -> JqValues.keysUnsortedFromDocument(doc, fields, indices);
             case TYPE -> JqValues.typeFromDocument(doc, fields, indices);
             case HAS -> JqValues.hasFromDocument(doc, fields, indices,
                     tailFields[0], tailIndices[0]);
             case COLLECT_SELECT -> JqValues.extractCollectSelect(doc,
                     fields, indices, predFields, predIndices, predOp, predConst, predStringBytes,
                     tailFields, tailIndices, outKeys, srcFields);
+            case COLLECT_REDUCE -> JqValues.extractCollectReduce(doc,
+                    fields, indices, predFields, predIndices, predOp, predConst, predStringBytes,
+                    tailFields, tailIndices, reduceOp);
         };
     }
 
@@ -168,23 +199,45 @@ final class BytePathPlan {
         if (length != null) return length;
         BytePathPlan keys = tryCompileBuiltinTail(ast, "keys", Kind.KEYS);
         if (keys != null) return keys;
+        BytePathPlan keysUnsorted = tryCompileBuiltinTail(ast, "keys_unsorted", Kind.KEYS_UNSORTED);
+        if (keysUnsorted != null) return keysUnsorted;
         BytePathPlan type = tryCompileBuiltinTail(ast, "type", Kind.TYPE);
         if (type != null) return type;
         BytePathPlan has = tryCompileHas(ast);
         if (has != null) return has;
 
-        // 2. Try collect shapes: select, object projection, field chain
+        // 1c. Streaming array reductions: add/min/max over an array or collect,
+        //     and length over a filtered collect ([... | select(...)] | length).
+        BytePathPlan reduce = tryCompileCollectReduce(ast);
+        if (reduce != null) return reduce;
+
+        // 2. Try collect shapes: [.prefix[] | ...] and (<prefix> |)? map(...)
         if (ast instanceof JqExpr.ArrayConstructExpr arr && arr.body() != null) {
-            BytePathPlan collectSelect = tryCompileCollectSelect(arr.body());
-            if (collectSelect != null) return collectSelect;
-            BytePathPlan collectObject = tryCompileCollectObject(arr.body());
-            if (collectObject != null) return collectObject;
-            BytePathPlan collect = tryCompileCollectField(arr.body());
+            BytePathPlan collect = compileArrayBody(arr.body());
             if (collect != null) return collect;
         }
+        BytePathPlan mapped = tryCompileMap(ast);
+        if (mapped != null) return mapped;
 
         // 3. Try flat object projection: {a, b} or .prefix | {a, b}
         return tryCompileObjectConstruct(ast);
+    }
+
+    private static BytePathPlan compileArrayBody(JqExpr body) {
+        BytePathPlan collectSelect = tryCompileCollectSelect(body);
+        if (collectSelect != null) return collectSelect;
+        BytePathPlan collectObject = tryCompileCollectObject(body);
+        if (collectObject != null) return collectObject;
+        return tryCompileCollectField(body);
+    }
+
+    private static boolean extractChainStages(List<JqExpr> stages, int count, StepList out) {
+        for (int i = 0; i < count; i++) {
+            JqExpr stage = stages.get(i);
+            if (stage instanceof JqExpr.IdentityExpr) continue;
+            if (!extractChain(stage, out)) return false;
+        }
+        return true;
     }
 
     /**
@@ -195,21 +248,15 @@ final class BytePathPlan {
      * value; booleans error; null has no keys).
      */
     private static BytePathPlan tryCompileBuiltinTail(JqExpr ast, String builtin, Kind kind) {
-        JqExpr prefixExpr = null;
-        if (ast instanceof JqExpr.PipeExpr pipe
-                && pipe.right() instanceof JqExpr.FuncCallExpr call
-                && call.name().equals(builtin) && call.args().isEmpty()) {
-            prefixExpr = pipe.left();
-        } else if (ast instanceof JqExpr.FuncCallExpr call
-                && call.name().equals(builtin) && call.args().isEmpty()) {
-            // bare builtin: the whole document is the target
-        } else {
+        List<JqExpr> stages = new ArrayList<>();
+        flattenPipe(ast, stages);
+        if (stages.isEmpty()) return null;
+        if (!(stages.getLast() instanceof JqExpr.FuncCallExpr call)
+                || !call.name().equals(builtin) || !call.args().isEmpty()) {
             return null;
         }
         StepList prefix = new StepList();
-        if (prefixExpr != null && !(prefixExpr instanceof JqExpr.IdentityExpr)) {
-            if (!extractChain(prefixExpr, prefix)) return null;
-        }
+        if (!extractChainStages(stages, stages.size() - 1, prefix)) return null;
         return new BytePathPlan(kind,
                 prefix.isEmpty() ? EMPTY_FIELDS : prefix.toFields(),
                 prefix.isEmpty() ? EMPTY_INDICES : prefix.toIndices(),
@@ -223,17 +270,11 @@ final class BytePathPlan {
      * strings decline so the VM path runs unchanged.
      */
     private static BytePathPlan tryCompileHas(JqExpr ast) {
-        JqExpr prefixExpr = null;
-        JqExpr.FuncCallExpr call;
-        if (ast instanceof JqExpr.PipeExpr pipe
-                && pipe.right() instanceof JqExpr.FuncCallExpr c
-                && c.name().equals("has") && c.args().size() == 1) {
-            prefixExpr = pipe.left();
-            call = c;
-        } else if (ast instanceof JqExpr.FuncCallExpr c
-                && c.name().equals("has") && c.args().size() == 1) {
-            call = c;
-        } else {
+        List<JqExpr> stages = new ArrayList<>();
+        flattenPipe(ast, stages);
+        if (stages.isEmpty()) return null;
+        if (!(stages.getLast() instanceof JqExpr.FuncCallExpr call)
+                || !call.name().equals("has") || call.args().size() != 1) {
             return null;
         }
         if (!(call.args().getFirst() instanceof JqExpr.LiteralExpr lit)) {
@@ -253,9 +294,7 @@ final class BytePathPlan {
             return null;
         }
         StepList prefix = new StepList();
-        if (prefixExpr != null && !(prefixExpr instanceof JqExpr.IdentityExpr)) {
-            if (!extractChain(prefixExpr, prefix)) return null;
-        }
+        if (!extractChainStages(stages, stages.size() - 1, prefix)) return null;
         return new BytePathPlan(Kind.HAS,
                 prefix.isEmpty() ? EMPTY_FIELDS : prefix.toFields(),
                 prefix.isEmpty() ? EMPTY_INDICES : prefix.toIndices(),
@@ -263,18 +302,155 @@ final class BytePathPlan {
     }
 
     /**
+     * Detect {@code (<chain> |)? map(<body>)} and compile it into the same
+     * {@code COLLECT_SELECT} / {@code COLLECT_OBJECT} / {@code COLLECT_FIELD}
+     * plan as {@code [<chain>[] | <body>]}. Non-array inputs decline in the
+     * executors so the VM throws the exact {@code map requires array input}
+     * error.
+     */
+    private static BytePathPlan tryCompileMap(JqExpr ast) {
+        List<JqExpr> stages = new ArrayList<>();
+        flattenPipe(ast, stages);
+        return compileMapStages(stages, stages.size());
+    }
+
+    private static BytePathPlan compileMapStages(List<JqExpr> stages, int count) {
+        if (count == 0) return null;
+        if (!(stages.get(count - 1) instanceof JqExpr.FuncCallExpr call)
+                || !call.name().equals("map") || call.args().size() != 1) {
+            return null;
+        }
+        StepList prefix = new StepList();
+        if (!extractChainStages(stages, count - 1, prefix)) return null;
+        return compileCollectTarget(prefix, call.args().getFirst());
+    }
+
+    private static BytePathPlan compileCollectTarget(StepList prefix, JqExpr elemExpr) {
+        List<JqExpr> bodyStages = new ArrayList<>();
+        flattenPipe(elemExpr, bodyStages);
+        if (bodyStages.isEmpty()) return null;
+
+        byte[][] pFields = prefix.isEmpty() ? EMPTY_FIELDS : prefix.toFields();
+        int[] pIndices = prefix.isEmpty() ? EMPTY_INDICES : prefix.toIndices();
+
+        // 1. select(<pred>) [| <tail>]
+        if (bodyStages.getFirst() instanceof JqExpr.FuncCallExpr sel
+                && sel.name().equals("select") && sel.args().size() == 1) {
+            return compileSelectTail(pFields, pIndices, sel.args().getFirst(), bodyStages, 1);
+        }
+
+        // 2. Flat object projection: map({a, b})
+        if (bodyStages.size() == 1 && bodyStages.getFirst() instanceof JqExpr.ObjectConstructExpr) {
+            BytePathPlan proj = tryCompileObjectConstruct(bodyStages.getFirst());
+            if (proj == null || proj.kind != Kind.OBJECT_CONSTRUCT) return null;
+            return new BytePathPlan(Kind.COLLECT_OBJECT, pFields, pIndices,
+                    null, null, proj.outKeys, proj.srcFields);
+        }
+
+        // 3. Field/index chain: map(.a.b)
+        StepList tail = new StepList();
+        if (extractChainStages(bodyStages, bodyStages.size(), tail) && !tail.isEmpty()) {
+            return new BytePathPlan(Kind.COLLECT_FIELD, pFields, pIndices,
+                    tail.toFields(), tail.toIndices(), null, null);
+        }
+        return null;
+    }
+
+    /**
+     * Detect streaming array reductions without building an intermediate
+     * {@code JqArray}:
+     * <ul>
+     *   <li>{@code (<chain> |)? (add|min|max)}</li>
+     *   <li>{@code [<chain>[] | <tail>] | (add|min|max)}</li>
+     *   <li>{@code (<chain> |)? map(<tail>) | (add|min|max)}</li>
+     *   <li>{@code [<chain>[] | select(<pred>) (| <tail>)?] | (add|min|max)}</li>
+     *   <li>{@code (<chain> |)? map(select(<pred>) (| <tail>)?) | (add|min|max)}</li>
+     *   <li>{@code [<chain>[] | select(<pred>)] | length} and
+     *       {@code (<chain> |)? map(select(<pred>)) | length}</li>
+     * </ul>
+     */
+    private static BytePathPlan tryCompileCollectReduce(JqExpr ast) {
+        List<JqExpr> stages = new ArrayList<>();
+        flattenPipe(ast, stages);
+        if (stages.isEmpty()) return null;
+        if (!(stages.getLast() instanceof JqExpr.FuncCallExpr call) || !call.args().isEmpty()) {
+            return null;
+        }
+        int reduceOp = switch (call.name()) {
+            case "add" -> REDUCE_ADD;
+            case "min" -> REDUCE_MIN;
+            case "max" -> REDUCE_MAX;
+            case "length" -> REDUCE_COUNT;
+            default -> REDUCE_NONE;
+        };
+        if (reduceOp == REDUCE_NONE) return null;
+
+        int leftCount = stages.size() - 1;
+        // 1. Bare or plain-chain prefix: add/min/max over the target array directly.
+        //    (Plain-chain | length is already handled by Kind.LENGTH.)
+        if (reduceOp != REDUCE_COUNT) {
+            StepList prefix = new StepList();
+            if (extractChainStages(stages, leftCount, prefix)) {
+                return new BytePathPlan(Kind.COLLECT_REDUCE,
+                        prefix.isEmpty() ? EMPTY_FIELDS : prefix.toFields(),
+                        prefix.isEmpty() ? EMPTY_INDICES : prefix.toIndices(),
+                        null, null, null, null,
+                        EMPTY_FIELDS, EMPTY_INDICES, OP_NONE, null, null, reduceOp);
+            }
+        }
+
+        // 2. Left side is a single ArrayConstructExpr or a (<chain> |)? map(...) pipeline.
+        BytePathPlan inner = null;
+        if (leftCount == 1 && stages.getFirst() instanceof JqExpr.ArrayConstructExpr arr && arr.body() != null) {
+            inner = compileArrayBody(arr.body());
+        } else if (leftCount >= 1) {
+            inner = compileMapStages(stages, leftCount);
+        }
+        if (inner == null) return null;
+
+        if (reduceOp == REDUCE_COUNT) {
+            // Only filtered collections without projection/tail can count without
+            // materializing or risking tail-indexing errors on scalar elements.
+            if (inner.kind == Kind.COLLECT_SELECT && inner.tailFields == null && inner.outKeys == null) {
+                return new BytePathPlan(Kind.COLLECT_REDUCE,
+                        inner.fields, inner.indices,
+                        null, null, null, null,
+                        inner.predFields, inner.predIndices, inner.predOp,
+                        inner.predConst, inner.predStringBytes, REDUCE_COUNT);
+            }
+            return null;
+        }
+
+        if (inner.kind == Kind.COLLECT_FIELD) {
+            return new BytePathPlan(Kind.COLLECT_REDUCE,
+                    inner.fields, inner.indices,
+                    inner.tailFields, inner.tailIndices, null, null,
+                    EMPTY_FIELDS, EMPTY_INDICES, OP_NONE, null, null, reduceOp);
+        }
+        if (inner.kind == Kind.COLLECT_SELECT && inner.outKeys == null) {
+            return new BytePathPlan(Kind.COLLECT_REDUCE,
+                    inner.fields, inner.indices,
+                    inner.tailFields, inner.tailIndices, null, null,
+                    inner.predFields, inner.predIndices, inner.predOp,
+                    inner.predConst, inner.predStringBytes, reduceOp);
+        }
+        return null;
+    }
+
+    /**
      * Detect the filtered-collection shape:
-     * {@code [.prefix[] | select(<predChain> <op> <const>) | <tail>]} where
-     * {@code <op>} is one of the six comparisons, {@code <const>} is a
-     * scalar literal (including negated numbers, on either side of the
-     * comparison), and {@code <tail>} is absent (identity), a field/index
-     * chain, or a flat object projection.
+     * {@code [.prefix[] | select(<pred>) | <tail>]} where {@code <pred>} is
+     * either a comparison against a scalar literal (on either side), a
+     * truthiness chain ({@code .active}, {@code .a.b}, {@code .}), or a
+     * negated truthiness chain ({@code .active | not}, {@code not}), and
+     * {@code <tail>} is absent (identity), a field/index chain, or a flat
+     * object projection.
      */
     private static BytePathPlan tryCompileCollectSelect(JqExpr body) {
         // Explicit pipes '|' are right-associative while dot-chains '.a.b'
         // are left-associative, so flatten PipeExpr in-order into stages:
         //   stages[0]   = IterateExpr(prefix)
-        //   stages[1]   = select(<comparison>)
+        //   stages[1]   = select(<predicate>)
         //   stages[2..] = optional tail (empty, flat {a, b}, or field/index chain)
         List<JqExpr> stages = new ArrayList<>();
         flattenPipe(body, stages);
@@ -285,51 +461,76 @@ final class BytePathPlan {
                 || !sel.name().equals("select") || sel.args().size() != 1) {
             return null;
         }
-        if (!(sel.args().getFirst() instanceof JqExpr.ComparisonExpr cmp)) {
-            return null;
-        }
-
-        // Normalize comparison so the element chain is on the left and the constant on the right.
-        JqExpr predExpr;
-        JqValue predConst;
-        int predOp;
-        JqValue rightConst = extractLiteralConstant(cmp.right());
-        JqValue leftConst = extractLiteralConstant(cmp.left());
-        if (rightConst != null && leftConst == null) {
-            predExpr = cmp.left();
-            predConst = rightConst;
-            predOp = encodeOp(cmp.op(), false);
-        } else if (leftConst != null && rightConst == null) {
-            predExpr = cmp.right();
-            predConst = leftConst;
-            predOp = encodeOp(cmp.op(), true);
-        } else {
-            return null; // both literals or neither is a literal
-        }
-
-        StepList predSteps = new StepList();
-        if (!(predExpr instanceof JqExpr.IdentityExpr)) {
-            if (!extractChain(predExpr, predSteps)) return null;
-        }
 
         StepList prefix = new StepList();
         if (iter.expr() != null && !(iter.expr() instanceof JqExpr.IdentityExpr)) {
             if (!extractChain(iter.expr(), prefix)) return null;
+        }
+        return compileSelectTail(
+                prefix.isEmpty() ? EMPTY_FIELDS : prefix.toFields(),
+                prefix.isEmpty() ? EMPTY_INDICES : prefix.toIndices(),
+                sel.args().getFirst(), stages, 2);
+    }
+
+    private static BytePathPlan compileSelectTail(byte[][] pFields, int[] pIndices,
+                                                  JqExpr predArg, List<JqExpr> stages, int tailStart) {
+        StepList predSteps = new StepList();
+        JqValue predConst = null;
+        int predOp;
+
+        if (predArg instanceof JqExpr.ComparisonExpr cmp) {
+            // Normalize comparison so the element chain is on the left and the constant on the right.
+            JqExpr predExpr;
+            JqValue rightConst = extractLiteralConstant(cmp.right());
+            JqValue leftConst = extractLiteralConstant(cmp.left());
+            if (rightConst != null && leftConst == null) {
+                predExpr = cmp.left();
+                predConst = rightConst;
+                predOp = encodeOp(cmp.op(), false);
+            } else if (leftConst != null && rightConst == null) {
+                predExpr = cmp.right();
+                predConst = leftConst;
+                predOp = encodeOp(cmp.op(), true);
+            } else {
+                return null; // both literals or neither is a literal
+            }
+            if (!(predExpr instanceof JqExpr.IdentityExpr)) {
+                if (!extractChain(predExpr, predSteps)) return null;
+            }
+        } else if (predArg instanceof JqExpr.NotExpr notExpr) {
+            predOp = OP_FALSY;
+            if (!(notExpr.expr() instanceof JqExpr.IdentityExpr)) {
+                if (!extractChain(notExpr.expr(), predSteps)) return null;
+            }
+        } else {
+            // Truthiness or negated truthiness: .flag, .a.b, ., .flag | not, not
+            List<JqExpr> predStages = new ArrayList<>();
+            flattenPipe(predArg, predStages);
+            if (predStages.isEmpty()) return null;
+            int chainCount = predStages.size();
+            if (predStages.getLast() instanceof JqExpr.FuncCallExpr fc
+                    && fc.name().equals("not") && fc.args().isEmpty()) {
+                predOp = OP_FALSY;
+                chainCount--;
+            } else {
+                predOp = OP_TRUTHY;
+            }
+            if (!extractChainStages(predStages, chainCount, predSteps)) return null;
         }
 
         byte[][] tailFields = null;
         int[] tailIndices = null;
         String[] outKeys = null;
         byte[][] srcFields = null;
-        int tailCount = stages.size() - 2;
-        if (tailCount == 1 && stages.get(2) instanceof JqExpr.ObjectConstructExpr) {
-            BytePathPlan proj = tryCompileObjectConstruct(stages.get(2));
+        int tailCount = stages.size() - tailStart;
+        if (tailCount == 1 && stages.get(tailStart) instanceof JqExpr.ObjectConstructExpr) {
+            BytePathPlan proj = tryCompileObjectConstruct(stages.get(tailStart));
             if (proj == null || proj.kind != Kind.OBJECT_CONSTRUCT) return null;
             outKeys = proj.outKeys;
             srcFields = proj.srcFields;
         } else if (tailCount > 0) {
             StepList tail = new StepList();
-            for (int i = 2; i < stages.size(); i++) {
+            for (int i = tailStart; i < stages.size(); i++) {
                 if (!extractChain(stages.get(i), tail)) return null;
             }
             if (!tail.isEmpty()) {
@@ -344,8 +545,7 @@ final class BytePathPlan {
         }
 
         return new BytePathPlan(Kind.COLLECT_SELECT,
-                prefix.isEmpty() ? EMPTY_FIELDS : prefix.toFields(),
-                prefix.isEmpty() ? EMPTY_INDICES : prefix.toIndices(),
+                pFields, pIndices,
                 tailFields, tailIndices, outKeys, srcFields,
                 predSteps.isEmpty() ? EMPTY_FIELDS : predSteps.toFields(),
                 predSteps.isEmpty() ? EMPTY_INDICES : predSteps.toIndices(),

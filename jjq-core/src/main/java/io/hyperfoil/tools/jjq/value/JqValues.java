@@ -2857,6 +2857,12 @@ public final class JqValues {
     }
 
     /** @hidden */
+    public static JqValue keysUnsortedFromBytes(byte[] bytes, int offset, int length,
+                                                byte[][] prefixFields, int[] prefixIndices) {
+        return JsonByteSkipper.extractKeysUnsorted(bytes, offset, length, prefixFields, prefixIndices);
+    }
+
+    /** @hidden */
     public static JqValue typeFromBytes(byte[] bytes, int offset, int length,
                                         byte[][] prefixFields, int[] prefixIndices) {
         return JsonByteSkipper.extractType(bytes, offset, length, prefixFields, prefixIndices);
@@ -2880,6 +2886,18 @@ public final class JqValues {
         return JsonByteSkipper.extractCollectSelect(bytes, offset, length,
                 prefixFields, prefixIndices, predFields, predIndices, predOp, predConst, predStringBytes,
                 tailFields, tailIndices, outKeys, srcFields);
+    }
+
+    /** @hidden */
+    public static JqValue extractCollectReduce(byte[] bytes, int offset, int length,
+                                               byte[][] prefixFields, int[] prefixIndices,
+                                               byte[][] predFields, int[] predIndices,
+                                               int predOp, JqValue predConst, byte[] predStringBytes,
+                                               byte[][] tailFields, int[] tailIndices,
+                                               int reduceOp) {
+        return JsonByteSkipper.extractCollectReduce(bytes, offset, length,
+                prefixFields, prefixIndices, predFields, predIndices, predOp, predConst, predStringBytes,
+                tailFields, tailIndices, reduceOp);
     }
 
     /** @hidden */
@@ -2915,7 +2933,12 @@ public final class JqValues {
 
     /** @hidden */
     public static JqValue keysFromDocument(JqDocument doc, byte[][] prefixFields, int[] prefixIndices) {
-        return TapeNavigator.extractKeys(doc, prefixFields, prefixIndices);
+        return TapeNavigator.extractKeys(doc, prefixFields, prefixIndices, true);
+    }
+
+    /** @hidden */
+    public static JqValue keysUnsortedFromDocument(JqDocument doc, byte[][] prefixFields, int[] prefixIndices) {
+        return TapeNavigator.extractKeys(doc, prefixFields, prefixIndices, false);
     }
 
     /** @hidden */
@@ -2939,6 +2962,18 @@ public final class JqValues {
         return TapeNavigator.extractCollectSelect(doc,
                 prefixFields, prefixIndices, predFields, predIndices, predOp, predConst, predStringBytes,
                 tailFields, tailIndices, outKeys, srcFields);
+    }
+
+    /** @hidden */
+    public static JqValue extractCollectReduce(JqDocument doc,
+                                               byte[][] prefixFields, int[] prefixIndices,
+                                               byte[][] predFields, int[] predIndices,
+                                               int predOp, JqValue predConst, byte[] predStringBytes,
+                                               byte[][] tailFields, int[] tailIndices,
+                                               int reduceOp) {
+        return TapeNavigator.extractCollectReduce(doc,
+                prefixFields, prefixIndices, predFields, predIndices, predOp, predConst, predStringBytes,
+                tailFields, tailIndices, reduceOp);
     }
 
     static JqValue parseValueBytes(JsonByteReader r, int depth) {
