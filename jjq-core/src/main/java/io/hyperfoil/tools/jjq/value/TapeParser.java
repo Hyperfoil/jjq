@@ -19,15 +19,56 @@ final class TapeParser {
 
     private static final int DUP_LINEAR_MAX = 32;
 
+    /**
+     * Optional accelerated SIMD tape parser (jjq-vector, issue #218 Phase 3),
+     * discovered once. Null when the module is absent — scalar parsing below
+     * runs unchanged, keeping jjq-core dependency-free.
+     */
+    private static final JsonTapeParseKernel TAPE_KERNEL = loadTapeKernel();
+
+    private static JsonTapeParseKernel loadTapeKernel() {
+        try {
+            var it = java.util.ServiceLoader.load(JsonTapeParseKernel.class).iterator();
+            return it.hasNext() ? it.next() : null;
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
     private TapeParser() {}
 
     static JqDocument parseLenient(byte[] d, int offset, int length) {
+        JsonTapeParseKernel kernel = TAPE_KERNEL;
+        if (kernel != null && kernel.isEnabled()) {
+            JqDocument fast = tryVectorParse(kernel, d, offset, length, false, JqValues.MAX_PARSE_DEPTH,
+                    ParseOptions.BomPolicy.STRIP);
+            if (fast != null) return fast;
+        }
         return new Builder(d, offset, length, false, JqValues.MAX_PARSE_DEPTH,
                 ParseOptions.BomPolicy.STRIP, ParseOptions.DuplicatePolicy.TRUST_UNIQUE, false)
                 .parse();
     }
 
     static JqDocument parseStrict(byte[] d, int offset, int length, ParseOptions options) {
+        // Under TRUST_UNIQUE, try the single-pass SIMD kernel BEFORE Utf8.validate:
+        // a non-null kernel result proves strict grammar AND UTF-8 validity in one
+        // pass. Declines and invalid inputs fall through to Utf8.validate + scalar.
+        if (options.duplicatePolicy() == ParseOptions.DuplicatePolicy.TRUST_UNIQUE) {
+            JsonTapeParseKernel kernel = TAPE_KERNEL;
+            if (kernel != null && kernel.isEnabled()) {
+                boolean nulOk = true;
+                if (options.nulPolicy() == ParseOptions.NulPolicy.REJECT) {
+                    for (int i = offset, e = offset + length; i < e; i++) {
+                        if (d[i] == 0) { nulOk = false; break; }
+                    }
+                }
+                if (nulOk) {
+                    JqDocument fast = tryVectorParse(kernel, d, offset, length, true,
+                            options.maxDepth(), options.bomPolicy());
+                    if (fast != null) return fast;
+                }
+            }
+        }
         int bad = Utf8.validate(d, offset, length);
         if (bad >= 0) throw JqValues.utf8Error(d, offset, bad);
         if (options.nulPolicy() == ParseOptions.NulPolicy.REJECT) {
@@ -44,6 +85,23 @@ final class TapeParser {
                 options.bomPolicy(), options.duplicatePolicy(),
                 options.loneSurrogatePolicy() == ParseOptions.LoneSurrogatePolicy.REPLACE)
                 .parse();
+    }
+
+    private static JqDocument tryVectorParse(JsonTapeParseKernel kernel, byte[] d,
+                                             int offset, int length, boolean strict,
+                                             int maxDepth, ParseOptions.BomPolicy bomPolicy) {
+        int end = offset + length;
+        int p = skipWs(d, offset, end);
+        if (p >= end) return null; // empty -> scalar
+        if (end - p >= 3 && (d[p] & 0xFF) == 0xEF
+                && (d[p + 1] & 0xFF) == 0xBB && (d[p + 2] & 0xFF) == 0xBF) {
+            if (strict && bomPolicy == ParseOptions.BomPolicy.REJECT) return null;
+            p = skipWs(d, p + 3, end);
+            if (p >= end) return null;
+        }
+        JsonTapeParseKernel.Result res = kernel.parse(d, p, end, maxDepth);
+        if (res == null) return null;
+        return new JqDocument(d, offset, length, res.tape(), res.size(), false, strict);
     }
 
     private static int skipWs(byte[] d, int p, int end) {

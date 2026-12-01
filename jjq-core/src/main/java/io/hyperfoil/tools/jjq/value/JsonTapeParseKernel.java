@@ -1,0 +1,56 @@
+package io.hyperfoil.tools.jjq.value;
+
+/**
+ * Optional service-provider interface for accelerating {@link JqDocument}
+ * tape parsing (issue #218 Phase 3).
+ *
+ * <p>Implemented by the opt-in {@code jjq-vector} module (JDK 27+,
+ * Vector API) and discovered via {@link java.util.ServiceLoader}. This
+ * interface lives in {@code jjq-core} so the core module keeps zero
+ * compile-time dependencies: when no implementation is on the classpath,
+ * {@code jjq-core} runs its portable scalar {@code TapeParser} unchanged.</p>
+ *
+ * <p>Not intended for direct use by application code.</p>
+ */
+public interface JsonTapeParseKernel {
+
+    /** Built tape buffer and used node count returned by {@link #parse}. */
+    record Result(long[] tape, int size) {}
+
+    /**
+     * True when the accelerated path may run. Read dynamically so callers
+     * and tests can toggle implementations at runtime (for example via
+     * {@code -Djjq.vector.enabled=false}).
+     */
+    boolean isEnabled();
+
+    /**
+     * Parse {@code [start, end)} into a {@link JqDocument}-compatible
+     * {@code long[]} tape, proving strict JSON grammar and UTF-8 validity
+     * in a single pass.
+     *
+     * <p>Pre-conditions (checked by caller before dispatching):</p>
+     * <ul>
+     *   <li>BOM already handled (stripped or rejected)</li>
+     *   <li>Empty/whitespace-only range already handled</li>
+     *   <li>Raw-NUL policy already applied</li>
+     *   <li>Duplicate policy is lenient or {@code TRUST_UNIQUE}</li>
+     *   <li>{@code start} points at the first non-whitespace byte</li>
+     * </ul>
+     *
+     * <p>Contract: returns a non-null {@link Result} ONLY when the range
+     * positively holds one strict-valid, UTF-8-valid JSON value (with
+     * trailing whitespace only) whose tape layout matches {@code TapeParser}
+     * exactly. Returns {@code null} on any decline (pretty-printed,
+     * escape-bearing, non-ASCII, numeric/nested-dense heads) OR invalid
+     * input so the caller runs scalar {@code TapeParser} (and UTF-8
+     * validation in strict mode) for the definitive result or error.</p>
+     *
+     * @param bytes    the UTF-8 JSON buffer
+     * @param start    first non-whitespace byte of the value
+     * @param end      one past the last byte of the range
+     * @param maxDepth maximum tolerated nesting depth
+     * @return built tape result, or {@code null} to fall back to scalar
+     */
+    Result parse(byte[] bytes, int start, int end, int maxDepth);
+}
