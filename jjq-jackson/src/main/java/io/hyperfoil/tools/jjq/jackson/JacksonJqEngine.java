@@ -1,11 +1,10 @@
 package io.hyperfoil.tools.jjq.jackson;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.json.JsonMapper;
 import io.hyperfoil.tools.jjq.JqProgram;
 import io.hyperfoil.tools.jjq.evaluator.Environment;
-import io.hyperfoil.tools.jjq.value.JqString;
 import io.hyperfoil.tools.jjq.value.JqValue;
 
 import java.util.List;
@@ -15,7 +14,7 @@ import java.util.List;
  * Thread-safe: compiled programs are cached and immutable.
  *
  * <pre>{@code
- * JacksonJqEngine engine = new JacksonJqEngine(objectMapper);
+ * JacksonJqEngine engine = new JacksonJqEngine(jsonMapper);
  *
  * // One-shot: parse, compile, execute, convert back
  * List<JsonNode> results = engine.apply(".users[] | .name", jsonNode);
@@ -31,7 +30,7 @@ public final class JacksonJqEngine {
     private final ObjectMapper mapper;
 
     public JacksonJqEngine() {
-        this(new ObjectMapper());
+        this(JsonMapper.builder().build());
     }
 
     public JacksonJqEngine(ObjectMapper mapper) {
@@ -99,13 +98,13 @@ public final class JacksonJqEngine {
     /**
      * Apply a jq filter to a JSON string, returning results as JsonNodes.
      */
-    public List<JsonNode> apply(String expression, String json) throws JsonProcessingException {
+    public List<JsonNode> apply(String expression, String json) {
         JsonNode input = mapper.readTree(json);
         return apply(expression, input);
     }
 
     /**
-     * Apply a jq filter and return results as a JSON string.
+     * Apply a jq filter and return the results as a JSON string.
      */
     public String applyToString(JqProgram program, JsonNode input) {
         List<JsonNode> results = apply(program, input);

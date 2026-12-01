@@ -1,8 +1,9 @@
 package io.hyperfoil.tools.jjq.jackson;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.*;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.json.JsonMapper;
+import tools.jackson.databind.node.*;
 import io.hyperfoil.tools.jjq.value.*;
 
 import java.math.BigDecimal;
@@ -26,7 +27,7 @@ import java.util.LinkedHashMap;
  */
 public final class JacksonConverter {
 
-    private static final ObjectMapper DEFAULT_MAPPER = new ObjectMapper();
+    private static final ObjectMapper DEFAULT_MAPPER = JsonMapper.builder().build();
 
     private JacksonConverter() {}
 
@@ -52,7 +53,7 @@ public final class JacksonConverter {
             return JqBoolean.of(node.booleanValue());
         }
         if (node.isTextual()) {
-            return JqString.of(node.textValue());
+            return JqString.of(node.stringValue());
         }
         if (node.isNumber()) {
             return fromNumericNode(node);
@@ -66,9 +67,7 @@ public final class JacksonConverter {
         }
         if (node.isObject()) {
             var map = new LinkedHashMap<String, JqValue>();
-            var fields = node.fields();
-            while (fields.hasNext()) {
-                var entry = fields.next();
+            for (var entry : node.properties()) {
                 map.put(entry.getKey(), fromJsonNode(entry.getValue()));
             }
             return JqObject.ofTrusted(map);
@@ -108,7 +107,7 @@ public final class JacksonConverter {
         return switch (value) {
             case JqNull ignored -> NullNode.getInstance();
             case JqBoolean b -> BooleanNode.valueOf(b.booleanValue());
-            case JqString s -> new TextNode(s.stringValue());
+            case JqString s -> StringNode.valueOf(s.stringValue());
             case JqNumber n -> numberToNode(n);
             case JqArray a -> {
                 ArrayNode arr = mapper.createArrayNode();

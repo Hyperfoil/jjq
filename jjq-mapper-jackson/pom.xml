@@ -10,7 +10,7 @@
 
     <artifactId>jjq-mapper-jackson</artifactId>
     <name>jjq :: Mapper Jackson Bridge</name>
-    <description>Bridges Jackson 2 annotations (@JsonProperty, @JsonIgnore, etc.) into jjq-mapper</description>
+    <description>Bridges Jackson annotations (@JsonProperty, @JsonIgnore, etc.) into jjq-mapper — works with Jackson 2.x and 3.x</description>
 
     <dependencies>
         <dependency>
@@ -20,12 +20,14 @@
         <dependency>
             <groupId>com.fasterxml.jackson.core</groupId>
             <artifactId>jackson-annotations</artifactId>
-            <version>${jackson.version}</version>
         </dependency>
+        <!-- Jackson 3 databind for the parity tests: the bridge reads only
+             com.fasterxml.jackson.annotation.* (the annotations artifact is
+             shared by Jackson 2.x and 3.x), so verifying against the real
+             Jackson 3 mapper proves dual-generation support. -->
         <dependency>
-            <groupId>com.fasterxml.jackson.core</groupId>
+            <groupId>tools.jackson.core</groupId>
             <artifactId>jackson-databind</artifactId>
-            <version>${jackson.version}</version>
             <scope>test</scope>
         </dependency>
         <dependency>

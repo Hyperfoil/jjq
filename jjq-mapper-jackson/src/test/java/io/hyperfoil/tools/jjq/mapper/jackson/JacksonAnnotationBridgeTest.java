@@ -648,8 +648,8 @@ class JacksonAnnotationBridgeTest {
 
     // ---- @JsonNaming / @JsonAlias / @JsonPropertyOrder ----
 
-    @com.fasterxml.jackson.databind.annotation.JsonNaming(
-            com.fasterxml.jackson.databind.PropertyNamingStrategies.KebabCaseStrategy.class)
+    @tools.jackson.databind.annotation.JsonNaming(
+            tools.jackson.databind.PropertyNamingStrategies.KebabCaseStrategy.class)
     record KebabBean(String hostPaths, int maxRetries) {}
 
     record AliasedBean(@JsonAlias({"host_name", "hostname"}) String hostName, int port) {}
@@ -959,7 +959,7 @@ class JacksonAnnotationBridgeTest {
 
     // ---- @JsonDeserialize(builder) + @JsonPOJOBuilder ----
 
-    @com.fasterxml.jackson.databind.annotation.JsonDeserialize(builder = JackBean.JackBeanBuilder.class)
+    @tools.jackson.databind.annotation.JsonDeserialize(builder = JackBean.JackBeanBuilder.class)
     static class JackBean {
         String name;
         int age;
@@ -967,7 +967,7 @@ class JacksonAnnotationBridgeTest {
         public String getName() { return name; }
         public int getAge() { return age; }
 
-        @com.fasterxml.jackson.databind.annotation.JsonPOJOBuilder(withPrefix = "with")
+        @tools.jackson.databind.annotation.JsonPOJOBuilder(withPrefix = "with")
         public static class JackBeanBuilder {
             private String name;
             private int age = 21;

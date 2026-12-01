@@ -1,7 +1,8 @@
 package io.hyperfoil.tools.jjq.jackson;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.core.JacksonException;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.json.JsonMapper;
 import io.hyperfoil.tools.jjq.value.*;
 import org.junit.jupiter.api.Test;
 
@@ -14,75 +15,75 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class JqValueModuleTest {
 
-    private static final ObjectMapper MAPPER = new ObjectMapper().registerModule(new JqValueModule());
+    private static final ObjectMapper MAPPER = JsonMapper.builder().addModule(new JqValueModule()).build();
 
     // ---- Serialization ----
 
     @Test
-    void serializeNull() throws JsonProcessingException {
+    void serializeNull() throws JacksonException {
         assertEquals("null", MAPPER.writeValueAsString(JqNull.NULL));
     }
 
     @Test
-    void serializeBoolean() throws JsonProcessingException {
+    void serializeBoolean() throws JacksonException {
         assertEquals("true", MAPPER.writeValueAsString(JqBoolean.TRUE));
         assertEquals("false", MAPPER.writeValueAsString(JqBoolean.FALSE));
     }
 
     @Test
-    void serializeString() throws JsonProcessingException {
+    void serializeString() throws JacksonException {
         assertEquals("\"hello\"", MAPPER.writeValueAsString(JqString.of("hello")));
         assertEquals("\"\"", MAPPER.writeValueAsString(JqString.of("")));
     }
 
     @Test
-    void serializeStringWithEscapes() throws JsonProcessingException {
+    void serializeStringWithEscapes() throws JacksonException {
         String json = MAPPER.writeValueAsString(JqString.of("line1\nline2\ttab"));
         assertTrue(json.contains("\\n"));
         assertTrue(json.contains("\\t"));
     }
 
     @Test
-    void serializeIntegerNumber() throws JsonProcessingException {
+    void serializeIntegerNumber() throws JacksonException {
         assertEquals("42", MAPPER.writeValueAsString(JqNumber.of(42)));
         assertEquals("0", MAPPER.writeValueAsString(JqNumber.of(0)));
         assertEquals("-1", MAPPER.writeValueAsString(JqNumber.of(-1)));
     }
 
     @Test
-    void serializeLongNumber() throws JsonProcessingException {
+    void serializeLongNumber() throws JacksonException {
         assertEquals(Long.toString(Long.MAX_VALUE), MAPPER.writeValueAsString(JqNumber.of(Long.MAX_VALUE)));
     }
 
     @Test
-    void serializeDecimalNumber() throws JsonProcessingException {
+    void serializeDecimalNumber() throws JacksonException {
         String json = MAPPER.writeValueAsString(JqNumber.of(3.14));
         assertEquals("3.14", json);
     }
 
     @Test
-    void serializeNaN() throws JsonProcessingException {
+    void serializeNaN() throws JacksonException {
         assertEquals("null", MAPPER.writeValueAsString(JqNumber.of(Double.NaN)));
     }
 
     @Test
-    void serializeInfinity() throws JsonProcessingException {
+    void serializeInfinity() throws JacksonException {
         assertEquals("null", MAPPER.writeValueAsString(JqNumber.of(Double.POSITIVE_INFINITY)));
     }
 
     @Test
-    void serializeArray() throws JsonProcessingException {
+    void serializeArray() throws JacksonException {
         JqArray arr = JqArray.of(List.of(JqNumber.of(1), JqString.of("two"), JqBoolean.TRUE, JqNull.NULL));
         assertEquals("[1,\"two\",true,null]", MAPPER.writeValueAsString(arr));
     }
 
     @Test
-    void serializeEmptyArray() throws JsonProcessingException {
+    void serializeEmptyArray() throws JacksonException {
         assertEquals("[]", MAPPER.writeValueAsString(JqArray.EMPTY));
     }
 
     @Test
-    void serializeObject() throws JsonProcessingException {
+    void serializeObject() throws JacksonException {
         var map = new LinkedHashMap<String, JqValue>();
         map.put("name", JqString.of("Alice"));
         map.put("age", JqNumber.of(30));
@@ -93,12 +94,12 @@ class JqValueModuleTest {
     }
 
     @Test
-    void serializeEmptyObject() throws JsonProcessingException {
+    void serializeEmptyObject() throws JacksonException {
         assertEquals("{}", MAPPER.writeValueAsString(JqObject.EMPTY));
     }
 
     @Test
-    void serializeNestedStructure() throws JsonProcessingException {
+    void serializeNestedStructure() throws JacksonException {
         var inner = new LinkedHashMap<String, JqValue>();
         inner.put("id", JqNumber.of(1));
         inner.put("tags", JqArray.of(List.of(JqString.of("a"), JqString.of("b"))));
@@ -112,38 +113,38 @@ class JqValueModuleTest {
     // ---- Deserialization ----
 
     @Test
-    void deserializeNull() throws JsonProcessingException {
+    void deserializeNull() throws JacksonException {
         assertEquals(JqNull.NULL, MAPPER.readValue("null", JqValue.class));
     }
 
     @Test
-    void deserializeBoolean() throws JsonProcessingException {
+    void deserializeBoolean() throws JacksonException {
         assertEquals(JqBoolean.TRUE, MAPPER.readValue("true", JqValue.class));
         assertEquals(JqBoolean.FALSE, MAPPER.readValue("false", JqValue.class));
     }
 
     @Test
-    void deserializeString() throws JsonProcessingException {
+    void deserializeString() throws JacksonException {
         JqValue result = MAPPER.readValue("\"hello\"", JqValue.class);
         assertInstanceOf(JqString.class, result);
         assertEquals("hello", result.stringValue());
     }
 
     @Test
-    void deserializeInteger() throws JsonProcessingException {
+    void deserializeInteger() throws JacksonException {
         JqValue result = MAPPER.readValue("42", JqValue.class);
         assertInstanceOf(JqNumber.class, result);
         assertEquals(42L, result.longValue());
     }
 
     @Test
-    void deserializeDecimal() throws JsonProcessingException {
+    void deserializeDecimal() throws JacksonException {
         JqValue result = MAPPER.readValue("3.14", JqValue.class);
         assertInstanceOf(JqNumber.class, result);
     }
 
     @Test
-    void deserializeArray() throws JsonProcessingException {
+    void deserializeArray() throws JacksonException {
         JqValue result = MAPPER.readValue("[1,\"two\",true,null]", JqValue.class);
         assertInstanceOf(JqArray.class, result);
         var arr = (JqArray) result;
@@ -155,7 +156,7 @@ class JqValueModuleTest {
     }
 
     @Test
-    void deserializeObject() throws JsonProcessingException {
+    void deserializeObject() throws JacksonException {
         JqValue result = MAPPER.readValue("{\"name\":\"Alice\",\"age\":30}", JqValue.class);
         assertInstanceOf(JqObject.class, result);
         var obj = (JqObject) result;
@@ -164,7 +165,7 @@ class JqValueModuleTest {
     }
 
     @Test
-    void deserializeNestedStructure() throws JsonProcessingException {
+    void deserializeNestedStructure() throws JacksonException {
         JqValue result = MAPPER.readValue("{\"users\":[{\"name\":\"Alice\"},{\"name\":\"Bob\"}]}", JqValue.class);
         assertInstanceOf(JqObject.class, result);
         JqArray users = (JqArray) result.getField("users");
@@ -173,7 +174,7 @@ class JqValueModuleTest {
     }
 
     @Test
-    void deserializeEmptyContainers() throws JsonProcessingException {
+    void deserializeEmptyContainers() throws JacksonException {
         JqValue arr = MAPPER.readValue("[]", JqValue.class);
         assertInstanceOf(JqArray.class, arr);
         assertEquals(0, arr.length());
@@ -186,25 +187,25 @@ class JqValueModuleTest {
     // ---- Deserialization to specific subtypes ----
 
     @Test
-    void deserializeToJqObject() throws JsonProcessingException {
+    void deserializeToJqObject() throws JacksonException {
         JqObject obj = MAPPER.readValue("{\"x\":1}", JqObject.class);
         assertEquals(JqNumber.of(1), obj.get("x"));
     }
 
     @Test
-    void deserializeToJqArray() throws JsonProcessingException {
+    void deserializeToJqArray() throws JacksonException {
         JqArray arr = MAPPER.readValue("[1,2,3]", JqArray.class);
         assertEquals(3, arr.size());
     }
 
     @Test
-    void deserializeToJqString() throws JsonProcessingException {
+    void deserializeToJqString() throws JacksonException {
         JqString s = MAPPER.readValue("\"hello\"", JqString.class);
         assertEquals("hello", s.stringValue());
     }
 
     @Test
-    void deserializeToJqNumber() throws JsonProcessingException {
+    void deserializeToJqNumber() throws JacksonException {
         JqNumber n = MAPPER.readValue("42", JqNumber.class);
         assertEquals(42L, n.longValue());
     }
@@ -212,7 +213,7 @@ class JqValueModuleTest {
     // ---- Round-trip ----
 
     @Test
-    void roundTrip() throws JsonProcessingException {
+    void roundTrip() throws JacksonException {
         String json = "{\"users\":[{\"name\":\"Alice\",\"active\":true,\"score\":98.5}],\"count\":1}";
         JqValue parsed = MAPPER.readValue(json, JqValue.class);
         String serialized = MAPPER.writeValueAsString(parsed);
@@ -225,7 +226,7 @@ class JqValueModuleTest {
     record TestEntity(String name, JqValue metadata) {}
 
     @Test
-    void pojoWithJqValueField() throws JsonProcessingException {
+    void pojoWithJqValueField() throws JacksonException {
         var metadata = JqObject.of(Map.of("key", JqString.of("value")));
         TestEntity entity = new TestEntity("test", metadata);
         String json = MAPPER.writeValueAsString(entity);
@@ -239,7 +240,7 @@ class JqValueModuleTest {
     }
 
     @Test
-    void pojoWithNullJqValueField() throws JsonProcessingException {
+    void pojoWithNullJqValueField() throws JacksonException {
         TestEntity entity = new TestEntity("test", null);
         String json = MAPPER.writeValueAsString(entity);
         TestEntity restored = MAPPER.readValue(json, TestEntity.class);
@@ -248,7 +249,7 @@ class JqValueModuleTest {
     }
 
     @Test
-    void pojoWithJqNullField() throws JsonProcessingException {
+    void pojoWithJqNullField() throws JacksonException {
         TestEntity entity = new TestEntity("test", JqNull.NULL);
         String json = MAPPER.writeValueAsString(entity);
         assertTrue(json.contains("\"metadata\":null"));

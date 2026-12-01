@@ -1,7 +1,10 @@
 # jjq-jackson
 
-Jackson databind integration for jjq — provides `JsonNode` <-> `JqValue` conversion, a high-level
-`JacksonJqEngine`, and a Jackson `Module` for native `JqValue` serialization in POJOs.
+Jackson 3 databind integration for jjq — provides `JsonNode` <-> `JqValue` conversion, a high-level
+`JacksonJqEngine`, and a Jackson `JacksonModule` for native `JqValue` serialization in POJOs.
+
+Targets Jackson 3 (`tools.jackson.*`, e.g. as bundled by Quarkus 4). For Jackson 2
+(`com.fasterxml.jackson.databind.*`), use a 0.2.4-or-older release of this module.
 
 ## Dependencies
 
@@ -13,20 +16,21 @@ Jackson databind integration for jjq — provides `JsonNode` <-> `JqValue` conve
 </dependency>
 ```
 
-Depends on `jjq-core` and `jackson-databind` (version managed by parent POM).
+Depends on `jjq-core` and `tools.jackson.core:jackson-databind` (version managed by parent POM).
 
 ## Jackson Module
 
-Register `JqValueModule` on any `ObjectMapper` to natively serialize and deserialize
+Register `JqValueModule` on any Jackson 3 mapper to natively serialize and deserialize
 `JqValue` fields in POJOs — no manual conversion needed:
 
 ```java
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.json.JsonMapper;
 import io.hyperfoil.tools.jjq.jackson.JqValueModule;
 import io.hyperfoil.tools.jjq.value.*;
 
-ObjectMapper mapper = new ObjectMapper();
-mapper.registerModule(new JqValueModule());
+JsonMapper mapper = JsonMapper.builder()
+    .addModule(new JqValueModule())
+    .build();
 ```
 
 Once registered, any class with `JqValue` fields works automatically:
@@ -83,12 +87,12 @@ import io.hyperfoil.tools.jjq.jackson.JacksonJqEngine;
 import io.hyperfoil.tools.jjq.JqProgram;
 
 JacksonJqEngine engine = new JacksonJqEngine(mapper);
-// Or with a default ObjectMapper: new JacksonJqEngine()
+// Or with a default JsonMapper: new JacksonJqEngine()
 
 // One-shot: parse, compile, execute, convert back
 List<JsonNode> results = engine.apply(".users[] | .name", jsonNode);
 
-// From JSON string directly (parses with the engine's ObjectMapper)
+// From JSON string directly (parses with the engine's mapper)
 List<JsonNode> fromString = engine.apply(".users[] | .name", jsonString);
 
 // Serialize results back to a JSON string
@@ -144,38 +148,39 @@ Set via system property: `-Djjq.jackson.lazy.eagerObjectThreshold=8`.
 
 ## Spring Boot Integration
 
-With `JqValueModule` registered, Spring Boot's `ObjectMapper` natively handles `JqValue`:
+With `JqValueModule` registered, Spring's Jackson 3 `JsonMapper` natively handles `JqValue`.
+Jackson 3 mappers are immutable — register the module at builder time:
 
 ```java
-import org.springframework.context.annotation.Bean;
-import org.springframework.context.annotation.Configuration;
+import tools.jackson.databind.json.JsonMapper;
+import io.hyperfoil.tools.jjq.jackson.JqValueModule;
 
-@Configuration
-public class JacksonConfig {
-    @Bean
-    public JqValueModule jqValueModule() {
-        return new JqValueModule();
-    }
-}
+JsonMapper mapper = JsonMapper.builder()
+    .addModule(new JqValueModule())
+    .build();
 ```
 
-Spring Boot auto-discovers `Module` beans and registers them on the default `ObjectMapper`.
-After this, `@RequestBody JqValue` and `@ResponseBody JqValue` work in Spring MVC controllers,
-and any `@RestController` returning POJOs with `JqValue` fields serializes correctly.
+For Spring Framework 7 / Spring Boot 4 (Jackson 3 by default), contribute the module
+through the framework's `JsonMapper` builder customizer instead of mutating a mapper
+instance. After registration, `@RequestBody JqValue` and `@ResponseBody JqValue` work
+in Spring MVC controllers, and any `@RestController` returning POJOs with `JqValue`
+fields serializes correctly.
 
 ## Quarkus Integration
 
-In Quarkus with RESTEasy Jackson, register the module via a CDI producer:
+In Quarkus 4 (Jackson 3), register the module via a CDI producer for the mapper builder:
 
 ```java
-import io.quarkus.jackson.ObjectMapperCustomizer;
+import io.quarkus.jackson.JsonMapperBuilderCustomizer;
 import jakarta.inject.Singleton;
+import tools.jackson.databind.json.JsonMapper;
+import io.hyperfoil.tools.jjq.jackson.JqValueModule;
 
 @Singleton
-public class JqValueMapperCustomizer implements ObjectMapperCustomizer {
+public class JqValueMapperCustomizer implements JsonMapperBuilderCustomizer {
     @Override
-    public void customize(ObjectMapper mapper) {
-        mapper.registerModule(new JqValueModule());
+    public void customize(JsonMapper.Builder builder) {
+        builder.addModule(new JqValueModule());
     }
 }
 ```

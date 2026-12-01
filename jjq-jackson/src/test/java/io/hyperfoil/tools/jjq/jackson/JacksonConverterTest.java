@@ -1,8 +1,9 @@
 package io.hyperfoil.tools.jjq.jackson;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.*;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.json.JsonMapper;
+import tools.jackson.databind.node.*;
 import io.hyperfoil.tools.jjq.value.*;
 import org.junit.jupiter.api.Test;
 
@@ -12,7 +13,7 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class JacksonConverterTest {
 
-    private static final ObjectMapper MAPPER = new ObjectMapper();
+    private static final ObjectMapper MAPPER = JsonMapper.builder().build();
 
     // ---- fromJsonNode ----
 
@@ -30,8 +31,8 @@ class JacksonConverterTest {
 
     @Test
     void textNode() {
-        assertEquals(JqString.of("hello"), JacksonConverter.fromJsonNode(new TextNode("hello")));
-        assertEquals(JqString.of(""), JacksonConverter.fromJsonNode(new TextNode("")));
+        assertEquals(JqString.of("hello"), JacksonConverter.fromJsonNode(StringNode.valueOf("hello")));
+        assertEquals(JqString.of(""), JacksonConverter.fromJsonNode(StringNode.valueOf("")));
     }
 
     @Test
@@ -118,7 +119,7 @@ class JacksonConverterTest {
     void stringToNode() {
         JsonNode node = JacksonConverter.toJsonNode(JqString.of("hello"));
         assertTrue(node.isTextual());
-        assertEquals("hello", node.textValue());
+        assertEquals("hello", node.stringValue());
     }
 
     @Test
@@ -148,7 +149,7 @@ class JacksonConverterTest {
         assertTrue(node.isArray());
         assertEquals(2, node.size());
         assertEquals(1, node.get(0).intValue());
-        assertEquals("two", node.get(1).textValue());
+        assertEquals("two", node.get(1).stringValue());
     }
 
     @Test
@@ -159,7 +160,7 @@ class JacksonConverterTest {
         JqObject obj = JqObject.of(map);
         JsonNode node = JacksonConverter.toJsonNode(obj);
         assertTrue(node.isObject());
-        assertEquals("Alice", node.get("name").textValue());
+        assertEquals("Alice", node.get("name").stringValue());
         assertEquals(30, node.get("age").intValue());
     }
 

@@ -66,6 +66,14 @@
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <fastjson2.version>2.0.53</fastjson2.version>
         <jackson.version>2.18.2</jackson.version>
+        <!-- Annotations line shared by Jackson 2.x and 3.x: Jackson 3.2.x
+             databind requires jackson-annotations >= 2.22 (it reads the
+             same com.fasterxml.jackson.annotation.* classes the bridge
+             reads), so bridge modules compile against 2.22. -->
+        <jackson.annotations.version>2.22</jackson.annotations.version>
+        <!-- Jackson 3 (tools.jackson.*) baseline for jjq-jackson and the
+             comparison benchmarks; bump together with jjq-benchmark. -->
+        <jackson3.version>3.2.3</jackson3.version>
         <jakarta.json.bind.version>3.0.1</jakarta.json.bind.version>
         <snakeyaml.version>2.6</snakeyaml.version>
         <aesh.version>2.7</aesh.version>
@@ -143,6 +151,16 @@
                 <groupId>io.hyperfoil.tools</groupId>
                 <artifactId>jjq-quarkus-deployment</artifactId>
                 <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.fasterxml.jackson.core</groupId>
+                <artifactId>jackson-annotations</artifactId>
+                <version>${jackson.annotations.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>tools.jackson.core</groupId>
+                <artifactId>jackson-databind</artifactId>
+                <version>${jackson3.version}</version>
             </dependency>
             <dependency>
                 <groupId>jakarta.json.bind</groupId>

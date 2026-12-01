@@ -1,18 +1,21 @@
 package io.hyperfoil.tools.jjq.jackson;
 
-import com.fasterxml.jackson.databind.module.SimpleModule;
+import tools.jackson.databind.module.SimpleModule;
+import tools.jackson.databind.ValueDeserializer;
+import tools.jackson.databind.ValueSerializer;
 import io.hyperfoil.tools.jjq.value.*;
 
 /**
- * Jackson {@link com.fasterxml.jackson.databind.Module} that registers serializers
+ * Jackson {@link tools.jackson.databind.JacksonModule} that registers serializers
  * and deserializers for all {@link JqValue} types.
  *
  * <p>Once registered, any POJO containing {@code JqValue} fields can be serialized
  * and deserialized by Jackson without manual conversion:</p>
  *
  * <pre>{@code
- * ObjectMapper mapper = new ObjectMapper();
- * mapper.registerModule(new JqValueModule());
+ * JsonMapper mapper = JsonMapper.builder()
+ *     .addModule(new JqValueModule())
+ *     .build();
  *
  * // POJOs with JqValue fields now work automatically
  * record MyEntity(String name, JqValue metadata) {}
@@ -60,12 +63,12 @@ public class JqValueModule extends SimpleModule {
     }
 
     @SuppressWarnings("unchecked")
-    private static <T extends JqValue> com.fasterxml.jackson.databind.JsonSerializer<T> castSerializer(JqValueSerializer serializer) {
-        return (com.fasterxml.jackson.databind.JsonSerializer<T>) (com.fasterxml.jackson.databind.JsonSerializer<?>) serializer;
+    private static <T extends JqValue> ValueSerializer<T> castSerializer(JqValueSerializer serializer) {
+        return (ValueSerializer<T>) (ValueSerializer<?>) serializer;
     }
 
     @SuppressWarnings("unchecked")
-    private static <T extends JqValue> com.fasterxml.jackson.databind.JsonDeserializer<T> castDeserializer(JqValueDeserializer deserializer) {
-        return (com.fasterxml.jackson.databind.JsonDeserializer<T>) (com.fasterxml.jackson.databind.JsonDeserializer<?>) deserializer;
+    private static <T extends JqValue> ValueDeserializer<T> castDeserializer(JqValueDeserializer deserializer) {
+        return (ValueDeserializer<T>) (ValueDeserializer<?>) deserializer;
     }
 }

@@ -1,8 +1,8 @@
 package io.hyperfoil.tools.jjq.jackson;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.node.ArrayNode;
-import com.fasterxml.jackson.databind.node.ObjectNode;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.node.ArrayNode;
+import tools.jackson.databind.node.ObjectNode;
 import io.hyperfoil.tools.jjq.value.*;
 
 import java.math.BigDecimal;
@@ -49,7 +49,7 @@ public final class LazyJacksonConverter {
 
     static JqValue convertScalar(JsonNode node) {
         if (node.isBoolean()) return JqBoolean.of(node.booleanValue());
-        if (node.isTextual()) return JqString.of(node.textValue());
+        if (node.isTextual()) return JqString.of(node.stringValue());
         if (node.isIntegralNumber()) {
             if (node.isBigInteger()) return JqNumber.of(new BigDecimal(node.bigIntegerValue()));
             return JqNumber.of(node.longValue());
@@ -66,9 +66,7 @@ public final class LazyJacksonConverter {
         if (node.isEmpty()) return JqObject.EMPTY;
         if (node.size() <= EAGER_OBJECT_FIELD_THRESHOLD) {
             var map = new LinkedHashMap<String, JqValue>(node.size());
-            var fields = node.fields();
-            while (fields.hasNext()) {
-                var entry = fields.next();
+            for (var entry : node.properties()) {
                 map.put(entry.getKey(), fromJsonNode(entry.getValue()));
             }
             return JqObject.ofTrusted(map);
@@ -155,7 +153,7 @@ public final class LazyJacksonConverter {
             Set<String> ks = cachedKeySet;
             if (ks == null) {
                 var keys = new LinkedHashSet<String>();
-                source.fieldNames().forEachRemaining(keys::add);
+                source.propertyNames().forEach(keys::add);
                 ks = Collections.unmodifiableSet(keys);
                 cachedKeySet = ks;
             }
@@ -170,7 +168,7 @@ public final class LazyJacksonConverter {
             return new AbstractSet<>() {
                 @Override
                 public Iterator<Entry<String, JqValue>> iterator() {
-                    var fields = source.fields();
+                    var fields = source.properties().iterator();
                     return new Iterator<>() {
                         @Override
                         public boolean hasNext() {
@@ -204,9 +202,7 @@ public final class LazyJacksonConverter {
 
         private void ensureFullyConverted() {
             if (!fullyConverted) {
-                var fields = source.fields();
-                while (fields.hasNext()) {
-                    var entry = fields.next();
+                for (var entry : source.properties()) {
                     String key = entry.getKey();
                     if (!converted.containsKey(key)) {
                         converted.put(key, fromJsonNode(entry.getValue()));

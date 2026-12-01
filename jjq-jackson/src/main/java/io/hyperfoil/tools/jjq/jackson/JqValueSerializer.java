@@ -1,11 +1,11 @@
 package io.hyperfoil.tools.jjq.jackson;
 
-import com.fasterxml.jackson.core.JsonGenerator;
-import com.fasterxml.jackson.databind.SerializerProvider;
-import com.fasterxml.jackson.databind.ser.std.StdSerializer;
+import tools.jackson.core.JsonGenerator;
+import tools.jackson.core.JacksonException;
+import tools.jackson.databind.SerializationContext;
+import tools.jackson.databind.ser.std.StdSerializer;
 import io.hyperfoil.tools.jjq.value.*;
 
-import java.io.IOException;
 import java.math.BigDecimal;
 
 /**
@@ -26,11 +26,11 @@ class JqValueSerializer extends StdSerializer<JqValue> {
     }
 
     @Override
-    public void serialize(JqValue value, JsonGenerator gen, SerializerProvider provider) throws IOException {
+    public void serialize(JqValue value, JsonGenerator gen, SerializationContext provider) throws JacksonException {
         writeValue(value, gen);
     }
 
-    private void writeValue(JqValue value, JsonGenerator gen) throws IOException {
+    private void writeValue(JqValue value, JsonGenerator gen) throws JacksonException {
         switch (value) {
             case JqNull ignored -> gen.writeNull();
             case JqBoolean b -> gen.writeBoolean(b.booleanValue());
@@ -46,7 +46,7 @@ class JqValueSerializer extends StdSerializer<JqValue> {
             case JqObject o -> {
                 gen.writeStartObject();
                 for (var entry : o.objectValue().entrySet()) {
-                    gen.writeFieldName(entry.getKey());
+                    gen.writeName(entry.getKey());
                     writeValue(entry.getValue(), gen);
                 }
                 gen.writeEndObject();
@@ -54,7 +54,7 @@ class JqValueSerializer extends StdSerializer<JqValue> {
         }
     }
 
-    private void writeNumber(JqNumber n, JsonGenerator gen) throws IOException {
+    private void writeNumber(JqNumber n, JsonGenerator gen) throws JacksonException {
         if (n.isNaN() || n.isInfinite()) {
             // JSON has no NaN/Infinity — serialize as null (matching jq behavior)
             gen.writeNull();

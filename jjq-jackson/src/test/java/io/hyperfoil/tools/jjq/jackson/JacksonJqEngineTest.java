@@ -1,7 +1,8 @@
 package io.hyperfoil.tools.jjq.jackson;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.json.JsonMapper;
 import io.hyperfoil.tools.jjq.JqProgram;
 import io.hyperfoil.tools.jjq.evaluator.Environment;
 import io.hyperfoil.tools.jjq.value.JqString;
@@ -13,7 +14,7 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class JacksonJqEngineTest {
 
-    private static final ObjectMapper MAPPER = new ObjectMapper();
+    private static final ObjectMapper MAPPER = JsonMapper.builder().build();
     private final JacksonJqEngine engine = new JacksonJqEngine(MAPPER);
 
     @Test
@@ -21,7 +22,7 @@ class JacksonJqEngineTest {
         JsonNode input = MAPPER.readTree("{\"name\":\"Alice\",\"age\":30}");
         List<JsonNode> results = engine.apply(".name", input);
         assertEquals(1, results.size());
-        assertEquals("Alice", results.getFirst().textValue());
+        assertEquals("Alice", results.getFirst().stringValue());
     }
 
     @Test
@@ -29,8 +30,8 @@ class JacksonJqEngineTest {
         JsonNode input = MAPPER.readTree("{\"users\":[{\"name\":\"Alice\"},{\"name\":\"Bob\"}]}");
         List<JsonNode> results = engine.apply(".users[] | .name", input);
         assertEquals(2, results.size());
-        assertEquals("Alice", results.get(0).textValue());
-        assertEquals("Bob", results.get(1).textValue());
+        assertEquals("Alice", results.get(0).stringValue());
+        assertEquals("Bob", results.get(1).stringValue());
     }
 
     @Test
@@ -39,7 +40,7 @@ class JacksonJqEngineTest {
         List<JsonNode> results = engine.apply("{name: (.first + \" \" + .last), age}", input);
         assertEquals(1, results.size());
         JsonNode result = results.getFirst();
-        assertEquals("Alice Smith", result.get("name").textValue());
+        assertEquals("Alice Smith", result.get("name").stringValue());
         assertEquals(30, result.get("age").intValue());
     }
 
@@ -66,8 +67,8 @@ class JacksonJqEngineTest {
         JsonNode input1 = MAPPER.readTree("{\"name\":\"Alice\"}");
         JsonNode input2 = MAPPER.readTree("{\"name\":\"Bob\"}");
 
-        assertEquals("Alice", engine.applyFirst(program, input1).textValue());
-        assertEquals("Bob", engine.applyFirst(program, input2).textValue());
+        assertEquals("Alice", engine.applyFirst(program, input1).stringValue());
+        assertEquals("Bob", engine.applyFirst(program, input2).stringValue());
     }
 
     @Test
@@ -80,14 +81,14 @@ class JacksonJqEngineTest {
 
         List<JsonNode> results = engine.apply(program, input, env);
         assertEquals(1, results.size());
-        assertEquals("Bob", results.getFirst().get("name").textValue());
+        assertEquals("Bob", results.getFirst().get("name").stringValue());
     }
 
     @Test
     void applyFromString() throws Exception {
         List<JsonNode> results = engine.apply(".name", "{\"name\":\"Alice\"}");
         assertEquals(1, results.size());
-        assertEquals("Alice", results.getFirst().textValue());
+        assertEquals("Alice", results.getFirst().stringValue());
     }
 
     @Test

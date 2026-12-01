@@ -18,7 +18,7 @@ jjq provides a complete jq filter engine with zero native dependencies, making i
 - **Structural diff** — `jjq-core` computes strict RFC 6902 patches over `JqValue` (plus apply, lenient comparison reports, and jq-style rendering)
 - **Record and POJO data binding** — `jjq-mapper` maps `JqValue` to/from Java types with `@JqName`, `@JqAccess`, `@JqVisibility`, `@JqInclude`, `@JqNaming`, `@JqConverter`, `@JqAdapter`, `@JqEnum`, and Jackson/JSON-B annotation bridges
 - **Jakarta EE integration** — `jjq-jakarta` module provides Hibernate persistence (BYTEA + JSONB), JPA `AttributeConverter`, JAX-RS body/param providers, and JSON-B serializers
-- **Jackson Module** — `jjq-jackson` includes `JqValueModule` for native `JqValue` serialization in POJOs via `ObjectMapper`
+- **Jackson Module** — `jjq-jackson` (Jackson 3, `tools.jackson.*`) includes `JqValueModule` for native `JqValue` serialization in POJOs via `JsonMapper`
 - **Jackson migration compat** — `path()`, `isMissingNode()`, `asText(default)` aliases; nested builders (`putObject`/`putArray`); annotation bridges for transparent adoption
 - **Multiple JSON adapters** — Jackson, fastjson2, and byte[] adapters with lazy zero-copy conversion
 - **Java 21+** — leverages sealed classes, records, and pattern matching
@@ -28,12 +28,12 @@ jjq provides a complete jq filter engine with zero native dependencies, making i
 | Module | Description |
 |--------|-------------|
 | `jjq-core` | Lexer, parser, AST, bytecode VM, builtins (zero external dependencies) |
-| `jjq-jackson` | Jackson integration — `JsonNode` ↔ `JqValue` conversion, `JqValueModule` for native POJO serialization |
+| `jjq-jackson` | Jackson 3 integration (`tools.jackson.*`) — `JsonNode` ↔ `JqValue` conversion, `JqValueModule` for native POJO serialization |
 | `jjq-fastjson2` | fastjson2 adapter with lazy conversion and streaming APIs |
 | `jjq-jakarta` | Hibernate persistence, JPA `AttributeConverter`, JAX-RS providers, `ParamConverter`, and JSON-B serializers |
 | `jjq-mapper` | Record and POJO data binding — map `JqValue` to/from Java types with `@JqField`, `@JqName`, `@JqAccess`, `@JqVisibility`, `@JqInclude`, `@JqNaming`, `@JqConverter`, `@JqAdapter`, `@JqEnum` |
 | `jjq-mapper-processor` | Compile-time annotation processor for `jjq-mapper` — generates optimized mappings (~28x faster than Jackson 3 on pre-parsed records) |
-| `jjq-mapper-jackson` | Bridges Jackson 2 annotations (`@JsonProperty`, `@JsonIgnore`, `@JsonInclude`) into jjq-mapper |
+| `jjq-mapper-jackson` | Bridges Jackson annotations (`@JsonProperty`, `@JsonIgnore`, `@JsonInclude`) into jjq-mapper — one bridge for Jackson 2.x and 3.x |
 | `jjq-mapper-jsonb` | Bridges JSON-B annotations (`@JsonbProperty`, `@JsonbTransient`, `@JsonbNillable`) into jjq-mapper |
 | `jjq-yaml` | Dependency-free native YAML parsing into `JqValue` trees plus block-style emission — enables jq queries over YAML documents |
 | `jjq-xml` | Dependency-free JDK-StAX XML parsing into `JqValue` trees plus emission — enables jq queries over XML documents |

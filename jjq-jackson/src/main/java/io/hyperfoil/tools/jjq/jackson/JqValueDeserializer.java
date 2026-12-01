@@ -1,12 +1,12 @@
 package io.hyperfoil.tools.jjq.jackson;
 
-import com.fasterxml.jackson.core.JsonParser;
-import com.fasterxml.jackson.core.JsonToken;
-import com.fasterxml.jackson.databind.DeserializationContext;
-import com.fasterxml.jackson.databind.deser.std.StdDeserializer;
+import tools.jackson.core.JsonParser;
+import tools.jackson.core.JsonToken;
+import tools.jackson.core.JacksonException;
+import tools.jackson.databind.DeserializationContext;
+import tools.jackson.databind.deser.std.StdDeserializer;
 import io.hyperfoil.tools.jjq.value.*;
 
-import java.io.IOException;
 import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -29,7 +29,7 @@ class JqValueDeserializer extends StdDeserializer<JqValue> {
     }
 
     @Override
-    public JqValue deserialize(JsonParser p, DeserializationContext ctxt) throws IOException {
+    public JqValue deserialize(JsonParser p, DeserializationContext ctxt) throws JacksonException {
         return readValue(p, ctxt);
     }
 
@@ -38,7 +38,7 @@ class JqValueDeserializer extends StdDeserializer<JqValue> {
         return JqNull.NULL;
     }
 
-    private JqValue readValue(JsonParser p, DeserializationContext ctxt) throws IOException {
+    private JqValue readValue(JsonParser p, DeserializationContext ctxt) throws JacksonException {
         JsonToken token = p.currentToken();
         if (token == null) {
             token = p.nextToken();
@@ -47,7 +47,7 @@ class JqValueDeserializer extends StdDeserializer<JqValue> {
             case VALUE_NULL -> JqNull.NULL;
             case VALUE_TRUE -> JqBoolean.TRUE;
             case VALUE_FALSE -> JqBoolean.FALSE;
-            case VALUE_STRING -> JqString.of(p.getText());
+            case VALUE_STRING -> JqString.of(p.getString());
             case VALUE_NUMBER_INT -> JqNumber.of(p.getLongValue());
             case VALUE_NUMBER_FLOAT -> {
                 BigDecimal bd = p.getDecimalValue();
@@ -60,7 +60,7 @@ class JqValueDeserializer extends StdDeserializer<JqValue> {
         };
     }
 
-    private JqArray readArray(JsonParser p, DeserializationContext ctxt) throws IOException {
+    private JqArray readArray(JsonParser p, DeserializationContext ctxt) throws JacksonException {
         var list = new ArrayList<JqValue>();
         while (p.nextToken() != JsonToken.END_ARRAY) {
             list.add(readValue(p, ctxt));
@@ -68,7 +68,7 @@ class JqValueDeserializer extends StdDeserializer<JqValue> {
         return JqArray.of(list);
     }
 
-    private JqObject readObject(JsonParser p, DeserializationContext ctxt) throws IOException {
+    private JqObject readObject(JsonParser p, DeserializationContext ctxt) throws JacksonException {
         var map = new LinkedHashMap<String, JqValue>();
         while (p.nextToken() != JsonToken.END_OBJECT) {
             String fieldName = p.currentName();

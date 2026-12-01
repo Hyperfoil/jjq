@@ -14,8 +14,6 @@
 
     <properties>
         <jmh.version>1.37</jmh.version>
-        <!-- Jackson 3 baseline for the comparison benchmarks; bump together. -->
-        <jackson3.version>3.2.3</jackson3.version>
     </properties>
 
     <dependencies>
@@ -30,7 +28,6 @@
         <dependency>
             <groupId>tools.jackson.core</groupId>
             <artifactId>jackson-databind</artifactId>
-            <version>${jackson3.version}</version>
         </dependency>
         <dependency>
             <groupId>io.hyperfoil.tools</groupId>

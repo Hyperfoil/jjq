@@ -1,6 +1,6 @@
 # jjq-mapper-jackson
 
-Bridges Jackson 2 annotations into [jjq-mapper](../jjq-mapper), allowing existing Jackson-annotated DTOs to work with jjq's data binding without duplicate annotations.
+Bridges Jackson annotations into [jjq-mapper](../jjq-mapper), allowing existing Jackson-annotated DTOs to work with jjq's data binding without duplicate annotations. Works with **both Jackson 2.x and Jackson 3.x** — Jackson 3 kept the `com.fasterxml.jackson.annotation.*` artifact and package shared with the 2.x line, so one bridge serves both generations (parity with a real Jackson 3 mapper is pinned by `Jackson3ParityTest`).
 
 ## Quick Start
 
@@ -60,7 +60,7 @@ record Mixed(
 
 ## Dependencies
 
-This module depends only on `jackson-annotations` (not `jackson-databind`), keeping the dependency footprint minimal. Compatible with Jackson 2.x as bundled by Quarkus 3.x.
+This module depends only on `jackson-annotations` (not `jackson-databind`), keeping the dependency footprint minimal. Compatible with Jackson 2.x (as bundled by Quarkus 3.x) and Jackson 3.x (`tools.jackson.*`, as used by Quarkus 4): both generations read the same `com.fasterxml.jackson.annotation.*` classes, so annotated DTOs and this bridge work unchanged on either classpath.
 
 ## Works With
 

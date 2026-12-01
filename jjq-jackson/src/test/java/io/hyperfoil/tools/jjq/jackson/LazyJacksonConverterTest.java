@@ -1,7 +1,8 @@
 package io.hyperfoil.tools.jjq.jackson;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.json.JsonMapper;
 import io.hyperfoil.tools.jjq.JqProgram;
 import io.hyperfoil.tools.jjq.value.*;
 import org.junit.jupiter.api.Test;
@@ -12,7 +13,7 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class LazyJacksonConverterTest {
 
-    private static final ObjectMapper MAPPER = new ObjectMapper();
+    private static final ObjectMapper MAPPER = JsonMapper.builder().build();
 
     @Test
     void scalarTypes() throws Exception {
@@ -145,7 +146,7 @@ class LazyJacksonConverterTest {
         JsonNode input = MAPPER.readTree("{\"name\":\"Alice\",\"unused\":{\"deep\":{\"nested\":true}}}");
         List<JsonNode> results = engine.apply(program, input);
         assertEquals(1, results.size());
-        assertEquals("Alice", results.getFirst().textValue());
+        assertEquals("Alice", results.getFirst().stringValue());
     }
 
     @Test
