@@ -327,13 +327,35 @@ JqValue tree = doc.toJqValue();
 
 **Choosing the right parsing path:**
 - **1 sparse query per payload** → `JqProgram.apply(byte[])` / `applyStrict(byte[], ParseOptions)` (no parse tree, near-zero allocation)
-- **Many queries or cached read-only documents** → `JqDocument` (`JqValues.parseDocument*` + `JqProgram.apply(JqDocument)`): on the 14 MB production upload, parsing + 10 queries runs in **4.9 ms** pure scalar (**3.0 ms** with `jjq-vector`) vs **9.8 ms** eager tree and **7.1 ms** repeated scalar `apply(byte[])`, with 1 primitive array and 0 GC object references
+- **Many queries or cached read-only documents** → `JqDocument` (`JqValues.parseDocument*` + `JqProgram.apply(JqDocument)`): on the 14 MB production upload, parsing + 10 queries runs in **4.9 ms** pure scalar (**2.8–2.9 ms** with `jjq-vector`) vs **9.8 ms** eager tree and **7.1 ms** repeated scalar `apply(byte[])`, with 1 primitive array and 0 GC object references
+- **Large NDJSON streams or huge top-level JSON arrays (`InputStream`)** → `JsonStreamReader` (`JqValues.stream*` / `streamArray*`) or `JqProgram.applyStream*` / `applyArrayStream*` (bounded O(single-record) memory, no `readAllBytes()`)
 - **Tree mutation, programmatic building, or heavy general jq transforms** → `JqValue` (`JqValues.parse` / `parseStrict`)
 
-### Parse from InputStream
+### Streaming from InputStream (NDJSON & large arrays)
+
+For large NDJSON / concatenated JSON streams or huge top-level JSON arrays
+where buffering the full stream via `readAllBytes()` isn't acceptable,
+`JsonStreamReader` frames records incrementally over a reusable 64 KB sliding
+buffer (growing only if an individual record exceeds buffer size):
 
 ```java
-// Parse directly from an InputStream (reads all bytes, then parses)
+// Stream NDJSON or concatenated JSON values as JqValue or JqDocument
+try (JsonStreamReader reader = JqValues.streamStrict(inputStream, options)) {
+    JqValue record;
+    while ((record = reader.nextValue()) != null) { /* ... */ }
+}
+
+// Stream elements of a single huge top-level JSON array ([elem0, elem1, ...])
+try (JsonStreamReader reader = JqValues.streamArray(inputStream)) {
+    reader.documents().forEach(doc -> { /* query doc on tape */ });
+}
+
+// Apply a compiled JqProgram directly over a stream (uses on-demand
+// BytePathPlan skipping per record without building full parse trees)
+JqProgram.compile(".name").applyStream(ndjsonStream, out::add);
+JqProgram.compile(".id").applyArrayStream(arrayStream, out::add);
+
+// Single-document convenience (reads all bytes, then parses)
 try (InputStream in = connection.getInputStream()) {
     JqValue data = JqValues.parse(in);
 }

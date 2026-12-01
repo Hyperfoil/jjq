@@ -446,6 +446,108 @@ public final class JqProgram {
     }
 
     /**
+     * Stream NDJSON / concatenated JSON records from {@code in}, applying this
+     * program to each record in O(single-record) memory and delivering every
+     * output to {@code output}.
+     *
+     * <p>When this program has a compiled {@code BytePathPlan}, each framed
+     * record runs directly on raw bytes without building a full {@link JqValue}
+     * tree. Does not close {@code in}.</p>
+     */
+    public void applyStream(java.io.InputStream in, Consumer<JqValue> output) throws java.io.IOException {
+        applyReader(JqValues.stream(in), null, output);
+    }
+
+    /**
+     * Strict variant of {@link #applyStream(java.io.InputStream, Consumer)}
+     * honoring full {@link io.hyperfoil.tools.jjq.value.ParseOptions}.
+     * Does not close {@code in}.
+     */
+    public void applyStreamStrict(java.io.InputStream in,
+                                  io.hyperfoil.tools.jjq.value.ParseOptions options,
+                                  Consumer<JqValue> output) throws java.io.IOException {
+        java.util.Objects.requireNonNull(options, "options");
+        applyReader(JqValues.streamStrict(in, options), options, output);
+    }
+
+    /**
+     * Stream elements of a single top-level JSON array ({@code [...]}) from
+     * {@code in}, applying this program to each element in O(single-element)
+     * memory. Does not close {@code in}.
+     */
+    public void applyArrayStream(java.io.InputStream in, Consumer<JqValue> output) throws java.io.IOException {
+        applyReader(JqValues.streamArray(in), null, output);
+    }
+
+    /**
+     * Strict variant of {@link #applyArrayStream(java.io.InputStream, Consumer)}
+     * honoring full {@link io.hyperfoil.tools.jjq.value.ParseOptions}.
+     * Does not close {@code in}.
+     */
+    public void applyArrayStreamStrict(java.io.InputStream in,
+                                       io.hyperfoil.tools.jjq.value.ParseOptions options,
+                                       Consumer<JqValue> output) throws java.io.IOException {
+        java.util.Objects.requireNonNull(options, "options");
+        applyReader(JqValues.streamArrayStrict(in, options), options, output);
+    }
+
+    private void applyReader(io.hyperfoil.tools.jjq.value.JsonStreamReader reader,
+                             io.hyperfoil.tools.jjq.value.ParseOptions strictOptions,
+                             Consumer<JqValue> output) throws java.io.IOException {
+        java.util.Objects.requireNonNull(output, "output");
+        BytePathPlan plan = this.bytePathPlan;
+        boolean canFastStrict = strictOptions != null
+                && shape != ProgramShape.IDENTITY
+                && plan != null
+                && strictOptions.duplicatePolicy()
+                        == io.hyperfoil.tools.jjq.value.ParseOptions.DuplicatePolicy.TRUST_UNIQUE;
+        VirtualMachine vm = null;
+        byte[] raw;
+        while ((raw = reader.nextRawBytes()) != null) {
+            if (strictOptions == null) {
+                if (shape == ProgramShape.IDENTITY) {
+                    output.accept(JqValues.parse(raw));
+                    continue;
+                }
+                if (plan != null) {
+                    JqValue extracted = plan.execute(raw, 0, raw.length);
+                    if (extracted != null) {
+                        output.accept(extracted);
+                        continue;
+                    }
+                }
+                JqValue val = JqValues.parse(raw);
+                if (vm == null) vm = getVM();
+                for (JqValue v : vm.execute(val)) {
+                    output.accept(v);
+                }
+            } else {
+                if (canFastStrict) {
+                    try {
+                        JqValue extracted = plan.execute(raw, 0, raw.length);
+                        if (extracted != null
+                                && JqValues.strictValidate(raw, 0, raw.length, strictOptions)) {
+                            output.accept(extracted);
+                            continue;
+                        }
+                    } catch (RuntimeException | StackOverflowError ignored) {
+                        // Fall through to full strict parse for exact error/result.
+                    }
+                }
+                JqValue val = JqValues.parseStrict(raw, strictOptions);
+                if (shape == ProgramShape.IDENTITY) {
+                    output.accept(val);
+                    continue;
+                }
+                if (vm == null) vm = getVM();
+                for (JqValue v : vm.execute(val)) {
+                    output.accept(v);
+                }
+            }
+        }
+    }
+
+    /**
      * Process a stream of inputs through the same filter.
      * Returns a lazily-evaluated stream of results. Reuses a single VM instance.
      */

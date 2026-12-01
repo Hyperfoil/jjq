@@ -2701,6 +2701,77 @@ public final class JqValues {
     }
 
     /**
+     * Parse a stream of whitespace-separated JSON values from an {@link InputStream}
+     * without calling {@code readAllBytes()} on the whole stream.
+     *
+     * <p>Does not close {@code in}. For bounded-memory incremental processing of
+     * large streams, use {@link #stream(InputStream)} instead.</p>
+     *
+     * @throws IOException if reading from the stream fails
+     */
+    public static List<JqValue> parseAll(InputStream in) throws IOException {
+        var results = new ArrayList<JqValue>();
+        var reader = new JsonStreamReader(in, null, false, JsonStreamReader.DEFAULT_BUFFER_SIZE);
+        JqValue value;
+        while ((value = reader.nextValue()) != null) {
+            results.add(value);
+        }
+        return results;
+    }
+
+    /**
+     * Open a lenient streaming JSON reader over an {@link InputStream} of
+     * NDJSON / whitespace-separated / concatenated JSON values using a
+     * reusable sliding buffer (O(single-record) memory, no {@code readAllBytes()}).
+     */
+    public static JsonStreamReader stream(InputStream in) {
+        return new JsonStreamReader(in, null, false, JsonStreamReader.DEFAULT_BUFFER_SIZE);
+    }
+
+    /**
+     * Open a strict streaming JSON reader over an {@link InputStream} of
+     * NDJSON / concatenated JSON values with {@link ParseOptions#defaults()}.
+     */
+    public static JsonStreamReader streamStrict(InputStream in) {
+        return streamStrict(in, ParseOptions.defaults());
+    }
+
+    /**
+     * Open a strict streaming JSON reader over an {@link InputStream} of
+     * NDJSON / concatenated JSON values with explicit {@link ParseOptions}.
+     */
+    public static JsonStreamReader streamStrict(InputStream in, ParseOptions options) {
+        java.util.Objects.requireNonNull(options, "options");
+        return new JsonStreamReader(in, options, false, JsonStreamReader.DEFAULT_BUFFER_SIZE);
+    }
+
+    /**
+     * Open a lenient streaming JSON reader over the elements of a single
+     * top-level JSON array ({@code [elem0, elem1, ...]}) in O(single-element)
+     * memory without buffering the full array.
+     */
+    public static JsonStreamReader streamArray(InputStream in) {
+        return new JsonStreamReader(in, null, true, JsonStreamReader.DEFAULT_BUFFER_SIZE);
+    }
+
+    /**
+     * Open a strict streaming JSON reader over the elements of a single
+     * top-level JSON array with {@link ParseOptions#defaults()}.
+     */
+    public static JsonStreamReader streamArrayStrict(InputStream in) {
+        return streamArrayStrict(in, ParseOptions.defaults());
+    }
+
+    /**
+     * Open a strict streaming JSON reader over the elements of a single
+     * top-level JSON array with explicit {@link ParseOptions}.
+     */
+    public static JsonStreamReader streamArrayStrict(InputStream in, ParseOptions options) {
+        java.util.Objects.requireNonNull(options, "options");
+        return new JsonStreamReader(in, options, true, JsonStreamReader.DEFAULT_BUFFER_SIZE);
+    }
+
+    /**
      * Parse a stream of whitespace-separated JSON values from a UTF-8 byte array.
      */
     public static List<JqValue> parseAll(byte[] bytes) {
