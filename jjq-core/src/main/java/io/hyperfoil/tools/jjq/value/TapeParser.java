@@ -197,10 +197,12 @@ final class TapeParser {
         // Per-depth reusable scratch for strict duplicate tracking (lazy: null when !trackDup)
         int[][] linearKeyScratch;
         long[][] dupTableScratch;
-        // Single-slot longest-wins validated unique key shape (mirrors #194):
-        // holds tape indices of a previously validated duplicate-free object's keys.
-        int[] prevExemptKeys;
-        int prevExemptCount;
+        // Per-depth always-replace validated unique key shapes (depth < 32):
+        // prevents nested children from clobbering parent schemas AND avoids
+        // longest-wins thrashing when consecutive sibling arrays differ slightly
+        // in width (e.g. 131-key followed by 127-key PCP objects).
+        int[][] prevExemptKeysByDepth;
+        int[] prevExemptCountByDepth;
 
         Builder(byte[] d, int offset, int length, boolean strict, int maxDepth,
                 ParseOptions.BomPolicy bomPolicy, ParseOptions.DuplicatePolicy dupPolicy,
@@ -369,10 +371,16 @@ final class TapeParser {
             int[] linearKeys = null;
             long[] dupSlots = null;
             int dupSize = 0;
+            int[] exemptKeys = null;
+            int exemptCount = 0;
             boolean exempt = false;
             boolean hadDup = false;
             if (trackDup) {
                 linearKeys = checkoutLinearKeys(depth);
+                if (depth < 32 && prevExemptCountByDepth != null) {
+                    exemptCount = prevExemptCountByDepth[depth];
+                    if (exemptCount > 2) exemptKeys = prevExemptKeysByDepth[depth];
+                }
             }
             while (true) {
                 if (p < end && d[p] <= ' ') p = skipWs(d, p, end);
@@ -400,15 +408,15 @@ final class TapeParser {
                 // Duplicate detection (strict REJECT / KEEP_LAST only)
                 int dupOrigKeyIdx = -1;
                 if (trackDup) {
-                    // Adopt previous validated unique shape once 2 keys match
-                    if (count == 2 && !hadDup && prevExemptCount > 2
-                            && keysEqual(tape, prevExemptKeys[0], linearKeys[0])
-                            && keysEqual(tape, prevExemptKeys[1], linearKeys[1])) {
+                    // Adopt this depth's previous validated unique shape once 2 keys match
+                    if (count == 2 && !hadDup && exemptKeys != null
+                            && keysEqual(tape, exemptKeys[0], linearKeys[0])
+                            && keysEqual(tape, exemptKeys[1], linearKeys[1])) {
                         exempt = true;
                     }
                     if (exempt) {
-                        if (count < prevExemptCount
-                                && keysEqual(tape, prevExemptKeys[count], keyTapeIdx)) {
+                        if (count < exemptCount
+                                && keysEqual(tape, exemptKeys[count], keyTapeIdx)) {
                             // Prefix still matches the proven-unique shape: skip tracking
                         } else {
                             // Diverged: recover THIS object's prior keys from the tape
@@ -563,8 +571,8 @@ final class TapeParser {
             }
             if (dupSlots != null) retainDupTable(depth, dupSlots, count);
             tape[headerIdx] = packContainer(TAG_OBJECT, count, ti);
-            if (trackDup && !hadDup && !exempt && count > 2 && count >= prevExemptCount) {
-                rememberExemptShape(tape, headerIdx, ti, count);
+            if (trackDup && !hadDup && !exempt && count > 2 && depth < 32) {
+                rememberExemptShape(depth, tape, headerIdx, ti, count);
             }
             this.p = p;
             this.ti = ti;
@@ -881,12 +889,16 @@ final class TapeParser {
             dupTableScratch[depth] = slots;
         }
 
-        /** Record the tape indices of a completed duplicate-free object's keys. */
-        private void rememberExemptShape(long[] tape, int headerIdx, int endIdx, int count) {
-            int[] arr = prevExemptKeys;
+        /** Record the tape indices of a completed duplicate-free object's keys at {@code depth}. */
+        private void rememberExemptShape(int depth, long[] tape, int headerIdx, int endIdx, int count) {
+            if (prevExemptKeysByDepth == null) {
+                prevExemptKeysByDepth = new int[32][];
+                prevExemptCountByDepth = new int[32];
+            }
+            int[] arr = prevExemptKeysByDepth[depth];
             if (arr == null || arr.length < count) {
                 arr = new int[count];
-                prevExemptKeys = arr;
+                prevExemptKeysByDepth[depth] = arr;
             }
             int out = 0;
             int i = headerIdx + 1;
@@ -895,7 +907,7 @@ final class TapeParser {
                 int valIdx = skip(tape, i);
                 i = skip(tape, valIdx);
             }
-            prevExemptCount = out;
+            prevExemptCountByDepth[depth] = out;
         }
 
         /** Recover this object's prior key tape indices into {@code linearKeys} on divergence. */
@@ -948,6 +960,27 @@ final class TapeParser {
         }
 
         private boolean keysEqual(long[] tape, int idx1, int idx2) {
+            long w1 = tape[idx1];
+            long w2 = tape[idx2];
+            int t1 = (int) (w1 >>> 60);
+            int t2 = (int) (w2 >>> 60);
+            if (t1 == TAG_STRING_CLEAN && t2 == TAG_STRING_CLEAN) {
+                int l1 = (int) (w1 & MASK_29);
+                int l2 = (int) (w2 & MASK_29);
+                if (l1 != l2) return false;
+                if (l1 == 0) return true;
+                int s1 = (int) ((w1 >>> 29) & MASK_31);
+                int s2 = (int) ((w2 >>> 29) & MASK_31);
+                if (l1 <= 8 && s1 + 8 <= end && s2 + 8 <= end) {
+                    long mask = -1L >>> (64 - (l1 << 3));
+                    return ((SwarUtil.loadLong(d, s1) ^ SwarUtil.loadLong(d, s2)) & mask) == 0;
+                }
+                return Arrays.equals(d, s1, s1 + l1, d, s2, s2 + l2);
+            }
+            return keysEqualSlow(tape, idx1, idx2);
+        }
+
+        private boolean keysEqualSlow(long[] tape, int idx1, int idx2) {
             int t1 = effectiveTag(tape, idx1);
             int t2 = effectiveTag(tape, idx2);
             int s1 = rangeStart(tape, idx1), l1 = rangeLen(tape, idx1);
