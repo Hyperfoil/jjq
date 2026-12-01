@@ -1975,6 +1975,29 @@ class JqValueTest {
     }
 
     @Test
+    void exemptLateDivergencePastDefaultTableCapacity() {
+        // 140-key exempt object followed by a 140-key object diverging at key
+        // 135: late promotion must size the duplicate table past 128 slots.
+        StringBuilder first = new StringBuilder("{");
+        StringBuilder second = new StringBuilder("{");
+        for (int i = 0; i < 140; i++) {
+            if (i > 0) { first.append(','); second.append(','); }
+            first.append("\"k").append(i).append("\":").append(i);
+            second.append("\"k").append(i == 135 ? "alt" : i).append("\":").append(i);
+        }
+        first.append('}');
+        String cleanDoc = "[" + first + "," + second + "}]";
+        JqArray arr = (JqArray) JqValues.parseStrict(cleanDoc);
+        assertEquals(2, arr.size());
+        assertEquals(140, ((JqObject) arr.get(1)).size());
+
+        String dupDoc = "[" + first + "," + second + ",\"k10\":999}]";
+        IllegalArgumentException e = assertThrows(IllegalArgumentException.class,
+                () -> JqValues.parseStrict(dupDoc));
+        assertTrue(e.getMessage().contains("\"k10\""), e.getMessage());
+    }
+
+    @Test
     void exemptNestedSameNames() {
         // Same key names at different depths: exemption is per object, so
         // the inner duplicate still throws.

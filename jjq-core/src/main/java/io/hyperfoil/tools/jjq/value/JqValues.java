@@ -2502,16 +2502,6 @@ public final class JqValues {
         // so an exception mid-object cannot poison the next user; dropped
         // when the finished object leaves more slack than MAX_SCRATCH_SLACK.
         private long[][] dupTables;
-        // Schema-shape exemption (issue #194): the previous strict-
-        // completed object's keys, when the completed object is proven
-        // unique (tracked-clean under REJECT, collapsed-unique under
-        // KEEP_LAST). Lenient shapes are never admitted, since lenient
-        // permits duplicates. A single previous shape only: a ring would
-        // charge every non-matching object a scan, regressing varied
-        // traffic to fund rotating-schema wins. Holds the same array
-        // reference the share cache stores — no new arrays.
-        private String[] prevExempt;
-
         JsonByteReader(byte[] data, int offset, int end) {
             this.data = data;
             this.pos = offset;
@@ -2607,16 +2597,24 @@ public final class JqValues {
             tables[depth] = table;
         }
 
-        /** Admit a strict-completed object's keys as the exemption shape. */
-        void rememberExempt(String[] exactKeys) {
-            // Longest wins: shapes of two keys or fewer can never exempt
-            // (adoption needs length above two), so tiny objects neither
-            // admit nor evict — they keep zero per-object bookkeeping.
-            // Equal lengths keep the incumbent for stability.
-            String[] prev = prevExempt;
-            if (exactKeys.length > 2 && (prev == null || exactKeys.length > prev.length)) {
-                prevExempt = exactKeys;
+        /**
+         * Find a cached unique schema matching the first two interned keys.
+         * Called only on {@code previousKeys} miss at key 2 when {@code trackDup}
+         * is active (in which case every cached {@code String[]} in this reader
+         * was completed unique under REJECT or collapsed-unique under KEEP_LAST).
+         */
+        String[] findExemptInCache(String k0, String k1) {
+            String[][] cache = schemaCache;
+            if (cache == null) return null;
+            int idx = schemaCacheNext;
+            for (int i = 0; i < SCHEMA_CACHE_SIZE; i++) {
+                idx = (idx - 1) & (SCHEMA_CACHE_SIZE - 1);
+                String[] c = cache[idx];
+                if (c != null && c.length > 2 && c[0] == k0 && c[1] == k1) {
+                    return c;
+                }
             }
+            return null;
         }
 
         String[] findSharedKeys(String[] keys, int count) {
@@ -2637,7 +2635,7 @@ public final class JqValues {
             return null;
         }
 
-        void rememberKeys(String[] exactKeys, int count, boolean exemptible) {
+        void rememberKeys(String[] exactKeys) {
             previousKeys = exactKeys;
             String[][] cache = schemaCache;
             if (cache == null) {
@@ -2646,14 +2644,6 @@ public final class JqValues {
             }
             cache[schemaCacheNext] = exactKeys;
             schemaCacheNext = (schemaCacheNext + 1) & (SCHEMA_CACHE_SIZE - 1);
-            // Exemption admission rides this existing share call (issue
-            // #194): only shapes above two keys can exempt (adoption needs
-            // length above two), longest wins for stability. Tiny objects
-            // pay no extra call.
-            if (exemptible && count > 2) {
-                String[] prev = prevExempt;
-                if (prev == null || exactKeys.length > prev.length) prevExempt = exactKeys;
-            }
         }
 
         int peek() { return data[pos] & 0xFF; }
@@ -3146,9 +3136,11 @@ public final class JqValues {
         // Caller schema hoisted out of the member loop: loop-invariant per
         // parse, so member keys pay only the null test, never a reload.
         CompiledKeys schema = r.schema;
-        // Exemption candidate (issue #194): adopted at the third key so
-        // smaller objects stay on the exact base path; null means full
-        // tracking. One pointer compare per key while it survives.
+        // Exemption candidate (issue #194): adopted at the third key from
+        // previousKeys (1 field read on homogeneous arrays) or the 8-slot
+        // schemaCache (for nested/rotating schemas). Because trackDup is
+        // invariant per reader, every cached String[] in this reader is
+        // already proven unique. One pointer compare per key while it survives.
         String[] exemptShape = null;
         while (true) {
             r.skipWs();
@@ -3172,15 +3164,16 @@ public final class JqValues {
             boolean dup = false;
             if (trackDup) {
                 String key = keys[count];
-                // Adopt the previous shape once two keys are known; inline
-                // (not a call) so ≥3-key objects pay branches, not call
-                // overhead. Smaller objects never engage and stay on the
-                // exact base path.
+                // Adopt a previously validated unique schema once two keys are
+                // known; check previousKeys inline first (1 field load), falling
+                // back to schemaCache only on miss (rotating/nested schemas).
                 if (count == 2) {
-                    String[] prev = r.prevExempt;
+                    String[] prev = r.previousKeys;
                     if (prev != null && prev.length > 2 && prev[0] == keys[0]
                             && prev[1] == keys[1]) {
                         exemptShape = prev;
+                    } else {
+                        exemptShape = r.findExemptInCache(keys[0], keys[1]);
                     }
                 }
                 // While the key matches the live exempt shape at this
@@ -3229,12 +3222,14 @@ public final class JqValues {
                         if (!dup && count >= DUP_LINEAR_MAX) {
                             // Genuinely past the linear range: take the
                             // retained per-depth table when it fits, else a
-                            // fresh one. A dup at exactly MAX leaves count
-                            // frozen, so an always-tracking object can only
-                            // reach past MAX here after an exempt prefix
-                            // diverged late with no table yet built.
+                            // fresh one sized for count + 1 at <= 75% load
+                            // (a late exempt divergence can have count >= 96).
+                            int minCap = 128;
+                            while (minCap * 3 <= (count + 1) * 4) minCap <<= 1;
                             dupSlots = r.checkoutDupTable(depth);
-                            if (dupSlots == null) dupSlots = new long[128];
+                            if (dupSlots == null || dupSlots.length < minCap) {
+                                dupSlots = new long[minCap];
+                            }
                             int mask = dupSlots.length - 1;
                             for (int i = 0; i <= count; i++) {
                                 int hash = JqObject.mix(keys[i].hashCode());
@@ -3290,11 +3285,10 @@ public final class JqValues {
         // Reference equality is safe because all keys are interned.
         String[] sharedKeys = r.findSharedKeys(keys, count);
         if (sharedKeys != null) {
-            if (trackDup && count > 2) r.rememberExempt(sharedKeys);
             return JqObject.ofArrays(sharedKeys, values, count);
         }
         String[] exactKeys = (scratch || count != keys.length) ? java.util.Arrays.copyOf(keys, count) : keys;
-        r.rememberKeys(exactKeys, count, trackDup);
+        r.rememberKeys(exactKeys);
         return JqObject.ofArrays(exactKeys, values, count);
     }
 
