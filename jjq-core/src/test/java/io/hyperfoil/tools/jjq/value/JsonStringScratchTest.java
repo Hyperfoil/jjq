@@ -92,6 +92,6 @@ class JsonStringScratchTest {
     }
 
     private static String decode(String raw) {
-        return JqString.deferred(raw, 0, raw.length(), true).stringValue();
+        return JqString.unescapeJson(raw, 0, raw.length(), false);
     }
 }

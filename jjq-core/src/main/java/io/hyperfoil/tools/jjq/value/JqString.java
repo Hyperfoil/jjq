@@ -3,24 +3,28 @@ package io.hyperfoil.tools.jjq.value;
 import java.nio.charset.StandardCharsets;
 
 /**
- * Immutable JSON string value. Supports three internal representations:
+ * Immutable JSON string value. Supports two internal representations:
  * <ul>
  *   <li><b>Eager</b> (via {@code of(String)}): the Java String is available immediately.</li>
- *   <li><b>Deferred from String</b> (via {@code deferred(String, ...)}): holds a reference
- *       to the original JSON input String with start/end offsets.</li>
  *   <li><b>Deferred from bytes</b> (via {@code deferredBytes(byte[], ...)}): holds a reference
  *       to the original UTF-8 byte array with start/end offsets.</li>
  * </ul>
- * In both deferred modes, the Java String is materialized lazily on first
- * {@link #stringValue()} call. Serialization via {@link #appendTo} can write
- * the source directly (zero-copy) for strings without escapes.
+ * In deferred mode, the Java String is materialized lazily on first
+ * {@link #stringValue()} call. Serialization via {@link #appendToBytes} copies
+ * clean source bytes directly (zero-copy) without constructing a {@code String}.
  */
 public final class JqString implements JqValue {
     private static final long serialVersionUID = 1L;
+    /** Shared singleton for the empty JSON string {@code ""}. */
+    public static final JqString EMPTY;
+    static {
+        EMPTY = new JqString("", null, 0, 0, (byte) 0);
+        EMPTY.cleanMemo = 1;
+    }
     // Eager: value is set, source is null
-    // Deferred: value is null (until materialized), source is String or byte[]
+    // Deferred: value is null (until materialized), source is byte[]
     private volatile String value;
-    private final Object source;      // String or byte[] or null
+    private final byte[] source;      // UTF-8 source bytes, or null when eager
     private final int start;          // content start offset (after opening ")
     private final int end;            // content end offset (before closing ")
     private final byte hasEscapes; // bit flags: FLAG_HAS_ESCAPES | FLAG_LONE_REPLACE
@@ -36,7 +40,7 @@ public final class JqString implements JqValue {
     /** {@code hasEscapes} bit: lone surrogate escapes decode as U+FFFD. */
     private static final byte FLAG_LONE_REPLACE = 2;
 
-    private JqString(String value, Object source, int start, int end, boolean hasEscapes) {
+    private JqString(String value, byte[] source, int start, int end, boolean hasEscapes) {
         this.value = value;
         this.source = source;
         this.start = start;
@@ -44,7 +48,7 @@ public final class JqString implements JqValue {
         this.hasEscapes = (byte) (hasEscapes ? FLAG_HAS_ESCAPES : 0);
     }
 
-    private JqString(String value, Object source, int start, int end, byte flags) {
+    private JqString(String value, byte[] source, int start, int end, byte flags) {
         this.value = value;
         this.source = source;
         this.start = start;
@@ -54,23 +58,8 @@ public final class JqString implements JqValue {
 
     /** Create an eager JqString with the value already materialized. */
     public static JqString of(String value) {
+        if (value != null && value.isEmpty()) return EMPTY;
         return new JqString(value, null, 0, 0, false);
-    }
-
-    /**
-     * Create a deferred JqString that references a region of the JSON input String.
-     * The Java String is materialized lazily on first access.
-     * Package-private -- used by the String parser only.
-     */
-    static JqString deferred(String source, int start, int end, boolean hasEscapes) {
-        return new JqString(null, source, start, end, hasEscapes);
-    }
-
-    /** Char-path variant of {@link #deferredBytes(byte[], int, int, boolean, boolean)}. */
-    static JqString deferred(String source, int start, int end, boolean hasEscapes,
-                             boolean loneReplace) {
-        return new JqString(null, source, start, end,
-                (byte) ((hasEscapes ? FLAG_HAS_ESCAPES : 0) | (loneReplace ? FLAG_LONE_REPLACE : 0)));
     }
 
     /**
@@ -92,6 +81,7 @@ public final class JqString implements JqValue {
      * @return a lazily-decoding string value
      */
     public static JqString deferredBytes(byte[] source, int start, int end, boolean hasEscapes) {
+        if (start == end) return EMPTY;
         return new JqString(null, source, start, end, hasEscapes);
     }
 
@@ -104,6 +94,7 @@ public final class JqString implements JqValue {
      */
     public static JqString deferredBytes(byte[] source, int start, int end, boolean hasEscapes,
                                          boolean loneReplace) {
+        if (start == end) return EMPTY;
         return new JqString(null, source, start, end,
                 (byte) ((hasEscapes ? FLAG_HAS_ESCAPES : 0) | (loneReplace ? FLAG_LONE_REPLACE : 0)));
     }
@@ -122,11 +113,8 @@ public final class JqString implements JqValue {
     }
 
     private String materialize() {
-        if (source instanceof String s) {
-            return (hasEscapes & FLAG_HAS_ESCAPES) != 0
-                    ? unescapeJson(s, start, end, (hasEscapes & FLAG_LONE_REPLACE) != 0)
-                    : s.substring(start, end);
-        } else if (source instanceof byte[] bytes) {
+        byte[] bytes = source;
+        if (bytes != null) {
             if ((hasEscapes & FLAG_HAS_ESCAPES) != 0 && end - start > 4 * SHORT_SCAN_MAX) {
                 String decoded = tryUnescapeJsonBytes(bytes, start, end, (hasEscapes & FLAG_LONE_REPLACE) != 0);
                 if (decoded != null) return decoded;
@@ -607,21 +595,15 @@ public final class JqString implements JqValue {
             if (m == 1) sb.append(v);
             else if (m == 2) escapeJson(v, sb);
             else memoClean(escapeJson(v, sb));
-        } else if (source instanceof String s && (hasEscapes & FLAG_HAS_ESCAPES) == 0) {
-            // Deferred from String, no escapes -- ZERO-COPY: write source directly
-            // Source content between quotes is already valid JSON (no escape sequences)
-            sb.append(s, start, end);
-        } else if (source instanceof byte[] bytes && (hasEscapes & FLAG_HAS_ESCAPES) == 0) {
-            // Deferred from bytes, no escapes -- materialize once, then append
-            // (For ASCII byte ranges this constructs the String; future SWAR
-            // optimization could append bytes directly for pure-ASCII content)
-            v = stringValue();
-            sb.append(v);
         } else if (source != null) {
-            // Deferred with escapes -- must materialize first, then re-escape
-            // (cannot write source directly since re-escaping may differ, e.g. \/ -> /)
-            v = stringValue(); // triggers materialize + caching
-            escapeJson(v, sb);
+            if ((hasEscapes & FLAG_HAS_ESCAPES) == 0) {
+                // Deferred from bytes, no escapes -- materialize once, then append
+                sb.append(stringValue());
+            } else {
+                // Deferred with escapes -- must materialize first, then re-escape
+                // (cannot write source directly since re-escaping may differ, e.g. \/ -> /)
+                escapeJson(stringValue(), sb);
+            }
         }
         sb.append('"');
     }
@@ -636,12 +618,9 @@ public final class JqString implements JqValue {
             if (memo == 1) out.append(v);
             else if (memo == 2) out.escapeJson(v);
             else memoClean(out.escapeJson(v));
-        } else if (source instanceof String s && (hasEscapes & FLAG_HAS_ESCAPES) == 0) {
-            out.append(s, start, end);
-        } else if (source instanceof byte[] && (hasEscapes & FLAG_HAS_ESCAPES) == 0) {
-            out.append(stringValue());
         } else if (source != null) {
-            out.escapeJson(stringValue());
+            if ((hasEscapes & FLAG_HAS_ESCAPES) == 0) out.append(stringValue());
+            else out.escapeJson(stringValue());
         }
         out.append('"');
     }
@@ -659,20 +638,18 @@ public final class JqString implements JqValue {
             if (m == 1) out.writeUTF8(v);
             else if (m == 2) out.escapeJsonToBytes(v);
             else memoClean(out.escapeJsonToBytes(v));
-        } else if (source instanceof byte[] bytes && (hasEscapes & FLAG_HAS_ESCAPES) == 0) {
-            // Deferred from bytes, no escapes — ZERO-COPY: raw byte copy
-            // Source bytes are already valid UTF-8 JSON content (no escape sequences).
-            // This is the key optimization: for the parse→query→serialize round-trip,
-            // most strings are never touched by jq filters, so their original bytes
-            // can be copied directly to the output without ever constructing a Java String.
-            out.writeBytes(bytes, start, end - start);
-        } else if (source instanceof String s && (hasEscapes & FLAG_HAS_ESCAPES) == 0) {
-            // Deferred from String, no escapes — encode source region as UTF-8
-            out.escapeJsonToBytes(s.substring(start, end));
         } else if (source != null) {
-            // Deferred with escapes — materialize first, then re-escape to bytes
-            v = stringValue();
-            out.escapeJsonToBytes(v);
+            if ((hasEscapes & FLAG_HAS_ESCAPES) == 0) {
+                // Deferred from bytes, no escapes — ZERO-COPY: raw byte copy
+                // Source bytes are already valid UTF-8 JSON content (no escape sequences).
+                // This is the key optimization: for the parse→query→serialize round-trip,
+                // most strings are never touched by jq filters, so their original bytes
+                // can be copied directly to the output without ever constructing a Java String.
+                out.writeBytes(source, start, end - start);
+            } else {
+                // Deferred with escapes — materialize first, then re-escape to bytes
+                out.escapeJsonToBytes(stringValue());
+            }
         }
         out.writeByte('"');
     }

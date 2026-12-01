@@ -731,7 +731,7 @@ public sealed interface JqValue extends Comparable<JqValue>, Serializable
         if (Double.isNaN(d)) return JqNull.NULL;
         int count = (int) Math.floor(d);
         if (count < 0) return JqNull.NULL;
-        if (count == 0) return JqString.of("");
+        if (count == 0) return JqString.EMPTY;
         long resultLen = (long) s.stringValue().length() * count;
         if (resultLen > 100_000_000) {
             throw new JqTypeError("Repeat string result too long");
