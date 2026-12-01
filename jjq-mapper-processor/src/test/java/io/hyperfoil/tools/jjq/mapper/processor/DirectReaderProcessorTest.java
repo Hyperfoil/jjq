@@ -265,7 +265,124 @@ class DirectReaderProcessorTest {
         URLClassLoader loader = compile(
                 new String[]{"drtest.QueryRec", "drtest.WithMap"},
                 new String[]{jqFieldSrc, mapSrc});
-        assertNull(loadMapping(loader, "drtest.QueryRec").directReader());
+        GeneratedMapping<?> qMap = loadMapping(loader, "drtest.QueryRec");
+        assertNull(qMap.directReader());
+        assertTrue(qMap.supportsDocumentRead(), "@JqField(\".a.b\") record must emit sparse document/bytes reader");
         assertNull(loadMapping(loader, "drtest.WithMap").directReader());
+        assertFalse(loadMapping(loader, "drtest.WithMap").supportsDocumentRead());
+    }
+
+    @Test
+    void sparseJqFieldRecordExtractsFromBytesAndDocumentWithParity() throws Exception {
+        // <= 4 fields: direct on-demand BytePathPlan per field on fromJson(byte[])
+        String summarySrc = """
+                package drtest;
+                import io.hyperfoil.tools.jjq.mapper.JqField;
+                import io.hyperfoil.tools.jjq.mapper.JqMapped;
+                @JqMapped
+                public record UploadSummary(
+                        @JqField(".user") String user,
+                        @JqField(".rhivos_config.kernel") String kernel,
+                        @JqField(".autobench_workload.data[0].pcp_time_series | length") int samples,
+                        @JqField(".autobench_workload.data[0].pcp_time_series | map(.\\"mem.util.used\\") | max") String maxMem) {}
+                """;
+        // >= 5 fields: single JqDocument tape parse on fromJson(byte[])
+        String wideSummarySrc = """
+                package drtest;
+                import io.hyperfoil.tools.jjq.mapper.JqField;
+                import io.hyperfoil.tools.jjq.mapper.JqMapped;
+                @JqMapped
+                public record WideSummary(
+                        @JqField(".user") String user,
+                        @JqField(".uuid") String uuid,
+                        @JqField(".rhivos_config.kernel") String kernel,
+                        @JqField(".rhivos_config.architecture") String arch,
+                        @JqField(".autobench_workload.data[0].pcp_time_series | length") int samples) {}
+                """;
+        // Non-BytePathPlan @JqField must decline supportsDocumentRead cleanly
+        String unsupportedSrc = """
+                package drtest;
+                import io.hyperfoil.tools.jjq.mapper.JqField;
+                import io.hyperfoil.tools.jjq.mapper.JqMapped;
+                @JqMapped
+                public record Computed(@JqField(".a + .b") int sum) {}
+                """;
+
+        URLClassLoader loader = compile(
+                new String[]{"drtest.UploadSummary", "drtest.WideSummary", "drtest.Computed"},
+                new String[]{summarySrc, wideSummarySrc, unsupportedSrc});
+        Class<?> sumCls = Class.forName("drtest.UploadSummary", true, loader);
+        Class<?> wideCls = Class.forName("drtest.WideSummary", true, loader);
+        Class<?> compCls = Class.forName("drtest.Computed", true, loader);
+
+        assertTrue(loadMapping(loader, "drtest.UploadSummary").supportsDocumentRead());
+        assertTrue(loadMapping(loader, "drtest.WideSummary").supportsDocumentRead());
+        assertFalse(loadMapping(loader, "drtest.Computed").supportsDocumentRead());
+
+        JqMapper mapper = JqMapper.create();
+        Path prod = Path.of("../jjq-benchmark/src/main/resources/benchmark-data/production-upload-14mb.json");
+        byte[] prodBytes = Files.exists(prod)
+                ? Files.readAllBytes(prod)
+                : utf8("{\"user\":\"u\",\"uuid\":\"id\",\"rhivos_config\":{\"kernel\":\"6.1\",\"architecture\":\"x86_64\"},"
+                        + "\"autobench_workload\":{\"data\":[{\"pcp_time_series\":[{\"mem.util.used\":\"10\"},{\"mem.util.used\":\"99\"}]}]}}");
+        var tree = JqValues.parse(prodBytes);
+        var doc = JqValues.parseDocument(prodBytes);
+
+        for (Class<?> cls : new Class<?>[]{sumCls, wideCls}) {
+            Object expected = mapper.fromJqValue(tree, cls);
+            assertEquals(expected, mapper.fromJson(prodBytes, cls), "fromJson(byte[]) parity: " + cls.getSimpleName());
+            assertEquals(expected, mapper.fromJsonStrict(prodBytes, cls), "fromJsonStrict parity: " + cls.getSimpleName());
+            assertEquals(expected, mapper.fromDocument(doc, cls), "fromDocument parity: " + cls.getSimpleName());
+        }
+
+        // Null input parity
+        assertNull(mapper.fromJsonStrict(utf8("null"), sumCls));
+        assertNull(mapper.fromDocument(JqValues.parseDocument("null"), sumCls));
+        // Non-BytePathPlan @JqField still works transparently via tree fallback
+        assertEquals(3, compCls.getMethod("sum").invoke(mapper.fromJson(utf8("{\"a\":1,\"b\":2}"), compCls)));
+    }
+
+    @Test
+    void mapperStreamFromJsonAndArrayStreamWorkWithDirectReaders() throws Exception {
+        String recSrc = """
+                package drtest;
+                import io.hyperfoil.tools.jjq.mapper.JqMapped;
+                @JqMapped
+                public record Metric(long ts, double cpu, int mem, int iops, double lat, int err) {}
+                """;
+        URLClassLoader loader = compile(new String[]{"drtest.Metric"}, new String[]{recSrc});
+        Class<?> metricCls = Class.forName("drtest.Metric", true, loader);
+        JqMapper mapper = JqMapper.create();
+
+        // NDJSON streaming
+        byte[] ndjson = utf8("{\"ts\":1,\"cpu\":10.5,\"mem\":64,\"iops\":100,\"lat\":0.5,\"err\":0}\n"
+                + "{\"ts\":2,\"cpu\":20.5,\"mem\":128,\"iops\":200,\"lat\":1.0,\"err\":1}\n");
+        var closed = new java.util.concurrent.atomic.AtomicBoolean();
+        java.io.InputStream tracked = new java.io.ByteArrayInputStream(ndjson) {
+            @Override public void close() throws IOException { closed.set(true); super.close(); }
+        };
+        List<?> ndList;
+        try (var s = mapper.streamFromJsonStrict(tracked, metricCls)) {
+            ndList = s.toList();
+        }
+        assertTrue(closed.get(), "closing Stream<T> must close underlying InputStream");
+        assertEquals(2, ndList.size());
+        assertEquals(200, metricCls.getMethod("iops").invoke(ndList.get(1)));
+
+        // Top-level JSON array streaming on numbers-1mb.json (14,355 objects!)
+        Path nums = Path.of("../jjq-benchmark/src/main/resources/benchmark-data/numbers-1mb.json");
+        if (Files.exists(nums)) {
+            long count;
+            long sumIops;
+            try (var s = mapper.streamArrayFromJsonStrict(Files.newInputStream(nums), metricCls)) {
+                List<?> all = s.toList();
+                count = all.size();
+                sumIops = 0;
+                var mIops = metricCls.getMethod("iops");
+                for (Object m : all) sumIops += (int) mIops.invoke(m);
+            }
+            assertEquals(14_355, count);
+            assertTrue(sumIops > 0);
+        }
     }
 }

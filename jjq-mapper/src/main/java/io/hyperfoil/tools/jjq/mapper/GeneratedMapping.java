@@ -91,6 +91,34 @@ public abstract non-sealed class GeneratedMapping<T> implements Mapping<T> {
     }
 
     /**
+     * Returns {@code true} when this mapping overrides {@link #fromJsonBytes}
+     * and {@link #fromDocument} to evaluate {@code @JqField} projections
+     * directly against raw UTF-8 bytes or a {@link io.hyperfoil.tools.jjq.value.JqDocument}
+     * tape without materializing an intermediate {@link JqValue} tree.
+     */
+    public boolean supportsDocumentRead() {
+        return false;
+    }
+
+    /**
+     * Leniently deserialize directly from UTF-8 JSON bytes using compiled
+     * on-demand {@code BytePathPlan} queries (or a single {@code JqDocument}
+     * tape parse). Returns {@code null} to fall back to tree parsing.
+     */
+    public T fromJsonBytes(byte[] json, JqMapper mapper) {
+        return null;
+    }
+
+    /**
+     * Deserialize directly from a pre-parsed {@link io.hyperfoil.tools.jjq.value.JqDocument}
+     * tape without materializing the full {@link JqValue} tree. Returns
+     * {@code null} to fall back to {@code fromJqValue(doc.toJqValue(), mapper)}.
+     */
+    public T fromDocument(io.hyperfoil.tools.jjq.value.JqDocument doc, JqMapper mapper) {
+        return null;
+    }
+
+    /**
      * Require a scalar (non-container) value for scalar conversion. Returns the
      * value unchanged for nulls and scalars (downstream {@code asX} accessors
      * keep their lenient defaults); throws a shape-mismatch error for arrays

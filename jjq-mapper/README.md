@@ -55,12 +55,26 @@ JqMapper mapper = JqMapper.create();
 // From JSON string
 User user = mapper.fromJson(jsonString, User.class);
 
-// From JSON byte[] (uses jjq's optimized byte parser)
+// From JSON byte[] (uses compile-time DirectReader for eligible @JqMapped
+// types, or on-demand BytePathPlan / JqDocument tape for sparse @JqField records)
 User user = mapper.fromJson(jsonBytes, User.class);
+
+// From a pre-parsed JqDocument tape (zero JqValue tree materialization for
+// eligible @JqField projection records)
+JqDocument doc = JqValues.parseDocument(jsonBytes);
+UploadSummary summary = mapper.fromDocument(doc, UploadSummary.class);
+
+// Stream NDJSON or large top-level JSON arrays in O(single-record) memory
+try (Stream<User> users = mapper.streamFromJsonStrict(ndjsonStream, User.class)) {
+    users.forEach(...);
+}
+try (Stream<User> items = mapper.streamArrayFromJsonStrict(arrayStream, User.class)) {
+    items.forEach(...);
+}
 
 // From pre-parsed JqValue (fastest — no parse overhead)
 JqValue data = JqValues.parse(jsonBytes);
-User user = mapper.fromJqValue(data, User.class);
+User user2 = mapper.fromJqValue(data, User.class);
 
 // With generic types (e.g., List<Item>)
 java.lang.reflect.Type listType = ...;

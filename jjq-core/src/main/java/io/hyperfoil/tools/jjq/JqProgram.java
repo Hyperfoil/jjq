@@ -688,5 +688,14 @@ public final class JqProgram {
 
     public String expression() { return expression; }
     public JqExpr ast() { return ast; }
+    /**
+     * Returns {@code true} when this program compiled to an on-demand
+     * {@code BytePathPlan} capable of executing directly against raw UTF-8
+     * bytes and {@link JqDocument} tapes without building a full
+     * {@link JqValue} tree.
+     */
+    public boolean supportsOnDemandBytes() { return bytePathPlan != null; }
+
+    /** Package-private alias kept for core tests. */
     boolean hasBytePathPlan() { return bytePathPlan != null; }
 }

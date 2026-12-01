@@ -192,6 +192,7 @@ final class MappingCodeGenerator {
         } else {
             generateFromJqValue(sb, recordSimpleName, deser, anyInfo, positional, creator, required,
                     typeRefs, slowPathDirect);
+            generateSparseDocumentMethods(sb, recordSimpleName, deser, anyInfo, creator, required, typeRefs);
         }
 
         // toJqValue method (serialization iterates the ordered view;
@@ -492,6 +493,108 @@ final class MappingCodeGenerator {
             }
         }
         sb.append("    }\n\n");
+    }
+
+    /**
+     * For {@code @JqField} projection records whose every bound component's jq
+     * expression compiles to a {@code BytePathPlan}, emit direct
+     * {@code fromDocument(JqDocument, JqMapper)} and
+     * {@code fromJsonBytes(byte[], JqMapper)} methods that bypass eager
+     * {@code JqValue} tree parsing completely:
+     * <ul>
+     *   <li>{@code <= 4} bound fields run on-demand {@code P_FIELD.apply(json)}
+     *       directly over raw bytes (skipping unvisited subtrees).</li>
+     *   <li>{@code >= 5} bound fields parse once into a zero-ref
+     *       {@code JqDocument} tape and run {@code P_FIELD.apply(doc)}.</li>
+     * </ul>
+     */
+    private static void generateSparseDocumentMethods(StringBuilder sb, String recordSimpleName,
+                                                      List<JqMapperProcessor.ComponentInfo> components,
+                                                      JqMapperProcessor.AnyInfo anyInfo,
+                                                      JqMapperProcessor.CreatorInfo creator,
+                                                      List<String> required,
+                                                      java.util.Map<String, String> typeRefs) {
+        if (creator != null || anyInfo.hasSetter() || !required.isEmpty()) return;
+        boolean anyJqField = false;
+        int bindCount = 0;
+        for (var comp : components) {
+            if (comp.ignored() || comp.skipDeserialize()) continue;
+            if (!comp.aliases().isEmpty()) return;
+            if (comp.hasJqField()) anyJqField = true;
+            try {
+                if (!io.hyperfoil.tools.jjq.JqProgram.compile(comp.jqExpr()).supportsOnDemandBytes()) {
+                    return;
+                }
+            } catch (RuntimeException e) {
+                return;
+            }
+            bindCount++;
+        }
+        if (!anyJqField || bindCount == 0) return;
+
+        sb.append("    @Override\n");
+        sb.append("    public boolean supportsDocumentRead() {\n");
+        sb.append("        return true;\n");
+        sb.append("    }\n\n");
+
+        // fromDocument(JqDocument, JqMapper): direct tape evaluation
+        sb.append("    @Override\n");
+        sb.append("    public ").append(recordSimpleName)
+          .append(" fromDocument(io.hyperfoil.tools.jjq.value.JqDocument doc, JqMapper mapper) {\n");
+        sb.append("        if (mapper.isFailOnUnknownProperties()) return null;\n");
+        emitSparseBody(sb, recordSimpleName, components, "doc", typeRefs);
+        sb.append("    }\n\n");
+
+        // fromJsonBytes(byte[], JqMapper): direct on-demand bytes for <= 4 fields, single tape for >= 5
+        sb.append("    @Override\n");
+        sb.append("    public ").append(recordSimpleName)
+          .append(" fromJsonBytes(byte[] json, JqMapper mapper) {\n");
+        sb.append("        if (mapper.isFailOnUnknownProperties()) return null;\n");
+        if (bindCount >= 5) {
+            sb.append("        return fromDocument(io.hyperfoil.tools.jjq.value.JqValues.parseDocument(json), mapper);\n");
+        } else {
+            emitSparseBody(sb, recordSimpleName, components, "json", typeRefs);
+        }
+        sb.append("    }\n\n");
+    }
+
+    private static void emitSparseBody(StringBuilder sb, String recordSimpleName,
+                                       List<JqMapperProcessor.ComponentInfo> components,
+                                       String targetArg,
+                                       java.util.Map<String, String> typeRefs) {
+        for (int i = 0; i < components.size(); i++) {
+            var comp = components.get(i);
+            if (comp.ignored() || comp.skipDeserialize() || !isFallibleExtraction(comp)) continue;
+            sb.append("        ").append(comp.typeName()).append(" _c").append(i).append(";\n");
+            String apply = "P_" + comp.name().toUpperCase() + ".apply(" + targetArg + ")";
+            if (comp.typeName().startsWith("java.util.Optional<")) {
+                sb.append("        JqValue _v").append(i).append(" = ").append(apply).append(";\n");
+                apply = "_v" + i;
+            }
+            sb.append("        try {\n");
+            sb.append("            _c").append(i).append(" = ");
+            generateExtraction(sb, comp, apply, typeRefs);
+            sb.append(";\n");
+            sb.append("        } catch (io.hyperfoil.tools.jjq.mapper.JqMapperException _e) {\n");
+            sb.append("            throw _e.prependPath(\"").append(escapeJava(comp.jsonName())).append("\");\n");
+            sb.append("        }\n");
+        }
+        sb.append("        return new ").append(recordSimpleName).append("(\n");
+        for (int i = 0; i < components.size(); i++) {
+            var comp = components.get(i);
+            sb.append("            ");
+            if (comp.ignored() || comp.skipDeserialize()) {
+                sb.append(defaultLiteral(comp.typeName()));
+            } else if (isFallibleExtraction(comp)) {
+                sb.append("_c").append(i);
+            } else {
+                String apply = "P_" + comp.name().toUpperCase() + ".apply(" + targetArg + ")";
+                generateExtraction(sb, comp, apply, typeRefs);
+            }
+            if (i < components.size() - 1) sb.append(",");
+            sb.append("\n");
+        }
+        sb.append("        );\n");
     }
 
     /**

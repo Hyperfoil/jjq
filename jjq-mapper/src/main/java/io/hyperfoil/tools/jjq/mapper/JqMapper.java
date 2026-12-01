@@ -3,9 +3,12 @@ package io.hyperfoil.tools.jjq.mapper;
 import io.hyperfoil.tools.jjq.mapper.spi.AnnotationBridge;
 import io.hyperfoil.tools.jjq.value.BytOutput;
 import io.hyperfoil.tools.jjq.value.CharOutput;
+import io.hyperfoil.tools.jjq.value.JqDocument;
 import io.hyperfoil.tools.jjq.value.JqNull;
 import io.hyperfoil.tools.jjq.value.JqValue;
 import io.hyperfoil.tools.jjq.value.JqValues;
+import io.hyperfoil.tools.jjq.value.JsonStreamReader;
+import io.hyperfoil.tools.jjq.value.ParseOptions;
 
 import java.lang.reflect.ParameterizedType;
 import java.lang.reflect.Type;
@@ -689,6 +692,19 @@ public final class JqMapper {
                 // parsed document there).
             }
         }
+        // Sparse @JqField projection records: parse strictly into a zero-ref
+        // JqDocument tape (SIMD-accelerated with jjq-vector) and extract fields
+        // directly off the tape instead of building a full JqValue tree.
+        if (!failOnUnknownProperties && !type.isPrimitive() && !type.isArray()
+                && !type.isInterface() && !type.isEnum()
+                && getMapping(type) instanceof GeneratedMapping<T> gen
+                && gen.supportsDocumentRead()) {
+            JqDocument doc = JqValues.parseDocumentStrict(json);
+            if (doc.type() == JqValue.Type.NULL) return null;
+            T mapped = gen.fromDocument(doc, this);
+            if (mapped != null) return mapped;
+            return fromJqValue(doc.toJqValue(), type);
+        }
         JqValue value = JqValues.parseStrict(json);
         if (value instanceof JqNull) return null;
         return fromJqValue(value, type);
@@ -741,8 +757,163 @@ public final class JqMapper {
                     // Fall through to lenient parse + bind for lenient quirks.
                 }
             }
+            if (!failOnUnknownProperties && !type.isPrimitive() && !type.isArray()
+                    && !type.isInterface() && !type.isEnum()
+                    && getMapping(type) instanceof GeneratedMapping<T> gen
+                    && gen.supportsDocumentRead()) {
+                T mapped = gen.fromJsonBytes(json, this);
+                if (mapped != null) return mapped;
+            }
         }
         return fromJqValue(JqValues.parse(json), type);
+    }
+
+    /**
+     * Deserialize a pre-parsed {@link JqDocument} into a Java type.
+     *
+     * <p>For {@code @JqMapped} records with compile-time on-demand
+     * {@code @JqField} projections, evaluates each field directly against the
+     * primitive {@code long[]} tape without materializing the full
+     * {@link JqValue} tree. All other types fall back to
+     * {@code fromJqValue(doc.toJqValue(), type)}.</p>
+     *
+     * @param doc  the tape-backed JSON document
+     * @param type the target Java class
+     * @param <T>  the target type
+     * @return the deserialized instance, or {@code null} for JSON null
+     */
+    public <T> T fromDocument(JqDocument doc, Class<T> type) {
+        if (doc == null || doc.type() == JqValue.Type.NULL) return null;
+        if (!failOnUnknownProperties && !type.isPrimitive() && !type.isArray()
+                && !type.isInterface() && !type.isEnum()
+                && getMapping(type) instanceof GeneratedMapping<T> gen
+                && gen.supportsDocumentRead()) {
+            T mapped = gen.fromDocument(doc, this);
+            if (mapped != null) return mapped;
+        }
+        return fromJqValue(doc.toJqValue(), type);
+    }
+
+    /**
+     * Stream NDJSON / concatenated JSON records from {@code in} directly into
+     * typed Java objects in O(single-record) memory without calling
+     * {@code readAllBytes()}. Closing the returned stream closes {@code in}.
+     */
+    public <T> java.util.stream.Stream<T> streamFromJson(java.io.InputStream in, Class<T> type) {
+        return streamMapped(JqValues.stream(in), type, null);
+    }
+
+    /**
+     * Strict variant of {@link #streamFromJson(java.io.InputStream, Class)}
+     * with {@link ParseOptions#defaults()}. Closing the returned stream closes {@code in}.
+     */
+    public <T> java.util.stream.Stream<T> streamFromJsonStrict(java.io.InputStream in, Class<T> type) {
+        return streamFromJsonStrict(in, type, ParseOptions.defaults());
+    }
+
+    /**
+     * Strict variant of {@link #streamFromJson(java.io.InputStream, Class)}
+     * with explicit {@link ParseOptions}. Closing the returned stream closes {@code in}.
+     */
+    public <T> java.util.stream.Stream<T> streamFromJsonStrict(java.io.InputStream in, Class<T> type,
+                                                               ParseOptions options) {
+        java.util.Objects.requireNonNull(options, "options");
+        return streamMapped(JqValues.streamStrict(in, options), type, options);
+    }
+
+    /**
+     * Stream elements of a single large top-level JSON array ({@code [...]})
+     * directly into typed Java objects in O(single-element) memory without
+     * buffering the full array. Closing the returned stream closes {@code in}.
+     */
+    public <T> java.util.stream.Stream<T> streamArrayFromJson(java.io.InputStream in, Class<T> type) {
+        return streamMapped(JqValues.streamArray(in), type, null);
+    }
+
+    /**
+     * Strict variant of {@link #streamArrayFromJson(java.io.InputStream, Class)}
+     * with {@link ParseOptions#defaults()}. Closing the returned stream closes {@code in}.
+     */
+    public <T> java.util.stream.Stream<T> streamArrayFromJsonStrict(java.io.InputStream in, Class<T> type) {
+        return streamArrayFromJsonStrict(in, type, ParseOptions.defaults());
+    }
+
+    /**
+     * Strict variant of {@link #streamArrayFromJson(java.io.InputStream, Class)}
+     * with explicit {@link ParseOptions}. Closing the returned stream closes {@code in}.
+     */
+    public <T> java.util.stream.Stream<T> streamArrayFromJsonStrict(java.io.InputStream in, Class<T> type,
+                                                                    ParseOptions options) {
+        java.util.Objects.requireNonNull(options, "options");
+        return streamMapped(JqValues.streamArrayStrict(in, options), type, options);
+    }
+
+    private <T> java.util.stream.Stream<T> streamMapped(JsonStreamReader reader, Class<T> type,
+                                                        ParseOptions strictOptions) {
+        java.util.Objects.requireNonNull(type, "type");
+        boolean defaultStrict = strictOptions != null && strictOptions.equals(ParseOptions.defaults());
+        DirectReader<T> direct = (strictOptions == null || defaultStrict) ? resolveDirectReader(type) : null;
+        java.util.Iterator<T> it = new java.util.Iterator<>() {
+            private boolean hasBuffered;
+            private T buffered;
+            private boolean done;
+
+            @Override
+            public boolean hasNext() {
+                if (done) return false;
+                if (hasBuffered) return true;
+                try {
+                    byte[] raw = reader.nextRawBytes();
+                    if (raw == null) {
+                        done = true;
+                        return false;
+                    }
+                    if (direct != null) {
+                        try {
+                            buffered = direct.read(raw, JqMapper.this);
+                            hasBuffered = true;
+                            return true;
+                        } catch (DirectReadFallbackException e) {
+                            // Fall through to standard path below.
+                        } catch (IllegalArgumentException e) {
+                            if (strictOptions != null) throw e;
+                            // Lenient quirk: fall through to lenient parse.
+                        }
+                    }
+                    if (strictOptions == null) {
+                        buffered = fromJson(raw, type);
+                    } else if (defaultStrict) {
+                        buffered = fromJsonStrict(raw, type);
+                    } else {
+                        JqValue v = JqValues.parseStrict(raw, strictOptions);
+                        buffered = (v instanceof JqNull) ? null : fromJqValue(v, type);
+                    }
+                    hasBuffered = true;
+                    return true;
+                } catch (java.io.IOException e) {
+                    done = true;
+                    throw new java.io.UncheckedIOException(e);
+                }
+            }
+
+            @Override
+            public T next() {
+                if (!hasNext()) throw new java.util.NoSuchElementException();
+                T val = buffered;
+                buffered = null;
+                hasBuffered = false;
+                return val;
+            }
+        };
+        return java.util.stream.StreamSupport.stream(
+                java.util.Spliterators.spliteratorUnknownSize(it, java.util.Spliterator.ORDERED), false)
+                .onClose(() -> {
+                    try {
+                        reader.close();
+                    } catch (java.io.IOException e) {
+                        throw new java.io.UncheckedIOException(e);
+                    }
+                });
     }
 
     /**
