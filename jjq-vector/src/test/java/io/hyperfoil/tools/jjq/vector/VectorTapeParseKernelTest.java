@@ -57,6 +57,13 @@ class VectorTapeParseKernelTest {
         JqDocument scalarL = withVectorDisabled(() -> JqValues.parseDocument(bytes));
         assertEquals(scalarL.nodeCount(), vecL.nodeCount(), "lenient nodeCount mismatch");
         assertEquals(scalarL.toJsonString(), vecL.toJsonString(), "lenient JSON mismatch");
+
+        // Strict REJECT path (default ParseOptions) must also agree
+        ParseOptions def = ParseOptions.defaults();
+        JqDocument vecR = JqValues.parseDocumentStrict(bytes, def);
+        JqDocument scalarR = withVectorDisabled(() -> JqValues.parseDocumentStrict(bytes, def));
+        assertEquals(scalarR.nodeCount(), vecR.nodeCount(), "strict REJECT nodeCount mismatch");
+        assertEquals(scalarR.toJsonString(), vecR.toJsonString(), "strict REJECT JSON mismatch");
     }
 
     @Test
@@ -221,6 +228,23 @@ class VectorTapeParseKernelTest {
         byte[] withNul = utf8(body + ",\"z\":\"a\u0000b\"}");
         ParseOptions nulRej = TU.withNulPolicy(ParseOptions.NulPolicy.REJECT);
         assertThrows(IllegalArgumentException.class, () -> JqValues.parseDocumentStrict(withNul, nulRej));
+
+        // Strict REJECT (default) must reject duplicates across flat, wide, and nested objects
+        // with the exact same error message as scalar
+        ParseOptions def = ParseOptions.defaults();
+        String[] dupDocs = {
+                body + ",\"a\":\"dup\"}",
+                body + ",\"sub\":{\"x\":\"1\",\"x\":\"2\"}}",
+                "[" + body + "}," + body + ",\"p0\":\"dup\"}]"
+        };
+        for (String doc : dupDocs) {
+            byte[] b = utf8(doc);
+            IllegalArgumentException vecEx = assertThrows(IllegalArgumentException.class,
+                    () -> JqValues.parseDocumentStrict(b, def));
+            IllegalArgumentException scalarEx = assertThrows(IllegalArgumentException.class,
+                    () -> withVectorDisabled(() -> JqValues.parseDocumentStrict(b, def)));
+            assertEquals(scalarEx.getMessage(), vecEx.getMessage(), "Duplicate error mismatch: " + doc);
+        }
     }
 
     @Test

@@ -50,35 +50,42 @@ final class TapeParser {
     }
 
     static JqDocument parseStrict(byte[] d, int offset, int length, ParseOptions options) {
-        // Under TRUST_UNIQUE, try the single-pass SIMD kernel BEFORE Utf8.validate:
-        // a non-null kernel result proves strict grammar AND UTF-8 validity in one
-        // pass. Declines and invalid inputs fall through to Utf8.validate + scalar.
-        if (options.duplicatePolicy() == ParseOptions.DuplicatePolicy.TRUST_UNIQUE) {
+        // Under TRUST_UNIQUE or REJECT, try the single-pass SIMD kernel BEFORE
+        // Utf8.validate: a non-null kernel result proves strict grammar AND UTF-8
+        // validity in one pass. Under REJECT, TapeUniqueVerifier then checks
+        // object key uniqueness directly on the clean-ASCII tape (using an O(1)
+        // flat-object schema match fast path); any duplicate falls through to
+        // the scalar Builder for the exact positioned error.
+        ParseOptions.DuplicatePolicy dupPolicy = options.duplicatePolicy();
+        if (dupPolicy == ParseOptions.DuplicatePolicy.TRUST_UNIQUE
+                || dupPolicy == ParseOptions.DuplicatePolicy.REJECT) {
             JsonTapeParseKernel kernel = TAPE_KERNEL;
             if (kernel != null && kernel.isEnabled()) {
                 boolean nulOk = true;
-                if (options.nulPolicy() == ParseOptions.NulPolicy.REJECT) {
-                    for (int i = offset, e = offset + length; i < e; i++) {
-                        if (d[i] == 0) { nulOk = false; break; }
-                    }
+                if (options.nulPolicy() == ParseOptions.NulPolicy.REJECT
+                        && SwarUtil.findZeroByte(d, offset, offset + length) >= 0) {
+                    nulOk = false;
                 }
                 if (nulOk) {
                     JqDocument fast = tryVectorParse(kernel, d, offset, length, true,
                             options.maxDepth(), options.bomPolicy());
-                    if (fast != null) return fast;
+                    if (fast != null) {
+                        if (dupPolicy == ParseOptions.DuplicatePolicy.TRUST_UNIQUE
+                                || new TapeUniqueVerifier(d, offset + length, fast.tape).verify(0, 0)) {
+                            return fast;
+                        }
+                    }
                 }
             }
         }
         int bad = Utf8.validate(d, offset, length);
         if (bad >= 0) throw JqValues.utf8Error(d, offset, bad);
         if (options.nulPolicy() == ParseOptions.NulPolicy.REJECT) {
-            int end = offset + length;
-            for (int i = offset; i < end; i++) {
-                if (d[i] == 0) {
-                    StringBuilder sb = new StringBuilder("NUL byte rejected");
-                    JqValues.appendPosition(sb, d, offset, i);
-                    throw new IllegalArgumentException(sb.toString());
-                }
+            int nul = SwarUtil.findZeroByte(d, offset, offset + length);
+            if (nul >= 0) {
+                StringBuilder sb = new StringBuilder("NUL byte rejected");
+                JqValues.appendPosition(sb, d, offset, nul);
+                throw new IllegalArgumentException(sb.toString());
             }
         }
         return new Builder(d, offset, length, true, options.maxDepth(),
@@ -1026,6 +1033,243 @@ final class TapeParser {
             int origSkip = skip(tape, origValIdx);
             tape[origValIdx] = packContainer(TAG_REDIRECT, newValIdx, origSkip);
             tape[dupKeyIdx] = packContainer(TAG_SKIP, 0, newValEnd);
+        }
+    }
+
+    /**
+     * Fast post-pass key-uniqueness verifier for clean-ASCII tapes built by
+     * {@link JsonTapeParseKernel} under {@link ParseOptions.DuplicatePolicy#REJECT}.
+     *
+     * <p>Flat objects (no non-empty child containers:
+     * {@code endIdx == objIdx + 1 + 2 * count}) address key {@code k} directly
+     * at {@code objIdx + 1 + 2 * k} with zero {@code skip()} calls, comparing
+     * against the previous flat object at the same depth via 64-bit word XOR.
+     * Returns {@code false} on any duplicate (or unexpected non-clean key tag)
+     * so {@link TapeParser} falls back to the scalar builder for the exact
+     * positioned error.</p>
+     */
+    private static final class TapeUniqueVerifier {
+        final byte[] d;
+        final int end;
+        final long[] tape;
+        int[] prevFlatObjIdx;
+        int[] prevFlatCount;
+        long[] dupSlots;
+
+        TapeUniqueVerifier(byte[] d, int end, long[] tape) {
+            this.d = d;
+            this.end = end;
+            this.tape = tape;
+        }
+
+        boolean verify(int idx, int depth) {
+            long w = tape[idx];
+            int tag = (int) (w >>> 60);
+            if (tag == TAG_OBJECT) return verifyObject(idx, w, depth);
+            if (tag == TAG_ARRAY) return verifyArray(idx, w, depth);
+            return true;
+        }
+
+        private boolean verifyArray(int arrIdx, long w, int depth) {
+            final long[] tape = this.tape;
+            int endIdx = (int) (w & MASK_30);
+            int i = arrIdx + 1;
+            while (i < endIdx) {
+                long cw = tape[i];
+                int cTag = (int) (cw >>> 60);
+                if (cTag == TAG_OBJECT) {
+                    if (!verifyObject(i, cw, depth + 1)) return false;
+                } else if (cTag == TAG_ARRAY) {
+                    if (!verifyArray(i, cw, depth + 1)) return false;
+                }
+                i = skip(tape, i);
+            }
+            return true;
+        }
+
+        private boolean verifyObject(int objIdx, long w, int depth) {
+            final long[] tape = this.tape;
+            int count = (int) ((w >>> 30) & MASK_30);
+            int endIdx = (int) (w & MASK_30);
+            if (count == 0) return true;
+
+            // Flat object fast path: every pair occupies exactly 2 tape words
+            // (1-word clean key + 1-word leaf or empty container) -> no child
+            // recursion and O(1) key indexing at objIdx + 1 + 2 * k.
+            if (endIdx == objIdx + 1 + (count << 1)) {
+                if (count == 1) {
+                    return ((int) (tape[objIdx + 1] >>> 60)) == TAG_STRING_CLEAN;
+                }
+                if (count == 2) {
+                    return ((int) (tape[objIdx + 1] >>> 60)) == TAG_STRING_CLEAN
+                            && ((int) (tape[objIdx + 3] >>> 60)) == TAG_STRING_CLEAN
+                            && !cleanKeysEqual(objIdx + 1, objIdx + 3);
+                }
+                if (depth < 32 && prevFlatCount != null && prevFlatCount[depth] == count) {
+                    int prevBase = prevFlatObjIdx[depth] + 1;
+                    int curBase = objIdx + 1;
+                    boolean match = true;
+                    for (int k = 0; k < count; k++) {
+                        if (!cleanKeysEqual(prevBase + (k << 1), curBase + (k << 1))) {
+                            match = false;
+                            break;
+                        }
+                    }
+                    if (match) return true;
+                }
+                if (count <= DUP_LINEAR_MAX) {
+                    int base = objIdx + 1;
+                    for (int k = 0; k < count; k++) {
+                        int ki = base + (k << 1);
+                        if (((int) (tape[ki] >>> 60)) != TAG_STRING_CLEAN) return false;
+                        for (int j = 0; j < k; j++) {
+                            if (cleanKeysEqual(base + (j << 1), ki)) return false;
+                        }
+                    }
+                } else {
+                    if (!verifyFlatHash(objIdx + 1, count)) return false;
+                }
+                if (depth < 32) {
+                    if (prevFlatObjIdx == null) {
+                        prevFlatObjIdx = new int[32];
+                        prevFlatCount = new int[32];
+                    }
+                    prevFlatObjIdx[depth] = objIdx;
+                    prevFlatCount[depth] = count;
+                }
+                return true;
+            }
+
+            // General (non-flat) object: check keys and descend into child containers.
+            if (count <= DUP_LINEAR_MAX) {
+                int[] keys = new int[count];
+                int seen = 0;
+                int i = objIdx + 1;
+                while (i < endIdx) {
+                    if (((int) (tape[i] >>> 60)) != TAG_STRING_CLEAN) return false;
+                    for (int j = 0; j < seen; j++) {
+                        if (cleanKeysEqual(keys[j], i)) return false;
+                    }
+                    if (seen < keys.length) keys[seen++] = i;
+                    int valIdx = i + 1;
+                    long vw = tape[valIdx];
+                    int vTag = (int) (vw >>> 60);
+                    if (vTag == TAG_OBJECT) {
+                        if (!verifyObject(valIdx, vw, depth + 1)) return false;
+                    } else if (vTag == TAG_ARRAY) {
+                        if (!verifyArray(valIdx, vw, depth + 1)) return false;
+                    }
+                    i = skip(tape, valIdx);
+                }
+                return true;
+            }
+
+            // Wide non-flat object: own hash table so child recursion cannot clobber it.
+            int cap = 128;
+            while (cap * 3 <= count * 4) cap <<= 1;
+            long[] slots = new long[cap];
+            int mask = cap - 1;
+            int i = objIdx + 1;
+            while (i < endIdx) {
+                if (((int) (tape[i] >>> 60)) != TAG_STRING_CLEAN) return false;
+                int h = hashCleanKey(i);
+                int s = h & mask;
+                while (true) {
+                    long entry = slots[s];
+                    if (entry == 0) {
+                        slots[s] = ((long) h << 32) | (i + 1);
+                        break;
+                    }
+                    int existing = (int) entry - 1;
+                    if ((int) (entry >>> 32) == h && cleanKeysEqual(existing, i)) return false;
+                    s = (s + 1) & mask;
+                }
+                int valIdx = i + 1;
+                long vw = tape[valIdx];
+                int vTag = (int) (vw >>> 60);
+                if (vTag == TAG_OBJECT) {
+                    if (!verifyObject(valIdx, vw, depth + 1)) return false;
+                } else if (vTag == TAG_ARRAY) {
+                    if (!verifyArray(valIdx, vw, depth + 1)) return false;
+                }
+                i = skip(tape, valIdx);
+            }
+            return true;
+        }
+
+        private boolean verifyFlatHash(int base, int count) {
+            final long[] tape = this.tape;
+            int cap = 128;
+            while (cap * 3 <= count * 4) cap <<= 1;
+            long[] slots = dupSlots;
+            if (slots == null || slots.length < cap) {
+                slots = new long[cap];
+                dupSlots = slots;
+            } else {
+                Arrays.fill(slots, 0L);
+            }
+            int mask = slots.length - 1;
+            for (int k = 0; k < count; k++) {
+                int ki = base + (k << 1);
+                if (((int) (tape[ki] >>> 60)) != TAG_STRING_CLEAN) return false;
+                int h = hashCleanKey(ki);
+                int s = h & mask;
+                while (true) {
+                    long entry = slots[s];
+                    if (entry == 0) {
+                        slots[s] = ((long) h << 32) | (ki + 1);
+                        break;
+                    }
+                    int existing = (int) entry - 1;
+                    if ((int) (entry >>> 32) == h && cleanKeysEqual(existing, ki)) return false;
+                    s = (s + 1) & mask;
+                }
+            }
+            return true;
+        }
+
+        private int hashCleanKey(int idx) {
+            long w = tape[idx];
+            int s = (int) ((w >>> 29) & MASK_31);
+            int l = (int) (w & MASK_29);
+            int h = l;
+            int p = s;
+            int e = s + l;
+            if (l >= 8) {
+                long w0 = SwarUtil.loadLong(d, s);
+                long wLast = SwarUtil.loadLong(d, e - 8);
+                long mix = w0 ^ Long.rotateLeft(wLast, 23) ^ l;
+                mix ^= mix >>> 33;
+                mix *= 0xff51afd7ed558ccdL;
+                mix ^= mix >>> 33;
+                return (int) mix;
+            }
+            while (p < e) h = 31 * h + (d[p++] & 0xFF);
+            return JqObject.mix(h);
+        }
+
+        private boolean cleanKeysEqual(int idx1, int idx2) {
+            long w1 = tape[idx1];
+            long w2 = tape[idx2];
+            if ((int) (w1 >>> 60) != TAG_STRING_CLEAN || (int) (w2 >>> 60) != TAG_STRING_CLEAN) {
+                return false;
+            }
+            int l1 = (int) (w1 & MASK_29);
+            int l2 = (int) (w2 & MASK_29);
+            if (l1 != l2) return false;
+            if (l1 == 0) return true;
+            int s1 = (int) ((w1 >>> 29) & MASK_31);
+            int s2 = (int) ((w2 >>> 29) & MASK_31);
+            if (l1 <= 8 && s1 + 8 <= end && s2 + 8 <= end) {
+                long mask = -1L >>> (64 - (l1 << 3));
+                return ((SwarUtil.loadLong(d, s1) ^ SwarUtil.loadLong(d, s2)) & mask) == 0;
+            }
+            if (l1 > 8 && l1 <= 16) {
+                long d0 = SwarUtil.loadLong(d, s1) ^ SwarUtil.loadLong(d, s2);
+                long d1 = SwarUtil.loadLong(d, s1 + l1 - 8) ^ SwarUtil.loadLong(d, s2 + l1 - 8);
+                return (d0 | d1) == 0;
+            }
+            return Arrays.equals(d, s1, s1 + l1, d, s2, s2 + l2);
         }
     }
 }

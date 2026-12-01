@@ -1306,13 +1306,11 @@ public final class JqValues {
         int bad = Utf8.validate(bytes, offset, length);
         if (bad >= 0) throw utf8Error(bytes, offset, bad);
         if (options.nulPolicy() == ParseOptions.NulPolicy.REJECT) {
-            int end = offset + length;
-            for (int i = offset; i < end; i++) {
-                if (bytes[i] == 0) {
-                    StringBuilder sb = new StringBuilder("NUL byte rejected");
-                    appendPosition(sb, bytes, offset, i);
-                    throw new IllegalArgumentException(sb.toString());
-                }
+            int nul = SwarUtil.findZeroByte(bytes, offset, offset + length);
+            if (nul >= 0) {
+                StringBuilder sb = new StringBuilder("NUL byte rejected");
+                appendPosition(sb, bytes, offset, nul);
+                throw new IllegalArgumentException(sb.toString());
             }
         }
         return parseStrictBytes(bytes, offset, length, null, options, null);
@@ -1341,12 +1339,11 @@ public final class JqValues {
         int bad = Utf8.validate(bytes, 0, bytes.length);
         if (bad >= 0) throw utf8Error(bytes, 0, bad);
         if (options.nulPolicy() == ParseOptions.NulPolicy.REJECT) {
-            for (int i = 0; i < bytes.length; i++) {
-                if (bytes[i] == 0) {
-                    StringBuilder sb = new StringBuilder("NUL byte rejected");
-                    appendPosition(sb, bytes, 0, i);
-                    throw new IllegalArgumentException(sb.toString());
-                }
+            int nul = SwarUtil.findZeroByte(bytes, 0, bytes.length);
+            if (nul >= 0) {
+                StringBuilder sb = new StringBuilder("NUL byte rejected");
+                appendPosition(sb, bytes, 0, nul);
+                throw new IllegalArgumentException(sb.toString());
             }
         }
         return parseStrictBytes(bytes, 0, bytes.length, null, options, schema);
@@ -1739,12 +1736,11 @@ public final class JqValues {
             int bad = Utf8.validate(bytes, 0, bytes.length);
             if (bad >= 0) throw utf8Error(bytes, 0, bad);
             if (options.nulPolicy() == ParseOptions.NulPolicy.REJECT) {
-                for (int i = 0; i < bytes.length; i++) {
-                    if (bytes[i] == 0) {
-                        StringBuilder sb = new StringBuilder("NUL byte rejected");
-                        appendPosition(sb, bytes, 0, i);
-                        throw new IllegalArgumentException(sb.toString());
-                    }
+                int nul = SwarUtil.findZeroByte(bytes, 0, bytes.length);
+                if (nul >= 0) {
+                    StringBuilder sb = new StringBuilder("NUL byte rejected");
+                    appendPosition(sb, bytes, 0, nul);
+                    throw new IllegalArgumentException(sb.toString());
                 }
             }
             this.options = options;

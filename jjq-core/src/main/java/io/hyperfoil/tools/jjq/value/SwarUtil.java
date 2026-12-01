@@ -66,6 +66,28 @@ final class SwarUtil {
     }
 
     /**
+     * Return the index of the first zero byte in {@code [offset, end)}, or
+     * {@code -1} if none exists, scanning 8 bytes per iteration with SWAR
+     * zero-byte detection.
+     */
+    static int findZeroByte(byte[] data, int offset, int end) {
+        int i = offset;
+        while (i + 8 <= end) {
+            long word = loadLong(data, i);
+            long zeros = (word - 0x0101010101010101L) & ~word & 0x8080808080808080L;
+            if (zeros != 0) {
+                return i + (Long.numberOfTrailingZeros(zeros) >>> 3);
+            }
+            i += 8;
+        }
+        while (i < end) {
+            if (data[i] == 0) return i;
+            i++;
+        }
+        return -1;
+    }
+
+    /**
      * Load 8 bytes from a byte array as a little-endian long.
      * The caller must ensure {@code offset + 8 <= data.length}.
      */
