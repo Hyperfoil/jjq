@@ -322,6 +322,95 @@ class VectorEscapeCopyKernelTest {
         assertEscapeUtf16MatchesOracle("a");
         assertEscapeUtf16MatchesOracle("\uD83D\uDE00".repeat(40));
     }
+
+    // ------------------------------------------------------------------
+    // Zero-allocation ShortVector.fromCharArray clean-prefix copy
+    // ------------------------------------------------------------------
+
+    @Test
+    void copyCleanCharsEveryCharValueAtEveryLane() {
+        char[] scratch = new char[64];
+        byte[] dst = new byte[80];
+        for (int cp = 0; cp <= 0xFFFF; cp++) {
+            final int code = cp;
+            char ch = (char) cp;
+            boolean clean = ch >= 0x20 && ch < 0x80 && ch != '"' && ch != '\\';
+            // Place at lane 0, lane 15 (end of 256-bit), lane 31 (end of 512-bit), lane 47 (512+256 tail)
+            for (int pos : new int[] {0, 15, 31, 47}) {
+                java.util.Arrays.fill(scratch, 'a');
+                scratch[pos] = ch;
+                int copied = kernel.copyCleanChars(scratch, 0, 48, dst, 4);
+                if (clean) {
+                    assertEquals(48, copied, () -> "clean char U+" + Integer.toHexString(code) + " at " + pos);
+                    assertEquals((byte) ch, dst[4 + pos]);
+                } else {
+                    assertTrue(copied <= pos, () -> "dirty char U+" + Integer.toHexString(code)
+                            + " at " + pos + " must stop at or before pos, got " + copied);
+                    for (int k = 0; k < copied; k++) {
+                        assertEquals((byte) 'a', dst[4 + k]);
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    void copyCleanCharsAllLengthsAndOffsets() {
+        for (int len = 0; len <= 100; len++) {
+            char[] scratch = new char[len + 4];
+            for (int i = 0; i < len; i++) {
+                scratch[i + 2] = (char) (' ' + (i % 90));
+                if (scratch[i + 2] == '"' || scratch[i + 2] == '\\') scratch[i + 2] = 'z';
+            }
+            byte[] dst = new byte[len + 16];
+            int copied = kernel.copyCleanChars(scratch, 2, 2 + len, dst, 3);
+            assertTrue(copied >= 0 && copied <= len);
+            // Every copied byte matches verbatim
+            for (int i = 0; i < copied; i++) {
+                assertEquals((byte) scratch[2 + i], dst[3 + i], "len=" + len + " i=" + i);
+            }
+            // Tail not copied is < 16 chars
+            assertTrue(len - copied < 16, "len=" + len + " copied=" + copied);
+        }
+    }
+
+    @Test
+    void escapeJsonToBytesShortVectorRangeEndToEnd() throws Exception {
+        bytOutputDiscoversTheKernel();
+        // Covers 16..63 chars (ShortVector char-scratch path in BytOutput)
+        String[] cases = {
+                "Hero 100 alternative name",           // 25 chars
+                "https://example.com/hero-100.jpg",    // 32 chars
+                "Power set 100 for benchmarking",      // 30 chars
+                "a".repeat(16),
+                "a".repeat(15) + "\"",
+                "a".repeat(16) + "\"",
+                "a".repeat(31) + "\\",
+                "a".repeat(32) + "\n",
+                "a".repeat(20) + "é" + "b".repeat(20),
+                "a".repeat(20) + "\u4E2D\u6587" + "b".repeat(10),
+                "a".repeat(20) + "\uD83D\uDE00" + "b".repeat(10),
+                "a".repeat(20) + "\uD83D" + "b".repeat(10), // lone surrogate
+                "a".repeat(63),
+        };
+        for (String s : cases) {
+            BytOutput out = new BytOutput(64);
+            out.writeJsonString(s);
+            byte[] actual = out.toByteArray();
+            StringBuilder sb = new StringBuilder("\"");
+            io.hyperfoil.tools.jjq.value.JqString.escapeJson(s, sb);
+            sb.append('"');
+            // Compare via independent oracle for lone-surrogate fidelity
+            BytOutput scalarCheck = new BytOutput(64);
+            System.setProperty("jjq.vector.enabled", "false");
+            try {
+                scalarCheck.writeJsonString(s);
+            } finally {
+                System.clearProperty("jjq.vector.enabled");
+            }
+            assertArrayEquals(scalarCheck.toByteArray(), actual, () -> "mismatch on: " + s);
+        }
+    }
     // ------------------------------------------------------------------
     // End-to-end through BytOutput with the kernel on the classpath
     // ------------------------------------------------------------------

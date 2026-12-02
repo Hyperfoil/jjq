@@ -103,4 +103,29 @@ public interface JsonEscapeCopyKernel {
      * @return bytes written (negative-encoded when escapes were emitted)
      */
     int escapeUtf16(byte[] utf16le, int start, int end, byte[] dst, int dstOff);
+
+    /**
+     * Copy a leading clean-ASCII run from {@code scratch[start..end)} into
+     * {@code dst} at {@code dstOff}, stopping at or before the first char
+     * that needs escaping or multi-byte UTF-8 ({@code < 0x20},
+     * {@code >= 0x80}, {@code '"'}, or {@code '\\'}).
+     *
+     * <p>Zero-allocation char-scratch route: loads directly from
+     * {@code BytOutput}'s retained {@code char[]} via
+     * {@code ShortVector.fromCharArray} and narrows clean vectors straight
+     * into {@code dst}. Callers finish any remaining clean tail and hand off
+     * to the scalar escape scanner, so partial prefix returns are always
+     * valid and dirty vectors incur zero scalar transcode overhead inside
+     * the kernel.</p>
+     *
+     * @param scratch source char scratch
+     * @param start   first char index to read
+     * @param end     one past the last char index to read
+     * @param dst     destination byte buffer (caller guarantees room for {@code end - start} bytes)
+     * @param dstOff  first destination byte index
+     * @return number of clean ASCII chars copied into {@code dst} ({@code 0 <= ret <= end - start})
+     */
+    default int copyCleanChars(char[] scratch, int start, int end, byte[] dst, int dstOff) {
+        return 0;
+    }
 }

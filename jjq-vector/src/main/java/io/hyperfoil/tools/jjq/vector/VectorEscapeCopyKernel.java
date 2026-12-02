@@ -2,6 +2,7 @@ package io.hyperfoil.tools.jjq.vector;
 
 import io.hyperfoil.tools.jjq.value.JsonEscapeCopyKernel;
 import jdk.incubator.vector.ByteVector;
+import jdk.incubator.vector.ShortVector;
 import jdk.incubator.vector.VectorMask;
 import jdk.incubator.vector.VectorOperators;
 import jdk.incubator.vector.VectorSpecies;
@@ -34,6 +35,11 @@ public final class VectorEscapeCopyKernel implements JsonEscapeCopyKernel {
     private static final VectorSpecies<Byte> SPECIES = ByteVector.SPECIES_PREFERRED;
 
     private static final int STEP = SPECIES.length();
+
+    /** ShortVector bit-width capabilities for zero-alloc char[] scanning. */
+    private static final int SHORT_BITS = ShortVector.SPECIES_PREFERRED.vectorBitSize();
+    private static final boolean HAS_SHORT_512 = SHORT_BITS >= 512;
+    private static final boolean HAS_SHORT_256 = SHORT_BITS >= 256;
 
     /** Prefix masks for k in [0..STEP]: exactly the first k lanes set. */
     private static final VectorMask<Byte>[] PREFIX = buildPrefixMasks();
@@ -256,5 +262,75 @@ public final class VectorEscapeCopyKernel implements JsonEscapeCopyKernel {
                 .compare(VectorOperators.LT, (byte) 0xA0)
                 .or(v.compare(VectorOperators.EQ, (byte) '"'))
                 .or(v.compare(VectorOperators.EQ, (byte) '\\'));
+    }
+
+    @Override
+    public int copyCleanChars(char[] scratch, int start, int end, byte[] dst, int dstOff) {
+        int i = start;
+        int p = dstOff;
+        // Each species MUST keep its own monomorphic check inline (never share
+        // a helper taking abstract ShortVector across species — C2 sees two
+        // concrete vector subclasses, fails scalar replacement, and boxes every
+        // vector on the heap).
+        if (HAS_SHORT_512 && end - start >= 32) {
+            while (i + 32 <= end) {
+                ShortVector sv = ShortVector.fromCharArray(ShortVector.SPECIES_512, scratch, i);
+                if (sv.sub((short) 0x20).compare(VectorOperators.UGE, (short) 0x60)
+                        .or(sv.compare(VectorOperators.EQ, (short) '"'))
+                        .or(sv.compare(VectorOperators.EQ, (short) '\\'))
+                        .anyTrue()) {
+                    return i - start;
+                }
+                ((ByteVector) sv.convertShape(VectorOperators.S2B, ByteVector.SPECIES_256, 0))
+                        .intoArray(dst, p);
+                i += 32;
+                p += 32;
+            }
+            if (i < end) {
+                // Overlapping tail: reload the final 32 chars in one vector
+                // (safe because end - start >= 32 and all prior bytes are clean).
+                ShortVector sv = ShortVector.fromCharArray(ShortVector.SPECIES_512, scratch, end - 32);
+                if (sv.sub((short) 0x20).compare(VectorOperators.UGE, (short) 0x60)
+                        .or(sv.compare(VectorOperators.EQ, (short) '"'))
+                        .or(sv.compare(VectorOperators.EQ, (short) '\\'))
+                        .anyTrue()) {
+                    return i - start;
+                }
+                ((ByteVector) sv.convertShape(VectorOperators.S2B, ByteVector.SPECIES_256, 0))
+                        .intoArray(dst, dstOff + (end - start) - 32);
+                return end - start;
+            }
+            return end - start;
+        }
+        if (HAS_SHORT_256 && end - start >= 16) {
+            while (i + 16 <= end) {
+                ShortVector sv = ShortVector.fromCharArray(ShortVector.SPECIES_256, scratch, i);
+                if (sv.sub((short) 0x20).compare(VectorOperators.UGE, (short) 0x60)
+                        .or(sv.compare(VectorOperators.EQ, (short) '"'))
+                        .or(sv.compare(VectorOperators.EQ, (short) '\\'))
+                        .anyTrue()) {
+                    return i - start;
+                }
+                ((ByteVector) sv.convertShape(VectorOperators.S2B, ByteVector.SPECIES_128, 0))
+                        .intoArray(dst, p);
+                i += 16;
+                p += 16;
+            }
+            if (i < end) {
+                // Overlapping tail: final 16 chars in one vector (zero scalar tail).
+                ShortVector sv = ShortVector.fromCharArray(ShortVector.SPECIES_256, scratch, end - 16);
+                if (sv.sub((short) 0x20).compare(VectorOperators.UGE, (short) 0x60)
+                        .or(sv.compare(VectorOperators.EQ, (short) '"'))
+                        .or(sv.compare(VectorOperators.EQ, (short) '\\'))
+                        .anyTrue()) {
+                    return i - start;
+                }
+                ((ByteVector) sv.convertShape(VectorOperators.S2B, ByteVector.SPECIES_128, 0))
+                        .intoArray(dst, dstOff + (end - start) - 16);
+                return end - start;
+            }
+            return end - start;
+        }
+        return 0;
     }
 }

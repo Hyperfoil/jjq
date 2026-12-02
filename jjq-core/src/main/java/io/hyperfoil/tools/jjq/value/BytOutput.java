@@ -348,6 +348,10 @@ public final class BytOutput {
             byte[] dst = buf; // capture after ensureCapacity, which may replace it
             int p = pos;
             int i = 0;
+            if (ESCAPE_KERNEL_PRESENT && len >= ESCAPE_CHAR_MIN_LEN) {
+                i = escapeCleanCharsVector(scratch, len, dst, p);
+                p += i;
+            }
             for (; i < len; i++) {
                 char c = scratch[i];
                 if (c < 0x20 || c >= 0x80 || c == '"' || c == '\\') {
@@ -400,11 +404,27 @@ public final class BytOutput {
     }
 
     /**
-     * Shortest value routed to the escape-copy kernel: below two vector
-     * iterations the interface call and setup outweigh the width gain,
-     * so short values stay on the scalar loop.
+     * Shortest value routed to the UTF-8 byte escape-copy kernel: below two
+     * vector iterations the getBytes allocation and setup outweigh the width
+     * gain.
      */
     private static final int ESCAPE_KERNEL_MIN_LEN = 64;
+
+    /**
+     * Shortest value routed to the zero-allocation char-scratch vector
+     * scanner ({@link JsonEscapeCopyKernel#copyCleanChars}): kicks in at
+     * 16 chars (one 256-bit ShortVector) to cover medium REST strings.
+     */
+    private static final int ESCAPE_CHAR_MIN_LEN = 16;
+
+    /** Out-of-line wrapper keeping escapeJsonToBytes under C2's FreqInlineSize cutoff. */
+    private static int escapeCleanCharsVector(char[] scratch, int len, byte[] dst, int dstOff) {
+        JsonEscapeCopyKernel kernel = ESCAPE_KERNEL;
+        if (!kernel.isEnabled()) {
+            return 0;
+        }
+        return kernel.copyCleanChars(scratch, 0, len, dst, dstOff);
+    }
 
     /** Lazily-created bounded scratch (retained with the buffer). */
     private char[] charScratch() {
