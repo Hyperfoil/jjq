@@ -219,6 +219,21 @@ final class MappingCodeGenerator {
                 firstKey = false;
             }
         }
+        // Comma-fused key constants for the inclusion path (issue #221):
+        // once an unconditional component makes the separator statically
+        // present, later components carry the comma in their key constant
+        // and skip the separator branch entirely. Same membership rule as
+        // the appenders (postSeparatorFields).
+        if (!anyInfo.hasGetter()) {
+            for (var comp : postSeparatorFields(components)) {
+                sb.append("    private static final String KEYC_").append(comp.name().toUpperCase())
+                  .append(" = jsonKeyPrefixed(\"").append(escapeJava(comp.jsonName()))
+                  .append("\", ',');\n");
+                sb.append("    private static final byte[] KEYCB_").append(comp.name().toUpperCase())
+                  .append(" = jsonKeyPrefixedBytes(\"").append(escapeJava(comp.jsonName()))
+                  .append("\", ',');\n");
+            }
+        }
         generateToJqValue(sb, recordSimpleName, components, anyInfo, wires);
 
         // appendJson method — direct-to-JSON, bypasses JqValue tree
@@ -1422,16 +1437,29 @@ final class MappingCodeGenerator {
                 first = false;
             }
         } else {
-            // Inclusion filtering — need a separator flag
+            // Inclusion filtering — separator flag until an unconditional
+            // component makes it statically true; later components fuse the
+            // comma into their key constant and skip the branch (issue #221).
+            // The definitely transition lands on the same component as
+            // postSeparatorFields, so the KEYC_/KEYCB_ constants exist for
+            // exactly the components emitted from here on.
             sb.append("        boolean _sep = false;\n");
+            boolean definitely = false;
             for (var comp : components) {
                 if (comp.ignored() || comp.skipSerialize()) continue;
                 String accessor = "instance." + comp.name() + "()";
                 if ("ALWAYS".equals(comp.inclusion())) {
-                    sb.append("        if (_sep) _sb.append(','); _sep = true;\n");
-                    appendJsonField(sb, comp, false, mappedTypeNames, wires);
+                    if (!definitely) {
+                        sb.append("        if (_sep) _sb.append(','); _sep = true;\n");
+                        appendJsonField(sb, comp, false, mappedTypeNames, wires);
+                    } else {
+                        sb.append("        _sb.append(KEYC_").append(comp.name().toUpperCase()).append(");\n");
+                        appendJsonValue(sb, comp, accessor, mappedTypeNames, wires);
+                    }
+                    definitely = true;
                 } else {
-                    appendJsonFieldWithInclusion(sb, comp, accessor, mappedTypeNames, wires);
+                    definitely |= appendJsonFieldWithInclusion(sb, comp, accessor,
+                            mappedTypeNames, wires, definitely);
                 }
             }
         }
@@ -1451,25 +1479,38 @@ final class MappingCodeGenerator {
         appendJsonValue(sb, comp, accessor, mappedTypeNames, wires);
     }
 
-    /** Append a field with inclusion check. */
-    private static void appendJsonFieldWithInclusion(StringBuilder sb,
-                                                      JqMapperProcessor.ComponentInfo comp, String accessor,
-                                                      java.util.function.Predicate<String> mappedTypeNames, EnumWires wires) {
+    /**
+     * Append a field with inclusion check.
+     *
+     * @param definitely whether the separator is statically present when
+     *        this field runs (an earlier unconditional component was
+     *        emitted): the key then fuses the comma prefix and the
+     *        separator branch disappears (issue #221)
+     * @return true when this field is emitted unconditionally (condition
+     *         folds to true), so later fields are definitely separated
+     */
+    private static boolean appendJsonFieldWithInclusion(StringBuilder sb,
+                                                       JqMapperProcessor.ComponentInfo comp, String accessor,
+                                                       java.util.function.Predicate<String> mappedTypeNames,
+                                                       EnumWires wires, boolean definitely) {
         String local = "_f_" + comp.name();
         sb.append("        var ").append(local).append(" = ").append(accessor).append(";\n");
         String condition = inclusionCondition(comp.inclusion(), local, comp.typeName());
         if ("true".equals(condition)) {
-            sb.append("        if (_sep) _sb.append(','); _sep = true;\n");
-            sb.append("        _sb.append(KEY_").append(comp.name().toUpperCase()).append(");\n");
+            if (!definitely) sb.append("        if (_sep) _sb.append(','); _sep = true;\n");
+            sb.append("        _sb.append(").append(definitely ? "KEYC_" : "KEY_")
+              .append(comp.name().toUpperCase()).append(");\n");
             appendJsonValue(sb, comp, local, mappedTypeNames, wires);
-            return;
+            return true;
         }
         sb.append("        if (").append(condition).append(") {\n");
-        sb.append("            if (_sep) _sb.append(','); _sep = true;\n");
-        sb.append("            _sb.append(KEY_").append(comp.name().toUpperCase()).append(");\n");
+        if (!definitely) sb.append("            if (_sep) _sb.append(','); _sep = true;\n");
+        sb.append("            _sb.append(").append(definitely ? "KEYC_" : "KEY_")
+          .append(comp.name().toUpperCase()).append(");\n");
         sb.append("    ");
         appendJsonValue(sb, comp, local, mappedTypeNames, wires);
         sb.append("        }\n");
+        return false;
     }
 
     /** Append the JSON value for a single field. */
@@ -1595,15 +1636,29 @@ final class MappingCodeGenerator {
                 first = false;
             }
         } else {
+            // Inclusion filtering — separator flag until an unconditional
+            // component makes it statically true; later components fuse the
+            // comma into their key constant and skip the branch (issue #221).
+            // The definitely transition lands on the same component as
+            // postSeparatorFields, so the KEYC_/KEYCB_ constants exist for
+            // exactly the components emitted from here on.
             sb.append("        boolean _sep = false;\n");
+            boolean definitely = false;
             for (var comp : components) {
                 if (comp.ignored() || comp.skipSerialize()) continue;
                 String accessor = "instance." + comp.name() + "()";
                 if ("ALWAYS".equals(comp.inclusion())) {
-                    sb.append("        if (_sep) _out.writeByte(','); _sep = true;\n");
-                    appendJsonBytesField(sb, comp, false, mappedTypeNames, wires);
+                    if (!definitely) {
+                        sb.append("        if (_sep) _out.writeByte(','); _sep = true;\n");
+                        appendJsonBytesField(sb, comp, false, mappedTypeNames, wires);
+                    } else {
+                        sb.append("        _out.writeBytes(KEYCB_").append(comp.name().toUpperCase()).append(");\n");
+                        appendJsonBytesValue(sb, comp, accessor, mappedTypeNames, wires);
+                    }
+                    definitely = true;
                 } else {
-                    appendJsonBytesFieldWithInclusion(sb, comp, accessor, mappedTypeNames, wires);
+                    definitely |= appendJsonBytesFieldWithInclusion(sb, comp, accessor,
+                            mappedTypeNames, wires, definitely);
                 }
             }
         }
@@ -1621,25 +1676,38 @@ final class MappingCodeGenerator {
         appendJsonBytesValue(sb, comp, accessor, mappedTypeNames, wires);
     }
 
-    /** Append a field with inclusion check as bytes. */
-    private static void appendJsonBytesFieldWithInclusion(StringBuilder sb,
-                                                           JqMapperProcessor.ComponentInfo comp, String accessor,
-                                                           java.util.function.Predicate<String> mappedTypeNames, EnumWires wires) {
+    /**
+     * Append a field with inclusion check as bytes.
+     *
+     * @param definitely whether the separator is statically present when
+     *        this field runs (an earlier unconditional component was
+     *        emitted): the key then fuses the comma prefix and the
+     *        separator branch disappears (issue #221)
+     * @return true when this field is emitted unconditionally (condition
+     *         folds to true), so later fields are definitely separated
+     */
+    private static boolean appendJsonBytesFieldWithInclusion(StringBuilder sb,
+                                                            JqMapperProcessor.ComponentInfo comp, String accessor,
+                                                            java.util.function.Predicate<String> mappedTypeNames,
+                                                            EnumWires wires, boolean definitely) {
         String local = "_f_" + comp.name();
         sb.append("        var ").append(local).append(" = ").append(accessor).append(";\n");
         String condition = inclusionCondition(comp.inclusion(), local, comp.typeName());
         if ("true".equals(condition)) {
-            sb.append("        if (_sep) _out.writeByte(','); _sep = true;\n");
-            sb.append("        _out.writeBytes(KEYB_").append(comp.name().toUpperCase()).append(");\n");
+            if (!definitely) sb.append("        if (_sep) _out.writeByte(','); _sep = true;\n");
+            sb.append("        _out.writeBytes(").append(definitely ? "KEYCB_" : "KEYB_")
+              .append(comp.name().toUpperCase()).append(");\n");
             appendJsonBytesValue(sb, comp, local, mappedTypeNames, wires);
-            return;
+            return true;
         }
         sb.append("        if (").append(condition).append(") {\n");
-        sb.append("            if (_sep) _out.writeByte(','); _sep = true;\n");
-        sb.append("            _out.writeBytes(KEYB_").append(comp.name().toUpperCase()).append(");\n");
+        if (!definitely) sb.append("            if (_sep) _out.writeByte(','); _sep = true;\n");
+        sb.append("            _out.writeBytes(").append(definitely ? "KEYCB_" : "KEYB_")
+          .append(comp.name().toUpperCase()).append(");\n");
         sb.append("    ");
         appendJsonBytesValue(sb, comp, local, mappedTypeNames, wires);
         sb.append("        }\n");
+        return false;
     }
 
     /** Append the JSON bytes for a single field value. */
@@ -1986,6 +2054,67 @@ final class MappingCodeGenerator {
     /** Simple name of a (possibly nested) qualified type name. */
     private static String simpleName(String typeName) {
         return typeName.substring(typeName.lastIndexOf('.') + 1);
+    }
+
+    /**
+     * Whether a serialized record component's inclusion makes it
+     * unconditionally present: {@code ALWAYS}, or a condition that folds
+     * to {@code true} (primitives under {@code NON_NULL} and friends).
+     * Issue #221: separator fusion is sound from the first such
+     * component onward.
+     */
+    private static boolean isUnconditionalInclusion(String inclusion, String name, String typeName) {
+        if ("ALWAYS".equals(inclusion)) {
+            return true;
+        }
+        return "true".equals(inclusionCondition(inclusion, "_f_" + name, typeName));
+    }
+
+    /**
+     * Serialized record components emitted after the first unconditional
+     * one (serialization order): the separator flag is statically true
+     * when they run, so their keys can fuse the comma prefix and skip
+     * the separator branch entirely (issue #221). Deterministic from the
+     * component list, so the constant emitter and the method emitters
+     * derive the same set.
+     */
+    private static List<JqMapperProcessor.ComponentInfo> postSeparatorFields(
+            List<JqMapperProcessor.ComponentInfo> components) {
+        List<JqMapperProcessor.ComponentInfo> post = new java.util.ArrayList<>();
+        boolean definitely = false;
+        for (var comp : components) {
+            if (comp.ignored() || comp.skipSerialize()) continue;
+            if (definitely) {
+                post.add(comp);
+                continue;
+            }
+            if (isUnconditionalInclusion(comp.inclusion(), comp.name(), comp.typeName())) {
+                definitely = true;
+            }
+        }
+        return post;
+    }
+
+    /**
+     * Serialized POJO properties emitted after the first unconditional
+     * one — the property twin of {@link #postSeparatorFields}, including
+     * the readable-accessor filter the appenders apply.
+     */
+    private static List<JqMapperProcessor.PropertyInfo> postSeparatorFieldsForPojo(
+            List<JqMapperProcessor.PropertyInfo> properties) {
+        List<JqMapperProcessor.PropertyInfo> post = new java.util.ArrayList<>();
+        boolean definitely = false;
+        for (var prop : properties) {
+            if (prop.ignored() || prop.skipSerialize() || resolvePojoReadExpr(prop) == null) continue;
+            if (definitely) {
+                post.add(prop);
+                continue;
+            }
+            if (isUnconditionalInclusion(prop.inclusion(), prop.name(), prop.typeName())) {
+                definitely = true;
+            }
+        }
+        return post;
     }
 
     /**
@@ -2398,6 +2527,21 @@ final class MappingCodeGenerator {
                 firstKey = false;
             }
         }
+        // Comma-fused key constants for the inclusion path (issue #221):
+        // once an unconditional property makes the separator statically
+        // present, later properties carry the comma in their key constant
+        // and skip the separator branch entirely. Same membership rule as
+        // the appenders (postSeparatorFieldsForPojo).
+        if (!anyInfo.hasGetter()) {
+            for (var prop : postSeparatorFieldsForPojo(properties)) {
+                sb.append("    private static final String KEYC_").append(prop.name().toUpperCase())
+                  .append(" = jsonKeyPrefixed(\"").append(escapeJava(prop.jsonName()))
+                  .append("\", ',');\n");
+                sb.append("    private static final byte[] KEYCB_").append(prop.name().toUpperCase())
+                  .append(" = jsonKeyPrefixedBytes(\"").append(escapeJava(prop.jsonName()))
+                  .append("\", ',');\n");
+            }
+        }
         int activeCount = (int) properties.stream().filter(p -> !p.ignored()).count();
         boolean hasInclusion = properties.stream()
                 .anyMatch(p -> !p.ignored() && !"ALWAYS".equals(p.inclusion()));
@@ -2530,17 +2674,31 @@ final class MappingCodeGenerator {
                 first = false;
             }
         } else {
+            // Inclusion filtering — separator flag until an unconditional
+            // property makes it statically true; later properties fuse the
+            // comma into their key constant and skip the branch (issue #221).
+            // The definitely transition lands on the same property as
+            // postSeparatorFieldsForPojo, so the KEYC_ constants exist for
+            // exactly the properties emitted from here on.
             sb.append("        boolean _sep = false;\n");
+            boolean definitely = false;
             for (var prop : properties) {
                 if (prop.ignored() || prop.skipSerialize()) continue;
                 String readExpr = resolvePojoReadExpr(prop);
                 if (readExpr == null) continue;
                 if ("ALWAYS".equals(prop.inclusion())) {
-                    sb.append("        if (_sep) _sb.append(','); _sep = true;\n");
-                    sb.append("        _sb.append(KEY_").append(prop.name().toUpperCase()).append(");\n");
-                    appendJsonValueForPojo(sb, prop, readExpr, mappedTypeNames, wires);
+                    if (!definitely) {
+                        sb.append("        if (_sep) _sb.append(','); _sep = true;\n");
+                        sb.append("        _sb.append(KEY_").append(prop.name().toUpperCase()).append(");\n");
+                        appendJsonValueForPojo(sb, prop, readExpr, mappedTypeNames, wires);
+                    } else {
+                        sb.append("        _sb.append(KEYC_").append(prop.name().toUpperCase()).append(");\n");
+                        appendJsonValueForPojo(sb, prop, readExpr, mappedTypeNames, wires);
+                    }
+                    definitely = true;
                 } else {
-                    appendJsonFieldWithInclusionForPojo(sb, prop, readExpr, mappedTypeNames, wires);
+                    definitely |= appendJsonFieldWithInclusionForPojo(sb, prop, readExpr,
+                            mappedTypeNames, wires, definitely);
                 }
             }
         }
@@ -2586,17 +2744,31 @@ final class MappingCodeGenerator {
                 first = false;
             }
         } else {
+            // Inclusion filtering — separator flag until an unconditional
+            // property makes it statically true; later properties fuse the
+            // comma into their key constant and skip the branch (issue #221).
+            // The definitely transition lands on the same property as
+            // postSeparatorFieldsForPojo, so the KEYCB_ constants exist for
+            // exactly the properties emitted from here on.
             sb.append("        boolean _sep = false;\n");
+            boolean definitely = false;
             for (var prop : properties) {
                 if (prop.ignored() || prop.skipSerialize()) continue;
                 String readExpr = resolvePojoReadExpr(prop);
                 if (readExpr == null) continue;
                 if ("ALWAYS".equals(prop.inclusion())) {
-                    sb.append("        if (_sep) _out.writeByte(','); _sep = true;\n");
-                    sb.append("        _out.writeBytes(KEYB_").append(prop.name().toUpperCase()).append(");\n");
-                    appendJsonBytesValueForPojo(sb, prop, readExpr, mappedTypeNames, wires);
+                    if (!definitely) {
+                        sb.append("        if (_sep) _out.writeByte(','); _sep = true;\n");
+                        sb.append("        _out.writeBytes(KEYB_").append(prop.name().toUpperCase()).append(");\n");
+                        appendJsonBytesValueForPojo(sb, prop, readExpr, mappedTypeNames, wires);
+                    } else {
+                        sb.append("        _out.writeBytes(KEYCB_").append(prop.name().toUpperCase()).append(");\n");
+                        appendJsonBytesValueForPojo(sb, prop, readExpr, mappedTypeNames, wires);
+                    }
+                    definitely = true;
                 } else {
-                    appendJsonBytesFieldWithInclusionForPojo(sb, prop, readExpr, mappedTypeNames, wires);
+                    definitely |= appendJsonBytesFieldWithInclusionForPojo(sb, prop, readExpr,
+                            mappedTypeNames, wires, definitely);
                 }
             }
         }
@@ -2691,24 +2863,38 @@ final class MappingCodeGenerator {
     }
 
     /** Append a POJO field with inclusion check as bytes. */
-    private static void appendJsonBytesFieldWithInclusionForPojo(StringBuilder sb,
+    /**
+     * Append a POJO field with inclusion check as bytes.
+     *
+     * @param definitely whether the separator is statically present when
+     *        this field runs (an earlier unconditional property was
+     *        emitted): the key then fuses the comma prefix and the
+     *        separator branch disappears (issue #221)
+     * @return true when this field is emitted unconditionally (condition
+     *         folds to true), so later fields are definitely separated
+     */
+    private static boolean appendJsonBytesFieldWithInclusionForPojo(StringBuilder sb,
                                                                   JqMapperProcessor.PropertyInfo prop, String readExpr,
-                                                                  java.util.function.Predicate<String> mappedTypeNames, EnumWires wires) {
+                                                                  java.util.function.Predicate<String> mappedTypeNames,
+                                                                  EnumWires wires, boolean definitely) {
         String local = "_f_" + prop.name();
         sb.append("        var ").append(local).append(" = ").append(readExpr).append(";\n");
         String condition = inclusionCondition(prop.inclusion(), local, prop.typeName());
         if ("true".equals(condition)) {
-            sb.append("        if (_sep) _out.writeByte(','); _sep = true;\n");
-            sb.append("        _out.writeBytes(KEYB_").append(prop.name().toUpperCase()).append(");\n");
+            if (!definitely) sb.append("        if (_sep) _out.writeByte(','); _sep = true;\n");
+            sb.append("        _out.writeBytes(").append(definitely ? "KEYCB_" : "KEYB_")
+              .append(prop.name().toUpperCase()).append(");\n");
             appendJsonBytesValueForPojo(sb, prop, local, mappedTypeNames, wires);
-            return;
+            return true;
         }
         sb.append("        if (").append(condition).append(") {\n");
-        sb.append("            if (_sep) _out.writeByte(','); _sep = true;\n");
-        sb.append("            _out.writeBytes(KEYB_").append(prop.name().toUpperCase()).append(");\n");
+        if (!definitely) sb.append("            if (_sep) _out.writeByte(','); _sep = true;\n");
+        sb.append("            _out.writeBytes(").append(definitely ? "KEYCB_" : "KEYB_")
+          .append(prop.name().toUpperCase()).append(");\n");
         sb.append("    ");
         appendJsonBytesValueForPojo(sb, prop, local, mappedTypeNames, wires);
         sb.append("        }\n");
+        return false;
     }
 
     /** Append JSON value for a POJO field. */
@@ -2797,24 +2983,38 @@ final class MappingCodeGenerator {
     }
 
     /** Append a POJO field with inclusion check in appendJson. */
-    private static void appendJsonFieldWithInclusionForPojo(StringBuilder sb,
+    /**
+     * Append a POJO field with inclusion check.
+     *
+     * @param definitely whether the separator is statically present when
+     *        this field runs (an earlier unconditional property was
+     *        emitted): the key then fuses the comma prefix and the
+     *        separator branch disappears (issue #221)
+     * @return true when this field is emitted unconditionally (condition
+     *         folds to true), so later fields are definitely separated
+     */
+    private static boolean appendJsonFieldWithInclusionForPojo(StringBuilder sb,
                                                              JqMapperProcessor.PropertyInfo prop, String readExpr,
-                                                             java.util.function.Predicate<String> mappedTypeNames, EnumWires wires) {
+                                                             java.util.function.Predicate<String> mappedTypeNames,
+                                                             EnumWires wires, boolean definitely) {
         String local = "_f_" + prop.name();
         sb.append("        var ").append(local).append(" = ").append(readExpr).append(";\n");
         String condition = inclusionCondition(prop.inclusion(), local, prop.typeName());
         if ("true".equals(condition)) {
-        sb.append("        if (_sep) _sb.append(','); _sep = true;\n");
-        sb.append("        _sb.append(KEY_").append(prop.name().toUpperCase()).append(");\n");
+        if (!definitely) sb.append("        if (_sep) _sb.append(','); _sep = true;\n");
+        sb.append("        _sb.append(").append(definitely ? "KEYC_" : "KEY_")
+          .append(prop.name().toUpperCase()).append(");\n");
         appendJsonValueForPojo(sb, prop, local, mappedTypeNames, wires);
-        return;
+        return true;
         }
         sb.append("        if (").append(condition).append(") {\n");
-        sb.append("            if (_sep) _sb.append(','); _sep = true;\n");
-        sb.append("            _sb.append(KEY_").append(prop.name().toUpperCase()).append(");\n");
+        if (!definitely) sb.append("            if (_sep) _sb.append(','); _sep = true;\n");
+        sb.append("            _sb.append(").append(definitely ? "KEYC_" : "KEY_")
+          .append(prop.name().toUpperCase()).append(");\n");
         sb.append("    ");
         appendJsonValueForPojo(sb, prop, local, mappedTypeNames, wires);
         sb.append("        }\n");
+        return false;
     }
 
     /** Build a type-coerced extraction expression for a POJO field. */
@@ -3203,15 +3403,25 @@ final class MappingCodeGenerator {
         sb.append("    protected boolean appendJsonBody(").append(recordSimpleName)
           .append(" instance, java.lang.StringBuilder _sb, JqMapper mapper) {\n");
         sb.append("        boolean _sep = false;\n");
+        // Post-separator fusion (issue #221): _sep is set by the first
+        // unconditional component and only read by the return, so later
+        // components may fuse the comma exactly like the plain emitters.
+        boolean definitely = false;
         for (var comp : components) {
             if (comp.ignored() || comp.skipSerialize()) continue;
             String accessor = "instance." + comp.name() + "()";
             if ("ALWAYS".equals(comp.inclusion())) {
-                sb.append("        if (_sep) _sb.append(','); _sep = true;\n");
-                sb.append("        _sb.append(KEY_").append(comp.name().toUpperCase()).append(");\n");
+                if (!definitely) {
+                    sb.append("        if (_sep) _sb.append(','); _sep = true;\n");
+                    sb.append("        _sb.append(KEY_").append(comp.name().toUpperCase()).append(");\n");
+                } else {
+                    sb.append("        _sb.append(KEYC_").append(comp.name().toUpperCase()).append(");\n");
+                }
                 appendJsonValue(sb, comp, accessor, mappedTypeNames, wires);
+                definitely = true;
             } else {
-                appendJsonFieldWithInclusion(sb, comp, accessor, mappedTypeNames, wires);
+                definitely |= appendJsonFieldWithInclusion(sb, comp, accessor,
+                        mappedTypeNames, wires, definitely);
             }
         }
         sb.append("        return _sep;\n");
@@ -3228,15 +3438,23 @@ final class MappingCodeGenerator {
         sb.append("    protected boolean appendJsonBytesBody(").append(recordSimpleName)
           .append(" instance, io.hyperfoil.tools.jjq.value.BytOutput _out, JqMapper mapper) {\n");
         sb.append("        boolean _sep = false;\n");
+        // Post-separator fusion (issue #221), as in the StringBuilder twin.
+        boolean definitely = false;
         for (var comp : components) {
             if (comp.ignored() || comp.skipSerialize()) continue;
             String accessor = "instance." + comp.name() + "()";
             if ("ALWAYS".equals(comp.inclusion())) {
-                sb.append("        if (_sep) _out.writeByte(','); _sep = true;\n");
-                sb.append("        _out.writeBytes(KEYB_").append(comp.name().toUpperCase()).append(");\n");
+                if (!definitely) {
+                    sb.append("        if (_sep) _out.writeByte(','); _sep = true;\n");
+                    sb.append("        _out.writeBytes(KEYB_").append(comp.name().toUpperCase()).append(");\n");
+                } else {
+                    sb.append("        _out.writeBytes(KEYCB_").append(comp.name().toUpperCase()).append(");\n");
+                }
                 appendJsonBytesValue(sb, comp, accessor, mappedTypeNames, wires);
+                definitely = true;
             } else {
-                appendJsonBytesFieldWithInclusion(sb, comp, accessor, mappedTypeNames, wires);
+                definitely |= appendJsonBytesFieldWithInclusion(sb, comp, accessor,
+                        mappedTypeNames, wires, definitely);
             }
         }
         sb.append("        return _sep;\n");
@@ -3255,16 +3473,25 @@ final class MappingCodeGenerator {
         sb.append("    protected boolean appendJsonBody(").append(classSimpleName)
           .append(" instance, java.lang.StringBuilder _sb, JqMapper mapper) {\n");
         sb.append("        boolean _sep = false;\n");
+        // Post-separator fusion (issue #221): _sep is set by the first
+        // unconditional property and only read by the return.
+        boolean definitely = false;
         for (var prop : properties) {
             if (prop.ignored() || prop.skipSerialize()) continue;
             String readExpr = resolvePojoReadExpr(prop);
             if (readExpr == null) continue;
             if ("ALWAYS".equals(prop.inclusion())) {
-                sb.append("        if (_sep) _sb.append(','); _sep = true;\n");
-                sb.append("        _sb.append(KEY_").append(prop.name().toUpperCase()).append(");\n");
+                if (!definitely) {
+                    sb.append("        if (_sep) _sb.append(','); _sep = true;\n");
+                    sb.append("        _sb.append(KEY_").append(prop.name().toUpperCase()).append(");\n");
+                } else {
+                    sb.append("        _sb.append(KEYC_").append(prop.name().toUpperCase()).append(");\n");
+                }
                 appendJsonValueForPojo(sb, prop, readExpr, mappedTypeNames, wires);
+                definitely = true;
             } else {
-                appendJsonFieldWithInclusionForPojo(sb, prop, readExpr, mappedTypeNames, wires);
+                definitely |= appendJsonFieldWithInclusionForPojo(sb, prop, readExpr,
+                        mappedTypeNames, wires, definitely);
             }
         }
         sb.append("        return _sep;\n");
@@ -3281,16 +3508,24 @@ final class MappingCodeGenerator {
         sb.append("    protected boolean appendJsonBytesBody(").append(classSimpleName)
           .append(" instance, io.hyperfoil.tools.jjq.value.BytOutput _out, JqMapper mapper) {\n");
         sb.append("        boolean _sep = false;\n");
+        // Post-separator fusion (issue #221), as in the StringBuilder twin.
+        boolean definitely = false;
         for (var prop : properties) {
             if (prop.ignored() || prop.skipSerialize()) continue;
             String readExpr = resolvePojoReadExpr(prop);
             if (readExpr == null) continue;
             if ("ALWAYS".equals(prop.inclusion())) {
-                sb.append("        if (_sep) _out.writeByte(','); _sep = true;\n");
-                sb.append("        _out.writeBytes(KEYB_").append(prop.name().toUpperCase()).append(");\n");
+                if (!definitely) {
+                    sb.append("        if (_sep) _out.writeByte(','); _sep = true;\n");
+                    sb.append("        _out.writeBytes(KEYB_").append(prop.name().toUpperCase()).append(");\n");
+                } else {
+                    sb.append("        _out.writeBytes(KEYCB_").append(prop.name().toUpperCase()).append(");\n");
+                }
                 appendJsonBytesValueForPojo(sb, prop, readExpr, mappedTypeNames, wires);
+                definitely = true;
             } else {
-                appendJsonBytesFieldWithInclusionForPojo(sb, prop, readExpr, mappedTypeNames, wires);
+                definitely |= appendJsonBytesFieldWithInclusionForPojo(sb, prop, readExpr,
+                        mappedTypeNames, wires, definitely);
             }
         }
         sb.append("        return _sep;\n");
