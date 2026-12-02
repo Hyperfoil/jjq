@@ -270,30 +270,85 @@ public final class BytOutput {
      * Write a JSON-escaped string value as UTF-8 bytes (with surrounding quotes).
      * Handles escaping of control characters, backslash, and double quote.
      *
-     * <p>Reserves once for both quotes and the escape run so the capacity
-     * check inside {@link #escapeJsonToBytes(String)} is a guaranteed
-     * no-op: a string costs one reservation instead of three (quote,
-     * escape run, quote) — the REST-list shape writes hundreds of short
-     * strings per response and the per-string checks were visible in the
-     * profile (issue #219).</p>
-     *
-     * <p>Measured trade-off (Temurin 27, JqEscapeBenchmark, 3 forks): the
-     * up-front reservation hands C2 a bound proof that eliminates the
-     * clean-loop's store checks and unrolls it deeper — clean ASCII runs
-     * 9-15% faster (batch rows, 5/16 chars) — but the same codegen choice
-     * costs ~20% on 16-char strings whose escapes are rare and randomly
-     * placed (1% density; branch-miss counts identical, +5% instructions).
-     * Production JSON is essentially escape-free (the 14MB h5m corpus:
-     * 0.0000%), so the clean shape wins where it counts.</p>
+     * <p>Fuses the quote reservation and clean-ASCII scan directly here instead
+     * of delegating to {@link #escapeJsonToBytes(String)} for two reasons:
+     * (1) computes {@code s.length()} and reserves {@code len * 3 + 14} once
+     * (and reads {@code buf}/{@code pos} only after {@code getChars} so nothing
+     * stays live across the intrinsic), and (2) keeps this method above C2's
+     * {@code FreqInlineSize} (325 B) so generated {@code *_JqMapping.appendJsonBytes}
+     * methods do not inline one full escape loop per String field, which caused
+     * register spilling and prevented hoisting {@code NEEDS_ESCAPE} and vector
+     * constants out of the scan loop (issue #219, #224).</p>
      */
     public void writeJsonString(String s) {
         final int len = s.length();
         ensureCapacity(len * 3 + 14); // worst clean-path reservation + 2 quotes
+        if (ESCAPE_KERNEL_PRESENT && len >= ESCAPE_KERNEL_MIN_LEN) {
+            buf[pos++] = '"';
+            int routed = escapeVectorRoute(s);
+            if (routed != 0) {
+                if (routed == ROUTED_ESCAPED) {
+                    writeByte('"'); // control escapes expand up to 6x and may fill buf
+                } else {
+                    buf[pos++] = '"'; // clean UTF-8 is <= len * 3, guaranteed in bounds
+                }
+                return;
+            }
+            pos--;
+        }
+        if (len <= CHAR_SCRATCH_SIZE) {
+            char[] scratch = charScratch();
+            s.getChars(0, len, scratch, 0);
+            byte[] dst = buf; // read after getChars so dst & p stay in GPRs
+            int p = pos;
+            dst[p++] = '"';
+            int i = 0;
+            if (ESCAPE_KERNEL_PRESENT && len >= ESCAPE_CHAR_MIN_LEN) {
+                i = escapeCleanCharsVector(scratch, len, dst, p);
+                p += i;
+            }
+            // [start, i) is all < 0x80, so getBytes' low-byte copy is exact.
+            final int start = i;
+            for (; i < len; i++) {
+                char c = scratch[i];
+                if (NEEDS_ESCAPE[c] != 0) {
+                    break;
+                }
+            }
+            if (i > start) {
+                copyAsciiPrefix(s, start, i, dst, p);
+                p += i - start;
+            }
+            if (i == len) {
+                dst[p++] = '"';
+                pos = p;
+                return;
+            }
+            pos = p;
+            if (escapeWindow(scratch, i, len)) {
+                writeByte('"');
+            } else {
+                buf[pos++] = '"';
+            }
+            return;
+        }
         buf[pos++] = '"';
-        if (escapeJsonToBytes(s)) {
-            writeByte('"'); // control escapes expand up to 6x and may fill buf
+        char[] scratch = charScratch();
+        boolean escaped = false;
+        int off = 0;
+        while (off < len) {
+            int wEnd = Math.min(off + CHAR_SCRATCH_SIZE, len);
+            if (wEnd < len && Character.isHighSurrogate(s.charAt(wEnd - 1))) {
+                wEnd--; // never split a surrogate pair across windows
+            }
+            s.getChars(off, wEnd, scratch, 0);
+            escaped |= escapeWindow(scratch, 0, wEnd - off);
+            off = wEnd;
+        }
+        if (escaped) {
+            writeByte('"');
         } else {
-            buf[pos++] = '"'; // clean UTF-8 is <= len * 3, guaranteed in bounds
+            buf[pos++] = '"';
         }
     }
 
