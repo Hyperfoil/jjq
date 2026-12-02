@@ -6,7 +6,10 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
 
+import io.hyperfoil.tools.jjq.quarkus.test.Greeting;
+import io.hyperfoil.tools.jjq.quarkus.test.Greeting_JqMapping;
 import io.hyperfoil.tools.jjq.quarkus.test.Note;
+import io.hyperfoil.tools.jjq.quarkus.test.NoteMapped;
 import io.hyperfoil.tools.jjq.quarkus.test.NoteText;
 import io.hyperfoil.tools.jjq.value.JqValues;
 import io.quarkus.test.QuarkusExtensionTest;
@@ -16,14 +19,16 @@ import jakarta.transaction.UserTransaction;
 
 /**
  * Extension integration test: Hibernate {@code FormatMapper} wiring.
- * A {@code JqValue} JSON column round-trips with no Jackson on the classpath
- * and no user-written mapper subclass.
+ * {@code JqValue}, {@code String}, and {@code @JqMapped} JSON columns
+ * round-trip with no Jackson on the classpath and no user-written mapper.
  */
 class JjqHibernateTest {
 
     @RegisterExtension
     static final QuarkusExtensionTest UNIT_TEST = new QuarkusExtensionTest()
-            .withApplicationRoot(jar -> jar.addClasses(Note.class, NoteText.class))
+            .withApplicationRoot(jar -> jar.addClasses(
+                    Note.class, NoteText.class, NoteMapped.class,
+                    Greeting.class, Greeting_JqMapping.class))
             .overrideConfigKey("quarkus.datasource.db-kind", "h2")
             .overrideConfigKey("quarkus.datasource.jdbc.url", "jdbc:h2:mem:jjqtest")
             .overrideConfigKey("quarkus.hibernate-orm.schema-management.strategy", "drop-and-create");
@@ -66,5 +71,22 @@ class JjqHibernateTest {
         tx.commit();
         assertNotNull(found);
         assertEquals("{\"a\":[1,2,{\"b\":true}]}", found.doc);
+    }
+
+    @Test
+    void mappedRecordJsonColumnRoundTrip() throws Exception {
+        tx.begin();
+        NoteMapped note = new NoteMapped();
+        note.greeting = new Greeting("hello hibernate", 7);
+        em.persist(note);
+        em.flush();
+        em.clear();
+        tx.commit();
+
+        tx.begin();
+        NoteMapped found = em.find(NoteMapped.class, note.id);
+        tx.commit();
+        assertNotNull(found);
+        assertEquals(new Greeting("hello hibernate", 7), found.greeting);
     }
 }

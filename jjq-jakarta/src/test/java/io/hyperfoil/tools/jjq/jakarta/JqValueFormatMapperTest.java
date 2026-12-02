@@ -142,20 +142,64 @@ class JqValueFormatMapperTest {
                         org.hibernate.type.descriptor.java.StringJavaType.INSTANCE, null));
     }
 
+    @io.hyperfoil.tools.jjq.mapper.JqMapped
+    record MappedPayload(String label, int score) {}
+
+    @Test
+    void mappedRecordAndListRoundTripWhenJqMapperProvided() throws Exception {
+        var withMapper = new JqValueFormatMapper(io.hyperfoil.tools.jjq.mapper.JqMapper.create());
+        var payloadType = new SimpleJavaType<>(MappedPayload.class);
+        MappedPayload original = new MappedPayload("hero", 99);
+        String json = withMapper.toString(original, payloadType, null);
+        assertEquals("{\"label\":\"hero\",\"score\":99}", json);
+        assertEquals(original, withMapper.fromString(json, payloadType, null));
+
+        // Parameterized List<MappedPayload>
+        var listField = new Object() {
+            @SuppressWarnings("unused")
+            java.util.List<MappedPayload> items;
+        }.getClass().getDeclaredField("items");
+        var listJavaType = new SimpleJavaType<java.util.List<MappedPayload>>(
+                (Class) java.util.List.class, listField.getGenericType());
+        var list = java.util.List.of(original, new MappedPayload("sidekick", 42));
+        String listJson = withMapper.toString(list, listJavaType, null);
+        assertEquals("[{\"label\":\"hero\",\"score\":99},{\"label\":\"sidekick\",\"score\":42}]", listJson);
+        assertEquals(list, withMapper.fromString(listJson, listJavaType, null));
+
+        // Unmapped types still fail fast even when a JqMapper is present
+        assertThrows(org.hibernate.HibernateException.class,
+                () -> withMapper.fromString("42",
+                        org.hibernate.type.descriptor.java.LongJavaType.INSTANCE, null));
+        assertThrows(org.hibernate.HibernateException.class,
+                () -> withMapper.toString(42L,
+                        org.hibernate.type.descriptor.java.LongJavaType.INSTANCE, null));
+    }
+
     /**
      * Minimal JavaType implementation for testing.
-     * Only {@code getReturnedClass()} is used by JqValueFormatMapper.
+     * Only {@code getJavaTypeClass()} / {@code getJavaType()} are used by JqValueFormatMapper.
      */
     private static class SimpleJavaType<T> implements org.hibernate.type.descriptor.java.JavaType<T> {
         private final Class<T> clazz;
+        private final java.lang.reflect.Type genericType;
 
         SimpleJavaType(Class<T> clazz) {
+            this(clazz, clazz);
+        }
+
+        SimpleJavaType(Class<T> clazz, java.lang.reflect.Type genericType) {
             this.clazz = clazz;
+            this.genericType = genericType;
         }
 
         @Override
         public Class<T> getJavaTypeClass() {
             return clazz;
+        }
+
+        @Override
+        public java.lang.reflect.Type getJavaType() {
+            return genericType;
         }
 
         // All other methods throw -- not needed for testing
