@@ -134,79 +134,26 @@ public class JqMappedMessageBodyWriter implements MessageBodyWriter<Object> {
      * @param out    the target buffer
      */
     public static void serializeBody(JqMapper mapper, Object value, Class<?> type, BytOutput out) {
-        mapper.runInIdentityScope(() -> serializeBodyInScope(mapper, value, type, out));
-    }
-
-    /** Instance variant using this writer's injected mapper. */
-    public void serializeBody(Object value, Class<?> type, BytOutput out) {
-        serializeBody(mapper, value, type, out);
-    }
-
-    /** One identity scope per response: collection elements share the
-     *  {@code @JqId} dedup a single tree conversion would apply, instead of each
-     *  element entering a fresh scope and duplicating repeats. */
-    private static void serializeBodyInScope(JqMapper mapper, Object value, Class<?> type, BytOutput out) {
+        // Each mapper entry point below manages its own single IdentityScope
+        // without allocating a capturing lambda or double-entering ThreadLocal.
         if (CollectionSupport.isDirectlyMappable(type)) {
             mapper.appendJsonBytes(value, out);
         } else if (value instanceof java.util.Collection<?> collection) {
             mapper.appendJsonArrayBytes(collection, out);
         } else if (value instanceof java.util.Map<?, ?> map) {
-            writeMap(map, out, mapper);
+            mapper.appendJsonMapBytes(map, out);
         } else if (value instanceof Object[] array) {
             mapper.appendJsonArrayBytes(array, out);
         } else {
             // Anything else (primitive arrays and containers the mapper
-            // declines) serializes through the tree exactly as before.
-            TypeConverter.toJqValue(value, mapper).appendToBytes(out);
+            // declines) serializes through the tree under one identity scope.
+            mapper.runInIdentityScope(() ->
+                    TypeConverter.toJqValue(value, mapper).appendToBytes(out));
         }
     }
 
-    /**
-     * Write collection elements through the mapper's array fast path —
-     * one identity scope and one mapping resolution for the whole
-     * collection (issue #220). Empty collections render {@code []}.
-     */
-    private void writeCollection(java.util.Collection<?> collection, BytOutput out) {
-        mapper.appendJsonArrayBytes(collection, out);
-    }
-
-    /** Write array elements through the mapper's array fast path. */
-    private void writeArray(Object[] array, BytOutput out) {
-        mapper.appendJsonArrayBytes(array, out);
-    }
-
-    /**
-     * Write map entries with stringified keys in iteration order, matching
-     * the tree path's {@code String.valueOf} keys.
-     */
-    private static void writeMap(java.util.Map<?, ?> map, BytOutput out, JqMapper mapper) {
-        out.writeByte('{');
-        boolean first = true;
-        for (var entry : map.entrySet()) {
-            if (!first) out.writeByte(',');
-            first = false;
-            JqValues.appendJsonString(out, String.valueOf(entry.getKey()));
-            out.writeByte(':');
-            writeElement(entry.getValue(), out, mapper);
-        }
-        out.writeByte('}');
-    }
-
-    /**
-     * Dispatch one map value on its runtime type, mirroring
-     * {@code TypeConverter.toJqValue} endpoint by endpoint:
-     * {@code JqValue} passes through, enums render by wire name through the
-     * tree, everything else binds through the mapper (null-safe, generated
-     * mappings write directly, reflection falls back to the tree with
-     * identical output).
-     */
-    private static void writeElement(Object element, BytOutput out, JqMapper mapper) {
-        if (element instanceof JqValue jv) {
-            JqValues.appendJqValue(out, jv);
-        } else if (element != null && element.getClass().isEnum()) {
-            TypeConverter.toJqValue(element, mapper).appendToBytes(out);
-        } else {
-            mapper.appendJsonBytes(element, out);
-        }
+    /** Instance variant using this writer's injected mapper. */
+    public void serializeBody(Object value, Class<?> type, BytOutput out) {
+        serializeBody(mapper, value, type, out);
     }
 }

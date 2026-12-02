@@ -2470,12 +2470,10 @@ public class JjqProcessor {
                 .setRuntimeType(RuntimeType.SERVER)
                 .build());
         // The Quarkus REST server writer (issue #222) carries the response
-        // path: it finishes the body with one exact-length end(byte[]) and
-        // Content-Length instead of streaming through VertxOutputStream.
-        // The portable JqMappedMessageBodyWriter stays a bean (injected by
-        // the server writer for serialization and the interceptor-path
-        // stream fallback) but is no longer registered as a serialiser —
-        // two writers claiming Object.class+JSON would race selection.
+        // path: it copies once into a pooled direct Netty ByteBuf and ends
+        // directly on Vert.x (auto Content-Length, no VertxOutputStream).
+        // JqMappedMessageBodyWriter stays out of CDI so @Provider scanning
+        // cannot register a competing serialiser.
         additionalWriters.produce(new MessageBodyWriterBuildItem.Builder(
                 io.hyperfoil.tools.jjq.quarkus.runtime.JjqServerMessageBodyWriter.class.getName(),
                 Object.class.getName())

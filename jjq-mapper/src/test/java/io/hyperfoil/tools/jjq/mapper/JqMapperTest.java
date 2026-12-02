@@ -4767,6 +4767,56 @@ class JqMapperTest {
     }
 
     @Test
+    void appendJsonArrayBytes_randomAccessAndLinkedListMatch() {
+        var arrayList = new java.util.ArrayList<Object>(java.util.Arrays.asList(
+                new SimpleRecord("Alice", 30, true),
+                null,
+                JqString.of("raw"),
+                Status.ACTIVE,
+                new SimpleRecord("Bob", 25, false)));
+        var linkedList = new java.util.LinkedList<>(arrayList);
+        byte[] expected = perElementArray(arrayList);
+        assertArrayEquals(expected, fastArray(arrayList));
+        assertArrayEquals(expected, fastArray(linkedList));
+    }
+
+    @Test
+    void appendJsonMapBytes_matchesPerEntry() {
+        var map = new LinkedHashMap<Object, Object>();
+        map.put("a", new SimpleRecord("Alice", 30, true));
+        map.put("b", new SimpleRecord("Bob", 25, false));
+        map.put("c", null);
+        map.put("d", JqString.of("raw"));
+        map.put("e", Status.INACTIVE);
+        map.put(42, new Person("Carol", new Address("NYC", "10001")));
+
+        var expectedOut = JqValues.acquireByteBuffer();
+        expectedOut.writeByte('{');
+        boolean first = true;
+        for (var e : map.entrySet()) {
+            if (!first) expectedOut.writeByte(',');
+            first = false;
+            JqValues.appendJsonString(expectedOut, String.valueOf(e.getKey()));
+            expectedOut.writeByte(':');
+            perElement(e.getValue(), expectedOut);
+        }
+        expectedOut.writeByte('}');
+        byte[] expected = JqValues.releaseByteBuffer(expectedOut);
+
+        var actualOut = JqValues.acquireByteBuffer();
+        mapper.appendJsonMapBytes(map, actualOut);
+        assertArrayEquals(expected, JqValues.releaseByteBuffer(actualOut));
+
+        var emptyOut = JqValues.acquireByteBuffer();
+        mapper.appendJsonMapBytes(Map.of(), emptyOut);
+        assertArrayEquals("{}".getBytes(), JqValues.releaseByteBuffer(emptyOut));
+
+        var nullOut = JqValues.acquireByteBuffer();
+        mapper.appendJsonMapBytes(null, nullOut);
+        assertArrayEquals("{}".getBytes(), JqValues.releaseByteBuffer(nullOut));
+    }
+
+    @Test
     void toJsonBytes_matchesTree_charRecord() {
         assertBytesMatch(new CharRecord("Alice", 'A', 'B'));
     }

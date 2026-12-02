@@ -4,16 +4,20 @@ import io.hyperfoil.tools.jjq.jakarta.JqMappedMessageBodyWriter;
 import io.hyperfoil.tools.jjq.mapper.JqMapper;
 import io.hyperfoil.tools.jjq.value.BytOutput;
 import io.hyperfoil.tools.jjq.value.JqValues;
-import jakarta.enterprise.context.ApplicationScoped;
+import io.netty.buffer.ByteBuf;
+import io.quarkus.vertx.utils.NoBoundChecksBuffer;
+import io.vertx.core.impl.buffer.VertxByteBufAllocator;
 import jakarta.inject.Inject;
+import jakarta.inject.Singleton;
 import jakarta.ws.rs.Produces;
 import jakarta.ws.rs.WebApplicationException;
 import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.MultivaluedMap;
 import org.jboss.resteasy.reactive.server.spi.ResteasyReactiveResourceInfo;
-import org.jboss.resteasy.reactive.server.spi.ServerMessageBodyWriter;
 import org.jboss.resteasy.reactive.server.spi.ServerHttpResponse;
+import org.jboss.resteasy.reactive.server.spi.ServerMessageBodyWriter;
 import org.jboss.resteasy.reactive.server.spi.ServerRequestContext;
+import org.jboss.resteasy.reactive.server.vertx.VertxResteasyReactiveRequestContext;
 
 import java.io.IOException;
 import java.io.OutputStream;
@@ -30,34 +34,47 @@ import java.util.concurrent.ConcurrentHashMap;
  * fully serialized in jjq's buffer still pays the VertxOutputStream
  * route: chunked-framing setup, a header-map content-length lookup,
  * AppendBuffer direct-buffer allocation, and the blocking write dance.
- * This writer serializes into the same thread-local buffer through the
- * same shared dispatch, then finishes the response with one exact-length
- * {@code end(byte[])} and a Content-Length header — no chunked framing,
- * no intermediate buffer, one copy into the socket's direct buffer.</p>
+ * On Vert.x, this writer serializes into jjq's thread-local buffer and
+ * copies once directly into a pooled direct Netty {@link ByteBuf} —
+ * zero intermediate heap {@code byte[]} copy, no chunked framing, and
+ * Vert.x sets {@code Content-Length} automatically from the buffer
+ * length using its pre-hashed header constant.</p>
  *
- * <p>{@link #writeTo} stays implemented through the same buffer path, so
- * writer-interceptor paths (gzip and friends) that require the stream
- * route behave exactly as before. {@link #isWriteable} caches the verdict
- * per (runtime type, declared generic type): both are stable per resource
- * method, and the annotation walk plus generic-type descent ran per
- * request before.</p>
+ * <p>{@link #writeTo} keeps the buffer-to-stream path for
+ * writer-interceptor routes (gzip and friends). {@link #isWriteable}
+ * uses zero-allocation {@link ClassValue} caches per runtime class and
+ * declared generic type, and {@code @Singleton} avoids a CDI client
+ * proxy on every request.</p>
  *
  * <p>This class — not the portable writer — is the registered Quarkus
  * serialiser: the portable writer stays a plain class here (not a CDI
  * bean), because its {@code @Provider} annotation would make Quarkus bean
  * scanning register it as a second, competing writer.</p>
  */
-@ApplicationScoped
+@Singleton
 @Produces(MediaType.APPLICATION_JSON)
 public class JjqServerMessageBodyWriter implements ServerMessageBodyWriter<Object> {
 
-    /** Vert.x recognizes the header set verbatim; no Vert.x import needed. */
+    /** Fallback header name for non-Vert.x ServerHttpResponse implementations. */
     private static final CharSequence CONTENT_LENGTH = "Content-Length";
 
-    private final JqMapper mapper;
+    /** Fast zero-alloc writeability cache for non-parameterized types. */
+    private static final ClassValue<Boolean> DIRECT_WRITEABLE = new ClassValue<>() {
+        @Override
+        protected Boolean computeValue(Class<?> type) {
+            return JqMappedMessageBodyWriter.handlesType(type, type);
+        }
+    };
 
-    /** Writeability verdicts keyed by the per-endpoint-stable type pair. */
-    private final ConcurrentHashMap<WriteableKey, Boolean> writeableCache = new ConcurrentHashMap<>();
+    /** Zero-alloc-on-hit writeability cache for parameterized / array generic types. */
+    private static final ClassValue<ConcurrentHashMap<Type, Boolean>> GENERIC_WRITEABLE = new ClassValue<>() {
+        @Override
+        protected ConcurrentHashMap<Type, Boolean> computeValue(Class<?> type) {
+            return new ConcurrentHashMap<>(4);
+        }
+    };
+
+    private final JqMapper mapper;
 
     /**
      * Creates the writer bound to the application's shared mapper.
@@ -72,8 +89,17 @@ public class JjqServerMessageBodyWriter implements ServerMessageBodyWriter<Objec
     @Override
     public boolean isWriteable(Class<?> type, Type genericType,
             ResteasyReactiveResourceInfo resourceInfo, MediaType mediaType) {
-        return writeableCache.computeIfAbsent(new WriteableKey(type, genericType),
-                key -> JqMappedMessageBodyWriter.handlesType(key.type(), key.genericType()));
+        if (genericType == null || genericType == type) {
+            return DIRECT_WRITEABLE.get(type);
+        }
+        ConcurrentHashMap<Type, Boolean> byGeneric = GENERIC_WRITEABLE.get(type);
+        Boolean cached = byGeneric.get(genericType);
+        if (cached != null) {
+            return cached;
+        }
+        boolean handles = JqMappedMessageBodyWriter.handlesType(type, genericType);
+        byGeneric.putIfAbsent(genericType, handles);
+        return handles;
     }
 
     @Override
@@ -90,24 +116,34 @@ public class JjqServerMessageBodyWriter implements ServerMessageBodyWriter<Objec
             return;
         }
         BytOutput out = JqValues.acquireByteBuffer();
-        byte[] body;
         try {
             JqMappedMessageBodyWriter.serializeBody(mapper, value, value.getClass(), out);
-            // Exact-size copy. end(byte[]) consumes the array synchronously
-            // (it copies into a pooled direct buffer before returning), but
-            // a later response on this thread reuses the retained buffer,
-            // so the thread-local array itself must never be handed out.
-            body = out.toByteArray();
+            ServerHttpResponse response = context.serverResponse();
+            if (response instanceof VertxResteasyReactiveRequestContext vertxCtx) {
+                int len = out.size();
+                ByteBuf direct = VertxByteBufAllocator.POOLED_ALLOCATOR.directBuffer(len);
+                try {
+                    direct.writeBytes(out.rawBytes(), 0, len);
+                } catch (Throwable t) {
+                    direct.release();
+                    throw t;
+                }
+                // Vert.x Http1ServerResponse.prepareHeaders(long) sets
+                // Content-Length from buffer.length() using pre-hashed
+                // HttpHeaders.CONTENT_LENGTH (and respects HEAD/existing headers).
+                vertxCtx.end(new NoBoundChecksBuffer(direct));
+                JqValues.discardByteBuffer(out);
+            } else {
+                // Non-Vert.x fallback: always copy so the retained thread-local
+                // buffer is never aliased across requests.
+                byte[] body = JqValues.releaseByteBuffer(out);
+                response.setResponseHeader(CONTENT_LENGTH, Integer.toString(body.length));
+                response.end(body);
+            }
         } catch (Throwable t) {
             JqValues.discardByteBuffer(out);
             throw t;
         }
-        ServerHttpResponse response = context.serverResponse();
-        response.setResponseHeader(CONTENT_LENGTH, Integer.toString(body.length));
-        response.end(body);
-        // Retention check only (no write): replaces the thread-local buffer
-        // when a single response grew it past the 1MB cap.
-        JqValues.discardByteBuffer(out);
     }
 
     @Override
@@ -129,7 +165,4 @@ public class JjqServerMessageBodyWriter implements ServerMessageBodyWriter<Objec
             throw t;
         }
     }
-
-    /** Cache key: the runtime class and declared generic type of one endpoint's responses. */
-    private record WriteableKey(Class<?> type, Type genericType) {}
 }

@@ -600,6 +600,20 @@ public final class BytOutput {
         pos = p;
     }
 
+    /** Number of bytes currently written to this buffer. */
+    public int size() {
+        return pos;
+    }
+
+    /**
+     * Live backing array; valid in {@code [0, size())} only until the next
+     * write, {@link #reset()}, or buffer release. Intended for zero-copy
+     * transport adapters that copy synchronously into a direct buffer.
+     */
+    public byte[] rawBytes() {
+        return buf;
+    }
+
     public byte[] toByteArray() {
         return (pos == buf.length) ? buf : Arrays.copyOf(buf, pos);
     }
