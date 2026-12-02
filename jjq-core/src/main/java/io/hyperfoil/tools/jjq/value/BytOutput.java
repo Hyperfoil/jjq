@@ -269,11 +269,29 @@ public final class BytOutput {
     /**
      * Write a JSON-escaped string value as UTF-8 bytes (with surrounding quotes).
      * Handles escaping of control characters, backslash, and double quote.
+     *
+     * <p>Reserves once for both quotes and the escape run so the capacity
+     * check inside {@link #escapeJsonToBytes(String)} is a guaranteed
+     * no-op: a string costs one reservation instead of three (quote,
+     * escape run, quote) — the REST-list shape writes hundreds of short
+     * strings per response and the per-string checks were visible in the
+     * profile (issue #219).</p>
+     *
+     * <p>Measured trade-off (Temurin 27, JqEscapeBenchmark, 3 forks): the
+     * up-front reservation hands C2 a bound proof that eliminates the
+     * clean-loop's store checks and unrolls it deeper — clean ASCII runs
+     * 9-15% faster (batch rows, 5/16 chars) — but the same codegen choice
+     * costs ~20% on 16-char strings whose escapes are rare and randomly
+     * placed (1% density; branch-miss counts identical, +5% instructions).
+     * Production JSON is essentially escape-free (the 14MB h5m corpus:
+     * 0.0000%), so the clean shape wins where it counts.</p>
      */
     public void writeJsonString(String s) {
-        writeByte('"');
+        final int len = s.length();
+        ensureCapacity(len * 3 + 14); // worst clean-path reservation + 2 quotes
+        buf[pos++] = '"';
         escapeJsonToBytes(s);
-        writeByte('"');
+        buf[pos++] = '"'; // re-read buf: the escape run may have grown it
     }
 
     /**
@@ -318,6 +336,12 @@ public final class BytOutput {
             // is what regressed escape-dense strings in the reverted #175
             // fusion, and the break hands off at the offending index so an
             // escape-heavy value never re-walks its prefix.
+            //
+            // A manually unrolled four-char scan was tried here for the
+            // REST-list shape (issue #219) and reverted: C2 already
+            // unrolls this counted loop, and the explicit block checks
+            // (one OR for non-ASCII plus twelve compares) measured 8-16%
+            // SLOWER on clean ASCII at 5/16 chars than the scalar chain.
             byte[] dst = buf; // capture after ensureCapacity, which may replace it
             int p = pos;
             int i = 0;

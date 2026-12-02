@@ -295,6 +295,26 @@ public class JqEscapeBenchmark {
         return JqValues.releaseByteBuffer(out);
     }
 
+    /**
+     * jjq byte-based batch: many strings through writeJsonString into one
+     * buffer, the REST-list serialization shape (heroes: ~400 short strings
+     * per response). Unlike the firstUse rows the acquire/release and the
+     * buffer growth amortize across the batch, so per-string overhead
+     * (capacity checks, quote writes, call chains) is what remains.
+     */
+    @CompilerControl(CompilerControl.Mode.DONT_INLINE)
+    @Benchmark
+    public byte[] ser_jjq_writeJsonString_batch() {
+        var out = JqValues.acquireByteBuffer();
+        for (int i = 0; i < BATCH; i++) {
+            out.writeJsonString(nextString());
+        }
+        return JqValues.releaseByteBuffer(out);
+    }
+
+    /** Strings per batch op (heroes response: 100 entities x 4 fields). */
+    private static final int BATCH = 100;
+
     /** jjq scan-only: needsEscaping (no output, just detection) */
     @CompilerControl(CompilerControl.Mode.DONT_INLINE)
     @Benchmark
