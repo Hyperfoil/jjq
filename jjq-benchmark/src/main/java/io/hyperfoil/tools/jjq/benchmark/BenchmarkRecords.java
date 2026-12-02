@@ -58,6 +58,26 @@ public final class BenchmarkRecords {
     public record GenIdsRecord(long id, long timestamp, int count, String tag) {}
 
     /**
+     * REST-list fixture shaped like the rest-heroes OpenAPI {@code Hero}
+     * model: {@code name} and {@code level} serialize unconditionally,
+     * the other four carry {@code NON_NULL} inclusion, so generated
+     * serializers exercise the inclusion path with mixed unconditional
+     * and optional fields (issues #220/#221).
+     */
+    @JqMapped
+    public record GenHero(
+            @com.fasterxml.jackson.annotation.JsonInclude(
+                    com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL) Long id,
+            String name,
+            @com.fasterxml.jackson.annotation.JsonInclude(
+                    com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL) String otherName,
+            Integer level,
+            @com.fasterxml.jackson.annotation.JsonInclude(
+                    com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL) String picture,
+            @com.fasterxml.jackson.annotation.JsonInclude(
+                    com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL) String powers) {}
+
+    /**
      * Generic-container fixture: {@code Map} and {@code Optional} fields,
      * which generated code binds through a per-call {@code TypeToken}
      * capture today.

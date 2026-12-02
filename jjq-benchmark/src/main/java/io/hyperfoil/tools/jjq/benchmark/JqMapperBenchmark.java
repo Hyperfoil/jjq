@@ -5,6 +5,7 @@ import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 import io.hyperfoil.tools.jjq.mapper.JqMapper;
 import io.hyperfoil.tools.jjq.mapper.JqMapped;
+import io.hyperfoil.tools.jjq.value.BytOutput;
 import io.hyperfoil.tools.jjq.value.JqValue;
 import io.hyperfoil.tools.jjq.value.JqValues;
 import org.openjdk.jmh.annotations.*;
@@ -108,6 +109,8 @@ public class JqMapperBenchmark {
     private BenchmarkRecords.EnumsRecord enumsRecord;
     private BenchmarkRecords.GenDrawing genDrawing;
     private BenchmarkRecords.Drawing drawing;
+    /** REST-list fixture (issue #220/#221): 100 heroes-shaped elements. */
+    private List<BenchmarkRecords.GenHero> heroList;
     private String collectionsJson;
     private byte[] collectionsJsonBytes;
 
@@ -231,6 +234,19 @@ public class JqMapperBenchmark {
         genDrawing = new BenchmarkRecords.GenDrawing("sketch", List.of(
                 new BenchmarkRecords.GenCircle(1.5, "c"),
                 new BenchmarkRecords.GenSquare(2.0, "s")));
+        // REST-list fixture: the same shape and values the rest-heroes
+        // benchmark serves (100 heroes, 4 NON_NULL fields + name/level
+        // unconditional) so the A/B rows measure the deployed shape.
+        heroList = new java.util.ArrayList<>(100);
+        for (int i = 1; i <= 100; i++) {
+            heroList.add(new BenchmarkRecords.GenHero(
+                    (long) i,
+                    "Hero " + i,
+                    "Hero " + i + " alternative name",
+                    (i % 20) + 1,
+                    "https://example.com/hero-" + i + ".jpg",
+                    "Power set " + i + " for benchmarking"));
+        }
         drawing = new BenchmarkRecords.Drawing("sketch", List.of(
                 new BenchmarkRecords.Circle(1.5, "c"),
                 new BenchmarkRecords.Square(2.0, "s")));
@@ -535,6 +551,37 @@ public class JqMapperBenchmark {
     @Benchmark
     public String ser_collections_jjq() {
         return jqMapper.toJson(collectionsRecord);
+    }
+
+    // ========================================================================
+    //  Serialization: REST-list shape (issue #220 / #221)
+    //  A 100-element homogeneous list of a heroes-shaped generated mapping:
+    //  per-element control (the pre-#220 writer shape: one identity-scope
+    //  entry and one mapping resolution per element) against the array
+    //  fast path, both into the thread-local BytOutput.
+    // ========================================================================
+
+    /** Control: per-element appendJsonBytes, the pre-#220 writer shape. */
+    @Benchmark
+    public byte[] ser_heroList_jjq_perElement() {
+        BytOutput out = JqValues.acquireByteBuffer();
+        out.writeByte('[');
+        boolean first = true;
+        for (var hero : heroList) {
+            if (!first) out.writeByte(',');
+            first = false;
+            jqMapper.appendJsonBytes(hero, out);
+        }
+        out.writeByte(']');
+        return JqValues.releaseByteBuffer(out);
+    }
+
+    /** Issue #220: one scope + one mapping resolution for the whole list. */
+    @Benchmark
+    public byte[] ser_heroList_jjq_arrayFast() {
+        BytOutput out = JqValues.acquireByteBuffer();
+        jqMapper.appendJsonArrayBytes(heroList, out);
+        return JqValues.releaseByteBuffer(out);
     }
 
     /** Generated: baked enum wire names (plain + @JqName, fields + elements). */

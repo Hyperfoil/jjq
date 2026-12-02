@@ -4667,6 +4667,105 @@ class JqMapperTest {
         assertBytesMatch(new EventRecord("deploy", Instant.parse("2026-09-05T12:00:00Z")));
     }
 
+    // ---- appendJsonArrayBytes: one scope + one mapping resolution per
+    // collection (issue #220); output must match the per-element loop ----
+
+    /** Per-element control: the pre-#220 writer shape, including its
+     *  JqValue/enum dispatch (raw appendJsonBytes declines both). */
+    private void perElement(Object element, BytOutput out) {
+        if (element instanceof JqValue jv) {
+            JqValues.appendJqValue(out, jv);
+        } else if (element != null && element.getClass().isEnum()) {
+            TypeConverter.toJqValue(element, mapper).appendToBytes(out);
+        } else {
+            mapper.appendJsonBytes(element, out);
+        }
+    }
+
+    private byte[] perElementArray(java.util.List<?> elements) {
+        var out = JqValues.acquireByteBuffer();
+        out.writeByte('[');
+        boolean first = true;
+        for (Object element : elements) {
+            if (!first) out.writeByte(',');
+            first = false;
+            perElement(element, out);
+        }
+        out.writeByte(']');
+        return JqValues.releaseByteBuffer(out);
+    }
+
+    private byte[] fastArray(java.util.Collection<?> elements) {
+        var out = JqValues.acquireByteBuffer();
+        mapper.appendJsonArrayBytes(elements, out);
+        return JqValues.releaseByteBuffer(out);
+    }
+
+    private byte[] fastArray(Object[] elements) {
+        var out = JqValues.acquireByteBuffer();
+        mapper.appendJsonArrayBytes(elements, out);
+        return JqValues.releaseByteBuffer(out);
+    }
+
+    @Test
+    void appendJsonArrayBytes_matchesPerElement_homogeneous() {
+        var elements = java.util.List.of(
+                new SimpleRecord("Alice", 30, true),
+                new SimpleRecord("Bob", 25, false),
+                new SimpleRecord("Carol", 41, true));
+        assertArrayEquals(perElementArray(elements), fastArray(elements));
+    }
+
+    @Test
+    void appendJsonArrayBytes_matchesPerElement_mixedDispatch() {
+        var elements = java.util.Arrays.asList(
+                new SimpleRecord("Alice", 30, true),
+                null,
+                JqString.of("raw"),
+                Status.ACTIVE,
+                new Person("Bob", new Address("SF", "94105")));
+        assertArrayEquals(perElementArray(elements), fastArray(elements));
+    }
+
+    @Test
+    void appendJsonArrayBytes_matchesPerElement_nullsAndEmpty() {
+        assertArrayEquals("[]".getBytes(), fastArray(java.util.List.of()));
+        var withNulls = java.util.Arrays.asList((Object) null, new SimpleRecord("x", 1, true), null);
+        assertArrayEquals(perElementArray(withNulls), fastArray(withNulls));
+    }
+
+    @Test
+    void appendJsonArrayBytes_nullCollectionRendersEmptyArray() {
+        assertArrayEquals("[]".getBytes(), fastArray((java.util.Collection<?>) null));
+        assertArrayEquals("[]".getBytes(), fastArray((Object[]) null));
+    }
+
+    @Test
+    void appendJsonArrayBytes_objectArrayTwin() {
+        Object[] elements = {
+                new SimpleRecord("Alice", 30, true),
+                null,
+                Status.INACTIVE,
+                new Person("Bob", new Address("SF", "94105"))};
+        var control = JqValues.acquireByteBuffer();
+        control.writeByte('[');
+        for (int i = 0; i < elements.length; i++) {
+            if (i > 0) control.writeByte(',');
+            perElement(elements[i], control);
+        }
+        control.writeByte(']');
+        byte[] expected = JqValues.releaseByteBuffer(control);
+        assertArrayEquals(expected, fastArray(elements));
+    }
+
+    @Test
+    void appendJsonArrayBytes_nestedArraysFallBackPerElement() {
+        var elements = java.util.List.<Object>of(
+                new int[] {1, 2, 3},
+                new SimpleRecord("Alice", 30, true));
+        assertArrayEquals(perElementArray(elements), fastArray(elements));
+    }
+
     @Test
     void toJsonBytes_matchesTree_charRecord() {
         assertBytesMatch(new CharRecord("Alice", 'A', 'B'));

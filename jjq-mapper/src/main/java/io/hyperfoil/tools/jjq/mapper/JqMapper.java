@@ -1148,6 +1148,140 @@ public final class JqMapper {
         }
     }
 
+    /**
+     * Append a JSON array serialization of a collection directly to a byte
+     * buffer — the REST-list shape ({@code List<Hero>} and friends), issue #220.
+     *
+     * <p>One identity scope covers the whole collection (elements share the
+     * {@code @JqId} dedup a single tree conversion would apply) and a local
+     * {@code (class, mapping)} memo carries across the loop, so a
+     * homogeneous collection resolves its mapping exactly once instead of
+     * paying {@code ThreadLocal} lookup plus the adaptive mapping cache's
+     * volatile traffic per element. Element dispatch mirrors {@code
+     * TypeConverter.toJqValue} endpoint by endpoint: {@code JqValue}
+     * passes through, enums render by wire name through the tree, null
+     * renders {@code null}, arrays and anything else the mapper declines
+     * fall back to the per-element path with identical output.</p>
+     *
+     * @param collection the elements to serialize (null renders {@code []})
+     * @param out        the target byte buffer
+     */
+    public void appendJsonArrayBytes(java.util.Collection<?> collection, BytOutput out) {
+        IdentityScope scope = IdentityScope.enterOwned();
+        if (scope == null) {
+            appendJsonArrayBytesInner(collection, out);
+            return;
+        }
+        try {
+            appendJsonArrayBytesInner(collection, out);
+        } finally {
+            scope.close();
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private void appendJsonArrayBytesInner(java.util.Collection<?> collection, BytOutput out) {
+        out.writeByte('[');
+        if (collection == null) {
+            out.writeByte(']');
+            return;
+        }
+        boolean first = true;
+        Class<?> elementClass = null;
+        Mapping<Object> mapping = null;
+        for (Object element : collection) {
+            if (!first) out.writeByte(',');
+            first = false;
+            if (element instanceof JqValue jv) {
+                JqValues.appendJqValue(out, jv);
+                continue;
+            }
+            if (element == null) {
+                out.writeNull();
+                continue;
+            }
+            Class<?> cls = element.getClass();
+            if (cls.isEnum()) {
+                // Enums render by wire name through the tree — the mapper
+                // has no mapping for them (the old writer's dispatch).
+                TypeConverter.toJqValue(element, this).appendToBytes(out);
+                continue;
+            }
+            if (cls.isArray()) {
+                appendJsonBytesInner(element, out);
+                continue;
+            }
+            if (cls != elementClass) {
+                elementClass = cls;
+                mapping = (Mapping<Object>) getMapping(cls);
+            }
+            mapping.appendJsonBytes(element, out, this);
+        }
+        out.writeByte(']');
+    }
+
+    /**
+     * Append a JSON array serialization of an object array directly to a
+     * byte buffer — the array twin of {@link #appendJsonArrayBytes(
+     * java.util.Collection, BytOutput)} with the same scope, memo, and
+     * dispatch semantics.
+     *
+     * @param array the elements to serialize (null renders {@code []})
+     * @param out   the target byte buffer
+     */
+    public void appendJsonArrayBytes(Object[] array, BytOutput out) {
+        IdentityScope scope = IdentityScope.enterOwned();
+        if (scope == null) {
+            appendJsonArrayBytesInner(array, out);
+            return;
+        }
+        try {
+            appendJsonArrayBytesInner(array, out);
+        } finally {
+            scope.close();
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private void appendJsonArrayBytesInner(Object[] array, BytOutput out) {
+        out.writeByte('[');
+        if (array == null) {
+            out.writeByte(']');
+            return;
+        }
+        Class<?> elementClass = null;
+        Mapping<Object> mapping = null;
+        for (int i = 0; i < array.length; i++) {
+            Object element = array[i];
+            if (i > 0) out.writeByte(',');
+            if (element instanceof JqValue jv) {
+                JqValues.appendJqValue(out, jv);
+                continue;
+            }
+            if (element == null) {
+                out.writeNull();
+                continue;
+            }
+            Class<?> cls = element.getClass();
+            if (cls.isEnum()) {
+                // Enums render by wire name through the tree — the mapper
+                // has no mapping for them (the old writer's dispatch).
+                TypeConverter.toJqValue(element, this).appendToBytes(out);
+                continue;
+            }
+            if (cls.isArray()) {
+                appendJsonBytesInner(element, out);
+                continue;
+            }
+            if (cls != elementClass) {
+                elementClass = cls;
+                mapping = (Mapping<Object>) getMapping(cls);
+            }
+            mapping.appendJsonBytes(element, out, this);
+        }
+        out.writeByte(']');
+    }
+
     private String toJsonBufferedInner(Object value) {
         try (CharOutput out = CharOutput.acquire()) {
             appendJson(value, out);
