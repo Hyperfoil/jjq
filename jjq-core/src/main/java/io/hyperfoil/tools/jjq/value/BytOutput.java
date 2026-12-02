@@ -277,8 +277,8 @@ public final class BytOutput {
      * stays live across the intrinsic), and (2) keeps this method above C2's
      * {@code FreqInlineSize} (325 B) so generated {@code *_JqMapping.appendJsonBytes}
      * methods do not inline one full escape loop per String field, which caused
-     * register spilling and prevented hoisting {@code NEEDS_ESCAPE} and vector
-     * constants out of the scan loop (issue #219, #224).</p>
+     * register spilling and prevented hoisting {@code CLEAN_ASCII_ID} and vector
+     * constants out of the scan loop (issue #219, #224, #225).</p>
      */
     public void writeJsonString(String s) {
         final int len = s.length();
@@ -311,7 +311,7 @@ public final class BytOutput {
             final int start = i;
             for (; i < len; i++) {
                 char c = scratch[i];
-                if (NEEDS_ESCAPE[c] != 0) {
+                if (CLEAN_ASCII_ID[c & 0xFF] != c) {
                     break;
                 }
             }
@@ -412,7 +412,7 @@ public final class BytOutput {
             final int start = i;
             for (; i < len; i++) {
                 char c = scratch[i];
-                if (NEEDS_ESCAPE[c] != 0) {
+                if (CLEAN_ASCII_ID[c & 0xFF] != c) {
                     break;
                 }
             }
@@ -479,17 +479,24 @@ public final class BytOutput {
     private static final int ESCAPE_CHAR_MIN_LEN = 16;
 
     /**
-     * Copies the low byte of {@code s[from, to)} into {@code dst} at {@code dstOff}.
-     * Callers guarantee every char in the range is below 0x80.
+     * 512-byte identity table for the clean-ASCII scan (#225): entry {@code i}
+     * holds {@code (char) i} for clean printable ASCII and {@code (char) (i ^ 1)}
+     * otherwise. Indexing with {@code c & 0xFF} eliminates the array bounds
+     * check, and comparing against the full {@code char c} rejects every
+     * {@code c >= 0x100} in the same compare.
      */
-    /** 1 for every char the clean-ASCII scan must stop at: < 0x20, >= 0x80, '"', '\\'. */
-    private static final byte[] NEEDS_ESCAPE = new byte[65536];
+    private static final char[] CLEAN_ASCII_ID = new char[256];
     static {
-        for (int c = 0; c < 65536; c++) {
-            if (c < 0x20 || c >= 0x80 || c == '"' || c == '\\') NEEDS_ESCAPE[c] = 1;
+        for (int c = 0; c < 256; c++) {
+            boolean clean = c >= 0x20 && c < 0x80 && c != '"' && c != '\\';
+            CLEAN_ASCII_ID[c] = (char) (clean ? c : c ^ 1);
         }
     }
 
+    /**
+     * Copies the low byte of {@code s[from, to)} into {@code dst} at {@code dstOff}.
+     * Callers guarantee every char in the range is below 0x80.
+     */
     @SuppressWarnings("deprecation")
     private static void copyAsciiPrefix(String s, int from, int to, byte[] dst, int dstOff) {
         s.getBytes(from, to, dst, dstOff);
