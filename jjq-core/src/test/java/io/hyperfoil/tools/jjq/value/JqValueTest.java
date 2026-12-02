@@ -1550,6 +1550,20 @@ class JqValueTest {
                 () -> ParseOptions.defaults().withBomPolicy(null));
         assertThrows(NullPointerException.class,
                 () -> ParseOptions.defaults().withNulPolicy(null));
+        assertThrows(NullPointerException.class,
+                () -> ParseOptions.defaults().withLoneSurrogatePolicy(null));
+    }
+
+    @Test
+    void strictOptionsDefaultsIsSingletonAndNoOpWithReturnsSame() {
+        ParseOptions d = ParseOptions.defaults();
+        assertSame(d, ParseOptions.defaults());
+        assertSame(d, d.withMaxDepth(d.maxDepth()));
+        assertSame(d, d.withBomPolicy(d.bomPolicy()));
+        assertSame(d, d.withNulPolicy(d.nulPolicy()));
+        assertSame(d, d.withDuplicatePolicy(d.duplicatePolicy()));
+        assertSame(d, d.withLoneSurrogatePolicy(d.loneSurrogatePolicy()));
+        assertNotSame(d, d.withMaxDepth(64));
     }
 
     @Test

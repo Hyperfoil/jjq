@@ -72,6 +72,10 @@ public final class ParseOptions {
         REPLACE
     }
 
+    private static final ParseOptions DEFAULTS = new ParseOptions(
+            JqValues.MAX_PARSE_DEPTH, BomPolicy.STRIP, NulPolicy.ALLOW,
+            DuplicatePolicy.REJECT, LoneSurrogatePolicy.REJECT);
+
     private final int maxDepth;
     private final BomPolicy bomPolicy;
     private final NulPolicy nulPolicy;
@@ -90,12 +94,12 @@ public final class ParseOptions {
 
     /**
      * The default options: the current {@code parseStrict} behavior.
+     * Returns a shared immutable singleton.
      *
      * @return options with depth 10000, BOM stripping, NUL allowed
      */
     public static ParseOptions defaults() {
-        return new ParseOptions(JqValues.MAX_PARSE_DEPTH, BomPolicy.STRIP, NulPolicy.ALLOW,
-                DuplicatePolicy.REJECT, LoneSurrogatePolicy.REJECT);
+        return DEFAULTS;
     }
 
     /**
@@ -103,12 +107,15 @@ public final class ParseOptions {
      * nested deeper fails). Must be at least 1.
      *
      * @param maxDepth the depth limit
-     * @return new options with this limit
+     * @return options with this limit ({@code this} if unchanged)
      * @throws IllegalArgumentException if {@code maxDepth} is less than 1
      */
     public ParseOptions withMaxDepth(int maxDepth) {
         if (maxDepth < 1) {
             throw new IllegalArgumentException("maxDepth must be >= 1, got " + maxDepth);
+        }
+        if (maxDepth == this.maxDepth) {
+            return this;
         }
         return new ParseOptions(maxDepth, bomPolicy, nulPolicy, duplicatePolicy, loneSurrogatePolicy);
     }
@@ -117,11 +124,14 @@ public final class ParseOptions {
      * Byte-order-mark handling.
      *
      * @param bomPolicy the policy (non-null)
-     * @return new options with this policy
+     * @return options with this policy ({@code this} if unchanged)
      * @throws NullPointerException if {@code bomPolicy} is null
      */
     public ParseOptions withBomPolicy(BomPolicy bomPolicy) {
         Objects.requireNonNull(bomPolicy, "bomPolicy");
+        if (bomPolicy == this.bomPolicy) {
+            return this;
+        }
         return new ParseOptions(maxDepth, bomPolicy, nulPolicy, duplicatePolicy, loneSurrogatePolicy);
     }
 
@@ -130,11 +140,14 @@ public final class ParseOptions {
      * NUL and always stay legal).
      *
      * @param nulPolicy the policy (non-null)
-     * @return new options with this policy
+     * @return options with this policy ({@code this} if unchanged)
      * @throws NullPointerException if {@code nulPolicy} is null
      */
     public ParseOptions withNulPolicy(NulPolicy nulPolicy) {
         Objects.requireNonNull(nulPolicy, "nulPolicy");
+        if (nulPolicy == this.nulPolicy) {
+            return this;
+        }
         return new ParseOptions(maxDepth, bomPolicy, nulPolicy, duplicatePolicy, loneSurrogatePolicy);
     }
 
@@ -143,11 +156,14 @@ public final class ParseOptions {
      * keeps entries as-is).
      *
      * @param duplicatePolicy the policy (non-null)
-     * @return new options with this policy
+     * @return options with this policy ({@code this} if unchanged)
      * @throws NullPointerException if {@code duplicatePolicy} is null
      */
     public ParseOptions withDuplicatePolicy(DuplicatePolicy duplicatePolicy) {
         Objects.requireNonNull(duplicatePolicy, "duplicatePolicy");
+        if (duplicatePolicy == this.duplicatePolicy) {
+            return this;
+        }
         return new ParseOptions(maxDepth, bomPolicy, nulPolicy, duplicatePolicy, loneSurrogatePolicy);
     }
 
@@ -183,6 +199,9 @@ public final class ParseOptions {
      */
     public ParseOptions withLoneSurrogatePolicy(LoneSurrogatePolicy loneSurrogatePolicy) {
         Objects.requireNonNull(loneSurrogatePolicy, "loneSurrogatePolicy");
+        if (loneSurrogatePolicy == this.loneSurrogatePolicy) {
+            return this;
+        }
         return new ParseOptions(maxDepth, bomPolicy, nulPolicy, duplicatePolicy,
                 loneSurrogatePolicy);
     }
