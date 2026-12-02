@@ -24,11 +24,10 @@ import org.jboss.logging.Logger;
 
 import io.hyperfoil.tools.jjq.jakarta.JqBadRequestException;
 import io.hyperfoil.tools.jjq.jakarta.JqBadRequestExceptionMapper;
-import io.hyperfoil.tools.jjq.jakarta.JqMappedMessageBodyReader;
-import io.hyperfoil.tools.jjq.jakarta.JqMappedMessageBodyWriter;
 import io.hyperfoil.tools.jjq.jakarta.JqValueMessageBodyReader;
 import io.hyperfoil.tools.jjq.jakarta.JqValueMessageBodyWriter;
 import io.hyperfoil.tools.jjq.jakarta.JqValueParamConverterProvider;
+import io.hyperfoil.tools.jjq.quarkus.runtime.JjqServerMessageBodyReader;
 import io.hyperfoil.tools.jjq.quarkus.runtime.JjqServerMessageBodyWriter;
 import io.hyperfoil.tools.jjq.mapper.BindingSchema;
 import io.hyperfoil.tools.jjq.mapper.DirectReadFallbackException;
@@ -168,13 +167,11 @@ public class JjqProcessor {
             "quarkus-rest-jsonb", "quarkus-resteasy-jsonb");
 
     private static final String[] BODY_PROVIDER_CLASSES = {
-            JqMappedMessageBodyReader.class.getName(),
-            // JqMappedMessageBodyWriter is deliberately NOT a bean: its
-            // @Provider annotation would make Quarkus bean scanning
-            // register it as a serialiser alongside JjqServerMessageBodyWriter
-            // (which then loses selection). It stays a plain class serving
-            // non-Quarkus runtimes; the Quarkus writer shares its logic
-            // through static handlesType/serializeBody.
+            // Portable JqMappedMessageBodyReader / JqMappedMessageBodyWriter
+            // are deliberately NOT CDI beans in Quarkus: their @Provider
+            // annotations would make Quarkus bean scanning register them as
+            // competing serialisers alongside the Quarkus server SPI versions.
+            JjqServerMessageBodyReader.class.getName(),
             JjqServerMessageBodyWriter.class.getName(),
             JqValueMessageBodyReader.class.getName(),
             JqValueMessageBodyWriter.class.getName(),
@@ -2463,22 +2460,25 @@ public class JjqProcessor {
                 .setDefaultScope(SINGLETON)
                 .setUnremovable()
                 .build());
+        // Priority ordering in Quarkus REST mirrors Jakarta REST filters:
+        // ResourceReaderComparator sorts ASCENDING (lower wins), whereas
+        // ResourceWriterComparator sorts DESCENDING (higher wins). Placing
+        // jjq ahead of Priorities.USER (5000) lets @JqMapped types win over
+        // catch-all builtin JSON engines (JSON-B/Jackson) while keeping
+        // builtin=true so explicit user @Providers still take precedence.
         additionalReaders.produce(new MessageBodyReaderBuildItem.Builder(
-                JqMappedMessageBodyReader.class.getName(), Object.class.getName())
+                JjqServerMessageBodyReader.class.getName(), Object.class.getName())
                 .setMediaTypeStrings(List.of(JSON))
                 .setBuiltin(true)
+                .setPriority(Priorities.USER - 100)
                 .setRuntimeType(RuntimeType.SERVER)
                 .build());
-        // The Quarkus REST server writer (issue #222) carries the response
-        // path: it copies once into a pooled direct Netty ByteBuf and ends
-        // directly on Vert.x (auto Content-Length, no VertxOutputStream).
-        // JqMappedMessageBodyWriter stays out of CDI so @Provider scanning
-        // cannot register a competing serialiser.
         additionalWriters.produce(new MessageBodyWriterBuildItem.Builder(
-                io.hyperfoil.tools.jjq.quarkus.runtime.JjqServerMessageBodyWriter.class.getName(),
+                JjqServerMessageBodyWriter.class.getName(),
                 Object.class.getName())
                 .setMediaTypeStrings(List.of(JSON))
                 .setBuiltin(true)
+                .setPriority(Priorities.USER + 100)
                 .setRuntimeType(RuntimeType.SERVER)
                 .build());
         additionalReaders.produce(new MessageBodyReaderBuildItem.Builder(

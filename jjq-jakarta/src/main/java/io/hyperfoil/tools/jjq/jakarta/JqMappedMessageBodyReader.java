@@ -87,36 +87,63 @@ public class JqMappedMessageBodyReader implements MessageBodyReader<Object> {
         this.mapper = mapper;
     }
 
+    /** Dispatch modes returned by {@link #dispatchMode(Class, Type)}. */
+    public static final int MODE_NONE = 0;
+    public static final int MODE_DIRECT = 1;
+    public static final int MODE_COLLECTION = 2;
+
     @Override
     public boolean isReadable(Class<?> type, Type genericType,
                                Annotation[] annotations, MediaType mediaType) {
-        return CollectionSupport.isDirectlyMappable(type)
-                || CollectionSupport.bindsThroughMapper(genericType);
+        return dispatchMode(type, genericType) != MODE_NONE;
     }
 
-    @Override
-    public Object readFrom(Class<Object> type, Type genericType,
-                            Annotation[] annotations, MediaType mediaType,
-                            MultivaluedMap<String, String> httpHeaders,
-                            InputStream entityStream) throws IOException, WebApplicationException {
-        // Buffered-first read: available() sizes the buffer for the common
-        // fully-buffered request body; the JDK readAllBytes would allocate
-        // its fixed 8 KB scratch plus a copy per request (#215).
-        byte[] bytes = IoSupport.readAll(entityStream);
+    /**
+     * Classify a request body type once so server-side readers can cache
+     * both readability and dispatch route together without repeating
+     * annotation walks on every request.
+     *
+     * @return {@link #MODE_DIRECT}, {@link #MODE_COLLECTION}, or {@link #MODE_NONE}
+     */
+    public static int dispatchMode(Class<?> type, Type genericType) {
+        if (CollectionSupport.isDirectlyMappable(type)) {
+            return MODE_DIRECT;
+        }
+        if (CollectionSupport.bindsThroughMapper(genericType)) {
+            return MODE_COLLECTION;
+        }
+        return MODE_NONE;
+    }
+
+    /**
+     * Drain an input stream into a right-sized byte array using the
+     * buffered-first strategy (see {@link IoSupport}).
+     */
+    public static byte[] readAllBytes(InputStream in) throws IOException {
+        return IoSupport.readAll(in);
+    }
+
+    /**
+     * Strictly decode request bytes into the target type using a previously
+     * computed {@link #dispatchMode(Class, Type)} verdict. Shared by the
+     * portable reader and Quarkus REST's {@code JjqServerMessageBodyReader}.
+     */
+    public static Object decodeBytes(JqMapper mapper, Class<?> type, Type genericType,
+                                     int mode, byte[] bytes) {
         try {
-            if (CollectionSupport.isDirectlyMappable(type)) {
+            if (mode == MODE_DIRECT) {
                 // Strict bytes-to-target dispatch: a registered direct
                 // reader decodes without a tree parse, otherwise this is
                 // exactly the strict parse-plus-map path below (empty and
                 // JSON-null bodies bind null, mirroring Jackson).
                 return mapper.fromJsonStrict(bytes, type);
             }
-            if (CollectionSupport.bindsThroughMapper(genericType)) {
-                // Homogeneous collections: List<E> targets with a
-                // registered direct list reader decode element-by-element
+            if (mode == MODE_COLLECTION) {
+                // Homogeneous collections: List<E>/E[] targets with a
+                // registered direct reader decode element-by-element
                 // without a tree; every other shape (and every fallback)
-                // is exactly the strict parse-plus-bind route inside,
-                // with the same empty/JSON-null semantics.
+                // runs the strict parse-plus-bind route inside, with the
+                // same empty/JSON-null semantics.
                 return mapper.fromJsonStrict(bytes, genericType);
             }
             if (bytes.length == 0) {
@@ -132,8 +159,6 @@ public class JqMappedMessageBodyReader implements MessageBodyReader<Object> {
                 return null;
             }
             try {
-                // Homogeneous collections and maps (accepted above) bind through
-                // the generic overload: per-element conversion with indexed paths.
                 return mapper.fromJqValue(value, genericType);
             } catch (JqMapperException e) {
                 throw JqBadRequestException.of("Cannot bind JSON request body", e);
@@ -143,5 +168,14 @@ public class JqMappedMessageBodyReader implements MessageBodyReader<Object> {
         } catch (JqMapperException e) {
             throw JqBadRequestException.of("Cannot bind JSON request body", e);
         }
+    }
+
+    @Override
+    public Object readFrom(Class<Object> type, Type genericType,
+                            Annotation[] annotations, MediaType mediaType,
+                            MultivaluedMap<String, String> httpHeaders,
+                            InputStream entityStream) throws IOException, WebApplicationException {
+        byte[] bytes = IoSupport.readAll(entityStream);
+        return decodeBytes(mapper, type, genericType, dispatchMode(type, genericType), bytes);
     }
 }

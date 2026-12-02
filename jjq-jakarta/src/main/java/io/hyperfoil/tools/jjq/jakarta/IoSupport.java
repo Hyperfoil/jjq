@@ -18,16 +18,17 @@ import java.util.Arrays;
 final class IoSupport {
     /** Trust available() up to this size; larger bodies grow from here. */
     private static final int MAX_TRUSTED_HINT = 1 << 20;
+    private static final byte[] EMPTY_BYTES = new byte[0];
 
     private IoSupport() {}
 
     /**
      * Read the whole stream into one array. Request bodies are typically
      * already buffered, so {@code available()} sizes the first buffer
-     * exactly: the common case allocates one right-sized array and never
-     * copies — when the buffer fills, a single-byte probe distinguishes
-     * end-of-stream (return the buffer directly) from a short hint (grow
-     * and continue).
+     * exactly (including small bodies under 64 bytes): the common case
+     * allocates one right-sized array and never copies — when the buffer
+     * fills, a single-byte probe distinguishes end-of-stream (return the
+     * buffer directly) from a short hint (grow and continue).
      *
      * @param in the stream to drain (not closed)
      * @return the stream's contents, exact-length
@@ -35,7 +36,8 @@ final class IoSupport {
      */
     static byte[] readAll(InputStream in) throws IOException {
         int hint = in.available();
-        byte[] buf = new byte[Math.min(Math.max(hint, 64), MAX_TRUSTED_HINT)];
+        int initial = hint > 0 ? Math.min(hint, MAX_TRUSTED_HINT) : 64;
+        byte[] buf = new byte[initial];
         int n = 0;
         while (true) {
             if (n == buf.length) {
@@ -47,6 +49,7 @@ final class IoSupport {
             }
             int r = in.read(buf, n, buf.length - n);
             if (r < 0) {
+                if (n == 0) return EMPTY_BYTES;
                 return n == buf.length ? buf : Arrays.copyOf(buf, n);
             }
             n += r;
