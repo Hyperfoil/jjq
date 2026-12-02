@@ -24,11 +24,11 @@ import org.jboss.logging.Logger;
 
 import io.hyperfoil.tools.jjq.jakarta.JqBadRequestException;
 import io.hyperfoil.tools.jjq.jakarta.JqBadRequestExceptionMapper;
-import io.hyperfoil.tools.jjq.jakarta.JqValueMessageBodyReader;
-import io.hyperfoil.tools.jjq.jakarta.JqValueMessageBodyWriter;
 import io.hyperfoil.tools.jjq.jakarta.JqValueParamConverterProvider;
 import io.hyperfoil.tools.jjq.quarkus.runtime.JjqServerMessageBodyReader;
 import io.hyperfoil.tools.jjq.quarkus.runtime.JjqServerMessageBodyWriter;
+import io.hyperfoil.tools.jjq.quarkus.runtime.JjqValueServerMessageBodyReader;
+import io.hyperfoil.tools.jjq.quarkus.runtime.JjqValueServerMessageBodyWriter;
 import io.hyperfoil.tools.jjq.mapper.BindingSchema;
 import io.hyperfoil.tools.jjq.mapper.DirectReadFallbackException;
 import io.hyperfoil.tools.jjq.mapper.DirectReader;
@@ -167,14 +167,14 @@ public class JjqProcessor {
             "quarkus-rest-jsonb", "quarkus-resteasy-jsonb");
 
     private static final String[] BODY_PROVIDER_CLASSES = {
-            // Portable JqMappedMessageBodyReader / JqMappedMessageBodyWriter
-            // are deliberately NOT CDI beans in Quarkus: their @Provider
+            // Portable jjq-jakarta MessageBodyReader/Writer classes are
+            // deliberately NOT CDI beans in Quarkus: their @Provider
             // annotations would make Quarkus bean scanning register them as
             // competing serialisers alongside the Quarkus server SPI versions.
             JjqServerMessageBodyReader.class.getName(),
             JjqServerMessageBodyWriter.class.getName(),
-            JqValueMessageBodyReader.class.getName(),
-            JqValueMessageBodyWriter.class.getName(),
+            JjqValueServerMessageBodyReader.class.getName(),
+            JjqValueServerMessageBodyWriter.class.getName(),
             JqValueParamConverterProvider.class.getName(),
             JqBadRequestExceptionMapper.class.getName(),
     };
@@ -2482,15 +2482,17 @@ public class JjqProcessor {
                 .setRuntimeType(RuntimeType.SERVER)
                 .build());
         additionalReaders.produce(new MessageBodyReaderBuildItem.Builder(
-                JqValueMessageBodyReader.class.getName(), JqValue.class.getName())
+                JjqValueServerMessageBodyReader.class.getName(), JqValue.class.getName())
                 .setMediaTypeStrings(List.of(JSON))
                 .setBuiltin(true)
+                .setPriority(Priorities.USER - 100)
                 .setRuntimeType(RuntimeType.SERVER)
                 .build());
         additionalWriters.produce(new MessageBodyWriterBuildItem.Builder(
-                JqValueMessageBodyWriter.class.getName(), JqValue.class.getName())
+                JjqValueServerMessageBodyWriter.class.getName(), JqValue.class.getName())
                 .setMediaTypeStrings(List.of(JSON))
                 .setBuiltin(true)
+                .setPriority(Priorities.USER + 100)
                 .setRuntimeType(RuntimeType.SERVER)
                 .build());
         paramConverters.produce(new ParamConverterBuildItem(

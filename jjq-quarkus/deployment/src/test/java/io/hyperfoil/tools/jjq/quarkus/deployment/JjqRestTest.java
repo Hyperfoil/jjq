@@ -126,7 +126,20 @@ class JjqRestTest {
                 .when().post("/jvalue")
                 .then()
                 .statusCode(200)
+                .header("content-length", equalTo("11"))
                 .body("a", equalTo(java.util.List.of(1, 2)));
+    }
+
+    @Test
+    void mappedResponseUsesContentLengthNotChunked() {
+        given()
+                .contentType("application/json")
+                .body("{\"message\":\"hello\",\"count\":3}")
+                .when().post("/greeting")
+                .then()
+                .statusCode(200)
+                .header("content-length", equalTo("29"))
+                .header("transfer-encoding", org.hamcrest.Matchers.nullValue());
     }
 
     @Test
