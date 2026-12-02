@@ -330,11 +330,12 @@ public final class BytOutput {
         if (len <= CHAR_SCRATCH_SIZE) {
             char[] scratch = charScratch();
             s.getChars(0, len, scratch, 0);
-            // Fused clean-ASCII fast path: write the bytes while scanning
-            // and break to the segment scanner at the first character that
-            // needs it — control character, quote, backslash, or non-ASCII.
-            // Fully clean ASCII values — the dominant shape — encode in a
-            // single pass instead of scan-then-encode. The escape and
+            // Clean-ASCII fast path: scan the chars without storing, stop at
+            // the first character that needs the segment scanner — control
+            // character, quote, backslash, or non-ASCII — then copy the clean
+            // prefix in one bulk String.getBytes call. Fully clean ASCII
+            // values — the dominant shape — are one scan plus one copy, with
+            // no per-char byte store in the loop. The escape and
             // UTF-8 arms stay out of this loop: merging them into the scan
             // is what regressed escape-dense strings in the reverted #175
             // fusion, and the break hands off at the offending index so an
@@ -352,12 +353,20 @@ public final class BytOutput {
                 i = escapeCleanCharsVector(scratch, len, dst, p);
                 p += i;
             }
+            // Scan-only loop: no stores, so the loop carries only i.
+            // The clean prefix [start, i) is all < 0x80, so the String's
+            // own low-byte copy is exact for either coder (an arraycopy of
+            // the Latin-1 value array) and lands straight in the output.
+            final int start = i;
             for (; i < len; i++) {
                 char c = scratch[i];
                 if (c < 0x20 || c >= 0x80 || c == '"' || c == '\\') {
                     break;
                 }
-                dst[p++] = (byte) c;
+            }
+            if (i > start) {
+                copyAsciiPrefix(s, start, i, dst, p);
+                p += i - start;
             }
             pos = p;
             if (i == len) {
@@ -416,6 +425,15 @@ public final class BytOutput {
      * 16 chars (one 256-bit ShortVector) to cover medium REST strings.
      */
     private static final int ESCAPE_CHAR_MIN_LEN = 16;
+
+    /**
+     * Copies the low byte of {@code s[from, to)} into {@code dst} at {@code dstOff}.
+     * Callers guarantee every char in the range is below 0x80.
+     */
+    @SuppressWarnings("deprecation")
+    private static void copyAsciiPrefix(String s, int from, int to, byte[] dst, int dstOff) {
+        s.getBytes(from, to, dst, dstOff);
+    }
 
     /** Out-of-line wrapper keeping escapeJsonToBytes under C2's FreqInlineSize cutoff. */
     private static int escapeCleanCharsVector(char[] scratch, int len, byte[] dst, int dstOff) {
