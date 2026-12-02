@@ -357,7 +357,7 @@ public final class BytOutput {
             final int start = i;
             for (; i < len; i++) {
                 char c = scratch[i];
-                if (c < 0x20 || c >= 0x80 || c == '"' || c == '\\') {
+                if (NEEDS_ESCAPE[c] != 0) {
                     break;
                 }
             }
@@ -427,6 +427,14 @@ public final class BytOutput {
      * Copies the low byte of {@code s[from, to)} into {@code dst} at {@code dstOff}.
      * Callers guarantee every char in the range is below 0x80.
      */
+    /** 1 for every char the clean-ASCII scan must stop at: < 0x20, >= 0x80, '"', '\\'. */
+    private static final byte[] NEEDS_ESCAPE = new byte[65536];
+    static {
+        for (int c = 0; c < 65536; c++) {
+            if (c < 0x20 || c >= 0x80 || c == '"' || c == '\\') NEEDS_ESCAPE[c] = 1;
+        }
+    }
+
     @SuppressWarnings("deprecation")
     private static void copyAsciiPrefix(String s, int from, int to, byte[] dst, int dstOff) {
         s.getBytes(from, to, dst, dstOff);
