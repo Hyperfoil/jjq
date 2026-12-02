@@ -2087,10 +2087,26 @@ public class JjqProcessor {
             BuildProducer<JjqDirectReaderBuildItem> directReaders) {
         ClassLoader cl = Thread.currentThread().getContextClassLoader();
         List<String> mappingClassNames = new ArrayList<>();
+        java.util.Map<String, String> compileTimeDirectReaderMappings = new java.util.LinkedHashMap<>();
         for (JjqMappedTypeBuildItem type : mappedTypes) {
             try {
-                cl.loadClass(type.getMappingClassName());
+                Class<?> mappingCls = cl.loadClass(type.getMappingClassName());
                 mappingClassNames.add(type.getMappingClassName());
+                // If jjq-mapper-processor already emitted an inline DirectReader
+                // inside *_JqMapping, reuse it instead of generating duplicate
+                // *_DirectReader / *_ListDirectReader / *_ArrayDirectReader bytecode.
+                if (GeneratedMapping.class.isAssignableFrom(mappingCls)) {
+                    try {
+                        GeneratedMapping<?> gm = (GeneratedMapping<?>) mappingCls
+                                .getDeclaredConstructor().newInstance();
+                        if (gm.directReader() != null) {
+                            compileTimeDirectReaderMappings.put(
+                                    type.getClassName(), type.getMappingClassName());
+                        }
+                    } catch (ReflectiveOperationException | LinkageError ignored) {
+                        // Fall through to build-time DirectReader generation if eligible.
+                    }
+                }
             } catch (ClassNotFoundException e) {
                 // No generated mapping (processor did not run for this type):
                 // leave it to the runtime reflection fallback instead of
@@ -2142,19 +2158,27 @@ public class JjqProcessor {
                 .toList();
         java.util.Map<Class<?>, String> directListReaders = new java.util.LinkedHashMap<>();
         java.util.Map<Class<?>, String> directArrayReaders = new java.util.LinkedHashMap<>();
+        java.util.Set<String> reusedMappingDirectReaders = new java.util.LinkedHashSet<>();
+        java.util.Map<String, Class<?>> reusedMappingListReaders = new java.util.LinkedHashMap<>();
+        java.util.Map<String, Class<?>> reusedMappingArrayReaders = new java.util.LinkedHashMap<>();
         List<String> directReaderClassNames = generateDirectReaders(config.directReaders(),
                 combinedIndex.getIndex(), mappedTypes, bridges, config.failOnUnknownProperties(),
                 new GeneratedBeanGizmo2Adaptor(generatedBeans), directReaders,
-                directListReaders, directArrayReaders);
+                directListReaders, directArrayReaders,
+                compileTimeDirectReaderMappings, reusedMappingDirectReaders,
+                reusedMappingListReaders, reusedMappingArrayReaders);
         generateMapperProducer(new GeneratedBeanGizmo2Adaptor(generatedBeans),
                 mappingClassNames, config.failOnUnknownProperties(), bridgeClassNames, enumBindingClassNames,
                 directReaderClassNames, directListReaders, directArrayReaders,
+                reusedMappingDirectReaders, reusedMappingListReaders, reusedMappingArrayReaders,
                 polyFamilies, keyFamilies,
                 httpProblemPresent(curateOutcome.getApplicationModel().getDependencies()));
     }
 
     /**
-     * Generate one direct reader per eligible request body type (issue #173).
+     * Generate one direct reader per eligible request body type (issue #173),
+     * skipping duplicate bytecode generation when the compile-time
+     * {@code _JqMapping} already exposes an inline {@code directReader()}.
      * Schemas compile against a probe mapper with the application's bridges
      * and strictness, so generation sees exactly the runtime binding rules.
      * Ineligible types and generation guardrails skip with a warning and
@@ -2169,7 +2193,11 @@ public class JjqProcessor {
             boolean failOnUnknown, ClassOutput output,
             BuildProducer<JjqDirectReaderBuildItem> produced,
             java.util.Map<Class<?>, String> listReadersOut,
-            java.util.Map<Class<?>, String> arrayReadersOut) {
+            java.util.Map<Class<?>, String> arrayReadersOut,
+            java.util.Map<String, String> compileTimeDirectReaderMappings,
+            java.util.Set<String> reusedMappingDirectReadersOut,
+            java.util.Map<String, Class<?>> reusedMappingListReadersOut,
+            java.util.Map<String, Class<?>> reusedMappingArrayReadersOut) {
         List<String> readers = new ArrayList<>();
         if (!directReadersEnabled) return readers;
         Set<String> mapped = new LinkedHashSet<>();
@@ -2210,6 +2238,20 @@ public class JjqProcessor {
                 continue;
             }
             if (!schema.eligibleForDirectReader()) continue;
+            // Reuse the compile-time DirectReader already emitted inside
+            // *_JqMapping instead of emitting duplicate bytecode classes.
+            String compileTimeMapping = compileTimeDirectReaderMappings.get(className);
+            if (compileTimeMapping != null) {
+                reusedMappingDirectReadersOut.add(compileTimeMapping);
+                produced.produce(new JjqDirectReaderBuildItem(className, compileTimeMapping));
+                if (listRequests.contains(className)) {
+                    reusedMappingListReadersOut.put(compileTimeMapping, type);
+                }
+                if (arrayRequests.contains(className)) {
+                    reusedMappingArrayReadersOut.put(compileTimeMapping, type);
+                }
+                continue;
+            }
             // Nested helper readers first: an eligible schema's RECORD
             // fields are recursively eligible, and every helper's reader
             // class must exist before a parent reader can instantiate it.
@@ -2312,6 +2354,21 @@ public class JjqProcessor {
             java.util.Map<Class<?>, String> directArrayReaders,
             java.util.Map<Class<?>, PolyConfig> polyFamilies, java.util.Map<Class<?>, KeyPolyConfig> keyFamilies,
             boolean alwaysProblemDetails) {
+        generateMapperProducer(output, mappingClassNames, failOnUnknownProperties, bridgeClassNames,
+                enumBindingClassNames, directReaderClassNames, directListReaders, directArrayReaders,
+                java.util.Set.of(), java.util.Map.of(), java.util.Map.of(),
+                polyFamilies, keyFamilies, alwaysProblemDetails);
+    }
+
+    static void generateMapperProducer(ClassOutput output, List<String> mappingClassNames,
+            boolean failOnUnknownProperties, List<String> bridgeClassNames, List<String> enumBindingClassNames,
+            List<String> directReaderClassNames, java.util.Map<Class<?>, String> directListReaders,
+            java.util.Map<Class<?>, String> directArrayReaders,
+            java.util.Set<String> reusedMappingDirectReaders,
+            java.util.Map<String, Class<?>> reusedMappingListReaders,
+            java.util.Map<String, Class<?>> reusedMappingArrayReaders,
+            java.util.Map<Class<?>, PolyConfig> polyFamilies, java.util.Map<Class<?>, KeyPolyConfig> keyFamilies,
+            boolean alwaysProblemDetails) {
         Gizmo gizmo = Gizmo.create(output).withDebugInfo(false).withParameters(false);
         gizmo.class_(PRODUCER_CLASS, cc -> {
             cc.defaultConstructor();
@@ -2334,11 +2391,51 @@ public class JjqProcessor {
                                         JqMapper.Builder.class, AnnotationBridge.class),
                                 builder, bc.new_(java.lang.constant.ClassDesc.of(bridge))));
                     }
+                    int reusedIdx = 0;
                     for (String mapping : mappingClassNames) {
+                        boolean reuseDr = reusedMappingDirectReaders.contains(mapping);
+                        Class<?> listElem = reusedMappingListReaders.get(mapping);
+                        Class<?> arrayElem = reusedMappingArrayReaders.get(mapping);
+                        if (!reuseDr && listElem == null && arrayElem == null) {
+                            bc.set(builder, bc.invokeVirtual(
+                                    MethodDesc.of(JqMapper.Builder.class, "register",
+                                            JqMapper.Builder.class, GeneratedMapping.class),
+                                    builder, bc.new_(java.lang.constant.ClassDesc.of(mapping))));
+                            continue;
+                        }
+                        int idx = reusedIdx++;
+                        LocalVar mappingVar = bc.localVar("m" + idx,
+                                bc.new_(java.lang.constant.ClassDesc.of(mapping)));
                         bc.set(builder, bc.invokeVirtual(
                                 MethodDesc.of(JqMapper.Builder.class, "register",
                                         JqMapper.Builder.class, GeneratedMapping.class),
-                                builder, bc.new_(java.lang.constant.ClassDesc.of(mapping))));
+                                builder, mappingVar));
+                        LocalVar drVar = bc.localVar("dr" + idx, bc.invokeVirtual(
+                                MethodDesc.of(GeneratedMapping.class, "directReader", DirectReader.class),
+                                mappingVar));
+                        if (reuseDr) {
+                            bc.set(builder, bc.invokeVirtual(
+                                    MethodDesc.of(JqMapper.Builder.class, "registerDirectReader",
+                                            JqMapper.Builder.class, DirectReader.class),
+                                    builder, drVar));
+                        }
+                        if (listElem != null) {
+                            bc.set(builder, bc.invokeVirtual(
+                                    MethodDesc.of(JqMapper.Builder.class, "registerDirectListReader",
+                                            JqMapper.Builder.class, Class.class, DirectReader.class),
+                                    builder, Const.of(listElem),
+                                    bc.invokeStatic(MethodDesc.of(DirectReader.class, "listOf",
+                                            DirectReader.class, DirectReader.class), drVar)));
+                        }
+                        if (arrayElem != null) {
+                            bc.set(builder, bc.invokeVirtual(
+                                    MethodDesc.of(JqMapper.Builder.class, "registerDirectArrayReader",
+                                            JqMapper.Builder.class, Class.class, DirectReader.class),
+                                    builder, Const.of(arrayElem),
+                                    bc.invokeStatic(MethodDesc.of(DirectReader.class, "arrayOf",
+                                            DirectReader.class, Class.class, DirectReader.class),
+                                            Const.of(arrayElem), drVar)));
+                        }
                     }
                     for (String binding : enumBindingClassNames) {
                         bc.set(builder, bc.invokeVirtual(

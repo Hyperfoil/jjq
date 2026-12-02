@@ -81,6 +81,28 @@ class JjqProducerGenerationTest {
     }
 
     @Test
+    void generatedProducerReusesCompileTimeDirectReaders() {
+        Map<String, byte[]> classes = new LinkedHashMap<>();
+        JjqProcessor.generateMapperProducer((name, data) -> classes.put(name, data),
+                List.of("com.example.Foo_JqMapping"), false,
+                List.of(), List.of(), List.of(), Map.of(), Map.of(),
+                java.util.Set.of("com.example.Foo_JqMapping"),
+                Map.of("com.example.Foo_JqMapping", ShapeA.class),
+                Map.of("com.example.Foo_JqMapping", ShapeA.class),
+                Map.of(), Map.of(), false);
+
+        assertEquals(1, classes.size());
+        String pool = new String(classes.values().iterator().next(), StandardCharsets.ISO_8859_1);
+        assertTrue(pool.contains("directReader"));
+        assertTrue(pool.contains("listOf"));
+        assertTrue(pool.contains("arrayOf"));
+        assertTrue(pool.contains("registerDirectReader"));
+        assertTrue(pool.contains("registerDirectListReader"));
+        assertTrue(pool.contains("registerDirectArrayReader"));
+        assertFalse(pool.contains("_DirectReader"));
+    }
+
+    @Test
     void httpProblemDetectionMatchesExtensionCoordinates() {
         var rest = dependency("io.quarkus", "quarkus-rest");
         var problem = dependency("io.quarkiverse.httpproblem", "quarkus-http-problem");

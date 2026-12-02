@@ -146,4 +146,51 @@ public interface DirectReader<T> {
         E[] arr = (E[]) java.lang.reflect.Array.newInstance(componentType, list.size());
         return list.toArray(arr);
     }
+
+    /**
+     * Wrap an element {@link DirectReader} as a top-level {@code List<E>}
+     * direct reader backed by {@link #readList} — lets build-time wiring
+     * reuse a compile-time element reader without emitting an extra
+     * {@code _ListDirectReader} class.
+     */
+    static <E> DirectReader<java.util.List<E>> listOf(DirectReader<E> elementReader) {
+        java.util.Objects.requireNonNull(elementReader, "elementReader");
+        return new DirectReader<>() {
+            @SuppressWarnings("unchecked")
+            @Override
+            public Class<java.util.List<E>> type() {
+                return (Class<java.util.List<E>>) (Class<?>) java.util.List.class;
+            }
+
+            @Override
+            public java.util.List<E> read(byte[] json, JqMapper mapper) {
+                return readList(json, elementReader, mapper);
+            }
+        };
+    }
+
+    /**
+     * Wrap an element {@link DirectReader} as a top-level {@code E[]} array
+     * direct reader backed by {@link #readList} with a cached zero-length
+     * array template — lets build-time wiring reuse a compile-time element
+     * reader without emitting an extra {@code _ArrayDirectReader} class.
+     */
+    @SuppressWarnings("unchecked")
+    static <E> DirectReader<E[]> arrayOf(Class<E> componentType, DirectReader<E> elementReader) {
+        java.util.Objects.requireNonNull(componentType, "componentType");
+        java.util.Objects.requireNonNull(elementReader, "elementReader");
+        E[] empty = (E[]) java.lang.reflect.Array.newInstance(componentType, 0);
+        Class<E[]> arrayClass = (Class<E[]>) empty.getClass();
+        return new DirectReader<>() {
+            @Override
+            public Class<E[]> type() {
+                return arrayClass;
+            }
+
+            @Override
+            public E[] read(byte[] json, JqMapper mapper) {
+                return readList(json, elementReader, mapper).toArray(empty);
+            }
+        };
+    }
 }

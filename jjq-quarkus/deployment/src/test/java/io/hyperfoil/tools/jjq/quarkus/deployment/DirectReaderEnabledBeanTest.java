@@ -47,6 +47,12 @@ class DirectReaderEnabledBeanTest {
         DirectReader<DirectEligible> reader = mapper.directReaderFor(DirectEligible.class);
         assertNotNull(reader);
         assertEquals(DirectEligible.class, reader.type());
+        // DirectEligible_JqMapping was produced by jjq-mapper-processor with an
+        // inline _DirectReader — JjqProcessor reuses it instead of emitting a
+        // duplicate DirectEligible_DirectReader class.
+        org.junit.jupiter.api.Assertions.assertTrue(
+                reader.getClass().getName().contains("_JqMapping$"),
+                "expected reused compile-time direct reader, got " + reader.getClass().getName());
     }
 
     @Test
