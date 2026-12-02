@@ -111,6 +111,12 @@ public class JqMapperBenchmark {
     private BenchmarkRecords.Drawing drawing;
     /** REST-list fixture (issue #220/#221): 100 heroes-shaped elements. */
     private List<BenchmarkRecords.GenHero> heroList;
+    /**
+     * The real rest-heroes payload: the 100 heroes seeded by
+     * quarkus-super-heroes (deploy/db-init/initialize-tables.sql), ~81 KB
+     * of JSON per response, powers averaging ~600 chars.
+     */
+    private List<BenchmarkRecords.GenHero> heroListReal;
     private String collectionsJson;
     private byte[] collectionsJsonBytes;
 
@@ -247,6 +253,7 @@ public class JqMapperBenchmark {
                     "https://example.com/hero-" + i + ".jpg",
                     "Power set " + i + " for benchmarking"));
         }
+        heroListReal = loadRestHeroes();
         drawing = new BenchmarkRecords.Drawing("sketch", List.of(
                 new BenchmarkRecords.Circle(1.5, "c"),
                 new BenchmarkRecords.Square(2.0, "s")));
@@ -582,6 +589,32 @@ public class JqMapperBenchmark {
         BytOutput out = JqValues.acquireByteBuffer();
         jqMapper.appendJsonArrayBytes(heroList, out);
         return JqValues.releaseByteBuffer(out);
+    }
+
+    /** The real rest-heroes GET /api/heroes payload (~81 KB) through the array fast path. */
+    @Benchmark
+    public byte[] ser_heroListReal_jjq_arrayFast() {
+        BytOutput out = JqValues.acquireByteBuffer();
+        jqMapper.appendJsonArrayBytes(heroListReal, out);
+        return JqValues.releaseByteBuffer(out);
+    }
+
+    /** Loads the 100 seeded rest-heroes rows (tab-separated, '#' comments). */
+    static List<BenchmarkRecords.GenHero> loadRestHeroes() throws IOException {
+        var in = JqMapperBenchmark.class.getResourceAsStream("/rest-heroes-100.tsv");
+        if (in == null) {
+            throw new IOException("rest-heroes-100.tsv not on the classpath");
+        }
+        var heroes = new java.util.ArrayList<BenchmarkRecords.GenHero>(100);
+        try (var r = new java.io.BufferedReader(new java.io.InputStreamReader(in, java.nio.charset.StandardCharsets.UTF_8))) {
+            for (String line; (line = r.readLine()) != null; ) {
+                if (line.startsWith("#")) continue;
+                String[] f = line.split("\t", -1);
+                heroes.add(new BenchmarkRecords.GenHero(Long.parseLong(f[0]), f[1], f[2],
+                        Integer.parseInt(f[3]), f[4], f[5]));
+            }
+        }
+        return heroes;
     }
 
     /** Generated: baked enum wire names (plain + @JqName, fields + elements). */
