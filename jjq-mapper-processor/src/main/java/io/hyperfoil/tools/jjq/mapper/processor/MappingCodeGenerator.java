@@ -198,40 +198,48 @@ final class MappingCodeGenerator {
         // toJqValue method (serialization iterates the ordered view;
         // binding above stays declaration-ordered for constructor alignment)
         sortSerView(components, JqMapperProcessor.ComponentInfo::jsonName, order);
-        // Fused separator-key constants for the no-inclusion serialization
-        // path: the first serialized field's key carries the opening brace,
-        // the rest the comma, so each field is one buffer call. Emitted only
-        // when the appenders take that path (no inclusion filter, no
-        // any-getter tree fallback) and at least one field serializes.
-        if (!anyInfo.hasGetter() && components.stream()
-                .noneMatch(c -> !c.ignored() && !"ALWAYS".equals(c.inclusion()))
-                && components.stream().anyMatch(c -> !c.ignored() && !c.skipSerialize())) {
-            boolean firstKey = true;
-            for (var comp : components) {
-                if (comp.ignored() || comp.skipSerialize()) continue;
-                char prefix = firstKey ? '{' : ',';
-                sb.append("    private static final String KEYF_").append(comp.name().toUpperCase())
-                  .append(" = jsonKeyPrefixed(\"").append(escapeJava(comp.jsonName()))
-                  .append("\", '").append(prefix).append("');\n");
-                sb.append("    private static final byte[] KEYFB_").append(comp.name().toUpperCase())
-                  .append(" = jsonKeyPrefixedBytes(\"").append(escapeJava(comp.jsonName()))
-                  .append("\", '").append(prefix).append("');\n");
-                firstKey = false;
-            }
-        }
-        // Comma-fused key constants for the inclusion path (issue #221):
-        // once an unconditional component makes the separator statically
-        // present, later components carry the comma in their key constant
-        // and skip the separator branch entirely. Same membership rule as
-        // the appenders (postSeparatorFields).
-        if (!anyInfo.hasGetter()) {
-            for (var comp : postSeparatorFields(components)) {
-                sb.append("    private static final String KEYC_").append(comp.name().toUpperCase())
-                  .append(" = jsonKeyPrefixed(\"").append(escapeJava(comp.jsonName()))
-                  .append("\", ',');\n");
-                sb.append("    private static final byte[] KEYCB_").append(comp.name().toUpperCase())
-                  .append(" = jsonKeyPrefixedBytes(\"").append(escapeJava(comp.jsonName()))
-                  .append("\", ',');\n");
+        boolean recordHasInclusion = components.stream()
+                .anyMatch(c -> !c.ignored() && !"ALWAYS".equals(c.inclusion()));
+        var firstSerComp = components.stream()
+                .filter(c -> !c.ignored() && !c.skipSerialize())
+                .findFirst().orElse(null);
+        // Fused separator-key constants:
+        // - No inclusion filter: field 1 carries '{', fields 2..N carry ','
+        //   (reused by appendJsonBody too — no duplicate KEYC_/KEYCB_).
+        // - With inclusion filter: when field 1 is unconditional it carries
+        //   '{' in KEYF_/KEYFB_; every field after the first unconditional one
+        //   carries ',' in KEYC_/KEYCB_ (issue #221).
+        if (!anyInfo.hasGetter() && firstSerComp != null) {
+            if (!recordHasInclusion) {
+                boolean firstKey = true;
+                for (var comp : components) {
+                    if (comp.ignored() || comp.skipSerialize()) continue;
+                    char prefix = firstKey ? '{' : ',';
+                    sb.append("    private static final String KEYF_").append(comp.name().toUpperCase())
+                      .append(" = jsonKeyPrefixed(\"").append(escapeJava(comp.jsonName()))
+                      .append("\", '").append(prefix).append("');\n");
+                    sb.append("    private static final byte[] KEYFB_").append(comp.name().toUpperCase())
+                      .append(" = jsonKeyPrefixedBytes(\"").append(escapeJava(comp.jsonName()))
+                      .append("\", '").append(prefix).append("');\n");
+                    firstKey = false;
+                }
+            } else {
+                if (isUnconditionalInclusion(firstSerComp.inclusion(), firstSerComp.name(), firstSerComp.typeName())) {
+                    sb.append("    private static final String KEYF_").append(firstSerComp.name().toUpperCase())
+                      .append(" = jsonKeyPrefixed(\"").append(escapeJava(firstSerComp.jsonName()))
+                      .append("\", '{');\n");
+                    sb.append("    private static final byte[] KEYFB_").append(firstSerComp.name().toUpperCase())
+                      .append(" = jsonKeyPrefixedBytes(\"").append(escapeJava(firstSerComp.jsonName()))
+                      .append("\", '{');\n");
+                }
+                for (var comp : postSeparatorFields(components)) {
+                    sb.append("    private static final String KEYC_").append(comp.name().toUpperCase())
+                      .append(" = jsonKeyPrefixed(\"").append(escapeJava(comp.jsonName()))
+                      .append("\", ',');\n");
+                    sb.append("    private static final byte[] KEYCB_").append(comp.name().toUpperCase())
+                      .append(" = jsonKeyPrefixedBytes(\"").append(escapeJava(comp.jsonName()))
+                      .append("\", ',');\n");
+                }
             }
         }
         generateToJqValue(sb, recordSimpleName, components, anyInfo, wires);
@@ -1410,10 +1418,15 @@ final class MappingCodeGenerator {
                                              java.util.function.Predicate<String> mappedTypeNames, EnumWires wires) {
         boolean hasInclusion = components.stream()
                 .anyMatch(c -> !c.ignored() && !"ALWAYS".equals(c.inclusion()));
-        // Fused keys apply when the constants exist (see generate): no
-        // inclusion filter and at least one serialized field.
-        boolean fuse = !hasInclusion && components.stream()
-                .anyMatch(c -> !c.ignored() && !c.skipSerialize());
+        var firstSer = components.stream()
+                .filter(c -> !c.ignored() && !c.skipSerialize())
+                .findFirst().orElse(null);
+        // Opening brace fuses into field 1 whenever field 1 is unconditional
+        // (all non-inclusion models with >=1 field, or inclusion models whose
+        // first serialized field is unconditional).
+        boolean fuseOpen = firstSer != null
+                && (!hasInclusion || isUnconditionalInclusion(
+                        firstSer.inclusion(), firstSer.name(), firstSer.typeName()));
 
         sb.append("    @Override\n");
         sb.append("    public void appendJson(").append(recordSimpleName)
@@ -1425,32 +1438,32 @@ final class MappingCodeGenerator {
             sb.append("    }\n\n");
             return;
         }
-        if (!fuse) sb.append("        _sb.append('{');\n");
+        if (!fuseOpen) sb.append("        _sb.append('{');\n");
 
         if (!hasInclusion) {
             // No inclusion filtering — all fields always present, known separator positions
             boolean first = true;
             for (var comp : components) {
                 if (comp.ignored() || comp.skipSerialize()) continue;
-                if (!first && !fuse) sb.append("        _sb.append(',');\n");
-                appendJsonField(sb, comp, fuse, mappedTypeNames, wires);
+                if (!first && !fuseOpen) sb.append("        _sb.append(',');\n");
+                appendJsonField(sb, comp, fuseOpen, mappedTypeNames, wires);
                 first = false;
             }
-        } else {
-            // Inclusion filtering — separator flag until an unconditional
-            // component makes it statically true; later components fuse the
-            // comma into their key constant and skip the branch (issue #221).
-            // The definitely transition lands on the same component as
-            // postSeparatorFields, so the KEYC_/KEYCB_ constants exist for
-            // exactly the components emitted from here on.
-            sb.append("        boolean _sep = false;\n");
+        } else if (firstSer != null) {
+            // Inclusion filtering — skip _sep entirely when field 1 is
+            // unconditional; otherwise omit the dead separator check on field 1
+            // and switch to comma-fused KEYC_ once an unconditional field runs.
+            if (!fuseOpen) sb.append("        boolean _sep = false;\n");
+            boolean first = true;
             boolean definitely = false;
             for (var comp : components) {
                 if (comp.ignored() || comp.skipSerialize()) continue;
                 String accessor = "instance." + comp.name() + "()";
                 if ("ALWAYS".equals(comp.inclusion())) {
-                    if (!definitely) {
-                        sb.append("        if (_sep) _sb.append(','); _sep = true;\n");
+                    if (first) {
+                        appendJsonField(sb, comp, true, mappedTypeNames, wires);
+                    } else if (!definitely) {
+                        sb.append("        if (_sep) _sb.append(',');\n");
                         appendJsonField(sb, comp, false, mappedTypeNames, wires);
                     } else {
                         sb.append("        _sb.append(KEYC_").append(comp.name().toUpperCase()).append(");\n");
@@ -1459,8 +1472,9 @@ final class MappingCodeGenerator {
                     definitely = true;
                 } else {
                     definitely |= appendJsonFieldWithInclusion(sb, comp, accessor,
-                            mappedTypeNames, wires, definitely);
+                            mappedTypeNames, wires, first, first && fuseOpen, definitely);
                 }
+                first = false;
             }
         }
 
@@ -1482,6 +1496,8 @@ final class MappingCodeGenerator {
     /**
      * Append a field with inclusion check.
      *
+     * @param first      whether this is the first serialized field (_sep is statically false)
+     * @param fuseOpen   whether to fuse '{' via {@code KEYF_} on an unconditional first field
      * @param definitely whether the separator is statically present when
      *        this field runs (an earlier unconditional component was
      *        emitted): the key then fuses the comma prefix and the
@@ -1492,19 +1508,25 @@ final class MappingCodeGenerator {
     private static boolean appendJsonFieldWithInclusion(StringBuilder sb,
                                                        JqMapperProcessor.ComponentInfo comp, String accessor,
                                                        java.util.function.Predicate<String> mappedTypeNames,
-                                                       EnumWires wires, boolean definitely) {
+                                                       EnumWires wires, boolean first, boolean fuseOpen,
+                                                       boolean definitely) {
         String local = "_f_" + comp.name();
         sb.append("        var ").append(local).append(" = ").append(accessor).append(";\n");
         String condition = inclusionCondition(comp.inclusion(), local, comp.typeName());
         if ("true".equals(condition)) {
-            if (!definitely) sb.append("        if (_sep) _sb.append(','); _sep = true;\n");
-            sb.append("        _sb.append(").append(definitely ? "KEYC_" : "KEY_")
+            if (!first && !definitely) sb.append("        if (_sep) _sb.append(',');\n");
+            String keyPrefix = fuseOpen ? "KEYF_" : (definitely ? "KEYC_" : "KEY_");
+            sb.append("        _sb.append(").append(keyPrefix)
               .append(comp.name().toUpperCase()).append(");\n");
             appendJsonValue(sb, comp, local, mappedTypeNames, wires);
             return true;
         }
         sb.append("        if (").append(condition).append(") {\n");
-        if (!definitely) sb.append("            if (_sep) _sb.append(','); _sep = true;\n");
+        if (first) {
+            sb.append("            _sep = true;\n");
+        } else if (!definitely) {
+            sb.append("            if (_sep) _sb.append(','); _sep = true;\n");
+        }
         sb.append("            _sb.append(").append(definitely ? "KEYC_" : "KEY_")
           .append(comp.name().toUpperCase()).append(");\n");
         sb.append("    ");
@@ -1612,8 +1634,12 @@ final class MappingCodeGenerator {
                                                      java.util.function.Predicate<String> mappedTypeNames, EnumWires wires) {
         boolean hasInclusion = components.stream()
                 .anyMatch(c -> !c.ignored() && !"ALWAYS".equals(c.inclusion()));
-        boolean fuse = !hasInclusion && components.stream()
-                .anyMatch(c -> !c.ignored() && !c.skipSerialize());
+        var firstSer = components.stream()
+                .filter(c -> !c.ignored() && !c.skipSerialize())
+                .findFirst().orElse(null);
+        boolean fuseOpen = firstSer != null
+                && (!hasInclusion || isUnconditionalInclusion(
+                        firstSer.inclusion(), firstSer.name(), firstSer.typeName()));
 
         sb.append("    @Override\n");
         sb.append("    public void appendJsonBytes(").append(recordSimpleName)
@@ -1625,31 +1651,28 @@ final class MappingCodeGenerator {
             sb.append("    }\n\n");
             return;
         }
-        if (!fuse) sb.append("        _out.writeByte('{');\n");
+        if (!fuseOpen) sb.append("        _out.writeByte('{');\n");
 
         if (!hasInclusion) {
             boolean first = true;
             for (var comp : components) {
                 if (comp.ignored() || comp.skipSerialize()) continue;
-                if (!first && !fuse) sb.append("        _out.writeByte(',');\n");
-                appendJsonBytesField(sb, comp, fuse, mappedTypeNames, wires);
+                if (!first && !fuseOpen) sb.append("        _out.writeByte(',');\n");
+                appendJsonBytesField(sb, comp, fuseOpen, mappedTypeNames, wires);
                 first = false;
             }
-        } else {
-            // Inclusion filtering — separator flag until an unconditional
-            // component makes it statically true; later components fuse the
-            // comma into their key constant and skip the branch (issue #221).
-            // The definitely transition lands on the same component as
-            // postSeparatorFields, so the KEYC_/KEYCB_ constants exist for
-            // exactly the components emitted from here on.
-            sb.append("        boolean _sep = false;\n");
+        } else if (firstSer != null) {
+            if (!fuseOpen) sb.append("        boolean _sep = false;\n");
+            boolean first = true;
             boolean definitely = false;
             for (var comp : components) {
                 if (comp.ignored() || comp.skipSerialize()) continue;
                 String accessor = "instance." + comp.name() + "()";
                 if ("ALWAYS".equals(comp.inclusion())) {
-                    if (!definitely) {
-                        sb.append("        if (_sep) _out.writeByte(','); _sep = true;\n");
+                    if (first) {
+                        appendJsonBytesField(sb, comp, true, mappedTypeNames, wires);
+                    } else if (!definitely) {
+                        sb.append("        if (_sep) _out.writeByte(',');\n");
                         appendJsonBytesField(sb, comp, false, mappedTypeNames, wires);
                     } else {
                         sb.append("        _out.writeBytes(KEYCB_").append(comp.name().toUpperCase()).append(");\n");
@@ -1658,8 +1681,9 @@ final class MappingCodeGenerator {
                     definitely = true;
                 } else {
                     definitely |= appendJsonBytesFieldWithInclusion(sb, comp, accessor,
-                            mappedTypeNames, wires, definitely);
+                            mappedTypeNames, wires, first, first && fuseOpen, definitely);
                 }
+                first = false;
             }
         }
 
@@ -1679,6 +1703,8 @@ final class MappingCodeGenerator {
     /**
      * Append a field with inclusion check as bytes.
      *
+     * @param first      whether this is the first serialized field (_sep is statically false)
+     * @param fuseOpen   whether to fuse '{' via {@code KEYFB_} on an unconditional first field
      * @param definitely whether the separator is statically present when
      *        this field runs (an earlier unconditional component was
      *        emitted): the key then fuses the comma prefix and the
@@ -1689,19 +1715,25 @@ final class MappingCodeGenerator {
     private static boolean appendJsonBytesFieldWithInclusion(StringBuilder sb,
                                                             JqMapperProcessor.ComponentInfo comp, String accessor,
                                                             java.util.function.Predicate<String> mappedTypeNames,
-                                                            EnumWires wires, boolean definitely) {
+                                                            EnumWires wires, boolean first, boolean fuseOpen,
+                                                            boolean definitely) {
         String local = "_f_" + comp.name();
         sb.append("        var ").append(local).append(" = ").append(accessor).append(";\n");
         String condition = inclusionCondition(comp.inclusion(), local, comp.typeName());
         if ("true".equals(condition)) {
-            if (!definitely) sb.append("        if (_sep) _out.writeByte(','); _sep = true;\n");
-            sb.append("        _out.writeBytes(").append(definitely ? "KEYCB_" : "KEYB_")
+            if (!first && !definitely) sb.append("        if (_sep) _out.writeByte(',');\n");
+            String keyPrefix = fuseOpen ? "KEYFB_" : (definitely ? "KEYCB_" : "KEYB_");
+            sb.append("        _out.writeBytes(").append(keyPrefix)
               .append(comp.name().toUpperCase()).append(");\n");
             appendJsonBytesValue(sb, comp, local, mappedTypeNames, wires);
             return true;
         }
         sb.append("        if (").append(condition).append(") {\n");
-        if (!definitely) sb.append("            if (_sep) _out.writeByte(','); _sep = true;\n");
+        if (first) {
+            sb.append("            _sep = true;\n");
+        } else if (!definitely) {
+            sb.append("            if (_sep) _out.writeByte(','); _sep = true;\n");
+        }
         sb.append("            _out.writeBytes(").append(definitely ? "KEYCB_" : "KEYB_")
           .append(comp.name().toUpperCase()).append(");\n");
         sb.append("    ");
@@ -2506,40 +2538,48 @@ final class MappingCodeGenerator {
         // toJqValue: getter calls (serialization iterates the ordered view;
         // binding above stays declaration-ordered for constructor alignment)
         sortSerView(properties, JqMapperProcessor.PropertyInfo::jsonName, order);
-        // Fused separator-key constants for the no-inclusion serialization
-        // path (see the record generator); the POJO filter also drops
-        // properties with no readable accessor, matching the appenders.
-        if (!anyInfo.hasGetter() && properties.stream()
-                .noneMatch(p -> !p.ignored() && !"ALWAYS".equals(p.inclusion()))
-                && properties.stream()
-                        .anyMatch(p -> !p.ignored() && !p.skipSerialize()
-                                && resolvePojoReadExpr(p) != null)) {
-            boolean firstKey = true;
-            for (var prop : properties) {
-                if (prop.ignored() || prop.skipSerialize() || resolvePojoReadExpr(prop) == null) continue;
-                char prefix = firstKey ? '{' : ',';
-                sb.append("    private static final String KEYF_").append(prop.name().toUpperCase())
-                  .append(" = jsonKeyPrefixed(\"").append(escapeJava(prop.jsonName()))
-                  .append("\", '").append(prefix).append("');\n");
-                sb.append("    private static final byte[] KEYFB_").append(prop.name().toUpperCase())
-                  .append(" = jsonKeyPrefixedBytes(\"").append(escapeJava(prop.jsonName()))
-                  .append("\", '").append(prefix).append("');\n");
-                firstKey = false;
-            }
-        }
-        // Comma-fused key constants for the inclusion path (issue #221):
-        // once an unconditional property makes the separator statically
-        // present, later properties carry the comma in their key constant
-        // and skip the separator branch entirely. Same membership rule as
-        // the appenders (postSeparatorFieldsForPojo).
-        if (!anyInfo.hasGetter()) {
-            for (var prop : postSeparatorFieldsForPojo(properties)) {
-                sb.append("    private static final String KEYC_").append(prop.name().toUpperCase())
-                  .append(" = jsonKeyPrefixed(\"").append(escapeJava(prop.jsonName()))
-                  .append("\", ',');\n");
-                sb.append("    private static final byte[] KEYCB_").append(prop.name().toUpperCase())
-                  .append(" = jsonKeyPrefixedBytes(\"").append(escapeJava(prop.jsonName()))
-                  .append("\", ',');\n");
+        boolean pojoHasInclusion = properties.stream()
+                .anyMatch(p -> !p.ignored() && !"ALWAYS".equals(p.inclusion()));
+        var firstSerProp = properties.stream()
+                .filter(p -> !p.ignored() && !p.skipSerialize() && resolvePojoReadExpr(p) != null)
+                .findFirst().orElse(null);
+        // Fused separator-key constants (mirrors the record generator):
+        // - No inclusion filter: field 1 carries '{', fields 2..N carry ','
+        //   (reused by appendJsonBody too — no duplicate KEYC_/KEYCB_).
+        // - With inclusion filter: when field 1 is unconditional it carries
+        //   '{' in KEYF_/KEYFB_; every field after the first unconditional one
+        //   carries ',' in KEYC_/KEYCB_ (issue #221).
+        if (!anyInfo.hasGetter() && firstSerProp != null) {
+            if (!pojoHasInclusion) {
+                boolean firstKey = true;
+                for (var prop : properties) {
+                    if (prop.ignored() || prop.skipSerialize() || resolvePojoReadExpr(prop) == null) continue;
+                    char prefix = firstKey ? '{' : ',';
+                    sb.append("    private static final String KEYF_").append(prop.name().toUpperCase())
+                      .append(" = jsonKeyPrefixed(\"").append(escapeJava(prop.jsonName()))
+                      .append("\", '").append(prefix).append("');\n");
+                    sb.append("    private static final byte[] KEYFB_").append(prop.name().toUpperCase())
+                      .append(" = jsonKeyPrefixedBytes(\"").append(escapeJava(prop.jsonName()))
+                      .append("\", '").append(prefix).append("');\n");
+                    firstKey = false;
+                }
+            } else {
+                if (isUnconditionalInclusion(firstSerProp.inclusion(), firstSerProp.name(), firstSerProp.typeName())) {
+                    sb.append("    private static final String KEYF_").append(firstSerProp.name().toUpperCase())
+                      .append(" = jsonKeyPrefixed(\"").append(escapeJava(firstSerProp.jsonName()))
+                      .append("\", '{');\n");
+                    sb.append("    private static final byte[] KEYFB_").append(firstSerProp.name().toUpperCase())
+                      .append(" = jsonKeyPrefixedBytes(\"").append(escapeJava(firstSerProp.jsonName()))
+                      .append("\", '{');\n");
+                }
+                for (var prop : postSeparatorFieldsForPojo(properties)) {
+                    sb.append("    private static final String KEYC_").append(prop.name().toUpperCase())
+                      .append(" = jsonKeyPrefixed(\"").append(escapeJava(prop.jsonName()))
+                      .append("\", ',');\n");
+                    sb.append("    private static final byte[] KEYCB_").append(prop.name().toUpperCase())
+                      .append(" = jsonKeyPrefixedBytes(\"").append(escapeJava(prop.jsonName()))
+                      .append("\", ',');\n");
+                }
             }
         }
         int activeCount = (int) properties.stream().filter(p -> !p.ignored()).count();
@@ -2646,8 +2686,12 @@ final class MappingCodeGenerator {
                                                     java.util.function.Predicate<String> mappedTypeNames, EnumWires wires) {
         boolean hasInclusion = properties.stream()
                 .anyMatch(p -> !p.ignored() && !"ALWAYS".equals(p.inclusion()));
-        boolean fuse = !hasInclusion && properties.stream()
-                .anyMatch(p -> !p.ignored() && !p.skipSerialize() && resolvePojoReadExpr(p) != null);
+        var firstSer = properties.stream()
+                .filter(p -> !p.ignored() && !p.skipSerialize() && resolvePojoReadExpr(p) != null)
+                .findFirst().orElse(null);
+        boolean fuseOpen = firstSer != null
+                && (!hasInclusion || isUnconditionalInclusion(
+                        firstSer.inclusion(), firstSer.name(), firstSer.typeName()));
 
         sb.append("    @Override\n");
         sb.append("    public void appendJson(").append(classSimpleName)
@@ -2659,7 +2703,7 @@ final class MappingCodeGenerator {
             sb.append("    }\n\n");
             return;
         }
-        if (!fuse) sb.append("        _sb.append('{');\n");
+        if (!fuseOpen) sb.append("        _sb.append('{');\n");
 
         if (!hasInclusion) {
             boolean first = true;
@@ -2667,39 +2711,36 @@ final class MappingCodeGenerator {
                 if (prop.ignored() || prop.skipSerialize()) continue;
                 String readExpr = resolvePojoReadExpr(prop);
                 if (readExpr == null) continue;
-                if (!first && !fuse) sb.append("        _sb.append(',');\n");
-                sb.append("        _sb.append(").append(fuse ? "KEYF_" : "KEY_")
+                if (!first && !fuseOpen) sb.append("        _sb.append(',');\n");
+                sb.append("        _sb.append(").append(fuseOpen ? "KEYF_" : "KEY_")
                   .append(prop.name().toUpperCase()).append(");\n");
                 appendJsonValueForPojo(sb, prop, readExpr, mappedTypeNames, wires);
                 first = false;
             }
-        } else {
-            // Inclusion filtering — separator flag until an unconditional
-            // property makes it statically true; later properties fuse the
-            // comma into their key constant and skip the branch (issue #221).
-            // The definitely transition lands on the same property as
-            // postSeparatorFieldsForPojo, so the KEYC_ constants exist for
-            // exactly the properties emitted from here on.
-            sb.append("        boolean _sep = false;\n");
+        } else if (firstSer != null) {
+            if (!fuseOpen) sb.append("        boolean _sep = false;\n");
+            boolean first = true;
             boolean definitely = false;
             for (var prop : properties) {
                 if (prop.ignored() || prop.skipSerialize()) continue;
                 String readExpr = resolvePojoReadExpr(prop);
                 if (readExpr == null) continue;
                 if ("ALWAYS".equals(prop.inclusion())) {
-                    if (!definitely) {
-                        sb.append("        if (_sep) _sb.append(','); _sep = true;\n");
+                    if (first) {
+                        sb.append("        _sb.append(KEYF_").append(prop.name().toUpperCase()).append(");\n");
+                    } else if (!definitely) {
+                        sb.append("        if (_sep) _sb.append(',');\n");
                         sb.append("        _sb.append(KEY_").append(prop.name().toUpperCase()).append(");\n");
-                        appendJsonValueForPojo(sb, prop, readExpr, mappedTypeNames, wires);
                     } else {
                         sb.append("        _sb.append(KEYC_").append(prop.name().toUpperCase()).append(");\n");
-                        appendJsonValueForPojo(sb, prop, readExpr, mappedTypeNames, wires);
                     }
+                    appendJsonValueForPojo(sb, prop, readExpr, mappedTypeNames, wires);
                     definitely = true;
                 } else {
                     definitely |= appendJsonFieldWithInclusionForPojo(sb, prop, readExpr,
-                            mappedTypeNames, wires, definitely);
+                            mappedTypeNames, wires, first, first && fuseOpen, definitely);
                 }
+                first = false;
             }
         }
 
@@ -2716,8 +2757,12 @@ final class MappingCodeGenerator {
                                                          java.util.function.Predicate<String> mappedTypeNames, EnumWires wires) {
         boolean hasInclusion = properties.stream()
                 .anyMatch(p -> !p.ignored() && !"ALWAYS".equals(p.inclusion()));
-        boolean fuse = !hasInclusion && properties.stream()
-                .anyMatch(p -> !p.ignored() && !p.skipSerialize() && resolvePojoReadExpr(p) != null);
+        var firstSer = properties.stream()
+                .filter(p -> !p.ignored() && !p.skipSerialize() && resolvePojoReadExpr(p) != null)
+                .findFirst().orElse(null);
+        boolean fuseOpen = firstSer != null
+                && (!hasInclusion || isUnconditionalInclusion(
+                        firstSer.inclusion(), firstSer.name(), firstSer.typeName()));
 
         sb.append("    @Override\n");
         sb.append("    public void appendJsonBytes(").append(classSimpleName)
@@ -2729,7 +2774,7 @@ final class MappingCodeGenerator {
             sb.append("    }\n\n");
             return;
         }
-        if (!fuse) sb.append("        _out.writeByte('{');\n");
+        if (!fuseOpen) sb.append("        _out.writeByte('{');\n");
 
         if (!hasInclusion) {
             boolean first = true;
@@ -2737,39 +2782,36 @@ final class MappingCodeGenerator {
                 if (prop.ignored() || prop.skipSerialize()) continue;
                 String readExpr = resolvePojoReadExpr(prop);
                 if (readExpr == null) continue;
-                if (!first && !fuse) sb.append("        _out.writeByte(',');\n");
-                sb.append("        _out.writeBytes(").append(fuse ? "KEYFB_" : "KEYB_")
+                if (!first && !fuseOpen) sb.append("        _out.writeByte(',');\n");
+                sb.append("        _out.writeBytes(").append(fuseOpen ? "KEYFB_" : "KEYB_")
                   .append(prop.name().toUpperCase()).append(");\n");
                 appendJsonBytesValueForPojo(sb, prop, readExpr, mappedTypeNames, wires);
                 first = false;
             }
-        } else {
-            // Inclusion filtering — separator flag until an unconditional
-            // property makes it statically true; later properties fuse the
-            // comma into their key constant and skip the branch (issue #221).
-            // The definitely transition lands on the same property as
-            // postSeparatorFieldsForPojo, so the KEYCB_ constants exist for
-            // exactly the properties emitted from here on.
-            sb.append("        boolean _sep = false;\n");
+        } else if (firstSer != null) {
+            if (!fuseOpen) sb.append("        boolean _sep = false;\n");
+            boolean first = true;
             boolean definitely = false;
             for (var prop : properties) {
                 if (prop.ignored() || prop.skipSerialize()) continue;
                 String readExpr = resolvePojoReadExpr(prop);
                 if (readExpr == null) continue;
                 if ("ALWAYS".equals(prop.inclusion())) {
-                    if (!definitely) {
-                        sb.append("        if (_sep) _out.writeByte(','); _sep = true;\n");
+                    if (first) {
+                        sb.append("        _out.writeBytes(KEYFB_").append(prop.name().toUpperCase()).append(");\n");
+                    } else if (!definitely) {
+                        sb.append("        if (_sep) _out.writeByte(',');\n");
                         sb.append("        _out.writeBytes(KEYB_").append(prop.name().toUpperCase()).append(");\n");
-                        appendJsonBytesValueForPojo(sb, prop, readExpr, mappedTypeNames, wires);
                     } else {
                         sb.append("        _out.writeBytes(KEYCB_").append(prop.name().toUpperCase()).append(");\n");
-                        appendJsonBytesValueForPojo(sb, prop, readExpr, mappedTypeNames, wires);
                     }
+                    appendJsonBytesValueForPojo(sb, prop, readExpr, mappedTypeNames, wires);
                     definitely = true;
                 } else {
                     definitely |= appendJsonBytesFieldWithInclusionForPojo(sb, prop, readExpr,
-                            mappedTypeNames, wires, definitely);
+                            mappedTypeNames, wires, first, first && fuseOpen, definitely);
                 }
+                first = false;
             }
         }
 
@@ -2862,10 +2904,11 @@ final class MappingCodeGenerator {
         }
     }
 
-    /** Append a POJO field with inclusion check as bytes. */
     /**
      * Append a POJO field with inclusion check as bytes.
      *
+     * @param first      whether this is the first serialized property (_sep is statically false)
+     * @param fuseOpen   whether to fuse '{' via {@code KEYFB_} on an unconditional first property
      * @param definitely whether the separator is statically present when
      *        this field runs (an earlier unconditional property was
      *        emitted): the key then fuses the comma prefix and the
@@ -2876,19 +2919,25 @@ final class MappingCodeGenerator {
     private static boolean appendJsonBytesFieldWithInclusionForPojo(StringBuilder sb,
                                                                   JqMapperProcessor.PropertyInfo prop, String readExpr,
                                                                   java.util.function.Predicate<String> mappedTypeNames,
-                                                                  EnumWires wires, boolean definitely) {
+                                                                  EnumWires wires, boolean first, boolean fuseOpen,
+                                                                  boolean definitely) {
         String local = "_f_" + prop.name();
         sb.append("        var ").append(local).append(" = ").append(readExpr).append(";\n");
         String condition = inclusionCondition(prop.inclusion(), local, prop.typeName());
         if ("true".equals(condition)) {
-            if (!definitely) sb.append("        if (_sep) _out.writeByte(','); _sep = true;\n");
-            sb.append("        _out.writeBytes(").append(definitely ? "KEYCB_" : "KEYB_")
+            if (!first && !definitely) sb.append("        if (_sep) _out.writeByte(',');\n");
+            String keyPrefix = fuseOpen ? "KEYFB_" : (definitely ? "KEYCB_" : "KEYB_");
+            sb.append("        _out.writeBytes(").append(keyPrefix)
               .append(prop.name().toUpperCase()).append(");\n");
             appendJsonBytesValueForPojo(sb, prop, local, mappedTypeNames, wires);
             return true;
         }
         sb.append("        if (").append(condition).append(") {\n");
-        if (!definitely) sb.append("            if (_sep) _out.writeByte(','); _sep = true;\n");
+        if (first) {
+            sb.append("            _sep = true;\n");
+        } else if (!definitely) {
+            sb.append("            if (_sep) _out.writeByte(','); _sep = true;\n");
+        }
         sb.append("            _out.writeBytes(").append(definitely ? "KEYCB_" : "KEYB_")
           .append(prop.name().toUpperCase()).append(");\n");
         sb.append("    ");
@@ -2982,10 +3031,11 @@ final class MappingCodeGenerator {
         }
     }
 
-    /** Append a POJO field with inclusion check in appendJson. */
     /**
      * Append a POJO field with inclusion check.
      *
+     * @param first      whether this is the first serialized property (_sep is statically false)
+     * @param fuseOpen   whether to fuse '{' via {@code KEYF_} on an unconditional first property
      * @param definitely whether the separator is statically present when
      *        this field runs (an earlier unconditional property was
      *        emitted): the key then fuses the comma prefix and the
@@ -2996,19 +3046,25 @@ final class MappingCodeGenerator {
     private static boolean appendJsonFieldWithInclusionForPojo(StringBuilder sb,
                                                              JqMapperProcessor.PropertyInfo prop, String readExpr,
                                                              java.util.function.Predicate<String> mappedTypeNames,
-                                                             EnumWires wires, boolean definitely) {
+                                                             EnumWires wires, boolean first, boolean fuseOpen,
+                                                             boolean definitely) {
         String local = "_f_" + prop.name();
         sb.append("        var ").append(local).append(" = ").append(readExpr).append(";\n");
         String condition = inclusionCondition(prop.inclusion(), local, prop.typeName());
         if ("true".equals(condition)) {
-        if (!definitely) sb.append("        if (_sep) _sb.append(','); _sep = true;\n");
-        sb.append("        _sb.append(").append(definitely ? "KEYC_" : "KEY_")
-          .append(prop.name().toUpperCase()).append(");\n");
-        appendJsonValueForPojo(sb, prop, local, mappedTypeNames, wires);
-        return true;
+            if (!first && !definitely) sb.append("        if (_sep) _sb.append(',');\n");
+            String keyPrefix = fuseOpen ? "KEYF_" : (definitely ? "KEYC_" : "KEY_");
+            sb.append("        _sb.append(").append(keyPrefix)
+              .append(prop.name().toUpperCase()).append(");\n");
+            appendJsonValueForPojo(sb, prop, local, mappedTypeNames, wires);
+            return true;
         }
         sb.append("        if (").append(condition).append(") {\n");
-        if (!definitely) sb.append("            if (_sep) _sb.append(','); _sep = true;\n");
+        if (first) {
+            sb.append("            _sep = true;\n");
+        } else if (!definitely) {
+            sb.append("            if (_sep) _sb.append(','); _sep = true;\n");
+        }
         sb.append("            _sb.append(").append(definitely ? "KEYC_" : "KEY_")
           .append(prop.name().toUpperCase()).append(");\n");
         sb.append("    ");
@@ -3397,34 +3453,51 @@ final class MappingCodeGenerator {
             JqMapperProcessor.AnyInfo anyInfo,
             java.util.function.Predicate<String> mappedTypeNames, EnumWires wires) {
         if (anyInfo.hasGetter()) return;
+        boolean hasInclusion = components.stream()
+                .anyMatch(c -> !c.ignored() && !"ALWAYS".equals(c.inclusion()));
+        var firstSer = components.stream()
+                .filter(c -> !c.ignored() && !c.skipSerialize())
+                .findFirst().orElse(null);
+        boolean firstUnconditional = firstSer != null
+                && (!hasInclusion || isUnconditionalInclusion(
+                        firstSer.inclusion(), firstSer.name(), firstSer.typeName()));
+        String commaPrefix = hasInclusion ? "KEYC_" : "KEYF_";
+
         sb.append("    @Override\n");
         sb.append("    protected boolean supportsAppendJsonBody() { return true; }\n\n");
         sb.append("    @Override\n");
         sb.append("    protected boolean appendJsonBody(").append(recordSimpleName)
           .append(" instance, java.lang.StringBuilder _sb, JqMapper mapper) {\n");
-        sb.append("        boolean _sep = false;\n");
-        // Post-separator fusion (issue #221): _sep is set by the first
-        // unconditional component and only read by the return, so later
-        // components may fuse the comma exactly like the plain emitters.
+        if (firstSer == null) {
+            sb.append("        return false;\n");
+            sb.append("    }\n\n");
+            return;
+        }
+        if (!firstUnconditional) sb.append("        boolean _sep = false;\n");
+        boolean first = true;
         boolean definitely = false;
         for (var comp : components) {
             if (comp.ignored() || comp.skipSerialize()) continue;
             String accessor = "instance." + comp.name() + "()";
             if ("ALWAYS".equals(comp.inclusion())) {
-                if (!definitely) {
-                    sb.append("        if (_sep) _sb.append(','); _sep = true;\n");
+                if (first) {
+                    sb.append("        _sb.append(KEY_").append(comp.name().toUpperCase()).append(");\n");
+                } else if (!definitely) {
+                    sb.append("        if (_sep) _sb.append(',');\n");
                     sb.append("        _sb.append(KEY_").append(comp.name().toUpperCase()).append(");\n");
                 } else {
-                    sb.append("        _sb.append(KEYC_").append(comp.name().toUpperCase()).append(");\n");
+                    sb.append("        _sb.append(").append(commaPrefix)
+                      .append(comp.name().toUpperCase()).append(");\n");
                 }
                 appendJsonValue(sb, comp, accessor, mappedTypeNames, wires);
                 definitely = true;
             } else {
                 definitely |= appendJsonFieldWithInclusion(sb, comp, accessor,
-                        mappedTypeNames, wires, definitely);
+                        mappedTypeNames, wires, first, false, definitely);
             }
+            first = false;
         }
-        sb.append("        return _sep;\n");
+        sb.append("        return ").append(definitely ? "true" : "_sep").append(";\n");
         sb.append("    }\n\n");
     }
 
@@ -3434,30 +3507,49 @@ final class MappingCodeGenerator {
             JqMapperProcessor.AnyInfo anyInfo,
             java.util.function.Predicate<String> mappedTypeNames, EnumWires wires) {
         if (anyInfo.hasGetter()) return;
+        boolean hasInclusion = components.stream()
+                .anyMatch(c -> !c.ignored() && !"ALWAYS".equals(c.inclusion()));
+        var firstSer = components.stream()
+                .filter(c -> !c.ignored() && !c.skipSerialize())
+                .findFirst().orElse(null);
+        boolean firstUnconditional = firstSer != null
+                && (!hasInclusion || isUnconditionalInclusion(
+                        firstSer.inclusion(), firstSer.name(), firstSer.typeName()));
+        String commaPrefix = hasInclusion ? "KEYCB_" : "KEYFB_";
+
         sb.append("    @Override\n");
         sb.append("    protected boolean appendJsonBytesBody(").append(recordSimpleName)
           .append(" instance, io.hyperfoil.tools.jjq.value.BytOutput _out, JqMapper mapper) {\n");
-        sb.append("        boolean _sep = false;\n");
-        // Post-separator fusion (issue #221), as in the StringBuilder twin.
+        if (firstSer == null) {
+            sb.append("        return false;\n");
+            sb.append("    }\n\n");
+            return;
+        }
+        if (!firstUnconditional) sb.append("        boolean _sep = false;\n");
+        boolean first = true;
         boolean definitely = false;
         for (var comp : components) {
             if (comp.ignored() || comp.skipSerialize()) continue;
             String accessor = "instance." + comp.name() + "()";
             if ("ALWAYS".equals(comp.inclusion())) {
-                if (!definitely) {
-                    sb.append("        if (_sep) _out.writeByte(','); _sep = true;\n");
+                if (first) {
+                    sb.append("        _out.writeBytes(KEYB_").append(comp.name().toUpperCase()).append(");\n");
+                } else if (!definitely) {
+                    sb.append("        if (_sep) _out.writeByte(',');\n");
                     sb.append("        _out.writeBytes(KEYB_").append(comp.name().toUpperCase()).append(");\n");
                 } else {
-                    sb.append("        _out.writeBytes(KEYCB_").append(comp.name().toUpperCase()).append(");\n");
+                    sb.append("        _out.writeBytes(").append(commaPrefix)
+                      .append(comp.name().toUpperCase()).append(");\n");
                 }
                 appendJsonBytesValue(sb, comp, accessor, mappedTypeNames, wires);
                 definitely = true;
             } else {
                 definitely |= appendJsonBytesFieldWithInclusion(sb, comp, accessor,
-                        mappedTypeNames, wires, definitely);
+                        mappedTypeNames, wires, first, false, definitely);
             }
+            first = false;
         }
-        sb.append("        return _sep;\n");
+        sb.append("        return ").append(definitely ? "true" : "_sep").append(";\n");
         sb.append("    }\n\n");
     }
 
@@ -3467,34 +3559,52 @@ final class MappingCodeGenerator {
             JqMapperProcessor.AnyInfo anyInfo,
             java.util.function.Predicate<String> mappedTypeNames, EnumWires wires) {
         if (anyInfo.hasGetter()) return;
+        boolean hasInclusion = properties.stream()
+                .anyMatch(p -> !p.ignored() && !"ALWAYS".equals(p.inclusion()));
+        var firstSer = properties.stream()
+                .filter(p -> !p.ignored() && !p.skipSerialize() && resolvePojoReadExpr(p) != null)
+                .findFirst().orElse(null);
+        boolean firstUnconditional = firstSer != null
+                && (!hasInclusion || isUnconditionalInclusion(
+                        firstSer.inclusion(), firstSer.name(), firstSer.typeName()));
+        String commaPrefix = hasInclusion ? "KEYC_" : "KEYF_";
+
         sb.append("    @Override\n");
         sb.append("    protected boolean supportsAppendJsonBody() { return true; }\n\n");
         sb.append("    @Override\n");
         sb.append("    protected boolean appendJsonBody(").append(classSimpleName)
           .append(" instance, java.lang.StringBuilder _sb, JqMapper mapper) {\n");
-        sb.append("        boolean _sep = false;\n");
-        // Post-separator fusion (issue #221): _sep is set by the first
-        // unconditional property and only read by the return.
+        if (firstSer == null) {
+            sb.append("        return false;\n");
+            sb.append("    }\n\n");
+            return;
+        }
+        if (!firstUnconditional) sb.append("        boolean _sep = false;\n");
+        boolean first = true;
         boolean definitely = false;
         for (var prop : properties) {
             if (prop.ignored() || prop.skipSerialize()) continue;
             String readExpr = resolvePojoReadExpr(prop);
             if (readExpr == null) continue;
             if ("ALWAYS".equals(prop.inclusion())) {
-                if (!definitely) {
-                    sb.append("        if (_sep) _sb.append(','); _sep = true;\n");
+                if (first) {
+                    sb.append("        _sb.append(KEY_").append(prop.name().toUpperCase()).append(");\n");
+                } else if (!definitely) {
+                    sb.append("        if (_sep) _sb.append(',');\n");
                     sb.append("        _sb.append(KEY_").append(prop.name().toUpperCase()).append(");\n");
                 } else {
-                    sb.append("        _sb.append(KEYC_").append(prop.name().toUpperCase()).append(");\n");
+                    sb.append("        _sb.append(").append(commaPrefix)
+                      .append(prop.name().toUpperCase()).append(");\n");
                 }
                 appendJsonValueForPojo(sb, prop, readExpr, mappedTypeNames, wires);
                 definitely = true;
             } else {
                 definitely |= appendJsonFieldWithInclusionForPojo(sb, prop, readExpr,
-                        mappedTypeNames, wires, definitely);
+                        mappedTypeNames, wires, first, false, definitely);
             }
+            first = false;
         }
-        sb.append("        return _sep;\n");
+        sb.append("        return ").append(definitely ? "true" : "_sep").append(";\n");
         sb.append("    }\n\n");
     }
 
@@ -3504,31 +3614,50 @@ final class MappingCodeGenerator {
             JqMapperProcessor.AnyInfo anyInfo,
             java.util.function.Predicate<String> mappedTypeNames, EnumWires wires) {
         if (anyInfo.hasGetter()) return;
+        boolean hasInclusion = properties.stream()
+                .anyMatch(p -> !p.ignored() && !"ALWAYS".equals(p.inclusion()));
+        var firstSer = properties.stream()
+                .filter(p -> !p.ignored() && !p.skipSerialize() && resolvePojoReadExpr(p) != null)
+                .findFirst().orElse(null);
+        boolean firstUnconditional = firstSer != null
+                && (!hasInclusion || isUnconditionalInclusion(
+                        firstSer.inclusion(), firstSer.name(), firstSer.typeName()));
+        String commaPrefix = hasInclusion ? "KEYCB_" : "KEYFB_";
+
         sb.append("    @Override\n");
         sb.append("    protected boolean appendJsonBytesBody(").append(classSimpleName)
           .append(" instance, io.hyperfoil.tools.jjq.value.BytOutput _out, JqMapper mapper) {\n");
-        sb.append("        boolean _sep = false;\n");
-        // Post-separator fusion (issue #221), as in the StringBuilder twin.
+        if (firstSer == null) {
+            sb.append("        return false;\n");
+            sb.append("    }\n\n");
+            return;
+        }
+        if (!firstUnconditional) sb.append("        boolean _sep = false;\n");
+        boolean first = true;
         boolean definitely = false;
         for (var prop : properties) {
             if (prop.ignored() || prop.skipSerialize()) continue;
             String readExpr = resolvePojoReadExpr(prop);
             if (readExpr == null) continue;
             if ("ALWAYS".equals(prop.inclusion())) {
-                if (!definitely) {
-                    sb.append("        if (_sep) _out.writeByte(','); _sep = true;\n");
+                if (first) {
+                    sb.append("        _out.writeBytes(KEYB_").append(prop.name().toUpperCase()).append(");\n");
+                } else if (!definitely) {
+                    sb.append("        if (_sep) _out.writeByte(',');\n");
                     sb.append("        _out.writeBytes(KEYB_").append(prop.name().toUpperCase()).append(");\n");
                 } else {
-                    sb.append("        _out.writeBytes(KEYCB_").append(prop.name().toUpperCase()).append(");\n");
+                    sb.append("        _out.writeBytes(").append(commaPrefix)
+                      .append(prop.name().toUpperCase()).append(");\n");
                 }
                 appendJsonBytesValueForPojo(sb, prop, readExpr, mappedTypeNames, wires);
                 definitely = true;
             } else {
                 definitely |= appendJsonBytesFieldWithInclusionForPojo(sb, prop, readExpr,
-                        mappedTypeNames, wires, definitely);
+                        mappedTypeNames, wires, first, false, definitely);
             }
+            first = false;
         }
-        sb.append("        return _sep;\n");
+        sb.append("        return ").append(definitely ? "true" : "_sep").append(";\n");
         sb.append("    }\n\n");
     }
 

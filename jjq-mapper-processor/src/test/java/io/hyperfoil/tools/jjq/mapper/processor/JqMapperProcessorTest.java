@@ -4516,6 +4516,118 @@ class JqMapperProcessorTest {
         }
     }
 
+    @Test
+    void commaFusionDeduplicatesConstantsAndSkipsDeadSep() throws Exception {
+        // 1. Plain record (no inclusion): reuses KEYF_/KEYFB_ in Body too — no KEYC_/KEYCB_.
+        Path plainDir = Files.createTempDirectory("jjq-fusion-plain");
+        try {
+            assertTrue(compileSource("test.PlainFusion", """
+                    package test;
+                    import io.hyperfoil.tools.jjq.mapper.JqMapped;
+                    @JqMapped
+                    public record PlainFusion(String name, int level) {}
+                    """, plainDir));
+            String plainSrc = Files.readString(plainDir.resolve("test/PlainFusion_JqMapping.java"));
+            assertFalse(plainSrc.contains("KEYC_"), "plain model must not duplicate KEYF_ as KEYC_");
+            assertFalse(plainSrc.contains("KEYCB_"), "plain model must not duplicate KEYFB_ as KEYCB_");
+            assertFalse(plainSrc.contains("boolean _sep"), "plain model needs no _sep variable");
+        } finally {
+            deleteDir(plainDir);
+        }
+
+        // 2. Inclusion record with unconditional first field: fuses '{' into KEYF_/KEYFB_
+        //    and drops boolean _sep completely.
+        Path firstUncondDir = Files.createTempDirectory("jjq-fusion-first");
+        try {
+            assertTrue(compileSource("test.FirstUncond", """
+                    package test;
+                    import io.hyperfoil.tools.jjq.mapper.JqInclude;
+                    import io.hyperfoil.tools.jjq.mapper.JqMapped;
+                    @JqMapped
+                    public record FirstUncond(String name,
+                                              @JqInclude(JqInclude.Include.NON_NULL) String nick,
+                                              @JqInclude(JqInclude.Include.NON_NULL) String bio) {}
+                    """, firstUncondDir));
+            String src = Files.readString(firstUncondDir.resolve("test/FirstUncond_JqMapping.java"));
+            assertTrue(src.contains("KEYF_NAME"), "unconditional first field should emit KEYF_");
+            assertTrue(src.contains("KEYFB_NAME"), "unconditional first field should emit KEYFB_");
+            assertTrue(src.contains("KEYCB_NICK"), "later fields should use KEYCB_");
+            assertFalse(src.contains("boolean _sep"), "unconditional first field needs no _sep");
+
+            try (var loader = new URLClassLoader(new URL[]{firstUncondDir.toUri().toURL()},
+                    this.getClass().getClassLoader())) {
+                Class<?> cls = Class.forName("test.FirstUncond", true, loader);
+                var ctor = cls.getDeclaredConstructor(String.class, String.class, String.class);
+                JqMapper mapper = JqMapper.create();
+                for (Object v : new Object[]{
+                        ctor.newInstance("Ada", null, null),
+                        ctor.newInstance("Ada", "Lovelace", null),
+                        ctor.newInstance("Ada", null, "math"),
+                        ctor.newInstance("Ada", "Lovelace", "math")}) {
+                    String tree = mapper.toJqValue(v).toJsonString();
+                    assertEquals(tree, mapper.toJson(v));
+                    assertEquals(tree, mapper.toJsonBuffered(v));
+                    assertEquals(tree, new String(mapper.toJsonBytes(v), java.nio.charset.StandardCharsets.UTF_8));
+                }
+            }
+        } finally {
+            deleteDir(firstUncondDir);
+        }
+
+        // 3. Hero-shaped inclusion POJO (conditional first field, then unconditional second):
+        //    no dead if (_sep) on field 1, comma-fused KEYCB_ after field 2.
+        Path heroDir = Files.createTempDirectory("jjq-fusion-hero");
+        try {
+            assertTrue(compileSource("test.HeroLike", """
+                    package test;
+                    import io.hyperfoil.tools.jjq.mapper.JqInclude;
+                    import io.hyperfoil.tools.jjq.mapper.JqMapped;
+                    @JqMapped
+                    public class HeroLike {
+                        @JqInclude(JqInclude.Include.NON_NULL) private Long id;
+                        private String name;
+                        @JqInclude(JqInclude.Include.NON_NULL) private String otherName;
+                        private Integer level;
+                        public HeroLike() {}
+                        public Long getId() { return id; }
+                        public void setId(Long id) { this.id = id; }
+                        public String getName() { return name; }
+                        public void setName(String name) { this.name = name; }
+                        public String getOtherName() { return otherName; }
+                        public void setOtherName(String otherName) { this.otherName = otherName; }
+                        public Integer getLevel() { return level; }
+                        public void setLevel(Integer level) { this.level = level; }
+                    }
+                    """, heroDir));
+            String src = Files.readString(heroDir.resolve("test/HeroLike_JqMapping.java"));
+            assertTrue(src.contains("KEYCB_OTHERNAME"));
+            assertTrue(src.contains("KEYCB_LEVEL"));
+            // Field 1 (id) must not test if (_sep) since _sep is statically false
+            assertFalse(src.contains("if (_f_id != null) {\n            if (_sep)"),
+                    "first conditional field should not check if (_sep)");
+            try (var loader = new URLClassLoader(new URL[]{heroDir.toUri().toURL()},
+                    this.getClass().getClassLoader())) {
+                Class<?> cls = Class.forName("test.HeroLike", true, loader);
+                JqMapper mapper = JqMapper.create();
+                for (Long id : new Long[]{null, 1L}) {
+                    for (String other : new String[]{null, "Alt"}) {
+                        Object h = cls.getDeclaredConstructor().newInstance();
+                        cls.getMethod("setId", Long.class).invoke(h, id);
+                        cls.getMethod("setName", String.class).invoke(h, "Hero");
+                        cls.getMethod("setOtherName", String.class).invoke(h, other);
+                        cls.getMethod("setLevel", Integer.class).invoke(h, 5);
+                        String tree = mapper.toJqValue(h).toJsonString();
+                        assertEquals(tree, mapper.toJson(h));
+                        assertEquals(tree, mapper.toJsonBuffered(h));
+                        assertEquals(tree, new String(mapper.toJsonBytes(h), java.nio.charset.StandardCharsets.UTF_8));
+                    }
+                }
+            }
+        } finally {
+            deleteDir(heroDir);
+        }
+    }
+
     private static java.util.Map<String, Long> linkedMap(Object... kv) {
         var m = new java.util.LinkedHashMap<String, Long>();
         for (int i = 0; i < kv.length; i += 2) {
