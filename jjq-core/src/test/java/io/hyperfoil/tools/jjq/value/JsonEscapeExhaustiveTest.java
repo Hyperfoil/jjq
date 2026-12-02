@@ -319,4 +319,45 @@ class JsonEscapeExhaustiveTest {
                     () -> "paths disagree at length " + s.length());
         }
     }
+
+    /**
+     * Regression for #219 closing-quote bounds: control chars expand 6x
+     * (\\u00XX), exceeding writeJsonString's len*3+14 pre-reservation, so
+     * escapeWindow can leave pos == buf.length right before the closing
+     * quote. Sweep small exact-boundary buffers and the 8K/16K growth edge.
+     */
+    @Test
+    void writeJsonStringControlCharsAtExactBufferBoundary() {
+        // Direct trigger: 1 prefix + 1 open quote + 5 * 6 = 32 == buf.length
+        var small = new BytOutput(32);
+        small.writeByte('x');
+        small.writeJsonString("\u0001\u0001\u0001\u0001\u0001");
+        assertEquals("x\"\\u0001\\u0001\\u0001\\u0001\\u0001\"",
+                new String(small.toByteArray(), StandardCharsets.UTF_8));
+
+        // 8K -> 16K growth boundary (3 prefix + 1 open quote + 2730 * 6 = 16384)
+        String ctrl2730 = "\u0001".repeat(2730);
+        var large = new BytOutput(8192);
+        large.writeByte('a');
+        large.writeByte('b');
+        large.writeByte('c');
+        large.writeJsonString(ctrl2730);
+        assertEquals("abc\"" + "\\u0001".repeat(2730) + "\"",
+                new String(large.toByteArray(), StandardCharsets.UTF_8));
+
+        // Sweep prefix offsets 0..7 against short control strings on tight buffers
+        for (int cap : new int[] {16, 24, 32, 64}) {
+            for (int prefix = 0; prefix < 8; prefix++) {
+                for (int count = 1; count <= 12; count++) {
+                    var out = new BytOutput(cap);
+                    for (int p = 0; p < prefix; p++) out.writeByte('p');
+                    String s = "\u0007".repeat(count);
+                    out.writeJsonString(s);
+                    String expected = "p".repeat(prefix) + "\"" + "\\u0007".repeat(count) + "\"";
+                    assertEquals(expected, new String(out.toByteArray(), StandardCharsets.UTF_8),
+                            "cap=" + cap + " prefix=" + prefix + " count=" + count);
+                }
+            }
+        }
+    }
 }

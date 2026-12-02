@@ -290,8 +290,11 @@ public final class BytOutput {
         final int len = s.length();
         ensureCapacity(len * 3 + 14); // worst clean-path reservation + 2 quotes
         buf[pos++] = '"';
-        escapeJsonToBytes(s);
-        buf[pos++] = '"'; // re-read buf: the escape run may have grown it
+        if (escapeJsonToBytes(s)) {
+            writeByte('"'); // control escapes expand up to 6x and may fill buf
+        } else {
+            buf[pos++] = '"'; // clean UTF-8 is <= len * 3, guaranteed in bounds
+        }
     }
 
     /**
