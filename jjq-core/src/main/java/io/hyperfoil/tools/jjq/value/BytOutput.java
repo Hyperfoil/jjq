@@ -640,7 +640,12 @@ public final class BytOutput {
 
     private void ensureCapacity(int needed) {
         if (pos + needed > buf.length) {
-            buf = Arrays.copyOf(buf, Math.max(buf.length * 2, pos + needed));
+            grow(needed);
         }
+    }
+
+    /** Out-of-line cold path so ensureCapacity stays under C2's MaxInlineSize (35 bytes). */
+    private void grow(int needed) {
+        buf = Arrays.copyOf(buf, Math.max(buf.length * 2, pos + needed));
     }
 }

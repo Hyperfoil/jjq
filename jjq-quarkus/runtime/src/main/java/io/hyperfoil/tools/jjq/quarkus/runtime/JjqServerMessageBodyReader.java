@@ -59,6 +59,10 @@ public class JjqServerMessageBodyReader implements ServerMessageBodyReader<Objec
 
     private final JqMapper mapper;
 
+    /** 1-slot identity fast path avoiding ParameterizedTypeImpl.hashCode + CHM.get per request. */
+    private record LastMode(Class<?> type, Type genericType, int mode) {}
+    private volatile LastMode lastMode;
+
     /**
      * Creates the reader bound to the application's shared mapper.
      *
@@ -69,17 +73,24 @@ public class JjqServerMessageBodyReader implements ServerMessageBodyReader<Objec
         this.mapper = mapper;
     }
 
-    private static int cachedMode(Class<?> type, Type genericType) {
+    private int cachedMode(Class<?> type, Type genericType) {
         if (genericType == null || genericType == type) {
             return DIRECT_MODE.get(type);
         }
+        LastMode hit = lastMode;
+        if (hit != null && hit.type() == type && hit.genericType() == genericType) {
+            return hit.mode();
+        }
         ConcurrentHashMap<Type, Integer> byGeneric = GENERIC_MODE.get(type);
         Integer cached = byGeneric.get(genericType);
+        int mode;
         if (cached != null) {
-            return cached;
+            mode = cached;
+        } else {
+            mode = JqMappedMessageBodyReader.dispatchMode(type, genericType);
+            byGeneric.putIfAbsent(genericType, mode);
         }
-        int mode = JqMappedMessageBodyReader.dispatchMode(type, genericType);
-        byGeneric.putIfAbsent(genericType, mode);
+        lastMode = new LastMode(type, genericType, mode);
         return mode;
     }
 

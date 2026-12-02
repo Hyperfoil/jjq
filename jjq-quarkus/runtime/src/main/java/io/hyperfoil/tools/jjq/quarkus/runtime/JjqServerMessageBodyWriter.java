@@ -68,6 +68,10 @@ public class JjqServerMessageBodyWriter implements ServerMessageBodyWriter<Objec
 
     private final JqMapper mapper;
 
+    /** 1-slot identity fast path avoiding ParameterizedTypeImpl.hashCode + CHM.get per request. */
+    private record LastWriteable(Class<?> type, Type genericType, boolean result) {}
+    private volatile LastWriteable lastWriteable;
+
     /**
      * Creates the writer bound to the application's shared mapper.
      *
@@ -84,13 +88,20 @@ public class JjqServerMessageBodyWriter implements ServerMessageBodyWriter<Objec
         if (genericType == null || genericType == type) {
             return DIRECT_WRITEABLE.get(type);
         }
+        LastWriteable hit = lastWriteable;
+        if (hit != null && hit.type() == type && hit.genericType() == genericType) {
+            return hit.result();
+        }
         ConcurrentHashMap<Type, Boolean> byGeneric = GENERIC_WRITEABLE.get(type);
         Boolean cached = byGeneric.get(genericType);
+        boolean handles;
         if (cached != null) {
-            return cached;
+            handles = cached;
+        } else {
+            handles = JqMappedMessageBodyWriter.handlesType(type, genericType);
+            byGeneric.putIfAbsent(genericType, handles);
         }
-        boolean handles = JqMappedMessageBodyWriter.handlesType(type, genericType);
-        byGeneric.putIfAbsent(genericType, handles);
+        lastWriteable = new LastWriteable(type, genericType, handles);
         return handles;
     }
 
