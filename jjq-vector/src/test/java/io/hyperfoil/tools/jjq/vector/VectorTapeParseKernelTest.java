@@ -313,11 +313,13 @@ class VectorTapeParseKernelTest {
     private static <T> T withVectorDisabled(Supplier<T> call) {
         String prev = System.getProperty(VectorKernels.ENABLE_PROPERTY);
         System.setProperty(VectorKernels.ENABLE_PROPERTY, "false");
+        VectorKernels.refreshEnabled();
         try {
             return call.get();
         } finally {
             if (prev == null) System.clearProperty(VectorKernels.ENABLE_PROPERTY);
             else System.setProperty(VectorKernels.ENABLE_PROPERTY, prev);
+            VectorKernels.refreshEnabled();
         }
     }
 }

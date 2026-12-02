@@ -246,13 +246,16 @@ class VectorByteSkipKernelTest {
         for (String expr : exprs) {
             JqProgram prog = JqProgram.compile(expr);
             System.setProperty(VectorKernels.ENABLE_PROPERTY, "false");
+            VectorKernels.refreshEnabled();
             JqValue scalar = prog.apply(bytes);
             System.setProperty(VectorKernels.ENABLE_PROPERTY, "true");
+            VectorKernels.refreshEnabled();
             JqValue vector = prog.apply(bytes);
             assertEquals(scalar, vector, "parity failed for: " + expr);
             assertEquals(scalar.toJsonString(), vector.toJsonString(), "JSON parity failed for: " + expr);
         }
         System.clearProperty(VectorKernels.ENABLE_PROPERTY);
+        VectorKernels.refreshEnabled();
     }
 
     private static void assumeTrue(boolean condition) {

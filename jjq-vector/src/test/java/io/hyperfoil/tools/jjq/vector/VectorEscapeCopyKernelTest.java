@@ -403,10 +403,12 @@ class VectorEscapeCopyKernelTest {
             // Compare via independent oracle for lone-surrogate fidelity
             BytOutput scalarCheck = new BytOutput(64);
             System.setProperty("jjq.vector.enabled", "false");
+            VectorKernels.refreshEnabled();
             try {
                 scalarCheck.writeJsonString(s);
             } finally {
                 System.clearProperty("jjq.vector.enabled");
+                VectorKernels.refreshEnabled();
             }
             assertArrayEquals(scalarCheck.toByteArray(), actual, () -> "mismatch on: " + s);
         }

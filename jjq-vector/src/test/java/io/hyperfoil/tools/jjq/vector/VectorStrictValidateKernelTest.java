@@ -740,6 +740,7 @@ class VectorStrictValidateKernelTest {
         String previous = System.getProperty(VectorKernels.ENABLE_PROPERTY);
         try {
             System.setProperty(VectorKernels.ENABLE_PROPERTY, "false");
+            VectorKernels.refreshEnabled();
             assertFalse(kernel.isEnabled());
         } finally {
             if (previous == null) {
@@ -747,6 +748,7 @@ class VectorStrictValidateKernelTest {
             } else {
                 System.setProperty(VectorKernels.ENABLE_PROPERTY, previous);
             }
+            VectorKernels.refreshEnabled();
         }
     }
 
@@ -761,6 +763,7 @@ class VectorStrictValidateKernelTest {
     private static boolean withVectorDisabled(BoolCall call) {
         String previous = System.getProperty(VectorKernels.ENABLE_PROPERTY);
         System.setProperty(VectorKernels.ENABLE_PROPERTY, "false");
+        VectorKernels.refreshEnabled();
         try {
             return call.run();
         } finally {
@@ -769,6 +772,7 @@ class VectorStrictValidateKernelTest {
             } else {
                 System.setProperty(VectorKernels.ENABLE_PROPERTY, previous);
             }
+            VectorKernels.refreshEnabled();
         }
     }
 

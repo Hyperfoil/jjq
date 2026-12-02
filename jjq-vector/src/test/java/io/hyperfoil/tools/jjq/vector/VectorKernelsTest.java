@@ -18,6 +18,7 @@ class VectorKernelsTest {
     @AfterEach
     void clearFlag() {
         System.clearProperty(VectorKernels.ENABLE_PROPERTY);
+        VectorKernels.refreshEnabled();
     }
 
     private static void withFlag(String value, Runnable body) {
@@ -25,10 +26,12 @@ class VectorKernelsTest {
         try {
             if (value == null) System.clearProperty(VectorKernels.ENABLE_PROPERTY);
             else System.setProperty(VectorKernels.ENABLE_PROPERTY, value);
+            VectorKernels.refreshEnabled();
             body.run();
         } finally {
             if (prev == null) System.clearProperty(VectorKernels.ENABLE_PROPERTY);
             else System.setProperty(VectorKernels.ENABLE_PROPERTY, prev);
+            VectorKernels.refreshEnabled();
         }
     }
 

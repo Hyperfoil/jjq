@@ -30,17 +30,38 @@ public final class VectorKernels {
      * kernels ever need to adapt to migration across ISAs at runtime). */
     private static final VectorSpecies<Byte> SPECIES = VectorSupport.preferredSpecies();
 
-    /** False only when explicitly disabled; read dynamically so tests can toggle per case. */
-    public static boolean isEnabled() {
+    /** Hardware SIMD width check, computed once at class initialization. */
+    private static final boolean SPECIES_OK = VectorSupport.preferredBits() >= 128;
+
+    /**
+     * Cached enable flag read from {@link #ENABLE_PROPERTY} at class init.
+     * Avoids a {@code System.getProperty} ({@code ConcurrentHashMap.get}) on
+     * every short string (~28.6% of pure-JSON CPU in the Quarkus heroes
+     * profile). Tests that mutate the system property at runtime call
+     * {@link #refreshEnabled()}.
+     */
+    private static volatile boolean enabled = readEnabledProperty();
+
+    private static boolean readEnabledProperty() {
         return !"false".equalsIgnoreCase(System.getProperty(ENABLE_PROPERTY, "true"));
+    }
+
+    /** Re-read {@link #ENABLE_PROPERTY} into the cached enable flag (for tests). */
+    public static void refreshEnabled() {
+        enabled = readEnabledProperty();
+    }
+
+    /** False only when explicitly disabled via {@code -Djjq.vector.enabled=false}. */
+    public static boolean isEnabled() {
+        return enabled;
     }
 
     /**
      * True when the vector arm may run: explicitly enabled and a usable
-     * species present. Stage 1 callers hoist this out of hot loops.
+     * species present.
      */
     public static boolean isSupported() {
-        return isEnabled() && VectorSupport.preferredBits() >= 128;
+        return enabled && SPECIES_OK;
     }
 
     /**

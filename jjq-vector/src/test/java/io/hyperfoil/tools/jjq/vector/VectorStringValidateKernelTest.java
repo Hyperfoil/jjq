@@ -139,6 +139,7 @@ class VectorStringValidateKernelTest {
         String previous = System.getProperty(VectorKernels.ENABLE_PROPERTY);
         try {
             System.setProperty(VectorKernels.ENABLE_PROPERTY, "false");
+            VectorKernels.refreshEnabled();
             assertTrue(!kernel.isEnabled());
         } finally {
             if (previous == null) {
@@ -146,6 +147,7 @@ class VectorStringValidateKernelTest {
             } else {
                 System.setProperty(VectorKernels.ENABLE_PROPERTY, previous);
             }
+            VectorKernels.refreshEnabled();
         }
     }
 
