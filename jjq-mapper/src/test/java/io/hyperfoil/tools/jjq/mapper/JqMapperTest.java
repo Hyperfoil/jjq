@@ -4817,6 +4817,34 @@ class JqMapperTest {
     }
 
     @Test
+    void mapperSerializationAndIdentityScopeWorkOnVirtualThreads() throws Exception {
+        var tasks = new java.util.ArrayList<java.util.concurrent.Callable<Void>>(400);
+        for (int i = 0; i < 400; i++) {
+            final int id = i;
+            tasks.add(() -> {
+                assertTrue(Thread.currentThread().isVirtual());
+                var rec = new SimpleRecord("user-" + id, id, (id & 1) == 0);
+                String expected = "{\"name\":\"user-" + id + "\",\"age\":" + id + ",\"active\":" + ((id & 1) == 0) + "}";
+                assertEquals(expected, mapper.toJson(rec));
+                assertEquals(expected, mapper.toJsonBuffered(rec));
+                assertEquals(expected, new String(mapper.toJsonBytes(rec), java.nio.charset.StandardCharsets.UTF_8));
+                var out = JqValues.acquireByteBuffer();
+                mapper.appendJsonArrayBytes(List.of(rec, rec), out);
+                assertEquals("[" + expected + "," + expected + "]",
+                        new String(JqValues.releaseByteBuffer(out), java.nio.charset.StandardCharsets.UTF_8));
+                // IdentityScope must not remain pinned on virtual threads after close
+                assertNull(IdentityScope.current());
+                return null;
+            });
+        }
+        try (var exec = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
+            for (var f : exec.invokeAll(tasks)) {
+                f.get();
+            }
+        }
+    }
+
+    @Test
     void toJsonBytes_matchesTree_charRecord() {
         assertBytesMatch(new CharRecord("Alice", 'A', 'B'));
     }

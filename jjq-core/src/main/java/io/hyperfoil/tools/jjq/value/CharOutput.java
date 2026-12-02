@@ -12,12 +12,8 @@ import java.util.Objects;
 public final class CharOutput implements AutoCloseable {
     private static final int SEGMENT_CHARS = 8192;
     private static final int MAX_RETAINED_CHARS = 512 * 1024;
-    private static final ThreadLocal<CharOutput> LOCAL = new ThreadLocal<>() {
-        @Override
-        protected CharOutput initialValue() {
-            return new CharOutput();
-        }
-    };
+    private static final HybridPool<CharOutput> POOL =
+            new HybridPool<>(CharOutput::new, out -> true);
 
     private final int segmentChars;
     private char[][] segments = new char[8][];
@@ -42,8 +38,7 @@ public final class CharOutput implements AutoCloseable {
 
     /** A nested acquisition gets independent storage, not the active buffer. */
     public static CharOutput acquire() {
-        CharOutput out = LOCAL.get();
-        if (out.inUse) out = new CharOutput();
+        CharOutput out = POOL.acquireExclusive();
         out.inUse = true;
         return out;
     }
@@ -361,6 +356,9 @@ public final class CharOutput implements AutoCloseable {
         position = 0;
         completedChars = 0;
         buffer = segments[0];
-        inUse = false;
+        if (inUse) {
+            inUse = false;
+            POOL.releaseExclusive(this);
+        }
     }
 }

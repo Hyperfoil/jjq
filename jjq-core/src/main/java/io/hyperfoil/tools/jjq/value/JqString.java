@@ -135,6 +135,9 @@ public final class JqString implements JqValue {
         // cannot put an attempted range on the tiny path.
         if (length <= 4 * SHORT_SCAN_MAX || length > MAX_SCRATCH_CHARS
                 || start < 0 || end > bytes.length) return null;
+        // Virtual threads avoid per-VT ThreadLocal char[] retention; keep the
+        // existing byte/String fallback on VTs.
+        if (Thread.currentThread().isVirtual()) return null;
         char[] chars = SCAN_SCRATCH.get();
         if (chars == null || chars.length == 0) return null;
         int pos = start;
@@ -252,7 +255,8 @@ public final class JqString implements JqValue {
     static String unescapeJson(String source, int start, int end, boolean loneReplace) {
         int length = end - start;
         if (length == 0) return "";
-        if (length <= SHORT_SCAN_MAX || length > MAX_SCRATCH_CHARS) {
+        if (length <= SHORT_SCAN_MAX || length > MAX_SCRATCH_CHARS
+                || Thread.currentThread().isVirtual()) {
             return unescapeJsonFallback(source, start, end, loneReplace);
         }
         char[] chars = SCAN_SCRATCH.get();
@@ -533,6 +537,10 @@ public final class JqString implements JqValue {
      */
     private static final ThreadLocal<char[]> SCAN_SCRATCH = new ThreadLocal<>();
 
+    /** Bounded striped pool for virtual-thread scan chunks (never pins per-VT ThreadLocal). */
+    private static final HybridPool<char[]> VIRTUAL_SCAN_SCRATCH =
+            new HybridPool<>(() -> new char[SCAN_CHUNK], a -> a.length == SCAN_CHUNK);
+
     private static char[] scanScratch() {
         char[] scratch = SCAN_SCRATCH.get();
         if (scratch == null || scratch.length < SCAN_CHUNK) {
@@ -556,18 +564,25 @@ public final class JqString implements JqValue {
             }
             return false;
         }
-        char[] scratch = scanScratch();
-        int off = 0;
-        while (off < len) {
-            int wEnd = Math.min(off + SCAN_CHUNK, len);
-            s.getChars(off, wEnd, scratch, 0);
-            for (int i = 0; i < wEnd - off; i++) {
-                char c = scratch[i];
-                if (c < 0x20 || c == '"' || c == '\\') return true;
+        boolean virtual = Thread.currentThread().isVirtual();
+        char[] scratch = virtual ? VIRTUAL_SCAN_SCRATCH.acquire() : scanScratch();
+        try {
+            int off = 0;
+            while (off < len) {
+                int wEnd = Math.min(off + SCAN_CHUNK, len);
+                s.getChars(off, wEnd, scratch, 0);
+                for (int i = 0; i < wEnd - off; i++) {
+                    char c = scratch[i];
+                    if (c < 0x20 || c == '"' || c == '\\') return true;
+                }
+                off = wEnd;
             }
-            off = wEnd;
+            return false;
+        } finally {
+            if (virtual) {
+                VIRTUAL_SCAN_SCRATCH.release(scratch);
+            }
         }
-        return false;
     }
 
     /**

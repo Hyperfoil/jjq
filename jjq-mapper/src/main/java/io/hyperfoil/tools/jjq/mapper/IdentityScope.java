@@ -96,6 +96,11 @@ final class IdentityScope {
         if (--depth == 0) {
             byId = null;
             byInstance = null;
+            // Avoid retaining an IdentityScope entry in short-lived virtual
+            // threads' ThreadLocalMaps; platform threads keep reusing it.
+            if (Thread.currentThread().isVirtual()) {
+                CURRENT.remove();
+            }
         }
     }
 

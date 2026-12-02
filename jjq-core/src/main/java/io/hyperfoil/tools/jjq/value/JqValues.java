@@ -210,11 +210,13 @@ public final class JqValues {
      */
     public static String internFieldName(String name) {
         int hash = hashKeyString(name);
-        // L1 lookup (thread-local, no contention)
-        InternSlot[] l1 = INTERN_L1.get();
-        for (int p = 0; p < L1_MAX_PROBES; p++) {
-            InternSlot cached = l1[(hash + p) & L1_MASK];
-            if (cached != null && name.equals(cached.key)) return cached.key;
+        // L1 lookup (platform thread-local, skipped on virtual threads -> L2 directly)
+        InternSlot[] l1 = internL1();
+        if (l1 != null) {
+            for (int p = 0; p < L1_MAX_PROBES; p++) {
+                InternSlot cached = l1[(hash + p) & L1_MASK];
+                if (cached != null && name.equals(cached.key)) return cached.key;
+            }
         }
         // L2 lookup (global, atomic snapshots)
         for (int probe = 0; probe < INTERN_MAX_PROBES; probe++) {
@@ -223,11 +225,11 @@ public final class JqValues {
             if (slot == null) {
                 InternSlot newSlot = createInternSlot(name, hash);
                 INTERN_SLOTS[s] = newSlot;
-                l1[hash & L1_MASK] = newSlot; // promote to L1
+                if (l1 != null) l1[hash & L1_MASK] = newSlot; // promote to L1
                 return name;
             }
             if (name.equals(slot.key)) {
-                l1[hash & L1_MASK] = slot; // promote to L1
+                if (l1 != null) l1[hash & L1_MASK] = slot; // promote to L1
                 return slot.key;
             }
         }
@@ -235,7 +237,7 @@ public final class JqValues {
         int s = hash & INTERN_MASK;
         InternSlot newSlot = createInternSlot(name, hash);
         INTERN_SLOTS[s] = newSlot;
-        l1[hash & L1_MASK] = newSlot; // promote to L1
+        if (l1 != null) l1[hash & L1_MASK] = newSlot; // promote to L1
         return name;
     }
 
@@ -256,12 +258,14 @@ public final class JqValues {
         if (fast != null && fast.key == key) return fast;
 
         int hash = hashKeyString(key);
-        InternSlot[] l1 = INTERN_L1.get();
-        for (int p = 0; p < L1_MAX_PROBES; p++) {
-            InternSlot cached = l1[(hash + p) & L1_MASK];
-            if (cached != null && cached.key == key) {
-                JSON_KEY_SLOTS[strIdx] = cached;
-                return cached;
+        InternSlot[] l1 = internL1();
+        if (l1 != null) {
+            for (int p = 0; p < L1_MAX_PROBES; p++) {
+                InternSlot cached = l1[(hash + p) & L1_MASK];
+                if (cached != null && cached.key == key) {
+                    JSON_KEY_SLOTS[strIdx] = cached;
+                    return cached;
+                }
             }
         }
         for (int probe = 0; probe < INTERN_MAX_PROBES; probe++) {
@@ -269,7 +273,7 @@ public final class JqValues {
             InternSlot slot = INTERN_SLOTS[s];
             if (slot == null) break;
             if (slot.key == key) {
-                l1[hash & L1_MASK] = slot;
+                if (l1 != null) l1[hash & L1_MASK] = slot;
                 JSON_KEY_SLOTS[strIdx] = slot;
                 return slot;
             }
@@ -322,11 +326,18 @@ public final class JqValues {
         return sb.toString();
     }
 
-    private static final ThreadLocal<StringBuilder> SERIALIZER_BUFFER =
-            ThreadLocal.withInitial(() -> new StringBuilder(SERIALIZE_BUFFER_INIT));
+    private static final HybridPool<StringBuilder> SERIALIZER_BUFFER = new HybridPool<>(
+            () -> new StringBuilder(SERIALIZE_BUFFER_INIT),
+            sb -> sb.capacity() <= SERIALIZE_BUFFER_MAX_RETAINED);
 
-    private static final ThreadLocal<BytOutput> BYTE_SERIALIZER_BUFFER =
-            ThreadLocal.withInitial(() -> new BytOutput(SERIALIZE_BUFFER_INIT));
+    private static final HybridPool<BytOutput> BYTE_SERIALIZER_BUFFER = new HybridPool<>(
+            () -> new BytOutput(SERIALIZE_BUFFER_INIT),
+            out -> out.buf.length <= SERIALIZE_BUFFER_MAX_RETAINED);
+
+    /** Returns the per-thread L1 intern cache on platform threads, or null on virtual threads. */
+    private static InternSlot[] internL1() {
+        return Thread.currentThread().isVirtual() ? null : INTERN_L1.get();
+    }
 
     // Only the uncommon number fallback uses this buffer. Bound retention so
     // one unusually long literal does not enlarge every subsequent parse.
@@ -664,7 +675,7 @@ public final class JqValues {
      * @return a reset BytOutput ready for use
      */
     public static BytOutput acquireByteBuffer() {
-        BytOutput out = BYTE_SERIALIZER_BUFFER.get();
+        BytOutput out = BYTE_SERIALIZER_BUFFER.acquire();
         out.reset();
         return out;
     }
@@ -727,43 +738,38 @@ public final class JqValues {
      */
     public static byte[] releaseByteBuffer(BytOutput out) {
         byte[] result = java.util.Arrays.copyOf(out.buf, out.pos);
-        if (out.buf.length > SERIALIZE_BUFFER_MAX_RETAINED) {
-            BYTE_SERIALIZER_BUFFER.set(new BytOutput(SERIALIZE_BUFFER_INIT));
-        }
+        BYTE_SERIALIZER_BUFFER.release(out);
         return result;
     }
 
     /**
      * Write the contents of a byte buffer to an OutputStream without copying,
-     * then perform the thread-local retention check.
+     * then return the buffer to the pool (applying the retention cap).
      *
      * @param out the buffer previously obtained from {@link #acquireByteBuffer()}
      * @param os the target stream
      * @throws java.io.IOException if the stream write fails
      */
     public static void writeByteBuffer(BytOutput out, java.io.OutputStream os) throws java.io.IOException {
-        os.write(out.buf, 0, out.pos);
-        if (out.buf.length > SERIALIZE_BUFFER_MAX_RETAINED) {
-            BYTE_SERIALIZER_BUFFER.set(new BytOutput(SERIALIZE_BUFFER_INIT));
+        try {
+            os.write(out.buf, 0, out.pos);
+        } finally {
+            BYTE_SERIALIZER_BUFFER.release(out);
         }
     }
 
     /**
-     * Return the thread-local byte buffer without writing anything, applying
+     * Return the byte buffer to the pool without writing anything, applying
      * the same retention cap as {@link #writeByteBuffer(BytOutput, java.io.OutputStream)}.
-     * Use when serialization fails mid-buffer: an oversized buffer must not
-     * stay retained just because the response never completed.
      *
      * @param out the buffer previously obtained from {@link #acquireByteBuffer()}
      */
     public static void discardByteBuffer(BytOutput out) {
-        if (out.buf.length > SERIALIZE_BUFFER_MAX_RETAINED) {
-            BYTE_SERIALIZER_BUFFER.set(new BytOutput(SERIALIZE_BUFFER_INIT));
-        }
+        BYTE_SERIALIZER_BUFFER.release(out);
     }
 
     /**
-     * Return the thread-local StringBuilder for JSON serialization.
+     * Return a pooled StringBuilder for JSON serialization.
      * The caller must call {@link #releaseSerializerBuffer(StringBuilder)} after use.
      *
      * <p>Used by generated mapping classes and JqMapper for direct-to-JSON
@@ -772,70 +778,59 @@ public final class JqValues {
      * @return a reset StringBuilder ready for use
      */
     public static StringBuilder acquireSerializerBuffer() {
-        StringBuilder sb = SERIALIZER_BUFFER.get();
+        StringBuilder sb = SERIALIZER_BUFFER.acquire();
         sb.setLength(0);
         return sb;
     }
 
     /**
-     * Release the thread-local StringBuilder after use.
-     * If the buffer grew beyond the retention limit, replaces it with a fresh buffer.
+     * Release the StringBuilder after use.
+     * If the buffer grew beyond the retention limit, it is discarded.
      *
      * @param sb the StringBuilder previously obtained from {@link #acquireSerializerBuffer()}
      * @return the serialized JSON string
      */
     public static String releaseSerializerBuffer(StringBuilder sb) {
         String result = sb.toString();
-        if (sb.capacity() > SERIALIZE_BUFFER_MAX_RETAINED) {
-            SERIALIZER_BUFFER.set(new StringBuilder(SERIALIZE_BUFFER_INIT));
-        }
+        SERIALIZER_BUFFER.release(sb);
         return result;
     }
 
     /**
-     * Serialize a JqValue to a JSON string using a thread-local StringBuilder.
-     * The buffer is reused across calls on the same thread, eliminating per-call
-     * StringBuilder allocation. For nested structures, {@link JqValue#appendTo}
-     * writes directly into the shared buffer without intermediate allocations.
-     * <p>
-     * If the buffer grows beyond 1MB (e.g., for a 14MB document), it is replaced
-     * with a fresh buffer after serialization to avoid retaining excessive memory.
+     * Serialize a JqValue to a JSON string using a pooled StringBuilder.
+     * On platform threads the buffer is thread-local; on virtual threads it
+     * is borrowed from a bounded striped lock-free pool.
      */
     public static String serialize(JqValue value) {
-        StringBuilder sb = SERIALIZER_BUFFER.get();
-        sb.setLength(0);
-        // Pre-size the buffer to avoid repeated doubling during serialization.
-        // estimatedSizeInBytes() returns the source byte length for parsed values,
-        // which is a good approximation of the serialized output size.
-        int estimate = value.estimatedSizeInBytes();
-        if (estimate > 1 && estimate > sb.capacity()) {
-            sb.ensureCapacity(estimate);
+        StringBuilder sb = SERIALIZER_BUFFER.acquire();
+        try {
+            sb.setLength(0);
+            int estimate = value.estimatedSizeInBytes();
+            if (estimate > 1 && estimate > sb.capacity()) {
+                sb.ensureCapacity(estimate);
+            }
+            value.appendTo(sb);
+            return sb.toString();
+        } finally {
+            SERIALIZER_BUFFER.release(sb);
         }
-        value.appendTo(sb);
-        String result = sb.toString();
-        if (sb.capacity() > SERIALIZE_BUFFER_MAX_RETAINED) {
-            SERIALIZER_BUFFER.set(new StringBuilder(SERIALIZE_BUFFER_INIT));
-        }
-        return result;
     }
 
     /**
      * Serialize a JqValue directly to a Writer without constructing an intermediate String.
-     * Uses the thread-local StringBuilder as a buffer, then writes its contents directly
-     * to the Writer via {@link Writer#append(CharSequence)}, avoiding the {@code toString()}
-     * copy that {@link #serialize(JqValue)} performs.
      */
     public static void serializeTo(JqValue value, Writer writer) throws IOException {
-        StringBuilder sb = SERIALIZER_BUFFER.get();
-        sb.setLength(0);
-        int estimate = value.estimatedSizeInBytes();
-        if (estimate > 1 && estimate > sb.capacity()) {
-            sb.ensureCapacity(estimate);
-        }
-        value.appendTo(sb);
-        writer.append(sb);
-        if (sb.capacity() > SERIALIZE_BUFFER_MAX_RETAINED) {
-            SERIALIZER_BUFFER.set(new StringBuilder(SERIALIZE_BUFFER_INIT));
+        StringBuilder sb = SERIALIZER_BUFFER.acquire();
+        try {
+            sb.setLength(0);
+            int estimate = value.estimatedSizeInBytes();
+            if (estimate > 1 && estimate > sb.capacity()) {
+                sb.ensureCapacity(estimate);
+            }
+            value.appendTo(sb);
+            writer.append(sb);
+        } finally {
+            SERIALIZER_BUFFER.release(sb);
         }
     }
 
@@ -878,15 +873,15 @@ public final class JqValues {
             }
             return out.toByteArray(); // estimate was off — trim
         }
-        // Unknown size — use thread-local with copy
-        BytOutput out = BYTE_SERIALIZER_BUFFER.get();
-        out.reset();
-        value.appendToBytes(out);
-        byte[] result = out.toByteArray();
-        if (out.buf.length > SERIALIZE_BUFFER_MAX_RETAINED) {
-            BYTE_SERIALIZER_BUFFER.set(new BytOutput(SERIALIZE_BUFFER_INIT));
+        // Unknown size — use pooled buffer with defensive copy
+        BytOutput out = BYTE_SERIALIZER_BUFFER.acquire();
+        try {
+            out.reset();
+            value.appendToBytes(out);
+            return java.util.Arrays.copyOf(out.buf, out.pos);
+        } finally {
+            BYTE_SERIALIZER_BUFFER.release(out);
         }
-        return result;
     }
 
     /**
@@ -966,14 +961,14 @@ public final class JqValues {
             }
             return value.toJsonString();
         }
-        StringBuilder sb = SERIALIZER_BUFFER.get();
-        sb.setLength(0);
-        appendPretty(value, sb, 0, options);
-        String result = sb.toString();
-        if (sb.capacity() > SERIALIZE_BUFFER_MAX_RETAINED) {
-            SERIALIZER_BUFFER.set(new StringBuilder(SERIALIZE_BUFFER_INIT));
+        StringBuilder sb = SERIALIZER_BUFFER.acquire();
+        try {
+            sb.setLength(0);
+            appendPretty(value, sb, 0, options);
+            return sb.toString();
+        } finally {
+            SERIALIZER_BUFFER.release(sb);
         }
-        return result;
     }
 
     private static void appendPretty(JqValue value, StringBuilder sb, int depth, PrettyPrintOptions options) {
@@ -3990,11 +3985,13 @@ public final class JqValues {
     /** Fast path for keys < 8 bytes: w0 + keyLen uniquely identify the full key. */
     private static String internShortKey(byte[] data, int start, int keyLen, long w0) {
         int hash = hashShortWord(w0, keyLen);
-        InternSlot[] l1 = INTERN_L1.get();
-        for (int p = 0; p < L1_MAX_PROBES; p++) {
-            InternSlot cached = l1[(hash + p) & L1_MASK];
-            if (cached != null && cached.hash == hash && cached.qlen == keyLen && cached.w0 == w0) {
-                return cached.key;
+        InternSlot[] l1 = internL1();
+        if (l1 != null) {
+            for (int p = 0; p < L1_MAX_PROBES; p++) {
+                InternSlot cached = l1[(hash + p) & L1_MASK];
+                if (cached != null && cached.hash == hash && cached.qlen == keyLen && cached.w0 == w0) {
+                    return cached.key;
+                }
             }
         }
         int firstEmpty = -1;
@@ -4006,7 +4003,7 @@ public final class JqValues {
                 break;
             }
             if (slot.hash != hash || slot.qlen != keyLen || slot.w0 != w0) continue;
-            l1[hash & L1_MASK] = slot;
+            if (l1 != null) l1[hash & L1_MASK] = slot;
             return slot.key;
         }
         String result = new String(data, start, keyLen, java.nio.charset.StandardCharsets.UTF_8);
@@ -4016,7 +4013,7 @@ public final class JqValues {
                 java.util.Arrays.copyOfRange(data, start, start + keyLen),
                 hash, w0, 0L, keyLen);
         INTERN_SLOTS[storeSlot] = newSlot;
-        l1[hash & L1_MASK] = newSlot;
+        if (l1 != null) l1[hash & L1_MASK] = newSlot;
         return result;
     }
 
@@ -4027,13 +4024,15 @@ public final class JqValues {
         long w1 = keyLen > 16 ? SwarUtil.loadLong(data, start + 8) : 0L;
         int hash = hashKeyWords(w0, w1, wLast, keyLen);
 
-        InternSlot[] l1 = INTERN_L1.get();
-        for (int p = 0; p < L1_MAX_PROBES; p++) {
-            InternSlot cached = l1[(hash + p) & L1_MASK];
-            if (cached != null && cached.hash == hash && cached.qlen == keyLen
-                    && cached.w0 == w0 && cached.wLast == wLast
-                    && (keyLen <= 16 || matchMiddleLongs(cached.keyBytes, data, start, keyLen))) {
-                return cached.key;
+        InternSlot[] l1 = internL1();
+        if (l1 != null) {
+            for (int p = 0; p < L1_MAX_PROBES; p++) {
+                InternSlot cached = l1[(hash + p) & L1_MASK];
+                if (cached != null && cached.hash == hash && cached.qlen == keyLen
+                        && cached.w0 == w0 && cached.wLast == wLast
+                        && (keyLen <= 16 || matchMiddleLongs(cached.keyBytes, data, start, keyLen))) {
+                    return cached.key;
+                }
             }
         }
 
@@ -4048,7 +4047,7 @@ public final class JqValues {
             if (slot.hash != hash || slot.qlen != keyLen) continue;
             if (slot.w0 != w0 || slot.wLast != wLast) continue;
             if (keyLen > 16 && !matchMiddleLongs(slot.keyBytes, data, start, keyLen)) continue;
-            l1[hash & L1_MASK] = slot;
+            if (l1 != null) l1[hash & L1_MASK] = slot;
             return slot.key;
         }
 
@@ -4059,7 +4058,7 @@ public final class JqValues {
                 java.util.Arrays.copyOfRange(data, start, end),
                 hash, w0, wLast, keyLen);
         INTERN_SLOTS[storeSlot] = newSlot;
-        l1[hash & L1_MASK] = newSlot;
+        if (l1 != null) l1[hash & L1_MASK] = newSlot;
         return result;
     }
 
@@ -4084,13 +4083,15 @@ public final class JqValues {
             hash = hashKeyWords(w0, w1, wLast, keyLen);
         }
 
-        InternSlot[] l1 = INTERN_L1.get();
-        for (int p = 0; p < L1_MAX_PROBES; p++) {
-            InternSlot cached = l1[(hash + p) & L1_MASK];
-            if (cached != null && cached.hash == hash && cached.qlen == keyLen && cached.w0 == w0
-                    && (keyLen < 8 || (cached.wLast == wLast
-                        && (keyLen <= 16 || matchMiddleLongs(cached.keyBytes, data, start, keyLen))))) {
-                return cached.key;
+        InternSlot[] l1 = internL1();
+        if (l1 != null) {
+            for (int p = 0; p < L1_MAX_PROBES; p++) {
+                InternSlot cached = l1[(hash + p) & L1_MASK];
+                if (cached != null && cached.hash == hash && cached.qlen == keyLen && cached.w0 == w0
+                        && (keyLen < 8 || (cached.wLast == wLast
+                            && (keyLen <= 16 || matchMiddleLongs(cached.keyBytes, data, start, keyLen))))) {
+                    return cached.key;
+                }
             }
         }
         for (int probe = 0; probe < INTERN_MAX_PROBES; probe++) {
@@ -4102,7 +4103,7 @@ public final class JqValues {
                 if (slot.wLast != wLast) continue;
                 if (keyLen > 16 && !matchMiddleLongs(slot.keyBytes, data, start, keyLen)) continue;
             }
-            l1[hash & L1_MASK] = slot;
+            if (l1 != null) l1[hash & L1_MASK] = slot;
             return slot.key;
         }
         return null;
@@ -4314,6 +4315,7 @@ public final class JqValues {
     }
 
     private static char[] numberBuffer(int length) {
+        if (Thread.currentThread().isVirtual()) return new char[length];
         char[] chars = NUMBER_BUFFER.get();
         if (length <= chars.length) return chars;
         char[] expanded = new char[length];
@@ -4409,14 +4411,14 @@ public final class JqValues {
      * recursing further — matching jq's behavior for extremely nested structures.
      */
     public static String toJsonStringDepthLimited(JqValue val) {
-        StringBuilder sb = SERIALIZER_BUFFER.get();
-        sb.setLength(0);
-        appendJsonDepthLimited(val, sb, 0);
-        String result = sb.toString();
-        if (sb.capacity() > SERIALIZE_BUFFER_MAX_RETAINED) {
-            SERIALIZER_BUFFER.set(new StringBuilder(SERIALIZE_BUFFER_INIT));
+        StringBuilder sb = SERIALIZER_BUFFER.acquire();
+        try {
+            sb.setLength(0);
+            appendJsonDepthLimited(val, sb, 0);
+            return sb.toString();
+        } finally {
+            SERIALIZER_BUFFER.release(sb);
         }
-        return result;
     }
 
     private static void appendJsonDepthLimited(JqValue val, StringBuilder sb, int depth) {

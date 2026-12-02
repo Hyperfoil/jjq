@@ -47,17 +47,18 @@ public final class JqProgram {
     private final BytePathPlan bytePathPlan;
 
     /**
-     * Per-thread cached VM instance. Each thread gets its own VM to avoid
-     * synchronization, and the VM resets all state on each execute() call
-     * so it is safe to reuse across invocations. This eliminates 67+ object
-     * allocations per call (64 BacktrackPoint objects, stack arrays, Evaluator).
+     * Hybrid-pooled VM instance: thread-local on platform threads, bounded
+     * striped lock-free pool on virtual threads. Each VM resets all state on
+     * execute(), eliminating 67+ object allocations per call without pinning
+     * VMs in per-VT ThreadLocalMaps.
      */
-    private final ThreadLocal<VirtualMachine> cachedVM = new ThreadLocal<>();
+    private final HybridPool<VirtualMachine> vmPool;
 
     JqProgram(String expression, JqExpr ast, BuiltinRegistry builtins) {
         this.expression = expression;
         this.ast = ast;
         this.builtins = builtins;
+        this.vmPool = new HybridPool<>(() -> new VirtualMachine(getBytecode(), builtins), vm -> true);
 
         // Detect simple shapes and cache field names for inlined fast paths
         Bytecode bc = getBytecode();
@@ -131,12 +132,24 @@ public final class JqProgram {
             case FIELD_ACCESS -> fieldAccess(input, fastField1);
             case FIELD_ACCESS2 -> fieldAccess(fieldAccess(input, fastField1), fastField2);
             case BUILTIN -> applyBuiltin(input, builtinOp);
-            case GENERAL -> getVM().executeOne(input);
+            case GENERAL -> {
+                var vm = vmPool.acquire();
+                try {
+                    yield vm.executeOne(input);
+                } finally {
+                    vmPool.release(vm);
+                }
+            }
         };
     }
 
     public JqValue apply(JqValue input, Environment env) {
-        return getVM().executeOne(input, env != null ? env : Environment.EMPTY);
+        var vm = vmPool.acquire();
+        try {
+            return vm.executeOne(input, env != null ? env : Environment.EMPTY);
+        } finally {
+            vmPool.release(vm);
+        }
     }
 
     /**
@@ -308,12 +321,24 @@ public final class JqProgram {
                 if (builtinOp == Opcode.BUILTIN_EMPTY) yield List.of();
                 yield List.of(applyBuiltin(input, builtinOp));
             }
-            case GENERAL -> getVM().execute(input);
+            case GENERAL -> {
+                var vm = vmPool.acquire();
+                try {
+                    yield vm.execute(input);
+                } finally {
+                    vmPool.release(vm);
+                }
+            }
         };
     }
 
     public List<JqValue> applyAll(JqValue input, Environment env) {
-        return getVM().execute(input, env != null ? env : Environment.EMPTY);
+        var vm = vmPool.acquire();
+        try {
+            return vm.execute(input, env != null ? env : Environment.EMPTY);
+        } finally {
+            vmPool.release(vm);
+        }
     }
 
     private static JqValue fieldAccess(JqValue val, String field) {
@@ -424,12 +449,16 @@ public final class JqProgram {
     }
 
     public List<JqValue> applyAll(Iterable<JqValue> inputs, Environment env) {
-        var vm = getVM();
-        var results = new ArrayList<JqValue>();
-        for (JqValue input : inputs) {
-            results.addAll(env != null ? vm.execute(input, env) : vm.execute(input));
+        var vm = vmPool.acquire();
+        try {
+            var results = new ArrayList<JqValue>();
+            for (JqValue input : inputs) {
+                results.addAll(env != null ? vm.execute(input, env) : vm.execute(input));
+            }
+            return results;
+        } finally {
+            vmPool.release(vm);
         }
-        return results;
     }
 
     /**
@@ -437,11 +466,15 @@ public final class JqProgram {
      * Reuses a single VM instance across all inputs for efficiency.
      */
     public void applyAll(Iterable<JqValue> inputs, Consumer<JqValue> output) {
-        var vm = getVM();
-        for (JqValue input : inputs) {
-            for (JqValue v : vm.execute(input)) {
-                output.accept(v);
+        var vm = vmPool.acquire();
+        try {
+            for (JqValue input : inputs) {
+                for (JqValue v : vm.execute(input)) {
+                    output.accept(v);
+                }
             }
+        } finally {
+            vmPool.release(vm);
         }
     }
 
@@ -502,47 +535,53 @@ public final class JqProgram {
                 && strictOptions.duplicatePolicy()
                         == io.hyperfoil.tools.jjq.value.ParseOptions.DuplicatePolicy.TRUST_UNIQUE;
         VirtualMachine vm = null;
-        byte[] raw;
-        while ((raw = reader.nextRawBytes()) != null) {
-            if (strictOptions == null) {
-                if (shape == ProgramShape.IDENTITY) {
-                    output.accept(JqValues.parse(raw));
-                    continue;
-                }
-                if (plan != null) {
-                    JqValue extracted = plan.execute(raw, 0, raw.length);
-                    if (extracted != null) {
-                        output.accept(extracted);
+        try {
+            byte[] raw;
+            while ((raw = reader.nextRawBytes()) != null) {
+                if (strictOptions == null) {
+                    if (shape == ProgramShape.IDENTITY) {
+                        output.accept(JqValues.parse(raw));
                         continue;
                     }
-                }
-                JqValue val = JqValues.parse(raw);
-                if (vm == null) vm = getVM();
-                for (JqValue v : vm.execute(val)) {
-                    output.accept(v);
-                }
-            } else {
-                if (canFastStrict) {
-                    try {
+                    if (plan != null) {
                         JqValue extracted = plan.execute(raw, 0, raw.length);
-                        if (extracted != null
-                                && JqValues.strictValidate(raw, 0, raw.length, strictOptions)) {
+                        if (extracted != null) {
                             output.accept(extracted);
                             continue;
                         }
-                    } catch (RuntimeException | StackOverflowError ignored) {
-                        // Fall through to full strict parse for exact error/result.
+                    }
+                    JqValue val = JqValues.parse(raw);
+                    if (vm == null) vm = vmPool.acquire();
+                    for (JqValue v : vm.execute(val)) {
+                        output.accept(v);
+                    }
+                } else {
+                    if (canFastStrict) {
+                        try {
+                            JqValue extracted = plan.execute(raw, 0, raw.length);
+                            if (extracted != null
+                                    && JqValues.strictValidate(raw, 0, raw.length, strictOptions)) {
+                                output.accept(extracted);
+                                continue;
+                            }
+                        } catch (RuntimeException | StackOverflowError ignored) {
+                            // Fall through to full strict parse for exact error/result.
+                        }
+                    }
+                    JqValue val = JqValues.parseStrict(raw, strictOptions);
+                    if (shape == ProgramShape.IDENTITY) {
+                        output.accept(val);
+                        continue;
+                    }
+                    if (vm == null) vm = vmPool.acquire();
+                    for (JqValue v : vm.execute(val)) {
+                        output.accept(v);
                     }
                 }
-                JqValue val = JqValues.parseStrict(raw, strictOptions);
-                if (shape == ProgramShape.IDENTITY) {
-                    output.accept(val);
-                    continue;
-                }
-                if (vm == null) vm = getVM();
-                for (JqValue v : vm.execute(val)) {
-                    output.accept(v);
-                }
+            }
+        } finally {
+            if (vm != null) {
+                vmPool.release(vm);
             }
         }
     }
@@ -552,9 +591,10 @@ public final class JqProgram {
      * Returns a lazily-evaluated stream of results. Reuses a single VM instance.
      */
     public Stream<JqValue> stream(Iterable<JqValue> inputs) {
-        var vm = getVM();
+        var vm = vmPool.acquire();
         return StreamSupport.stream(inputs.spliterator(), false)
-                .flatMap(input -> vm.execute(input).stream());
+                .flatMap(input -> vm.execute(input).stream())
+                .onClose(() -> vmPool.release(vm));
     }
 
     public Bytecode getBytecode() {
@@ -566,20 +606,6 @@ public final class JqProgram {
             }
         }
         return bytecode;
-    }
-
-    /**
-     * Get or create a thread-local VM instance for this program.
-     * The VM is reused across calls on the same thread, eliminating
-     * per-call allocation of stacks, backtrack points, and evaluator.
-     */
-    private VirtualMachine getVM() {
-        VirtualMachine vm = cachedVM.get();
-        if (vm == null) {
-            vm = new VirtualMachine(getBytecode(), builtins);
-            cachedVM.set(vm);
-        }
-        return vm;
     }
 
     /**
