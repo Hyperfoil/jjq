@@ -82,6 +82,17 @@ public class JqMappedMessageBodyWriter implements MessageBodyWriter<Object> {
     @Override
     public boolean isWriteable(Class<?> type, Type genericType,
                                 Annotation[] annotations, MediaType mediaType) {
+        return handlesType(type, genericType);
+    }
+
+    /**
+     * Whether a body of this declared shape serializes through the shared
+     * dispatch: a directly mappable single object, or a homogeneous
+     * collection/map/array of mappable elements (async wrappers unwrapped).
+     * Static so the Quarkus server writer (issue #222) can share the
+     * verdict without this portable writer being a CDI bean there.
+     */
+    public static boolean handlesType(Class<?> type, Type genericType) {
         return CollectionSupport.isDirectlyMappable(type)
                 || CollectionSupport.bindsResponseThroughMapper(genericType);
     }
@@ -94,44 +105,9 @@ public class JqMappedMessageBodyWriter implements MessageBodyWriter<Object> {
         if (value == null) {
             return;
         }
-        // One identity scope per response: collection elements share the
-        // @JqId dedup a single tree conversion would apply, instead of each
-        // element entering a fresh scope and duplicating repeats.
-        try {
-            mapper.runInIdentityScope(() -> {
-                try {
-                    writeToBody(value, type, entityStream);
-                } catch (IOException e) {
-                    throw new java.io.UncheckedIOException(e);
-                }
-            });
-        } catch (java.io.UncheckedIOException e) {
-            throw e.getCause();
-        }
-    }
-
-    /**
-     * Serialize the body into the thread-local buffer and stream it. On any
-     * failure the buffer is discarded through the retention check — an
-     * oversized buffer must not stay thread-retained just because the
-     * response never completed.
-     */
-    private void writeToBody(Object value, Class<?> type, OutputStream entityStream) throws IOException {
         BytOutput out = JqValues.acquireByteBuffer();
         try {
-            if (CollectionSupport.isDirectlyMappable(type)) {
-                mapper.appendJsonBytes(value, out);
-            } else if (value instanceof java.util.Collection<?> collection) {
-                writeCollection(collection, out);
-            } else if (value instanceof java.util.Map<?, ?> map) {
-                writeMap(map, out);
-            } else if (value instanceof Object[] array) {
-                writeArray(array, out);
-            } else {
-                // Anything else (primitive arrays and containers the mapper
-                // declines) serializes through the tree exactly as before.
-                TypeConverter.toJqValue(value, mapper).appendToBytes(out);
-            }
+            serializeBody(value, type, out);
             JqValues.writeByteBuffer(out, entityStream);
         } catch (Throwable t) {
             JqValues.discardByteBuffer(out);
@@ -140,38 +116,70 @@ public class JqMappedMessageBodyWriter implements MessageBodyWriter<Object> {
     }
 
     /**
-     * Write collection elements one by one, dispatching each on its runtime
-     * type without building the intermediate element tree — the same
-     * per-element behavior as the tree path (which converts each element
-     * through its own binding), minus the {@code JqArray}/{@code JqObject}
-     * allocation. Empty collections render {@code []}.
+     * Serialize a response body into the caller's buffer under one
+     * identity scope, sharing the single-object/collection/array/map
+     * dispatch with the stream path. Quarkus REST's server writer
+     * finishes the response directly from this buffer (issue #222);
+     * callers own the buffer via {@link JqValues#acquireByteBuffer()}
+     * plus one of the release variants.
+     *
+     * <p>Static so the Quarkus server writer can call it with its own
+     * injected mapper — the portable writer is not a CDI bean in Quarkus
+     * applications (its {@code @Provider} annotation would make bean
+     * scanning register it as a second, competing serialiser).</p>
+     *
+     * @param mapper the mapper binding the body's types
+     * @param value  the body value (null serializes as {@code null})
+     * @param type   the declared or runtime body class driving dispatch
+     * @param out    the target buffer
      */
-    private void writeCollection(java.util.Collection<?> collection, BytOutput out) {
-        out.writeByte('[');
-        boolean first = true;
-        for (Object element : collection) {
-            if (!first) out.writeByte(',');
-            first = false;
-            writeElement(element, out);
-        }
-        out.writeByte(']');
+    public static void serializeBody(JqMapper mapper, Object value, Class<?> type, BytOutput out) {
+        mapper.runInIdentityScope(() -> serializeBodyInScope(mapper, value, type, out));
     }
 
-    /** Write array elements exactly like collection elements. */
-    private void writeArray(Object[] array, BytOutput out) {
-        out.writeByte('[');
-        for (int i = 0; i < array.length; i++) {
-            if (i > 0) out.writeByte(',');
-            writeElement(array[i], out);
+    /** Instance variant using this writer's injected mapper. */
+    public void serializeBody(Object value, Class<?> type, BytOutput out) {
+        serializeBody(mapper, value, type, out);
+    }
+
+    /** One identity scope per response: collection elements share the
+     *  {@code @JqId} dedup a single tree conversion would apply, instead of each
+     *  element entering a fresh scope and duplicating repeats. */
+    private static void serializeBodyInScope(JqMapper mapper, Object value, Class<?> type, BytOutput out) {
+        if (CollectionSupport.isDirectlyMappable(type)) {
+            mapper.appendJsonBytes(value, out);
+        } else if (value instanceof java.util.Collection<?> collection) {
+            mapper.appendJsonArrayBytes(collection, out);
+        } else if (value instanceof java.util.Map<?, ?> map) {
+            writeMap(map, out, mapper);
+        } else if (value instanceof Object[] array) {
+            mapper.appendJsonArrayBytes(array, out);
+        } else {
+            // Anything else (primitive arrays and containers the mapper
+            // declines) serializes through the tree exactly as before.
+            TypeConverter.toJqValue(value, mapper).appendToBytes(out);
         }
-        out.writeByte(']');
+    }
+
+    /**
+     * Write collection elements through the mapper's array fast path —
+     * one identity scope and one mapping resolution for the whole
+     * collection (issue #220). Empty collections render {@code []}.
+     */
+    private void writeCollection(java.util.Collection<?> collection, BytOutput out) {
+        mapper.appendJsonArrayBytes(collection, out);
+    }
+
+    /** Write array elements through the mapper's array fast path. */
+    private void writeArray(Object[] array, BytOutput out) {
+        mapper.appendJsonArrayBytes(array, out);
     }
 
     /**
      * Write map entries with stringified keys in iteration order, matching
      * the tree path's {@code String.valueOf} keys.
      */
-    private void writeMap(java.util.Map<?, ?> map, BytOutput out) {
+    private static void writeMap(java.util.Map<?, ?> map, BytOutput out, JqMapper mapper) {
         out.writeByte('{');
         boolean first = true;
         for (var entry : map.entrySet()) {
@@ -179,20 +187,20 @@ public class JqMappedMessageBodyWriter implements MessageBodyWriter<Object> {
             first = false;
             JqValues.appendJsonString(out, String.valueOf(entry.getKey()));
             out.writeByte(':');
-            writeElement(entry.getValue(), out);
+            writeElement(entry.getValue(), out, mapper);
         }
         out.writeByte('}');
     }
 
     /**
-     * Dispatch one collection element or map value on its runtime type,
-     * mirroring {@code TypeConverter.toJqValue} endpoint by endpoint:
+     * Dispatch one map value on its runtime type, mirroring
+     * {@code TypeConverter.toJqValue} endpoint by endpoint:
      * {@code JqValue} passes through, enums render by wire name through the
      * tree, everything else binds through the mapper (null-safe, generated
      * mappings write directly, reflection falls back to the tree with
      * identical output).
      */
-    private void writeElement(Object element, BytOutput out) {
+    private static void writeElement(Object element, BytOutput out, JqMapper mapper) {
         if (element instanceof JqValue jv) {
             JqValues.appendJqValue(out, jv);
         } else if (element != null && element.getClass().isEnum()) {

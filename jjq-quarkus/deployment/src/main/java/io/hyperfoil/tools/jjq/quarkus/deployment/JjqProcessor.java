@@ -29,6 +29,7 @@ import io.hyperfoil.tools.jjq.jakarta.JqMappedMessageBodyWriter;
 import io.hyperfoil.tools.jjq.jakarta.JqValueMessageBodyReader;
 import io.hyperfoil.tools.jjq.jakarta.JqValueMessageBodyWriter;
 import io.hyperfoil.tools.jjq.jakarta.JqValueParamConverterProvider;
+import io.hyperfoil.tools.jjq.quarkus.runtime.JjqServerMessageBodyWriter;
 import io.hyperfoil.tools.jjq.mapper.BindingSchema;
 import io.hyperfoil.tools.jjq.mapper.DirectReadFallbackException;
 import io.hyperfoil.tools.jjq.mapper.DirectReader;
@@ -168,7 +169,13 @@ public class JjqProcessor {
 
     private static final String[] BODY_PROVIDER_CLASSES = {
             JqMappedMessageBodyReader.class.getName(),
-            JqMappedMessageBodyWriter.class.getName(),
+            // JqMappedMessageBodyWriter is deliberately NOT a bean: its
+            // @Provider annotation would make Quarkus bean scanning
+            // register it as a serialiser alongside JjqServerMessageBodyWriter
+            // (which then loses selection). It stays a plain class serving
+            // non-Quarkus runtimes; the Quarkus writer shares its logic
+            // through static handlesType/serializeBody.
+            JjqServerMessageBodyWriter.class.getName(),
             JqValueMessageBodyReader.class.getName(),
             JqValueMessageBodyWriter.class.getName(),
             JqValueParamConverterProvider.class.getName(),
@@ -2462,8 +2469,16 @@ public class JjqProcessor {
                 .setBuiltin(true)
                 .setRuntimeType(RuntimeType.SERVER)
                 .build());
+        // The Quarkus REST server writer (issue #222) carries the response
+        // path: it finishes the body with one exact-length end(byte[]) and
+        // Content-Length instead of streaming through VertxOutputStream.
+        // The portable JqMappedMessageBodyWriter stays a bean (injected by
+        // the server writer for serialization and the interceptor-path
+        // stream fallback) but is no longer registered as a serialiser —
+        // two writers claiming Object.class+JSON would race selection.
         additionalWriters.produce(new MessageBodyWriterBuildItem.Builder(
-                JqMappedMessageBodyWriter.class.getName(), Object.class.getName())
+                io.hyperfoil.tools.jjq.quarkus.runtime.JjqServerMessageBodyWriter.class.getName(),
+                Object.class.getName())
                 .setMediaTypeStrings(List.of(JSON))
                 .setBuiltin(true)
                 .setRuntimeType(RuntimeType.SERVER)
