@@ -353,10 +353,7 @@ public final class BytOutput {
                 i = escapeCleanCharsVector(scratch, len, dst, p);
                 p += i;
             }
-            // Scan-only loop: no stores, so the loop carries only i.
-            // The clean prefix [start, i) is all < 0x80, so the String's
-            // own low-byte copy is exact for either coder (an arraycopy of
-            // the Latin-1 value array) and lands straight in the output.
+            // [start, i) is all < 0x80, so getBytes' low-byte copy is exact.
             final int start = i;
             for (; i < len; i++) {
                 char c = scratch[i];
