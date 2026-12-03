@@ -303,21 +303,34 @@ public final class BytOutput {
             int p = pos;
             dst[p++] = '"';
             int i = 0;
-            if (ESCAPE_KERNEL_PRESENT && len >= ESCAPE_CHAR_MIN_LEN) {
-                i = escapeCleanCharsVector(scratch, len, dst, p);
-                p += i;
-            }
-            // [start, i) is all < 0x80, so getBytes' low-byte copy is exact.
-            final int start = i;
-            for (; i < len; i++) {
-                char c = scratch[i];
-                if (CLEAN_ASCII_ID[c & 0xFF] != c) {
-                    break;
+            if (len < ESCAPE_CHAR_MIN_LEN) {
+                // Below 16 chars, fuse the clean-ASCII store into the scan loop
+                // instead of calling String.getBytes (which invokes an
+                // arraycopy stub on JDK < 27 Zen 4, JDK-8376794).
+                for (; i < len; i++) {
+                    char c = scratch[i];
+                    if (CLEAN_ASCII_ID[c & 0xFF] != c) {
+                        break;
+                    }
+                    dst[p++] = (byte) c;
                 }
-            }
-            if (i > start) {
-                copyAsciiPrefix(s, start, i, dst, p);
-                p += i - start;
+            } else {
+                if (ESCAPE_KERNEL_PRESENT) {
+                    i = escapeCleanCharsVector(scratch, len, dst, p);
+                    p += i;
+                }
+                // [start, i) is all < 0x80, so getBytes' low-byte copy is exact.
+                final int start = i;
+                for (; i < len; i++) {
+                    char c = scratch[i];
+                    if (CLEAN_ASCII_ID[c & 0xFF] != c) {
+                        break;
+                    }
+                }
+                if (i > start) {
+                    copyAsciiPrefix(s, start, i, dst, p);
+                    p += i - start;
+                }
             }
             if (i == len) {
                 dst[p++] = '"';
@@ -404,21 +417,34 @@ public final class BytOutput {
             byte[] dst = buf; // capture after ensureCapacity, which may replace it
             int p = pos;
             int i = 0;
-            if (ESCAPE_KERNEL_PRESENT && len >= ESCAPE_CHAR_MIN_LEN) {
-                i = escapeCleanCharsVector(scratch, len, dst, p);
-                p += i;
-            }
-            // [start, i) is all < 0x80, so getBytes' low-byte copy is exact.
-            final int start = i;
-            for (; i < len; i++) {
-                char c = scratch[i];
-                if (CLEAN_ASCII_ID[c & 0xFF] != c) {
-                    break;
+            if (len < ESCAPE_CHAR_MIN_LEN) {
+                // Below 16 chars, fuse the clean-ASCII store into the scan loop
+                // instead of calling String.getBytes (which invokes an
+                // arraycopy stub on JDK < 27 Zen 4, JDK-8376794).
+                for (; i < len; i++) {
+                    char c = scratch[i];
+                    if (CLEAN_ASCII_ID[c & 0xFF] != c) {
+                        break;
+                    }
+                    dst[p++] = (byte) c;
                 }
-            }
-            if (i > start) {
-                copyAsciiPrefix(s, start, i, dst, p);
-                p += i - start;
+            } else {
+                if (ESCAPE_KERNEL_PRESENT) {
+                    i = escapeCleanCharsVector(scratch, len, dst, p);
+                    p += i;
+                }
+                // [start, i) is all < 0x80, so getBytes' low-byte copy is exact.
+                final int start = i;
+                for (; i < len; i++) {
+                    char c = scratch[i];
+                    if (CLEAN_ASCII_ID[c & 0xFF] != c) {
+                        break;
+                    }
+                }
+                if (i > start) {
+                    copyAsciiPrefix(s, start, i, dst, p);
+                    p += i - start;
+                }
             }
             pos = p;
             if (i == len) {
