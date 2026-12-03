@@ -1298,17 +1298,25 @@ public final class JqValues {
      * relative to the region.
      */
     public static JqValue parseStrict(byte[] bytes, int offset, int length, ParseOptions options) {
+        validateStrictInput(bytes, offset, length, options);
+        return parseStrictBytes(bytes, offset, length, null, options, null);
+    }
+
+    /**
+     * Validate UTF-8 and (when configured) reject raw NUL bytes in a single
+     * pass, preserving UTF-8-before-NUL error precedence.
+     */
+    static void validateStrictInput(byte[] bytes, int offset, int length, ParseOptions options) {
+        if (options.nulPolicy() == ParseOptions.NulPolicy.REJECT) {
+            int res = Utf8.validateNoNul(bytes, offset, length);
+            if (res == -1) return;
+            if (res >= 0) throw utf8Error(bytes, offset, res);
+            StringBuilder sb = new StringBuilder("NUL byte rejected");
+            appendPosition(sb, bytes, offset, -res - 2);
+            throw new IllegalArgumentException(sb.toString());
+        }
         int bad = Utf8.validate(bytes, offset, length);
         if (bad >= 0) throw utf8Error(bytes, offset, bad);
-        if (options.nulPolicy() == ParseOptions.NulPolicy.REJECT) {
-            int nul = SwarUtil.findZeroByte(bytes, offset, offset + length);
-            if (nul >= 0) {
-                StringBuilder sb = new StringBuilder("NUL byte rejected");
-                appendPosition(sb, bytes, offset, nul);
-                throw new IllegalArgumentException(sb.toString());
-            }
-        }
-        return parseStrictBytes(bytes, offset, length, null, options, null);
     }
 
     /**
@@ -1331,16 +1339,7 @@ public final class JqValues {
      */
     public static JqValue parseStrict(byte[] bytes, ParseOptions options,
                                       CompiledKeys schema) {
-        int bad = Utf8.validate(bytes, 0, bytes.length);
-        if (bad >= 0) throw utf8Error(bytes, 0, bad);
-        if (options.nulPolicy() == ParseOptions.NulPolicy.REJECT) {
-            int nul = SwarUtil.findZeroByte(bytes, 0, bytes.length);
-            if (nul >= 0) {
-                StringBuilder sb = new StringBuilder("NUL byte rejected");
-                appendPosition(sb, bytes, 0, nul);
-                throw new IllegalArgumentException(sb.toString());
-            }
-        }
+        validateStrictInput(bytes, 0, bytes.length, options);
         return parseStrictBytes(bytes, 0, bytes.length, null, options, schema);
     }
 
@@ -1458,13 +1457,32 @@ public final class JqValues {
     }
 
     /** Require an exact literal at the reader position (strict mode). */
-    private static void expectLiteral(JsonByteReader r, String literal) {
-        for (int i = 0; i < literal.length(); i++) {
-            if (r.pos + i >= r.end || (r.data[r.pos + i] & 0xFF) != literal.charAt(i)) {
-                throw strictError(r, "Invalid literal, expected '" + literal + "'");
-            }
+    private static void expectTrue(JsonByteReader r) {
+        int p = r.pos;
+        if (p + 4 <= r.end && SwarUtil.loadInt(r.data, p) == 0x74727565) {
+            r.pos = p + 4;
+            return;
         }
-        r.pos += literal.length();
+        throw strictError(r, "Invalid literal, expected 'true'");
+    }
+
+    private static void expectFalse(JsonByteReader r) {
+        int p = r.pos;
+        // Caller already verified r.data[p] == 'f'; match "alse" in one int load.
+        if (p + 5 <= r.end && SwarUtil.loadInt(r.data, p + 1) == 0x616C7365) {
+            r.pos = p + 5;
+            return;
+        }
+        throw strictError(r, "Invalid literal, expected 'false'");
+    }
+
+    private static void expectNull(JsonByteReader r) {
+        int p = r.pos;
+        if (p + 4 <= r.end && SwarUtil.loadInt(r.data, p) == 0x6E756C6C) {
+            r.pos = p + 4;
+            return;
+        }
+        throw strictError(r, "Invalid literal, expected 'null'");
     }
 
     private static boolean isHexByte(int b) {
@@ -1740,16 +1758,7 @@ public final class JqValues {
         private int positionalHint;
 
         private JqCursor(byte[] bytes, ParseOptions options) {
-            int bad = Utf8.validate(bytes, 0, bytes.length);
-            if (bad >= 0) throw utf8Error(bytes, 0, bad);
-            if (options.nulPolicy() == ParseOptions.NulPolicy.REJECT) {
-                int nul = SwarUtil.findZeroByte(bytes, 0, bytes.length);
-                if (nul >= 0) {
-                    StringBuilder sb = new StringBuilder("NUL byte rejected");
-                    appendPosition(sb, bytes, 0, nul);
-                    throw new IllegalArgumentException(sb.toString());
-                }
-            }
+            validateStrictInput(bytes, 0, bytes.length, options);
             this.options = options;
             JsonByteReader reader = new JsonByteReader(bytes, 0, bytes.length);
             reader.strict = true;
@@ -2819,10 +2828,47 @@ public final class JqValues {
         // post-order, so for nested schemas the previous completed object is never the same
         // schema and a one-entry cache never hits.
         private static final int SCHEMA_CACHE_SIZE = 8;
+        private static final int MAX_SPECULATIVE_KEYS = 256;
         // Allocated on first use, not in the constructor: small documents
         // never need either table.
         private String[][] schemaCache;
         private int schemaCacheNext;
+        // Speculative key-shape cache: promoted lazily once a schema repeats at
+        // least twice (3+ matching objects), so single objects and tiny 2-3 item
+        // arrays pay zero setup while larger repeated arrays match expected UTF-8
+        // key bytes directly with zero String[] allocation, zero key interning,
+        // and zero duplicate-key scans.
+        KeyShape previousShape;
+        private KeyShape[] shapeCache;
+        private int schemaRepeatHits;
+
+        static final class KeyShape {
+            final String[] keys;
+            final byte[][] rawBytes; // UTF-8 unescaped key bytes; null entry forces full key parse
+
+            KeyShape(String[] keys, byte[][] rawBytes) {
+                this.keys = keys;
+                this.rawBytes = rawBytes;
+            }
+
+            static KeyShape of(String[] keys) {
+                int n = keys.length;
+                byte[][] raw = new byte[n][];
+                for (int i = 0; i < n; i++) {
+                    String k = keys[i];
+                    boolean plain = true;
+                    for (int j = 0; j < k.length(); j++) {
+                        char c = k.charAt(j);
+                        if (c < 0x20 || c == '"' || c == '\\') {
+                            plain = false;
+                            break;
+                        }
+                    }
+                    raw[i] = plain ? k.getBytes(StandardCharsets.UTF_8) : null;
+                }
+                return new KeyShape(keys, raw);
+            }
+        }
         // Per-depth scratch buffers for objects with more than 8 members. The member count
         // is unknown until '}', so the arrays must grow; growing them fresh per object is
         // the doubling garbage this avoids. Keys at 2*depth, values at 2*depth+1.
@@ -2969,15 +3015,72 @@ public final class JqValues {
             if (prev != null && prev.length == count) {
                 int i = 0;
                 while (i < count && prev[i] == keys[i]) i++;
-                if (i == count) return prev;
+                if (i == count) {
+                    if (++schemaRepeatHits >= 3) promoteShape(prev);
+                    return prev;
+                }
             }
             String[][] cache = schemaCache;
             if (cache == null) return null;
-            for (String[] c : cache) {
+            for (int idx = 0; idx < cache.length; idx++) {
+                String[] c = cache[idx];
                 if (c == null || c.length != count) continue;
                 int i = 0;
                 while (i < count && c[i] == keys[i]) i++;
-                if (i == count) { previousKeys = c; return c; }
+                if (i == count) {
+                    previousKeys = c;
+                    if (++schemaRepeatHits >= 3) promoteShapeAt(idx, c);
+                    return c;
+                }
+            }
+            return null;
+        }
+
+        private void promoteShape(String[] keys) {
+            if (keys.length == 0 || keys.length > MAX_SPECULATIVE_KEYS) return;
+            KeyShape ps = previousShape;
+            if (ps != null && ps.keys == keys) return;
+            String[][] cache = schemaCache;
+            if (cache != null) {
+                for (int i = 0; i < cache.length; i++) {
+                    if (cache[i] == keys) {
+                        promoteShapeAt(i, keys);
+                        return;
+                    }
+                }
+            }
+            previousShape = KeyShape.of(keys);
+        }
+
+        private void promoteShapeAt(int idx, String[] keys) {
+            if (keys.length == 0 || keys.length > MAX_SPECULATIVE_KEYS) return;
+            KeyShape[] sc = shapeCache;
+            if (sc == null) {
+                sc = new KeyShape[SCHEMA_CACHE_SIZE];
+                shapeCache = sc;
+            }
+            KeyShape shape = sc[idx];
+            if (shape == null || shape.keys != keys) {
+                shape = KeyShape.of(keys);
+                sc[idx] = shape;
+            }
+            previousShape = shape;
+        }
+
+        /** Match key 0 against promoted shapes when previousShape missed (nested/rotating schemas). */
+        KeyShape matchShapeAtKey0(byte[] d, int start, int end, KeyShape skip) {
+            KeyShape[] sc = shapeCache;
+            if (sc == null) return null;
+            for (int i = 0; i < sc.length; i++) {
+                KeyShape shape = sc[i];
+                if (shape == null || shape == skip) continue;
+                byte[] exp = shape.rawBytes[0];
+                if (exp == null) continue;
+                int close = start + exp.length;
+                if (close < end && d[close] == '"'
+                        && java.util.Arrays.equals(d, start, close, exp, 0, exp.length)) {
+                    return shape;
+                }
             }
             return null;
         }
@@ -2989,8 +3092,10 @@ public final class JqValues {
                 cache = new String[SCHEMA_CACHE_SIZE][];
                 schemaCache = cache;
             }
-            cache[schemaCacheNext] = exactKeys;
-            schemaCacheNext = (schemaCacheNext + 1) & (SCHEMA_CACHE_SIZE - 1);
+            int slot = schemaCacheNext;
+            cache[slot] = exactKeys;
+            if (shapeCache != null) shapeCache[slot] = null;
+            schemaCacheNext = (slot + 1) & (SCHEMA_CACHE_SIZE - 1);
         }
 
         int peek() { return data[pos] & 0xFF; }
@@ -3442,9 +3547,9 @@ public final class JqValues {
             case '{' -> parseObjectBytes(r, depth + 1);
             case '[' -> parseArrayBytes(r, depth);
             case '"' -> parseStringBytes(r);
-            case 't' -> { expectLiteral(r, "true"); yield JqBoolean.TRUE; }
-            case 'f' -> { expectLiteral(r, "false"); yield JqBoolean.FALSE; }
-            case 'n' -> { expectLiteral(r, "null"); yield JqNull.NULL; }
+            case 't' -> { expectTrue(r); yield JqBoolean.TRUE; }
+            case 'f' -> { expectFalse(r); yield JqBoolean.FALSE; }
+            case 'n' -> { expectNull(r); yield JqNull.NULL; }
             case 'N' -> throw strictError(r, "NaN is not valid JSON");
             case 'I' -> throw strictError(r, "Infinity is not valid JSON");
             default -> parseNumberBytes(r);
@@ -3558,9 +3663,98 @@ public final class JqValues {
         r.skipWs();
         if (r.pos < r.end && (r.data[r.pos] & 0xFF) == '}') { r.pos++; return JqObject.EMPTY; }
 
-        String[] keys = new String[8];
-        JqValue[] values = new JqValue[8];
+        JsonByteReader.KeyShape predicted = (r.schema == null) ? r.previousShape : null;
+        if (predicted != null) {
+            JqObject fast = tryParseObjectWithShape(r, depth, predicted);
+            if (fast != null) return fast;
+        }
+        return parseObjectBytesGeneral(r, depth, null, null, 0);
+    }
+
+    /**
+     * Speculative fast path for repeated object shapes: matches expected UTF-8
+     * key bytes directly with zero {@code String[]} allocation, zero key
+     * interning or {@code ThreadLocal} L1 probes, zero duplicate-key scans,
+     * and an exact pre-sized {@code JqValue[]}. Returns {@code null} only if
+     * key 0 misses all promoted shapes (leaving {@code r.pos} at key 0's quote).
+     */
+    private static JqObject tryParseObjectWithShape(JsonByteReader r, int depth,
+                                                    JsonByteReader.KeyShape predicted) {
+        final byte[] d = r.data;
+        final int e = r.end;
+        if (r.pos >= e || d[r.pos] != '"') {
+            throw new IllegalArgumentException("Expected '\"' for object key");
+        }
+        int k0Start = r.pos + 1;
+        byte[] exp0 = predicted.rawBytes[0];
+        if (exp0 == null || k0Start + exp0.length >= e || d[k0Start + exp0.length] != '"'
+                || !java.util.Arrays.equals(d, k0Start, k0Start + exp0.length, exp0, 0, exp0.length)) {
+            predicted = r.matchShapeAtKey0(d, k0Start, e, predicted);
+            if (predicted == null) return null;
+        }
+        byte[][] raw = predicted.rawBytes;
+        int expectedLen = raw.length;
+        JqValue[] values = new JqValue[expectedLen];
+        r.pos = k0Start + raw[0].length + 1;
         int count = 0;
+        while (true) {
+            r.skipWs();
+            if (r.strict && (r.pos >= e || d[r.pos] != ':')) {
+                throw strictError(r, "Expected ':' in object");
+            }
+            r.pos++; // skip :
+            values[count++] = parseValueBytes(r, depth);
+            r.skipWs();
+            if (r.pos >= e || d[r.pos] == '}') {
+                if (r.pos >= e && r.strict) throw strictError(r, "Unterminated object");
+                r.pos++;
+                if (count == expectedLen) {
+                    r.previousShape = predicted;
+                    return JqObject.ofArrays(predicted.keys, values, count);
+                }
+                String[] exactKeys = java.util.Arrays.copyOf(predicted.keys, count);
+                JqValue[] exactVals = java.util.Arrays.copyOf(values, count);
+                r.rememberKeys(exactKeys);
+                return JqObject.ofArrays(exactKeys, exactVals, count);
+            }
+            if (r.strict && d[r.pos] != ',') {
+                throw strictError(r, "Expected ',' or '}' in object");
+            }
+            r.pos++; // skip ,
+            r.skipWs();
+            if (r.pos >= e || d[r.pos] != '"') {
+                throw new IllegalArgumentException("Expected '\"' for object key");
+            }
+            if (count < expectedLen) {
+                byte[] exp = raw[count];
+                if (exp != null) {
+                    int start = r.pos + 1;
+                    int close = start + exp.length;
+                    if (close < e && d[close] == '"'
+                            && java.util.Arrays.equals(d, start, close, exp, 0, exp.length)) {
+                        r.pos = close + 1;
+                        continue;
+                    }
+                }
+            }
+            return parseObjectBytesGeneral(r, depth, predicted.keys, values, count);
+        }
+    }
+
+    private static JqObject parseObjectBytesGeneral(JsonByteReader r, int depth,
+                                                    String[] prefixKeys, JqValue[] prefixValues,
+                                                    int count) {
+        String[] keys;
+        JqValue[] values;
+        if (prefixKeys == null) {
+            keys = new String[8];
+            values = new JqValue[8];
+        } else {
+            int cap = Math.max(8, Math.max(prefixValues.length, count + 1));
+            keys = new String[cap];
+            System.arraycopy(prefixKeys, 0, keys, 0, count);
+            values = (prefixValues.length >= cap) ? prefixValues : java.util.Arrays.copyOf(prefixValues, cap);
+        }
         // Whether the arrays ever grew into scratch buffers. KEEP_LAST can
         // leave the final count at or below 8 after growing, so the scratch
         // decision must not be inferred from the count alone — otherwise the
@@ -3747,43 +3941,47 @@ public final class JqValues {
 
     /** Parse a JSON string value from bytes, returning a deferred JqString. */
     private static JqString parseStringBytes(JsonByteReader r) {
-        r.pos++; // skip opening "
-        int contentStart = r.pos;
+        final byte[] d = r.data;
+        final int e = r.end;
+        int p = r.pos + 1; // skip opening "
+        int contentStart = p;
 
         // SWAR fast path: scan 8 bytes at a time for quote or backslash.
         // In valid UTF-8, 0x22 (") and 0x5C (\) only appear as single-byte
         // characters -- continuation bytes are 0x80-0xBF, so byte scanning is safe.
-        while (r.pos + 8 <= r.end) {
-            long word = SwarUtil.loadLong(r.data, r.pos);
+        while (p + 8 <= e) {
+            long word = SwarUtil.loadLong(d, p);
             long quoteHits = SwarUtil.applyPattern(word, SwarUtil.QUOTE_PATTERN);
             long bsHits = SwarUtil.applyPattern(word, SwarUtil.BACKSLASH_PATTERN);
             long anyHit = quoteHits | bsHits;
             if (anyHit != 0) {
-                r.pos += SwarUtil.getIndex(anyHit);
-                int b = r.data[r.pos] & 0xFF;
-                if (b == '"') {
-                    int contentEnd = r.pos;
-                    r.pos++;
-                    return JqString.deferredBytes(r.data, contentStart, contentEnd, false);
+                int idx = SwarUtil.getIndex(anyHit);
+                p += idx;
+                // Lowest set bit of anyHit marks the first hit; if it is not in bsHits, it is '"'.
+                if ((bsHits & (anyHit & -anyHit)) == 0) {
+                    r.pos = p + 1;
+                    return JqString.deferredBytes(d, contentStart, p, false);
                 }
                 // Must be backslash
+                r.pos = p;
                 return parseDeferredWithEscapesBytes(r, contentStart);
             }
-            r.pos += 8;
+            p += 8;
         }
         // Scalar tail for remaining < 8 bytes
-        while (r.pos < r.end) {
-            int b = r.data[r.pos] & 0xFF;
+        while (p < e) {
+            byte b = d[p];
             if (b == '"') {
-                int contentEnd = r.pos;
-                r.pos++;
-                return JqString.deferredBytes(r.data, contentStart, contentEnd, false);
+                r.pos = p + 1;
+                return JqString.deferredBytes(d, contentStart, p, false);
             }
             if (b == '\\') {
+                r.pos = p;
                 return parseDeferredWithEscapesBytes(r, contentStart);
             }
-            r.pos++;
+            p++;
         }
+        r.pos = p;
         throw new IllegalArgumentException("Unterminated string");
     }
 
@@ -4174,89 +4372,105 @@ public final class JqValues {
     }
 
     static JqNumber parseNumberBytes(JsonByteReader r) {
-        int start = r.pos;
+        final byte[] d = r.data;
+        final int e = r.end;
+        final int start = r.pos;
+        int p = start;
         boolean negative = false;
 
-        if (r.pos < r.end && (r.data[r.pos] & 0xFF) == '-') {
+        if (p < e && d[p] == '-') {
             negative = true;
-            r.pos++;
-            if (r.pos < r.end) {
-                if ((r.data[r.pos] & 0xFF) == 'I') {
+            p++;
+            if (p < e) {
+                byte next = d[p];
+                if (next == 'I') {
+                    r.pos = p;
                     if (r.strict) throw strictError(r, "Infinity is not valid JSON");
-                    r.pos += 8;
+                    r.pos = p + 8;
                     return JqNumber.of(Double.NEGATIVE_INFINITY);
                 }
-                if ((r.data[r.pos] & 0xFF) == 'N') {
+                if (next == 'N') {
+                    r.pos = p;
                     if (r.strict) throw strictError(r, "NaN is not valid JSON");
-                    r.pos += 3;
+                    r.pos = p + 3;
                     return JqNumber.of(Double.NaN);
                 }
             }
         }
 
         long acc = 0;
-        int intDigitCount = 0;
-        while (r.pos < r.end) {
-            int d = (r.data[r.pos] & 0xFF) - '0';
-            if (d < 0 || d > 9) break;
+        int intStart = p;
+        while (p < e) {
+            int digit = d[p] - '0';
+            if (Integer.compareUnsigned(digit, 9) > 0) break;
             // No overflow bookkeeping: at most 18 digits reach the fast
             // paths below and 10^18-1 fits in a long, so any wraparound
             // implies 19+ digits, which the count gates reject anyway.
-            acc = acc * 10 + d;
-            intDigitCount++;
-            r.pos++;
+            acc = acc * 10 + digit;
+            p++;
         }
+        int intDigitCount = p - intStart;
 
         boolean isDecimal = false;
         long fracPart = 0;
         int fracCount = 0;
-        if (r.pos < r.end && (r.data[r.pos] & 0xFF) == '.') {
+        if (p < e && d[p] == '.') {
             isDecimal = true;
-            r.pos++;
-            while (r.pos < r.end) {
-                int d = (r.data[r.pos] & 0xFF) - '0';
-                if (d < 0 || d > 9) break;
-                if (fracCount < 18) { fracPart = fracPart * 10 + d; fracCount++; }
-                r.pos++;
+            p++;
+            while (p < e) {
+                int digit = d[p] - '0';
+                if (Integer.compareUnsigned(digit, 9) > 0) break;
+                if (fracCount < 18) { fracPart = fracPart * 10 + digit; fracCount++; }
+                p++;
             }
-            if (r.strict && fracCount == 0) throw strictError(r, "Invalid number");
+            if (r.strict && fracCount == 0) {
+                r.pos = p;
+                throw strictError(r, "Invalid number");
+            }
         }
 
         int expValue = 0;
         int expCount = 0;
-        if (r.pos < r.end && ((r.data[r.pos] & 0xFF) == 'e' || (r.data[r.pos] & 0xFF) == 'E')) {
+        if (p < e && (d[p] == 'e' || d[p] == 'E')) {
             isDecimal = true;
-            r.pos++;
+            p++;
             boolean expNegative = false;
-            if (r.pos < r.end && (r.data[r.pos] & 0xFF) == '-') { expNegative = true; r.pos++; }
-            else if (r.pos < r.end && (r.data[r.pos] & 0xFF) == '+') { r.pos++; }
+            if (p < e) {
+                byte sign = d[p];
+                if (sign == '-') { expNegative = true; p++; }
+                else if (sign == '+') { p++; }
+            }
             // Leading zeros are not significant in an exponent (valid JSON
             // per RFC 8259): skip them so the 9-digit accumulation window
             // and the fast-path digit count cover significant digits only.
             // Without this, 10+ digit exponents burned the window on zeros
             // and "1e0000000001" read as 1e0 (issue #216). A lone trailing
             // zero is the exponent's value and stays counted.
-            while (r.pos + 1 < r.end && (r.data[r.pos] & 0xFF) == '0'
-                    && (r.data[r.pos + 1] & 0xFF) >= '0' && (r.data[r.pos + 1] & 0xFF) <= '9') {
-                r.pos++;
+            while (p + 1 < e && d[p] == '0'
+                    && Integer.compareUnsigned(d[p + 1] - '0', 9) <= 0) {
+                p++;
             }
-            while (r.pos < r.end) {
-                int d = (r.data[r.pos] & 0xFF) - '0';
-                if (d < 0 || d > 9) break;
+            while (p < e) {
+                int digit = d[p] - '0';
+                if (Integer.compareUnsigned(digit, 9) > 0) break;
                 // Past 9 digits the magnitude is decisive (far outside the
                 // ±18 fast-path window); keep counting digits for validation
                 // but stop accumulating so the int cannot wrap around.
-                if (expCount < 9) expValue = expValue * 10 + d;
+                if (expCount < 9) expValue = expValue * 10 + digit;
                 expCount++;
-                r.pos++;
+                p++;
             }
-            if (r.strict && expCount == 0) throw strictError(r, "Invalid number");
+            if (r.strict && expCount == 0) {
+                r.pos = p;
+                throw strictError(r, "Invalid number");
+            }
             if (expNegative) expValue = -expValue;
         }
 
+        r.pos = p;
+
         // Single branch when off: canonical numbers short-circuit before any load.
-        if (r.strict && (intDigitCount == 0 || (intDigitCount > 1
-                && (r.data[negative ? start + 1 : start] & 0xFF) == '0'))) {
+        if (r.strict && (intDigitCount == 0 || (intDigitCount > 1 && d[intStart] == '0'))) {
             throw strictError(r, "Invalid number");
         }
 
@@ -4290,7 +4504,7 @@ public final class JqValues {
             }
         }
 
-        return parseNumberFallback(r.data, start, r.pos, isDecimal, negative);
+        return parseNumberFallback(d, start, p, isDecimal, negative);
     }
 
     /** Numeric tokens contain only ASCII; BigDecimal can parse the copied slice directly. */

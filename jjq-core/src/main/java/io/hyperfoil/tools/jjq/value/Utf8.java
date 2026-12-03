@@ -34,6 +34,64 @@ public final class Utf8 {
         return validateBulk(bytes, offset, end);
     }
 
+    /**
+     * Validate a byte range as UTF-8 and detect raw NUL ({@code 0x00}) bytes
+     * in a single SWAR pass. Preserves UTF-8-before-NUL error precedence:
+     * returns {@code -1} when valid and NUL-free, {@code >= 0} for the offset
+     * of the first malformed UTF-8 sequence, or {@code -(nulOffset + 2)}
+     * ({@code <= -2}) when UTF-8 is valid but a NUL byte appears at
+     * {@code nulOffset}.
+     */
+    static int validateNoNul(byte[] bytes, int offset, int length) {
+        int end = offset + length;
+        int firstNul = -1;
+        int i = offset;
+        if (length >= 64) {
+            while (i < end) {
+                while (i + 32 <= end) {
+                    long w0 = SwarUtil.loadLong(bytes, i);
+                    long w1 = SwarUtil.loadLong(bytes, i + 8);
+                    long w2 = SwarUtil.loadLong(bytes, i + 16);
+                    long w3 = SwarUtil.loadLong(bytes, i + 24);
+                    long bad = (w0 | (w0 - 0x0101010101010101L))
+                             | (w1 | (w1 - 0x0101010101010101L))
+                             | (w2 | (w2 - 0x0101010101010101L))
+                             | (w3 | (w3 - 0x0101010101010101L));
+                    if ((bad & 0x8080808080808080L) != 0) break;
+                    i += 32;
+                }
+                while (i + 8 <= end) {
+                    long w = SwarUtil.loadLong(bytes, i);
+                    if (((w | (w - 0x0101010101010101L)) & 0x8080808080808080L) != 0) break;
+                    i += 8;
+                }
+                if (i >= end) break;
+                int b = bytes[i] & 0xFF;
+                if (b < 0x80) {
+                    if (b == 0 && firstNul < 0) firstNul = i;
+                    i++;
+                    continue;
+                }
+                int next = sequenceEnd(bytes, i, end);
+                if (next < 0) return i;
+                i = next;
+            }
+        } else {
+            while (i < end) {
+                int b = bytes[i] & 0xFF;
+                if (b < 0x80) {
+                    if (b == 0 && firstNul < 0) firstNul = i;
+                    i++;
+                    continue;
+                }
+                int next = sequenceEnd(bytes, i, end);
+                if (next < 0) return i;
+                i = next;
+            }
+        }
+        return firstNul < 0 ? -1 : -(firstNul + 2);
+    }
+
     private static int validateBulk(byte[] bytes, int i, int end) {
         while (i < end) {
             int b = bytes[i] & 0xFF;

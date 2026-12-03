@@ -78,16 +78,7 @@ final class TapeParser {
                 }
             }
         }
-        int bad = Utf8.validate(d, offset, length);
-        if (bad >= 0) throw JqValues.utf8Error(d, offset, bad);
-        if (options.nulPolicy() == ParseOptions.NulPolicy.REJECT) {
-            int nul = SwarUtil.findZeroByte(d, offset, offset + length);
-            if (nul >= 0) {
-                StringBuilder sb = new StringBuilder("NUL byte rejected");
-                JqValues.appendPosition(sb, d, offset, nul);
-                throw new IllegalArgumentException(sb.toString());
-            }
-        }
+        JqValues.validateStrictInput(d, offset, length, options);
         return new Builder(d, offset, length, true, options.maxDepth(),
                 options.bomPolicy(), options.duplicatePolicy(),
                 options.loneSurrogatePolicy() == ParseOptions.LoneSurrogatePolicy.REPLACE)
