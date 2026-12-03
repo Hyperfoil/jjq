@@ -109,12 +109,36 @@ ns/op, lower is better):
 | `ser_enums` (~110 B) | **42.8 ns** | — | — | **50.6 ns** | — |
 | `ser_collections` (~500 B) | **120.6 ns** | — | — | **116.7 ns** | — |
 | `ser_order` (~300 B, list of items) | **219–248 ns** | — | — | **192.5 ns** | — |
-| `ser_heroList` (16 KB, 100 mock heroes) | **8,918 ns** | — | — | **9,244 ns** | — |
-| `ser_heroListReal` (81 KB, 100 real heroes) | **27,858 ns** *(vector: 19,012 ns)* | — | — | **27,703 ns** | — |
+| `ser_heroList` (16 KB, 100 mock heroes) | **8,918 ns** *(vector: **6,936 ns**)* | — | — | **9,244 ns** | — |
+| `ser_heroListReal` (81 KB, 100 real heroes) | **27,858 ns** *(vector: **18,490 ns**)* | — | — | **27,703 ns** | — |
 
 On sub-1 KB objects, jjq allocates **96–144 B/op** (just the returned `byte[]`)
 vs Jackson 3's **608–664 B/op**, and maintains a **2.1–3.1×** latency advantage
 on both Temurin 27 and Temurin 25.
+
+### 3.1 Zero-Allocation 512-bit SIMD Escaping (`jjq-vector`, JDK 27+)
+
+When the optional `jjq-vector` module is on the classpath with
+`--add-modules jdk.incubator.vector`, `BytOutput` dispatches strings `>= 16`
+chars (both single-window `<= 8192` and multi-window `> 8192`) to
+`VectorEscapeCopyKernel.escapeChars` (`ShortVector.SPECIES_512` →
+`ByteVector.SPECIES_256` on AVX-512; `SPECIES_256` → `SPECIES_128` on AVX2)
+directly over the retained `char[8192]` scratch — **zero intermediate heap
+allocation**, no `String.getBytes(UTF_8)` copy, and SIMD resumption after ASCII
+escapes and sparse non-ASCII characters (`37f65e0c`).
+
+Temurin 27 JMH (3 forks, `-prof gc`, pinned CPU 6, Ryzen 7 7800X3D AVX-512):
+
+| Benchmark | Scalar | Old `jjq-vector` (`getBytes`) | Zero-alloc 512-bit | vs Scalar | Alloc/op |
+|---|---:|---:|---:|---:|---:|
+| `ser_heroListReal` (81 KB, interleaved) | 30.3 µs | 21.4 µs (155.8 KB) | **18.5 µs** | **−39.0%** | **81.2 KB** (−47.9%, +0 B) |
+| `ser_heroList` (16 KB, interleaved) | 9.93 µs | 6.94 µs | **6.94 µs** | **−30.1%** | **16.1 KB** (+0 B) |
+| ASCII clean `64` / `100` chars | 60.2 / 69.5 ns | 79.9 / 94.1 ns | **44.0 / 50.8 ns** | **−26.8% / −26.9%** | **80 / 120 B** (−50%, +0 B) |
+| ASCII clean `512` / `2048` / `8192` | 178 / 725 / 3,091 ns | 112 / 472 / 2,540 ns | **105 / 344 / 1,866 ns** | **−40% to −53%** | **−50%** (+0 B) |
+| ASCII clean `16384` (multi-window) | 15,074 ns | 3,839 ns | **3,418 ns** | **−77.3%** | **16.4 KB** (−50%, +0 B) |
+| ASCII 1% escapes `512` / `2048` / `8192` / `16384` | 676 / 2,696 / 11,009 / 21,866 ns | 480 / 2,085 / 13,208 / 26,211 ns | **260 / 1,043 / 5,393 / 9,764 ns** | **−51% to −62%** | **−50%** (+0 B) |
+| ASCII 10% escapes `100` / `512` / `2048` / `8192` | 294 / 1,380 / 5,512 / 22,153 ns | 281 / 1,034 / 4,223 / 22,330 ns | **232 / 898 / 3,503 / 17,332 ns** | **−21% to −37%** | **−50%** (+0 B) |
+| Mixed 40% UTF-16 `8192` (0% / 1% esc) | 35.1 / 43.7 µs | 41.3 / 53.7 µs (50.7 KB) | **35.9 / 45.0 µs** | tie (+2–3%) | **13.1 KB** (4× less) |
 
 ---
 
@@ -355,6 +379,17 @@ taskset -c 6 java -jar "$JAR" \
 taskset -c 6 java -jar "$JAR" "JqEscapeBenchmark.ser_jjq_writeJsonString_batch" \
   -p stringLength=5,16,32,100 -p escapePercentage=0,1 -p script=ascii -p profileMode=clean,mixed \
   -f 3 -wi 5 -i 5 -prof gc
+
+# 3b) Zero-alloc 512-bit jjq-vector escaping & hero-list (JDK 27+)
+mvn -q package -DskipTests -pl jjq-vector
+VEC_JAR=jjq-vector/target/jjq-vector-0.2.5-SNAPSHOT.jar
+taskset -c 6 java -cp "$VEC_JAR:$JAR" org.openjdk.jmh.Main \
+  "JqMapperBenchmark.ser_heroList(Real)?_jjq_arrayFast$" \
+  -f 3 -wi 5 -i 5 -prof gc -jvmArgsAppend "--add-modules jdk.incubator.vector"
+taskset -c 6 java -cp "$VEC_JAR:$JAR" org.openjdk.jmh.Main \
+  "JqEscapeBenchmark.ser_jjq_escapeJsonToBytes_firstUse$" \
+  -p stringLength=16,64,100,512,2048,8192,16384 -p escapePercentage=0,1,10 -p script=ascii -p escapePosition=random \
+  -f 3 -wi 4 -i 4 -prof gc -jvmArgsAppend "--add-modules jdk.incubator.vector"
 
 # 4) Production 14 MB queries & on-demand apply(byte[]) (requires 14 MB corpus)
 taskset -c 6 java -jar "$JAR" "JjqProductionQueryBenchmark" \
