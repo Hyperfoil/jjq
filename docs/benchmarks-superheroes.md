@@ -134,21 +134,22 @@ Baseline 1 MB + 14 MB comparison vs Jackson 3.2.3 (before `3ce82fac`):
 | nested 1 MB | **1.50 ms** | 2.84 ms | **1.9×** |
 | **Production 14 MB** (`3ce82fac`) | **4.59 ms** *(strict: **5.41 ms**)* | 23.69 ms | **5.2×** *(strict: **4.4×**)* |
 
-With speculative repeated-schema `KeyShape` matching, fused `Utf8.validateNoNul`,
-local reader fields, and 1-compare strict literals (`3ce82fac`), the 14 MB
-production document drops from `12.98 ms` to **4.59 ms/op (~3.05 GB/s)** lenient
-and from `13.09 ms` to **5.41 ms/op (~2.59 GB/s)** with full strict UTF-8 + NUL
-+ duplicate-key + grammar validation.
+With speculative word-level `KeyShape` matching, reader-cached L1 intern lookup,
+fused `Utf8.validateNoNul`, plain-integer fast exit, and 1-compare strict
+literals, the 14 MB production document drops from `12.98 ms` to
+**4.6–4.8 ms/op (~3.0 GB/s)** lenient and from `13.09 ms` to
+**5.4–5.5 ms/op (~2.55 GB/s)** with full strict UTF-8 + NUL + duplicate-key +
+grammar validation.
 
-100 KB `JsonParseComparisonBenchmark` (`3ce82fac`, Temurin 27, 3 forks, `-prof gc`):
+100 KB `JsonParseComparisonBenchmark` (Temurin 27, 3 forks, `-prof gc`):
 
 | Structure (100 KB) | jjq lenient | jjq strict | Alloc vs pre-`3ce82fac` |
 |---|---:|---:|---:|
-| `strings` | **72.1 µs** (−11.4%) | **79.5 µs** (−11.7%) | 279 → **223 KB** (−20.1%) |
-| `nested` | **126.8 µs** (−20.4%) | **136.3 µs** (−24.6%) | 628 → **373 KB** (−40.6%) |
-| `flat` | **139.7 µs** (−12.9%) | **159.0 µs** (−10.9%) | 523 KB |
-| `numbers` | **170.9 µs** (−11.4%) | **183.6 µs** (−13.2%) | 548 → **471 KB** (−14.0%) |
-| `wide` | **225.7 µs** (−5.1%) | **360.7 µs** (−3.4%) | 550 / 677 KB |
+| `strings` | **53.7 µs** (−34.0%) | **58.3 µs** (−35.3%) | 279 → **223 KB** (−20.1%) |
+| `nested` | **129.8 µs** (−18.6%) | **125.6 µs** (−30.5%) | 628 → **373 KB** (−40.6%) |
+| `flat` | **129.5 µs** (−19.3%) | **149.3 µs** (−16.3%) | 523 KB |
+| `numbers` | **140.8 µs** (−27.0%) | **138.8 µs** (−34.4%) | 548 → **471 KB** (−14.0%) |
+| `wide` | **189.2 µs** (−20.5%) | **323.9 µs** (−13.2%) | 550 / 677 KB |
 
 ### 4.2 Tree Serialization (Temurin 25.0.4, ms/op, lower is better)
 
@@ -200,9 +201,9 @@ same queries run in **4.7–5.5 ms** scalar and **1.4–1.7 ms** with `jjq-vecto
 
 End-to-end deserialization from `byte[]`:
 
-| Record type | jjq (`fromBytes`, T27 `3ce82fac`) | jjq (`fromBytes`, T25 baseline) | Jackson 3 (`fromBytes`, T25) | jjq speedup |
+| Record type | jjq (`fromBytes`, T27) | jjq (`fromBytes`, T25 baseline) | Jackson 3 (`fromBytes`, T25) | jjq speedup |
 |---|---:|---:|---:|---:|
-| `ids` (generated) | **91.2 ns** | — | — | — |
+| `ids` (generated) | **80.3 ns** | — | — | — |
 | `simple` | **140.8 ns** | 158 ns | 363 ns | **2.3–2.6×** |
 | `nested` | **187.9 ns** | 205 ns | 468 ns | **2.3–2.5×** |
 | `list` | **493.7 ns** | 477 ns | 954 ns | **2.0×** |

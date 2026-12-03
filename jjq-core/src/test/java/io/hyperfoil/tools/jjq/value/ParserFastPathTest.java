@@ -149,4 +149,90 @@ class ParserFastPathTest {
             assertEquals(lenient, strict, "parity for " + s);
         }
     }
+
+    @Test
+    void swarEightDigitsAndCursorScanInteger() {
+        // Every non-digit byte (0..255 \ '0'..'9') rejected at every lane 0..7
+        byte[] buf = "12345678".getBytes(StandardCharsets.US_ASCII);
+        assertTrue(SwarUtil.isEightDigits(SwarUtil.loadLong(buf, 0)));
+        assertEquals(12345678, SwarUtil.parseEightDigits(SwarUtil.loadLong(buf, 0)));
+        byte[] zeros = "00000000".getBytes(StandardCharsets.US_ASCII);
+        assertEquals(0, SwarUtil.parseEightDigits(SwarUtil.loadLong(zeros, 0)));
+        byte[] nines = "99999999".getBytes(StandardCharsets.US_ASCII);
+        assertEquals(99999999, SwarUtil.parseEightDigits(SwarUtil.loadLong(nines, 0)));
+
+        for (int lane = 0; lane < 8; lane++) {
+            for (int b = 0; b < 256; b++) {
+                byte[] test = "12345678".getBytes(StandardCharsets.US_ASCII);
+                test[lane] = (byte) b;
+                boolean expected = (b >= '0' && b <= '9');
+                assertEquals(expected, SwarUtil.isEightDigits(SwarUtil.loadLong(test, 0)),
+                        "lane=" + lane + " byte=" + b);
+            }
+        }
+
+        // JqCursor.readInt / readLong across 1-, 8-, 10-, 16-, 19-digit boundaries
+        long[] longs = {0L, -1L, 12345678L, -12345678L, 1234567890123456L, -1234567890123456L,
+                Long.MAX_VALUE, Long.MIN_VALUE};
+        for (long v : longs) {
+            JqValues.JqCursor c = JqValues.strictCursor(Long.toString(v).getBytes(StandardCharsets.US_ASCII));
+            assertTrue(c.readLong(), "readLong for " + v);
+            assertEquals(v, c.longValue());
+        }
+        int[] ints = {0, -1, 12345678, -12345678, Integer.MAX_VALUE, Integer.MIN_VALUE};
+        for (int v : ints) {
+            JqValues.JqCursor c = JqValues.strictCursor(Integer.toString(v).getBytes(StandardCharsets.US_ASCII));
+            assertTrue(c.readInt(), "readInt for " + v);
+            assertEquals(v, c.intValue());
+        }
+        // Overflow & leading-zero must decline cleanly to fallback
+        assertFalse(JqValues.strictCursor("2147483648".getBytes(StandardCharsets.US_ASCII)).readInt());
+        assertFalse(JqValues.strictCursor("-2147483649".getBytes(StandardCharsets.US_ASCII)).readInt());
+        assertFalse(JqValues.strictCursor("9223372036854775808".getBytes(StandardCharsets.US_ASCII)).readLong());
+        assertFalse(JqValues.strictCursor("-9223372036854775809".getBytes(StandardCharsets.US_ASCII)).readLong());
+        assertFalse(JqValues.strictCursor("012345678".getBytes(StandardCharsets.US_ASCII)).readLong());
+    }
+
+    @Test
+    void keyShapeWordMatchBoundariesAndWhitespace() {
+        // Test keys of lengths 1..20 (covering totalLen <=8, 9..16, and >16 fallback)
+        // both compact and with whitespace before ':'.
+        StringBuilder compact = new StringBuilder("[");
+        StringBuilder spaced = new StringBuilder("[");
+        for (int row = 0; row < 6; row++) {
+            if (row > 0) {
+                compact.append(',');
+                spaced.append(',');
+            }
+            compact.append('{');
+            spaced.append('{');
+            for (int klen = 1; klen <= 20; klen++) {
+                if (klen > 1) {
+                    compact.append(',');
+                    spaced.append(", ");
+                }
+                String key = "k".repeat(klen);
+                compact.append('"').append(key).append("\":").append(row * 100 + klen);
+                spaced.append('"').append(key).append("\" : ").append(row * 100 + klen);
+            }
+            compact.append('}');
+            spaced.append('}');
+        }
+        compact.append(']');
+        spaced.append(']');
+
+        byte[] cb = compact.toString().getBytes(StandardCharsets.UTF_8);
+        byte[] sb = spaced.toString().getBytes(StandardCharsets.UTF_8);
+        JqValue cLen = JqValues.parse(cb);
+        JqValue cStr = JqValues.parseStrict(cb);
+        JqValue sLen = JqValues.parse(sb);
+        JqValue sStr = JqValues.parseStrict(sb);
+        assertEquals(cLen, cStr);
+        assertEquals(cLen, sLen);
+        assertEquals(cLen, sStr);
+        assertEquals(6, cLen.size());
+        JqValue last = ((JqArray) cLen).get(5);
+        assertEquals(20, last.size());
+        assertEquals(520L, last.getField("k".repeat(20)).longValue());
+    }
 }

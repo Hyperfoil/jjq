@@ -117,6 +117,31 @@ final class SwarUtil {
     }
 
     // ========================================================================
+    //  SWAR 8-digit integer parsing (Lemire)
+    // ========================================================================
+
+    /**
+     * Return true iff all 8 bytes in little-endian {@code word} are ASCII
+     * digits {@code '0'..'9'}.
+     */
+    static boolean isEightDigits(long word) {
+        return (((word + 0x4646464646464646L) | (word - 0x3030303030303030L))
+                & 0x8080808080808080L) == 0;
+    }
+
+    /**
+     * Parse 8 ASCII digits packed in little-endian {@code word} (byte 0 = most
+     * significant digit) into an int in {@code [0..99_999_999]}. Caller must
+     * verify {@link #isEightDigits(long)} first.
+     */
+    static int parseEightDigits(long word) {
+        long val = word - 0x3030303030303030L;
+        val = ((val & 0x00FF00FF00FF00FFL) * 10) + ((val >>> 8) & 0x00FF00FF00FF00FFL);
+        val = ((val & 0x0000FFFF0000FFFFL) * 100) + ((val >>> 16) & 0x0000FFFF0000FFFFL);
+        return (int) (((val & 0x00000000FFFFFFFFL) * 10000) + (val >>> 32));
+    }
+
+    // ========================================================================
     //  Whitespace detection (JSON RFC 8259: SP, TAB, LF, CR)
     // ========================================================================
 

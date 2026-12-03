@@ -2685,30 +2685,46 @@ public final class JqValues {
             int p = r.pos;
             int e = r.end;
             if (p >= e) return false;
-            negated = false;
-            if ((d[p] & 0xFF) == '-') {
-                negated = true;
+            boolean neg = false;
+            if (d[p] == '-') {
+                neg = true;
                 if (++p >= e) return false;
             }
-            int b = d[p] & 0xFF;
+            byte b = d[p];
             long acc;
             if (b == '0') {
                 acc = 0;
                 p++;
                 // A digit after a leading zero is not canonical strict
                 // input; the fallback path reports "Invalid number".
-                if (p < e && isDigitByte(d[p])) return false;
-            } else if (b >= '0' && b <= '9') {
+                if (p < e && Integer.compareUnsigned(d[p] - '0', 9) <= 0) return false;
+            } else if (Integer.compareUnsigned(b - '0', 9) <= 0) {
                 acc = 0;
+                // SWAR 8-digit fast path: both readInt (cap 214_748_364) and
+                // readLong (cap 922_337_203_685_477_580) safely hold 8 digits;
+                // readLong safely holds 16 digits (< 10^16 < Long.MAX_VALUE / 100).
+                if (p + 8 <= e) {
+                    long w = SwarUtil.loadLong(d, p);
+                    if (SwarUtil.isEightDigits(w)) {
+                        acc = SwarUtil.parseEightDigits(w);
+                        p += 8;
+                        if (cap > 99_999_999_999_999_99L && p + 8 <= e) {
+                            long w2 = SwarUtil.loadLong(d, p);
+                            if (SwarUtil.isEightDigits(w2)) {
+                                acc = acc * 100_000_000L + SwarUtil.parseEightDigits(w2);
+                                p += 8;
+                            }
+                        }
+                    }
+                }
+                int lastLimit = neg ? 8 : 7;
                 while (p < e) {
-                    int c = d[p] & 0xFF;
-                    if (c < '0' || c > '9') break;
-                    int digit = c - '0';
+                    int digit = d[p] - '0';
+                    if (Integer.compareUnsigned(digit, 9) > 0) break;
                     // Overflow is not exceptional input: magnitudes past the
                     // cap (plus one unit for negative targets, so Long.MIN
                     // and Integer.MIN still decode) fall back to the tree
                     // path, which reports the range mismatch.
-                    int lastLimit = negated ? 8 : 7;
                     if (acc > cap || (acc == cap && digit > lastLimit)) return false;
                     acc = acc * 10 + digit;
                     p++;
@@ -2717,16 +2733,12 @@ public final class JqValues {
                 return false;
             }
             r.pos = p;
+            this.negated = neg;
             // Long.MIN accumulates to 9223372036854775808, which wraps to
             // Long.MIN on store; negating wraps back to Long.MIN — the exact
             // right answer by double-wrap (JLS modular arithmetic, no UB).
-            negatedAcc = negated ? -acc : acc;
+            negatedAcc = neg ? -acc : acc;
             return true;
-        }
-
-        private static boolean isDigitByte(byte b) {
-            int u = b & 0xFF;
-            return u >= '0' && u <= '9';
         }
 
         /**
@@ -2841,19 +2853,48 @@ public final class JqValues {
         KeyShape previousShape;
         private KeyShape[] shapeCache;
         private int schemaRepeatHits;
+        // Cached thread-local L1 intern table: fetched once per reader instead
+        // of ThreadLocal.get() on every key (cuts ~8% on wide unique-key objects).
+        private InternSlot[] l1Cache;
+        private boolean l1Checked;
+
+        InternSlot[] readerL1() {
+            if (!l1Checked) {
+                l1Checked = true;
+                l1Cache = internL1();
+            }
+            return l1Cache;
+        }
 
         static final class KeyShape {
             final String[] keys;
             final byte[][] rawBytes; // UTF-8 unescaped key bytes; null entry forces full key parse
+            // Pre-packed '"'+key+'":' words for fast 1- or 2-long word matching:
+            //   totalLen <= 8:  (loadLong(d, p) & mask0[i]) == word0[i]
+            //   9..16:          loadLong(d, p) == word0[i] && loadLong(d, p + totalLen - 8) == word1[i]
+            //   totalLen < 0:   escaped key (fall back to full key parse)
+            final long[] word0;
+            final long[] mask0;
+            final long[] word1;
+            final int[] totalLens; // raw.length + 3 ('"' + raw + '"' + ':'), or -1 if escaped
 
-            KeyShape(String[] keys, byte[][] rawBytes) {
+            KeyShape(String[] keys, byte[][] rawBytes, long[] word0, long[] mask0,
+                     long[] word1, int[] totalLens) {
                 this.keys = keys;
                 this.rawBytes = rawBytes;
+                this.word0 = word0;
+                this.mask0 = mask0;
+                this.word1 = word1;
+                this.totalLens = totalLens;
             }
 
             static KeyShape of(String[] keys) {
                 int n = keys.length;
                 byte[][] raw = new byte[n][];
+                long[] w0 = new long[n];
+                long[] m0 = new long[n];
+                long[] w1 = new long[n];
+                int[] tl = new int[n];
                 for (int i = 0; i < n; i++) {
                     String k = keys[i];
                     boolean plain = true;
@@ -2864,9 +2905,26 @@ public final class JqValues {
                             break;
                         }
                     }
-                    raw[i] = plain ? k.getBytes(StandardCharsets.UTF_8) : null;
+                    if (!plain) {
+                        tl[i] = -1;
+                        continue;
+                    }
+                    byte[] rb = k.getBytes(StandardCharsets.UTF_8);
+                    raw[i] = rb;
+                    int total = rb.length + 3; // '"' + rb + '"' + ':'
+                    tl[i] = total;
+                    byte[] framed = new byte[Math.max(8, total)];
+                    framed[0] = '"';
+                    System.arraycopy(rb, 0, framed, 1, rb.length);
+                    framed[rb.length + 1] = '"';
+                    framed[rb.length + 2] = ':';
+                    w0[i] = SwarUtil.loadLong(framed, 0);
+                    m0[i] = total < 8 ? (-1L >>> (64 - (total << 3))) : -1L;
+                    if (total > 8 && total <= 16) {
+                        w1[i] = SwarUtil.loadLong(framed, total - 8);
+                    }
                 }
-                return new KeyShape(keys, raw);
+                return new KeyShape(keys, raw, w0, m0, w1, tl);
             }
         }
         // Per-depth scratch buffers for objects with more than 8 members. The member count
@@ -3672,42 +3730,67 @@ public final class JqValues {
     }
 
     /**
-     * Speculative fast path for repeated object shapes: matches expected UTF-8
-     * key bytes directly with zero {@code String[]} allocation, zero key
-     * interning or {@code ThreadLocal} L1 probes, zero duplicate-key scans,
-     * and an exact pre-sized {@code JqValue[]}. Returns {@code null} only if
-     * key 0 misses all promoted shapes (leaving {@code r.pos} at key 0's quote).
+     * Speculative fast path for repeated object shapes: matches expected
+     * {@code "key":} bytes directly using 1- or 2-long word compares (falling
+     * back to {@code Arrays.equals} for keys > 13 bytes or whitespace before
+     * {@code :}) with zero {@code String[]} allocation, zero key interning or
+     * {@code ThreadLocal} L1 probes, zero duplicate-key scans, and an exact
+     * pre-sized {@code JqValue[]}. Returns {@code null} only if key 0 misses
+     * all promoted shapes (leaving {@code r.pos} at key 0's quote).
      */
     private static JqObject tryParseObjectWithShape(JsonByteReader r, int depth,
                                                     JsonByteReader.KeyShape predicted) {
         final byte[] d = r.data;
         final int e = r.end;
-        if (r.pos >= e || d[r.pos] != '"') {
+        int p = r.pos;
+        if (p >= e || d[p] != '"') {
             throw new IllegalArgumentException("Expected '\"' for object key");
         }
-        int k0Start = r.pos + 1;
-        byte[] exp0 = predicted.rawBytes[0];
-        if (exp0 == null || k0Start + exp0.length >= e || d[k0Start + exp0.length] != '"'
-                || !java.util.Arrays.equals(d, k0Start, k0Start + exp0.length, exp0, 0, exp0.length)) {
-            predicted = r.matchShapeAtKey0(d, k0Start, e, predicted);
-            if (predicted == null) return null;
+        boolean colonConsumed = false;
+        int tl0 = predicted.totalLens[0];
+        if (tl0 > 0 && tl0 <= 8 && p + 8 <= e
+                && (SwarUtil.loadLong(d, p) & predicted.mask0[0]) == predicted.word0[0]) {
+            r.pos = p + tl0;
+            colonConsumed = true;
+        } else if (tl0 > 8 && tl0 <= 16 && p + tl0 <= e
+                && SwarUtil.loadLong(d, p) == predicted.word0[0]
+                && SwarUtil.loadLong(d, p + tl0 - 8) == predicted.word1[0]) {
+            r.pos = p + tl0;
+            colonConsumed = true;
+        } else {
+            int k0Start = p + 1;
+            byte[] exp0 = predicted.rawBytes[0];
+            if (exp0 != null && k0Start + exp0.length < e && d[k0Start + exp0.length] == '"'
+                    && java.util.Arrays.equals(d, k0Start, k0Start + exp0.length, exp0, 0, exp0.length)) {
+                r.pos = k0Start + exp0.length + 1;
+            } else {
+                predicted = r.matchShapeAtKey0(d, k0Start, e, predicted);
+                if (predicted == null) return null;
+                r.pos = k0Start + predicted.rawBytes[0].length + 1;
+            }
         }
-        byte[][] raw = predicted.rawBytes;
-        int expectedLen = raw.length;
-        JqValue[] values = new JqValue[expectedLen];
-        r.pos = k0Start + raw[0].length + 1;
+        final long[] w0 = predicted.word0;
+        final long[] m0 = predicted.mask0;
+        final long[] w1 = predicted.word1;
+        final int[] tls = predicted.totalLens;
+        final byte[][] raw = predicted.rawBytes;
+        final int expectedLen = raw.length;
+        final JqValue[] values = new JqValue[expectedLen];
         int count = 0;
         while (true) {
-            r.skipWs();
-            if (r.strict && (r.pos >= e || d[r.pos] != ':')) {
-                throw strictError(r, "Expected ':' in object");
+            if (!colonConsumed) {
+                r.skipWs();
+                if (r.strict && (r.pos >= e || d[r.pos] != ':')) {
+                    throw strictError(r, "Expected ':' in object");
+                }
+                r.pos++; // skip :
             }
-            r.pos++; // skip :
             values[count++] = parseValueBytes(r, depth);
             r.skipWs();
-            if (r.pos >= e || d[r.pos] == '}') {
-                if (r.pos >= e && r.strict) throw strictError(r, "Unterminated object");
-                r.pos++;
+            p = r.pos;
+            if (p >= e || d[p] == '}') {
+                if (p >= e && r.strict) throw strictError(r, "Unterminated object");
+                r.pos = p + 1;
                 if (count == expectedLen) {
                     r.previousShape = predicted;
                     return JqObject.ofArrays(predicted.keys, values, count);
@@ -3717,25 +3800,48 @@ public final class JqValues {
                 r.rememberKeys(exactKeys);
                 return JqObject.ofArrays(exactKeys, exactVals, count);
             }
-            if (r.strict && d[r.pos] != ',') {
+            if (r.strict && d[p] != ',') {
                 throw strictError(r, "Expected ',' or '}' in object");
             }
-            r.pos++; // skip ,
-            r.skipWs();
-            if (r.pos >= e || d[r.pos] != '"') {
-                throw new IllegalArgumentException("Expected '\"' for object key");
+            r.pos = ++p; // skip ,
+            if (p < e && (d[p] & 0xFF) <= ' ') {
+                r.skipWs();
+                p = r.pos;
             }
             if (count < expectedLen) {
-                byte[] exp = raw[count];
-                if (exp != null) {
-                    int start = r.pos + 1;
+                int tl = tls[count];
+                if (tl > 0) {
+                    if (tl <= 8) {
+                        if (p + 8 <= e && (SwarUtil.loadLong(d, p) & m0[count]) == w0[count]) {
+                            r.pos = p + tl;
+                            colonConsumed = true;
+                            continue;
+                        }
+                    } else if (tl <= 16) {
+                        if (p + tl <= e && SwarUtil.loadLong(d, p) == w0[count]
+                                && SwarUtil.loadLong(d, p + tl - 8) == w1[count]) {
+                            r.pos = p + tl;
+                            colonConsumed = true;
+                            continue;
+                        }
+                    }
+                    // Fallback for >13-byte keys, whitespace before ':', or tail < 8 bytes
+                    if (p >= e || d[p] != '"') {
+                        throw new IllegalArgumentException("Expected '\"' for object key");
+                    }
+                    byte[] exp = raw[count];
+                    int start = p + 1;
                     int close = start + exp.length;
                     if (close < e && d[close] == '"'
                             && java.util.Arrays.equals(d, start, close, exp, 0, exp.length)) {
                         r.pos = close + 1;
+                        colonConsumed = false;
                         continue;
                     }
                 }
+            }
+            if (p >= e || d[p] != '"') {
+                throw new IllegalArgumentException("Expected '\"' for object key");
             }
             return parseObjectBytesGeneral(r, depth, predicted.keys, values, count);
         }
@@ -4093,7 +4199,7 @@ public final class JqValues {
                 if ((d[start + len] & 0xFF) == '"') {
                     r.pos = start + len + 1;
                     long masked = len == 0 ? 0L : (w0 & (-1L >>> (64 - (len << 3))));
-                    return internShortKey(d, start, len, masked);
+                    return internShortKey(d, start, len, masked, r.readerL1());
                 }
                 return internKeyEscaped(r, start);
             }
@@ -4106,7 +4212,7 @@ public final class JqValues {
                     p += SwarUtil.getIndex(hit);
                     if ((d[p] & 0xFF) == '"') {
                         r.pos = p + 1;
-                        return internLongKey(d, start, p, w0);
+                        return internLongKey(d, start, p, w0, r.readerL1());
                     }
                     return internKeyEscaped(r, start);
                 }
@@ -4118,7 +4224,7 @@ public final class JqValues {
             if ((b == '"') | (b == '\\')) {
                 if (b == '"') {
                     r.pos = p + 1;
-                    return internKeyBytes(d, start, p);
+                    return internKeyBytes(d, start, p, r.readerL1());
                 }
                 return internKeyEscaped(r, start);
             }
@@ -4173,17 +4279,20 @@ public final class JqValues {
      * <p>Multi-slot linear probing (max 4 probes) replaces single-slot eviction.</p>
      */
     static String internKeyBytes(byte[] data, int start, int end) {
+        return internKeyBytes(data, start, end, internL1());
+    }
+
+    private static String internKeyBytes(byte[] data, int start, int end, InternSlot[] l1) {
         int keyLen = end - start;
         if (keyLen < 8) {
-            return internShortKey(data, start, keyLen, packShortBytes(data, start, keyLen));
+            return internShortKey(data, start, keyLen, packShortBytes(data, start, keyLen), l1);
         }
-        return internLongKey(data, start, end, SwarUtil.loadLong(data, start));
+        return internLongKey(data, start, end, SwarUtil.loadLong(data, start), l1);
     }
 
     /** Fast path for keys < 8 bytes: w0 + keyLen uniquely identify the full key. */
-    private static String internShortKey(byte[] data, int start, int keyLen, long w0) {
+    private static String internShortKey(byte[] data, int start, int keyLen, long w0, InternSlot[] l1) {
         int hash = hashShortWord(w0, keyLen);
-        InternSlot[] l1 = internL1();
         if (l1 != null) {
             for (int p = 0; p < L1_MAX_PROBES; p++) {
                 InternSlot cached = l1[(hash + p) & L1_MASK];
@@ -4207,22 +4316,20 @@ public final class JqValues {
         String result = new String(data, start, keyLen, java.nio.charset.StandardCharsets.UTF_8);
         result.hashCode();
         int storeSlot = firstEmpty >= 0 ? firstEmpty : (hash & INTERN_MASK);
-        InternSlot newSlot = new InternSlot(result,
-                java.util.Arrays.copyOfRange(data, start, start + keyLen),
-                hash, w0, 0L, keyLen);
+        // keyBytes is only ever read for keys > 16 bytes (w0 + keyLen uniquely identify < 8 bytes).
+        InternSlot newSlot = new InternSlot(result, null, hash, w0, 0L, keyLen);
         INTERN_SLOTS[storeSlot] = newSlot;
         if (l1 != null) l1[hash & L1_MASK] = newSlot;
         return result;
     }
 
     /** Path for keys >= 8 bytes: w0 (0..7), wLast (len-8..len-1), and middle longs if len > 16. */
-    private static String internLongKey(byte[] data, int start, int end, long w0) {
+    private static String internLongKey(byte[] data, int start, int end, long w0, InternSlot[] l1) {
         int keyLen = end - start;
         long wLast = SwarUtil.loadLong(data, end - 8);
         long w1 = keyLen > 16 ? SwarUtil.loadLong(data, start + 8) : 0L;
         int hash = hashKeyWords(w0, w1, wLast, keyLen);
 
-        InternSlot[] l1 = internL1();
         if (l1 != null) {
             for (int p = 0; p < L1_MAX_PROBES; p++) {
                 InternSlot cached = l1[(hash + p) & L1_MASK];
@@ -4252,9 +4359,9 @@ public final class JqValues {
         String result = new String(data, start, keyLen, java.nio.charset.StandardCharsets.UTF_8);
         result.hashCode();
         int storeSlot = firstEmpty >= 0 ? firstEmpty : (hash & INTERN_MASK);
-        InternSlot newSlot = new InternSlot(result,
-                java.util.Arrays.copyOfRange(data, start, end),
-                hash, w0, wLast, keyLen);
+        // keyBytes is only needed for keys > 16 bytes (w0 + wLast + keyLen uniquely identify 8..16 bytes).
+        byte[] storedBytes = keyLen > 16 ? java.util.Arrays.copyOfRange(data, start, end) : null;
+        InternSlot newSlot = new InternSlot(result, storedBytes, hash, w0, wLast, keyLen);
         INTERN_SLOTS[storeSlot] = newSlot;
         if (l1 != null) l1[hash & L1_MASK] = newSlot;
         return result;
@@ -4411,10 +4518,24 @@ public final class JqValues {
         }
         int intDigitCount = p - intStart;
 
+        // Fast exit for plain integers (no '.', 'e', 'E'): avoids all decimal/exponent checks.
+        byte sep = p < e ? d[p] : 0;
+        if (sep != '.' && sep != 'e' && sep != 'E') {
+            r.pos = p;
+            if (r.strict && (intDigitCount == 0 || (intDigitCount > 1 && d[intStart] == '0'))) {
+                throw strictError(r, "Invalid number");
+            }
+            if (intDigitCount <= 18) {
+                if (negative && acc == 0) return JqNumber.of(-0.0, true);
+                return JqNumber.of(negative ? -acc : acc);
+            }
+            return parseNumberFallback(d, start, p, false, negative);
+        }
+
         boolean isDecimal = false;
         long fracPart = 0;
         int fracCount = 0;
-        if (p < e && d[p] == '.') {
+        if (sep == '.') {
             isDecimal = true;
             p++;
             while (p < e) {
