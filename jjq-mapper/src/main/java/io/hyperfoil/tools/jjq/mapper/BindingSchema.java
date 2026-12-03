@@ -330,12 +330,48 @@ public final class BindingSchema {
         return null;
     }
 
-    /** Conversion kinds the MVP direct reader decodes inline. */
-    private static boolean isDirectScalar(TypeConverter.Kind kind) {
+    /** Conversion kinds the direct reader decodes inline. */
+    public static boolean isDirectScalar(TypeConverter.Kind kind) {
         return switch (kind) {
-            case STRING, INT, LONG, BOOLEAN, DOUBLE, FLOAT -> true;
+            case STRING, INT, LONG, BOOLEAN, DOUBLE, FLOAT,
+                 SHORT, BYTE, CHAR,
+                 BIG_DECIMAL, BIG_INTEGER, UUID,
+                 INSTANT, LOCAL_DATE, LOCAL_TIME, LOCAL_DATE_TIME,
+                 OFFSET_DATE_TIME, ZONED_DATE_TIME, DURATION -> true;
             default -> false;
         };
+    }
+
+    /** True when the declaration is a single-dimensional primitive array ({@code int[]}, etc.). */
+    public static boolean isPrimitiveArray(TypeConverter.Kind kind, Class<?> javaType) {
+        if (kind != TypeConverter.Kind.ARRAY) return false;
+        Class<?> component = javaType.getComponentType();
+        return component != null && component.isPrimitive();
+    }
+
+    /**
+     * Value class of a direct-reader-supported {@code Map<String, V>} field, or null
+     * when unsupported. Supports {@code Map}, {@code LinkedHashMap}, and {@code HashMap}
+     * with {@code String} keys and a single raw value class.
+     */
+    public static Class<?> mapValueClass(Field field) {
+        return mapValueClass(field.kind(), field.javaType(), field.genericType());
+    }
+
+    /** Lower-level form shared by {@code Map} fields and {@code Optional<Map<String, V>>} inners. */
+    public static Class<?> mapValueClass(TypeConverter.Kind kind, Class<?> javaType, Type genericType) {
+        if (kind != TypeConverter.Kind.MAP) return null;
+        boolean supported = javaType == java.util.Map.class
+                || javaType == java.util.LinkedHashMap.class
+                || javaType == java.util.HashMap.class;
+        if (!supported) return null;
+        if (!(genericType instanceof java.lang.reflect.ParameterizedType parameterized)
+                || parameterized.getActualTypeArguments().length != 2
+                || parameterized.getActualTypeArguments()[0] != String.class
+                || !(parameterized.getActualTypeArguments()[1] instanceof Class<?> valueClass)) {
+            return null;
+        }
+        return valueClass;
     }
 
     /**
@@ -561,60 +597,28 @@ public final class BindingSchema {
                     }
                 } else if (kind == TypeConverter.Kind.LIST || kind == TypeConverter.Kind.SET
                         || kind == TypeConverter.Kind.ARRAY) {
-                    // Collection fields decode element-by-element when the
-                    // declaration's tree-path construction is expressible
-                    // and the ELEMENT is itself direct-readable: a scalar
-                    // (List<String> etc.), a plain enum, or a nested
-                    // eligible record (List<Inner>). Everything else —
-                    // maps, sorted/queue/custom collections, wildcards,
-                    // primitive-component arrays, non-eligible elements —
-                    // keeps the tree path, whose binding builds the
-                    // declared implementation exactly.
-                    Class<?> element = collectionElementClass(schemaField);
-                    if (element == null) {
-                        reasons.add("field '" + field.jsonName() + "' has nested kind "
-                                + kind + " (unsupported collection declaration)");
+                    if (isPrimitiveArray(kind, field.type())) {
+                        // Single-dimensional primitive arrays decode via DirectReader.read*Array.
                     } else {
-                        TypeConverter.Kind elementKind =
-                                TypeConverter.resolveKind(element, element);
-                        if (isDirectScalar(elementKind)) {
-                            // Scalar elements: same decode as scalar fields.
-                        } else if (elementKind == TypeConverter.Kind.ENUM
-                                && element.isEnum()
-                                && enumDirectReadable(element, mapper, enumWires)) {
-                            // Plain or wire-named enum elements.
-                        } else if (elementKind == TypeConverter.Kind.RECORD) {
-                            if (element == raw || inProgress.contains(element)) {
-                                reasons.add("field '" + field.jsonName() + "' recurses into "
-                                        + element.getSimpleName() + " (nested cycle)");
-                            } else {
-                                Set<Class<?>> deeper = new LinkedHashSet<>(inProgress);
-                                deeper.add(raw);
-                                try {
-                                    BindingSchema nested = compile(element, mapper, deeper);
-                                    if (!nested.eligibleForDirectReader()) {
-                                        reasons.add("field '" + field.jsonName() + "' has nested kind "
-                                                + kind + " (" + element.getSimpleName()
-                                                + " is not direct-reader eligible)");
-                                    }
-                                } catch (JqMapperException e) {
-                                    reasons.add("field '" + field.jsonName() + "' has nested kind "
-                                            + kind + " (" + element.getSimpleName()
-                                            + " cannot compile: " + e.getMessage() + ")");
-                                }
-                            }
-                        } else {
+                        Class<?> element = collectionElementClass(schemaField);
+                        if (element == null) {
                             reasons.add("field '" + field.jsonName() + "' has nested kind "
-                                    + kind + " (element " + element.getSimpleName()
-                                    + " is not direct-readable)");
+                                    + kind + " (unsupported collection declaration)");
+                        } else {
+                            checkElementDirectReadable(element, raw, field.jsonName(),
+                                    "nested kind " + kind, mapper, inProgress, enumWires, reasons);
                         }
                     }
+                } else if (kind == TypeConverter.Kind.MAP) {
+                    Class<?> valueClass = mapValueClass(schemaField);
+                    if (valueClass == null) {
+                        reasons.add("field '" + field.jsonName() + "' has nested kind MAP"
+                                + " (unsupported map declaration)");
+                    } else {
+                        checkElementDirectReadable(valueClass, raw, field.jsonName(),
+                                "nested kind MAP", mapper, inProgress, enumWires, reasons);
+                    }
                 } else if (kind == TypeConverter.Kind.OPTIONAL) {
-                    // Optional fields decode the inner value and wrap it:
-                    // absent and explicit-null both bind Optional.empty()
-                    // (the tree path's null mapping), a present value binds
-                    // Optional.of(inner). The inner follows the same rules
-                    // as fields, collection elements and enum elements.
                     Type innerType = optionalInnerType(schemaField);
                     if (innerType == null) {
                         reasons.add("field '" + field.jsonName() + "' has kind OPTIONAL"
@@ -629,70 +633,32 @@ public final class BindingSchema {
                                 && enumDirectReadable(innerClass, mapper, enumWires)) {
                             // Plain or wire-named enum inner.
                         } else if (innerKind == TypeConverter.Kind.RECORD) {
-                            if (innerClass == raw || inProgress.contains(innerClass)) {
-                                reasons.add("field '" + field.jsonName() + "' recurses into "
-                                        + innerClass.getSimpleName() + " (nested cycle)");
-                            } else {
-                                Set<Class<?>> deeper = new LinkedHashSet<>(inProgress);
-                                deeper.add(raw);
-                                try {
-                                    BindingSchema nested = compile(innerClass, mapper, deeper);
-                                    if (!nested.eligibleForDirectReader()) {
-                                        reasons.add("field '" + field.jsonName() + "' has kind"
-                                                + " OPTIONAL (" + innerClass.getSimpleName()
-                                                + " is not direct-reader eligible)");
-                                    }
-                                } catch (JqMapperException e) {
-                                    reasons.add("field '" + field.jsonName() + "' has kind"
-                                            + " OPTIONAL (" + innerClass.getSimpleName()
-                                            + " cannot compile: " + e.getMessage() + ")");
-                                }
-                            }
+                            checkNestedRecordDirectReadable(innerClass, raw, field.jsonName(),
+                                    "kind OPTIONAL", mapper, inProgress, reasons);
                         } else if (innerKind == TypeConverter.Kind.LIST
                                 || innerKind == TypeConverter.Kind.SET
                                 || innerKind == TypeConverter.Kind.ARRAY) {
-                            Class<?> element = collectionElementClass(
-                                    innerKind, innerClass, innerType);
-                            if (element == null) {
-                                reasons.add("field '" + field.jsonName() + "' has kind OPTIONAL"
-                                        + " (unsupported collection declaration)");
+                            if (isPrimitiveArray(innerKind, innerClass)) {
+                                // Primitive array inside Optional.
                             } else {
-                                TypeConverter.Kind elementKind =
-                                        TypeConverter.resolveKind(element, element);
-                                if (isDirectScalar(elementKind)) {
-                                    // Scalar elements.
-                                } else if (elementKind == TypeConverter.Kind.ENUM
-                                        && element.isEnum()
-                                        && enumDirectReadable(element, mapper, enumWires)) {
-                                    // Plain or wire-named enum elements.
-                                } else if (elementKind == TypeConverter.Kind.RECORD) {
-                                    if (element == raw || inProgress.contains(element)) {
-                                        reasons.add("field '" + field.jsonName() + "' recurses"
-                                                + " into " + element.getSimpleName()
-                                                + " (nested cycle)");
-                                    } else {
-                                        Set<Class<?>> deeper = new LinkedHashSet<>(inProgress);
-                                        deeper.add(raw);
-                                        try {
-                                            BindingSchema nested = compile(element, mapper, deeper);
-                                            if (!nested.eligibleForDirectReader()) {
-                                                reasons.add("field '" + field.jsonName()
-                                                        + "' has kind OPTIONAL ("
-                                                        + element.getSimpleName()
-                                                        + " is not direct-reader eligible)");
-                                            }
-                                        } catch (JqMapperException e) {
-                                            reasons.add("field '" + field.jsonName()
-                                                    + "' has kind OPTIONAL ("
-                                                    + element.getSimpleName()
-                                                    + " cannot compile: " + e.getMessage() + ")");
-                                        }
-                                    }
+                                Class<?> element = collectionElementClass(
+                                        innerKind, innerClass, innerType);
+                                if (element == null) {
+                                    reasons.add("field '" + field.jsonName() + "' has kind OPTIONAL"
+                                            + " (unsupported collection declaration)");
                                 } else {
-                                    reasons.add("field '" + field.jsonName() + "' has kind"
-                                            + " OPTIONAL (element " + element.getSimpleName()
-                                            + " is not direct-readable)");
+                                    checkElementDirectReadable(element, raw, field.jsonName(),
+                                            "kind OPTIONAL", mapper, inProgress, enumWires, reasons);
                                 }
+                            }
+                        } else if (innerKind == TypeConverter.Kind.MAP) {
+                            Class<?> valueClass = mapValueClass(innerKind, innerClass, innerType);
+                            if (valueClass == null) {
+                                reasons.add("field '" + field.jsonName() + "' has kind OPTIONAL"
+                                        + " (unsupported map declaration)");
+                            } else {
+                                checkElementDirectReadable(valueClass, raw, field.jsonName(),
+                                        "kind OPTIONAL", mapper, inProgress, enumWires, reasons);
                             }
                         } else {
                             reasons.add("field '" + field.jsonName() + "' has kind OPTIONAL ("
@@ -743,6 +709,51 @@ public final class BindingSchema {
             wires.put(enumType, wireNames);
         }
         return true;
+    }
+
+    private static void checkElementDirectReadable(Class<?> element, Class<?> ownerRaw,
+                                                   String jsonName, String contextLabel,
+                                                   JqMapper mapper, Set<Class<?>> inProgress,
+                                                   java.util.Map<Class<?>, java.util.Map<String, String>> enumWires,
+                                                   List<String> reasons) {
+        TypeConverter.Kind elementKind = TypeConverter.resolveKind(element, element);
+        if (isDirectScalar(elementKind)) {
+            return;
+        }
+        if (elementKind == TypeConverter.Kind.ENUM && element.isEnum()
+                && enumDirectReadable(element, mapper, enumWires)) {
+            return;
+        }
+        if (elementKind == TypeConverter.Kind.RECORD) {
+            checkNestedRecordDirectReadable(element, ownerRaw, jsonName, contextLabel,
+                    mapper, inProgress, reasons);
+            return;
+        }
+        reasons.add("field '" + jsonName + "' has " + contextLabel + " (element "
+                + element.getSimpleName() + " is not direct-readable)");
+    }
+
+    private static void checkNestedRecordDirectReadable(Class<?> nestedRaw, Class<?> ownerRaw,
+                                                        String jsonName, String contextLabel,
+                                                        JqMapper mapper, Set<Class<?>> inProgress,
+                                                        List<String> reasons) {
+        if (nestedRaw == ownerRaw || inProgress.contains(nestedRaw)) {
+            reasons.add("field '" + jsonName + "' recurses into "
+                    + nestedRaw.getSimpleName() + " (nested cycle)");
+            return;
+        }
+        Set<Class<?>> deeper = new LinkedHashSet<>(inProgress);
+        deeper.add(ownerRaw);
+        try {
+            BindingSchema nested = compile(nestedRaw, mapper, deeper);
+            if (!nested.eligibleForDirectReader()) {
+                reasons.add("field '" + jsonName + "' has " + contextLabel + " ("
+                        + nestedRaw.getSimpleName() + " is not direct-reader eligible)");
+            }
+        } catch (JqMapperException e) {
+            reasons.add("field '" + jsonName + "' has " + contextLabel + " ("
+                    + nestedRaw.getSimpleName() + " cannot compile: " + e.getMessage() + ")");
+        }
     }
 
     private static BindingSchema unsupported(Class<?> raw, Type type, List<String> bridges,

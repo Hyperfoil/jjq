@@ -28,8 +28,13 @@ final class DirectReaderCodeGenerator {
 
     private enum Kind {
         STRING, INT, BOXED_INT, LONG, BOXED_LONG, BOOLEAN, BOXED_BOOLEAN,
-        DOUBLE, BOXED_DOUBLE, FLOAT, BOXED_FLOAT, ENUM, NESTED,
-        OPTIONAL, LIST, SET, ARRAY
+        DOUBLE, BOXED_DOUBLE, FLOAT, BOXED_FLOAT,
+        SHORT, BOXED_SHORT, BYTE, BOXED_BYTE, CHAR, BOXED_CHAR,
+        BIG_DECIMAL, BIG_INTEGER, UUID,
+        INSTANT, LOCAL_DATE, LOCAL_TIME, LOCAL_DATE_TIME,
+        OFFSET_DATE_TIME, ZONED_DATE_TIME, DURATION,
+        ENUM, NESTED,
+        OPTIONAL, LIST, SET, ARRAY, PRIMITIVE_ARRAY, MAP
     }
 
     private record TypeSpec(Kind kind, String javaType, TypeSpec inner) {}
@@ -128,6 +133,24 @@ final class DirectReaderCodeGenerator {
             case "java.lang.Double", "Double" -> new TypeSpec(Kind.BOXED_DOUBLE, "java.lang.Double", null);
             case "float" -> new TypeSpec(Kind.FLOAT, "float", null);
             case "java.lang.Float", "Float" -> new TypeSpec(Kind.BOXED_FLOAT, "java.lang.Float", null);
+            case "short" -> new TypeSpec(Kind.SHORT, "short", null);
+            case "java.lang.Short", "Short" -> new TypeSpec(Kind.BOXED_SHORT, "java.lang.Short", null);
+            case "byte" -> new TypeSpec(Kind.BYTE, "byte", null);
+            case "java.lang.Byte", "Byte" -> new TypeSpec(Kind.BOXED_BYTE, "java.lang.Byte", null);
+            case "char" -> new TypeSpec(Kind.CHAR, "char", null);
+            case "java.lang.Character", "Character" -> new TypeSpec(Kind.BOXED_CHAR, "java.lang.Character", null);
+            case "java.math.BigDecimal" -> new TypeSpec(Kind.BIG_DECIMAL, "java.math.BigDecimal", null);
+            case "java.math.BigInteger" -> new TypeSpec(Kind.BIG_INTEGER, "java.math.BigInteger", null);
+            case "java.util.UUID" -> new TypeSpec(Kind.UUID, "java.util.UUID", null);
+            case "java.time.Instant" -> new TypeSpec(Kind.INSTANT, "java.time.Instant", null);
+            case "java.time.LocalDate" -> new TypeSpec(Kind.LOCAL_DATE, "java.time.LocalDate", null);
+            case "java.time.LocalTime" -> new TypeSpec(Kind.LOCAL_TIME, "java.time.LocalTime", null);
+            case "java.time.LocalDateTime" -> new TypeSpec(Kind.LOCAL_DATE_TIME, "java.time.LocalDateTime", null);
+            case "java.time.OffsetDateTime" -> new TypeSpec(Kind.OFFSET_DATE_TIME, "java.time.OffsetDateTime", null);
+            case "java.time.ZonedDateTime" -> new TypeSpec(Kind.ZONED_DATE_TIME, "java.time.ZonedDateTime", null);
+            case "java.time.Duration" -> new TypeSpec(Kind.DURATION, "java.time.Duration", null);
+            case "int[]", "long[]", "double[]", "float[]", "boolean[]", "short[]", "byte[]", "char[]" ->
+                    allowContainer ? new TypeSpec(Kind.PRIMITIVE_ARRAY, typeName, null) : null;
             default -> {
                 if (allowContainer && typeName.startsWith("java.util.Optional<") && typeName.endsWith(">")) {
                     String inner = typeName.substring("java.util.Optional<".length(), typeName.length() - 1).trim();
@@ -149,6 +172,13 @@ final class DirectReaderCodeGenerator {
                     if (innerSpec == null || isPrimitive(innerSpec.kind())) yield null;
                     yield new TypeSpec(Kind.SET, typeName, innerSpec);
                 }
+                if (allowContainer && isSupportedMap(typeName)) {
+                    String valArg = extractMapValueArg(typeName);
+                    if (valArg == null) yield null;
+                    TypeSpec valSpec = resolveType(valArg, false, mappedTypeNames, enumWireResolver, false);
+                    if (valSpec == null || isPrimitive(valSpec.kind())) yield null;
+                    yield new TypeSpec(Kind.MAP, typeName, valSpec);
+                }
                 if (allowContainer && typeName.endsWith("[]") && !typeName.endsWith("[][]")) {
                     String inner = typeName.substring(0, typeName.length() - 2);
                     TypeSpec innerSpec = resolveType(inner, false, mappedTypeNames, enumWireResolver, false);
@@ -167,8 +197,25 @@ final class DirectReaderCodeGenerator {
         };
     }
 
+    private static boolean isSupportedMap(String typeName) {
+        return (typeName.startsWith("java.util.Map<")
+                || typeName.startsWith("java.util.LinkedHashMap<")
+                || typeName.startsWith("java.util.HashMap<")) && typeName.endsWith(">");
+    }
+
+    private static String extractMapValueArg(String typeName) {
+        int lt = typeName.indexOf('<');
+        String args = typeName.substring(lt + 1, typeName.length() - 1).trim();
+        int comma = args.indexOf(',');
+        if (comma < 0) return null;
+        String keyArg = args.substring(0, comma).trim();
+        if (!"java.lang.String".equals(keyArg) && !"String".equals(keyArg)) return null;
+        return args.substring(comma + 1).trim();
+    }
+
     private static boolean isPrimitive(Kind k) {
-        return k == Kind.INT || k == Kind.LONG || k == Kind.BOOLEAN || k == Kind.DOUBLE || k == Kind.FLOAT;
+        return k == Kind.INT || k == Kind.LONG || k == Kind.BOOLEAN || k == Kind.DOUBLE || k == Kind.FLOAT
+                || k == Kind.SHORT || k == Kind.BYTE || k == Kind.CHAR;
     }
 
     private static void emitImpl(StringBuilder sb, String targetSourceName, boolean pojo,
@@ -429,6 +476,34 @@ final class DirectReaderCodeGenerator {
                   .append(pkVar).append(" != io.hyperfoil.tools.jjq.value.JqValues.JqCursor.ValueKind.FALSE) || !_c.readBoolean()) throw io.hyperfoil.tools.jjq.mapper.DirectReadFallbackException.INSTANCE;\n");
                 sb.append(ind).append(targetVar).append(" = _c.booleanValue();\n");
             }
+            case SHORT, BOXED_SHORT -> sb.append(ind).append(targetVar).append(" = io.hyperfoil.tools.jjq.mapper.DirectReader.readShort(_c);\n");
+            case BYTE, BOXED_BYTE -> sb.append(ind).append(targetVar).append(" = io.hyperfoil.tools.jjq.mapper.DirectReader.readByte(_c);\n");
+            case CHAR, BOXED_CHAR -> sb.append(ind).append(targetVar).append(" = io.hyperfoil.tools.jjq.mapper.DirectReader.readChar(_c);\n");
+            case BIG_DECIMAL -> sb.append(ind).append(targetVar).append(" = io.hyperfoil.tools.jjq.mapper.DirectReader.readBigDecimal(_c);\n");
+            case BIG_INTEGER -> sb.append(ind).append(targetVar).append(" = io.hyperfoil.tools.jjq.mapper.DirectReader.readBigInteger(_c);\n");
+            case UUID -> sb.append(ind).append(targetVar).append(" = io.hyperfoil.tools.jjq.mapper.DirectReader.readUuid(_c);\n");
+            case INSTANT -> sb.append(ind).append(targetVar).append(" = io.hyperfoil.tools.jjq.mapper.DirectReader.readInstant(_c);\n");
+            case LOCAL_DATE -> sb.append(ind).append(targetVar).append(" = io.hyperfoil.tools.jjq.mapper.DirectReader.readLocalDate(_c);\n");
+            case LOCAL_TIME -> sb.append(ind).append(targetVar).append(" = io.hyperfoil.tools.jjq.mapper.DirectReader.readLocalTime(_c);\n");
+            case LOCAL_DATE_TIME -> sb.append(ind).append(targetVar).append(" = io.hyperfoil.tools.jjq.mapper.DirectReader.readLocalDateTime(_c);\n");
+            case OFFSET_DATE_TIME -> sb.append(ind).append(targetVar).append(" = io.hyperfoil.tools.jjq.mapper.DirectReader.readOffsetDateTime(_c);\n");
+            case ZONED_DATE_TIME -> sb.append(ind).append(targetVar).append(" = io.hyperfoil.tools.jjq.mapper.DirectReader.readZonedDateTime(_c);\n");
+            case DURATION -> sb.append(ind).append(targetVar).append(" = io.hyperfoil.tools.jjq.mapper.DirectReader.readDuration(_c);\n");
+            case PRIMITIVE_ARRAY -> {
+                String helper = switch (spec.javaType()) {
+                    case "int[]" -> "readIntArray";
+                    case "long[]" -> "readLongArray";
+                    case "double[]" -> "readDoubleArray";
+                    case "float[]" -> "readFloatArray";
+                    case "boolean[]" -> "readBooleanArray";
+                    case "short[]" -> "readShortArray";
+                    case "byte[]" -> "readByteArray";
+                    case "char[]" -> "readCharArray";
+                    default -> throw new IllegalStateException("Unexpected primitive array: " + spec.javaType());
+                };
+                sb.append(ind).append(targetVar).append(" = io.hyperfoil.tools.jjq.mapper.DirectReader.")
+                  .append(helper).append("(_c);\n");
+            }
             case ENUM -> {
                 sb.append(ind).append("if (").append(pkVar).append(" != io.hyperfoil.tools.jjq.value.JqValues.JqCursor.ValueKind.STRING) throw io.hyperfoil.tools.jjq.mapper.DirectReadFallbackException.INSTANCE;\n");
                 sb.append(ind).append(targetVar).append(" = ").append(enumHelpers.get(spec.javaType()))
@@ -467,6 +542,25 @@ final class DirectReaderCodeGenerator {
                     sb.append(ind).append(targetVar).append(" = _coll;\n");
                 }
             }
+            case MAP -> {
+                String valType = spec.inner().javaType();
+                sb.append(ind).append("if (!_c.beginObject()) throw io.hyperfoil.tools.jjq.mapper.DirectReadFallbackException.INSTANCE;\n");
+                sb.append(ind).append("var _map = new java.util.LinkedHashMap<String, ").append(valType).append(">();\n");
+                sb.append(ind).append("while (_c.nextField()) {\n");
+                sb.append(ind).append("    String _mk = _c.readObjectKey();\n");
+                sb.append(ind).append("    if (_mk == null || _map.containsKey(_mk) || !_c.expectColon()) throw io.hyperfoil.tools.jjq.mapper.DirectReadFallbackException.INSTANCE;\n");
+                sb.append(ind).append("    var _mp = _c.peekValue();\n");
+                sb.append(ind).append("    if (_mp == io.hyperfoil.tools.jjq.value.JqValues.JqCursor.ValueKind.NULL) {\n");
+                sb.append(ind).append("        if (!_c.readNull()) throw io.hyperfoil.tools.jjq.mapper.DirectReadFallbackException.INSTANCE;\n");
+                sb.append(ind).append("        _map.put(_mk, null);\n");
+                sb.append(ind).append("    } else {\n");
+                sb.append(ind).append("        ").append(valType).append(" _mv;\n");
+                emitNonNullDecode(sb, spec.inner(), "_mv", "_mp", enumHelpers, ind + "        ");
+                sb.append(ind).append("        _map.put(_mk, _mv);\n");
+                sb.append(ind).append("    }\n");
+                sb.append(ind).append("}\n");
+                sb.append(ind).append(targetVar).append(" = _map;\n");
+            }
         }
     }
 
@@ -487,6 +581,9 @@ final class DirectReaderCodeGenerator {
             case BOOLEAN -> "false";
             case DOUBLE -> "0.0d";
             case FLOAT -> "0.0f";
+            case SHORT -> "(short) 0";
+            case BYTE -> "(byte) 0";
+            case CHAR -> "'\\0'";
             case OPTIONAL -> "java.util.Optional.empty()";
             default -> "null";
         };

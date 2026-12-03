@@ -75,16 +75,14 @@ class DirectReaderGenerationTest {
     /** Self-referential record: nested readers could not be constructed. */
     record SelfRef(String name, SelfRef next) {}
 
-    /** Collection fields keep the tree path when the declaration or the
-     *  element is not direct-readable (List fields with eligible elements
-     *  are covered by DirectReaderCollectionFieldTest). */
-    record ListField(java.util.Map<String, Point> xs) {}
+    /** Sorted map declarations keep the tree path (Map<String, V> is eligible, #227). */
+    record ListField(java.util.TreeMap<String, Point> xs) {}
 
     /** Queue construction is not expressible in a colocated reader. */
     record QueueField(java.util.Queue<Point> q) {}
 
-    /** Primitive-component arrays cannot cross the Object[] boundary. */
-    record PrimitiveArray(int[] numbers) {}
+    /** Multi-dimensional arrays keep the tree path (1D primitive arrays are eligible, #227). */
+    record PrimitiveArray(int[][] numbers) {}
 
     /** @JqEnum leniency (even with defaults) keeps enums on the tree path. */
     @io.hyperfoil.tools.jjq.mapper.JqEnum

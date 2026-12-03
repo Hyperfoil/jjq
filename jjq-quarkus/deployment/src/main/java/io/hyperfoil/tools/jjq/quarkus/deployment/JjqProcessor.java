@@ -143,6 +143,41 @@ public class JjqProcessor {
             java.util.Optional.class, "empty", java.util.Optional.class);
     private static final MethodDesc M_OPTIONAL_OF = MethodDesc.of(
             java.util.Optional.class, "of", java.util.Optional.class, Object.class);
+    /** Object iteration & map writes for Map<String, V> fields (#227). */
+    private static final MethodDesc M_BEGIN_OBJECT = MethodDesc.of(
+            JqValues.JqCursor.class, "beginObject", boolean.class);
+    private static final MethodDesc M_NEXT_FIELD = MethodDesc.of(
+            JqValues.JqCursor.class, "nextField", boolean.class);
+    private static final MethodDesc M_READ_OBJECT_KEY = MethodDesc.of(
+            JqValues.JqCursor.class, "readObjectKey", String.class);
+    private static final MethodDesc M_EXPECT_COLON = MethodDesc.of(
+            JqValues.JqCursor.class, "expectColon", boolean.class);
+    private static final MethodDesc M_MAP_CONTAINS_KEY = MethodDesc.of(
+            java.util.HashMap.class, "containsKey", boolean.class, Object.class);
+    private static final MethodDesc M_MAP_PUT = MethodDesc.of(
+            java.util.HashMap.class, "put", Object.class, Object.class, Object.class);
+    /** Shared DirectReader scalar & primitive-array helpers (#227). */
+    private static final MethodDesc M_DR_SHORT = MethodDesc.of(DirectReader.class, "readShort", short.class, JqValues.JqCursor.class);
+    private static final MethodDesc M_DR_BYTE = MethodDesc.of(DirectReader.class, "readByte", byte.class, JqValues.JqCursor.class);
+    private static final MethodDesc M_DR_CHAR = MethodDesc.of(DirectReader.class, "readChar", char.class, JqValues.JqCursor.class);
+    private static final MethodDesc M_DR_BIG_DECIMAL = MethodDesc.of(DirectReader.class, "readBigDecimal", java.math.BigDecimal.class, JqValues.JqCursor.class);
+    private static final MethodDesc M_DR_BIG_INTEGER = MethodDesc.of(DirectReader.class, "readBigInteger", java.math.BigInteger.class, JqValues.JqCursor.class);
+    private static final MethodDesc M_DR_UUID = MethodDesc.of(DirectReader.class, "readUuid", java.util.UUID.class, JqValues.JqCursor.class);
+    private static final MethodDesc M_DR_INSTANT = MethodDesc.of(DirectReader.class, "readInstant", java.time.Instant.class, JqValues.JqCursor.class);
+    private static final MethodDesc M_DR_LOCAL_DATE = MethodDesc.of(DirectReader.class, "readLocalDate", java.time.LocalDate.class, JqValues.JqCursor.class);
+    private static final MethodDesc M_DR_LOCAL_TIME = MethodDesc.of(DirectReader.class, "readLocalTime", java.time.LocalTime.class, JqValues.JqCursor.class);
+    private static final MethodDesc M_DR_LOCAL_DATE_TIME = MethodDesc.of(DirectReader.class, "readLocalDateTime", java.time.LocalDateTime.class, JqValues.JqCursor.class);
+    private static final MethodDesc M_DR_OFFSET_DATE_TIME = MethodDesc.of(DirectReader.class, "readOffsetDateTime", java.time.OffsetDateTime.class, JqValues.JqCursor.class);
+    private static final MethodDesc M_DR_ZONED_DATE_TIME = MethodDesc.of(DirectReader.class, "readZonedDateTime", java.time.ZonedDateTime.class, JqValues.JqCursor.class);
+    private static final MethodDesc M_DR_DURATION = MethodDesc.of(DirectReader.class, "readDuration", java.time.Duration.class, JqValues.JqCursor.class);
+    private static final MethodDesc M_DR_INT_ARRAY = MethodDesc.of(DirectReader.class, "readIntArray", int[].class, JqValues.JqCursor.class);
+    private static final MethodDesc M_DR_LONG_ARRAY = MethodDesc.of(DirectReader.class, "readLongArray", long[].class, JqValues.JqCursor.class);
+    private static final MethodDesc M_DR_DOUBLE_ARRAY = MethodDesc.of(DirectReader.class, "readDoubleArray", double[].class, JqValues.JqCursor.class);
+    private static final MethodDesc M_DR_FLOAT_ARRAY = MethodDesc.of(DirectReader.class, "readFloatArray", float[].class, JqValues.JqCursor.class);
+    private static final MethodDesc M_DR_BOOLEAN_ARRAY = MethodDesc.of(DirectReader.class, "readBooleanArray", boolean[].class, JqValues.JqCursor.class);
+    private static final MethodDesc M_DR_SHORT_ARRAY = MethodDesc.of(DirectReader.class, "readShortArray", short[].class, JqValues.JqCursor.class);
+    private static final MethodDesc M_DR_BYTE_ARRAY = MethodDesc.of(DirectReader.class, "readByteArray", byte[].class, JqValues.JqCursor.class);
+    private static final MethodDesc M_DR_CHAR_ARRAY = MethodDesc.of(DirectReader.class, "readCharArray", char[].class, JqValues.JqCursor.class);
 
     private static final DotName JQ_MAPPED = DotName.createSimple(JqMapped.class.getName());
     private static final DotName JQ_TYPE = DotName.createSimple("io.hyperfoil.tools.jjq.mapper.JqType");
@@ -896,35 +931,45 @@ public class JjqProcessor {
                     + " fields, readers support up to " + DIRECT_READER_MAX_FIELDS);
         }
         for (BindingSchema.Field field : fields) {
+            if (BindingSchema.isDirectScalar(field.kind())
+                    || field.kind() == TypeConverter.Kind.ENUM
+                    || field.kind() == TypeConverter.Kind.RECORD) {
+                continue;
+            }
             switch (field.kind()) {
-                // ENUM: plain enums only — schema eligibility verified the
-                // enum carries no leniency, bridge accessor/creator or
-                // compiled binding, so the tree path is Enum.valueOf on the
-                // constant name, exactly what the cursor decode reproduces.
-                // RECORD: nested eligible types — schema eligibility verified
-                // them recursively and cut cycles.
-                case STRING, INT, LONG, BOOLEAN, DOUBLE, FLOAT, ENUM, RECORD -> { }
-                // LIST/SET/ARRAY: collection fields — schema eligibility
-                // verified the declaration is one the reader can construct
-                // and the element is direct-readable. Re-derive here and
-                // fail loudly on drift.
                 case LIST, SET, ARRAY -> {
+                    if (BindingSchema.isPrimitiveArray(field.kind(), field.javaType())) {
+                        break;
+                    }
                     Class<?> element = BindingSchema.collectionElementClass(field);
                     if (element == null) {
                         throw new IllegalArgumentException("jjq: field '" + field.wireName()
                                 + "' of " + name + " has an unsupported collection declaration "
                                 + field.javaType().getName());
                     }
-                    switch (TypeConverter.resolveKind(element, element)) {
-                        case STRING, INT, LONG, BOOLEAN, DOUBLE, FLOAT, ENUM, RECORD -> { }
-                        default -> throw new IllegalArgumentException(
+                    TypeConverter.Kind ek = TypeConverter.resolveKind(element, element);
+                    if (!BindingSchema.isDirectScalar(ek) && ek != TypeConverter.Kind.ENUM
+                            && ek != TypeConverter.Kind.RECORD) {
+                        throw new IllegalArgumentException(
                                 "jjq: field '" + field.wireName() + "' of " + name
-                                        + " has element kind "
-                                        + TypeConverter.resolveKind(element, element));
+                                        + " has element kind " + ek);
                     }
                 }
-                // OPTIONAL: schema eligibility verified a single
-                // direct-readable inner type.
+                case MAP -> {
+                    Class<?> valClass = BindingSchema.mapValueClass(field);
+                    if (valClass == null) {
+                        throw new IllegalArgumentException("jjq: field '" + field.wireName()
+                                + "' of " + name + " has an unsupported map declaration "
+                                + field.javaType().getName());
+                    }
+                    TypeConverter.Kind vk = TypeConverter.resolveKind(valClass, valClass);
+                    if (!BindingSchema.isDirectScalar(vk) && vk != TypeConverter.Kind.ENUM
+                            && vk != TypeConverter.Kind.RECORD) {
+                        throw new IllegalArgumentException(
+                                "jjq: field '" + field.wireName() + "' of " + name
+                                        + " has map value kind " + vk);
+                    }
+                }
                 case OPTIONAL -> {
                     if (BindingSchema.optionalInnerType(field) == null) {
                         throw new IllegalArgumentException("jjq: field '" + field.wireName()
@@ -1611,6 +1656,12 @@ public class JjqProcessor {
                         && TypeConverter.resolveKind(element, element) == TypeConverter.Kind.RECORD
                         ? element : null;
             }
+            case MAP: {
+                Class<?> val = BindingSchema.mapValueClass(field);
+                return val != null
+                        && TypeConverter.resolveKind(val, val) == TypeConverter.Kind.RECORD
+                        ? val : null;
+            }
             case OPTIONAL: {
                 java.lang.reflect.Type inner = BindingSchema.optionalInnerType(field);
                 if (inner == null) return null;
@@ -1624,6 +1675,12 @@ public class JjqProcessor {
                     return element != null
                             && TypeConverter.resolveKind(element, element) == TypeConverter.Kind.RECORD
                             ? element : null;
+                }
+                if (innerKind == TypeConverter.Kind.MAP) {
+                    Class<?> val = BindingSchema.mapValueClass(innerKind, innerClass, inner);
+                    return val != null
+                            && TypeConverter.resolveKind(val, val) == TypeConverter.Kind.RECORD
+                            ? val : null;
                 }
                 return null;
             }
@@ -1677,25 +1734,20 @@ public class JjqProcessor {
         if (javaType == boolean.class) return bc.localVar(name, false);
         if (javaType == double.class) return bc.localVar(name, 0.0);
         if (javaType == float.class) return bc.localVar(name, 0.0f);
-        if (javaType == Integer.class || javaType == Long.class || javaType == Boolean.class
-                || javaType == Double.class || javaType == Float.class) {
-            return bc.localVar(name, javaType, Const.ofNull(javaType));
-        }
-        // Plain enums, nested eligible records and collection fields:
-        // reference types whose absent/null binding is a typed null, like
-        // the boxed scalars.
-        if (field.kind() == TypeConverter.Kind.ENUM
-                || field.kind() == TypeConverter.Kind.RECORD
-                || field.kind() == TypeConverter.Kind.LIST
-                || field.kind() == TypeConverter.Kind.SET
-                || field.kind() == TypeConverter.Kind.ARRAY) {
-            return bc.localVar(name, javaType, Const.ofNull(javaType));
-        }
+        if (javaType == short.class) return bc.localVar(name, (short) 0);
+        if (javaType == byte.class) return bc.localVar(name, (byte) 0);
+        if (javaType == char.class) return bc.localVar(name, '\0');
         // Optional fields bind Optional.empty() when absent or explicitly
         // null — the tree path's null mapping — and Optional.of(v) when
         // present.
         if (field.kind() == TypeConverter.Kind.OPTIONAL) {
             return bc.localVar(name, javaType, bc.invokeStatic(M_OPTIONAL_EMPTY));
+        }
+        // All other eligible non-primitive fields (boxed scalars, BigDecimal,
+        // BigInteger, UUID, java.time.*, enums, nested records, collections,
+        // maps, arrays) default to typed null.
+        if (!javaType.isPrimitive()) {
+            return bc.localVar(name, javaType, Const.ofNull(javaType));
         }
         throw new IllegalArgumentException(
                 "jjq: field '" + field.wireName() + "' has unsupported type " + javaType.getName());
@@ -1786,32 +1838,35 @@ public class JjqProcessor {
                         javaType));
             }
             case LIST, SET, ARRAY -> {
-                // Collection fields: decode element-by-element at the
-                // cursor. A non-array value fails beginArray and falls back
-                // (the tree path then reports its shape mismatch with the
-                // field path); any element failure falls back so the tree
-                // reports indexed paths ($.items[2]...). The constructed
-                // implementation mirrors the tree path's newListFor/
-                // newSetFor exactly for the supported declarations.
-                e.set(value, emitCollectionValue(e, field.kind(), field.javaType(),
-                        BindingSchema.collectionElementClass(field), field.javaName(),
-                        cursor, self, mapper, field, nestedReaders, arrayTemplates,
-                        wireEnumHelpers,
+                if (BindingSchema.isPrimitiveArray(field.kind(), javaType)) {
+                    e.set(value, emitPrimitiveArrayValue(e, javaType, cursor));
+                } else {
+                    e.set(value, emitCollectionValue(e, field.kind(), field.javaType(),
+                            BindingSchema.collectionElementClass(field), field.javaName(),
+                            cursor, self, mapper, field, nestedReaders, arrayTemplates,
+                            wireEnumHelpers,
+                            cNull, mPeek, mReadNull,
+                            cString, cNumber, cTrue, cFalse,
+                            mReadString, mReadLong, mLongValue, mReadInt, mIntValue,
+                            mReadBool, mBoolValue));
+                }
+            }
+            case MAP -> {
+                e.set(value, emitMapValue(e, BindingSchema.mapValueClass(field), field.javaName(),
+                        cursor, self, mapper, field, nestedReaders, wireEnumHelpers,
                         cNull, mPeek, mReadNull,
                         cString, cNumber, cTrue, cFalse,
                         mReadString, mReadLong, mLongValue, mReadInt, mIntValue,
                         mReadBool, mBoolValue));
             }
             case OPTIONAL -> {
-                // Optional fields: absent and explicit-null both bind
-                // Optional.empty() (the local's default — the tree path's
-                // null mapping); a present value decodes the inner and
-                // wraps it. The inner follows the same rules as fields,
-                // collection elements and enum elements.
                 java.lang.reflect.Type innerType = BindingSchema.optionalInnerType(field);
                 Class<?> innerClass = rawClassOf(innerType);
                 TypeConverter.Kind innerKind = TypeConverter.resolveKind(innerClass, innerType);
-                if (innerKind == TypeConverter.Kind.LIST || innerKind == TypeConverter.Kind.SET
+                if (BindingSchema.isPrimitiveArray(innerKind, innerClass)) {
+                    e.set(value, e.invokeStatic(M_OPTIONAL_OF,
+                            emitPrimitiveArrayValue(e, innerClass, cursor)));
+                } else if (innerKind == TypeConverter.Kind.LIST || innerKind == TypeConverter.Kind.SET
                         || innerKind == TypeConverter.Kind.ARRAY) {
                     Expr coll = emitCollectionValue(e, innerKind, innerClass,
                             BindingSchema.collectionElementClass(innerKind, innerClass, innerType),
@@ -1823,6 +1878,16 @@ public class JjqProcessor {
                             mReadString, mReadLong, mLongValue, mReadInt, mIntValue,
                             mReadBool, mBoolValue);
                     e.set(value, e.invokeStatic(M_OPTIONAL_OF, coll));
+                } else if (innerKind == TypeConverter.Kind.MAP) {
+                    Expr map = emitMapValue(e,
+                            BindingSchema.mapValueClass(innerKind, innerClass, innerType),
+                            field.javaName(),
+                            cursor, self, mapper, field, nestedReaders, wireEnumHelpers,
+                            cNull, mPeek, mReadNull,
+                            cString, cNumber, cTrue, cFalse,
+                            mReadString, mReadLong, mLongValue, mReadInt, mIntValue,
+                            mReadBool, mBoolValue);
+                    e.set(value, e.invokeStatic(M_OPTIONAL_OF, map));
                 } else {
                     Expr inner = emitElementDecode(e, innerKind, innerClass, peek,
                             cursor, self, mapper, field, nestedReaders, wireEnumHelpers,
@@ -1865,9 +1930,82 @@ public class JjqProcessor {
                         e.invokeVirtual(mBoolValue, cursor));
                 e.set(value, javaType.isPrimitive() ? holder : e.box(holder));
             }
+            case SHORT -> {
+                LocalVar holder = e.localVar("h_" + field.javaName(), e.invokeStatic(M_DR_SHORT, cursor));
+                e.set(value, javaType.isPrimitive() ? holder : e.box(holder));
+            }
+            case BYTE -> {
+                LocalVar holder = e.localVar("h_" + field.javaName(), e.invokeStatic(M_DR_BYTE, cursor));
+                e.set(value, javaType.isPrimitive() ? holder : e.box(holder));
+            }
+            case CHAR -> {
+                LocalVar holder = e.localVar("h_" + field.javaName(), e.invokeStatic(M_DR_CHAR, cursor));
+                e.set(value, javaType.isPrimitive() ? holder : e.box(holder));
+            }
+            case BIG_DECIMAL -> e.set(value, e.invokeStatic(M_DR_BIG_DECIMAL, cursor));
+            case BIG_INTEGER -> e.set(value, e.invokeStatic(M_DR_BIG_INTEGER, cursor));
+            case UUID -> e.set(value, e.invokeStatic(M_DR_UUID, cursor));
+            case INSTANT -> e.set(value, e.invokeStatic(M_DR_INSTANT, cursor));
+            case LOCAL_DATE -> e.set(value, e.invokeStatic(M_DR_LOCAL_DATE, cursor));
+            case LOCAL_TIME -> e.set(value, e.invokeStatic(M_DR_LOCAL_TIME, cursor));
+            case LOCAL_DATE_TIME -> e.set(value, e.invokeStatic(M_DR_LOCAL_DATE_TIME, cursor));
+            case OFFSET_DATE_TIME -> e.set(value, e.invokeStatic(M_DR_OFFSET_DATE_TIME, cursor));
+            case ZONED_DATE_TIME -> e.set(value, e.invokeStatic(M_DR_ZONED_DATE_TIME, cursor));
+            case DURATION -> e.set(value, e.invokeStatic(M_DR_DURATION, cursor));
             default -> throw new IllegalArgumentException(
                     "jjq: field '" + field.wireName() + "' has kind " + field.kind());
         }
+    }
+
+    private static Expr emitPrimitiveArrayValue(BlockCreator e, Class<?> arrayType, Expr cursor) {
+        MethodDesc m;
+        if (arrayType == int[].class) m = M_DR_INT_ARRAY;
+        else if (arrayType == long[].class) m = M_DR_LONG_ARRAY;
+        else if (arrayType == double[].class) m = M_DR_DOUBLE_ARRAY;
+        else if (arrayType == float[].class) m = M_DR_FLOAT_ARRAY;
+        else if (arrayType == boolean[].class) m = M_DR_BOOLEAN_ARRAY;
+        else if (arrayType == short[].class) m = M_DR_SHORT_ARRAY;
+        else if (arrayType == byte[].class) m = M_DR_BYTE_ARRAY;
+        else if (arrayType == char[].class) m = M_DR_CHAR_ARRAY;
+        else throw new IllegalArgumentException("jjq: unsupported primitive array " + arrayType.getName());
+        return e.invokeStatic(m, cursor);
+    }
+
+    private static Expr emitMapValue(BlockCreator e, Class<?> valueClass, String javaName,
+            Expr cursor, Expr self, Expr mapper, BindingSchema.Field owner,
+            Map<BindingSchema.Field, FieldDesc> nestedReaders,
+            Map<Class<?>, MethodDesc> wireEnumHelpers,
+            Const cNull, MethodDesc mPeek, MethodDesc mReadNull,
+            Const cString, Const cNumber, Const cTrue, Const cFalse,
+            MethodDesc mReadString, MethodDesc mReadLong, MethodDesc mLongValue,
+            MethodDesc mReadInt, MethodDesc mIntValue, MethodDesc mReadBool, MethodDesc mBoolValue) {
+        ifNotFallback(e, e.invokeVirtual(M_BEGIN_OBJECT, cursor));
+        TypeConverter.Kind valueKind = TypeConverter.resolveKind(valueClass, valueClass);
+        LocalVar map = e.localVar("m_" + javaName, java.util.LinkedHashMap.class,
+                e.new_(ConstructorDesc.of(java.util.LinkedHashMap.class)));
+        e.while_(cond -> cond.yield(cond.invokeVirtual(M_NEXT_FIELD, cursor)), body -> {
+            LocalVar key = body.localVar("mk_" + javaName,
+                    body.invokeVirtual(M_READ_OBJECT_KEY, cursor));
+            body.ifNull(key, t -> t.throw_(t.getStaticField(FALLBACK_INSTANCE)));
+            body.if_(body.invokeVirtual(M_MAP_CONTAINS_KEY, map, key),
+                    t -> t.throw_(t.getStaticField(FALLBACK_INSTANCE)));
+            ifNotFallback(body, body.invokeVirtual(M_EXPECT_COLON, cursor));
+            LocalVar valPeek = body.localVar("pkv_" + javaName,
+                    body.invokeVirtual(mPeek, cursor));
+            body.ifElse(body.eq(valPeek, cNull),
+                    t -> {
+                        ifNotFallback(t, t.invokeVirtual(mReadNull, cursor));
+                        t.invokeVirtual(M_MAP_PUT, map, key, Const.ofNull(Object.class));
+                    },
+                    el -> el.invokeVirtual(M_MAP_PUT, map, key,
+                            emitElementDecode(el, valueKind, valueClass, valPeek,
+                                    cursor, self, mapper, owner, nestedReaders,
+                                    wireEnumHelpers,
+                                    cString, cNumber, cTrue, cFalse,
+                                    mReadString, mReadLong, mLongValue, mReadInt,
+                                    mIntValue, mReadBool, mBoolValue)));
+        });
+        return map;
     }
 
     /** Throw the fallback signal unless the condition holds. */
@@ -1995,6 +2133,19 @@ public class JjqProcessor {
                         });
                 return e.box(e.localVar("eh", e.invokeVirtual(mBoolValue, cursor)));
             }
+            case SHORT -> { return e.box(e.localVar("eh", e.invokeStatic(M_DR_SHORT, cursor))); }
+            case BYTE -> { return e.box(e.localVar("eh", e.invokeStatic(M_DR_BYTE, cursor))); }
+            case CHAR -> { return e.box(e.localVar("eh", e.invokeStatic(M_DR_CHAR, cursor))); }
+            case BIG_DECIMAL -> { return e.invokeStatic(M_DR_BIG_DECIMAL, cursor); }
+            case BIG_INTEGER -> { return e.invokeStatic(M_DR_BIG_INTEGER, cursor); }
+            case UUID -> { return e.invokeStatic(M_DR_UUID, cursor); }
+            case INSTANT -> { return e.invokeStatic(M_DR_INSTANT, cursor); }
+            case LOCAL_DATE -> { return e.invokeStatic(M_DR_LOCAL_DATE, cursor); }
+            case LOCAL_TIME -> { return e.invokeStatic(M_DR_LOCAL_TIME, cursor); }
+            case LOCAL_DATE_TIME -> { return e.invokeStatic(M_DR_LOCAL_DATE_TIME, cursor); }
+            case OFFSET_DATE_TIME -> { return e.invokeStatic(M_DR_OFFSET_DATE_TIME, cursor); }
+            case ZONED_DATE_TIME -> { return e.invokeStatic(M_DR_ZONED_DATE_TIME, cursor); }
+            case DURATION -> { return e.invokeStatic(M_DR_DURATION, cursor); }
             case ENUM -> {
                 ifNotFallback(e, e.eq(peek, cString));
                 MethodDesc wireHelper = wireEnumHelpers.get(javaType);

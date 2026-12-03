@@ -67,9 +67,9 @@ class DirectReaderOptionalTest {
     @JqMapped
     record RawOptional(java.util.Optional raw) {}
 
-    /** Non-readable inner keeps the tree path. */
+    /** Non-readable inner keeps the tree path (Optional<BigDecimal> is eligible, #227). */
     @JqMapped
-    record OptionalBigDecimal(java.util.Optional<java.math.BigDecimal> amount) {}
+    record OptionalUri(java.util.Optional<java.net.URI> link) {}
 
     private final JqMapper oracle = JqMapper.create();
 
@@ -222,9 +222,9 @@ class DirectReaderOptionalTest {
         assertFalse(raw.eligibleForDirectReader());
         assertTrue(raw.ineligibilityReasons().toString().contains("no single class type argument"),
                 raw.ineligibilityReasons().toString());
-        BindingSchema decimal = oracle.bindingSchemaFor(OptionalBigDecimal.class);
-        assertFalse(decimal.eligibleForDirectReader());
-        assertTrue(decimal.ineligibilityReasons().toString().contains("not direct-readable"),
-                decimal.ineligibilityReasons().toString());
+        BindingSchema uri = oracle.bindingSchemaFor(OptionalUri.class);
+        assertFalse(uri.eligibleForDirectReader());
+        assertTrue(uri.ineligibilityReasons().toString().contains("not direct-readable"),
+                uri.ineligibilityReasons().toString());
     }
 }

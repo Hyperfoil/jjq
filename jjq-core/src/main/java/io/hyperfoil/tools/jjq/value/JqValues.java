@@ -2491,6 +2491,17 @@ public final class JqValues {
         }
 
         /**
+         * Decode an arbitrary JSON object key string (used by {@code Map<String, T>}
+         * direct readers) and arm the comma requirement for the next entry.
+         *
+         * @return the decoded key string, or null to fall back
+         */
+        public String readObjectKey() {
+            commaRequired = true;
+            return readString();
+        }
+
+        /**
          * Decode an enum constant from its plain wire name (the Java
          * constant name) through the shared strict string path, then
          * {@link Enum#valueOf}. Reader eligibility guarantees the enum
@@ -2671,6 +2682,57 @@ public final class JqValues {
          */
         public float floatValue() {
             return (float) doubleHolder;
+        }
+
+        /**
+         * Decode a canonical JSON number as a {@link java.math.BigDecimal},
+         * matching {@link JqNumber#decimalValue()} in both value and scale:
+         * exact {@code <= 18}-digit integers via {@code BigDecimal.valueOf(long)},
+         * canonical decimals within the {@link #readDouble} fast window via
+         * {@code BigDecimal.valueOf(double)} (folding integral doubles to scale 0
+         * exactly like {@link JqNumber#of(double, boolean)}), and {@code null}
+         * fallback for higher precision, large exponents, or non-canonical input.
+         *
+         * @return the decoded decimal, or null to fall back
+         */
+        public java.math.BigDecimal readBigDecimal() {
+            JsonByteReader r = this.r;
+            byte[] d = r.data;
+            int e = r.end;
+            int start = r.pos;
+            int p = start;
+            if (p >= e) return null;
+            boolean neg = false;
+            if (d[p] == '-') {
+                neg = true;
+                if (++p >= e) return null;
+            }
+            int intStart = p;
+            long acc = 0;
+            while (p < e) {
+                int digit = d[p] - '0';
+                if (Integer.compareUnsigned(digit, 9) > 0) break;
+                acc = acc * 10 + digit;
+                p++;
+            }
+            int intDigits = p - intStart;
+            if (intDigits == 0 || (intDigits > 1 && d[intStart] == '0')) return null;
+            byte sep = p < e ? d[p] : 0;
+            if (sep != '.' && sep != 'e' && sep != 'E') {
+                if (intDigits > 18) return null;
+                r.pos = p;
+                if (neg && acc == 0) return java.math.BigDecimal.valueOf(-0.0);
+                return java.math.BigDecimal.valueOf(neg ? -acc : acc);
+            }
+            if (!readDouble()) return null;
+            double v = doubleHolder;
+            if (v == 0.0 && Double.doubleToRawLongBits(v) == Long.MIN_VALUE) {
+                return java.math.BigDecimal.valueOf(v);
+            }
+            if (v == Math.floor(v) && v >= Long.MIN_VALUE && v <= Long.MAX_VALUE) {
+                return java.math.BigDecimal.valueOf((long) v);
+            }
+            return java.math.BigDecimal.valueOf(v);
         }
 
         /**

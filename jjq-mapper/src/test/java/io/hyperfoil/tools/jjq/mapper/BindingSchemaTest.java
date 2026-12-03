@@ -233,14 +233,14 @@ class BindingSchemaTest {
 
     @Test
     void unsupportedMappingsFallBackWithReasons() {
-        // Nested eligible records, scalar-element lists and point-element
-        // lists ARE eligible now (issue #7 collection fields); these are
-        // the mappings that still fall back.
-        assertIneligibleWithReason(MapField.class, "nested kind MAP");
+        // Nested eligible records, scalar/time/UUID/BigDecimal/Map/primitive-array
+        // fields are eligible (issues #7, #227); these shapes still fall back.
+        assertIneligibleWithReason(SortedMapField.class, "nested kind MAP");
+        assertIneligibleWithReason(ObjectMapField.class, "not direct-readable");
         assertIneligibleWithReason(QueueField.class, "unsupported collection declaration");
-        assertIneligibleWithReason(PrimitiveArrayField.class, "unsupported collection declaration");
+        assertIneligibleWithReason(MultiDimArrayField.class, "unsupported collection declaration");
         assertIneligibleWithReason(OptionalElementList.class, "unsupported collection declaration");
-        assertIneligibleWithReason(BigDecimalElementList.class, "not direct-readable");
+        assertIneligibleWithReason(UriElementList.class, "not direct-readable");
         assertIneligibleWithReason(WithProgram.class, "deep");
         assertIneligibleWithReason(Converted.class, "name");
         assertIneligibleWithReason(Delegated.class, "creator");
@@ -251,10 +251,10 @@ class BindingSchemaTest {
 
     @Test
     void collectionFieldsAreDirectReaderEligible() {
-        // Issue #7 collection fields: List/Set of scalars, plain enums or
-        // eligible records decode element-by-element; the element class is
-        // exposed for reader emission.
-        for (Class<?> type : List.of(StringList.class, IntList.class, NestedList.class)) {
+        // Issue #7 + #227: List/Set, Map<String, V>, primitive arrays, and
+        // BigDecimal/UUID/java.time elements are all direct-reader eligible.
+        for (Class<?> type : List.of(StringList.class, IntList.class, NestedList.class,
+                MapField.class, PrimitiveArrayField.class, BigDecimalElementList.class)) {
             BindingSchema schema = mapper.bindingSchemaFor(type);
             assertTrue(schema.eligibleForDirectReader(), type + ": "
                     + schema.ineligibilityReasons());
@@ -263,6 +263,8 @@ class BindingSchemaTest {
                 mapper.bindingSchemaFor(NestedList.class).field("points")));
         assertEquals(String.class, BindingSchema.collectionElementClass(
                 mapper.bindingSchemaFor(StringList.class).field("tags")));
+        assertEquals(Point.class, BindingSchema.mapValueClass(
+                mapper.bindingSchemaFor(MapField.class).field("m")));
         // Cycles through collection elements disqualify like record cycles.
         BindingSchema cyclic = mapper.bindingSchemaFor(CycleListNode.class);
         assertFalse(cyclic.eligibleForDirectReader());
@@ -270,20 +272,32 @@ class BindingSchemaTest {
                 cyclic.ineligibilityReasons().toString());
     }
 
-    /** Map fields keep the tree path (declared-shape binding). */
+    /** Eligible Map<String, Point> field (#227). */
     record MapField(java.util.Map<String, Point> m) {}
+
+    /** Sorted maps keep the tree path (declared TreeMap implementation). */
+    record SortedMapField(java.util.TreeMap<String, Point> m) {}
+
+    /** Untyped Object map values keep the tree path. */
+    record ObjectMapField(java.util.Map<String, Object> m) {}
 
     /** Queue construction is not expressible in a colocated reader. */
     record QueueField(java.util.Queue<Point> q) {}
 
-    /** Primitive-component arrays cannot cross the Object[] toArray boundary. */
+    /** Single-dimensional primitive array (#227). */
     record PrimitiveArrayField(int[] numbers) {}
+
+    /** Multi-dimensional arrays keep the tree path. */
+    record MultiDimArrayField(int[][] matrix) {}
 
     /** Non-scalar, non-record elements keep the tree path. */
     record OptionalElementList(java.util.List<java.util.Optional<Point>> xs) {}
 
-    /** Non-scalar, non-record elements keep the tree path. */
+    /** BigDecimal list elements (#227). */
     record BigDecimalElementList(java.util.List<java.math.BigDecimal> xs) {}
+
+    /** URI elements still keep the tree path. */
+    record UriElementList(java.util.List<java.net.URI> xs) {}
 
     /** Self-referential through a collection element: reader cycles disqualify. */
     record CycleListNode(String name, java.util.List<CycleListNode> children) {}

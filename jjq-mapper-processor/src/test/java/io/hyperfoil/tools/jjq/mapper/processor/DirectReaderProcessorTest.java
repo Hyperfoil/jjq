@@ -385,4 +385,134 @@ class DirectReaderProcessorTest {
             assertTrue(sumIops > 0);
         }
     }
+
+    @Test
+    void extendedValueScalarsMapsAndPrimitiveArraysUseDirectReader() throws Exception {
+        String tagSrc = """
+                package drtest;
+                import io.hyperfoil.tools.jjq.mapper.JqMapped;
+                @JqMapped
+                public record Tag(String k, int weight) {}
+                """;
+        String eventSrc = """
+                package drtest;
+                import io.hyperfoil.tools.jjq.mapper.JqMapped;
+                import java.math.BigDecimal;
+                import java.math.BigInteger;
+                import java.time.*;
+                import java.util.*;
+                @JqMapped
+                public record Event(
+                        UUID id,
+                        BigDecimal amount,
+                        BigInteger seq,
+                        Instant createdAt,
+                        LocalDate day,
+                        LocalTime clock,
+                        LocalDateTime localTs,
+                        OffsetDateTime offsetTs,
+                        ZonedDateTime zonedTs,
+                        Duration ttl,
+                        short code,
+                        byte level,
+                        char flag,
+                        int[] buckets,
+                        long[] offsets,
+                        double[] samples,
+                        boolean[] mask,
+                        Map<String, String> labels,
+                        Map<String, Tag> tags,
+                        Optional<BigDecimal> discount,
+                        Optional<Map<String, Integer>> counts,
+                        Optional<int[]> optBuckets
+                ) {}
+                """;
+        URLClassLoader loader = compile(
+                new String[]{"drtest.Tag", "drtest.Event"},
+                new String[]{tagSrc, eventSrc});
+
+        GeneratedMapping<?> eventMapping = loadMapping(loader, "drtest.Event");
+        DirectReader<?> dr = eventMapping.directReader();
+        assertNotNull(dr, "Event must emit inline DirectReader");
+
+        Class<?> eventCls = Class.forName("drtest.Event", true, loader);
+        JqMapper mapper = JqMapper.create();
+
+        String json = """
+                {
+                  "id": "550e8400-e29b-41d4-a716-446655440000",
+                  "amount": 12345.67,
+                  "seq": 9007199254740993,
+                  "createdAt": "2026-12-03T18:30:00Z",
+                  "day": "2026-12-03",
+                  "clock": "18:30:15",
+                  "localTs": "2026-12-03T18:30:15",
+                  "offsetTs": "2026-12-03T18:30:15+02:00",
+                  "zonedTs": "2026-12-03T18:30:15+01:00[Europe/Oslo]",
+                  "ttl": "PT5M30S",
+                  "code": 32000,
+                  "level": -5,
+                  "flag": "A",
+                  "buckets": [1, 2, null, 4],
+                  "offsets": [],
+                  "samples": [0.5, 1.25],
+                  "mask": [true, false, true],
+                  "labels": {"env": "prod", "nullable": null},
+                  "tags": {"t1": {"k": "cpu", "weight": 7}, "t2": null},
+                  "discount": 100,
+                  "counts": {"a": 1, "b": 2},
+                  "optBuckets": [9, 8]
+                }
+                """;
+        byte[] bytes = utf8(json);
+
+        // Route pin: calling DirectReader.read directly MUST succeed (no fallback!)
+        Object direct = dr.read(bytes, mapper);
+        // Oracle parity against strict tree path (via serialized JSON since record.toString prints array hashes)
+        Object tree = mapper.fromJqValue(JqValues.parseStrict(bytes), eventCls);
+        assertEquals(mapper.toJson(tree), mapper.toJson(direct));
+        assertEquals(new java.math.BigDecimal("12345.67"), eventCls.getMethod("amount").invoke(direct));
+        assertEquals(new java.math.BigInteger("9007199254740993"), eventCls.getMethod("seq").invoke(direct));
+        assertArrayEquals(new int[]{1, 2, 0, 4}, (int[]) eventCls.getMethod("buckets").invoke(direct));
+        assertArrayEquals(new long[0], (long[]) eventCls.getMethod("offsets").invoke(direct));
+        assertArrayEquals(new double[]{0.5, 1.25}, (double[]) eventCls.getMethod("samples").invoke(direct));
+        assertArrayEquals(new boolean[]{true, false, true}, (boolean[]) eventCls.getMethod("mask").invoke(direct));
+        assertEquals(java.util.Optional.of(java.math.BigDecimal.valueOf(100L)),
+                eventCls.getMethod("discount").invoke(direct));
+
+        // Epoch-seconds integer for Instant/OffsetDateTime/ZonedDateTime/Duration also completes directly
+        String epochJson = """
+                {
+                  "createdAt": 1733250600,
+                  "offsetTs": 1733250600,
+                  "zonedTs": 1733250600,
+                  "ttl": 90,
+                  "labels": {},
+                  "tags": {}
+                }
+                """;
+        Object epochDirect = dr.read(utf8(epochJson), mapper);
+        Object epochTree = mapper.fromJqValue(JqValues.parseStrict(utf8(epochJson)), eventCls);
+        assertEquals(mapper.toJson(epochTree), mapper.toJson(epochDirect));
+
+        // Duplicate key inside Map<String, String> MUST fall back so strict mode rejects it
+        byte[] dupMap = utf8("{\"labels\":{\"a\":\"1\",\"a\":\"2\"}}");
+        assertThrows(io.hyperfoil.tools.jjq.mapper.DirectReadFallbackException.class,
+                () -> dr.read(dupMap, mapper));
+        assertThrows(IllegalArgumentException.class, () -> mapper.fromJsonStrict(dupMap, eventCls));
+
+        // Duplicate key where first value is null MUST also fall back
+        byte[] dupNullMap = utf8("{\"labels\":{\"a\":null,\"a\":\"2\"}}");
+        assertThrows(io.hyperfoil.tools.jjq.mapper.DirectReadFallbackException.class,
+                () -> dr.read(dupNullMap, mapper));
+        assertThrows(IllegalArgumentException.class, () -> mapper.fromJsonStrict(dupNullMap, eventCls));
+
+        // Quoted BigDecimal / fractional epoch / invalid UUID fall back cleanly and match tree path
+        byte[] quotedBd = utf8("{\"amount\":\"99.950\",\"createdAt\":1733250600.5}");
+        assertThrows(io.hyperfoil.tools.jjq.mapper.DirectReadFallbackException.class,
+                () -> dr.read(quotedBd, mapper));
+        Object fallbackResult = mapper.fromJsonStrict(quotedBd, eventCls);
+        Object fallbackTree = mapper.fromJqValue(JqValues.parseStrict(quotedBd), eventCls);
+        assertEquals(fallbackTree.toString(), fallbackResult.toString());
+    }
 }

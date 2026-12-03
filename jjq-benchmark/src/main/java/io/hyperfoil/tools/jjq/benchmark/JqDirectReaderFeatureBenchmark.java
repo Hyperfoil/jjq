@@ -83,8 +83,16 @@ public class JqDirectReaderFeatureBenchmark {
     @JqMapped
     public record WireEnumDoc(String name, WireStatus status, List<WireStatus> history) {}
 
+    @JqMapped
+    public record ExtendedDoc(java.util.UUID id, java.math.BigDecimal amount,
+                              java.time.Instant createdAt, java.time.LocalDate day,
+                              int[] buckets, Map<String, String> labels) {}
+
+    @JqMapped
+    public record MapNestedDoc(String name, Map<String, Inner> items) {}
+
     /** Which fixture the current iteration decodes. */
-    @Param({"enum", "alias", "nested", "optional", "wireEnum"})
+    @Param({"enum", "alias", "nested", "optional", "wireEnum", "extended", "mapNested"})
     public String fixture;
 
     /** ordered: canonical keys; reordered: shuffled; unknown: one unknown key (fallback). */
@@ -103,6 +111,13 @@ public class JqDirectReaderFeatureBenchmark {
             case "optional" -> "{\"name\":\"u042\",\"inner\":{\"a\":\"x\",\"b\":7},\"age\":41}";
             case "wireEnum" -> "{\"name\":\"u042\",\"status\":\"active-status\","
                     + "\"history\":[\"idle-status\",\"active-status\"]}";
+            case "extended" -> "{\"id\":\"550e8400-e29b-41d4-a716-446655440000\","
+                    + "\"amount\":12345.67,\"createdAt\":\"2026-12-03T18:30:00Z\","
+                    + "\"day\":\"2026-12-03\",\"buckets\":[1,2,3,4,5],"
+                    + "\"labels\":{\"env\":\"prod\",\"region\":\"eu-west\"}}";
+            case "mapNested" -> "{\"name\":\"u042\",\"items\":{"
+                    + "\"k1\":{\"a\":\"x\",\"b\":1},\"k2\":{\"a\":\"y\",\"b\":2},"
+                    + "\"k3\":{\"a\":\"z\",\"b\":3}}}";
             default -> "{\"name\":\"u042\",\"inner\":{\"a\":\"x\",\"b\":7},"
                     + "\"other\":{\"c\":\"y\",\"d\":91},\"active\":true}";
         };
@@ -114,6 +129,12 @@ public class JqDirectReaderFeatureBenchmark {
                 case "optional" -> "{\"age\":41,\"inner\":{\"b\":7,\"a\":\"x\"},\"name\":\"u042\"}";
                 case "wireEnum" -> "{\"history\":[\"active-status\",\"idle-status\"],"
                         + "\"name\":\"u042\",\"status\":\"idle-status\"}";
+                case "extended" -> "{\"labels\":{\"region\":\"eu-west\",\"env\":\"prod\"},"
+                        + "\"buckets\":[1,2,3,4,5],\"day\":\"2026-12-03\","
+                        + "\"createdAt\":\"2026-12-03T18:30:00Z\",\"amount\":12345.67,"
+                        + "\"id\":\"550e8400-e29b-41d4-a716-446655440000\"}";
+                case "mapNested" -> "{\"items\":{\"k3\":{\"b\":3,\"a\":\"z\"},"
+                        + "\"k2\":{\"b\":2,\"a\":\"y\"},\"k1\":{\"b\":1,\"a\":\"x\"}},\"name\":\"u042\"}";
                 default -> "{\"active\":true,\"other\":{\"d\":91,\"c\":\"y\"},"
                         + "\"inner\":{\"b\":7,\"a\":\"x\"},\"name\":\"u042\"}";
             };
@@ -131,6 +152,8 @@ public class JqDirectReaderFeatureBenchmark {
             case "alias" -> AliasDoc.class;
             case "optional" -> OptionalDoc.class;
             case "wireEnum" -> WireEnumDoc.class;
+            case "extended" -> ExtendedDoc.class;
+            case "mapNested" -> MapNestedDoc.class;
             default -> NestedDoc.class;
         };
         treeMapper = JqMapper.create();
@@ -150,6 +173,10 @@ public class JqDirectReaderFeatureBenchmark {
                 JjqProcessor.generateDirectReader((name, data) -> classes.put(name, data),
                         helper, treeMapper.bindingSchemaFor(helper));
             }
+        }
+        if (docType == MapNestedDoc.class) {
+            JjqProcessor.generateDirectReader((name, data) -> classes.put(name, data),
+                    Inner.class, treeMapper.bindingSchemaFor(Inner.class));
         }
         if (docType == OptionalDoc.class) {
             JjqProcessor.generateDirectReader((name, data) -> classes.put(name, data),
@@ -180,7 +207,7 @@ public class JqDirectReaderFeatureBenchmark {
             }
             direct = null;
         }
-        if (!shape.equals("unknown") && !direct.equals(tree)) {
+        if (!shape.equals("unknown") && !treeMapper.toJson(direct).equals(treeMapper.toJson(tree))) {
             throw new IllegalStateException("direct/tree mismatch: " + direct + " vs " + tree);
         }
     }
