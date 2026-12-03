@@ -42,7 +42,10 @@ public final class VectorEscapeCopyKernel implements JsonEscapeCopyKernel {
     private static final boolean HAS_SHORT_256 = SHORT_BITS >= 256;
 
     /** Prefix masks for k in [0..STEP]: exactly the first k lanes set. */
-    private static final VectorMask<Byte>[] PREFIX = buildPrefixMasks();
+    private static final VectorMask<Byte>[] PREFIX = buildPrefixMasks(SPECIES);
+
+    /** Prefix masks for ByteVector.SPECIES_256 (32 narrowed lanes from ShortVector.SPECIES_512). */
+    private static final VectorMask<Byte>[] PREFIX_256 = buildPrefixMasks(ByteVector.SPECIES_256);
 
     /** Even lanes (UTF-16LE low bytes) and odd lanes (high bytes). */
     private static final VectorMask<Byte> EVENS = VectorMask.fromLong(SPECIES, 0x5555555555555555L);
@@ -52,11 +55,12 @@ public final class VectorEscapeCopyKernel implements JsonEscapeCopyKernel {
             (1L << (STEP >> 1)) - 1);
 
     @SuppressWarnings("unchecked")
-    private static VectorMask<Byte>[] buildPrefixMasks() {
-        VectorMask<Byte>[] masks = (VectorMask<Byte>[]) new VectorMask[STEP + 1];
-        for (int k = 0; k <= STEP; k++) {
+    private static VectorMask<Byte>[] buildPrefixMasks(VectorSpecies<Byte> species) {
+        int step = species.length();
+        VectorMask<Byte>[] masks = (VectorMask<Byte>[]) new VectorMask[step + 1];
+        for (int k = 0; k <= step; k++) {
             long bits = (k == 64) ? -1L : ((1L << k) - 1);
-            masks[k] = VectorMask.fromLong(SPECIES, bits);
+            masks[k] = VectorMask.fromLong(species, bits);
         }
         return masks;
     }
@@ -262,6 +266,169 @@ public final class VectorEscapeCopyKernel implements JsonEscapeCopyKernel {
                 .compare(VectorOperators.LT, (byte) 0xA0)
                 .or(v.compare(VectorOperators.EQ, (byte) '"'))
                 .or(v.compare(VectorOperators.EQ, (byte) '\\'));
+    }
+
+    @Override
+    public long escapeChars(char[] scratch, int start, int end, byte[] dst, int dstOff) {
+        int len = end - start;
+        if (HAS_SHORT_512 && len >= 32) {
+            return escapeChars512(scratch, start, end, dst, dstOff);
+        }
+        if (HAS_SHORT_256 && len >= 16) {
+            return copyCleanChars256(scratch, start, end, dst, dstOff);
+        }
+        return 0L;
+    }
+
+    private static long packEscapeResult(int consumed, int written, boolean escaped) {
+        if (!escaped && consumed == written) {
+            return consumed;
+        }
+        return Long.MIN_VALUE | (escaped ? (1L << 62) : 0L)
+                | ((long) consumed << 31) | (written & 0x7FFF_FFFFL);
+    }
+
+    private static long escapeChars512(char[] scratch, int start, int end, byte[] dst, int dstOff) {
+        int i = start;
+        int p = dstOff;
+        while (i + 32 <= end) {
+            ShortVector sv = ShortVector.fromCharArray(ShortVector.SPECIES_512, scratch, i);
+            if (sv.sub((short) 0x20).compare(VectorOperators.UGE, (short) 0x60)
+                    .or(sv.compare(VectorOperators.EQ, (short) '"'))
+                    .or(sv.compare(VectorOperators.EQ, (short) '\\'))
+                    .anyTrue()) {
+                return escapeChars512Dirty(scratch, start, i, end, dst, dstOff, p);
+            }
+            ((ByteVector) sv.convertShape(VectorOperators.S2B, ByteVector.SPECIES_256, 0))
+                    .intoArray(dst, p);
+            i += 32;
+            p += 32;
+        }
+        if (i < end) {
+            ShortVector sv = ShortVector.fromCharArray(ShortVector.SPECIES_512, scratch, end - 32);
+            if (sv.sub((short) 0x20).compare(VectorOperators.UGE, (short) 0x60)
+                    .or(sv.compare(VectorOperators.EQ, (short) '"'))
+                    .or(sv.compare(VectorOperators.EQ, (short) '\\'))
+                    .anyTrue()) {
+                return i - start;
+            }
+            ((ByteVector) sv.convertShape(VectorOperators.S2B, ByteVector.SPECIES_256, 0))
+                    .intoArray(dst, dstOff + (end - start) - 32);
+        }
+        return end - start;
+    }
+
+    private static long escapeChars512Dirty(char[] scratch, int start, int i, int end,
+            byte[] dst, int dstOff, int p) {
+        boolean escaped = false;
+        int nonAsciiCount = 0;
+        while (i + 32 <= end) {
+            if (p + 32 > dst.length) {
+                return packEscapeResult(i - start, p - dstOff, escaped);
+            }
+            ShortVector sv = ShortVector.fromCharArray(ShortVector.SPECIES_512, scratch, i);
+            VectorMask<Short> slow = sv.sub((short) 0x20).compare(VectorOperators.UGE, (short) 0x60)
+                    .or(sv.compare(VectorOperators.EQ, (short) '"'))
+                    .or(sv.compare(VectorOperators.EQ, (short) '\\'));
+            if (!slow.anyTrue()) {
+                ((ByteVector) sv.convertShape(VectorOperators.S2B, ByteVector.SPECIES_256, 0))
+                        .intoArray(dst, p);
+                i += 32;
+                p += 32;
+                continue;
+            }
+            int first = slow.firstTrue();
+            if (p + first + 6 > dst.length) {
+                return packEscapeResult(i - start, p - dstOff, escaped);
+            }
+            char c = scratch[i + first];
+            if (c >= 0x80) {
+                boolean atStart = (i == start);
+                if (first > 0) {
+                    ((ByteVector) sv.convertShape(VectorOperators.S2B, ByteVector.SPECIES_256, 0))
+                            .intoArray(dst, p, PREFIX_256[first]);
+                    i += first;
+                    p += first;
+                }
+                // Bail early on dense non-ASCII (e.g., CJK/mixed): hand remainder
+                // to scalar escapeWindow without paying more vector reload misses.
+                if ((atStart && first < 8) || ++nonAsciiCount >= 2) {
+                    return packEscapeResult(i - start, p - dstOff, escaped);
+                }
+                if (Character.isHighSurrogate(c) && i + 1 < end
+                        && Character.isLowSurrogate(scratch[i + 1])) {
+                    p = emitPair(c, scratch[i + 1], dst, p);
+                    i += 2;
+                } else {
+                    p = emitNonAscii(c, dst, p);
+                    i++;
+                }
+            } else {
+                if (first > 0) {
+                    ((ByteVector) sv.convertShape(VectorOperators.S2B, ByteVector.SPECIES_256, 0))
+                            .intoArray(dst, p, PREFIX_256[first]);
+                    i += first;
+                    p += first;
+                }
+                p = emitAsciiEscape(c, dst, p);
+                escaped = true;
+                i++;
+            }
+        }
+        // Finish the remaining <32-char tail directly so callers need no follow-up call
+        while (i < end && p + 6 <= dst.length) {
+            char c = scratch[i];
+            if (c >= 0x20 && c < 0x80 && c != '"' && c != '\\') {
+                dst[p++] = (byte) c;
+                i++;
+            } else if (c < 0x80) {
+                p = emitAsciiEscape(c, dst, p);
+                escaped = true;
+                i++;
+            } else if (Character.isHighSurrogate(c) && i + 1 < end
+                    && Character.isLowSurrogate(scratch[i + 1])) {
+                p = emitPair(c, scratch[i + 1], dst, p);
+                i += 2;
+            } else {
+                p = emitNonAscii(c, dst, p);
+                i++;
+            }
+        }
+        return packEscapeResult(i - start, p - dstOff, escaped);
+    }
+
+    private static int emitAsciiEscape(char c, byte[] dst, int p) {
+        switch (c) {
+            case '"' -> { dst[p++] = '\\'; dst[p++] = '"'; }
+            case '\\' -> { dst[p++] = '\\'; dst[p++] = '\\'; }
+            case '\b' -> { dst[p++] = '\\'; dst[p++] = 'b'; }
+            case '\f' -> { dst[p++] = '\\'; dst[p++] = 'f'; }
+            case '\n' -> { dst[p++] = '\\'; dst[p++] = 'n'; }
+            case '\r' -> { dst[p++] = '\\'; dst[p++] = 'r'; }
+            case '\t' -> { dst[p++] = '\\'; dst[p++] = 't'; }
+            default -> {
+                dst[p++] = '\\';
+                dst[p++] = 'u';
+                dst[p++] = '0';
+                dst[p++] = '0';
+                dst[p++] = (byte) Character.forDigit((c >> 4) & 0xF, 16);
+                dst[p++] = (byte) Character.forDigit(c & 0xF, 16);
+            }
+        }
+        return p;
+    }
+
+    private static int emitNonAscii(char c, byte[] dst, int p) {
+        if (c < 0x800) {
+            dst[p++] = (byte) (0xC0 | (c >> 6));
+            dst[p++] = (byte) (0x80 | (c & 0x3F));
+        } else {
+            // Includes lone surrogates: CESU-8 3-byte form matching BytOutput.
+            dst[p++] = (byte) (0xE0 | (c >> 12));
+            dst[p++] = (byte) (0x80 | ((c >> 6) & 0x3F));
+            dst[p++] = (byte) (0x80 | (c & 0x3F));
+        }
+        return p;
     }
 
     @Override

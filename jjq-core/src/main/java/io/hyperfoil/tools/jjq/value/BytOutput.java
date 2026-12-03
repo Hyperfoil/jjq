@@ -283,19 +283,6 @@ public final class BytOutput {
     public void writeJsonString(String s) {
         final int len = s.length();
         ensureCapacity(len * 3 + 14); // worst clean-path reservation + 2 quotes
-        if (ESCAPE_KERNEL_PRESENT && len >= ESCAPE_KERNEL_MIN_LEN) {
-            buf[pos++] = '"';
-            int routed = escapeVectorRoute(s);
-            if (routed != 0) {
-                if (routed == ROUTED_ESCAPED) {
-                    writeByte('"'); // control escapes expand up to 6x and may fill buf
-                } else {
-                    buf[pos++] = '"'; // clean UTF-8 is <= len * 3, guaranteed in bounds
-                }
-                return;
-            }
-            pos--;
-        }
         if (len <= CHAR_SCRATCH_SIZE) {
             char[] scratch = charScratch();
             s.getChars(0, len, scratch, 0);
@@ -316,8 +303,19 @@ public final class BytOutput {
                 }
             } else {
                 if (ESCAPE_KERNEL_PRESENT) {
-                    i = escapeCleanCharsVector(scratch, len, dst, p);
-                    p += i;
+                    long res = escapeCharsVector(scratch, len, dst, p);
+                    if (res >= 0L) {
+                        i = (int) res;
+                        p += i;
+                        if (i == len) {
+                            dst[p++] = '"';
+                            pos = p;
+                            return;
+                        }
+                    } else {
+                        finishVectorEscapedQuoted(scratch, len, p, res);
+                        return;
+                    }
                 }
                 // [start, i) is all < 0x80, so getBytes' low-byte copy is exact.
                 final int start = i;
@@ -354,8 +352,24 @@ public final class BytOutput {
             if (wEnd < len && Character.isHighSurrogate(s.charAt(wEnd - 1))) {
                 wEnd--; // never split a surrogate pair across windows
             }
+            int wLen = wEnd - off;
             s.getChars(off, wEnd, scratch, 0);
-            escaped |= escapeWindow(scratch, 0, wEnd - off);
+            int i = 0;
+            if (ESCAPE_KERNEL_PRESENT && wLen >= ESCAPE_CHAR_MIN_LEN) {
+                ensureCapacity(wLen + 12);
+                long res = escapeCharsVector(scratch, wLen, buf, pos);
+                if (res >= 0L) {
+                    i = (int) res;
+                    pos += i;
+                } else {
+                    i = (int) ((res >>> 31) & 0x7FFF_FFFFL);
+                    pos += (int) (res & 0x7FFF_FFFFL);
+                    escaped |= (res & (1L << 62)) != 0L;
+                }
+            }
+            if (i < wLen) {
+                escaped |= escapeWindow(scratch, i, wLen);
+            }
             off = wEnd;
         }
         if (escaped) {
@@ -380,40 +394,10 @@ public final class BytOutput {
     public boolean escapeJsonToBytes(String s) {
         final int len = s.length();
         ensureCapacity(len * 3 + 12); // worst case: all escaped + UTF-8 expansion
-        // Vector route first, at any length: it encodes through
-        // getBytes(UTF_8) and never reads the char scratch, so routed
-        // values skip the getChars copies entirely — both the
-        // single-window copy and the per-window copies of long strings
-        // (the kernel and the byte-level remainder scanner have no
-        // scratch-window limit). A zero return (lone surrogate, or the
-        // module disabled via property) falls through and pays getChars
-        // once — the same total work as before the reorder.
-        if (ESCAPE_KERNEL_PRESENT && len >= ESCAPE_KERNEL_MIN_LEN) {
-            int routed = escapeVectorRoute(s);
-            if (routed != 0) {
-                return routed == ROUTED_ESCAPED;
-            }
-        }
         boolean escaped = false;
         if (len <= CHAR_SCRATCH_SIZE) {
             char[] scratch = charScratch();
             s.getChars(0, len, scratch, 0);
-            // Clean-ASCII fast path: scan the chars without storing, stop at
-            // the first character that needs the segment scanner — control
-            // character, quote, backslash, or non-ASCII — then copy the clean
-            // prefix in one bulk String.getBytes call. Fully clean ASCII
-            // values — the dominant shape — are one scan plus one copy, with
-            // no per-char byte store in the loop. The escape and
-            // UTF-8 arms stay out of this loop: merging them into the scan
-            // is what regressed escape-dense strings in the reverted #175
-            // fusion, and the break hands off at the offending index so an
-            // escape-heavy value never re-walks its prefix.
-            //
-            // A manually unrolled four-char scan was tried here for the
-            // REST-list shape (issue #219) and reverted: C2 already
-            // unrolls this counted loop, and the explicit block checks
-            // (one OR for non-ASCII plus twelve compares) measured 8-16%
-            // SLOWER on clean ASCII at 5/16 chars than the scalar chain.
             byte[] dst = buf; // capture after ensureCapacity, which may replace it
             int p = pos;
             int i = 0;
@@ -430,8 +414,17 @@ public final class BytOutput {
                 }
             } else {
                 if (ESCAPE_KERNEL_PRESENT) {
-                    i = escapeCleanCharsVector(scratch, len, dst, p);
-                    p += i;
+                    long res = escapeCharsVector(scratch, len, dst, p);
+                    if (res >= 0L) {
+                        i = (int) res;
+                        p += i;
+                        if (i == len) {
+                            pos = p;
+                            return false;
+                        }
+                    } else {
+                        return finishVectorEscapedBody(scratch, len, p, res);
+                    }
                 }
                 // [start, i) is all < 0x80, so getBytes' low-byte copy is exact.
                 final int start = i;
@@ -459,8 +452,24 @@ public final class BytOutput {
             if (wEnd < len && Character.isHighSurrogate(s.charAt(wEnd - 1))) {
                 wEnd--; // never split a surrogate pair across windows
             }
+            int wLen = wEnd - off;
             s.getChars(off, wEnd, scratch, 0);
-            escaped |= escapeWindow(scratch, 0, wEnd - off);
+            int i = 0;
+            if (ESCAPE_KERNEL_PRESENT && wLen >= ESCAPE_CHAR_MIN_LEN) {
+                ensureCapacity(wLen + 12);
+                long res = escapeCharsVector(scratch, wLen, buf, pos);
+                if (res >= 0L) {
+                    i = (int) res;
+                    pos += i;
+                } else {
+                    i = (int) ((res >>> 31) & 0x7FFF_FFFFL);
+                    pos += (int) (res & 0x7FFF_FFFFL);
+                    escaped |= (res & (1L << 62)) != 0L;
+                }
+            }
+            if (i < wLen) {
+                escaped |= escapeWindow(scratch, i, wLen);
+            }
             off = wEnd;
         }
         return escaped;
@@ -491,16 +500,10 @@ public final class BytOutput {
     }
 
     /**
-     * Shortest value routed to the UTF-8 byte escape-copy kernel: below two
-     * vector iterations the getBytes allocation and setup outweigh the width
-     * gain.
-     */
-    private static final int ESCAPE_KERNEL_MIN_LEN = 64;
-
-    /**
      * Shortest value routed to the zero-allocation char-scratch vector
-     * scanner ({@link JsonEscapeCopyKernel#copyCleanChars}): kicks in at
-     * 16 chars (one 256-bit ShortVector) to cover medium REST strings.
+     * scanner ({@link JsonEscapeCopyKernel#escapeChars}): kicks in at
+     * 16 chars (one 256-bit ShortVector) and serves all lengths including
+     * multi-window strings without heap allocation.
      */
     private static final int ESCAPE_CHAR_MIN_LEN = 16;
 
@@ -528,13 +531,39 @@ public final class BytOutput {
         s.getBytes(from, to, dst, dstOff);
     }
 
-    /** Out-of-line wrapper keeping escapeJsonToBytes under C2's FreqInlineSize cutoff. */
-    private static int escapeCleanCharsVector(char[] scratch, int len, byte[] dst, int dstOff) {
+    /** Out-of-line wrapper keeping writeJsonString / escapeJsonToBytes bytecode clean. */
+    private static long escapeCharsVector(char[] scratch, int len, byte[] dst, int dstOff) {
         JsonEscapeCopyKernel kernel = ESCAPE_KERNEL;
         if (!kernel.isEnabled()) {
-            return 0;
+            return 0L;
         }
-        return kernel.copyCleanChars(scratch, 0, len, dst, dstOff);
+        return kernel.escapeChars(scratch, 0, len, dst, dstOff);
+    }
+
+    /** Cold completion for negative (escaped / non-ASCII) results from {@link #escapeCharsVector}. */
+    private void finishVectorEscapedQuoted(char[] scratch, int len, int p, long res) {
+        int i = (int) ((res >>> 31) & 0x7FFF_FFFFL);
+        pos = p + (int) (res & 0x7FFF_FFFFL);
+        boolean vecEscaped = (res & (1L << 62)) != 0L;
+        if (i < len) {
+            vecEscaped |= escapeWindow(scratch, i, len);
+        }
+        if (vecEscaped) {
+            writeByte('"'); // control escapes expand up to 6x and may fill buf
+        } else {
+            buf[pos++] = '"';
+        }
+    }
+
+    /** Cold completion for negative (escaped / non-ASCII) results from {@link #escapeCharsVector}. */
+    private boolean finishVectorEscapedBody(char[] scratch, int len, int p, long res) {
+        int i = (int) ((res >>> 31) & 0x7FFF_FFFFL);
+        pos = p + (int) (res & 0x7FFF_FFFFL);
+        boolean vecEscaped = (res & (1L << 62)) != 0L;
+        if (i < len) {
+            vecEscaped |= escapeWindow(scratch, i, len);
+        }
+        return vecEscaped;
     }
 
     /** Lazily-created bounded scratch (retained with the buffer). */
@@ -544,104 +573,6 @@ public final class BytOutput {
             charScratch = c = new char[CHAR_SCRATCH_SIZE];
         }
         return c;
-    }
-
-    /** Route outcomes from {@link #escapeVectorRoute(String)}. */
-    private static final int ROUTED_ESCAPED = 2;
-
-    /**
-     * Vector escape route (#1B), kept out of {@code escapeJsonToBytes}
-     * so that method stays under the inlining cutoff: UTF-8 encode, one
-     * vector call scans and copies the clean prefix — the bytes are
-     * already UTF-8, so multi-byte sequences are clean and copy
-     * verbatim. A '?' in the encode (getUTF8Bytes replaces lone
-     * surrogates with '?') is verified lossless by a UTF-8 round-trip
-     * and retried trusted; a failed verify — a real lone surrogate —
-     * returns 0 so the caller uses the char-based route, which
-     * preserves the CESU-8 form.
-     *
-     * @return 0 when not routed (fall back to the scalar loop), 1 when
-     *         routed and clean, {@link #ROUTED_ESCAPED} when routed with
-     *         escape sequences emitted
-     */
-    private int escapeVectorRoute(String s) {
-        JsonEscapeCopyKernel kernel = ESCAPE_KERNEL;
-        if (!kernel.isEnabled()) {
-            return 0;
-        }
-        byte[] utf8 = s.getBytes(java.nio.charset.StandardCharsets.UTF_8);
-        int n = utf8.length;
-        int copied = kernel.copyCleanUtf8(utf8, 0, n, buf, pos, false);
-        if (copied < 0
-                && s.equals(new String(utf8, 0, n, java.nio.charset.StandardCharsets.UTF_8))) {
-            copied = kernel.copyCleanUtf8(utf8, 0, n, buf, pos, true);
-        }
-        if (copied < 0) {
-            return 0; // lone surrogate: char route preserves CESU-8
-        }
-        pos += copied;
-        if (copied == n) {
-            return 1;
-        }
-        return escapeWindowBytes(utf8, copied, n) ? ROUTED_ESCAPED : 1;
-    }
-
-    /**
-     * Byte-level escape scan over a UTF-8-encoded window: the same
-     * emission as {@link #escapeWindow}, but the source is already
-     * UTF-8, so clean runs — including multi-byte sequences — copy
-     * verbatim and only controls, quotes, and backslashes escape.
-     * Called for the window remainder after the vector kernel's clean
-     * prefix, which ends at {@code start}.
-     *
-     * @return true when any escape sequence was emitted in this window
-     */
-    private boolean escapeWindowBytes(byte[] a, int start, int end) {
-        int segStart = start;
-        boolean escaped = false;
-
-        for (int i = start; i < end; i++) {
-            int b = a[i] & 0xFF;
-            if (b >= 0x20 && b != '"' && b != '\\') continue; // scan — no writes
-
-            escaped = true;
-            // Found escape byte — flush clean segment before it
-            if (i > segStart) {
-                int n = i - segStart;
-                ensureCapacity(n);
-                System.arraycopy(a, segStart, buf, pos, n);
-                pos += n;
-            }
-            // Emit escape sequence
-            ensureCapacity(6);
-            switch (b) {
-                case '"'  -> { buf[pos++] = '\\'; buf[pos++] = '"'; }
-                case '\\' -> { buf[pos++] = '\\'; buf[pos++] = '\\'; }
-                case '\b' -> { buf[pos++] = '\\'; buf[pos++] = 'b'; }
-                case '\f' -> { buf[pos++] = '\\'; buf[pos++] = 'f'; }
-                case '\n' -> { buf[pos++] = '\\'; buf[pos++] = 'n'; }
-                case '\r' -> { buf[pos++] = '\\'; buf[pos++] = 'r'; }
-                case '\t' -> { buf[pos++] = '\\'; buf[pos++] = 't'; }
-                default -> {
-                    // Control character: \\u00XX
-                    buf[pos++] = '\\';
-                    buf[pos++] = 'u';
-                    buf[pos++] = '0';
-                    buf[pos++] = '0';
-                    buf[pos++] = (byte) Character.forDigit((b >> 4) & 0xF, 16);
-                    buf[pos++] = (byte) Character.forDigit(b & 0xF, 16);
-                }
-            }
-            segStart = i + 1;
-        }
-        // Flush remaining clean segment
-        if (segStart < end) {
-            int n = end - segStart;
-            ensureCapacity(n);
-            System.arraycopy(a, segStart, buf, pos, n);
-            pos += n;
-        }
-        return escaped;
     }
 
     /**

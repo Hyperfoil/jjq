@@ -128,4 +128,44 @@ public interface JsonEscapeCopyKernel {
     default int copyCleanChars(char[] scratch, int start, int end, byte[] dst, int dstOff) {
         return 0;
     }
+
+    /**
+     * Zero-allocation SIMD encode of {@code scratch[start..end)} into
+     * {@code dst[dstOff..dst.length)} handling clean ASCII runs, ASCII JSON
+     * escape sequences, and sparse non-ASCII UTF-8 characters directly from
+     * {@code BytOutput}'s retained {@code char[]} scratch.
+     *
+     * <p>Return encoding:</p>
+     * <ul>
+     *   <li>{@code ret >= 0}: clean ASCII prefix only — {@code consumed == written == (int) ret}
+     *       and no escape sequence was emitted.</li>
+     *   <li>{@code ret < 0}: at least one escape or non-ASCII UTF-8 sequence was
+     *       emitted:
+     *       <ul>
+     *         <li>bit 63: {@code 1} (sign bit)</li>
+     *         <li>bit 62: {@code 1} iff at least one JSON escape sequence was emitted</li>
+     *         <li>bits {@code [31..61]} ({@code (int)((ret >>> 31) & 0x7FFF_FFFFL)}):
+     *             input chars consumed from {@code start}</li>
+     *         <li>bits {@code [0..30]} ({@code (int)(ret & 0x7FFF_FFFFL)}):
+     *             output bytes written into {@code dst} from {@code dstOff}</li>
+     *       </ul>
+     *   </li>
+     * </ul>
+     *
+     * <p>Never writes past {@code dstOff + written}, never reads past
+     * {@code end}, and preserves exact CESU-8 / surrogate-pair semantics.
+     * Callers advance their input and output offsets by the returned counts
+     * and finish any remaining {@code [start + consumed .. end)} via the
+     * scalar path (e.g., on dense non-ASCII, short tails, or capacity limit).</p>
+     *
+     * @param scratch source char scratch
+     * @param start   first char index to read
+     * @param end     one past the last char index to read
+     * @param dst     destination byte buffer
+     * @param dstOff  first destination byte index
+     * @return non-negative clean ASCII count, or negative packed escape/UTF-8 result
+     */
+    default long escapeChars(char[] scratch, int start, int end, byte[] dst, int dstOff) {
+        return copyCleanChars(scratch, start, end, dst, dstOff);
+    }
 }

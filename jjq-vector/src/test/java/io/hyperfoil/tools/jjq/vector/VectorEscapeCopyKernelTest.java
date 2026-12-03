@@ -448,6 +448,135 @@ class VectorEscapeCopyKernelTest {
         }
     }
 
+    @Test
+    void escapeCharsExhaustivePoisonTightCapacityAndFuzz() {
+        // 1. Poison-guard + oracle parity for every single char value 0..0xFFFF at lanes 0, 15, 31, 32, 63
+        char[] scratch = new char[68];
+        byte[] dst = new byte[68 * 6 + 16];
+        for (int cp = 0; cp <= 0xFFFF; cp++) {
+            final int code = cp;
+            char ch = (char) cp;
+            for (int pos : new int[] {0, 15, 31, 32, 63}) {
+                Arrays.fill(scratch, 'a');
+                scratch[pos] = ch;
+                Arrays.fill(dst, POISON);
+                long res = kernel.escapeChars(scratch, 0, 64, dst, 4);
+                int consumed = res >= 0L ? (int) res : (int) ((res >>> 31) & 0x7FFF_FFFFL);
+                int written = res >= 0L ? (int) res : (int) (res & 0x7FFF_FFFFL);
+                boolean escaped = res < 0L && (res & (1L << 62)) != 0L;
+                assertTrue(consumed >= 0 && consumed <= 64);
+                assertTrue(written >= 0 && 4 + written <= dst.length);
+                // Poison untouched before dstOff and after dstOff + written
+                for (int k = 0; k < 4; k++) {
+                    assertEquals(POISON, dst[k], () -> "overwrote before dstOff for U+" + Integer.toHexString(code));
+                }
+                for (int k = 4 + written; k < dst.length; k++) {
+                    assertEquals(POISON, dst[k], () -> "overwrote past written for U+" + Integer.toHexString(code));
+                }
+                byte[] expectedPrefix = oracleEscape(scratch, 0, consumed);
+                assertArrayEquals(expectedPrefix, Arrays.copyOfRange(dst, 4, 4 + written),
+                        () -> "prefix mismatch for U+" + Integer.toHexString(code) + " at " + pos);
+                boolean expectedEscaped = ch < 0x20 || ch == '"' || ch == '\\';
+                if (consumed > pos) {
+                    assertEquals(expectedEscaped, escaped,
+                            () -> "escaped flag mismatch for U+" + Integer.toHexString(code));
+                }
+            }
+        }
+
+        // 2. Tight dst capacity: 100% control chars (6x expansion) must stop cleanly without AIOOBE
+        String allCtrl = "\u0001".repeat(200);
+        char[] ctrlChars = allCtrl.toCharArray();
+        byte[] tightDst = new byte[120];
+        Arrays.fill(tightDst, POISON);
+        long tightRes = kernel.escapeChars(ctrlChars, 0, ctrlChars.length, tightDst, 0);
+        int tConsumed = tightRes >= 0L ? (int) tightRes : (int) ((tightRes >>> 31) & 0x7FFF_FFFFL);
+        int tWritten = tightRes >= 0L ? (int) tightRes : (int) (tightRes & 0x7FFF_FFFFL);
+        assertTrue(tConsumed <= 200 && tWritten <= tightDst.length);
+        assertArrayEquals(oracleEscape(ctrlChars, 0, tConsumed), Arrays.copyOf(tightDst, tWritten));
+
+        // End-to-end BytOutput on 100% control chars + surrogate pairs on 32/8192 boundaries
+        String[] edgeStrings = {
+                allCtrl,
+                "\u0000".repeat(9000), // multi-window 6x expansion
+                "a".repeat(31) + "\uD83D\uDE00" + "b".repeat(40), // surrogate pair crossing 32-char boundary
+                "a".repeat(63) + "\uD83D\uDE00" + "b".repeat(40), // surrogate pair crossing 64-char boundary
+                "a".repeat(8191) + "\uD83D\uDE00" + "b".repeat(40), // surrogate pair crossing 8192 window boundary
+                "a".repeat(31) + "\uD83D" + "b".repeat(40), // lone high at boundary
+                "a".repeat(50) + "?" + "b".repeat(50) + "\"" + "c".repeat(50), // '?' + escape
+                "a".repeat(100) + "é" + "b".repeat(100) + "\"" + "c".repeat(100), // sparse non-ASCII + escape
+        };
+        for (String s : edgeStrings) {
+            byte[] expectedBody = oracleEscape(s.toCharArray(), 0, s.length());
+            BytOutput out1 = new BytOutput(32);
+            out1.escapeJsonToBytes(s);
+            assertArrayEquals(expectedBody, out1.toByteArray(), "escapeJsonToBytes len=" + s.length());
+
+            BytOutput out2 = new BytOutput(32);
+            out2.writeJsonString(s);
+            byte[] expectedQuoted = new byte[expectedBody.length + 2];
+            expectedQuoted[0] = '"';
+            System.arraycopy(expectedBody, 0, expectedQuoted, 1, expectedBody.length);
+            expectedQuoted[expectedQuoted.length - 1] = '"';
+            assertArrayEquals(expectedQuoted, out2.toByteArray(), "writeJsonString len=" + s.length());
+        }
+
+        // 3. 2,000-case randomized differential fuzz (clean, sparse/dense escapes, mixed UTF-16, surrogates)
+        Random rnd = new Random(20261203L);
+        char[] pool = {'a', 'b', 'Z', ' ', '?', '"', '\\', '\n', '\r', '\t', '\b', '\f',
+                '\u0000', '\u0007', '\u001F', '\u007F', '\u00e9', '\u4E2D', '\uD83D', '\uDE00'};
+        for (int trial = 0; trial < 2000; trial++) {
+            int len = switch (trial % 5) {
+                case 0 -> rnd.nextInt(40);
+                case 1 -> 32 + rnd.nextInt(128);
+                case 2 -> 256 + rnd.nextInt(1024);
+                case 3 -> 8180 + rnd.nextInt(40); // around 8192 window edge
+                default -> 64 + rnd.nextInt(512);
+            };
+            int dirtyProb = switch (trial % 4) {
+                case 0 -> 0;   // clean
+                case 1 -> 2;   // 2% sparse
+                case 2 -> 15;  // 15% dense
+                default -> 45; // 45% heavy mixed
+            };
+            StringBuilder sb = new StringBuilder(len);
+            for (int k = 0; k < len; k++) {
+                if (rnd.nextInt(100) < dirtyProb) {
+                    char c = pool[rnd.nextInt(pool.length)];
+                    sb.append(c);
+                    if (c == '\uD83D' && rnd.nextBoolean() && k + 1 < len) {
+                        sb.append('\uDE00');
+                        k++;
+                    }
+                } else {
+                    sb.append((char) ('a' + rnd.nextInt(26)));
+                }
+            }
+            String s = sb.toString();
+            byte[] expectedBody = oracleEscape(s.toCharArray(), 0, s.length());
+            BytOutput o = new BytOutput(32);
+            boolean esc = o.escapeJsonToBytes(s);
+            assertArrayEquals(expectedBody, o.toByteArray(), "fuzz trial=" + trial + " len=" + len);
+            boolean expEsc = false;
+            for (int k = 0; k < s.length(); k++) {
+                char c = s.charAt(k);
+                if (c < 0x20 || c == '"' || c == '\\') {
+                    expEsc = true;
+                    break;
+                }
+            }
+            assertEquals(expEsc, esc, "fuzz escaped flag trial=" + trial);
+
+            BytOutput oq = new BytOutput(32);
+            oq.writeJsonString(s);
+            byte[] quoted = oq.toByteArray();
+            assertEquals('"', quoted[0]);
+            assertEquals('"', quoted[quoted.length - 1]);
+            assertArrayEquals(expectedBody, Arrays.copyOfRange(quoted, 1, quoted.length - 1),
+                    "fuzz writeJsonString trial=" + trial);
+        }
+    }
+
     /**
      * Hand-rolled JSON string-body oracle over UTF-16 code units —
      * the same shape as the exhaustive test in jjq-core: escapes for
