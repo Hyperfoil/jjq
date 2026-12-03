@@ -1384,7 +1384,7 @@ public final class JqValues {
         reader.strict = true;
         reader.base = offset;
         reader.maxDepth = options.maxDepth();
-        reader.duplicatePolicy = options.duplicatePolicy();
+        reader.setDuplicatePolicy(options.duplicatePolicy());
         reader.loneReplace = options.loneSurrogatePolicy() == ParseOptions.LoneSurrogatePolicy.REPLACE;
         reader.schema = schema;
         JqValue result = parseValueBytes(reader, 0);
@@ -1763,7 +1763,7 @@ public final class JqValues {
             JsonByteReader reader = new JsonByteReader(bytes, 0, bytes.length);
             reader.strict = true;
             reader.maxDepth = options.maxDepth();
-            reader.duplicatePolicy = options.duplicatePolicy();
+            reader.setDuplicatePolicy(options.duplicatePolicy());
         reader.loneReplace = options.loneSurrogatePolicy() == ParseOptions.LoneSurrogatePolicy.REPLACE;
             this.r = reader;
         }
@@ -2821,10 +2821,21 @@ public final class JqValues {
         // Maximum tolerated nesting depth (configurable strict option;
         // defaults to MAX_PARSE_DEPTH so lenient parsing is unchanged).
         int maxDepth = MAX_PARSE_DEPTH;
-        // Duplicate-key policy for strict objects (configurable strict
-        // option; defaults to REJECT so lenient parsing is unchanged).
-        // Only consulted when a repeated key is actually found.
-        ParseOptions.DuplicatePolicy duplicatePolicy = ParseOptions.DuplicatePolicy.REJECT;
+        // Duplicate-key policy for strict objects (0=REJECT, 1=KEEP_LAST, 2=TRUST_UNIQUE).
+        // Stored as a byte rather than an enum reference to keep JsonByteReader at 64 bytes.
+        private static final byte DUP_REJECT = 0;
+        private static final byte DUP_KEEP_LAST = 1;
+        private static final byte DUP_TRUST_UNIQUE = 2;
+        byte dupPolicy = DUP_REJECT;
+
+        void setDuplicatePolicy(ParseOptions.DuplicatePolicy policy) {
+            dupPolicy = switch (policy) {
+                case REJECT -> DUP_REJECT;
+                case KEEP_LAST -> DUP_KEEP_LAST;
+                case TRUST_UNIQUE -> DUP_TRUST_UNIQUE;
+            };
+        }
+
         // Lone-surrogate policy for strict strings (REPLACE opt-in):
         // materialization decodes unpaired escapes as U+FFFD.
         boolean loneReplace;
@@ -2841,22 +2852,37 @@ public final class JqValues {
         // schema and a one-entry cache never hits.
         private static final int SCHEMA_CACHE_SIZE = 8;
         private static final int MAX_SPECULATIVE_KEYS = 256;
-        // Allocated on first use, not in the constructor: small documents
-        // never need either table.
-        private String[][] schemaCache;
-        private int schemaCacheNext;
         // Speculative key-shape cache: promoted lazily once a schema repeats at
         // least twice (3+ matching objects), so single objects and tiny 2-3 item
         // arrays pay zero setup while larger repeated arrays match expected UTF-8
         // key bytes directly with zero String[] allocation, zero key interning,
         // and zero duplicate-key scans.
         KeyShape previousShape;
-        private KeyShape[] shapeCache;
-        private int schemaRepeatHits;
+        private byte schemaRepeatHits;
         // Cached thread-local L1 intern table: fetched once per reader instead
         // of ThreadLocal.get() on every key (cuts ~8% on wide unique-key objects).
         private InternSlot[] l1Cache;
         private boolean l1Checked;
+        // Lazy cold container for multi-object / wide-object tables so JsonByteReader
+        // stays at 64 bytes for single-object parses and JqCursor direct readers.
+        private ReaderAux aux;
+
+        private static final class ReaderAux {
+            String[][] schemaCache;
+            KeyShape[] shapeCache;
+            Object[][] scratch;
+            long[][] dupTables;
+            int schemaCacheNext;
+        }
+
+        private ReaderAux aux() {
+            ReaderAux a = aux;
+            if (a == null) {
+                a = new ReaderAux();
+                aux = a;
+            }
+            return a;
+        }
 
         InternSlot[] readerL1() {
             if (!l1Checked) {
@@ -2933,13 +2959,6 @@ public final class JqValues {
         // A buffer is dropped once its unused slack exceeds MAX_SCRATCH_SLACK, which bounds
         // retained waste per depth without assuming anything about object sizes.
         private static final int MAX_SCRATCH_SLACK = 1024;
-        private Object[][] scratch;
-        // Per-depth duplicate-tracking tables, retained across sequential
-        // objects at the same depth (nested objects use deeper slots, so a
-        // table is never live for two objects at once). Filled on checkout,
-        // so an exception mid-object cannot poison the next user; dropped
-        // when the finished object leaves more slack than MAX_SCRATCH_SLACK.
-        private long[][] dupTables;
         /** Lazy per-depth unknown-key tracker used only by JqCursor when unknown fields appear. */
         JqCursor.UnknownState unknown;
 
@@ -2960,14 +2979,15 @@ public final class JqValues {
         }
 
         String[] growKeys(int depth, String[] keys, int count) {
-            Object[][] table = scratch;
+            ReaderAux a = aux();
+            Object[][] table = a.scratch;
             if (table == null) {
                 table = new Object[32][];
-                scratch = table;
+                a.scratch = table;
             }
             if (2 * depth + 1 >= table.length) {
                 table = java.util.Arrays.copyOf(table, Math.max(2 * depth + 2, table.length * 2));
-                scratch = table;
+                a.scratch = table;
             }
             String[] k = (String[]) table[2 * depth];
             if (k == null || k.length < count * 2) {
@@ -2981,10 +3001,11 @@ public final class JqValues {
         JqValue[] growValues(int depth, JqValue[] values, int count) {
             // growKeys runs first at the same depth, so the table exists
             // and is already sized; only the null case needs handling.
-            Object[][] table = scratch;
+            ReaderAux a = aux();
+            Object[][] table = a.scratch;
             if (table == null) {
                 table = new Object[32][];
-                scratch = table;
+                a.scratch = table;
             }
             JqValue[] v = (JqValue[]) table[2 * depth + 1];
             if (v == null || v.length < count * 2) {
@@ -3007,7 +3028,8 @@ public final class JqValues {
          * reader for a whole stream, so there the bound is per stream rather than per document.
          */
         void releaseScratchIfWasteful(int depth, int capacity, int count) {
-            Object[][] table = scratch;
+            ReaderAux a = aux;
+            Object[][] table = a != null ? a.scratch : null;
             // Only runs for objects past the small inline capacity, which
             // always grew the table first; the guard is purely defensive.
             if (table == null) return;
@@ -3025,7 +3047,8 @@ public final class JqValues {
          * exception paths safe.
          */
         long[] checkoutDupTable(int depth) {
-            long[][] tables = dupTables;
+            ReaderAux a = aux;
+            long[][] tables = a != null ? a.dupTables : null;
             if (tables == null || depth >= tables.length) return null;
             long[] table = tables[depth];
             tables[depth] = null;
@@ -3036,14 +3059,15 @@ public final class JqValues {
         /** Keep a finished table for the next object at this depth. */
         void retainDupTable(int depth, long[] table, int count) {
             if (table.length - count > MAX_SCRATCH_SLACK) return;
-            long[][] tables = dupTables;
+            ReaderAux a = aux();
+            long[][] tables = a.dupTables;
             if (tables == null) {
                 tables = new long[32][];
-                dupTables = tables;
+                a.dupTables = tables;
             }
             if (depth >= tables.length) {
                 tables = java.util.Arrays.copyOf(tables, Math.max(2 * depth + 2, tables.length * 2));
-                dupTables = tables;
+                a.dupTables = tables;
             }
             tables[depth] = table;
         }
@@ -3055,9 +3079,10 @@ public final class JqValues {
          * was completed unique under REJECT or collapsed-unique under KEEP_LAST).
          */
         String[] findExemptInCache(String k0, String k1) {
-            String[][] cache = schemaCache;
+            ReaderAux a = aux;
+            String[][] cache = a != null ? a.schemaCache : null;
             if (cache == null) return null;
-            int idx = schemaCacheNext;
+            int idx = a.schemaCacheNext;
             for (int i = 0; i < SCHEMA_CACHE_SIZE; i++) {
                 idx = (idx - 1) & (SCHEMA_CACHE_SIZE - 1);
                 String[] c = cache[idx];
@@ -3074,11 +3099,12 @@ public final class JqValues {
                 int i = 0;
                 while (i < count && prev[i] == keys[i]) i++;
                 if (i == count) {
-                    if (++schemaRepeatHits >= 3) promoteShape(prev);
+                    if (schemaRepeatHits < 3 && ++schemaRepeatHits >= 3) promoteShape(prev);
                     return prev;
                 }
             }
-            String[][] cache = schemaCache;
+            ReaderAux a = aux;
+            String[][] cache = a != null ? a.schemaCache : null;
             if (cache == null) return null;
             for (int idx = 0; idx < cache.length; idx++) {
                 String[] c = cache[idx];
@@ -3087,7 +3113,7 @@ public final class JqValues {
                 while (i < count && c[i] == keys[i]) i++;
                 if (i == count) {
                     previousKeys = c;
-                    if (++schemaRepeatHits >= 3) promoteShapeAt(idx, c);
+                    if (schemaRepeatHits < 3 && ++schemaRepeatHits >= 3) promoteShapeAt(idx, c);
                     return c;
                 }
             }
@@ -3098,7 +3124,8 @@ public final class JqValues {
             if (keys.length == 0 || keys.length > MAX_SPECULATIVE_KEYS) return;
             KeyShape ps = previousShape;
             if (ps != null && ps.keys == keys) return;
-            String[][] cache = schemaCache;
+            ReaderAux a = aux;
+            String[][] cache = a != null ? a.schemaCache : null;
             if (cache != null) {
                 for (int i = 0; i < cache.length; i++) {
                     if (cache[i] == keys) {
@@ -3112,10 +3139,11 @@ public final class JqValues {
 
         private void promoteShapeAt(int idx, String[] keys) {
             if (keys.length == 0 || keys.length > MAX_SPECULATIVE_KEYS) return;
-            KeyShape[] sc = shapeCache;
+            ReaderAux a = aux();
+            KeyShape[] sc = a.shapeCache;
             if (sc == null) {
                 sc = new KeyShape[SCHEMA_CACHE_SIZE];
-                shapeCache = sc;
+                a.shapeCache = sc;
             }
             KeyShape shape = sc[idx];
             if (shape == null || shape.keys != keys) {
@@ -3127,7 +3155,8 @@ public final class JqValues {
 
         /** Match key 0 against promoted shapes when previousShape missed (nested/rotating schemas). */
         KeyShape matchShapeAtKey0(byte[] d, int start, int end, KeyShape skip) {
-            KeyShape[] sc = shapeCache;
+            ReaderAux a = aux;
+            KeyShape[] sc = a != null ? a.shapeCache : null;
             if (sc == null) return null;
             for (int i = 0; i < sc.length; i++) {
                 KeyShape shape = sc[i];
@@ -3145,15 +3174,16 @@ public final class JqValues {
 
         void rememberKeys(String[] exactKeys) {
             previousKeys = exactKeys;
-            String[][] cache = schemaCache;
+            ReaderAux a = aux();
+            String[][] cache = a.schemaCache;
             if (cache == null) {
                 cache = new String[SCHEMA_CACHE_SIZE][];
-                schemaCache = cache;
+                a.schemaCache = cache;
             }
-            int slot = schemaCacheNext;
+            int slot = a.schemaCacheNext;
             cache[slot] = exactKeys;
-            if (shapeCache != null) shapeCache[slot] = null;
-            schemaCacheNext = (slot + 1) & (SCHEMA_CACHE_SIZE - 1);
+            if (a.shapeCache != null) a.shapeCache[slot] = null;
+            a.schemaCacheNext = (slot + 1) & (SCHEMA_CACHE_SIZE - 1);
         }
 
         int peek() { return data[pos] & 0xFF; }
@@ -3885,7 +3915,7 @@ public final class JqValues {
         // Duplicate tracking runs on strict REJECT/KEEP_LAST only;
         // TRUST_UNIQUE skips it entirely and lenient never had it.
         boolean trackDup = r.strict
-                && r.duplicatePolicy != ParseOptions.DuplicatePolicy.TRUST_UNIQUE;
+                && r.dupPolicy != JsonByteReader.DUP_TRUST_UNIQUE;
         // Caller schema hoisted out of the member loop: loop-invariant per
         // parse, so member keys pay only the null test, never a reload.
         CompiledKeys schema = r.schema;
@@ -3995,7 +4025,7 @@ public final class JqValues {
                     }
                 }
             }
-            if (dup && r.duplicatePolicy == ParseOptions.DuplicatePolicy.REJECT) {
+            if (dup && r.dupPolicy == JsonByteReader.DUP_REJECT) {
                 throw duplicateKeyError(r, keys[count], keyStart);
             }
             r.skipWs();
