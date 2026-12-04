@@ -190,9 +190,11 @@ final class ClassMapping<T> implements Mapping<T> {
         // constructor (creators and builders bind in phases the plan cannot
         // express); records and property creators bind positionally through
         // the spreader (delegating creators bind whole scalars instead).
+        // Any-setters capture unknown keys, so they disqualify; a lone
+        // any-getter only affects serialization and stays eligible.
         boolean pojoPath = spreadConstructor == null;
-        boolean directReadEligible = anyHandlers == null && idInfo == null && builder == null
-                && polySer == null
+        boolean directReadEligible = (anyHandlers == null || anyHandlers.setter() == null)
+                && idInfo == null && builder == null && polySer == null
                 && (pojoPath
                         ? creator == null && constructor != null
                         : creator == null || !creator.delegating());
@@ -220,8 +222,8 @@ final class ClassMapping<T> implements Mapping<T> {
     }
 
     /** Decode a nested object at the cursor through this mapping's plan. */
-    Object directReadObjectAt(JqValues.JqCursor cursor, JqMapper mapper) {
-        return directRead.readObjectAt(cursor, mapper, false);
+    Object directReadObjectAt(JqValues.JqCursor cursor, JqMapper mapper, int depth) {
+        return directRead.readObjectAt(cursor, mapper, false, depth);
     }
     Set<String> required() { return required; }
     /** Every non-program lookup key (primary names plus aliases). */

@@ -559,7 +559,9 @@ public final class JqMapper {
      * Resolve the effective direct reader for {@code type}: explicit builder /
      * Quarkus registration takes priority, followed by the compile-time
      * {@link GeneratedMapping#directReader()} emitted by
-     * {@code jjq-mapper-processor}.
+     * {@code jjq-mapper-processor}. Unmappable targets (JDK scalars and
+     * friends) yield null instead of throwing, keeping the lookup
+     * side-effect-free for callers that fall back to the generic route.
      */
     @SuppressWarnings("unchecked")
     <T> DirectReader<T> resolveDirectReader(Class<T> type) {
@@ -569,7 +571,12 @@ public final class JqMapper {
                 || type == String.class || type == Object.class) {
             return null;
         }
-        Mapping<T> mapping = getMapping(type);
+        Mapping<T> mapping;
+        try {
+            mapping = getMapping(type);
+        } catch (JqMapperException e) {
+            return null;
+        }
         if (mapping instanceof GeneratedMapping<T> gen) {
             return gen.directReader();
         }
@@ -621,7 +628,9 @@ public final class JqMapper {
                 }
             }
         }
-        if (type instanceof Class<?> raw) {
+        if (type instanceof Class<?> raw
+                && !raw.isPrimitive() && !raw.isInterface()
+                && TypeConverter.routesThroughMapping(raw)) {
             return (T) fromJsonStrict(json, (Class) raw);
         }
         if (type instanceof ParameterizedType parameterized
@@ -692,10 +701,16 @@ public final class JqMapper {
                 // parsed document there).
             }
         }
+        // One mapping resolution serves both the reflection direct-read
+        // plan (#230) and the generated document-read below. Enums and other
+        // non-mapping targets skip both (enum binding runs in fromJqValue,
+        // and getMapping would fail their no-constructor shape).
+        Mapping<T> mapping = type.isPrimitive() || type.isArray() || type.isInterface()
+                || type.isEnum() ? null : getMapping(type);
         // Reflection direct read (issue #230): canonical documents decode
         // through the cursor without the JqValue tree; anything else falls
         // back to the routes below, which reproduce today's behavior.
-        if (getMapping(type) instanceof ClassMapping<T> cm && cm.supportsDirectRead()) {
+        if (mapping instanceof ClassMapping<T> cm && cm.supportsDirectRead()) {
             try {
                 return cm.readDirect(json, this);
             } catch (DirectReadFallbackException e) {
@@ -705,9 +720,8 @@ public final class JqMapper {
         // Sparse @JqField projection records: parse strictly into a zero-ref
         // JqDocument tape (SIMD-accelerated with jjq-vector) and extract fields
         // directly off the tape instead of building a full JqValue tree.
-        if (!failOnUnknownProperties && !type.isPrimitive() && !type.isArray()
-                && !type.isInterface() && !type.isEnum()
-                && getMapping(type) instanceof GeneratedMapping<T> gen
+        if (!failOnUnknownProperties
+                && mapping instanceof GeneratedMapping<T> gen
                 && gen.supportsDocumentRead()) {
             JqDocument doc = JqValues.parseDocumentStrict(json);
             if (doc.type() == JqValue.Type.NULL) return null;
@@ -769,18 +783,22 @@ public final class JqMapper {
                     // Fall through to lenient parse + bind for lenient quirks.
                 }
             }
+            // One mapping resolution serves both the reflection direct-read
+            // plan (#230) and the generated document-read below (see
+            // fromJsonStrict for the target exclusions).
+            Mapping<T> mapping = type.isPrimitive() || type.isArray() || type.isInterface()
+                    || type.isEnum() ? null : getMapping(type);
             // Reflection direct read (issue #230): same fallback contract —
             // non-canonical input re-runs the lenient route below.
-            if (getMapping(type) instanceof ClassMapping<T> cm && cm.supportsDirectRead()) {
+            if (mapping instanceof ClassMapping<T> cm && cm.supportsDirectRead()) {
                 try {
                     return cm.readDirect(json, this);
                 } catch (DirectReadFallbackException | IllegalArgumentException e) {
                     // Fall through to lenient parse + bind.
                 }
             }
-            if (!failOnUnknownProperties && !type.isPrimitive() && !type.isArray()
-                    && !type.isInterface() && !type.isEnum()
-                    && getMapping(type) instanceof GeneratedMapping<T> gen
+            if (!failOnUnknownProperties
+                    && mapping instanceof GeneratedMapping<T> gen
                     && gen.supportsDocumentRead()) {
                 T mapped = gen.fromJsonBytes(json, this);
                 if (mapped != null) return mapped;
@@ -1024,7 +1042,14 @@ public final class JqMapper {
                         }
                     }
                 } else {
-                    return fromJson(json, (Class<T>) cls);
+                    // Only mapping-routed classes take the Class overload
+                    // (direct readers, reflection plan); scalars, enums and
+                    // JDK types bind through the generic tail below, exactly
+                    // as fromJqValue always did.
+                    if (!cls.isPrimitive() && !cls.isInterface()
+                            && TypeConverter.routesThroughMapping(cls)) {
+                        return fromJson(json, (Class<T>) cls);
+                    }
                 }
             } else if (type instanceof ParameterizedType pt
                     && pt.getRawType() == List.class

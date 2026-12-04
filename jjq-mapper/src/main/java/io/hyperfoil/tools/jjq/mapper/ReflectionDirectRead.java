@@ -43,26 +43,38 @@ final class ReflectionDirectRead {
     private static final int MAX_SLOTS = 62;
     /** Element-kind recursion guard (List<List<...>> depth; terminates raw self-references). */
     private static final int MAX_ELEMENT_DEPTH = 4;
+    /**
+     * Object-nesting guard for the recursive RECORD decode: beyond this the
+     * plan falls back so the tree path enforces the exact maxDepth policy
+     * (and the JVM stack never sees unbounded recursion on self-referential
+     * types). Realistic DTO nesting stays far below it.
+     */
+    private static final int MAX_OBJECT_DEPTH = 64;
 
     /** Per-slot decode plan: one bound wire name and how to decode its value. */
     private static final class Slot {
-        final FieldMapping field;        // writeValue target (POJO) and constructor index (records)
+        final FieldMapping field;        // writeValue target (POJO) and wire name
         final TypeConverter.Kind kind;   // pre-resolved decode strategy
         final Class<?> raw;              // declared type (component type for ARRAY)
         final Type genericType;          // declared generic type (element extraction)
         final Slot element;              // inner plan for OPTIONAL/LIST/SET/MAP/ARRAY
         final Object nullDefault;        // value for JSON null (and POJO-absent initialization)
-        final boolean required;
+        /**
+         * Write index in the single value array: the constructor argument
+         * position on the record path, the slot index itself on the POJO
+         * path — one array serves both constructions without a remap loop.
+         */
+        final int targetIndex;
 
         Slot(FieldMapping field, TypeConverter.Kind kind, Class<?> raw, Type genericType,
-             Slot element, Object nullDefault, boolean required) {
+             Slot element, Object nullDefault, int targetIndex) {
             this.field = field;
             this.kind = kind;
             this.raw = raw;
             this.genericType = genericType;
             this.element = element;
             this.nullDefault = nullDefault;
-            this.required = required;
+            this.targetIndex = targetIndex;
         }
     }
 
@@ -72,18 +84,26 @@ final class ReflectionDirectRead {
     private final int[] hashes;
     /** Slot probe table for wide readers; null unless keys exceed the threshold. */
     private final int[] tableSlots;
+    /**
+     * Required slots in the required set's declaration iteration order —
+     * the tree's {@code checkRequired} reporting order. Null when no field
+     * is required (the common case: the check no-ops without a loop).
+     */
+    private final int[] requiredSlots;
     /** Record spreader over Object[] (null for the POJO no-arg + setters path). */
     private final MethodHandle spreader;
     /** POJO no-arg constructor (null on the record path). */
     private final MethodHandle noArgConstructor;
 
     private ReflectionDirectRead(Class<?> type, Slot[] slots, byte[][] keys, int[] hashes,
-                                 int[] tableSlots, MethodHandle spreader, MethodHandle noArgConstructor) {
+                                 int[] tableSlots, int[] requiredSlots,
+                                 MethodHandle spreader, MethodHandle noArgConstructor) {
         this.type = type;
         this.slots = slots;
         this.keys = keys;
         this.hashes = hashes;
         this.tableSlots = tableSlots;
+        this.requiredSlots = requiredSlots;
         this.spreader = spreader;
         this.noArgConstructor = noArgConstructor;
     }
@@ -119,35 +139,33 @@ final class ReflectionDirectRead {
                     || field.hasCustomConverter() || field.hasFormatter()) {
                 return null;
             }
-            Slot slot = buildSlot(field, field.type(), field.genericType(), 0);
+            int targetIndex = pojo ? slotList.size() : field.constructorIndex();
+            Slot slot = buildSlot(field, field.type(), field.genericType(), 0, targetIndex);
             if (slot == null) return null;
             slotList.add(slot);
         }
         if (slotList.size() > MAX_SLOTS) return null;
-        // Every required wire must land on a slot, else the plan would skip
-        // a check the tree performs (e.g. required on an ignored field).
+        // Required wires in the tree's reporting order (declaration order);
+        // every wire must land on a slot, else the plan would skip a check
+        // the tree performs (e.g. required on an ignored field).
+        int[] requiredSlots = null;
         if (!required.isEmpty()) {
+            requiredSlots = new int[required.size()];
+            int r = 0;
             for (String wire : required) {
-                boolean found = false;
-                for (Slot slot : slotList) {
-                    if (slot.field.jsonName().equals(wire)) {
-                        found = true;
+                int slotIndex = -1;
+                for (int i = 0; i < slotList.size(); i++) {
+                    if (slotList.get(i).field.jsonName().equals(wire)) {
+                        slotIndex = i;
                         break;
                     }
                 }
-                if (!found) return null;
+                if (slotIndex < 0) return null;
+                requiredSlots[r++] = slotIndex;
             }
         }
         int n = slotList.size();
         Slot[] slots = slotList.toArray(new Slot[0]);
-        if (!required.isEmpty()) {
-            for (int i = 0; i < n; i++) {
-                if (required.contains(slots[i].field.jsonName())) {
-                    slots[i] = new Slot(slots[i].field, slots[i].kind, slots[i].raw,
-                            slots[i].genericType, slots[i].element, slots[i].nullDefault, true);
-                }
-            }
-        }
         byte[][] keys = new byte[n][];
         int[] hashes = new int[n];
         for (int i = 0; i < n; i++) {
@@ -155,7 +173,8 @@ final class ReflectionDirectRead {
             hashes[i] = JqValues.hashFieldName(keys[i], 0, keys[i].length);
         }
         int[] tableSlots = n > KEY_TABLE_ABOVE_KEYS ? JqValues.buildKeySlots(keys, hashes) : null;
-        return new ReflectionDirectRead(type, slots, keys, hashes, tableSlots, spreader, noArg);
+        return new ReflectionDirectRead(type, slots, keys, hashes, tableSlots, requiredSlots,
+                spreader, noArg);
     }
 
     /**
@@ -163,7 +182,8 @@ final class ReflectionDirectRead {
      * cannot decode (JQ_VALUE, unknown types) or declared collection
      * shapes whose concrete binding the plan does not replicate.
      */
-    private static Slot buildSlot(FieldMapping field, Class<?> raw, Type generic, int depth) {
+    private static Slot buildSlot(FieldMapping field, Class<?> raw, Type generic, int depth,
+                                  int targetIndex) {
         if (depth > MAX_ELEMENT_DEPTH) return null;
         TypeConverter.Kind kind = TypeConverter.resolveKind(raw, generic);
         Slot element;
@@ -175,7 +195,7 @@ final class ReflectionDirectRead {
                     OFFSET_TIME, ZONE_ID, ZONE_OFFSET, RECORD -> element = null;
             case OPTIONAL -> {
                 Type inner = typeArgument(generic, 0);
-                element = buildSlot(null, TypeConverter.rawClass(inner), inner, depth + 1);
+                element = buildSlot(null, TypeConverter.rawClass(inner), inner, depth + 1, 0);
             }
             case LIST, SET -> {
                 if (raw != List.class && raw != ArrayList.class && raw != java.util.Collection.class
@@ -185,18 +205,18 @@ final class ReflectionDirectRead {
                     return null; // LinkedList/Queue/TreeSet/EnumSet/custom shapes keep the tree path
                 }
                 Type inner = typeArgument(generic, 0);
-                element = buildSlot(null, TypeConverter.rawClass(inner), inner, depth + 1);
+                element = buildSlot(null, TypeConverter.rawClass(inner), inner, depth + 1, 0);
             }
             case MAP -> {
                 if (raw != java.util.Map.class && raw != LinkedHashMap.class && raw != HashMap.class) {
                     return null; // sorted/custom map shapes keep the tree path
                 }
                 Type inner = typeArgument(generic, 1);
-                element = buildSlot(null, TypeConverter.rawClass(inner), inner, depth + 1);
+                element = buildSlot(null, TypeConverter.rawClass(inner), inner, depth + 1, 0);
             }
             case ARRAY -> {
                 Class<?> component = raw.getComponentType();
-                element = buildSlot(null, component, component, depth + 1);
+                element = buildSlot(null, component, component, depth + 1, 0);
             }
             default -> {
                 return null; // JQ_VALUE, DEFAULT
@@ -210,7 +230,7 @@ final class ReflectionDirectRead {
         Object nullDefault = kind == TypeConverter.Kind.OPTIONAL
                 ? java.util.Optional.empty()
                 : TypeConverter.defaultValue(raw);
-        return new Slot(field, kind, raw, generic, element, nullDefault, false);
+        return new Slot(field, kind, raw, generic, element, nullDefault, targetIndex);
     }
 
     /** The i-th type argument of a parameterized type, {@code Object.class} when absent. */
@@ -230,7 +250,7 @@ final class ReflectionDirectRead {
     Object read(byte[] json, JqMapper mapper) {
         JqValues.JqCursor c = JqValues.strictCursor(json);
         if (!c.beginDocument()) throw FALLBACK;
-        return readObjectAt(c, mapper, true);
+        return readObjectAt(c, mapper, true, 0);
     }
 
     /**
@@ -238,12 +258,15 @@ final class ReflectionDirectRead {
      * required checks and construction, minus the document framing
      * (nested values pass {@code checkEnd = false}).
      */
-    Object readObjectAt(JqValues.JqCursor c, JqMapper mapper, boolean checkEnd) {
+    Object readObjectAt(JqValues.JqCursor c, JqMapper mapper, boolean checkEnd, int depth) {
+        if (depth > MAX_OBJECT_DEPTH) throw FALLBACK;
         if (!c.beginObject()) throw FALLBACK;
         Slot[] slots = this.slots;
         int n = slots.length;
-        Object[] values = new Object[n];
-        for (int i = 0; i < n; i++) values[i] = slots[i].nullDefault;
+        // One value array serves both constructions: targetIndex is the
+        // constructor position (records) or the slot itself (POJOs).
+        Object[] args = new Object[n];
+        for (int i = 0; i < n; i++) args[i] = slots[i].nullDefault;
         long seen = 0L;
         while (c.nextField()) {
             int k = tableSlots != null
@@ -262,7 +285,7 @@ final class ReflectionDirectRead {
             seen |= bit;
             if (!c.expectColon()) throw FALLBACK;
             try {
-                values[k] = decodeValue(c, slots[k], mapper);
+                args[slots[k].targetIndex] = decodeValue(c, slots[k], mapper, depth);
             } catch (RuntimeException e) {
                 // Conversion failures (bridge kinds) fall back so the tree
                 // path reports them with its own ordering and paths.
@@ -270,18 +293,16 @@ final class ReflectionDirectRead {
             }
         }
         if (checkEnd && !c.endInput()) throw FALLBACK;
-        for (int i = 0; i < n; i++) {
-            if (slots[i].required && (seen & (1L << i)) == 0L) {
-                String wire = slots[i].field.jsonName();
-                throw new JqMapperException("Missing required field \"" + wire + "\" for "
-                        + type.getSimpleName()).prependPath(wire);
+        if (requiredSlots != null) {
+            for (int slotIndex : requiredSlots) {
+                if ((seen & (1L << slotIndex)) == 0L) {
+                    String wire = slots[slotIndex].field.jsonName();
+                    throw new JqMapperException("Missing required field \"" + wire + "\" for "
+                            + type.getSimpleName()).prependPath(wire);
+                }
             }
         }
         if (spreader != null) {
-            Object[] args = new Object[n];
-            for (int i = 0; i < n; i++) {
-                args[slots[i].field.constructorIndex()] = values[i];
-            }
             try {
                 return spreader.invoke(args);
             } catch (Throwable t) {
@@ -296,14 +317,14 @@ final class ReflectionDirectRead {
         }
         for (int i = 0; i < n; i++) {
             if ((seen & (1L << i)) != 0L) {
-                slots[i].field.writeValue(instance, values[i]);
+                slots[i].field.writeValue(instance, args[i]);
             }
         }
         return instance;
     }
 
     /** Decode one value (object field, array element or map value) per the slot's plan. */
-    private static Object decodeValue(JqValues.JqCursor c, Slot s, JqMapper mapper) {
+    private static Object decodeValue(JqValues.JqCursor c, Slot s, JqMapper mapper, int depth) {
         JqValues.JqCursor.ValueKind pk = c.peekValue();
         if (pk == JqValues.JqCursor.ValueKind.NULL) {
             if (!c.readNull()) throw FALLBACK;
@@ -386,10 +407,10 @@ final class ReflectionDirectRead {
                 return TypeConverter.convert(JqString.of(v), s.kind, s.raw, s.genericType, mapper);
             }
             case OPTIONAL -> {
-                return java.util.Optional.ofNullable(decodeValue(c, s.element, mapper));
+                return java.util.Optional.ofNullable(decodeValue(c, s.element, mapper, depth));
             }
             case RECORD -> {
-                return readNested(s.raw, c, mapper);
+                return readNested(s.raw, c, mapper, depth);
             }
             case LIST, SET -> {
                 if (!c.beginArray()) throw FALLBACK;
@@ -397,17 +418,28 @@ final class ReflectionDirectRead {
                         ? (s.raw == HashSet.class ? new HashSet<>() : new LinkedHashSet<>())
                         : new ArrayList<>();
                 while (c.nextElement()) {
-                    coll.add(decodeValue(c, s.element, mapper));
+                    coll.add(decodeValue(c, s.element, mapper, depth));
                 }
                 return coll;
             }
             case ARRAY -> {
+                // Primitive components take the zero-boxing generated readers
+                // (#227); object components decode then reflectively fill.
+                Class<?> component = s.raw.getComponentType();
+                if (component == int.class) return DirectReader.readIntArray(c);
+                if (component == long.class) return DirectReader.readLongArray(c);
+                if (component == double.class) return DirectReader.readDoubleArray(c);
+                if (component == float.class) return DirectReader.readFloatArray(c);
+                if (component == boolean.class) return DirectReader.readBooleanArray(c);
+                if (component == short.class) return DirectReader.readShortArray(c);
+                if (component == byte.class) return DirectReader.readByteArray(c);
+                if (component == char.class) return DirectReader.readCharArray(c);
                 if (!c.beginArray()) throw FALLBACK;
                 List<Object> elements = new ArrayList<>();
                 while (c.nextElement()) {
-                    elements.add(decodeValue(c, s.element, mapper));
+                    elements.add(decodeValue(c, s.element, mapper, depth));
                 }
-                Object array = java.lang.reflect.Array.newInstance(s.raw.getComponentType(), elements.size());
+                Object array = java.lang.reflect.Array.newInstance(component, elements.size());
                 for (int i = 0; i < elements.size(); i++) {
                     java.lang.reflect.Array.set(array, i, elements.get(i));
                 }
@@ -419,7 +451,7 @@ final class ReflectionDirectRead {
                 while (c.nextField()) {
                     String key = c.readObjectKey();
                     if (key == null || map.containsKey(key) || !c.expectColon()) throw FALLBACK;
-                    map.put(key, decodeValue(c, s.element, mapper));
+                    map.put(key, decodeValue(c, s.element, mapper, depth));
                 }
                 return map;
             }
@@ -432,13 +464,13 @@ final class ReflectionDirectRead {
      * wiring), then an eligible reflection plan, else fallback — the tree
      * path then binds the subtree exactly as before.
      */
-    private static Object readNested(Class<?> raw, JqValues.JqCursor c, JqMapper mapper) {
+    private static Object readNested(Class<?> raw, JqValues.JqCursor c, JqMapper mapper, int depth) {
         DirectReader<?> generated = mapper.resolveDirectReader(raw);
         if (generated != null) {
             return DirectReader.readElementAt(generated, c, mapper);
         }
         if (mapper.getMapping(raw) instanceof ClassMapping<?> cm && cm.supportsDirectRead()) {
-            return cm.directReadObjectAt(c, mapper);
+            return cm.directReadObjectAt(c, mapper, depth + 1);
         }
         throw FALLBACK;
     }

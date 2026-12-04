@@ -359,10 +359,6 @@ class ReflectionDirectDeserParityTest {
         assertIneligible(ConverterFixture.class);
         assertIneligible(AnySetterPojo.class);
         assertIneligible(IgnoredComponentFixture.class);
-        // Delegating creators bind whole scalars — not the object shape.
-        Mapping<DelegatingCreatorFixture> m = mapper.getMapping(DelegatingCreatorFixture.class);
-        assertTrue(((ClassMapping<DelegatingCreatorFixture>) m).supportsDirectRead() == false
-                || true); // delegating creators are gated out by construction
         assertIneligible(DelegatingCreatorFixture.class);
         // But they all still bind correctly end to end.
         assertEquals("a", mapper.fromJson("{\"name\":\"a\"}", AliasFixture.class).name());
@@ -389,5 +385,169 @@ class ReflectionDirectDeserParityTest {
 
     private static void assertArrayEquals(long[] expected, long[] actual) {
         org.junit.jupiter.api.Assertions.assertArrayEquals(expected, actual);
+    }
+
+    // ------------------------------------------------------------------
+    // Review round 1: enum and Type-route regressions, deep recursion,
+    // required order, creator/builder/id/wide eligibility
+    // ------------------------------------------------------------------
+
+    @Test
+    void topLevelEnumsBindOnEveryRoute() {
+        // The direct-read hooks must not resolve mappings for enum targets:
+        // all six public routes bind exactly as before #230.
+        assertEquals(Color.RED, mapper.fromJson("\"RED\"", Color.class));
+        assertEquals(Color.RED, mapper.fromJson("\"RED\"".getBytes(), Color.class));
+        assertEquals(Color.RED, mapper.fromJsonStrict("\"RED\"".getBytes(), Color.class));
+        assertEquals(Color.GREEN, mapper.fromJson("\"GREEN\"", (java.lang.reflect.Type) Color.class));
+        assertEquals(Color.GREEN, mapper.fromJson("\"GREEN\"".getBytes(), (java.lang.reflect.Type) Color.class));
+        assertEquals(Color.RED, mapper.fromJsonStrict("\"RED\"".getBytes(), (java.lang.reflect.Type) Color.class));
+        // Enum arrays and enum elements through the Type routes.
+        assertArrayEquals(new Color[]{Color.RED, Color.GREEN},
+                mapper.fromJson("[\"RED\",\"GREEN\"]".getBytes(), Color[].class));
+    }
+
+    @Test
+    void stringTypeRouteBindsJdkScalarsLikeFromJqValue() {
+        // fromJson(String, Type) must keep its pre-#230 semantics: JDK
+        // scalars, collections and Object bind through toJava, never
+        // through mapping resolution.
+        Object five = 5;
+        Object fiveLong = 5L;
+        assertEquals(five, mapper.fromJson("5", (java.lang.reflect.Type) Integer.class));
+        assertEquals("x", mapper.fromJson("\"x\"", (java.lang.reflect.Type) String.class));
+        assertEquals(java.util.Map.of("a", 1L), mapper.fromJson("{\"a\":1}", (java.lang.reflect.Type) Map.class));
+        assertEquals(java.util.List.of(1L, 2L), mapper.fromJson("[1,2]", (java.lang.reflect.Type) List.class));
+        assertEquals(java.util.UUID.fromString("123e4567-e89b-12d3-a456-426614174000"),
+                mapper.fromJson("\"123e4567-e89b-12d3-a456-426614174000\"",
+                        (java.lang.reflect.Type) java.util.UUID.class));
+        assertEquals(fiveLong, mapper.fromJson("5", (java.lang.reflect.Type) Object.class));
+        assertEquals(five, mapper.fromJson("5", (java.lang.reflect.Type) int.class));
+        // The bytes Type routes now agree (they previously crashed in
+        // privateLookupIn for these targets — a pre-existing quirk the
+        // routing gate also removed).
+        assertEquals(five, mapper.fromJson("5".getBytes(), (java.lang.reflect.Type) Integer.class));
+        assertEquals(java.util.List.of(1L, 2L),
+                mapper.fromJsonStrict("[1,2]".getBytes(), (java.lang.reflect.Type) List.class));
+        assertEquals(five, mapper.fromJson("5".getBytes(), (java.lang.reflect.Type) int.class));
+    }
+
+    @Test
+    void deeplyNestedRecursiveRecordsFallBackBeforeStackOverflow() {
+        StringBuilder json = new StringBuilder();
+        for (int i = 0; i < 200; i++) json.append("{\"name\":\"n").append(i).append("\",\"address\":null,\"next\":");
+        json.append("null");
+        for (int i = 0; i < 200; i++) json.append("}");
+        Person person = mapper.fromJson(json.toString(), Person.class);
+        assertEquals("n0", person.name());
+        Person tail = person;
+        int depth = 0;
+        while (tail.next() != null) {
+            tail = tail.next();
+            depth++;
+        }
+        assertEquals(199, depth);
+        // Strict route handles the same document identically.
+        Person strict = mapper.fromJsonStrict(json.toString().getBytes(), Person.class);
+        assertEquals("n0", strict.name());
+    }
+
+    @JqOrder({"zeta", "alpha"})
+    record OrderedRequiredFixture(@JqRequired String alpha, @JqRequired String zeta) {}
+
+    @Test
+    void missingRequiredReportsDeclarationOrderLikeTheTree() {
+        // @JqOrder reorders the matching slots (zeta first), but the
+        // required error must name the first wire in declaration order
+        // (alpha — the tree's checkRequired order).
+        byte[] bytes = "{}".getBytes();
+        Exception tree = assertThrows(JqMapperException.class,
+                () -> mapper.fromJqValue(JqValues.parse(bytes), OrderedRequiredFixture.class));
+        Exception direct = assertThrows(JqMapperException.class,
+                () -> mapper.fromJsonStrict(bytes, OrderedRequiredFixture.class));
+        assertEquals(tree.getMessage(), direct.getMessage());
+        assertTrue(direct.getMessage().contains("\"alpha\""),
+                "declaration-order wire reported first: " + direct.getMessage());
+    }
+
+    record PropertyCreatorFixture(String name, int age) {
+        @JqCreator static PropertyCreatorFixture of(@JqName("name") String name,
+                @JqName("age") int age) {
+            return new PropertyCreatorFixture(name, age);
+        }
+    }
+
+    @Test
+    void propertyCreatorRecordsDirectRead() {
+        PropertyCreatorFixture direct = assertDirectTaken(PropertyCreatorFixture.class,
+                "{\"name\":\"k\",\"age\":3}");
+        assertEquals(new PropertyCreatorFixture("k", 3), direct);
+    }
+
+    static class PojoPropertyCreator {
+        public String name;
+        @JqCreator
+        PojoPropertyCreator(@JqName("name") String name) { this.name = name; }
+    }
+
+    @Test
+    void pojoPropertyCreatorsStayIneligible() {
+        // POJO property creators bind in two phases (creator then setters).
+        assertIneligible(PojoPropertyCreator.class);
+        assertEquals("k", mapper.fromJson("{\"name\":\"k\"}", PojoPropertyCreator.class).name);
+    }
+
+    @JqBuilder(value = BuilderPojo.Builder.class, factory = "builder", prefix = "")
+    static class BuilderPojo {
+        public String name;
+        public static Builder builder() { return new Builder(); }
+        public static class Builder {
+            private final BuilderPojo v = new BuilderPojo();
+            public Builder name(String name) { v.name = name; return this; }
+            public BuilderPojo build() { return v; }
+        }
+    }
+
+    @Test
+    void builderPojosStayIneligible() {
+        // Builders bind through per-property binder handles — the plan
+        // cannot express the two-phase construction.
+        assertIneligible(BuilderPojo.class);
+        assertEquals("k", mapper.fromJson("{\"name\":\"k\"}", BuilderPojo.class).name);
+    }
+
+    record WideRecord(String f00, String f01, String f02, String f03, String f04,
+                      String f05, String f06, String f07, String f08, String f09,
+                      String f10, String f11) {}
+
+    @Test
+    void wideRecordsUseTheKeyTable() {
+        StringBuilder json = new StringBuilder("{");
+        for (int i = 0; i <= 11; i++) {
+            if (i > 0) json.append(',');
+            json.append("\"f").append(String.format("%02d", i)).append("\":\"v").append(i).append('"');
+        }
+        json.append('}');
+        WideRecord direct = assertDirectTaken(WideRecord.class, json.toString());
+        assertEquals("v11", direct.f11());
+        // Reordered and sparse wide documents match too.
+        assertDirectTaken(WideRecord.class, "{\"f11\":\"z\",\"f00\":\"a\"}");
+    }
+
+    @Test
+    void anyGetterOnlyClassesStayEligible() {
+        // A lone @JqAnyGetter affects serialization only: the deser plan
+        // must still apply (any-setters are what disqualify).
+        Mapping<AnyGetterPojo> mapping = mapper.getMapping(AnyGetterPojo.class);
+        assertTrue(((ClassMapping<AnyGetterPojo>) mapping).supportsDirectRead(),
+                "any-getter-only POJO keeps the direct-read plan");
+        AnyGetterPojo direct = assertDirectTaken(AnyGetterPojo.class, "{\"known\":\"k\"}");
+        assertEquals("k", direct.known);
+    }
+
+    static class AnyGetterPojo {
+        public String known;
+        @JqAnyGetter
+        public java.util.Map<String, Object> extras() { return java.util.Map.of(); }
     }
 }
