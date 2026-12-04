@@ -692,6 +692,16 @@ public final class JqMapper {
                 // parsed document there).
             }
         }
+        // Reflection direct read (issue #230): canonical documents decode
+        // through the cursor without the JqValue tree; anything else falls
+        // back to the routes below, which reproduce today's behavior.
+        if (getMapping(type) instanceof ClassMapping<T> cm && cm.supportsDirectRead()) {
+            try {
+                return cm.readDirect(json, this);
+            } catch (DirectReadFallbackException e) {
+                // Fall through to the generic route below.
+            }
+        }
         // Sparse @JqField projection records: parse strictly into a zero-ref
         // JqDocument tape (SIMD-accelerated with jjq-vector) and extract fields
         // directly off the tape instead of building a full JqValue tree.
@@ -725,7 +735,9 @@ public final class JqMapper {
 
     /**
      * Deserialize a JSON string to a Java record.
-     * Convenience method that parses the JSON first, then maps.
+     * Routes through the byte path so registered {@link DirectReader}s and
+     * the reflection direct-read plan apply (the parse copies to UTF-8
+     * bytes either way — {@code parse(String)} always delegated to bytes).
      *
      * @param json the JSON string to parse and deserialize
      * @param type the target record class
@@ -733,7 +745,7 @@ public final class JqMapper {
      * @return a new instance of the record class
      */
     public <T> T fromJson(String json, Class<T> type) {
-        return fromJqValue(JqValues.parse(json), type);
+        return fromJson(json.getBytes(java.nio.charset.StandardCharsets.UTF_8), type);
     }
 
     /**
@@ -755,6 +767,15 @@ public final class JqMapper {
                     return reader.read(json, this);
                 } catch (DirectReadFallbackException | IllegalArgumentException e) {
                     // Fall through to lenient parse + bind for lenient quirks.
+                }
+            }
+            // Reflection direct read (issue #230): same fallback contract —
+            // non-canonical input re-runs the lenient route below.
+            if (getMapping(type) instanceof ClassMapping<T> cm && cm.supportsDirectRead()) {
+                try {
+                    return cm.readDirect(json, this);
+                } catch (DirectReadFallbackException | IllegalArgumentException e) {
+                    // Fall through to lenient parse + bind.
                 }
             }
             if (!failOnUnknownProperties && !type.isPrimitive() && !type.isArray()
@@ -953,6 +974,8 @@ public final class JqMapper {
 
     /**
      * Deserialize a JSON string using a generic type.
+     * Routes through the byte path (see {@link #fromJson(String, Class)})
+     * so list/array direct readers apply.
      *
      * @param json the JSON string to parse and deserialize
      * @param type the target generic type
@@ -961,7 +984,7 @@ public final class JqMapper {
      * @see #fromJqValue(JqValue, Type)
      */
     public <T> T fromJson(String json, Type type) {
-        return fromJqValue(JqValues.parse(json), type);
+        return fromJson(json.getBytes(java.nio.charset.StandardCharsets.UTF_8), type);
     }
 
     /**

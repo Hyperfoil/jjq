@@ -657,6 +657,12 @@ public class JqMapperBenchmark {
         return jqMapper.fromJson(collectionsJsonBytes, BenchmarkRecords.GenCollectionsRecord.class);
     }
 
+    /** Reflection twin: Map/List/Optional fields through the direct-read plan (#230). */
+    @Benchmark
+    public CollectionsRecord deser_collections_jjq_fromBytes() {
+        return jqMapper.fromJson(collectionsJsonBytes, CollectionsRecord.class);
+    }
+
     // ========================================================================
     //  REST request reads (buffered InputStream — the Vertx request shape)
     // ========================================================================

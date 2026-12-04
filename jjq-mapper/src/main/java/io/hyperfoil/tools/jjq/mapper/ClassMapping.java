@@ -98,6 +98,15 @@ final class ClassMapping<T> implements Mapping<T> {
     private final byte[][] keyBytesFused;
     /** Char twin of {@link #keyBytesFused}. */
     private final String[] keyCharsFused;
+    /**
+     * Direct reflection deserialization plan (issue #230): decodes canonical
+     * JSON through {@link JqValues.JqCursor} without the {@code JqValue}
+     * tree. Null when the mapping needs machinery the cursor cannot express
+     * (builders, delegating creators, identity, any-setters, polymorphic
+     * membership, program fields, aliases, per-field converters) — the tree
+     * path then serves the type unchanged.
+     */
+    private final ReflectionDirectRead directRead;
 
     /**
      * Cached any-setter/any-getter handles plus the known-field names used to
@@ -177,11 +186,43 @@ final class ClassMapping<T> implements Mapping<T> {
             }
         }
         this.knownKeys = known;
+        // Direct-read plan (#230): POJOs construct through the no-arg
+        // constructor (creators and builders bind in phases the plan cannot
+        // express); records and property creators bind positionally through
+        // the spreader (delegating creators bind whole scalars instead).
+        boolean pojoPath = spreadConstructor == null;
+        boolean directReadEligible = anyHandlers == null && idInfo == null && builder == null
+                && polySer == null
+                && (pojoPath
+                        ? creator == null && constructor != null
+                        : creator == null || !creator.delegating());
+        this.directRead = directReadEligible
+                ? ReflectionDirectRead.create(type, deserFields, pojoPath,
+                        spreadConstructor, constructor, required)
+                : null;
     }
 
     /** Fields bound on deserialization, in binding order. */
     FieldMapping[] deserFields() { return deserFields.clone(); }
     /** Required wire names in declaration order (absent keys fail binding). */
+
+    /** True when this mapping carries a reflection direct-read plan (#230). */
+    boolean supportsDirectRead() { return directRead != null; }
+
+    /**
+     * Direct-read one canonical document into the target type (issue #230).
+     *
+     * @throws DirectReadFallbackException to run the tree path instead
+     */
+    @SuppressWarnings("unchecked")
+    T readDirect(byte[] json, JqMapper mapper) {
+        return (T) directRead.read(json, mapper);
+    }
+
+    /** Decode a nested object at the cursor through this mapping's plan. */
+    Object directReadObjectAt(JqValues.JqCursor cursor, JqMapper mapper) {
+        return directRead.readObjectAt(cursor, mapper, false);
+    }
     Set<String> required() { return required; }
     /** Every non-program lookup key (primary names plus aliases). */
     Set<String> knownKeys() { return knownKeys; }
