@@ -1571,9 +1571,16 @@ public final class TypeConverter {
      * pojo-like non-JDK classes). Scalars, enums, collections, maps, arrays
      * and JDK classes render via the tree conversion instead — calling
      * {@code getMapping} on them would fail private-lookup creation.
+     *
+     * <p>Records are detected via the intrinsified {@code getSuperclass()}
+     * compare rather than {@link Class#isRecord()}: on real records
+     * {@code isRecord()} falls through to the native {@code isRecord0()}, a
+     * ~10 ns JNI call per invocation that this predicate pays on every
+     * serialization entry point.</p>
      */
     static boolean routesThroughMapping(Class<?> cls) {
-        if (cls.isRecord() || cls.isAnnotationPresent(JqMapped.class)) return true;
+        if (cls.getSuperclass() == java.lang.Record.class
+                || cls.isAnnotationPresent(JqMapped.class)) return true;
         return isPojoLike(cls) && !isJdkClass(cls);
     }
 

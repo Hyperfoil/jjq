@@ -1097,12 +1097,15 @@ public final class JqMapper {
     /** Scope-owned body of {@link #toJson(Object)}. */
     @SuppressWarnings("unchecked")
     private String toJsonInner(Object value) {
-        if (value.getClass().isArray()) {
+        Class<?> cls = value.getClass();
+        // Arrays, scalars, enums and collections have no mappable structure:
+        // render through the tree like any other unmapped value.
+        if (cls.isArray() || !TypeConverter.routesThroughMapping(cls)) {
             StringBuilder sb = JqValues.acquireSerializerBuffer();
-            toJqValue(value).appendTo(sb);
+            TypeConverter.toJqValue(value, this).appendTo(sb);
             return JqValues.releaseSerializerBuffer(sb);
         }
-        Mapping<Object> mapping = (Mapping<Object>) getMapping(value.getClass());
+        Mapping<Object> mapping = (Mapping<Object>) getMapping(cls);
         if (usesBufferedJsonWriter(mapping)) {
             try (CharOutput out = CharOutput.acquire()) {
                 mapping.appendJson(value, out, this);
@@ -1448,9 +1451,15 @@ public final class JqMapper {
     @SuppressWarnings("unchecked")
     private void appendJsonInner(Object value, CharOutput out) {
         if (value == null) out.append("null");
-        else if (value.getClass().isArray()) toJqValue(value).appendTo(out);
         else {
-            Mapping<Object> mapping = (Mapping<Object>) getMapping(value.getClass());
+            Class<?> cls = value.getClass();
+            // Arrays, scalars, enums and collections have no mappable
+            // structure: render through the tree like any other unmapped value.
+            if (cls.isArray() || !TypeConverter.routesThroughMapping(cls)) {
+                TypeConverter.toJqValue(value, this).appendTo(out);
+                return;
+            }
+            Mapping<Object> mapping = (Mapping<Object>) getMapping(cls);
             if (usesBufferedJsonWriter(mapping)) mapping.appendJson(value, out, this);
             else LegacyJsonOutput.append(mapping, value, out, this);
         }

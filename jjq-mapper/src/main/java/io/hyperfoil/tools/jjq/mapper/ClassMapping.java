@@ -1422,15 +1422,22 @@ final class ClassMapping<T> implements Mapping<T> {
                 if (value == null) out.writeNull();
                 else JqValues.appendJsonString(out, value.toString());
             }
-            // Nested records stream through the mapper's mapping dispatch
-            // (recursing into the nested type's own direct loop); collections
-            // stream element-wise; Optional unwraps; BigDecimal/BigInteger keep
-            // the tree path's exact number semantics.
-            case RECORD ->
+            // Nested records and plain POJOs stream through the mapper's
+            // mapping dispatch (recursing into the nested type's own direct
+            // loop; non-mappable DEFAULT values route through TypeConverter).
+            case RECORD, DEFAULT ->
                 mapper.appendJsonBytes(value, out);
             case LIST, SET -> {
                 if (value == null) out.writeNull();
-                else mapper.appendJsonArrayBytes((java.util.Collection<?>) value, out);
+                // Mirror TypeConverter.toJqValue's runtime check exactly:
+                // only List and Set instances stream element-wise. Queues and
+                // other Collections render via the tree (whose fromJavaObject
+                // fallback stringifies non-List/Set iterables).
+                else if (value instanceof java.util.List<?> || value instanceof java.util.Set<?>) {
+                    mapper.appendJsonArrayBytes((java.util.Collection<?>) value, out);
+                } else {
+                    TypeConverter.toJqValue(value, mapper).appendToBytes(out);
+                }
             }
             case MAP -> {
                 if (value == null) out.writeNull();
@@ -1479,9 +1486,10 @@ final class ClassMapping<T> implements Mapping<T> {
                 else JqValues.appendJsonString(sb, value.toString());
             }
             // The String route has no mapper-level collection streaming:
-            // nested records recurse through the mapping dispatch, everything
-            // else renders via the tree path's exact per-kind conversion.
-            case RECORD ->
+            // nested records and plain POJOs recurse through the mapping
+            // dispatch, everything else renders via the tree path's exact
+            // per-kind conversion.
+            case RECORD, DEFAULT ->
                 mapper.appendJson(value, sb);
             case LIST, SET, MAP, ARRAY, OPTIONAL, BIG_DECIMAL, BIG_INTEGER ->
                 TypeConverter.toJqValue(value, mapper).appendTo(sb);

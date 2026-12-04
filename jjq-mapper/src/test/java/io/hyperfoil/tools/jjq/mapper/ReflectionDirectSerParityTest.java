@@ -1,6 +1,5 @@
 package io.hyperfoil.tools.jjq.mapper;
 
-import io.hyperfoil.tools.jjq.value.JqValues;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
@@ -156,6 +155,86 @@ class ReflectionDirectSerParityTest {
                 java.util.Optional.empty(), null, null));
         assertParity(new NestedCollections(null, List.of(), Map.of(),
                 java.util.Optional.empty(), java.util.Optional.of("name"), new String[0]));
+    }
+
+    // ------------------------------------------------------------------
+    // Queue / Iterable / nested POJO / Optional<POJO> — review round 2
+    // ------------------------------------------------------------------
+
+    record OddCollections(java.util.Queue<InnerPoint> queue,
+                           java.util.Collection<String> coll) {}
+
+    @Test
+    void queuesAndNonListCollectionsMatchTreeOnBothRoutes() {
+        // Queues and non-List/Set Collections (ArrayDeque) are stringified by
+        // the tree's fromJavaObject fallback; the direct route must agree.
+        java.util.Queue<InnerPoint> queue = new java.util.ArrayDeque<>();
+        queue.add(new InnerPoint(1, 2));
+        queue.add(new InnerPoint(3, 4));
+        java.util.Collection<String> deque = new java.util.ArrayDeque<>(List.of("q", "r"));
+        assertParity(new OddCollections(queue, deque));
+        assertParity(new OddCollections(new java.util.ArrayDeque<>(),
+                new java.util.ArrayDeque<>()));
+    }
+
+    /** Nested plain POJO (Kind.DEFAULT, not a record). */
+    static class AddressPojo {
+        public String city;
+        public String zip;
+        AddressPojo() {}
+        AddressPojo(String city, String zip) { this.city = city; this.zip = zip; }
+    }
+
+    record WithNestedPojo(String name, AddressPojo address,
+                           java.util.Optional<AddressPojo> maybeAddress) {}
+
+    @Test
+    void nestedPlainPojosAndOptionalPojosMatchTree() {
+        AddressPojo address = new AddressPojo("SF", "94105");
+        assertParity(new WithNestedPojo("Alice", address, java.util.Optional.of(address)));
+        assertParity(new WithNestedPojo("Bob", null, java.util.Optional.empty()));
+        assertParity(new WithNestedPojo("Carol", null, null));
+    }
+
+    @Test
+    void topLevelScalarsAndCollectionsWorkOnAllEntryPoints() {
+        // All four entry points must agree for values without mappable
+        // structure (previously toJson / toJsonBuffered threw on scalars).
+        for (Object value : new Object[]{"hello", 42, 3.5, true, null}) {
+            String expected = value == null ? "null" : mapper.toJqValue(value).toJsonString();
+            assertEquals(expected, mapper.toJson(value), "toJson: " + value);
+            assertEquals(expected, new String(mapper.toJsonBytes(value),
+                    java.nio.charset.StandardCharsets.UTF_8), "toJsonBytes: " + value);
+            assertEquals(expected, mapper.toJsonBuffered(value), "toJsonBuffered: " + value);
+        }
+        List<Integer> list = List.of(1, 2, 3);
+        assertEquals("[1,2,3]", mapper.toJson(list));
+        assertEquals("[1,2,3]", new String(mapper.toJsonBytes(list),
+                java.nio.charset.StandardCharsets.UTF_8));
+        assertEquals("[1,2,3]", mapper.toJsonBuffered(list));
+        Map<String, Integer> map = Map.of("a", 1);
+        assertEquals("{\"a\":1}", mapper.toJson(map));
+    }
+
+    @Test
+    void emptyAndAllIgnoredClassesRenderEmptyObject() {
+        record Empty() {}
+        assertParity(new Empty());
+        record AllIgnored(@JqIgnore String a, @JqIgnore String b) {}
+        assertParity(new AllIgnored("x", "y"));
+    }
+
+    // ------------------------------------------------------------------
+    // JqValue-typed fields (Kind.JQ_VALUE falls to the delegated default)
+    // ------------------------------------------------------------------
+
+    record WithJqValueField(String name, io.hyperfoil.tools.jjq.value.JqValue extra) {}
+
+    @Test
+    void jqValueFieldsMatchTree() {
+        assertParity(new WithJqValueField("a",
+                io.hyperfoil.tools.jjq.value.JqValues.parse("{\"k\":[1,2]}")));
+        assertParity(new WithJqValueField("b", null));
     }
 
     // ------------------------------------------------------------------
