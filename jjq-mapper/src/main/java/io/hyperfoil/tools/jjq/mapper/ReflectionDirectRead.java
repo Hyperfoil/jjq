@@ -265,8 +265,11 @@ final class ReflectionDirectRead {
         int n = slots.length;
         // One value array serves both constructions: targetIndex is the
         // constructor position (records) or the slot itself (POJOs).
+        // Defaults must land at their target index, not the slot index —
+        // @JqOrder reorders slots away from constructor positions, and a
+        // slot-indexed fill would corrupt absent fields' defaults.
         Object[] args = new Object[n];
-        for (int i = 0; i < n; i++) args[i] = slots[i].nullDefault;
+        for (int i = 0; i < n; i++) args[slots[i].targetIndex] = slots[i].nullDefault;
         long seen = 0L;
         while (c.nextField()) {
             int k = tableSlots != null
@@ -460,17 +463,24 @@ final class ReflectionDirectRead {
     }
 
     /**
-     * Decode a nested mapped object: generated readers first (build-time
-     * wiring), then an eligible reflection plan, else fallback — the tree
-     * path then binds the subtree exactly as before.
+     * Decode a nested mapped object with a single mapping resolution:
+     * explicit registration first, then one lookup that serves both the
+     * generated reader and the reflection plan — else fallback, and the
+     * tree path binds the subtree exactly as before.
      */
     private static Object readNested(Class<?> raw, JqValues.JqCursor c, JqMapper mapper, int depth) {
-        DirectReader<?> generated = mapper.resolveDirectReader(raw);
-        if (generated != null) {
-            return DirectReader.readElementAt(generated, c, mapper);
+        DirectReader<?> reader = mapper.directReaderFor(raw);
+        if (reader == null && !(raw.isPrimitive() || raw.isArray() || raw.isInterface()
+                || raw.isEnum() || raw == String.class || raw == Object.class)) {
+            Mapping<?> mapping = mapper.getMapping(raw);
+            if (mapping instanceof GeneratedMapping<?> gen) {
+                reader = gen.directReader();
+            } else if (mapping instanceof ClassMapping<?> cm && cm.supportsDirectRead()) {
+                return cm.directReadObjectAt(c, mapper, depth + 1);
+            }
         }
-        if (mapper.getMapping(raw) instanceof ClassMapping<?> cm && cm.supportsDirectRead()) {
-            return cm.directReadObjectAt(c, mapper, depth + 1);
+        if (reader != null) {
+            return DirectReader.readElementAt(reader, c, mapper);
         }
         throw FALLBACK;
     }

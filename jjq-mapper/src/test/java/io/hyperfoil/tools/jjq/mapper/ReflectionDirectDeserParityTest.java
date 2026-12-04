@@ -550,4 +550,68 @@ class ReflectionDirectDeserParityTest {
         @JqAnyGetter
         public java.util.Map<String, Object> extras() { return java.util.Map.of(); }
     }
+
+    // ------------------------------------------------------------------
+    // Review round 2: targetIndex default placement under @JqOrder,
+    // object-depth boundary
+    // ------------------------------------------------------------------
+
+    @JqOrder({"opt", "age", "name"})
+    record ReorderedSparse(String name, int age, Optional<String> opt) {}
+
+    @Test
+    void jqOrderSparseDocumentsKeepPerFieldDefaults() {
+        // Slots are reordered away from constructor positions; absent
+        // fields' defaults must land at their constructor index, not the
+        // slot index (the round-2 bug filled Optional.empty into name's
+        // position and null into opt's).
+        ReorderedSparse direct = assertDirectTaken(ReorderedSparse.class, "{\"name\":\"Ada\"}");
+        assertEquals("Ada", direct.name());
+        assertEquals(0, direct.age());
+        assertEquals(Optional.empty(), direct.opt());
+        // All fields present still binds correctly through reordered slots.
+        ReorderedSparse full = assertDirectTaken(ReorderedSparse.class,
+                "{\"name\":\"Bo\",\"age\":7,\"opt\":\"hi\"}");
+        assertEquals("Bo", full.name());
+        assertEquals(7, full.age());
+        assertEquals(Optional.of("hi"), full.opt());
+        assertRouteParity(ReorderedSparse.class, "{\"name\":\"Ada\"}");
+    }
+
+    @JqOrder({"age", "name"})
+    record ReorderedPrimitive(String name, int age) {}
+
+    @Test
+    void jqOrderPrimitiveAbsentDoesNotSilentlyFallBack() {
+        // The buggy slot-indexed fill put null into the int constructor
+        // position, NPE-ing the spreader into a silent fallback.
+        ReorderedPrimitive direct = assertDirectTaken(ReorderedPrimitive.class, "{\"name\":\"Ada\"}");
+        assertEquals("Ada", direct.name());
+        assertEquals(0, direct.age());
+    }
+
+    private static String nestedPersonJson(int levels) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < levels; i++) {
+            sb.append("{\"name\":\"n\",\"address\":null,\"next\":");
+        }
+        sb.append("null");
+        for (int i = 0; i < levels; i++) sb.append("}");
+        return sb.toString();
+    }
+
+    @Test
+    void objectDepthBoundaryFallsBackPast64() {
+        @SuppressWarnings("unchecked")
+        ClassMapping<Person> cm = (ClassMapping<Person>) mapper.getMapping(Person.class);
+        assertTrue(cm.supportsDirectRead());
+        // 65 nested objects: outer at depth 0, deepest at 64 — direct serves.
+        Person deep = cm.readDirect(nestedPersonJson(65).getBytes(), mapper);
+        assertEquals("n", deep.name());
+        // 66: the deepest level crosses the guard and falls back (the tree
+        // path then binds it under the exact maxDepth policy).
+        assertThrows(DirectReadFallbackException.class,
+                () -> cm.readDirect(nestedPersonJson(66).getBytes(), mapper));
+        assertEquals("n", mapper.fromJson(nestedPersonJson(66), Person.class).name());
+    }
 }

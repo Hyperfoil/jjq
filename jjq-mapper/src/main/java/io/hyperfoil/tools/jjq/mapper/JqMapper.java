@@ -690,7 +690,18 @@ public final class JqMapper {
      */
     public <T> T fromJsonStrict(byte[] json, Class<T> type) {
         if (json.length == 0) return null;
-        DirectReader<T> reader = resolveDirectReader(type);
+        // One mapping resolution serves the generated reader, the reflection
+        // direct-read plan (#230) and the document-read below. Explicit
+        // registration consults first (it may cover targets mapping
+        // resolution cannot serve); enums and other non-mapping targets
+        // skip the rest (enum binding runs in fromJqValue, and getMapping
+        // would fail their no-constructor shape).
+        DirectReader<T> reader = directReaderFor(type);
+        Mapping<T> mapping = type.isPrimitive() || type.isArray() || type.isInterface()
+                || type.isEnum() ? null : getMapping(type);
+        if (reader == null && mapping instanceof GeneratedMapping<T> gen) {
+            reader = gen.directReader();
+        }
         if (reader != null) {
             try {
                 return reader.read(json, this);
@@ -701,12 +712,6 @@ public final class JqMapper {
                 // parsed document there).
             }
         }
-        // One mapping resolution serves both the reflection direct-read
-        // plan (#230) and the generated document-read below. Enums and other
-        // non-mapping targets skip both (enum binding runs in fromJqValue,
-        // and getMapping would fail their no-constructor shape).
-        Mapping<T> mapping = type.isPrimitive() || type.isArray() || type.isInterface()
-                || type.isEnum() ? null : getMapping(type);
         // Reflection direct read (issue #230): canonical documents decode
         // through the cursor without the JqValue tree; anything else falls
         // back to the routes below, which reproduce today's behavior.
@@ -775,7 +780,15 @@ public final class JqMapper {
      */
     public <T> T fromJson(byte[] json, Class<T> type) {
         if (json != null && json.length > 0) {
-            DirectReader<T> reader = resolveDirectReader(type);
+            // One mapping resolution serves the generated reader, the
+            // reflection direct-read plan (#230) and the document-read
+            // below (see fromJsonStrict for the ordering rationale).
+            DirectReader<T> reader = directReaderFor(type);
+            Mapping<T> mapping = type.isPrimitive() || type.isArray() || type.isInterface()
+                    || type.isEnum() ? null : getMapping(type);
+            if (reader == null && mapping instanceof GeneratedMapping<T> gen) {
+                reader = gen.directReader();
+            }
             if (reader != null) {
                 try {
                     return reader.read(json, this);
@@ -783,11 +796,6 @@ public final class JqMapper {
                     // Fall through to lenient parse + bind for lenient quirks.
                 }
             }
-            // One mapping resolution serves both the reflection direct-read
-            // plan (#230) and the generated document-read below (see
-            // fromJsonStrict for the target exclusions).
-            Mapping<T> mapping = type.isPrimitive() || type.isArray() || type.isInterface()
-                    || type.isEnum() ? null : getMapping(type);
             // Reflection direct read (issue #230): same fallback contract —
             // non-canonical input re-runs the lenient route below.
             if (mapping instanceof ClassMapping<T> cm && cm.supportsDirectRead()) {
