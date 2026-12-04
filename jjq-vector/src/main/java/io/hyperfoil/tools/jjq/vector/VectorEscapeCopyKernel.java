@@ -293,8 +293,8 @@ public final class VectorEscapeCopyKernel implements JsonEscapeCopyKernel {
         int p = dstOff;
         while (i + 32 <= end) {
             ShortVector sv = ShortVector.fromCharArray(ShortVector.SPECIES_512, scratch, i);
-            if (sv.sub((short) 0x20).compare(VectorOperators.UGE, (short) 0x60)
-                    .or(sv.compare(VectorOperators.EQ, (short) '"'))
+            if (sv.lanewise(VectorOperators.XOR, (short) 2).sub((short) 0x21)
+                    .compare(VectorOperators.UGE, (short) 0x5F)
                     .or(sv.compare(VectorOperators.EQ, (short) '\\'))
                     .anyTrue()) {
                 return escapeChars512Dirty(scratch, start, i, end, dst, dstOff, p);
@@ -306,8 +306,8 @@ public final class VectorEscapeCopyKernel implements JsonEscapeCopyKernel {
         }
         if (i < end) {
             ShortVector sv = ShortVector.fromCharArray(ShortVector.SPECIES_512, scratch, end - 32);
-            if (sv.sub((short) 0x20).compare(VectorOperators.UGE, (short) 0x60)
-                    .or(sv.compare(VectorOperators.EQ, (short) '"'))
+            if (sv.lanewise(VectorOperators.XOR, (short) 2).sub((short) 0x21)
+                    .compare(VectorOperators.UGE, (short) 0x5F)
                     .or(sv.compare(VectorOperators.EQ, (short) '\\'))
                     .anyTrue()) {
                 return i - start;
@@ -452,8 +452,8 @@ public final class VectorEscapeCopyKernel implements JsonEscapeCopyKernel {
         int p = dstOff;
         while (i + 32 <= end) {
             ShortVector sv = ShortVector.fromCharArray(ShortVector.SPECIES_512, scratch, i);
-            if (sv.sub((short) 0x20).compare(VectorOperators.UGE, (short) 0x60)
-                    .or(sv.compare(VectorOperators.EQ, (short) '"'))
+            if (sv.lanewise(VectorOperators.XOR, (short) 2).sub((short) 0x21)
+                    .compare(VectorOperators.UGE, (short) 0x5F)
                     .or(sv.compare(VectorOperators.EQ, (short) '\\'))
                     .anyTrue()) {
                 return i - start;
@@ -466,8 +466,8 @@ public final class VectorEscapeCopyKernel implements JsonEscapeCopyKernel {
         if (i < end) {
             // Overlapping tail: reload the final 32 chars in one vector.
             ShortVector sv = ShortVector.fromCharArray(ShortVector.SPECIES_512, scratch, end - 32);
-            if (sv.sub((short) 0x20).compare(VectorOperators.UGE, (short) 0x60)
-                    .or(sv.compare(VectorOperators.EQ, (short) '"'))
+            if (sv.lanewise(VectorOperators.XOR, (short) 2).sub((short) 0x21)
+                    .compare(VectorOperators.UGE, (short) 0x5F)
                     .or(sv.compare(VectorOperators.EQ, (short) '\\'))
                     .anyTrue()) {
                 return i - start;
@@ -483,8 +483,8 @@ public final class VectorEscapeCopyKernel implements JsonEscapeCopyKernel {
         int p = dstOff;
         while (i + 16 <= end) {
             ShortVector sv = ShortVector.fromCharArray(ShortVector.SPECIES_256, scratch, i);
-            if (sv.sub((short) 0x20).compare(VectorOperators.UGE, (short) 0x60)
-                    .or(sv.compare(VectorOperators.EQ, (short) '"'))
+            if (sv.lanewise(VectorOperators.XOR, (short) 2).sub((short) 0x21)
+                    .compare(VectorOperators.UGE, (short) 0x5F)
                     .or(sv.compare(VectorOperators.EQ, (short) '\\'))
                     .anyTrue()) {
                 return i - start;
@@ -497,8 +497,8 @@ public final class VectorEscapeCopyKernel implements JsonEscapeCopyKernel {
         if (i < end) {
             // Overlapping tail: final 16 chars in one vector (zero scalar tail).
             ShortVector sv = ShortVector.fromCharArray(ShortVector.SPECIES_256, scratch, end - 16);
-            if (sv.sub((short) 0x20).compare(VectorOperators.UGE, (short) 0x60)
-                    .or(sv.compare(VectorOperators.EQ, (short) '"'))
+            if (sv.lanewise(VectorOperators.XOR, (short) 2).sub((short) 0x21)
+                    .compare(VectorOperators.UGE, (short) 0x5F)
                     .or(sv.compare(VectorOperators.EQ, (short) '\\'))
                     .anyTrue()) {
                 return i - start;
