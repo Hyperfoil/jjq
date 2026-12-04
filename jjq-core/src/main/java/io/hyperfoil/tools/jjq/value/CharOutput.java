@@ -131,6 +131,12 @@ public final class CharOutput implements AutoCloseable {
     }
 
     public void appendDouble(double value) {
+        if (!Double.isFinite(value)) {
+            // Tree serialization (JqNumber.appendTo) renders NaN and ±Infinity
+            // as the JSON literal null; the char writer follows the same contract.
+            append("null");
+            return;
+        }
         if (Double.doubleToRawLongBits(value) == Long.MIN_VALUE) {
             append("-0");
             return;

@@ -63,17 +63,30 @@ class CharOutputNumberTest {
     }
 
     @Test
-    void nonFiniteInputsKeepExistingErrorsAndOutput() {
+    void nonFiniteInputsRenderNullMatchingTree() {
+        // Tree serialization (JqNumber.appendTo/appendToBytes) renders NaN and
+        // ±Infinity as the JSON literal null; the direct double primitives
+        // (JqNumber.appendDouble, CharOutput.appendDouble, BytOutput.writeDouble)
+        // follow the same contract so reflection and generated mappings keep
+        // byte parity with the tree path on non-finite fields.
         try (CharOutput out = new CharOutput(32)) {
             for (double value : new double[]{Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY}) {
                 StringBuilder expected = new StringBuilder("prefix");
-                var failure = assertThrows(RuntimeException.class, () -> JqNumber.appendDouble(expected, value));
+                JqNumber.appendDouble(expected, value);
+                assertEquals("prefixnull", expected.toString(), () -> "value " + value);
                 out.append("prefix");
-                var actual = assertThrows(failure.getClass(), () -> out.appendDouble(value));
-                assertEquals(failure.getMessage(), actual.getMessage());
-                assertEquals(expected.toString(), out.toString());
+                out.appendDouble(value);
+                assertEquals("prefixnull", out.toString(), () -> "value " + value);
                 out.close();
             }
+        }
+        var out = new io.hyperfoil.tools.jjq.value.BytOutput(32);
+        for (double value : new double[]{Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY}) {
+            out.writeDouble(value);
+            assertArrayEquals("null".getBytes(java.nio.charset.StandardCharsets.US_ASCII),
+                    java.util.Arrays.copyOf(out.rawBytes(), out.size()),
+                    () -> "value " + value);
+            out.reset();
         }
     }
 

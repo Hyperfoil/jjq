@@ -520,6 +520,10 @@ public final class JqNumber implements JqValue {
 
     /** Append a double to StringBuilder, matching jq's plain notation for common values. */
     public static void appendDouble(StringBuilder sb, double d) {
+        if (!Double.isFinite(d)) {
+            sb.append("null");
+            return;
+        }
         if (Double.doubleToRawLongBits(d) == Long.MIN_VALUE) {
             sb.append("-0");
             return;

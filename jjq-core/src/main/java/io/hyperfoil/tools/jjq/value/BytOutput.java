@@ -113,8 +113,14 @@ public final class BytOutput {
     /**
      * Write a double in jq's plain notation for common values.
      * Integral values serialize without a decimal point (3.0 becomes "3").
+     * Non-finite values (NaN, ±Infinity) render as the JSON literal
+     * {@code null}, matching {@link JqNumber} tree serialization.
      */
     public void writeDouble(double d) {
+        if (!Double.isFinite(d)) {
+            writeNull();
+            return;
+        }
         if (Double.doubleToRawLongBits(d) == Long.MIN_VALUE) {
             writeAsciiString("-0");
             return;

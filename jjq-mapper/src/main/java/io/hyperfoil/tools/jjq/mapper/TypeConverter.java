@@ -1566,6 +1566,18 @@ public final class TypeConverter {
     }
 
     /**
+     * True when {@link #toJqValue(Object, JqMapper)} routes this class through
+     * the mapper's mapping dispatch (records, {@code @JqMapped} types, and
+     * pojo-like non-JDK classes). Scalars, enums, collections, maps, arrays
+     * and JDK classes render via the tree conversion instead — calling
+     * {@code getMapping} on them would fail private-lookup creation.
+     */
+    static boolean routesThroughMapping(Class<?> cls) {
+        if (cls.isRecord() || cls.isAnnotationPresent(JqMapped.class)) return true;
+        return isPojoLike(cls) && !isJdkClass(cls);
+    }
+
+    /**
      * True for JDK platform classes, which keep lenient conversion instead of
      * structural binding (their internals are not meaningful bean properties).
      */

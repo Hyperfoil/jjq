@@ -1063,6 +1063,11 @@ public final class JqMapper {
             // Arrays have no mapping (no no-arg constructor): convert directly.
             return TypeConverter.toJqValue(value, this);
         }
+        // Scalars, collections and JDK values have no mappable structure
+        // either: getMapping would fail private-lookup creation for them.
+        if (!TypeConverter.routesThroughMapping(value.getClass())) {
+            return TypeConverter.toJqValue(value, this);
+        }
         Mapping<Object> mapping = (Mapping<Object>) getMapping(value.getClass());
         return mapping.toJqValue(value, this);
     }
@@ -1211,9 +1216,15 @@ public final class JqMapper {
                 }
                 if (cls != elementClass) {
                     elementClass = cls;
-                    mapping = (Mapping<Object>) getMapping(cls);
+                    // Scalars, enums, JDK values have no mapping: tree render.
+                    mapping = TypeConverter.routesThroughMapping(cls)
+                            ? (Mapping<Object>) getMapping(cls) : null;
                 }
-                mapping.appendJsonBytes(element, out, this);
+                if (mapping != null) {
+                    mapping.appendJsonBytes(element, out, this);
+                } else {
+                    TypeConverter.toJqValue(element, this).appendToBytes(out);
+                }
             }
         } else {
             boolean first = true;
@@ -1241,9 +1252,14 @@ public final class JqMapper {
                 }
                 if (cls != elementClass) {
                     elementClass = cls;
-                    mapping = (Mapping<Object>) getMapping(cls);
+                    mapping = TypeConverter.routesThroughMapping(cls)
+                            ? (Mapping<Object>) getMapping(cls) : null;
                 }
-                mapping.appendJsonBytes(element, out, this);
+                if (mapping != null) {
+                    mapping.appendJsonBytes(element, out, this);
+                } else {
+                    TypeConverter.toJqValue(element, this).appendToBytes(out);
+                }
             }
         }
         out.writeByte(']');
@@ -1307,9 +1323,14 @@ public final class JqMapper {
             }
             if (cls != valueClass) {
                 valueClass = cls;
-                mapping = (Mapping<Object>) getMapping(cls);
+                mapping = TypeConverter.routesThroughMapping(cls)
+                        ? (Mapping<Object>) getMapping(cls) : null;
             }
-            mapping.appendJsonBytes(value, out, this);
+            if (mapping != null) {
+                mapping.appendJsonBytes(value, out, this);
+            } else {
+                TypeConverter.toJqValue(value, this).appendToBytes(out);
+            }
         }
         out.writeByte('}');
     }
@@ -1369,9 +1390,14 @@ public final class JqMapper {
             }
             if (cls != elementClass) {
                 elementClass = cls;
-                mapping = (Mapping<Object>) getMapping(cls);
+                mapping = TypeConverter.routesThroughMapping(cls)
+                        ? (Mapping<Object>) getMapping(cls) : null;
             }
-            mapping.appendJsonBytes(element, out, this);
+            if (mapping != null) {
+                mapping.appendJsonBytes(element, out, this);
+            } else {
+                TypeConverter.toJqValue(element, this).appendToBytes(out);
+            }
         }
         out.writeByte(']');
     }
@@ -1449,9 +1475,9 @@ public final class JqMapper {
      * Append the JSON serialization of a Java object directly to a StringBuilder,
      * bypassing intermediate JqValue tree construction when possible.
      *
-     * <p>Generated mappings write field values directly to the StringBuilder.
-     * Reflection-based mappings fall back to building a JqValue tree and calling
-     * {@code appendTo}.</p>
+     * <p>Generated and reflection-based mappings write field values directly
+     * to the StringBuilder; only mappings that cannot (identity, any-getter,
+     * polymorphic shapes) build a JqValue tree.</p>
      *
      * @param value the object to serialize (may be null)
      * @param sb    the target StringBuilder
@@ -1473,10 +1499,14 @@ public final class JqMapper {
     @SuppressWarnings("unchecked")
     private void appendJsonInner(Object value, StringBuilder sb) {
         if (value == null) { sb.append("null"); return; }
-        // Arrays have no mapping (no no-arg constructor): render through the
-        // tree like any other unmapped container.
-        if (value.getClass().isArray()) { toJqValue(value).appendTo(sb); return; }
-        Mapping<Object> mapping = (Mapping<Object>) getMapping(value.getClass());
+        Class<?> cls = value.getClass();
+        // Arrays, scalars, enums and collections have no mappable structure:
+        // render through the tree like any other unmapped value.
+        if (cls.isArray() || !TypeConverter.routesThroughMapping(cls)) {
+            TypeConverter.toJqValue(value, this).appendTo(sb);
+            return;
+        }
+        Mapping<Object> mapping = (Mapping<Object>) getMapping(cls);
         mapping.appendJson(value, sb, this);
     }
 
@@ -1508,10 +1538,14 @@ public final class JqMapper {
     @SuppressWarnings("unchecked")
     private void appendJsonBytesInner(Object value, BytOutput out) {
         if (value == null) { out.writeNull(); return; }
-        // Arrays have no mapping (no no-arg constructor): render through the
-        // tree like any other unmapped container.
-        if (value.getClass().isArray()) { toJqValue(value).appendToBytes(out); return; }
-        Mapping<Object> mapping = (Mapping<Object>) getMapping(value.getClass());
+        Class<?> cls = value.getClass();
+        // Arrays, scalars, enums and collections have no mappable structure:
+        // render through the tree like any other unmapped value.
+        if (cls.isArray() || !TypeConverter.routesThroughMapping(cls)) {
+            TypeConverter.toJqValue(value, this).appendToBytes(out);
+            return;
+        }
+        Mapping<Object> mapping = (Mapping<Object>) getMapping(cls);
         mapping.appendJsonBytes(value, out, this);
     }
 

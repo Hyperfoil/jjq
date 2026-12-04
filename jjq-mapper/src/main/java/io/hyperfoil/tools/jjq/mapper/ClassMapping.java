@@ -77,6 +77,27 @@ final class ClassMapping<T> implements Mapping<T> {
     // The bound id field for pre-registration (null when the id property
     // is not a bound field — tree-based fallback then applies).
     private final FieldMapping idField;
+    // Direct serialization (issue #228): stream fields straight to the
+    // output without building the intermediate JqObject tree. Eligibility
+    // is computed once at construction — types with @JqId, @JqAnyGetter or
+    // polymorphic membership keep the tree path (their wire shape depends
+    // on identity scope / catch-all entries / discriminator injection the
+    // direct loop cannot express cheaply).
+    private final boolean directSerializeEligible;
+    /** Serialized (non-ignored, non-skipSerialize) fields in emission order. */
+    private final FieldMapping[] serFields;
+    /** Pre-encoded {@code "key":} byte constants per serialized field, null when ineligible. */
+    private final byte[][] keyBytes;
+    /** Pre-encoded {@code "key":} char constants per serialized field, null when ineligible. */
+    private final String[] keyChars;
+    /**
+     * Pre-encoded fused {@code '{"k0":'} byte constants per field when every
+     * serialized field is {@code Include.ALWAYS} (one buffer write per field,
+     * no separator branch); null otherwise.
+     */
+    private final byte[][] keyBytesFused;
+    /** Char twin of {@link #keyBytesFused}. */
+    private final String[] keyCharsFused;
 
     /**
      * Cached any-setter/any-getter handles plus the known-field names used to
@@ -108,15 +129,44 @@ final class ClassMapping<T> implements Mapping<T> {
         this.idInfo = idInfo;
         this.directSerializeEligible = computeDirectSerializeEligible();
         if (directSerializeEligible) {
-            this.keyBytes = new byte[fields.length][];
-            this.keyChars = new String[fields.length];
-            for (int i = 0; i < fields.length; i++) {
-                this.keyBytes[i] = GeneratedMapping.jsonKeyBytes(fields[i].jsonName());
-                this.keyChars[i] = GeneratedMapping.jsonKey(fields[i].jsonName());
+            java.util.List<FieldMapping> ser = new ArrayList<>(fields.length);
+            boolean allAlways = true;
+            for (FieldMapping field : fields) {
+                if (field.isIgnored() || field.skipSerialize()) continue;
+                ser.add(field);
+                if (field.inclusion() != JqInclude.Include.ALWAYS) allAlways = false;
+            }
+            this.serFields = ser.toArray(new FieldMapping[0]);
+            int n = serFields.length;
+            this.keyBytes = new byte[n][];
+            this.keyChars = new String[n];
+            for (int i = 0; i < n; i++) {
+                this.keyBytes[i] = GeneratedMapping.jsonKeyBytes(serFields[i].jsonName());
+                this.keyChars[i] = GeneratedMapping.jsonKey(serFields[i].jsonName());
+            }
+            if (allAlways && n > 0) {
+                this.keyBytesFused = new byte[n][];
+                this.keyCharsFused = new String[n];
+                this.keyBytesFused[0] = GeneratedMapping.jsonKeyPrefixedBytes(
+                        serFields[0].jsonName(), '{');
+                this.keyCharsFused[0] = GeneratedMapping.jsonKeyPrefixed(
+                        serFields[0].jsonName(), '{');
+                for (int i = 1; i < n; i++) {
+                    this.keyBytesFused[i] = GeneratedMapping.jsonKeyPrefixedBytes(
+                            serFields[i].jsonName(), ',');
+                    this.keyCharsFused[i] = GeneratedMapping.jsonKeyPrefixed(
+                            serFields[i].jsonName(), ',');
+                }
+            } else {
+                this.keyBytesFused = null;
+                this.keyCharsFused = null;
             }
         } else {
+            this.serFields = fields;
             this.keyBytes = null;
             this.keyChars = null;
+            this.keyBytesFused = null;
+            this.keyCharsFused = null;
         }
         Set<String> known = new HashSet<>();
         for (FieldMapping field : deserFields) {
@@ -1331,22 +1381,8 @@ final class ClassMapping<T> implements Mapping<T> {
     }
 
     // ------------------------------------------------------------------
-    // Direct serialization (issue #228): stream fields straight to the
-    // output without building the intermediate JqObject tree. Eligibility
-    // is computed once at construction — types with @JqId, @JqAnyGetter or
-    // polymorphic membership keep the tree path (their wire shape depends
-    // on identity scope / catch-all entries / discriminator injection the
-    // direct loop cannot express cheaply).
+    // Direct serialization (issue #228): see the field declarations above.
     // ------------------------------------------------------------------
-
-    /** True when the direct serialization loops below may serve this type. */
-    private final boolean directSerializeEligible;
-
-    /** Pre-encoded {@code "key":} byte constants per serialized field, null when ineligible. */
-    private final byte[][] keyBytes;
-
-    /** Pre-encoded {@code "key":} char constants per serialized field, null when ineligible. */
-    private final String[] keyChars;
 
     private boolean computeDirectSerializeEligible() {
         // Identity and polymorphism need scope/discriminator machinery; any-getter
@@ -1386,10 +1422,30 @@ final class ClassMapping<T> implements Mapping<T> {
                 if (value == null) out.writeNull();
                 else JqValues.appendJsonString(out, value.toString());
             }
-            // Number semantics (scale, scientific notation, deferred digits)
-            // and Optional unwrapping follow the tree path's exact dispatch.
-            case BIG_DECIMAL, BIG_INTEGER, OPTIONAL ->
-                field.toJqValue(value, mapper).appendToBytes(out);
+            // Nested records stream through the mapper's mapping dispatch
+            // (recursing into the nested type's own direct loop); collections
+            // stream element-wise; Optional unwraps; BigDecimal/BigInteger keep
+            // the tree path's exact number semantics.
+            case RECORD ->
+                mapper.appendJsonBytes(value, out);
+            case LIST, SET -> {
+                if (value == null) out.writeNull();
+                else mapper.appendJsonArrayBytes((java.util.Collection<?>) value, out);
+            }
+            case MAP -> {
+                if (value == null) out.writeNull();
+                else mapper.appendJsonMapBytes((java.util.Map<?, ?>) value, out);
+            }
+            case OPTIONAL -> {
+                if (value == null) out.writeNull();
+                else {
+                    var opt = (java.util.Optional<?>) value;
+                    if (opt.isPresent()) mapper.appendJsonBytes(opt.get(), out);
+                    else out.writeNull();
+                }
+            }
+            case ARRAY, BIG_DECIMAL, BIG_INTEGER ->
+                TypeConverter.toJqValue(value, mapper).appendToBytes(out);
             default -> field.toJqValue(value, mapper).appendToBytes(out);
         }
     }
@@ -1422,8 +1478,13 @@ final class ClassMapping<T> implements Mapping<T> {
                 if (value == null) sb.append("null");
                 else JqValues.appendJsonString(sb, value.toString());
             }
-            case BIG_DECIMAL, BIG_INTEGER, OPTIONAL ->
-                field.toJqValue(value, mapper).appendTo(sb);
+            // The String route has no mapper-level collection streaming:
+            // nested records recurse through the mapping dispatch, everything
+            // else renders via the tree path's exact per-kind conversion.
+            case RECORD ->
+                mapper.appendJson(value, sb);
+            case LIST, SET, MAP, ARRAY, OPTIONAL, BIG_DECIMAL, BIG_INTEGER ->
+                TypeConverter.toJqValue(value, mapper).appendTo(sb);
             default -> field.toJqValue(value, mapper).appendTo(sb);
         }
     }
@@ -1434,11 +1495,21 @@ final class ClassMapping<T> implements Mapping<T> {
             toJqValue(instance, mapper).appendToBytes(out);
             return;
         }
+        if (keyBytesFused != null) {
+            // All fields ALWAYS-included: one fused constant per field.
+            FieldMapping[] fs = serFields;
+            int n = fs.length;
+            for (int i = 0; i < n; i++) {
+                out.writeBytes(keyBytesFused[i]);
+                appendFieldJsonBytes(out, mapper, fs[i], fs[i].readValue(instance));
+            }
+            out.writeByte('}');
+            return;
+        }
         out.writeByte('{');
         boolean sep = false;
-        for (int i = 0; i < fields.length; i++) {
-            FieldMapping field = fields[i];
-            if (field.isIgnored() || field.skipSerialize()) continue;
+        for (int i = 0; i < serFields.length; i++) {
+            FieldMapping field = serFields[i];
             Object value = field.readValue(instance);
             if (!field.shouldInclude(value)) continue;
             if (sep) out.writeByte(',');
@@ -1455,11 +1526,20 @@ final class ClassMapping<T> implements Mapping<T> {
             toJqValue(instance, mapper).appendTo(sb);
             return;
         }
+        if (keyCharsFused != null) {
+            FieldMapping[] fs = serFields;
+            int n = fs.length;
+            for (int i = 0; i < n; i++) {
+                sb.append(keyCharsFused[i]);
+                appendFieldJson(sb, mapper, fs[i], fs[i].readValue(instance));
+            }
+            sb.append('}');
+            return;
+        }
         sb.append('{');
         boolean sep = false;
-        for (int i = 0; i < fields.length; i++) {
-            FieldMapping field = fields[i];
-            if (field.isIgnored() || field.skipSerialize()) continue;
+        for (int i = 0; i < serFields.length; i++) {
+            FieldMapping field = serFields[i];
             Object value = field.readValue(instance);
             if (!field.shouldInclude(value)) continue;
             if (sep) sb.append(',');
