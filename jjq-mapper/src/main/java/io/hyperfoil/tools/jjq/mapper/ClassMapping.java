@@ -106,6 +106,18 @@ final class ClassMapping<T> implements Mapping<T> {
         this.required = required;
         this.idField = idFieldFor(idInfo, fields);
         this.idInfo = idInfo;
+        this.directSerializeEligible = computeDirectSerializeEligible();
+        if (directSerializeEligible) {
+            this.keyBytes = new byte[fields.length][];
+            this.keyChars = new String[fields.length];
+            for (int i = 0; i < fields.length; i++) {
+                this.keyBytes[i] = GeneratedMapping.jsonKeyBytes(fields[i].jsonName());
+                this.keyChars[i] = GeneratedMapping.jsonKey(fields[i].jsonName());
+            }
+        } else {
+            this.keyBytes = null;
+            this.keyChars = null;
+        }
         Set<String> known = new HashSet<>();
         for (FieldMapping field : deserFields) {
             if (field.usesProgram()) continue;
@@ -1316,6 +1328,146 @@ final class ClassMapping<T> implements Mapping<T> {
             builder.put(polySer.discriminator(), JqString.of(polySer.wireValue()));
         }
         return builder.build();
+    }
+
+    // ------------------------------------------------------------------
+    // Direct serialization (issue #228): stream fields straight to the
+    // output without building the intermediate JqObject tree. Eligibility
+    // is computed once at construction — types with @JqId, @JqAnyGetter or
+    // polymorphic membership keep the tree path (their wire shape depends
+    // on identity scope / catch-all entries / discriminator injection the
+    // direct loop cannot express cheaply).
+    // ------------------------------------------------------------------
+
+    /** True when the direct serialization loops below may serve this type. */
+    private final boolean directSerializeEligible;
+
+    /** Pre-encoded {@code "key":} byte constants per serialized field, null when ineligible. */
+    private final byte[][] keyBytes;
+
+    /** Pre-encoded {@code "key":} char constants per serialized field, null when ineligible. */
+    private final String[] keyChars;
+
+    private boolean computeDirectSerializeEligible() {
+        // Identity and polymorphism need scope/discriminator machinery; any-getter
+        // entries append after mapped fields and win collisions — tree path only.
+        return idInfo == null && polySer == null
+                && (anyHandlers == null || anyHandlers.getter() == null);
+    }
+
+    private void appendFieldJsonBytes(BytOutput out, JqMapper mapper, FieldMapping field, Object value) {
+        if (field.hasCustomConverter() || (field.hasFormatter() && value != null)
+                || field.isStringShaped() || field.conversionKind() == TypeConverter.Kind.ENUM) {
+            // Converter / formatter / shaped / enum wire machinery: the tree
+            // path's per-value dispatch is the single source of truth.
+            field.toJqValue(value, mapper).appendToBytes(out);
+            return;
+        }
+        switch (field.conversionKind()) {
+            case STRING -> JqValues.appendJsonString(out, (String) value);
+            case BOOLEAN -> {
+                if (value == null) out.writeNull();
+                else if ((Boolean) value) out.writeTrue();
+                else out.writeFalse();
+            }
+            case INT, LONG, SHORT, BYTE -> {
+                if (value == null) out.writeNull();
+                else if (value instanceof Integer v) out.writeLong(v);
+                else out.writeLong(((Number) value).longValue());
+            }
+            case DOUBLE, FLOAT -> {
+                if (value == null) out.writeNull();
+                else out.writeDouble(((Number) value).doubleValue());
+            }
+            case UUID, INSTANT, LOCAL_DATE, LOCAL_TIME, LOCAL_DATE_TIME,
+                 OFFSET_DATE_TIME, ZONED_DATE_TIME, DURATION, PERIOD, YEAR,
+                 YEAR_MONTH, MONTH_DAY, OFFSET_TIME, ZONE_ID, ZONE_OFFSET,
+                 URI, URL, CHAR -> {
+                if (value == null) out.writeNull();
+                else JqValues.appendJsonString(out, value.toString());
+            }
+            // Number semantics (scale, scientific notation, deferred digits)
+            // and Optional unwrapping follow the tree path's exact dispatch.
+            case BIG_DECIMAL, BIG_INTEGER, OPTIONAL ->
+                field.toJqValue(value, mapper).appendToBytes(out);
+            default -> field.toJqValue(value, mapper).appendToBytes(out);
+        }
+    }
+
+    private void appendFieldJson(StringBuilder sb, JqMapper mapper, FieldMapping field, Object value) {
+        if (field.hasCustomConverter() || (field.hasFormatter() && value != null)
+                || field.isStringShaped() || field.conversionKind() == TypeConverter.Kind.ENUM) {
+            field.toJqValue(value, mapper).appendTo(sb);
+            return;
+        }
+        switch (field.conversionKind()) {
+            case STRING -> JqValues.appendJsonString(sb, (String) value);
+            case BOOLEAN -> {
+                if (value == null) sb.append("null");
+                else sb.append((Boolean) value);
+            }
+            case INT, LONG, SHORT, BYTE -> {
+                if (value == null) sb.append("null");
+                else if (value instanceof Integer v) sb.append((int) v);
+                else sb.append(((Number) value).longValue());
+            }
+            case DOUBLE, FLOAT -> {
+                if (value == null) sb.append("null");
+                else JqValues.appendJsonDouble(sb, ((Number) value).doubleValue());
+            }
+            case UUID, INSTANT, LOCAL_DATE, LOCAL_TIME, LOCAL_DATE_TIME,
+                 OFFSET_DATE_TIME, ZONED_DATE_TIME, DURATION, PERIOD, YEAR,
+                 YEAR_MONTH, MONTH_DAY, OFFSET_TIME, ZONE_ID, ZONE_OFFSET,
+                 URI, URL, CHAR -> {
+                if (value == null) sb.append("null");
+                else JqValues.appendJsonString(sb, value.toString());
+            }
+            case BIG_DECIMAL, BIG_INTEGER, OPTIONAL ->
+                field.toJqValue(value, mapper).appendTo(sb);
+            default -> field.toJqValue(value, mapper).appendTo(sb);
+        }
+    }
+
+    @Override
+    public void appendJsonBytes(T instance, BytOutput out, JqMapper mapper) {
+        if (!directSerializeEligible) {
+            toJqValue(instance, mapper).appendToBytes(out);
+            return;
+        }
+        out.writeByte('{');
+        boolean sep = false;
+        for (int i = 0; i < fields.length; i++) {
+            FieldMapping field = fields[i];
+            if (field.isIgnored() || field.skipSerialize()) continue;
+            Object value = field.readValue(instance);
+            if (!field.shouldInclude(value)) continue;
+            if (sep) out.writeByte(',');
+            sep = true;
+            out.writeBytes(keyBytes[i]);
+            appendFieldJsonBytes(out, mapper, field, value);
+        }
+        out.writeByte('}');
+    }
+
+    @Override
+    public void appendJson(T instance, StringBuilder sb, JqMapper mapper) {
+        if (!directSerializeEligible) {
+            toJqValue(instance, mapper).appendTo(sb);
+            return;
+        }
+        sb.append('{');
+        boolean sep = false;
+        for (int i = 0; i < fields.length; i++) {
+            FieldMapping field = fields[i];
+            if (field.isIgnored() || field.skipSerialize()) continue;
+            Object value = field.readValue(instance);
+            if (!field.shouldInclude(value)) continue;
+            if (sep) sb.append(',');
+            sep = true;
+            sb.append(keyChars[i]);
+            appendFieldJson(sb, mapper, field, value);
+        }
+        sb.append('}');
     }
 
     /**
