@@ -235,4 +235,96 @@ class ParserFastPathTest {
         assertEquals(20, last.size());
         assertEquals(520L, last.getField("k".repeat(20)).longValue());
     }
+
+    @Test
+    void multiShapePromotionPromotesAllRotatingSchemas() {
+        // 5 distinct nested schemas repeating 5 times each: all 5 must promote
+        // into shapeCache (regression guard for one-shot schemaRepeatHits bug, #231).
+        StringBuilder sb = new StringBuilder("[");
+        for (int i = 0; i < 5; i++) {
+            if (i > 0) sb.append(',');
+            sb.append("{\"config\":{\"QUARKUS_VERSION\":\"3.8\",\"JAVA_VERSION\":\"27\"},")
+              .append("\"results\":{\"load\":{\"avThroughput\":").append(i).append(",\"maxRss\":200},")
+              .append("\"build\":{\"avBuildTime\":5.0}}}");
+        }
+        sb.append(']');
+        byte[] bytes = sb.toString().getBytes(StandardCharsets.UTF_8);
+        JqValues.JsonByteReader reader = new JqValues.JsonByteReader(bytes, 0, bytes.length);
+        JqValue parsed = JqValues.parseValueBytes(reader, 0);
+        assertEquals(5, parsed.size());
+        assertEquals(5, reader.promotedShapeCount(), "all 5 repeated schemas should promote");
+        assertEquals(parsed, JqValues.parseStrict(bytes));
+    }
+
+    @Test
+    void multiShapeKey0BoundariesClockEvictionAndStrictErrors() {
+        // Rotate schemas with key-0 lengths across every word boundary:
+        // len 0 (tl=3), len 1 (tl=4), len 5 (tl=8), len 6 (tl=9),
+        // len 13 (tl=16), len 18 (tl=21 > 16), plus an escaped key-0 schema.
+        String[] compactElems = {
+                "{\"\":1,\"z\":2}",
+                "{\"a\":1,\"b\":2}",
+                "{\"abcde\":1,\"b\":2}",
+                "{\"abcdef\":1,\"b\":2}",
+                "{\"k13_123456789\":1,\"b\":2}",
+                "{\"long_key_123456789\":1,\"b\":2}",
+                "{\"esc\\\"k\":1,\"b\":2}"
+        };
+        String[] spacedElems = {
+                "{\"\" : 1, \"z\" : 2}",
+                "{\"a\" : 1, \"b\" : 2}",
+                "{\"abcde\" : 1, \"b\" : 2}",
+                "{\"abcdef\" : 1, \"b\" : 2}",
+                "{\"k13_123456789\" : 1, \"b\" : 2}",
+                "{\"long_key_123456789\" : 1, \"b\" : 2}",
+                "{\"esc\\\"k\" : 1, \"b\" : 2}"
+        };
+        // Interleave with >16 one-off schemas to exercise clock eviction protecting hot shapes
+        StringBuilder compact = new StringBuilder("[");
+        StringBuilder spaced = new StringBuilder("[");
+        int count = 0;
+        for (int round = 0; round < 5; round++) {
+            for (int s = 0; s < compactElems.length; s++) {
+                if (count++ > 0) { compact.append(','); spaced.append(','); }
+                compact.append(compactElems[s]);
+                spaced.append(spacedElems[s]);
+            }
+            for (int u = 0; u < 5; u++) {
+                String unique = "{\"uniq_" + round + "_" + u + "\":" + u + "}";
+                compact.append(',').append(unique);
+                spaced.append(',').append(unique);
+                count++;
+            }
+        }
+        // End with a tiny object right at EOF (< 8 bytes remaining at key 0 -> matchShapeAtKey0Short)
+        compact.append(",{\"a\":1}]");
+        spaced.append(",{\"a\":1}]");
+
+        byte[] cb = compact.toString().getBytes(StandardCharsets.UTF_8);
+        byte[] sb = spaced.toString().getBytes(StandardCharsets.UTF_8);
+        JqValue cLen = JqValues.parse(cb);
+        JqValue cStr = JqValues.parseStrict(cb);
+        JqValue sLen = JqValues.parse(sb);
+        JqValue sStr = JqValues.parseStrict(sb);
+        assertEquals(cLen, cStr);
+        assertEquals(cLen, sLen);
+        assertEquals(cLen, sStr);
+        assertEquals(count + 1, cStr.size());
+
+        // Strict missing colon after promoted 6-byte key 0 (tl=9) must still fail
+        String badColon = "["
+                + "{\"a\":1},{\"a\":2},{\"a\":3},"
+                + "{\"abcdef\":1},{\"abcdef\":2},{\"abcdef\":3},"
+                + "{\"a\":4},{\"abcdef\"x:5}]";
+        assertThrows(IllegalArgumentException.class,
+                () -> JqValues.parseStrict(badColon.getBytes(StandardCharsets.UTF_8)));
+
+        // Strict duplicate key on a secondary promoted shape must still fail
+        String badDup = "["
+                + "{\"a\":1,\"b\":2},{\"a\":1,\"b\":2},{\"a\":1,\"b\":2},"
+                + "{\"abcdef\":1,\"y\":2},{\"abcdef\":1,\"y\":2},{\"abcdef\":1,\"y\":2},"
+                + "{\"a\":1,\"b\":2},{\"abcdef\":1,\"y\":2,\"abcdef\":3}]";
+        assertThrows(IllegalArgumentException.class,
+                () -> JqValues.parseStrict(badDup.getBytes(StandardCharsets.UTF_8)));
+    }
 }

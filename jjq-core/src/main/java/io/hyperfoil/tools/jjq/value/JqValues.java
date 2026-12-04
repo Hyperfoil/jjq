@@ -2912,7 +2912,7 @@ public final class JqValues {
         // Second-level schema cache, checked when previousKeys misses. Objects complete in
         // post-order, so for nested schemas the previous completed object is never the same
         // schema and a one-entry cache never hits.
-        private static final int SCHEMA_CACHE_SIZE = 8;
+        private static final int SCHEMA_CACHE_SIZE = 16;
         private static final int MAX_SPECULATIVE_KEYS = 256;
         // Speculative key-shape cache: promoted lazily once a schema repeats at
         // least twice (3+ matching objects), so single objects and tiny 2-3 item
@@ -2920,7 +2920,6 @@ public final class JqValues {
         // key bytes directly with zero String[] allocation, zero key interning,
         // and zero duplicate-key scans.
         KeyShape previousShape;
-        private byte schemaRepeatHits;
         // Cached thread-local L1 intern table: fetched once per reader instead
         // of ThreadLocal.get() on every key (cuts ~8% on wide unique-key objects).
         private InternSlot[] l1Cache;
@@ -2932,9 +2931,14 @@ public final class JqValues {
         private static final class ReaderAux {
             String[][] schemaCache;
             KeyShape[] shapeCache;
+            byte[] schemaHits;
             Object[][] scratch;
             long[][] dupTables;
             int schemaCacheNext;
+            int schemaBound;
+            int shapeBound;
+            int shapeHotMask;
+            int prevSlot;
         }
 
         private ReaderAux aux() {
@@ -2983,6 +2987,7 @@ public final class JqValues {
                 long[] m0 = new long[n];
                 long[] w1 = new long[n];
                 int[] tl = new int[n];
+                byte[] framed = new byte[16];
                 for (int i = 0; i < n; i++) {
                     String k = keys[i];
                     boolean plain = true;
@@ -3001,15 +3006,22 @@ public final class JqValues {
                     raw[i] = rb;
                     int total = rb.length + 3; // '"' + rb + '"' + ':'
                     tl[i] = total;
-                    byte[] framed = new byte[Math.max(8, total)];
-                    framed[0] = '"';
-                    System.arraycopy(rb, 0, framed, 1, rb.length);
-                    framed[rb.length + 1] = '"';
-                    framed[rb.length + 2] = ':';
-                    w0[i] = SwarUtil.loadLong(framed, 0);
-                    m0[i] = total < 8 ? (-1L >>> (64 - (total << 3))) : -1L;
-                    if (total > 8 && total <= 16) {
-                        w1[i] = SwarUtil.loadLong(framed, total - 8);
+                    if (total <= 16) {
+                        framed[0] = '"';
+                        System.arraycopy(rb, 0, framed, 1, rb.length);
+                        framed[rb.length + 1] = '"';
+                        framed[rb.length + 2] = ':';
+                        long m = total < 8 ? (-1L >>> (64 - (total << 3))) : -1L;
+                        m0[i] = m;
+                        w0[i] = SwarUtil.loadLong(framed, 0) & m;
+                        if (total > 8) {
+                            w1[i] = SwarUtil.loadLong(framed, total - 8);
+                        }
+                    } else {
+                        framed[0] = '"';
+                        System.arraycopy(rb, 0, framed, 1, 7);
+                        m0[i] = -1L;
+                        w0[i] = SwarUtil.loadLong(framed, 0);
                     }
                 }
                 return new KeyShape(keys, raw, w0, m0, w1, tl);
@@ -3145,7 +3157,8 @@ public final class JqValues {
             String[][] cache = a != null ? a.schemaCache : null;
             if (cache == null) return null;
             int idx = a.schemaCacheNext;
-            for (int i = 0; i < SCHEMA_CACHE_SIZE; i++) {
+            int bound = a.schemaBound;
+            for (int i = 0; i < bound; i++) {
                 idx = (idx - 1) & (SCHEMA_CACHE_SIZE - 1);
                 String[] c = cache[idx];
                 if (c != null && c.length > 2 && c[0] == k0 && c[1] == k1) {
@@ -3161,73 +3174,147 @@ public final class JqValues {
                 int i = 0;
                 while (i < count && prev[i] == keys[i]) i++;
                 if (i == count) {
-                    if (schemaRepeatHits < 3 && ++schemaRepeatHits >= 3) promoteShape(prev);
+                    ReaderAux a = aux;
+                    if (a != null && a.schemaCache != null && a.schemaCache[a.prevSlot] == prev) {
+                        onSchemaSlotHit(a, a.prevSlot, prev);
+                    }
                     return prev;
                 }
             }
             ReaderAux a = aux;
             String[][] cache = a != null ? a.schemaCache : null;
             if (cache == null) return null;
-            for (int idx = 0; idx < cache.length; idx++) {
+            int bound = a.schemaBound;
+            for (int idx = 0; idx < bound; idx++) {
                 String[] c = cache[idx];
                 if (c == null || c.length != count) continue;
                 int i = 0;
                 while (i < count && c[i] == keys[i]) i++;
                 if (i == count) {
                     previousKeys = c;
-                    if (schemaRepeatHits < 3 && ++schemaRepeatHits >= 3) promoteShapeAt(idx, c);
+                    a.prevSlot = idx;
+                    onSchemaSlotHit(a, idx, c);
                     return c;
                 }
             }
             return null;
         }
 
-        private void promoteShape(String[] keys) {
+        private void onSchemaSlotHit(ReaderAux a, int idx, String[] keys) {
             if (keys.length == 0 || keys.length > MAX_SPECULATIVE_KEYS) return;
-            KeyShape ps = previousShape;
-            if (ps != null && ps.keys == keys) return;
-            ReaderAux a = aux;
-            String[][] cache = a != null ? a.schemaCache : null;
-            if (cache != null) {
-                for (int i = 0; i < cache.length; i++) {
-                    if (cache[i] == keys) {
-                        promoteShapeAt(i, keys);
-                        return;
-                    }
+            KeyShape[] sc = a.shapeCache;
+            if (sc != null) {
+                KeyShape existing = sc[idx];
+                if (existing != null && existing.keys == keys) {
+                    a.shapeHotMask |= (1 << idx);
+                    previousShape = existing;
+                    return;
                 }
             }
-            previousShape = KeyShape.of(keys);
+            byte[] hits = a.schemaHits;
+            if (hits == null) {
+                hits = new byte[SCHEMA_CACHE_SIZE];
+                a.schemaHits = hits;
+            }
+            if (++hits[idx] >= 2) {
+                if (sc == null) {
+                    sc = new KeyShape[SCHEMA_CACHE_SIZE];
+                    a.shapeCache = sc;
+                }
+                KeyShape shape = KeyShape.of(keys);
+                sc[idx] = shape;
+                if (idx >= a.shapeBound) a.shapeBound = idx + 1;
+                a.shapeHotMask |= (1 << idx);
+                previousShape = shape;
+            }
         }
 
-        private void promoteShapeAt(int idx, String[] keys) {
-            if (keys.length == 0 || keys.length > MAX_SPECULATIVE_KEYS) return;
-            ReaderAux a = aux();
-            KeyShape[] sc = a.shapeCache;
-            if (sc == null) {
-                sc = new KeyShape[SCHEMA_CACHE_SIZE];
-                a.shapeCache = sc;
+        /**
+         * Match key 0 of {@code shape} against {@code d[p..e)} using pre-loaded
+         * {@code lead = loadLong(d, p)} (caller guarantees {@code p + 8 <= e} and
+         * {@code d[p] == '"'}). Returns the next position ({@code p + tl} when ':'
+         * was consumed inline, {@code p + tl - 1} when only the quoted key matched),
+         * or {@code -1} on miss.
+         */
+        private static int matchKey0(KeyShape shape, byte[] d, int p, int e, long lead) {
+            int tl = shape.totalLens[0];
+            if (tl <= 0) return -1;
+            if (tl <= 8) {
+                long m = shape.mask0[0];
+                long w = shape.word0[0];
+                if ((lead & m) == w) return p + tl;
+                // Rare: whitespace between closing '"' and ':'
+                long mk = m >>> 8;
+                return (lead & mk) == (w & mk) ? p + tl - 1 : -1;
             }
-            KeyShape shape = sc[idx];
-            if (shape == null || shape.keys != keys) {
-                shape = KeyShape.of(keys);
-                sc[idx] = shape;
+            if (lead != shape.word0[0]) return -1;
+            if (tl <= 16 && p + tl <= e && SwarUtil.loadLong(d, p + tl - 8) == shape.word1[0]) {
+                return p + tl;
             }
-            previousShape = shape;
+            byte[] exp = shape.rawBytes[0];
+            int k0 = p + 1;
+            int cl = k0 + exp.length;
+            if (cl < e && d[cl] == '"'
+                    && java.util.Arrays.equals(d, k0, cl, exp, 0, exp.length)) {
+                return (cl + 1 < e && d[cl + 1] == ':') ? cl + 2 : cl + 1;
+            }
+            return -1;
         }
 
         /** Match key 0 against promoted shapes when previousShape missed (nested/rotating schemas). */
-        KeyShape matchShapeAtKey0(byte[] d, int start, int end, KeyShape skip) {
+        KeyShape matchShapeAtKey0(byte[] d, int p, int e, KeyShape predicted) {
+            if (p + 8 <= e) {
+                long lead = SwarUtil.loadLong(d, p);
+                int next = matchKey0(predicted, d, p, e, lead);
+                if (next >= 0) {
+                    pos = next;
+                    return predicted;
+                }
+                ReaderAux a = aux;
+                KeyShape[] sc = a != null ? a.shapeCache : null;
+                if (sc == null) return null;
+                int bound = a.shapeBound;
+                for (int i = 0; i < bound; i++) {
+                    KeyShape shape = sc[i];
+                    if (shape == null || shape == predicted) continue;
+                    next = matchKey0(shape, d, p, e, lead);
+                    if (next >= 0) {
+                        a.shapeHotMask |= (1 << i);
+                        pos = next;
+                        return shape;
+                    }
+                }
+                return null;
+            }
+            return matchShapeAtKey0Short(d, p, e, predicted);
+        }
+
+        /** Tail fallback when fewer than 8 bytes remain at key 0 (cannot load a full long). */
+        KeyShape matchShapeAtKey0Short(byte[] d, int p, int e, KeyShape predicted) {
+            int k0 = p + 1;
+            byte[] exp0 = predicted.rawBytes[0];
+            if (exp0 != null) {
+                int cl = k0 + exp0.length;
+                if (cl < e && d[cl] == '"'
+                        && java.util.Arrays.equals(d, k0, cl, exp0, 0, exp0.length)) {
+                    pos = cl + 1;
+                    return predicted;
+                }
+            }
             ReaderAux a = aux;
             KeyShape[] sc = a != null ? a.shapeCache : null;
             if (sc == null) return null;
-            for (int i = 0; i < sc.length; i++) {
+            int bound = a.shapeBound;
+            for (int i = 0; i < bound; i++) {
                 KeyShape shape = sc[i];
-                if (shape == null || shape == skip) continue;
+                if (shape == null || shape == predicted) continue;
                 byte[] exp = shape.rawBytes[0];
                 if (exp == null) continue;
-                int close = start + exp.length;
-                if (close < end && d[close] == '"'
-                        && java.util.Arrays.equals(d, start, close, exp, 0, exp.length)) {
+                int cl = k0 + exp.length;
+                if (cl < e && d[cl] == '"'
+                        && java.util.Arrays.equals(d, k0, cl, exp, 0, exp.length)) {
+                    a.shapeHotMask |= (1 << i);
+                    pos = cl + 1;
                     return shape;
                 }
             }
@@ -3243,9 +3330,38 @@ public final class JqValues {
                 a.schemaCache = cache;
             }
             int slot = a.schemaCacheNext;
+            KeyShape[] sc = a.shapeCache;
+            if (sc != null) {
+                int hot = a.shapeHotMask;
+                KeyShape ps = previousShape;
+                for (int i = 0; i < SCHEMA_CACHE_SIZE; i++) {
+                    KeyShape s = sc[slot];
+                    if (s == null || (s != ps && (hot & (1 << slot)) == 0)) {
+                        break;
+                    }
+                    hot &= ~(1 << slot);
+                    slot = (slot + 1) & (SCHEMA_CACHE_SIZE - 1);
+                }
+                a.shapeHotMask = hot;
+                sc[slot] = null;
+            }
             cache[slot] = exactKeys;
-            if (a.shapeCache != null) a.shapeCache[slot] = null;
+            if (slot >= a.schemaBound) a.schemaBound = slot + 1;
+            if (a.schemaHits != null) a.schemaHits[slot] = 0;
+            a.prevSlot = slot;
             a.schemaCacheNext = (slot + 1) & (SCHEMA_CACHE_SIZE - 1);
+        }
+
+        /** Visible for tests: number of currently promoted KeyShapes in shapeCache. */
+        int promotedShapeCount() {
+            ReaderAux a = aux;
+            KeyShape[] sc = a != null ? a.shapeCache : null;
+            if (sc == null) return 0;
+            int n = 0;
+            for (int i = 0; i < a.shapeBound; i++) {
+                if (sc[i] != null) n++;
+            }
+            return n;
         }
 
         int peek() { return data[pos] & 0xFF; }
@@ -3850,16 +3966,9 @@ public final class JqValues {
             r.pos = p + tl0;
             colonConsumed = true;
         } else {
-            int k0Start = p + 1;
-            byte[] exp0 = predicted.rawBytes[0];
-            if (exp0 != null && k0Start + exp0.length < e && d[k0Start + exp0.length] == '"'
-                    && java.util.Arrays.equals(d, k0Start, k0Start + exp0.length, exp0, 0, exp0.length)) {
-                r.pos = k0Start + exp0.length + 1;
-            } else {
-                predicted = r.matchShapeAtKey0(d, k0Start, e, predicted);
-                if (predicted == null) return null;
-                r.pos = k0Start + predicted.rawBytes[0].length + 1;
-            }
+            predicted = r.matchShapeAtKey0(d, p, e, predicted);
+            if (predicted == null) return null;
+            colonConsumed = (r.pos == p + predicted.totalLens[0]);
         }
         final long[] w0 = predicted.word0;
         final long[] m0 = predicted.mask0;
