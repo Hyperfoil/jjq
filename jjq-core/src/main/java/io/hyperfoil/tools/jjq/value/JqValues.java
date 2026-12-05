@@ -1389,6 +1389,7 @@ public final class JqValues {
                     "Invalid numeric literal at EOF at line 1, column " + input.length()
                             + " (while parsing '" + input + "')");
         }
+        setSourceLength(result, length);
         return result;
     }
 

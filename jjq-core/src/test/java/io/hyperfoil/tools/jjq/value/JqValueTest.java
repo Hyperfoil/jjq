@@ -4044,6 +4044,51 @@ class JqValueTest {
         assertTrue(value.estimatedSizeInBytes() > 5000, "Should be > 5KB");
     }
 
+    @Test
+    void testEstimatedSizeBytesParseStrictMatchesParse() {
+        // Object root (byte[], offset/length, String, CompiledKeys)
+        String objJson = "{\"name\":\"Alice\",\"age\":30,\"nested\":{\"k\":1}}";
+        byte[] objBytes = objJson.getBytes(StandardCharsets.UTF_8);
+        JqValue strictObj = JqValues.parseStrict(objBytes);
+        assertEquals(JqValues.parse(objBytes).estimatedSizeInBytes(), strictObj.estimatedSizeInBytes());
+        assertEquals(objBytes.length, strictObj.estimatedSizeInBytes());
+        assertEquals(1, ((JqObject) strictObj).get("nested").estimatedSizeInBytes(),
+                "Nested objects should stay 1 under parseStrict");
+
+        assertEquals(objBytes.length, JqValues.parseStrict(objJson).estimatedSizeInBytes());
+
+        byte[] padded = ("xx" + objJson + "yy").getBytes(StandardCharsets.UTF_8);
+        JqValue strictSlice = JqValues.parseStrict(padded, 2, objBytes.length, ParseOptions.defaults());
+        assertEquals(objBytes.length, strictSlice.estimatedSizeInBytes());
+
+        CompiledKeys schema = CompiledKeys.of("name", "age", "nested");
+        assertEquals(objBytes.length,
+                JqValues.parseStrict(objBytes, ParseOptions.defaults(), schema).estimatedSizeInBytes());
+
+        // Array root
+        String arrJson = "[1,2,3,4,5]";
+        byte[] arrBytes = arrJson.getBytes(StandardCharsets.UTF_8);
+        JqValue strictArr = JqValues.parseStrict(arrBytes);
+        assertInstanceOf(JqArray.class, strictArr);
+        assertEquals(JqValues.parse(arrBytes).estimatedSizeInBytes(), strictArr.estimatedSizeInBytes());
+        assertEquals(arrBytes.length, strictArr.estimatedSizeInBytes());
+
+        // Empty singletons and scalars must stay 1
+        assertEquals(1, JqValues.parseStrict("{}").estimatedSizeInBytes());
+        assertEquals(1, JqValues.parseStrict("[]").estimatedSizeInBytes());
+        assertEquals(1, JqValues.parseStrict("null").estimatedSizeInBytes());
+        assertEquals(1, JqValues.parseStrict("true").estimatedSizeInBytes());
+        assertEquals(1, JqValues.parseStrict("42").estimatedSizeInBytes());
+        assertEquals(1, JqValues.parseStrict("\"hello\"").estimatedSizeInBytes());
+        assertEquals(1, JqObject.EMPTY.estimatedSizeInBytes());
+        assertEquals(1, JqArray.EMPTY.estimatedSizeInBytes());
+
+        // Verify zero-copy serialization path sees exact size
+        JqValues.SerializedBytes serialized = JqValues.serializeToByteOutput(strictObj);
+        assertEquals(objBytes.length, serialized.data().length);
+        assertEquals(objBytes.length, serialized.length());
+    }
+
     // ========================================================================
     //  Concurrent parsing tests (issue #50)
     // ========================================================================
