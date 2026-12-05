@@ -243,12 +243,38 @@ class ApplyStrictTest {
 
     @Test
     void strictParityUnderNulRejectPolicy() {
+        ParseOptions reject = TRUST_UNIQUE.withNulPolicy(ParseOptions.NulPolicy.REJECT);
         // Gate declines; the region fallback throws the exact whole-array
         // error, for both the fast-path and eager compositions.
-        assertStrictErrorParity(".k", "{\"k\":\"v\u0000\"}",
-                TRUST_UNIQUE.withNulPolicy(ParseOptions.NulPolicy.REJECT));
+        assertStrictErrorParity(".k", "{\"k\":\"v\u0000\"}", reject);
         // Default policy: the NUL is content and the fast path still engages.
         assertStrictParity(".k", "{\"k\":\"v\u0000\"}", TRUST_UNIQUE);
+
+        // Larger (>= 64 B) docs hitting the 32-byte SWAR path in validateNoNul:
+        // clean compact, clean pretty-printed, clean UTF-8, NUL near tail, and
+        // bad UTF-8 + NUL (UTF-8 error precedence preserved via fallback).
+        String cleanCompact = "{\"a\":\"0123456789abcdef0123456789abcdef\",\"b\":\"0123456789abcdef0123456789abcdef\",\"k\":\"ok\"}";
+        assertTrue(StrictByteValidator.validate(utf8(cleanCompact), 0, utf8(cleanCompact).length, reject));
+        assertStrictParity(".k", cleanCompact, reject);
+
+        String cleanPretty = "{\n  \"a\": \"0123456789abcdef0123456789abcdef\",\n  \"b\": \"café 😀 0123456789abcdef\",\n  \"k\": \"ok\"\n}";
+        assertTrue(StrictByteValidator.validate(utf8(cleanPretty), 0, utf8(cleanPretty).length, reject));
+        assertStrictParity(".k", cleanPretty, reject);
+
+        String tailNul = "{\"a\":\"0123456789abcdef0123456789abcdef\",\"b\":\"0123456789abcdef0123456789abcdef\",\"k\":\"v\u0000\"}";
+        assertFalse(StrictByteValidator.validate(utf8(tailNul), 0, utf8(tailNul).length, reject));
+        assertStrictErrorParity(".k", tailNul, reject);
+
+        // NUL before bad UTF-8 (>64B): gate declines, fallback reports invalid UTF-8 first.
+        byte[] nulAndBadUtf8 = utf8("{\"a\":\"0123456789abcdef\u0000123456789abcdef\",\"b\":\"0123456789abcdef0123456789abcdef\",\"k\":\"X\"}");
+        nulAndBadUtf8[nulAndBadUtf8.length - 3] = (byte) 0xFF;
+        assertFalse(StrictByteValidator.validate(nulAndBadUtf8, 0, nulAndBadUtf8.length, reject));
+        JqProgram prog = JqProgram.compile(".k");
+        IllegalArgumentException eager = assertThrows(IllegalArgumentException.class,
+                () -> prog.apply(JqValues.parseStrict(nulAndBadUtf8, reject)));
+        IllegalArgumentException actual = assertThrows(IllegalArgumentException.class,
+                () -> prog.applyStrict(nulAndBadUtf8, reject));
+        assertEquals(eager.getMessage(), actual.getMessage());
     }
 
     @Test

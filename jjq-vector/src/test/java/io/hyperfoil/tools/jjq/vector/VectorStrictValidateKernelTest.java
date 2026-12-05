@@ -722,6 +722,35 @@ class VectorStrictValidateKernelTest {
         }
     }
 
+    @Test
+    void strictValidateNulRejectDecisionsMatchWithModuleEnabledAndDisabled() {
+        ParseOptions reject = TRUST_UNIQUE.withNulPolicy(ParseOptions.NulPolicy.REJECT);
+        String pad = "0123456789abcdef".repeat(6); // > 64 bytes to engage vector blocks and 32-byte SWAR
+        byte[] compactBadUtf8 = utf8("{\"a\":\"" + pad + "\",\"b\":\"X\"}");
+        compactBadUtf8[compactBadUtf8.length - 3] = (byte) 0xFF;
+        byte[][] docs = {
+                // Compact valid (vector kernel accepts)
+                utf8("{\"a\":\"" + pad + "\",\"b\":\"ok\"}"),
+                // Compact with raw NUL inside string (vector kernel accepts grammar, SWAR NUL check rejects)
+                utf8("{\"a\":\"" + pad + "\",\"b\":\"v\u0000\"}"),
+                // Pretty-printed valid (vector kernel declines, fused Utf8.validateNoNul accepts)
+                utf8("{\n  \"a\": \"" + pad + "\",\n  \"b\": \"café 😀\"\n}"),
+                // Pretty-printed with raw NUL (vector kernel declines, fused Utf8.validateNoNul rejects)
+                utf8("{\n  \"a\": \"" + pad + "\",\n  \"b\": \"v\u0000\"\n}"),
+                // Compact with invalid UTF-8
+                compactBadUtf8,
+        };
+        boolean[] expected = {true, false, true, false, false};
+        for (int i = 0; i < docs.length; i++) {
+            byte[] b = docs[i];
+            boolean enabled = JqValues.strictValidate(b, 0, b.length, reject);
+            boolean disabled = withVectorDisabled(
+                    () -> JqValues.strictValidate(b, 0, b.length, reject));
+            assertEquals(expected[i], enabled, "enabled mismatch for case " + i);
+            assertEquals(expected[i], disabled, "disabled mismatch for case " + i);
+        }
+    }
+
     // ------------------------------------------------------------------
     // Registration and toggle
     // ------------------------------------------------------------------

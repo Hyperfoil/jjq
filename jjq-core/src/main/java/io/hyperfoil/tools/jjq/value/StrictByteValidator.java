@@ -81,15 +81,7 @@ final class StrictByteValidator {
                 && (d[p + 1] & 0xFF) == 0xBB && (d[p + 2] & 0xFF) == 0xBF) {
             return false; // BOM: let the full parser apply BomPolicy
         }
-        if (options.nulPolicy() == ParseOptions.NulPolicy.REJECT) {
-            // Mirror the parser's upfront scan: any NUL in the region
-            // declines so the full parse applies the policy with its
-            // exact positioned error. Runs before the kernel, which
-            // treats NULs as grammar-legal string content.
-            for (int i = offset; i < end; i++) {
-                if (d[i] == 0) return false;
-            }
-        }
+        boolean rejectNul = options.nulPolicy() == ParseOptions.NulPolicy.REJECT;
         int maxDepth = options.maxDepth();
         // Whole-document kernel FIRST: for compact input it proves UTF-8
         // validity and grammar in ONE pass over the bytes (fast-path
@@ -101,9 +93,17 @@ final class StrictByteValidator {
         JsonStrictValidateKernel strict = STRICT_KERNEL;
         if (strict != null && strict.isEnabled()
                 && strict.validate(d, p, end, maxDepth)) {
-            return true;
+            // The kernel treats raw NULs inside strings as grammar-legal
+            // ASCII; mirror the parser's upfront check under REJECT via
+            // SWAR. Running it only after kernel acceptance avoids a wasted
+            // full-document scan whenever the kernel declines upfront.
+            return !rejectNul || SwarUtil.findZeroByte(d, offset, end) < 0;
         }
-        if (Utf8.validate(d, offset, length) >= 0) return false;
+        if (rejectNul) {
+            if (Utf8.validateNoNul(d, offset, length) != -1) return false;
+        } else {
+            if (Utf8.validate(d, offset, length) >= 0) return false;
+        }
         // Resolve the accelerated clean-string kernel ONCE per document:
         // the dynamic enabled check reads a system property, far too
         // costly to repeat per string (hundreds of thousands of calls).

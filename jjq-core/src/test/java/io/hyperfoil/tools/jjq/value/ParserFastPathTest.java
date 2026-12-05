@@ -55,6 +55,30 @@ class ParserFastPathTest {
     }
 
     @Test
+    void findZeroByteBoundariesAndHighBytes() {
+        // Clean ranges across 0..72 with tricky fill bytes (0x01, 0x7F, 0x80, 0xFF)
+        byte[] fills = {0x01, 0x7F, (byte) 0x80, (byte) 0xFF};
+        for (byte fill : fills) {
+            for (int len = 0; len <= 72; len++) {
+                byte[] buf = new byte[len + 6]; // pad with 0x00 outside slice
+                java.util.Arrays.fill(buf, 3, 3 + len, fill);
+                assertEquals(-1, SwarUtil.findZeroByte(buf, 3, 3 + len),
+                        "clean fill=" + (fill & 0xFF) + " len=" + len);
+            }
+        }
+        // Single NUL at every lane across 32-byte SWAR, 8-byte SWAR, and scalar tail
+        for (int len : new int[] {1, 7, 8, 9, 31, 32, 33, 63, 64, 65, 72}) {
+            for (int pos = 0; pos < len; pos++) {
+                byte[] buf = new byte[len + 6];
+                java.util.Arrays.fill(buf, 3, 3 + len, (byte) 0x80);
+                buf[3 + pos] = 0;
+                assertEquals(3 + pos, SwarUtil.findZeroByte(buf, 3, 3 + len),
+                        "nul at pos=" + pos + " len=" + len);
+            }
+        }
+    }
+
+    @Test
     void speculativeShapeDivergenceAndStrictDuplicates() {
         // 6 repeated objects (promotes KeyShape after 3 repeats), then:
         // - omitted trailing field
