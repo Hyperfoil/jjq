@@ -994,4 +994,45 @@ class JacksonAnnotationBridgeTest {
         assertEquals(21, d.age);
         assertEquals("{\"name\":\"Ann\",\"age\":3}", mapper.toJqValue(b).toJsonString());
     }
+
+    @JsonIgnoreProperties({"left"})
+    static class IgnoresLeft {
+        public int left;
+        public int right;
+    }
+
+    @JsonIgnoreProperties({"right"})
+    static class IgnoresRight {
+        public int left;
+        public int right;
+    }
+
+    @Test
+    void concurrentIntrospectionKeepsEachClassItsOwnIgnoreList() throws Exception {
+        JacksonAnnotationBridge bridge = new JacksonAnnotationBridge();
+        var start = new java.util.concurrent.CyclicBarrier(2);
+        var pool = java.util.concurrent.Executors.newFixedThreadPool(2);
+        try {
+            var left = pool.submit(() -> wrongDecisions(bridge, IgnoresLeft.class, "left", "right", start));
+            var right = pool.submit(() -> wrongDecisions(bridge, IgnoresRight.class, "right", "left", start));
+            assertEquals(java.util.List.of(0, 0), java.util.List.of(
+                    left.get(30, java.util.concurrent.TimeUnit.SECONDS),
+                    right.get(30, java.util.concurrent.TimeUnit.SECONDS)));
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    private static int wrongDecisions(JacksonAnnotationBridge bridge, Class<?> type, String ignoredName,
+                                      String keptName, java.util.concurrent.CyclicBarrier start) throws Exception {
+        java.lang.reflect.Field ignored = type.getDeclaredField(ignoredName);
+        java.lang.reflect.Field kept = type.getDeclaredField(keptName);
+        start.await(30, java.util.concurrent.TimeUnit.SECONDS);
+        int wrong = 0;
+        for (int i = 0; i < 200_000; i++) {
+            if (!bridge.isIgnored(ignored)) wrong++;
+            if (bridge.isIgnored(kept)) wrong++;
+        }
+        return wrong;
+    }
 }

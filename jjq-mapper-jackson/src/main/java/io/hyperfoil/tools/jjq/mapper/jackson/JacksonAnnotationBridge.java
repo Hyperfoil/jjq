@@ -51,9 +51,10 @@ public class JacksonAnnotationBridge implements AnnotationBridge {
     /** Creates a new JacksonAnnotationBridge. */
     public JacksonAnnotationBridge() {}
 
-    /** Cached set of ignored property names from @JsonIgnoreProperties at class level. */
-    private volatile Set<String> ignoredProperties;
-    private volatile Class<?> ignoredPropertiesClass;
+    /** Last class's ignored property names from @JsonIgnoreProperties, published as one pair. */
+    private volatile IgnoredProperties ignoredProperties;
+
+    private record IgnoredProperties(Class<?> type, Set<String> names) {}
 
     @Override
     public String resolveFieldName(AnnotatedElement element) {
@@ -518,15 +519,14 @@ public class JacksonAnnotationBridge implements AnnotationBridge {
     }
 
     private Set<String> getIgnoredProperties(Class<?> type) {
-        // Simple cache — thread-safe via volatile
-        if (type == ignoredPropertiesClass && ignoredProperties != null) {
-            return ignoredProperties;
+        IgnoredProperties cached = ignoredProperties;
+        if (cached != null && cached.type() == type) {
+            return cached.names();
         }
         JsonIgnoreProperties props = type.getAnnotation(JsonIgnoreProperties.class);
         Set<String> result = (props != null && props.value().length > 0)
                 ? Set.of(props.value()) : Set.of();
-        ignoredProperties = result;
-        ignoredPropertiesClass = type;
+        ignoredProperties = new IgnoredProperties(type, result);
         return result;
     }
 
