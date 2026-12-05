@@ -237,15 +237,30 @@ public final class JqValues {
         return name;
     }
 
+    private static boolean hasUnpairedSurrogate(String name) {
+        for (int i = 0; i < name.length(); i++) {
+            char c = name.charAt(i);
+            if (!Character.isSurrogate(c)) continue;
+            if (Character.isLowSurrogate(c) || i + 1 == name.length()
+                    || !Character.isLowSurrogate(name.charAt(i + 1))) {
+                return true;
+            }
+            i++;
+        }
+        return false;
+    }
+
     private static InternSlot createInternSlot(String name, int hash) {
         byte[] keyBytes = name.getBytes(java.nio.charset.StandardCharsets.UTF_8);
         int qlen = keyBytes.length;
+        // An unpaired surrogate encodes as '?': a length no key has keeps byte lookups off this slot.
+        int byteLength = hasUnpairedSurrogate(name) ? -1 : qlen;
         if (qlen < 8) {
-            return new InternSlot(name, keyBytes, hash, packShortBytes(keyBytes, 0, qlen), 0L, qlen);
+            return new InternSlot(name, keyBytes, hash, packShortBytes(keyBytes, 0, qlen), 0L, byteLength);
         }
         long w0 = SwarUtil.loadLong(keyBytes, 0);
         long wLast = SwarUtil.loadLong(keyBytes, qlen - 8);
-        return new InternSlot(name, keyBytes, hash, w0, wLast, qlen);
+        return new InternSlot(name, keyBytes, hash, w0, wLast, byteLength);
     }
 
     private static InternSlot findJsonKeySlot(String key) {
