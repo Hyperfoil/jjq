@@ -1384,7 +1384,7 @@ public final class JqValues {
         JqValue result = parseValueBytes(reader, 0);
         reader.skipWs();
         if (reader.pos < reader.end) {
-            String input = originalForError != null ? originalForError.trim() : new String(bytes, StandardCharsets.UTF_8).trim();
+            String input = originalForError != null ? originalForError.trim() : new String(bytes, docStart, length, StandardCharsets.UTF_8).trim();
             throw new IllegalArgumentException(
                     "Invalid numeric literal at EOF at line 1, column " + input.length()
                             + " (while parsing '" + input + "')");
