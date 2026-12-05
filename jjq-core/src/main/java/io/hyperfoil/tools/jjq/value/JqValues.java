@@ -2974,7 +2974,20 @@ public final class JqValues {
                 this.totalLens = totalLens;
             }
 
+            private static boolean isPlainKey(String k) {
+                for (int j = 0; j < k.length(); j++) {
+                    char c = k.charAt(j);
+                    if (c < 0x20 || c == '"' || c == '\\') {
+                        return false;
+                    }
+                }
+                return true;
+            }
+
             static KeyShape of(String[] keys) {
+                if (!isPlainKey(keys[0])) {
+                    return null;
+                }
                 int n = keys.length;
                 byte[][] raw = new byte[n][];
                 long[] w0 = new long[n];
@@ -2984,15 +2997,7 @@ public final class JqValues {
                 byte[] framed = new byte[16];
                 for (int i = 0; i < n; i++) {
                     String k = keys[i];
-                    boolean plain = true;
-                    for (int j = 0; j < k.length(); j++) {
-                        char c = k.charAt(j);
-                        if (c < 0x20 || c == '"' || c == '\\') {
-                            plain = false;
-                            break;
-                        }
-                    }
-                    if (!plain) {
+                    if (i > 0 && !isPlainKey(k)) {
                         tl[i] = -1;
                         continue;
                     }
@@ -3210,16 +3215,24 @@ public final class JqValues {
                 hits = new byte[SCHEMA_CACHE_SIZE];
                 a.schemaHits = hits;
             }
-            if (++hits[idx] >= 2) {
+            int h = hits[idx];
+            if (h < 0) return;
+            if (++h >= 2) {
+                KeyShape shape = KeyShape.of(keys);
+                if (shape == null) {
+                    hits[idx] = -1;
+                    return;
+                }
                 if (sc == null) {
                     sc = new KeyShape[SCHEMA_CACHE_SIZE];
                     a.shapeCache = sc;
                 }
-                KeyShape shape = KeyShape.of(keys);
                 sc[idx] = shape;
                 if (idx >= a.shapeBound) a.shapeBound = idx + 1;
                 a.shapeHotMask |= (1 << idx);
                 previousShape = shape;
+            } else {
+                hits[idx] = (byte) h;
             }
         }
 
@@ -3513,7 +3526,7 @@ public final class JqValues {
         return b == ' ' || b == '\n' || b == '\r' || b == '\t';
     }
 
-    // tryShareKeys removed — replaced by JsonByteReader.findSharedKeys() with 8-entry schema cache
+    // tryShareKeys removed — replaced by JsonByteReader.findSharedKeys() with 16-entry schema cache
 
     /** Set source byte length on root values for cache weighing. No-op for scalars and singletons. */
     private static void setSourceLength(JqValue value, int length) {
@@ -3990,8 +4003,12 @@ public final class JqValues {
                     r.previousShape = predicted;
                     return JqObject.ofArrays(predicted.keys, values, count);
                 }
-                String[] exactKeys = java.util.Arrays.copyOf(predicted.keys, count);
                 JqValue[] exactVals = java.util.Arrays.copyOf(values, count);
+                String[] sharedKeys = r.findSharedKeys(predicted.keys, count);
+                if (sharedKeys != null) {
+                    return JqObject.ofArrays(sharedKeys, exactVals, count);
+                }
+                String[] exactKeys = java.util.Arrays.copyOf(predicted.keys, count);
                 r.rememberKeys(exactKeys);
                 return JqObject.ofArrays(exactKeys, exactVals, count);
             }
@@ -4085,7 +4102,7 @@ public final class JqValues {
         // parse, so member keys pay only the null test, never a reload.
         CompiledKeys schema = r.schema;
         // Exemption candidate (issue #194): adopted at the third key from
-        // previousKeys (1 field read on homogeneous arrays) or the 8-slot
+        // previousKeys (1 field read on homogeneous arrays) or the 16-slot
         // schemaCache (for nested/rotating schemas). Because trackDup is
         // invariant per reader, every cached String[] in this reader is
         // already proven unique. One pointer compare per key while it survives.

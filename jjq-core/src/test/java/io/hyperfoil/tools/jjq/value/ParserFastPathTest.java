@@ -327,4 +327,81 @@ class ParserFastPathTest {
         assertThrows(IllegalArgumentException.class,
                 () -> JqValues.parseStrict(badDup.getBytes(StandardCharsets.UTF_8)));
     }
+
+    @Test
+    void escapedKey0SchemasDoNotPromoteIntoShapeCache() {
+        // Repeated schemas whose key 0 requires escaping (quote, backslash, control char)
+        // must still share keys via schemaCache, but never promote a dead KeyShape slot.
+        StringBuilder onlyEscaped = new StringBuilder("[");
+        for (int i = 0; i < 10; i++) {
+            if (i > 0) onlyEscaped.append(',');
+            onlyEscaped.append("{\"esc\\\"k\":").append(i).append(",\"b\":2}");
+        }
+        onlyEscaped.append(']');
+        byte[] escBytes = onlyEscaped.toString().getBytes(StandardCharsets.UTF_8);
+        JqValues.JsonByteReader escReader = new JqValues.JsonByteReader(escBytes, 0, escBytes.length);
+        JqValue escParsed = JqValues.parseValueBytes(escReader, 0);
+        assertEquals(10, escParsed.size());
+        assertEquals(0, escReader.promotedShapeCount(), "escaped key-0 schema must not promote");
+        assertNull(escReader.previousShape, "escaped key-0 schema must not arm previousShape");
+        assertNotNull(escReader.previousKeys, "escaped key-0 schema still populates schemaCache");
+        assertEquals(escParsed, JqValues.parseStrict(escBytes));
+
+        // Mixed with 3 plain repeated schemas: only the 3 plain schemas promote.
+        StringBuilder mixed = new StringBuilder("[");
+        int n = 0;
+        for (int r = 0; r < 5; r++) {
+            String[] elems = {
+                    "{\"plainA\":" + r + ",\"v\":1}",
+                    "{\"plainB\":" + r + ",\"v\":2}",
+                    "{\"plainC\":" + r + ",\"v\":3}",
+                    "{\"esc\\\"k\":" + r + ",\"v\":4}",
+                    "{\"bs\\\\k\":" + r + ",\"v\":5}",
+                    "{\"ctl\\tk\":" + r + ",\"v\":6}"
+            };
+            for (String e : elems) {
+                if (n++ > 0) mixed.append(',');
+                mixed.append(e);
+            }
+        }
+        mixed.append(']');
+        byte[] mixBytes = mixed.toString().getBytes(StandardCharsets.UTF_8);
+        JqValues.JsonByteReader mixReader = new JqValues.JsonByteReader(mixBytes, 0, mixBytes.length);
+        JqValue mixParsed = JqValues.parseValueBytes(mixReader, 0);
+        assertEquals(n, mixParsed.size());
+        assertEquals(3, mixReader.promotedShapeCount(), "only plain key-0 schemas should promote");
+        assertEquals(mixParsed, JqValues.parseStrict(mixBytes));
+    }
+
+    @Test
+    void repeatedShorterPrefixSharesKeysWithoutThrashingHotShapes() {
+        // Promote 10 hot schemas (s0 has 3 keys, s1..s9 have 2 keys each).
+        StringBuilder sb = new StringBuilder("[");
+        int count = 0;
+        for (int r = 0; r < 4; r++) {
+            if (count++ > 0) sb.append(',');
+            sb.append("{\"k0\":").append(r).append(",\"k1\":1,\"k2\":2}");
+            for (int s = 1; s <= 9; s++) {
+                sb.append(",{\"hot").append(s).append("\":").append(r).append(",\"v\":1}");
+                count++;
+            }
+        }
+        // Alternate full s0 with its shorter 2-key prefix 20 times.
+        // Without findSharedKeys on the early-close path, each shorter prefix inserted a fresh
+        // String[] into schemaCache and evicted all 9 sibling hot shapes via clock sweeps.
+        for (int i = 0; i < 20; i++) {
+            sb.append(",{\"k0\":").append(i).append(",\"k1\":1,\"k2\":2}");
+            sb.append(",{\"k0\":").append(i).append(",\"k1\":1}");
+            count += 2;
+        }
+        sb.append(']');
+
+        byte[] bytes = sb.toString().getBytes(StandardCharsets.UTF_8);
+        JqValues.JsonByteReader reader = new JqValues.JsonByteReader(bytes, 0, bytes.length);
+        JqValue parsed = JqValues.parseValueBytes(reader, 0);
+        assertEquals(count, parsed.size());
+        assertEquals(11, reader.promotedShapeCount(),
+                "all 10 original schemas plus the repeated shorter prefix should remain promoted");
+        assertEquals(parsed, JqValues.parseStrict(bytes));
+    }
 }
