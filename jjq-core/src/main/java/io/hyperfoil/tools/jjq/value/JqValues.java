@@ -2508,7 +2508,11 @@ public final class JqValues {
          */
         public String readObjectKey() {
             commaRequired = true;
-            return readString();
+            JsonByteReader r = this.r;
+            if (r.pos >= r.end || (r.data[r.pos] & 0xFF) != '"') return null;
+            String key = parseAndInternKeyBytes(r);
+            if (r.pos > r.end) return null;
+            return key;
         }
 
         /**
