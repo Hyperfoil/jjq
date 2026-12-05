@@ -96,11 +96,9 @@ public final class JqValues {
     private static final InternSlot[] JSON_KEY_SLOTS = new InternSlot[INTERN_TABLE_SIZE];
 
     // Per-thread L1 intern cache — eliminates cross-thread eviction (issue #55).
-    // Each thread has its own 256-slot cache with 2-probe linear probing.
-    // L1 hits return immediately without touching the shared L2 table.
+    // Direct-mapped 256-slot cache: single probe per lookup, single write on miss.
     private static final int L1_SIZE = 256;
     private static final int L1_MASK = L1_SIZE - 1;
-    private static final int L1_MAX_PROBES = 2;
     private static final ThreadLocal<InternSlot[]> INTERN_L1 =
             ThreadLocal.withInitial(() -> new InternSlot[L1_SIZE]);
 
@@ -213,10 +211,8 @@ public final class JqValues {
         // L1 lookup (platform thread-local, skipped on virtual threads -> L2 directly)
         InternSlot[] l1 = internL1();
         if (l1 != null) {
-            for (int p = 0; p < L1_MAX_PROBES; p++) {
-                InternSlot cached = l1[(hash + p) & L1_MASK];
-                if (cached != null && name.equals(cached.key)) return cached.key;
-            }
+            InternSlot cached = l1[hash & L1_MASK];
+            if (cached != null && name.equals(cached.key)) return cached.key;
         }
         // L2 lookup (global, atomic snapshots)
         for (int probe = 0; probe < INTERN_MAX_PROBES; probe++) {
@@ -260,12 +256,10 @@ public final class JqValues {
         int hash = hashKeyString(key);
         InternSlot[] l1 = internL1();
         if (l1 != null) {
-            for (int p = 0; p < L1_MAX_PROBES; p++) {
-                InternSlot cached = l1[(hash + p) & L1_MASK];
-                if (cached != null && cached.key == key) {
-                    JSON_KEY_SLOTS[strIdx] = cached;
-                    return cached;
-                }
+            InternSlot cached = l1[hash & L1_MASK];
+            if (cached != null && cached.key == key) {
+                JSON_KEY_SLOTS[strIdx] = cached;
+                return cached;
             }
         }
         for (int probe = 0; probe < INTERN_MAX_PROBES; probe++) {
@@ -4495,11 +4489,9 @@ public final class JqValues {
     private static String internShortKey(byte[] data, int start, int keyLen, long w0, InternSlot[] l1) {
         int hash = hashShortWord(w0, keyLen);
         if (l1 != null) {
-            for (int p = 0; p < L1_MAX_PROBES; p++) {
-                InternSlot cached = l1[(hash + p) & L1_MASK];
-                if (cached != null && cached.hash == hash && cached.qlen == keyLen && cached.w0 == w0) {
-                    return cached.key;
-                }
+            InternSlot cached = l1[hash & L1_MASK];
+            if (cached != null && cached.hash == hash && cached.qlen == keyLen && cached.w0 == w0) {
+                return cached.key;
             }
         }
         int firstEmpty = -1;
@@ -4532,13 +4524,11 @@ public final class JqValues {
         int hash = hashKeyWords(w0, w1, wLast, keyLen);
 
         if (l1 != null) {
-            for (int p = 0; p < L1_MAX_PROBES; p++) {
-                InternSlot cached = l1[(hash + p) & L1_MASK];
-                if (cached != null && cached.hash == hash && cached.qlen == keyLen
-                        && cached.w0 == w0 && cached.wLast == wLast
-                        && (keyLen <= 16 || matchMiddleLongs(cached.keyBytes, data, start, keyLen))) {
-                    return cached.key;
-                }
+            InternSlot cached = l1[hash & L1_MASK];
+            if (cached != null && cached.hash == hash && cached.qlen == keyLen
+                    && cached.w0 == w0 && cached.wLast == wLast
+                    && (keyLen <= 16 || matchMiddleLongs(cached.keyBytes, data, start, keyLen))) {
+                return cached.key;
             }
         }
 
@@ -4591,13 +4581,11 @@ public final class JqValues {
 
         InternSlot[] l1 = internL1();
         if (l1 != null) {
-            for (int p = 0; p < L1_MAX_PROBES; p++) {
-                InternSlot cached = l1[(hash + p) & L1_MASK];
-                if (cached != null && cached.hash == hash && cached.qlen == keyLen && cached.w0 == w0
-                        && (keyLen < 8 || (cached.wLast == wLast
-                            && (keyLen <= 16 || matchMiddleLongs(cached.keyBytes, data, start, keyLen))))) {
-                    return cached.key;
-                }
+            InternSlot cached = l1[hash & L1_MASK];
+            if (cached != null && cached.hash == hash && cached.qlen == keyLen && cached.w0 == w0
+                    && (keyLen < 8 || (cached.wLast == wLast
+                        && (keyLen <= 16 || matchMiddleLongs(cached.keyBytes, data, start, keyLen))))) {
+                return cached.key;
             }
         }
         for (int probe = 0; probe < INTERN_MAX_PROBES; probe++) {
