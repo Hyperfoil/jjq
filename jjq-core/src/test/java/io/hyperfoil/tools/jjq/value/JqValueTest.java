@@ -4659,4 +4659,33 @@ class JqValueTest {
         assertEquals("hello world", s.stringValue());
         assertEquals("\"hello world\"", s.toJsonString());
     }
+
+    @Test
+    void aNameWithAnUnpairedSurrogateIsNotReturnedForItsReplacementBytes() {
+        JqValues.internFieldName("\uD800-lone");
+        JqObject parsed = (JqObject) JqValues.parse("{\"?-lone\":1}".getBytes(StandardCharsets.UTF_8));
+        assertEquals(java.util.Set.of("?-lone"), parsed.keys());
+    }
+
+    @Test
+    void aNameWithASurrogatePairIsStillReturnedForItsBytes() {
+        String interned = JqValues.internFieldName("\uD83D\uDE00-pair");
+        JqObject parsed = (JqObject) JqValues.parse("{\"\uD83D\uDE00-pair\":1}".getBytes(StandardCharsets.UTF_8));
+        assertSame(interned, parsed.keys().iterator().next());
+    }
+
+    @Test
+    void aSchemaKeyWithAnUnpairedSurrogateIsNotReturnedForItsReplacementBytes() {
+        CompiledKeys schema = CompiledKeys.of("\uD800-schema");
+        JqObject parsed = (JqObject) JqValues.parseStrict(
+                "{\"?-schema\":1}".getBytes(StandardCharsets.UTF_8), ParseOptions.defaults(), schema);
+        assertEquals(java.util.Set.of("?-schema"), parsed.keys());
+    }
+
+    @Test
+    void aKeyInternedWithAnUnpairedSurrogateStillSerializesWithItsReplacementByte() {
+        String key = JqValues.internFieldName("\uD800-bytes");
+        byte[] bytes = JqValues.serializeToBytes(JqObject.builder().put(key, 1).build());
+        assertEquals("{\"?-bytes\":1}", new String(bytes, StandardCharsets.ISO_8859_1));
+    }
 }

@@ -42,10 +42,10 @@ public final class CompiledKeys {
             Objects.requireNonNull(keys[i], "keys[" + i + "]");
             canonical[i] = JqValues.internFieldName(keys[i]);
             byte[] encoded = keys[i].getBytes(StandardCharsets.UTF_8);
-            // Any key containing '"', '\\', or an unescaped control byte cannot
-            // match raw JSON bytes directly; mark null so parseKeyWithSchema
-            // falls back to parseAndInternKeyBytes.
-            boolean clean = true;
+            // Any key containing '"', '\\', an unescaped control byte or an
+            // unpaired surrogate cannot match raw JSON bytes directly; mark
+            // null so parseKeyWithSchema falls back to parseAndInternKeyBytes.
+            boolean clean = new String(encoded, StandardCharsets.UTF_8).equals(keys[i]);
             for (byte b : encoded) {
                 int ub = b & 0xFF;
                 if (ub == '"' || ub == '\\' || ub < 0x20) {
