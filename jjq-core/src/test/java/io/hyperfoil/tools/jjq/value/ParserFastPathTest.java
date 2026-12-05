@@ -428,4 +428,51 @@ class ParserFastPathTest {
                 "all 10 original schemas plus the repeated shorter prefix should remain promoted");
         assertEquals(parsed, JqValues.parseStrict(bytes));
     }
+
+    @Test
+    void decimalFastPathMatchesOfDoubleExactSemantics() {
+        String[] strictLiterals = {
+                // Non-integral fractional decimals (ofParsedFiniteDouble path)
+                "0.1", "-0.1", "1.5", "-1.5", "3.14159265358979", "-3.14159265358979",
+                "0.00000000000001", "-0.00000000000001",
+                "99999999999999.9", "-99999999999999.9",
+                "99999999999999.1", "-99999999999999.1",
+                "1234567890123.45", "-1234567890123.45",
+                "1.5e0", "-1.5e0",
+                // Integral decimals (ofParsedFloatLong / -0.0 path)
+                "0.0", "0.00", "0.00000000000000", "-0.0", "-0.00",
+                "1.0", "-1.0", "42.0", "-42.0", "100.0", "100.000",
+                "99999999999999.0", "-99999999999999.0",
+                "1e0", "42e0", "-42e0", "0e0", "-0e0", "100.0e0",
+                // Non-zero exponent fast path
+                "1.5e2", "-1.5e2", "1.5e-2", "-1.5e-2", "100.0e-2", "0.0e5", "-0.0e-5",
+                "1e15", "1e-15"
+        };
+        for (String lit : strictLiterals) {
+            byte[] b = lit.getBytes(StandardCharsets.UTF_8);
+            JqNumber expected = JqNumber.of(Double.parseDouble(lit), true);
+            for (JqValue parsed : new JqValue[] { JqValues.parse(b), JqValues.parseStrict(b) }) {
+                JqNumber actual = assertInstanceOf(JqNumber.class, parsed, lit);
+                assertEquals(Double.doubleToRawLongBits(expected.doubleValue()),
+                        Double.doubleToRawLongBits(actual.doubleValue()), "bits for " + lit);
+                assertEquals(expected.isLongBacked(), actual.isLongBacked(), "isLongBacked for " + lit);
+                assertEquals(expected.isIntegral(), actual.isIntegral(), "isIntegral for " + lit);
+                assertEquals(expected.isFloatLexed(), actual.isFloatLexed(), "isFloatLexed for " + lit);
+                assertEquals(expected.isNegativeZero(), actual.isNegativeZero(), "isNegativeZero for " + lit);
+                assertEquals(expected.toJsonString(), actual.toJsonString(), "toJsonString for " + lit);
+                assertEquals(expected, actual, "equals for " + lit);
+            }
+        }
+
+        // Lenient shorthand decimals (no leading integer digit)
+        for (String lit : new String[] { ".5", "-.5", ".0", "-.0" }) {
+            JqNumber expected = JqNumber.of(Double.parseDouble(lit), true);
+            JqNumber actual = assertInstanceOf(JqNumber.class, JqValues.parse(lit.getBytes(StandardCharsets.UTF_8)));
+            assertEquals(Double.doubleToRawLongBits(expected.doubleValue()),
+                    Double.doubleToRawLongBits(actual.doubleValue()), "lenient bits for " + lit);
+            assertEquals(expected.isLongBacked(), actual.isLongBacked(), "lenient isLongBacked for " + lit);
+            assertEquals(expected.isNegativeZero(), actual.isNegativeZero(), "lenient isNegativeZero for " + lit);
+            assertEquals(expected.isFloatLexed(), actual.isFloatLexed(), "lenient isFloatLexed for " + lit);
+        }
+    }
 }

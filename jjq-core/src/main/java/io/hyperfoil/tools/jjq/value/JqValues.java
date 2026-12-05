@@ -4739,11 +4739,11 @@ public final class JqValues {
             return parseNumberFallback(d, start, p, false, negative);
         }
 
-        boolean isDecimal = false;
+        // Reaching here guarantees sep is '.', 'e', or 'E' (plain integers
+        // already returned above), so the literal is always float-lexed.
         long fracPart = 0;
         int fracCount = 0;
         if (sep == '.') {
-            isDecimal = true;
             p++;
             while (p < e) {
                 int digit = d[p] - '0';
@@ -4760,7 +4760,6 @@ public final class JqValues {
         int expValue = 0;
         int expCount = 0;
         if (p < e && (d[p] == 'e' || d[p] == 'E')) {
-            isDecimal = true;
             p++;
             boolean expNegative = false;
             if (p < e) {
@@ -4802,13 +4801,7 @@ public final class JqValues {
             throw strictError(r, "Invalid number");
         }
 
-        if (!isDecimal && intDigitCount <= 18) {
-            // Integer-lexed negative zero is a float (serde/jq distinguish -0 from 0).
-            if (negative && acc == 0) return JqNumber.of(-0.0, true);
-            return JqNumber.of(negative ? -acc : acc);
-        }
-
-        if (isDecimal && intDigitCount <= 15 && fracCount <= 15) {
+        if (intDigitCount <= 15 && fracCount <= 15) {
             int totalDigits = intDigitCount + fracCount;
             if (totalDigits <= 15 && expValue >= -18 && expValue <= 18) {
                 // Single-conversion decimal fast path: fold all significant
@@ -4821,18 +4814,33 @@ public final class JqValues {
                 // Double.parseDouble). Scales beyond +-22 have no exact
                 // power-of-ten double, so those literals take the exact
                 // BigDecimal fallback below rather than a second rounding.
+                if (expValue == 0) {
+                    if (fracPart != 0) {
+                        // 1 <= n < 10^15 < 2^53 and 1 <= fracCount <= 15 <= 22:
+                        // both (double) n and POW10[fracCount] are exact, and
+                        // the distance to every integer (>= 10^-fracCount) exceeds
+                        // 0.5 ULP by >= 9x (10^15 / 2^53 < 0.12), so the quotient
+                        // is guaranteed finite, non-zero, and strictly non-integral.
+                        long n = acc * POW10_LONG[fracCount] + fracPart;
+                        double value = (double) n / POW10[fracCount];
+                        return JqNumber.ofParsedFiniteDouble(negative ? -value : value);
+                    }
+                    // Integral decimal (e.g. 0.0, -0.0, 100.0, 42e0): avoid FP divide and classification.
+                    if (negative && acc == 0) return JqNumber.of(-0.0, true);
+                    return JqNumber.ofParsedFloatLong(negative ? -acc : acc);
+                }
                 int scale = fracCount - expValue; // value = N / 10^scale
                 if (scale >= -22 && scale <= 22) {
                     long n = fracCount > 0 ? acc * POW10_LONG[fracCount] + fracPart : acc;
                     double value = scale >= 0
                             ? (double) n / POW10[scale]
                             : (double) n * POW10[-scale];
-                    return JqNumber.of(negative ? -value : value, isDecimal);
+                    return JqNumber.of(negative ? -value : value, true);
                 }
             }
         }
 
-        return parseNumberFallback(d, start, p, isDecimal, negative);
+        return parseNumberFallback(d, start, p, true, negative);
     }
 
     /** Numeric tokens contain only ASCII; BigDecimal can parse the copied slice directly. */

@@ -109,6 +109,25 @@ public final class JqNumber implements JqValue {
     }
 
     /**
+     * Fast-path constructor for parser-proven finite, non-zero, non-integral
+     * float literals ({@code expValue == 0 && fracPart != 0} with {@code <= 15}
+     * total digits), bypassing {@code ofDouble}'s NaN/Infinity/-0.0/floor checks.
+     */
+    static JqNumber ofParsedFiniteDouble(double value) {
+        return new JqNumber(0, null, value, false, null, true);
+    }
+
+    /**
+     * Fast-path constructor for parser-proven integral float literals
+     * ({@code expValue == 0 && fracPart == 0}, non-negative-zero, fitting in
+     * {@code long}), preserving {@code floatLexed = true} without FP division
+     * or classification.
+     */
+    static JqNumber ofParsedFloatLong(long value) {
+        return new JqNumber(value, null, 0, true, null, true);
+    }
+
+    /**
      * True when the literal was spelled as a float (contains {@code .} or
      * exponent) or denotes negative zero (which binds as float) — as
      * opposed to computed values, which carry no provenance. Metadata only:
