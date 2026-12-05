@@ -475,4 +475,75 @@ class ParserFastPathTest {
             assertEquals(expected.isFloatLexed(), actual.isFloatLexed(), "lenient isFloatLexed for " + lit);
         }
     }
+
+    @Test
+    void parseStringRawBytesCleanEscapedAndTruncated() {
+        // 1. Clean strings across every SWAR / scalar-tail boundary + UTF-8
+        String[] clean = {
+                "", "a", "1234567", "12345678", "123456789",
+                "0123456789abcdef", "0123456789abcdefX",
+                "café 😀 " + "z".repeat(160)
+        };
+        for (String expected : clean) {
+            byte[] doc = ("\"" + expected + "\"").getBytes(StandardCharsets.UTF_8);
+            JqValues.JqCursor cursor = JqValues.strictCursor(doc, ParseOptions.defaults());
+            assertTrue(cursor.beginDocument());
+            assertEquals(expected, cursor.readString(), "clean len=" + expected.length());
+            assertTrue(cursor.endInput());
+        }
+
+        // 2. Escaped strings: short, sparse-long (SWAR resume + tryUnescapeJsonBytes),
+        //    dense (streak >= 2 scalar burst), surrogate pair, and tail boundaries.
+        String[][] escapedCases = {
+                {"a\\nb\\\"c\\\\d\\/e\\bf\\fr\\t", "a\nb\"c\\d/e\bf\fr\t"},
+                {"x".repeat(200) + "\\n" + "y".repeat(200), "x".repeat(200) + "\n" + "y".repeat(200)},
+                {"\\n".repeat(40) + "tail", "\n".repeat(40) + "tail"},
+                {"\\u0041".repeat(30) + "Z", "A".repeat(30) + "Z"},
+                {"hi \\uD83D\\uDE00 bye", "hi \uD83D\uDE00 bye"},
+                {"abcdefg\\n", "abcdefg\n"},
+                {"abcdefgh\\n", "abcdefgh\n"},
+                {"\\n" + "q".repeat(160) + "\\t" + "r".repeat(160) + "\\\"", "\n" + "q".repeat(160) + "\t" + "r".repeat(160) + "\""}
+        };
+        // Prime SCAN_SCRATCH once so tryUnescapeJsonBytes is also exercised on the second pass
+        for (int pass = 0; pass < 2; pass++) {
+            for (String[] pair : escapedCases) {
+                byte[] doc = ("\"" + pair[0] + "\"").getBytes(StandardCharsets.UTF_8);
+                JqValues.JqCursor cursor = JqValues.strictCursor(doc, ParseOptions.defaults());
+                assertTrue(cursor.beginDocument());
+                assertEquals(pair[1], cursor.readString(), "pass=" + pass + " raw=" + pair[0]);
+                assertTrue(cursor.endInput());
+
+                // Also verify escaped object key path (internKeyEscaped -> parseStringRawBytes)
+                byte[] objDoc = ("{\"" + pair[0] + "\":1}").getBytes(StandardCharsets.UTF_8);
+                JqValue parsed = JqValues.parseStrict(objDoc);
+                assertEquals(1L, parsed.getField(pair[1]).longValue());
+                assertEquals(parsed, JqValues.parse(objDoc));
+            }
+        }
+
+        // 3. Unterminated clean & escaped strings must signal overrun (cursor.readString() == null)
+        String[] truncated = {
+                "\"abc",
+                "\"0123456789abcdef",
+                "\"01234567\\nabc",
+                "\"" + "\\n".repeat(20)
+        };
+        for (String bad : truncated) {
+            byte[] doc = bad.getBytes(StandardCharsets.UTF_8);
+            JqValues.JqCursor cursor = JqValues.strictCursor(doc, ParseOptions.defaults());
+            assertTrue(cursor.beginDocument());
+            assertNull(cursor.readString(), "truncated must fall back: " + bad);
+        }
+
+        // 4. Invalid strict escapes throw IllegalArgumentException
+        String[] badEscapes = {
+                "\"a\\xb\"", "\"a\\u00zz\"", "\"a\\uD800\"", "\"a\\uDC00\"", "\"a\\"
+        };
+        for (String bad : badEscapes) {
+            byte[] doc = bad.getBytes(StandardCharsets.UTF_8);
+            JqValues.JqCursor cursor = JqValues.strictCursor(doc, ParseOptions.defaults());
+            assertTrue(cursor.beginDocument());
+            assertThrows(IllegalArgumentException.class, cursor::readString, "should reject: " + bad);
+        }
+    }
 }

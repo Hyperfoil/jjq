@@ -115,16 +115,22 @@ public final class JqString implements JqValue {
     private String materialize() {
         byte[] bytes = source;
         if (bytes != null) {
-            if ((hasEscapes & FLAG_HAS_ESCAPES) != 0 && end - start > 4 * SHORT_SCAN_MAX) {
-                String decoded = tryUnescapeJsonBytes(bytes, start, end, (hasEscapes & FLAG_LONE_REPLACE) != 0);
-                if (decoded != null) return decoded;
+            if ((hasEscapes & FLAG_HAS_ESCAPES) != 0) {
+                return unescapeJsonBytes(bytes, start, end, (hasEscapes & FLAG_LONE_REPLACE) != 0);
             }
-            String raw = new String(bytes, start, end - start, StandardCharsets.UTF_8);
-            return (hasEscapes & FLAG_HAS_ESCAPES) != 0
-                    ? unescapeJson(raw, 0, raw.length(), (hasEscapes & FLAG_LONE_REPLACE) != 0)
-                    : raw;
+            return new String(bytes, start, end - start, StandardCharsets.UTF_8);
         }
         throw new IllegalStateException("Deferred JqString with no source");
+    }
+
+    /** Decode an escape-bearing UTF-8 JSON byte slice directly when eligible, else via String. */
+    static String unescapeJsonBytes(byte[] bytes, int start, int end, boolean loneReplace) {
+        if (end - start > 4 * SHORT_SCAN_MAX) {
+            String decoded = tryUnescapeJsonBytes(bytes, start, end, loneReplace);
+            if (decoded != null) return decoded;
+        }
+        String raw = new String(bytes, start, end - start, StandardCharsets.UTF_8);
+        return unescapeJson(raw, 0, raw.length(), loneReplace);
     }
 
     /** Reuse admitted storage; unsupported input keeps the original byte/String path. */

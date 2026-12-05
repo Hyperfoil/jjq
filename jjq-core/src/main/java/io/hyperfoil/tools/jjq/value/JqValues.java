@@ -4631,58 +4631,115 @@ public final class JqValues {
         return SwarUtil.loadLong(cached, tail) == SwarUtil.loadLong(data, dataStart + tail);
     }
 
+    // Kept as a single method above C2's FreqInlineSize (325 B): splitting the
+    // escaped slow path out shrank the fast path to 226 B, causing C2 to inline
+    // it into every readString() switch arm of generated DirectReaders (+3.6%
+    // on deser_ids_jjq_generated_fromBytes and breaking EA on SimplePojo).
     private static String parseStringRawBytes(JsonByteReader r) {
-        r.pos++; // skip opening "
-        int start = r.pos;
+        final byte[] d = r.data;
+        final int e = r.end;
+        int p = r.pos + 1; // skip opening "
+        int start = p;
 
         // SWAR fast path: scan 8 bytes at a time for quote or backslash
-        while (r.pos + 8 <= r.end) {
-            long word = SwarUtil.loadLong(r.data, r.pos);
+        while (p + 8 <= e) {
+            long word = SwarUtil.loadLong(d, p);
             long quoteHits = SwarUtil.applyPattern(word, SwarUtil.QUOTE_PATTERN);
             long bsHits = SwarUtil.applyPattern(word, SwarUtil.BACKSLASH_PATTERN);
             long anyHit = quoteHits | bsHits;
             if (anyHit != 0) {
-                r.pos += SwarUtil.getIndex(anyHit);
-                if ((r.data[r.pos] & 0xFF) == '"') {
-                    String result = new String(r.data, start, r.pos - start, java.nio.charset.StandardCharsets.UTF_8);
-                    r.pos++;
-                    return result;
+                p += SwarUtil.getIndex(anyHit);
+                if ((bsHits & (anyHit & -anyHit)) == 0) {
+                    r.pos = p + 1;
+                    return new String(d, start, p - start, StandardCharsets.UTF_8);
                 }
                 break; // backslash -- fall through to slow path
             }
-            r.pos += 8;
+            p += 8;
         }
-        // Scalar tail: scan remaining < 8 bytes
-        while (r.pos < r.end) {
-            int b = r.data[r.pos] & 0xFF;
+        // Scalar tail: scan remaining < 8 bytes (breaks immediately if SWAR hit '\')
+        while (p < e) {
+            byte b = d[p];
             if (b == '"') {
-                String result = new String(r.data, start, r.pos - start, java.nio.charset.StandardCharsets.UTF_8);
-                r.pos++;
-                return result;
+                r.pos = p + 1;
+                return new String(d, start, p - start, StandardCharsets.UTF_8);
             }
             if (b == '\\') break;
-            r.pos++;
+            p++;
         }
 
-        // Slow path: string contains escape sequences
-        // Convert the byte range to String first, then process escapes
-        int scanStart = start;
-        // Find closing quote
-        int escStart = r.pos;
-        while (r.pos < r.end) {
-            int b = r.data[r.pos] & 0xFF;
-            if (b == '"') break;
-            if (b == '\\') {
-                r.pos++;
-                if (r.strict) validateEscapeBytes(r, true); // keys always strict
-                else if (r.pos < r.end && (r.data[r.pos] & 0xFF) == 'u') r.pos += 4;
+        // Slow path: string contains escape sequences (or is unterminated).
+        // Kept inline (total method > 325 B FreqInlineSize) so C2 does not
+        // inline parseStringRawBytes into every readString() switch arm of
+        // generated DirectReaders, while SWAR-resuming between sparse escapes
+        // and delegating dense-escape bursts to scanRawEscapesScalar.
+        int contentEnd = e;
+        int streak = 0;
+        outer:
+        while (p < e) {
+            byte b = d[p];
+            if (b == '"') {
+                contentEnd = p;
+                break;
             }
-            r.pos++;
+            if (b == '\\') {
+                r.pos = p + 1;
+                if (r.strict) validateEscapeBytes(r, true); // keys always strict
+                else if (r.pos < e && (d[r.pos] & 0xFF) == 'u') r.pos += 4;
+                p = r.pos + 1;
+                if (++streak >= 2) {
+                    p = scanRawEscapesScalar(r, d, p, Math.min(p + 256, e));
+                    if (p < 0) {
+                        contentEnd = ~p;
+                        break;
+                    }
+                    streak = 0;
+                }
+                while (p + 8 <= e) {
+                    long word = SwarUtil.loadLong(d, p);
+                    long quoteHits = SwarUtil.applyPattern(word, SwarUtil.QUOTE_PATTERN);
+                    long bsHits = SwarUtil.applyPattern(word, SwarUtil.BACKSLASH_PATTERN);
+                    long anyHit = quoteHits | bsHits;
+                    if (anyHit != 0) {
+                        p += SwarUtil.getIndex(anyHit);
+                        if ((bsHits & (anyHit & -anyHit)) == 0) {
+                            contentEnd = p;
+                            break outer;
+                        }
+                        break;
+                    }
+                    p += 8;
+                    streak = 0;
+                }
+                continue;
+            }
+            p++;
         }
-        int contentEnd = r.pos;
-        r.pos++; // skip closing "
-        String raw = new String(r.data, start, contentEnd - start, java.nio.charset.StandardCharsets.UTF_8);
-        return JqString.unescapeJson(raw, 0, raw.length());
+        // On unterminated input, contentEnd == e so r.pos = e + 1 signals
+        // overrun to JqCursor callers, which fall back to the shared error path.
+        r.pos = contentEnd + 1;
+        return JqString.unescapeJsonBytes(d, start, contentEnd, false);
+    }
+
+    /**
+     * Dense-escape scalar burst for {@link #parseStringRawBytes}: scans up to
+     * {@code bound}, returning {@code ~quotePos} ({@code < 0}) when closed, or
+     * the resumed offset at {@code >= bound}.
+     */
+    private static int scanRawEscapesScalar(JsonByteReader r, byte[] d, int p, int bound) {
+        final int e = r.end;
+        while (p < bound) {
+            byte b = d[p];
+            if (b == '"') return ~p;
+            if (b == '\\') {
+                r.pos = p + 1;
+                if (r.strict) validateEscapeBytes(r, true);
+                else if (r.pos < e && (d[r.pos] & 0xFF) == 'u') r.pos += 4;
+                p = r.pos;
+            }
+            p++;
+        }
+        return p;
     }
 
     static JqNumber parseNumberBytes(JsonByteReader r) {
