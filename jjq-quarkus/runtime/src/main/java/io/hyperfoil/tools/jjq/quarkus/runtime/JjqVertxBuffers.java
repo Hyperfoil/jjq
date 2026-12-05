@@ -34,22 +34,25 @@ final class JjqVertxBuffers {
      * automatically with its pre-hashed header constant.
      */
     static void endResponse(BytOutput out, ServerRequestContext context) {
-        ServerHttpResponse response = context.serverResponse();
-        if (response instanceof VertxResteasyReactiveRequestContext vertxCtx) {
-            int len = out.size();
-            ByteBuf direct = VertxByteBufAllocator.POOLED_ALLOCATOR.directBuffer(len);
-            try {
-                direct.writeBytes(out.rawBytes(), 0, len);
-            } catch (Throwable t) {
-                direct.release();
-                throw t;
+        try {
+            ServerHttpResponse response = context.serverResponse();
+            if (response instanceof VertxResteasyReactiveRequestContext vertxCtx) {
+                int len = out.size();
+                ByteBuf direct = VertxByteBufAllocator.POOLED_ALLOCATOR.directBuffer(len);
+                try {
+                    direct.writeBytes(out.rawBytes(), 0, len);
+                } catch (Throwable t) {
+                    direct.release();
+                    throw t;
+                }
+                vertxCtx.end(new NoBoundChecksBuffer(direct));
+            } else {
+                byte[] body = java.util.Arrays.copyOf(out.rawBytes(), out.size());
+                response.setResponseHeader(CONTENT_LENGTH, Integer.toString(body.length));
+                response.end(body);
             }
-            vertxCtx.end(new NoBoundChecksBuffer(direct));
+        } finally {
             JqValues.discardByteBuffer(out);
-        } else {
-            byte[] body = JqValues.releaseByteBuffer(out);
-            response.setResponseHeader(CONTENT_LENGTH, Integer.toString(body.length));
-            response.end(body);
         }
     }
 

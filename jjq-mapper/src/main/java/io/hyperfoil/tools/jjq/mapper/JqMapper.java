@@ -1554,7 +1554,12 @@ public final class JqMapper {
     public byte[] toJsonBytes(Object value) {
         if (value == null) return new byte[]{'n', 'u', 'l', 'l'};
         BytOutput out = JqValues.acquireByteBuffer();
-        appendJsonBytes(value, out);
+        try {
+            appendJsonBytes(value, out);
+        } catch (Throwable t) {
+            JqValues.discardByteBuffer(out);
+            throw t;
+        }
         return JqValues.releaseByteBuffer(out);
     }
 

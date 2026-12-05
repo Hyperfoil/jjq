@@ -53,11 +53,11 @@ public class JjqValueServerMessageBodyWriter implements ServerMessageBodyWriter<
         BytOutput out = JqValues.acquireByteBuffer();
         try {
             value.appendToBytes(out);
-            JjqVertxBuffers.endResponse(out, context);
         } catch (Throwable t) {
             JqValues.discardByteBuffer(out);
             throw t;
         }
+        JjqVertxBuffers.endResponse(out, context);
     }
 
     @Override

@@ -121,11 +121,11 @@ public class JjqServerMessageBodyWriter implements ServerMessageBodyWriter<Objec
         BytOutput out = JqValues.acquireByteBuffer();
         try {
             JqMappedMessageBodyWriter.serializeBody(mapper, value, value.getClass(), out);
-            JjqVertxBuffers.endResponse(out, context);
         } catch (Throwable t) {
             JqValues.discardByteBuffer(out);
             throw t;
         }
+        JjqVertxBuffers.endResponse(out, context);
     }
 
     @Override
@@ -141,10 +141,10 @@ public class JjqServerMessageBodyWriter implements ServerMessageBodyWriter<Objec
         BytOutput out = JqValues.acquireByteBuffer();
         try {
             JqMappedMessageBodyWriter.serializeBody(mapper, value, type, out);
-            JqValues.writeByteBuffer(out, entityStream);
         } catch (Throwable t) {
             JqValues.discardByteBuffer(out);
             throw t;
         }
+        JqValues.writeByteBuffer(out, entityStream);
     }
 }
