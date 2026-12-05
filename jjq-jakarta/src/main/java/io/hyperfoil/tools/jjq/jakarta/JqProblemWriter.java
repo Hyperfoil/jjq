@@ -82,8 +82,14 @@ public class JqProblemWriter implements MessageBodyWriter<HttpProblem> {
         if (problem == null) {
             return;
         }
+        JqValue value = toJqValue(problem);
         BytOutput out = JqValues.acquireByteBuffer();
-        toJqValue(problem).appendToBytes(out);
+        try {
+            value.appendToBytes(out);
+        } catch (Throwable t) {
+            JqValues.discardByteBuffer(out);
+            throw t;
+        }
         JqValues.writeByteBuffer(out, entityStream);
     }
 

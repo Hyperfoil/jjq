@@ -108,11 +108,11 @@ public class JqMappedMessageBodyWriter implements MessageBodyWriter<Object> {
         BytOutput out = JqValues.acquireByteBuffer();
         try {
             serializeBody(value, type, out);
-            JqValues.writeByteBuffer(out, entityStream);
         } catch (Throwable t) {
             JqValues.discardByteBuffer(out);
             throw t;
         }
+        JqValues.writeByteBuffer(out, entityStream);
     }
 
     /**
