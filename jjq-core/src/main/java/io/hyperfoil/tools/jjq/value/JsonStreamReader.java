@@ -72,6 +72,9 @@ public final class JsonStreamReader implements AutoCloseable {
     private int frameStart;
     private int frameEnd;
 
+    // Reusable byte parser state (keys[] sharing, KeyShape promotion, scratch/dup tables, L1 cache)
+    private JqValues.JsonByteReader parseReader;
+
     JsonStreamReader(InputStream in, ParseOptions strictOptions, boolean arrayMode, int initialBufferSize) {
         this.in = Objects.requireNonNull(in, "in");
         this.strictOptions = strictOptions;
@@ -87,9 +90,19 @@ public final class JsonStreamReader implements AutoCloseable {
     public JqValue nextValue() throws IOException {
         if (!frameNext()) return null;
         byte[] record = Arrays.copyOfRange(buf, frameStart, frameEnd);
+        JqValues.JsonByteReader r = parseReader;
+        if (r == null) {
+            r = JqValues.newStreamRecordReader(strictOptions);
+            parseReader = r;
+        }
         return strictOptions != null
-                ? JqValues.parseStrict(record, strictOptions)
-                : JqValues.parse(record);
+                ? JqValues.parseStreamRecordStrict(r, record, strictOptions)
+                : JqValues.parseStreamRecordLenient(r, record);
+    }
+
+    /** Visible for tests: number of KeyShapes currently promoted on the reused parser state. */
+    int promotedShapeCount() {
+        return parseReader != null ? parseReader.promotedShapeCount() : 0;
     }
 
     /**
@@ -219,6 +232,7 @@ public final class JsonStreamReader implements AutoCloseable {
     public void close() throws IOException {
         if (!closed) {
             closed = true;
+            parseReader = null;
             in.close();
         }
     }
@@ -324,20 +338,28 @@ public final class JsonStreamReader implements AutoCloseable {
     }
 
     private void skipWs() throws IOException {
+        byte[] b = this.buf;
+        int p = this.pos;
+        int lim = this.limit;
         while (true) {
-            while (pos < limit && isWs(buf[pos])) {
-                pos++;
+            while (p < lim && isWs(b[p])) {
+                p++;
             }
-            if (pos < limit || eof) return;
+            if (p < lim || eof) {
+                this.pos = p;
+                return;
+            }
             // Buffer fully consumed; reset to 0 and refill
-            pos = 0;
-            limit = 0;
-            int n = in.read(buf, 0, buf.length);
+            this.pos = 0;
+            this.limit = 0;
+            int n = in.read(b, 0, b.length);
             if (n < 0) {
                 eof = true;
                 return;
             }
-            limit = n;
+            p = 0;
+            lim = n;
+            this.limit = n;
         }
     }
 
@@ -358,44 +380,66 @@ public final class JsonStreamReader implements AutoCloseable {
         int depth = 1;
         boolean inString = false;
         boolean escaped = false;
-        int scan = pos + 1;
+        byte[] b = this.buf;
+        int lim = this.limit;
+        int scan = this.pos + 1;
 
         while (true) {
-            while (scan < limit) {
-                if (inString) {
-                    if (escaped) {
-                        escaped = false;
-                        scan++;
+            if (inString) {
+                if (escaped && scan < lim) {
+                    escaped = false;
+                    scan++;
+                }
+                // SWAR 8-byte fast path inside strings
+                while (scan + 8 <= lim) {
+                    long word = SwarUtil.loadLong(b, scan);
+                    long quoteHits = SwarUtil.applyPattern(word, SwarUtil.QUOTE_PATTERN);
+                    long bsHits = SwarUtil.applyPattern(word, SwarUtil.BACKSLASH_PATTERN);
+                    long hit = quoteHits | bsHits;
+                    if (hit == 0) {
+                        scan += 8;
                         continue;
                     }
-                    // SWAR 8-byte fast path inside strings
-                    while (scan + 8 <= limit) {
-                        long word = SwarUtil.loadLong(buf, scan);
-                        long hit = SwarUtil.applyPattern(word, SwarUtil.QUOTE_PATTERN)
-                                | SwarUtil.applyPattern(word, SwarUtil.BACKSLASH_PATTERN);
-                        if (hit == 0) {
-                            scan += 8;
-                            continue;
-                        }
-                        scan += SwarUtil.getIndex(hit);
+                    scan += SwarUtil.getIndex(hit) + 1;
+                    if ((bsHits & (hit & -hit)) == 0) {
+                        inString = false;
                         break;
                     }
-                    if (scan >= limit) break;
-                    byte b = buf[scan++];
-                    if (b == '"') {
-                        inString = false;
-                    } else if (b == '\\') {
+                    if (scan < lim) {
+                        scan++;
+                    } else {
                         escaped = true;
+                        break;
                     }
-                } else {
-                    byte b = buf[scan++];
-                    if (b == '"') {
+                }
+                if (inString && !escaped) {
+                    while (scan < lim) {
+                        byte c = b[scan++];
+                        if (c == '"') {
+                            inString = false;
+                            break;
+                        } else if (c == '\\') {
+                            if (scan < lim) {
+                                scan++;
+                            } else {
+                                escaped = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if (!inString) {
+                while (scan < lim) {
+                    byte c = b[scan++];
+                    if (c == '"') {
                         inString = true;
-                    } else if (b == '{' || b == '[') {
+                        break;
+                    } else if (c == '{' || c == '[') {
                         if (++depth > maxDepth) {
                             throw new IllegalArgumentException("Exceeds depth limit for parsing");
                         }
-                    } else if (b == '}' || b == ']') {
+                    } else if (c == '}' || c == ']') {
                         if (--depth == 0) {
                             frameStart = pos;
                             frameEnd = scan;
@@ -404,62 +448,88 @@ public final class JsonStreamReader implements AutoCloseable {
                         }
                     }
                 }
+                if (scan < lim) continue;
             }
             // Need more bytes while preserving buf[pos .. scan)
             int relScan = scan - pos;
             if (!refill(pos)) {
                 throw new IllegalArgumentException("Unterminated JSON container at EOF");
             }
-            scan = pos + relScan;
+            b = this.buf;
+            lim = this.limit;
+            scan = this.pos + relScan;
         }
     }
 
     private void frameString() throws IOException {
         boolean escaped = false;
-        int scan = pos + 1;
+        byte[] b = this.buf;
+        int lim = this.limit;
+        int scan = this.pos + 1;
 
         while (true) {
-            while (scan < limit) {
-                if (escaped) {
-                    escaped = false;
-                    scan++;
+            if (escaped && scan < lim) {
+                escaped = false;
+                scan++;
+            }
+            while (scan + 8 <= lim) {
+                long word = SwarUtil.loadLong(b, scan);
+                long quoteHits = SwarUtil.applyPattern(word, SwarUtil.QUOTE_PATTERN);
+                long bsHits = SwarUtil.applyPattern(word, SwarUtil.BACKSLASH_PATTERN);
+                long hit = quoteHits | bsHits;
+                if (hit == 0) {
+                    scan += 8;
                     continue;
                 }
-                while (scan + 8 <= limit) {
-                    long word = SwarUtil.loadLong(buf, scan);
-                    long hit = SwarUtil.applyPattern(word, SwarUtil.QUOTE_PATTERN)
-                            | SwarUtil.applyPattern(word, SwarUtil.BACKSLASH_PATTERN);
-                    if (hit == 0) {
-                        scan += 8;
-                        continue;
-                    }
-                    scan += SwarUtil.getIndex(hit);
-                    break;
-                }
-                if (scan >= limit) break;
-                byte b = buf[scan++];
-                if (b == '"') {
+                scan += SwarUtil.getIndex(hit) + 1;
+                if ((bsHits & (hit & -hit)) == 0) {
                     frameStart = pos;
                     frameEnd = scan;
                     pos = scan;
                     return;
-                } else if (b == '\\') {
+                }
+                if (scan < lim) {
+                    scan++;
+                } else {
                     escaped = true;
+                    break;
+                }
+            }
+            if (!escaped) {
+                while (scan < lim) {
+                    byte c = b[scan++];
+                    if (c == '"') {
+                        frameStart = pos;
+                        frameEnd = scan;
+                        pos = scan;
+                        return;
+                    } else if (c == '\\') {
+                        if (scan < lim) {
+                            scan++;
+                        } else {
+                            escaped = true;
+                            break;
+                        }
+                    }
                 }
             }
             int relScan = scan - pos;
             if (!refill(pos)) {
                 throw new IllegalArgumentException("Unterminated JSON string at EOF");
             }
-            scan = pos + relScan;
+            b = this.buf;
+            lim = this.limit;
+            scan = this.pos + relScan;
         }
     }
 
     private void frameScalar() throws IOException {
-        int scan = pos + 1;
+        byte[] b = this.buf;
+        int lim = this.limit;
+        int scan = this.pos + 1;
         while (true) {
-            while (scan < limit) {
-                if (isScalarDelimiter(buf[scan])) {
+            while (scan < lim) {
+                if (isScalarDelimiter(b[scan])) {
                     frameStart = pos;
                     frameEnd = scan;
                     pos = scan;
@@ -474,7 +544,9 @@ public final class JsonStreamReader implements AutoCloseable {
                 pos = frameEnd;
                 return;
             }
-            scan = pos + relScan;
+            b = this.buf;
+            lim = this.limit;
+            scan = this.pos + relScan;
         }
     }
 

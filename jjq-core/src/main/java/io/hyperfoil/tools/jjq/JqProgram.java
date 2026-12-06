@@ -529,6 +529,7 @@ public final class JqProgram {
                              Consumer<JqValue> output) throws java.io.IOException {
         java.util.Objects.requireNonNull(output, "output");
         BytePathPlan plan = this.bytePathPlan;
+        boolean canFastLenient = strictOptions == null && shape != ProgramShape.IDENTITY && plan != null;
         boolean canFastStrict = strictOptions != null
                 && shape != ProgramShape.IDENTITY
                 && plan != null
@@ -536,19 +537,27 @@ public final class JqProgram {
                         == io.hyperfoil.tools.jjq.value.ParseOptions.DuplicatePolicy.TRUST_UNIQUE;
         VirtualMachine vm = null;
         try {
+            if (!canFastLenient && !canFastStrict) {
+                JqValue val;
+                while ((val = reader.nextValue()) != null) {
+                    if (shape == ProgramShape.IDENTITY) {
+                        output.accept(val);
+                        continue;
+                    }
+                    if (vm == null) vm = vmPool.acquire();
+                    for (JqValue v : vm.execute(val)) {
+                        output.accept(v);
+                    }
+                }
+                return;
+            }
             byte[] raw;
             while ((raw = reader.nextRawBytes()) != null) {
                 if (strictOptions == null) {
-                    if (shape == ProgramShape.IDENTITY) {
-                        output.accept(JqValues.parse(raw));
+                    JqValue extracted = plan.execute(raw, 0, raw.length);
+                    if (extracted != null) {
+                        output.accept(extracted);
                         continue;
-                    }
-                    if (plan != null) {
-                        JqValue extracted = plan.execute(raw, 0, raw.length);
-                        if (extracted != null) {
-                            output.accept(extracted);
-                            continue;
-                        }
                     }
                     JqValue val = JqValues.parse(raw);
                     if (vm == null) vm = vmPool.acquire();
@@ -556,23 +565,17 @@ public final class JqProgram {
                         output.accept(v);
                     }
                 } else {
-                    if (canFastStrict) {
-                        try {
-                            JqValue extracted = plan.execute(raw, 0, raw.length);
-                            if (extracted != null
-                                    && JqValues.strictValidate(raw, 0, raw.length, strictOptions)) {
-                                output.accept(extracted);
-                                continue;
-                            }
-                        } catch (RuntimeException | StackOverflowError ignored) {
-                            // Fall through to full strict parse for exact error/result.
+                    try {
+                        JqValue extracted = plan.execute(raw, 0, raw.length);
+                        if (extracted != null
+                                && JqValues.strictValidate(raw, 0, raw.length, strictOptions)) {
+                            output.accept(extracted);
+                            continue;
                         }
+                    } catch (RuntimeException | StackOverflowError ignored) {
+                        // Fall through to full strict parse for exact error/result.
                     }
                     JqValue val = JqValues.parseStrict(raw, strictOptions);
-                    if (shape == ProgramShape.IDENTITY) {
-                        output.accept(val);
-                        continue;
-                    }
                     if (vm == null) vm = vmPool.acquire();
                     for (JqValue v : vm.execute(val)) {
                         output.accept(v);

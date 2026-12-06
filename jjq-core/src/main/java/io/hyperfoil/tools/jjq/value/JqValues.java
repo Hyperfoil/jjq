@@ -2865,8 +2865,8 @@ public final class JqValues {
     }
 
     static final class JsonByteReader {
-        final byte[] data;
-        final int end;
+        byte[] data;
+        int end;
         int pos;
         // Document start for error positions (strict mode); reader pos may
         // begin past leading whitespace/BOM skipping.
@@ -2934,6 +2934,17 @@ public final class JqValues {
             int shapeBound;
             int shapeHotMask;
             int prevSlot;
+            boolean scratchDirty;
+
+            void clearScratchValues() {
+                scratchDirty = false;
+                Object[][] table = scratch;
+                if (table == null) return;
+                for (int i = 1; i < table.length; i += 2) {
+                    Object[] v = table[i];
+                    if (v != null) java.util.Arrays.fill(v, null);
+                }
+            }
         }
 
         private ReaderAux aux() {
@@ -2964,6 +2975,9 @@ public final class JqValues {
             final long[] mask0;
             final long[] word1;
             final int[] totalLens; // raw.length + 3 ('"' + raw + '"' + ':'), or -1 if escaped
+            // True when another promoted shape in the same reader shares keys[0]
+            // (e.g. polymorphic records starting with a discriminator like "type").
+            boolean sharedKey0;
 
             KeyShape(String[] keys, byte[][] rawBytes, long[] word0, long[] mask0,
                      long[] word1, int[] totalLens) {
@@ -3052,6 +3066,21 @@ public final class JqValues {
             this.end = end;
         }
 
+        void reset(byte[] data, int offset, int end) {
+            this.data = data;
+            this.pos = offset;
+            this.end = end;
+            this.base = offset;
+        }
+
+        void clearInput() {
+            this.data = null;
+            ReaderAux a = this.aux;
+            if (a != null && a.scratchDirty) {
+                a.clearScratchValues();
+            }
+        }
+
         String[] growKeys(int depth, String[] keys, int count) {
             ReaderAux a = aux();
             Object[][] table = a.scratch;
@@ -3087,6 +3116,7 @@ public final class JqValues {
                 table[2 * depth + 1] = v;
             }
             System.arraycopy(values, 0, v, 0, count);
+            a.scratchDirty = true;
             return v;
         }
 
@@ -3227,6 +3257,16 @@ public final class JqValues {
                 if (sc == null) {
                     sc = new KeyShape[SCHEMA_CACHE_SIZE];
                     a.shapeCache = sc;
+                } else {
+                    String k0 = keys[0];
+                    int bound = a.shapeBound;
+                    for (int i = 0; i < bound; i++) {
+                        KeyShape other = sc[i];
+                        if (other != null && i != idx && other.keys[0] == k0) {
+                            other.sharedKey0 = true;
+                            shape.sharedKey0 = true;
+                        }
+                    }
                 }
                 sc[idx] = shape;
                 if (idx >= a.shapeBound) a.shapeBound = idx + 1;
@@ -3295,6 +3335,54 @@ public final class JqValues {
                 return null;
             }
             return matchShapeAtKey0Short(d, p, e, predicted);
+        }
+
+        /** Match key 1 of {@code shape} against {@code d[p..e)} using pre-loaded {@code lead}. */
+        private static int matchKey1(KeyShape shape, byte[] d, int p, int e, long lead) {
+            int tl = shape.totalLens[1];
+            if (tl <= 0) return -1;
+            if (tl <= 8) {
+                long m = shape.mask0[1];
+                long w = shape.word0[1];
+                if ((lead & m) == w) return p + tl;
+                long mk = m >>> 8;
+                return (lead & mk) == (w & mk) ? p + tl - 1 : -1;
+            }
+            if (lead != shape.word0[1]) return -1;
+            if (tl <= 16 && p + tl <= e && SwarUtil.loadLong(d, p + tl - 8) == shape.word1[1]) {
+                return p + tl;
+            }
+            byte[] exp = shape.rawBytes[1];
+            int k1 = p + 1;
+            int cl = k1 + exp.length;
+            if (cl < e && d[cl] == '"'
+                    && java.util.Arrays.equals(d, k1, cl, exp, 0, exp.length)) {
+                return (cl + 1 < e && d[cl + 1] == ':') ? cl + 2 : cl + 1;
+            }
+            return -1;
+        }
+
+        /** Pivot on a key-1 mismatch between promoted shapes sharing key 0 (e.g. "type"). */
+        KeyShape matchShapeAtKey1(byte[] d, int p, int e, KeyShape missed) {
+            ReaderAux a = aux;
+            KeyShape[] sc = a != null ? a.shapeCache : null;
+            if (sc == null || p + 8 > e) return null;
+            String k0 = missed.keys[0];
+            long lead = SwarUtil.loadLong(d, p);
+            int bound = a.shapeBound;
+            for (int i = 0; i < bound; i++) {
+                KeyShape shape = sc[i];
+                if (shape == null || shape == missed || shape.keys.length <= 1 || shape.keys[0] != k0) {
+                    continue;
+                }
+                int next = matchKey1(shape, d, p, e, lead);
+                if (next >= 0) {
+                    a.shapeHotMask |= (1 << i);
+                    pos = next;
+                    return shape;
+                }
+            }
+            return null;
         }
 
         /** Tail fallback when fewer than 8 bytes remain at key 0 (cannot load a full long). */
@@ -3424,6 +3512,71 @@ public final class JqValues {
         JqValue result = parseValueBytes(reader, 0);
         setSourceLength(result, length);
         return result;
+    }
+
+    static JsonByteReader newStreamRecordReader(ParseOptions strictOptions) {
+        var reader = new JsonByteReader(null, 0, 0);
+        if (strictOptions != null) {
+            reader.strict = true;
+            reader.maxDepth = strictOptions.maxDepth();
+            reader.setDuplicatePolicy(strictOptions.duplicatePolicy());
+            reader.loneReplace = strictOptions.loneSurrogatePolicy() == ParseOptions.LoneSurrogatePolicy.REPLACE;
+        }
+        return reader;
+    }
+
+    static JqValue parseStreamRecordLenient(JsonByteReader reader, byte[] bytes) {
+        int offset = 0;
+        int end = bytes.length;
+        while (offset < end && isWsByte(bytes[offset])) offset++;
+        if (end - offset >= 3 && (bytes[offset] & 0xFF) == 0xEF
+                && (bytes[offset + 1] & 0xFF) == 0xBB && (bytes[offset + 2] & 0xFF) == 0xBF) {
+            offset += 3;
+            while (offset < end && isWsByte(bytes[offset])) offset++;
+        }
+        reader.reset(bytes, offset, end);
+        try {
+            JqValue result = parseValueBytes(reader, 0);
+            setSourceLength(result, bytes.length);
+            return result;
+        } finally {
+            reader.clearInput();
+        }
+    }
+
+    static JqValue parseStreamRecordStrict(JsonByteReader reader, byte[] bytes, ParseOptions options) {
+        validateStrictInput(bytes, 0, bytes.length, options);
+        int offset = 0;
+        int end = bytes.length;
+        int docStart = 0;
+        while (offset < end && isWsByte(bytes[offset])) offset++;
+        if (offset >= end) return JqNull.NULL;
+        if (end - offset >= 3 && (bytes[offset] & 0xFF) == 0xEF
+                && (bytes[offset + 1] & 0xFF) == 0xBB && (bytes[offset + 2] & 0xFF) == 0xBF) {
+            if (options.bomPolicy() == ParseOptions.BomPolicy.REJECT) {
+                StringBuilder sb = new StringBuilder("Byte-order mark (BOM) rejected");
+                appendPosition(sb, bytes, docStart, offset);
+                throw new IllegalArgumentException(sb.toString());
+            }
+            offset += 3;
+            while (offset < end && isWsByte(bytes[offset])) offset++;
+        }
+        if (offset >= end) return JqNull.NULL;
+        reader.reset(bytes, offset, end);
+        try {
+            JqValue result = parseValueBytes(reader, 0);
+            reader.skipWs();
+            if (reader.pos < reader.end) {
+                String input = new String(bytes, StandardCharsets.UTF_8).trim();
+                throw new IllegalArgumentException(
+                        "Invalid numeric literal at EOF at line 1, column " + input.length()
+                                + " (while parsing '" + input + "')");
+            }
+            setSourceLength(result, bytes.length);
+            return result;
+        } finally {
+            reader.clearInput();
+        }
     }
 
     /**
@@ -4056,7 +4209,109 @@ public final class JqValues {
             if (p >= e || d[p] != '"') {
                 throw new IllegalArgumentException("Expected '\"' for object key");
             }
+            if (count == 1 && predicted.sharedKey0) {
+                return parseObjectAfterKey1Mismatch(r, depth, predicted, values);
+            }
             return parseObjectBytesGeneral(r, depth, predicted.keys, values, count);
+        }
+    }
+
+    /**
+     * Cold pivot when two promoted shapes share key 0 (e.g. polymorphic records
+     * discriminated by {@code "type"}) and mismatch at key 1. Kept out of
+     * {@link #tryParseObjectWithShape} so its shape/array locals stay loop-invariant.
+     */
+    private static JqObject parseObjectAfterKey1Mismatch(JsonByteReader r, int depth,
+                                                         JsonByteReader.KeyShape missed,
+                                                         JqValue[] values) {
+        final byte[] d = r.data;
+        final int e = r.end;
+        int p = r.pos;
+        JsonByteReader.KeyShape alt = r.matchShapeAtKey1(d, p, e, missed);
+        if (alt == null) {
+            return parseObjectBytesGeneral(r, depth, missed.keys, values, 1);
+        }
+        final int expectedLen = alt.rawBytes.length;
+        final JqValue[] target = values.length == expectedLen
+                ? values
+                : java.util.Arrays.copyOf(values, expectedLen);
+        final long[] w0 = alt.word0;
+        final long[] m0 = alt.mask0;
+        final long[] w1 = alt.word1;
+        final int[] tls = alt.totalLens;
+        final byte[][] raw = alt.rawBytes;
+        int count = 1;
+        boolean colonConsumed = (r.pos == p + tls[1]);
+        while (true) {
+            if (!colonConsumed) {
+                r.skipWs();
+                if (r.strict && (r.pos >= e || d[r.pos] != ':')) {
+                    throw strictError(r, "Expected ':' in object");
+                }
+                r.pos++; // skip :
+            }
+            target[count++] = parseValueBytes(r, depth);
+            r.skipWs();
+            p = r.pos;
+            if (p >= e || d[p] == '}') {
+                if (p >= e && r.strict) throw strictError(r, "Unterminated object");
+                r.pos = p + 1;
+                if (count == expectedLen) {
+                    r.previousShape = alt;
+                    return JqObject.ofArrays(alt.keys, target, count);
+                }
+                JqValue[] exactVals = java.util.Arrays.copyOf(target, count);
+                String[] sharedKeys = r.findSharedKeys(alt.keys, count);
+                if (sharedKeys != null) {
+                    return JqObject.ofArrays(sharedKeys, exactVals, count);
+                }
+                String[] exactKeys = java.util.Arrays.copyOf(alt.keys, count);
+                r.rememberKeys(exactKeys);
+                return JqObject.ofArrays(exactKeys, exactVals, count);
+            }
+            if (r.strict && d[p] != ',') {
+                throw strictError(r, "Expected ',' or '}' in object");
+            }
+            r.pos = ++p; // skip ,
+            if (p < e && (d[p] & 0xFF) <= ' ') {
+                r.skipWs();
+                p = r.pos;
+            }
+            if (count < expectedLen) {
+                int tl = tls[count];
+                if (tl > 0) {
+                    if (tl <= 8) {
+                        if (p + 8 <= e && (SwarUtil.loadLong(d, p) & m0[count]) == w0[count]) {
+                            r.pos = p + tl;
+                            colonConsumed = true;
+                            continue;
+                        }
+                    } else if (tl <= 16) {
+                        if (p + tl <= e && SwarUtil.loadLong(d, p) == w0[count]
+                                && SwarUtil.loadLong(d, p + tl - 8) == w1[count]) {
+                            r.pos = p + tl;
+                            colonConsumed = true;
+                            continue;
+                        }
+                    }
+                    if (p >= e || d[p] != '"') {
+                        throw new IllegalArgumentException("Expected '\"' for object key");
+                    }
+                    byte[] exp = raw[count];
+                    int start = p + 1;
+                    int close = start + exp.length;
+                    if (close < e && d[close] == '"'
+                            && java.util.Arrays.equals(d, start, close, exp, 0, exp.length)) {
+                        r.pos = close + 1;
+                        colonConsumed = false;
+                        continue;
+                    }
+                }
+            }
+            if (p >= e || d[p] != '"') {
+                throw new IllegalArgumentException("Expected '\"' for object key");
+            }
+            return parseObjectBytesGeneral(r, depth, alt.keys, target, count);
         }
     }
 

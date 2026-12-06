@@ -299,4 +299,189 @@ class JsonStreamReaderTest {
             assertEquals(expected.get(expected.size() - 1), streamed.get(streamed.size() - 1), "last mismatch: " + name);
         }
     }
+
+    @Test
+    void reusesSchemaAndPromotesKeyShapesAcrossStreamRecords() throws Exception {
+        // 1. Homogeneous NDJSON (lenient + strict REJECT/KEEP_LAST) promotes 1 KeyShape
+        StringBuilder homog = new StringBuilder();
+        for (int i = 0; i < 10; i++) {
+            homog.append("{\"id\":").append(i)
+                 .append(",\"name\":\"user-").append(i)
+                 .append("\",\"active\":true,\"score\":").append(i * 1.5)
+                 .append(",\"k5\":1,\"k6\":2,\"k7\":3,\"k8\":4,\"k9\":5,\"k10\":6}\n");
+        }
+        byte[] homogBytes = utf8(homog.toString());
+        List<JqValue> expected = JqValues.parseAll(homogBytes);
+
+        try (var r = JqValues.stream(new ByteArrayInputStream(homogBytes))) {
+            List<JqValue> actual = new ArrayList<>();
+            JqValue v;
+            while ((v = r.nextValue()) != null) actual.add(v);
+            assertEquals(expected, actual);
+            assertEquals(1, r.promotedShapeCount(), "lenient NDJSON must promote KeyShape across records");
+            // Source length recorded per record for cache weighing / pre-sized serialization
+            assertEquals(expected.get(0).estimatedSizeInBytes(), actual.get(0).estimatedSizeInBytes());
+        }
+
+        for (ParseOptions opts : new ParseOptions[]{
+                ParseOptions.defaults(),
+                ParseOptions.defaults().withDuplicatePolicy(ParseOptions.DuplicatePolicy.KEEP_LAST),
+                ParseOptions.defaults().withDuplicatePolicy(ParseOptions.DuplicatePolicy.TRUST_UNIQUE)
+        }) {
+            try (var r = JqValues.streamStrict(new ByteArrayInputStream(homogBytes), opts)) {
+                List<JqValue> actual = new ArrayList<>();
+                JqValue v;
+                while ((v = r.nextValue()) != null) actual.add(v);
+                assertEquals(expected, actual);
+                assertEquals(1, r.promotedShapeCount(), "strict NDJSON must promote KeyShape: " + opts.duplicatePolicy());
+            }
+        }
+
+        // 2. Multi-schema polymorphic NDJSON (shared key 0 "type", varying arities + shared 2-key prefix)
+        StringBuilder multi = new StringBuilder();
+        for (int i = 0; i < 20; i++) {
+            int k = i % 4;
+            if (k == 0) multi.append("{\"type\":\"a\",\"x\":").append(i).append(",\"y\":1}\n");
+            else if (k == 1) multi.append("{\"type\":\"b\",\"p\":1,\"q\":2,\"r\":3,\"s\":4,\"t\":").append(i).append("}\n");
+            else if (k == 2) multi.append("{\"type\":\"c\",\"z\":").append(i).append("}\n");
+            else multi.append("{\"type\":\"a\",\"x\":").append(i).append(",\"alt\":true,\"extra\":\"v\"}\n");
+        }
+        byte[] multiBytes = utf8(multi.toString());
+        List<JqValue> multiExpected = JqValues.parseAll(multiBytes);
+        try (var r = JqValues.stream(new ByteArrayInputStream(multiBytes))) {
+            List<JqValue> actual = r.values().toList();
+            assertEquals(multiExpected, actual);
+            assertEquals(4, r.promotedShapeCount(), "polymorphic NDJSON must promote all 4 shapes");
+        }
+        try (var r = JqValues.streamStrict(new ByteArrayInputStream(multiBytes), ParseOptions.defaults())) {
+            List<JqValue> actual = r.values().toList();
+            assertEquals(multiExpected, actual);
+            assertEquals(4, r.promotedShapeCount(), "strict polymorphic NDJSON must promote all 4 shapes");
+        }
+        // Duplicate key on a promoted polymorphic branch must still be caught in strict REJECT
+        byte[] polyDup = utf8(multi + "{\"type\":\"b\",\"p\":1,\"p\":2}\n");
+        try (var r = JqValues.streamStrict(new ByteArrayInputStream(polyDup), ParseOptions.defaults())) {
+            for (int i = 0; i < 20; i++) assertNotNull(r.nextValue());
+            assertThrows(IllegalArgumentException.class, r::nextValue);
+        }
+
+        // 3. Top-level array streaming promotes KeyShape across elements
+        StringBuilder arr = new StringBuilder("[");
+        for (int i = 0; i < 8; i++) {
+            if (i > 0) arr.append(',');
+            arr.append("{\"id\":").append(i).append(",\"label\":\"item-").append(i).append("\"}");
+        }
+        arr.append(']');
+        try (var r = JqValues.streamArrayStrict(new ByteArrayInputStream(utf8(arr.toString())))) {
+            int count = 0;
+            while (r.nextValue() != null) count++;
+            assertEquals(8, count);
+            assertEquals(1, r.promotedShapeCount(), "array stream must promote KeyShape across elements");
+        }
+    }
+
+    @Test
+    void deferredStringsRemainIsolatedAfterRefillsAndClose() throws Exception {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < 20; i++) {
+            sb.append("{\"id\":").append(i)
+              .append(",\"clean\":\"").append("payload-").append(i).append("-").append("x".repeat(40))
+              .append("\",\"esc\":\"line\\n").append(i).append("\\\"quoted\\\"\\\\end\"}\n");
+        }
+        byte[] bytes = utf8(sb.toString());
+        List<JqValue> retained = new ArrayList<>();
+        // Force frequent buffer compaction and growth with tiny 16-byte buffer + 5-byte chunks
+        try (var r = new JsonStreamReader(new ChunkedInputStream(bytes, 5, true), null, false, 16)) {
+            JqValue v;
+            while ((v = r.nextValue()) != null) {
+                retained.add(v);
+            }
+            assertEquals(1, r.promotedShapeCount());
+        }
+        // Materialize deferred strings ONLY after reader is fully drained and closed
+        assertEquals(20, retained.size());
+        for (int i = 0; i < 20; i++) {
+            JqValue v = retained.get(i);
+            assertEquals(i, v.getField("id").longValue());
+            assertEquals("payload-" + i + "-" + "x".repeat(40), v.getField("clean").stringValue());
+            assertEquals("line\n" + i + "\"quoted\"\\end", v.getField("esc").stringValue());
+        }
+    }
+
+    @Test
+    void strictChecksHoldAfterKeyShapePromotion() throws Exception {
+        // Promote KeyShape on 5 valid records, then feed duplicate key / invalid UTF-8 / lone surrogate
+        String valid5 = "{\"a\":1,\"b\":2}\n".repeat(5);
+
+        byte[] dupAfterPromote = utf8(valid5 + "{\"a\":1,\"a\":2}\n");
+        try (var r = JqValues.streamStrict(new ByteArrayInputStream(dupAfterPromote), ParseOptions.defaults())) {
+            for (int i = 0; i < 5; i++) assertNotNull(r.nextValue());
+            assertEquals(1, r.promotedShapeCount());
+            assertThrows(IllegalArgumentException.class, r::nextValue, "duplicate key must still fail after promotion");
+        }
+        ParseOptions keepLast = ParseOptions.defaults().withDuplicatePolicy(ParseOptions.DuplicatePolicy.KEEP_LAST);
+        try (var r = JqValues.streamStrict(new ByteArrayInputStream(dupAfterPromote), keepLast)) {
+            for (int i = 0; i < 5; i++) assertNotNull(r.nextValue());
+            assertEquals(1, r.promotedShapeCount());
+            JqValue last = r.nextValue();
+            assertEquals(2L, last.getField("a").longValue());
+            assertNull(r.nextValue());
+        }
+
+        // LoneSurrogatePolicy.REPLACE must stay active after promotion
+        ParseOptions replace = ParseOptions.defaults()
+                .withLoneSurrogatePolicy(ParseOptions.LoneSurrogatePolicy.REPLACE);
+        byte[] loneAfterPromote = utf8(valid5 + "{\"a\":\"\\uD800\",\"b\":2}\n");
+        try (var r = JqValues.streamStrict(new ByteArrayInputStream(loneAfterPromote), replace)) {
+            for (int i = 0; i < 5; i++) assertNotNull(r.nextValue());
+            assertEquals(1, r.promotedShapeCount());
+            JqValue last = r.nextValue();
+            assertEquals("\uFFFD", last.getField("a").stringValue());
+        }
+
+        // Trailing garbage on a framed scalar must fail strict parse after promotion
+        byte[] badScalarAfterPromote = utf8(valid5 + "123abc\n");
+        try (var r = JqValues.streamStrict(new ByteArrayInputStream(badScalarAfterPromote), ParseOptions.defaults())) {
+            for (int i = 0; i < 5; i++) assertNotNull(r.nextValue());
+            assertThrows(IllegalArgumentException.class, r::nextValue);
+        }
+    }
+
+    @Test
+    void escapeAndSwarWordBoundaryFramingAcrossChunkSizes() throws Exception {
+        // Place \" and \\" across every modulo-8 offset in both containers and standalone strings
+        StringBuilder sb = new StringBuilder();
+        for (int pad = 0; pad <= 10; pad++) {
+            String p = "a".repeat(pad);
+            sb.append("{\"k\":\"").append(p).append("\\\"}\\\"\",\"e\":\"").append(p).append("\\\\\"}\n");
+            sb.append('"').append(p).append("\\\"mid\\\\\"").append('\n');
+        }
+        sb.append("1234567890 true false null -0.5e2\n");
+        byte[] bytes = utf8(sb.toString());
+        List<JqValue> expected = JqValues.parseAll(bytes);
+
+        for (int chunk : new int[]{1, 2, 3, 7, 8, 9, 16, bytes.length}) {
+            try (var r = new JsonStreamReader(new ChunkedInputStream(bytes, chunk, false),
+                    ParseOptions.defaults(), false, 16)) {
+                List<JqValue> actual = r.values().toList();
+                assertEquals(expected, actual, "escape framing mismatch at chunk=" + chunk);
+            }
+        }
+    }
+
+    @Test
+    void jqProgramIdentityStreamUsesReusedReader() throws Exception {
+        String ndjson = "{\"id\":1,\"k\":\"a\"}\n".repeat(6);
+        byte[] bytes = utf8(ndjson);
+        List<JqValue> expected = JqValues.parseAll(bytes);
+
+        List<JqValue> lenientOut = new ArrayList<>();
+        JqProgram.compile(".").applyStream(new ByteArrayInputStream(bytes), lenientOut::add);
+        assertEquals(expected, lenientOut);
+
+        List<JqValue> strictOut = new ArrayList<>();
+        JqProgram.compile(".").applyStreamStrict(
+                new ByteArrayInputStream(bytes), ParseOptions.defaults(), strictOut::add);
+        assertEquals(expected, strictOut);
+    }
 }
