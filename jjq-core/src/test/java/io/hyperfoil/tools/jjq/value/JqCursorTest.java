@@ -936,4 +936,131 @@ class JqCursorTest {
         assertTrue(ac.endInput());
         assertEquals(java.util.List.of("a", "b"), names);
     }
+
+    @Test
+    void readDoubleFastPathAndBoundaries() {
+        // Accepted integers, decimals, and exponents must match parseStrict bit-for-bit
+        String[] accepted = {
+                "0", "-0", "1", "-42", "999999999999999999", "-999999999999999999",
+                "0.0", "-0.0", "3.14", "-0.125", "1234567890.12345", "0.00000000000001",
+                "1e0", "1E0", "1e+5", "1e-5", "-2.5e3", "1.25E-2",
+                "1e0000000000005", "1e0000000000", "1e18", "1e-18", "0.0001e-18"
+        };
+        for (String lit : accepted) {
+            byte[] raw = bytes(lit);
+            JqValues.JqCursor c = JqValues.strictCursor(raw);
+            assertTrue(c.readDouble(), "readDouble should accept: " + lit);
+            assertTrue(c.endInput(), "readDouble should consume all bytes: " + lit);
+            double expected = JqValues.parseStrict(raw).doubleValue();
+            assertEquals(Double.doubleToRawLongBits(expected),
+                    Double.doubleToRawLongBits(c.doubleValue()),
+                    "bit mismatch for: " + lit);
+        }
+
+        // Fallback cases (out of fast window or invalid syntax): must return false
+        String[] fallback = {
+                "", "-", ".", ".5", "00", "01", "-01", "01.5",
+                "1000000000000000000",   // 19-digit integer
+                "1234567890.123456",     // 16 total digits
+                "0." + "9".repeat(50),   // huge fraction digit run (long wraparound)
+                "1.", "1.e2", "1e", "1e+", "1e-", "1e19", "1e-19",
+                "1e1234567890",          // 10-digit exponent
+                "0.000001e-17",          // scale = 23 > 22
+                "abc", "true"
+        };
+        for (String lit : fallback) {
+            byte[] raw = bytes(lit);
+            JqValues.JqCursor c = JqValues.strictCursor(raw);
+            assertFalse(c.readDouble(), "readDouble should decline to fallback: " + lit);
+        }
+    }
+
+    @Test
+    void wordLevelHashFieldNameAndSwarDispatchAgreement() {
+        // Cover key lengths 0..32 (every SWAR lane, exact 8/16/24 boundaries,
+        // UTF-8 multi-byte keys, and >24B keys sharing prefix + suffix to test collision handling)
+        java.util.List<String> nameList = new java.util.ArrayList<>();
+        for (int len = 0; len <= 32; len++) {
+            nameList.add("k".repeat(len));
+        }
+        nameList.add("café");
+        nameList.add("日本語キーテスト");
+        String prefix16 = "0123456789abcdef";
+        String suffix8 = "zyxwvuts";
+        nameList.add(prefix16 + "AAA" + suffix8); // 27B collision pair #1
+        nameList.add(prefix16 + "BBB" + suffix8); // 27B collision pair #2
+        String unknownCollide = prefix16 + "CCC" + suffix8;
+
+        String[] names = nameList.toArray(new String[0]);
+        byte[][] known = wires(names);
+        int[] hashes = new int[known.length];
+        for (int i = 0; i < known.length; i++) {
+            hashes[i] = JqValues.hashFieldName(known[i], 0, known[i].length);
+        }
+        int[] slots = JqValues.buildKeySlots(known, hashes);
+        // Verify the two >24B collision keys actually share a word-hash (exercises collision probing)
+        assertEquals(hashes[names.length - 2], hashes[names.length - 1]);
+        assertEquals(hashes[names.length - 1],
+                JqValues.hashFieldName(bytes(unknownCollide), 0, unknownCollide.length()));
+
+        // Reverse order forces positionalHint miss on key 0 -> SWAR scanAndHashKey for every key
+        StringBuilder rev = new StringBuilder("{");
+        for (int i = names.length - 1; i >= 0; i--) {
+            if (i < names.length - 1) rev.append(',');
+            rev.append('"').append(names[i]).append("\":").append(i);
+        }
+        rev.append(",\"").append(unknownCollide).append("\":999}");
+        byte[] revBytes = bytes(rev.toString());
+
+        for (boolean useTable : new boolean[] {false, true}) {
+            JqValues.JqCursor c = JqValues.strictCursor(revBytes);
+            assertTrue(c.beginDocument() && c.beginObject());
+            for (int expectedIdx = names.length - 1; expectedIdx >= 0; expectedIdx--) {
+                assertTrue(c.nextField());
+                int got = useTable ? c.fieldIndexTable(known, hashes, slots)
+                        : c.fieldIndexHashed(known, hashes);
+                assertEquals(expectedIdx, got, "table=" + useTable + " key=" + names[expectedIdx]);
+                assertTrue(c.expectColon() && c.readInt() && c.intValue() == expectedIdx);
+            }
+            // Colliding unknown key must resolve to UNKNOWN_FIELD and skip cleanly
+            assertTrue(c.nextField());
+            int unk = useTable ? c.fieldIndexTable(known, hashes, slots)
+                    : c.fieldIndexHashed(known, hashes);
+            assertEquals(JqValues.JqCursor.UNKNOWN_FIELD, unk, "colliding unknown table=" + useTable);
+            assertTrue(c.skipUnknownField());
+            assertFalse(c.nextField());
+            assertTrue(c.endInput());
+        }
+
+        // Near-EOF tail path (< 8 bytes remaining from key start -> scanAndHashKeyTail)
+        byte[][] shortKnown = wires(new String[] {"x", "a"});
+        int[] shortHashes = {
+                JqValues.hashFieldName(shortKnown[0], 0, shortKnown[0].length),
+                JqValues.hashFieldName(shortKnown[1], 0, shortKnown[1].length)
+        };
+        int[] shortSlots = JqValues.buildKeySlots(shortKnown, shortHashes);
+        byte[] tiny = bytes("{\"a\":1}"); // start=2, end=7 (5 bytes remaining < 8)
+        for (boolean useTable : new boolean[] {false, true}) {
+            JqValues.JqCursor c = JqValues.strictCursor(tiny);
+            assertTrue(c.beginDocument() && c.beginObject() && c.nextField());
+            int got = useTable ? c.fieldIndexTable(shortKnown, shortHashes, shortSlots)
+                    : c.fieldIndexHashed(shortKnown, shortHashes);
+            assertEquals(1, got, "near-EOF tail table=" + useTable);
+            assertTrue(c.expectColon() && c.readInt() && c.intValue() == 1);
+            assertFalse(c.nextField());
+            assertTrue(c.endInput());
+        }
+
+        // Escaped keys across SWAR lanes 0..15 must return -1 (fallback)
+        for (int len = 0; len <= 15; len++) {
+            byte[] esc = bytes("{\"" + "a".repeat(len) + "\\n\":1,\"padding\":\"12345678\"}");
+            for (boolean useTable : new boolean[] {false, true}) {
+                JqValues.JqCursor c = JqValues.strictCursor(esc);
+                assertTrue(c.beginDocument() && c.beginObject() && c.nextField());
+                int got = useTable ? c.fieldIndexTable(shortKnown, shortHashes, shortSlots)
+                        : c.fieldIndexHashed(shortKnown, shortHashes);
+                assertEquals(-1, got, "escaped key len=" + len + " table=" + useTable);
+            }
+        }
+    }
 }

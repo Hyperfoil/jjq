@@ -1607,11 +1607,11 @@ public final class JqValues {
 
     /** Mutable parser state for byte[]-based parsing. */
     /**
-     * FNV-1a hash over a byte range: the single-pass name hash shared by
-     * {@link JqCursor#fieldIndexHashed}. Pure function of the bytes, so
-     * build time (reader constructors) and request time (cursor scan,
-     * which inlines the same arithmetic) agree by construction — pinned
-     * by the cursor differential test.
+     * Word-level hash over a byte range: the name hash shared by
+     * {@link JqCursor#fieldIndexHashed} and {@link JqCursor#fieldIndexTable}.
+     * Pure function of the bytes, so build time (reader constructors) and
+     * request time (cursor SWAR scan, which uses the same word hash) agree
+     * by construction — pinned by the cursor differential test.
      *
      * @param d     source bytes
      * @param start inclusive start
@@ -1619,12 +1619,24 @@ public final class JqValues {
      * @return the 32-bit hash
      */
     public static int hashFieldName(byte[] d, int start, int end) {
-        int h = 0x811c9dc5;
-        for (int p = start; p < end; p++) {
-            h ^= d[p] & 0xFF;
-            h *= 0x01000193;
+        int len = end - start;
+        if (len < 8) {
+            return hashFieldShort(packShortBytes(d, start, len), len);
         }
-        return h;
+        long w0 = SwarUtil.loadLong(d, start);
+        long wLast = SwarUtil.loadLong(d, end - 8);
+        long w1 = len > 16 ? SwarUtil.loadLong(d, start + 8) : 0L;
+        return hashKeyWords(w0, w1, wLast, len);
+    }
+
+    /**
+     * Single-multiply hash for {@code < 8}-byte keys (byte 7 is always 0,
+     * so every byte 0..6 avalanches into bits 0..31 after {@code h ^ (h >>> 32)}
+     * and {@link #mix(int)}).
+     */
+    private static int hashFieldShort(long w0, int keyLen) {
+        long h = (w0 * 0x9E3779B97F4A7C15L) ^ (keyLen * 0x9E3779B1L);
+        return (int) (h ^ (h >>> 32));
     }
 
     /**
@@ -1971,10 +1983,11 @@ public final class JqValues {
         public int fieldIndexHashed(byte[][] known, int[] hashes) {
             commaRequired = true;
             JsonByteReader r = this.r;
-            if (r.pos >= r.end || (r.data[r.pos] & 0xFF) != '"') return -1;
-            byte[] d = r.data;
+            int p = r.pos;
             int e = r.end;
-            int start = r.pos + 1;
+            byte[] d = r.data;
+            if (p >= e || d[p] != '"') return -1;
+            int start = p + 1;
             int hint = positionalHint;
             if (hint >= 0 && hint < known.length) {
                 byte[] k = known[hint];
@@ -1986,20 +1999,19 @@ public final class JqValues {
                     return hint;
                 }
                 // Not the hinted key: the document is not in field order
-                // here — stop hinting it and take the fused scan below.
+                // here — stop hinting it and take the SWAR scan below.
                 positionalHint = -1;
             }
-            int h = 0x811c9dc5;
-            int p = start;
-            while (p < e) {
-                int b = d[p] & 0xFF;
-                if (b == '"') break;
-                if (b == '\\') return -1;
-                h ^= b;
-                h *= 0x01000193;
-                p++;
-            }
-            if (p >= e) return -1;
+            return fieldIndexHashedSlow(r, d, start, e, known, hashes);
+        }
+
+        /** Out-of-order / unknown-key path kept out of line so the hint fast path stays well under FreqInlineSize. */
+        private static int fieldIndexHashedSlow(JsonByteReader r, byte[] d, int start, int e,
+                byte[][] known, int[] hashes) {
+            long packed = scanAndHashKey(d, start, e);
+            if (packed < 0) return -1;
+            int p = (int) (packed >>> 32);
+            int h = (int) packed;
             int len = p - start;
             int n = Math.min(known.length, hashes.length);
             for (int i = 0; i < n; i++) {
@@ -2022,7 +2034,7 @@ public final class JqValues {
         /**
          * Hashed key dispatch for WIDE readers (more keys than the
          * processor's {@code KEY_TABLE_ABOVE_KEYS} threshold): identical to
-         * {@link #fieldIndexHashed} — same hint block, same fused scan, same
+         * {@link #fieldIndexHashed} — same hint block, same SWAR scan, same
          * fallback contract — but the match probes the reader's
          * open-addressing slot table ({@link JqValues#buildKeySlots})
          * instead of scanning every key hash linearly. The two methods must
@@ -2032,10 +2044,11 @@ public final class JqValues {
         public int fieldIndexTable(byte[][] known, int[] hashes, int[] slots) {
             commaRequired = true;
             JsonByteReader r = this.r;
-            if (r.pos >= r.end || (r.data[r.pos] & 0xFF) != '"') return -1;
-            byte[] d = r.data;
+            int p = r.pos;
             int e = r.end;
-            int start = r.pos + 1;
+            byte[] d = r.data;
+            if (p >= e || d[p] != '"') return -1;
+            int start = p + 1;
             int hint = positionalHint;
             if (hint >= 0 && hint < known.length) {
                 byte[] k = known[hint];
@@ -2047,20 +2060,19 @@ public final class JqValues {
                     return hint;
                 }
                 // Not the hinted key: the document is not in field order
-                // here — stop hinting it and take the fused scan below.
+                // here — stop hinting it and take the SWAR scan below.
                 positionalHint = -1;
             }
-            int h = 0x811c9dc5;
-            int p = start;
-            while (p < e) {
-                int b = d[p] & 0xFF;
-                if (b == '"') break;
-                if (b == '\\') return -1;
-                h ^= b;
-                h *= 0x01000193;
-                p++;
-            }
-            if (p >= e) return -1;
+            return fieldIndexTableSlow(r, d, start, e, known, hashes, slots);
+        }
+
+        /** Out-of-order / unknown-key table probe kept out of line so the hint fast path inlines for wide readers too. */
+        private static int fieldIndexTableSlow(JsonByteReader r, byte[] d, int start, int e,
+                byte[][] known, int[] hashes, int[] slots) {
+            long packed = scanAndHashKey(d, start, e);
+            if (packed < 0) return -1;
+            int p = (int) (packed >>> 32);
+            int h = (int) packed;
             int len = p - start;
             // Hash fast-reject before touching key bytes (the intern-table
             // sizing lesson); the load factor leaves an empty slot for
@@ -2082,6 +2094,74 @@ public final class JqValues {
                 }
                 slot = (slot + 1) & mask;
             }
+        }
+
+        /**
+         * SWAR scan for an unescaped key closing quote starting at {@code start}
+         * and compute its word-level {@link #hashFieldName} hash. Returns
+         * {@code ((long) quotePos << 32) | (hash & 0xFFFFFFFFL)} ({@code >= 0}),
+         * or {@code -1L} on escape or EOF.
+         *
+         * <p>The {@code >= 8}-byte loop and EOF tail stay out of line so short-key
+         * callers keep native code well under HotSpot's {@code InlineSmallCode}.</p>
+         */
+        private static long scanAndHashKey(byte[] d, int start, int e) {
+            if (start + 8 <= e) {
+                long w0 = SwarUtil.loadLong(d, start);
+                long q = w0 ^ SwarUtil.QUOTE_PATTERN;
+                long b = w0 ^ SwarUtil.BACKSLASH_PATTERN;
+                long quoteHits = (q - 0x0101010101010101L) & ~q & 0x8080808080808080L;
+                long bsHits = (b - 0x0101010101010101L) & ~b & 0x8080808080808080L;
+                long hit = quoteHits | bsHits;
+                if (hit != 0) {
+                    long first = hit & -hit;
+                    if ((bsHits & first) != 0) return -1L;
+                    // first has bit (8*len + 7) set; (first >>> 7) - 1 masks bytes 0..len-1
+                    // in parallel with tzcnt (and yields 0L when len == 0).
+                    long masked = w0 & ((first >>> 7) - 1);
+                    int len = SwarUtil.getIndex(hit);
+                    int h = hashFieldShort(masked, len);
+                    return ((long) (start + len) << 32) | (h & 0xFFFFFFFFL);
+                }
+                return scanAndHashLongKey(d, start, e, w0);
+            }
+            return scanAndHashKeyTail(d, start, start, e);
+        }
+
+        private static long scanAndHashLongKey(byte[] d, int start, int e, long w0) {
+            int p = start + 8;
+            while (p + 8 <= e) {
+                long word = SwarUtil.loadLong(d, p);
+                long q = word ^ SwarUtil.QUOTE_PATTERN;
+                long b = word ^ SwarUtil.BACKSLASH_PATTERN;
+                long quoteHits = (q - 0x0101010101010101L) & ~q & 0x8080808080808080L;
+                long bsHits = (b - 0x0101010101010101L) & ~b & 0x8080808080808080L;
+                long hit = quoteHits | bsHits;
+                if (hit != 0) {
+                    if ((bsHits & (hit & -hit)) != 0) return -1L;
+                    p += SwarUtil.getIndex(hit);
+                    int len = p - start;
+                    long wLast = SwarUtil.loadLong(d, p - 8);
+                    long w1 = len > 16 ? SwarUtil.loadLong(d, start + 8) : 0L;
+                    int h = hashKeyWords(w0, w1, wLast, len);
+                    return ((long) p << 32) | (h & 0xFFFFFFFFL);
+                }
+                p += 8;
+            }
+            return scanAndHashKeyTail(d, start, p, e);
+        }
+
+        private static long scanAndHashKeyTail(byte[] d, int start, int p, int e) {
+            while (p < e) {
+                byte b = d[p];
+                if (b == '"') {
+                    int h = hashFieldName(d, start, p);
+                    return ((long) p << 32) | (h & 0xFFFFFFFFL);
+                }
+                if (b == '\\') return -1L;
+                p++;
+            }
+            return -1L;
         }
 
         /**
@@ -2603,75 +2683,24 @@ public final class JqValues {
             int p = r.pos;
             if (p >= e) return false;
             boolean negative = false;
-            if ((d[p] & 0xFF) == '-') {
+            if (d[p] == '-') {
                 negative = true;
                 if (++p >= e) return false;
             }
+            int intStart = p;
             long acc = 0;
-            int intDigits = 0;
             while (p < e) {
-                int c = (d[p] & 0xFF) - '0';
-                if (c < 0 || c > 9) break;
+                int c = d[p] - '0';
+                if (Integer.compareUnsigned(c, 9) > 0) break;
                 acc = acc * 10 + c;
-                intDigits++;
                 p++;
             }
-            if (intDigits == 0) return false;
+            int intDigits = p - intStart;
             // Canonical integers never start with a zero digit ("0" alone).
-            if (intDigits > 1 && (d[r.pos + (negative ? 1 : 0)] & 0xFF) == '0') return false;
-            boolean decimal = false;
-            long fracPart = 0;
-            int fracCount = 0;
-            if (p < e && (d[p] & 0xFF) == '.') {
-                decimal = true;
-                p++;
-                while (p < e) {
-                    int c = (d[p] & 0xFF) - '0';
-                    if (c < 0 || c > 9) break;
-                    // Count one digit past the fast-path gate: 16+ fraction
-                    // digits always fall back, so accumulation can stop there.
-                    if (fracCount < 16) {
-                        fracPart = fracPart * 10 + c;
-                        fracCount++;
-                    }
-                    p++;
-                }
-                if (fracCount == 0) return false;
-            }
-            int expValue = 0;
-            if (p < e && ((d[p] & 0xFF) == 'e' || (d[p] & 0xFF) == 'E')) {
-                decimal = true;
-                p++;
-                boolean expNegative = false;
-                if (p < e && (d[p] & 0xFF) == '-') {
-                    expNegative = true;
-                    p++;
-                } else if (p < e && (d[p] & 0xFF) == '+') {
-                    p++;
-                }
-                int expDigits = 0;
-                // Leading zeros are not significant in an exponent (issue
-                // #216, same skip as the parser): only significant digits
-                // count toward the fallback boundary below.
-                while (p + 1 < e && (d[p] & 0xFF) == '0'
-                        && (d[p + 1] & 0xFF) >= '0' && (d[p + 1] & 0xFF) <= '9') {
-                    p++;
-                }
-                while (p < e) {
-                    int c = (d[p] & 0xFF) - '0';
-                    if (c < 0 || c > 9) break;
-                    expValue = expValue * 10 + c;
-                    expDigits++;
-                    p++;
-                }
-                if (expDigits == 0) return false;
-                // Exponents of 10+ significant digits sit outside every fast
-                // path (int accumulation cannot carry them exactly) — leave
-                // them to the existing path, which parses the full literal.
-                if (expDigits > 9) return false;
-                if (expNegative) expValue = -expValue;
-            }
-            if (!decimal) {
+            if (intDigits == 0 || (intDigits > 1 && d[intStart] == '0')) return false;
+            // Fast exit for plain integers (no '.', 'e', 'E'): avoids decimal/exponent checks.
+            byte sep = p < e ? d[p] : 0;
+            if (sep != '.' && sep != 'e' && sep != 'E') {
                 if (intDigits > 18) return false;
                 // Integer-lexed: the same double the parser's long-backed
                 // number yields (negating zero keeps negative zero).
@@ -2680,9 +2709,56 @@ public final class JqValues {
                 r.pos = p;
                 return true;
             }
+            long fracPart = 0;
+            int fracCount = 0;
+            if (sep == '.') {
+                p++;
+                int fracStart = p;
+                while (p < e) {
+                    int c = d[p] - '0';
+                    if (Integer.compareUnsigned(c, 9) > 0) break;
+                    fracPart = fracPart * 10 + c;
+                    p++;
+                }
+                fracCount = p - fracStart;
+                if (fracCount == 0) return false;
+            }
+            int expValue = 0;
+            if (p < e && (d[p] == 'e' || d[p] == 'E')) {
+                p++;
+                boolean expNegative = false;
+                if (p < e) {
+                    byte sign = d[p];
+                    if (sign == '-') {
+                        expNegative = true;
+                        p++;
+                    } else if (sign == '+') {
+                        p++;
+                    }
+                }
+                // Leading zeros are not significant in an exponent (issue
+                // #216, same skip as the parser): only significant digits
+                // count toward the fallback boundary below.
+                while (p + 1 < e && d[p] == '0'
+                        && Integer.compareUnsigned(d[p + 1] - '0', 9) <= 0) {
+                    p++;
+                }
+                int expStart = p;
+                while (p < e) {
+                    int c = d[p] - '0';
+                    if (Integer.compareUnsigned(c, 9) > 0) break;
+                    expValue = expValue * 10 + c;
+                    p++;
+                }
+                int expDigits = p - expStart;
+                // Exponents of 10+ significant digits sit outside every fast
+                // path (int accumulation cannot carry them exactly) — leave
+                // them to the existing path, which parses the full literal.
+                if (expDigits == 0 || expDigits > 9) return false;
+                if (expNegative) expValue = -expValue;
+            }
             // Decimal fast window, mirroring the byte parser exactly.
-            if (intDigits > 15 || fracCount > 15 || intDigits + fracCount > 15
-                    || expValue < -18 || expValue > 18) {
+            if (intDigits + fracCount > 15 || expValue < -18 || expValue > 18) {
                 return false;
             }
             // Scales beyond +-22 have no exact power-of-ten double —
