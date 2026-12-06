@@ -20,10 +20,13 @@ public final class CompiledKeys {
 
     final String[] keys;
     final byte[][] bytes;
+    /** Pre-built word-level matcher when keys are non-empty, unique, <= MAX_SPECULATIVE_KEYS, and key 0 is plain. */
+    final JqValues.JsonByteReader.KeyShape shape;
 
-    private CompiledKeys(String[] keys, byte[][] bytes) {
+    private CompiledKeys(String[] keys, byte[][] bytes, JqValues.JsonByteReader.KeyShape shape) {
         this.keys = keys;
         this.bytes = bytes;
+        this.shape = shape;
     }
 
     /**
@@ -36,26 +39,47 @@ public final class CompiledKeys {
      */
     public static CompiledKeys of(String... keys) {
         Objects.requireNonNull(keys, "keys");
-        String[] canonical = new String[keys.length];
-        byte[][] encodings = new byte[keys.length][];
-        for (int i = 0; i < keys.length; i++) {
+        int n = keys.length;
+        String[] canonical = new String[n];
+        byte[][] encodings = new byte[n][];
+        boolean unique = n > 0 && n <= JqValues.JsonByteReader.MAX_SPECULATIVE_KEYS;
+        java.util.HashSet<String> seen = (unique && n > 8) ? new java.util.HashSet<>(n * 2) : null;
+        for (int i = 0; i < n; i++) {
             Objects.requireNonNull(keys[i], "keys[" + i + "]");
-            canonical[i] = JqValues.internFieldName(keys[i]);
+            String canon = JqValues.internFieldName(keys[i]);
+            canonical[i] = canon;
+            if (unique) {
+                if (seen != null) {
+                    if (!seen.add(canon)) unique = false;
+                } else {
+                    for (int j = 0; j < i; j++) {
+                        if (canonical[j] == canon || canonical[j].equals(canon)) {
+                            unique = false;
+                            break;
+                        }
+                    }
+                }
+            }
             byte[] encoded = keys[i].getBytes(StandardCharsets.UTF_8);
             // Any key containing '"', '\\', an unescaped control byte or an
             // unpaired surrogate cannot match raw JSON bytes directly; mark
-            // null so parseKeyWithSchema falls back to parseAndInternKeyBytes.
-            boolean clean = new String(encoded, StandardCharsets.UTF_8).equals(keys[i]);
-            for (byte b : encoded) {
-                int ub = b & 0xFF;
-                if (ub == '"' || ub == '\\' || ub < 0x20) {
-                    clean = false;
-                    break;
+            // null so KeyShape and parseKeyWithSchema fall back to parseAndInternKeyBytes.
+            boolean clean = !JqValues.hasUnpairedSurrogate(keys[i]);
+            if (clean) {
+                for (byte b : encoded) {
+                    int ub = b & 0xFF;
+                    if (ub == '"' || ub == '\\' || ub < 0x20) {
+                        clean = false;
+                        break;
+                    }
                 }
             }
             encodings[i] = clean ? encoded : null;
         }
-        return new CompiledKeys(canonical, encodings);
+        JqValues.JsonByteReader.KeyShape shape = unique
+                ? JqValues.JsonByteReader.KeyShape.of(canonical, encodings)
+                : null;
+        return new CompiledKeys(canonical, encodings, shape);
     }
 
     /** @return the number of compiled keys */

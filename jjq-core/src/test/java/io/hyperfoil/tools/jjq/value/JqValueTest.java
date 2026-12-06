@@ -2143,6 +2143,200 @@ class JqValueTest {
                         ParseOptions.defaults(), null).toJsonString());
     }
 
+    @Test
+    void schemaShapeHandlesKeyLengthsUtf8EmptyAndSpaced() {
+        // Empty (tl=3), <=5B (tl<=8), 6..13B (tl=9..16), >13B (tl>16), multi-byte UTF-8.
+        var schema = CompiledKeys.of(
+                "", "a", "abcde", "abcdef", "abcdefghijklm", "abcdefghijklmn", "caf\u00e9", "\uD83D\uDE00");
+        assertNotNull(schema.shape);
+        String compact = "{\"\":0,\"a\":1,\"abcde\":2,\"abcdef\":3,\"abcdefghijklm\":4,"
+                + "\"abcdefghijklmn\":5,\"caf\u00e9\":6,\"\uD83D\uDE00\":7}";
+        String spaced = " { \"\" : 0 , \"a\" : 1 , \"abcde\" : 2 , \"abcdef\" : 3 , "
+                + "\"abcdefghijklm\" : 4 , \"abcdefghijklmn\" : 5 , \"caf\u00e9\" : 6 , \"\uD83D\uDE00\" : 7 } ";
+        for (String doc : new String[]{compact, spaced}) {
+            byte[] bytes = doc.getBytes(StandardCharsets.UTF_8);
+            JqValue expected = JqValues.parseStrict(bytes, ParseOptions.defaults(), null);
+            JqObject actual = (JqObject) JqValues.parseStrict(bytes, ParseOptions.defaults(), schema);
+            assertEquals(expected, actual);
+            assertEquals(expected.toJsonString(), actual.toJsonString());
+            for (int i = 0; i < schema.size(); i++) {
+                assertSame(schema.keys[i], actual.keyAt(i));
+            }
+        }
+        // Tiny (< 8 bytes total) object hitting matchShapeAtKey0Short
+        var tinySchema = CompiledKeys.of("a");
+        assertNotNull(tinySchema.shape);
+        byte[] tiny = "{\"a\":1}".getBytes(StandardCharsets.UTF_8);
+        JqObject tinyObj = (JqObject) JqValues.parseStrict(tiny, ParseOptions.defaults(), tinySchema);
+        assertEquals(1, tinyObj.get("a").intValue());
+        assertSame(tinySchema.keys[0], tinyObj.keyAt(0));
+    }
+
+    @Test
+    void schemaWithDuplicateKeysEnforcesDuplicatePolicy() {
+        var dupSmall = CompiledKeys.of("a", "a");
+        assertNull(dupSmall.shape);
+
+        String[] wideKeys = new String[12];
+        for (int i = 0; i < 11; i++) wideKeys[i] = "k" + i;
+        wideKeys[11] = "k0";
+        var dupWide = CompiledKeys.of(wideKeys);
+        assertNull(dupWide.shape);
+
+        byte[] dupDoc = "{\"a\":1,\"a\":2}".getBytes(StandardCharsets.UTF_8);
+        IllegalArgumentException e = assertThrows(IllegalArgumentException.class,
+                () -> JqValues.parseStrict(dupDoc, ParseOptions.defaults(), dupSmall));
+        assertTrue(e.getMessage().contains("\"a\""), e.getMessage());
+
+        ParseOptions keepLast = ParseOptions.defaults()
+                .withDuplicatePolicy(ParseOptions.DuplicatePolicy.KEEP_LAST);
+        assertEquals("{\"a\":2}", JqValues.parseStrict(dupDoc, keepLast, dupSmall).toJsonString());
+
+        ParseOptions trustUnique = ParseOptions.defaults()
+                .withDuplicatePolicy(ParseOptions.DuplicatePolicy.TRUST_UNIQUE);
+        assertEquals(JqValues.parseStrict(dupDoc, trustUnique, null).toJsonString(),
+                JqValues.parseStrict(dupDoc, trustUnique, dupSmall).toJsonString());
+    }
+
+    @Test
+    void schemaBoundaryCountsAndLateDuplicateDivergence() {
+        // Empty schema
+        var empty = CompiledKeys.of();
+        assertNull(empty.shape);
+        assertEquals("{\"a\":1}", JqValues.parseStrict(
+                "{\"a\":1}".getBytes(StandardCharsets.UTF_8), ParseOptions.defaults(), empty).toJsonString());
+
+        // > MAX_SPECULATIVE_KEYS (256)
+        String[] keys257 = new String[257];
+        for (int i = 0; i < 257; i++) keys257[i] = "f" + i;
+        var overMax = CompiledKeys.of(keys257);
+        assertNull(overMax.shape);
+
+        // 36 unique keys (> DUP_LINEAR_MAX=32) with a trailing 37th duplicate key
+        String[] keys36 = new String[36];
+        StringBuilder sb = new StringBuilder("{");
+        for (int i = 0; i < 36; i++) {
+            keys36[i] = "k" + i;
+            if (i > 0) sb.append(',');
+            sb.append('"').append(keys36[i]).append("\":").append(i);
+        }
+        String valid36 = sb + "}";
+        String dup37 = sb + ",\"k0\":99}";
+        var schema36 = CompiledKeys.of(keys36);
+        assertNotNull(schema36.shape);
+
+        byte[] validBytes = valid36.getBytes(StandardCharsets.UTF_8);
+        assertEquals(JqValues.parseStrict(validBytes),
+                JqValues.parseStrict(validBytes, ParseOptions.defaults(), schema36));
+
+        byte[] dupBytes = dup37.getBytes(StandardCharsets.UTF_8);
+        IllegalArgumentException dupErr = assertThrows(IllegalArgumentException.class,
+                () -> JqValues.parseStrict(dupBytes, ParseOptions.defaults(), schema36));
+        assertTrue(dupErr.getMessage().contains("\"k0\""), dupErr.getMessage());
+
+        ParseOptions keepLast = ParseOptions.defaults()
+                .withDuplicatePolicy(ParseOptions.DuplicatePolicy.KEEP_LAST);
+        JqObject kept = (JqObject) JqValues.parseStrict(dupBytes, keepLast, schema36);
+        assertEquals(36, kept.size());
+        assertEquals(99, kept.get("k0").intValue());
+    }
+
+    @Test
+    void schemaNestedShapesNonPlainTrailingKeysAndImmutability() {
+        var schema = CompiledKeys.of("id", "meta", "flag");
+        assertNotNull(schema.shape);
+        // Repeated nested objects (including one sharing key 0 "id") promote into ReaderAux.shapeCache.
+        StringBuilder sb = new StringBuilder("[");
+        for (int i = 0; i < 8; i++) {
+            if (i > 0) sb.append(',');
+            sb.append("{\"id\":").append(i)
+                    .append(",\"meta\":{\"id\":").append(i * 10).append(",\"tag\":\"t").append(i).append("\"}")
+                    .append(",\"flag\":").append((i & 1) == 0).append('}');
+        }
+        sb.append(']');
+        byte[] bytes = sb.toString().getBytes(StandardCharsets.UTF_8);
+        JqArray expected = (JqArray) JqValues.parseStrict(bytes, ParseOptions.defaults(), null);
+        JqArray actual = (JqArray) JqValues.parseStrict(bytes, ParseOptions.defaults(), schema);
+        assertEquals(expected, actual);
+        for (int i = 0; i < actual.size(); i++) {
+            JqObject obj = (JqObject) actual.get(i);
+            assertSame(schema.keys[0], obj.keyAt(0));
+            assertSame(schema.keys[1], obj.keyAt(1));
+            assertSame(schema.keys[2], obj.keyAt(2));
+        }
+        // Shared CompiledKeys.shape must remain immutable across parses.
+        assertFalse(schema.shape.sharedKey0);
+
+        // Non-plain key (escape / unpaired surrogate) at index > 0 keeps KeyShape for prefix and falls back safely.
+        var mixedEsc = CompiledKeys.of("a", "b\\c", "d");
+        assertNotNull(mixedEsc.shape);
+        byte[] escDoc = "{\"a\":1,\"b\\\\c\":2,\"d\":3}".getBytes(StandardCharsets.UTF_8);
+        JqObject escObj = (JqObject) JqValues.parseStrict(escDoc, ParseOptions.defaults(), mixedEsc);
+        assertEquals(2, escObj.get("b\\c").intValue());
+        assertSame(mixedEsc.keys[0], escObj.keyAt(0));
+        assertSame(mixedEsc.keys[1], escObj.keyAt(1));
+
+        var mixedSurr = CompiledKeys.of("a", "\uD800-tail");
+        assertNotNull(mixedSurr.shape);
+        byte[] qDoc = "{\"a\":1,\"?-tail\":2}".getBytes(StandardCharsets.UTF_8);
+        JqObject qObj = (JqObject) JqValues.parseStrict(qDoc, ParseOptions.defaults(), mixedSurr);
+        assertEquals(java.util.Set.of("a", "?-tail"), qObj.keys());
+    }
+
+    @Test
+    void schemaStrictErrorParityWithNullSchema() {
+        var schema = abSchema();
+        String[] badDocs = {
+                "{\"a\":1", "{\"a\":1,}", "{\"a\" 1}", "{\"a\":1 \"b\":2}",
+                "{123:1}", "{\"a\":1,\"b\":2,}", "{\"a\":1,\"b\":2,\"a\":3}"
+        };
+        for (String doc : badDocs) {
+            byte[] bytes = doc.getBytes(StandardCharsets.UTF_8);
+            IllegalArgumentException expected = assertThrows(IllegalArgumentException.class,
+                    () -> JqValues.parseStrict(bytes, ParseOptions.defaults(), null));
+            IllegalArgumentException actual = assertThrows(IllegalArgumentException.class,
+                    () -> JqValues.parseStrict(bytes, ParseOptions.defaults(), schema));
+            assertEquals(expected.getMessage(), actual.getMessage(), "error mismatch for: " + doc);
+        }
+    }
+
+    @Test
+    void schemaConcurrentSharedReuseAcrossThreads() throws Exception {
+        var schema = CompiledKeys.of("id", "name", "nested", "active");
+        assertNotNull(schema.shape);
+        byte[] matchDoc = ("{\"id\":1,\"name\":\"ok\",\"nested\":{\"id\":2,\"sub\":\"x\"},\"active\":true}")
+                .getBytes(StandardCharsets.UTF_8);
+        byte[] mismatchDoc = ("{\"active\":false,\"id\":9,\"extra\":3,\"name\":\"diff\"}")
+                .getBytes(StandardCharsets.UTF_8);
+        JqValue expectedMatch = JqValues.parseStrict(matchDoc);
+        JqValue expectedMismatch = JqValues.parseStrict(mismatchDoc);
+
+        int threads = 4;
+        var barrier = new java.util.concurrent.CyclicBarrier(threads);
+        var pool = java.util.concurrent.Executors.newFixedThreadPool(threads);
+        try {
+            var futures = new java.util.ArrayList<java.util.concurrent.Future<?>>();
+            for (int t = 0; t < threads; t++) {
+                futures.add(pool.submit(() -> {
+                    barrier.await(30, java.util.concurrent.TimeUnit.SECONDS);
+                    for (int i = 0; i < 2000; i++) {
+                        JqValue v1 = JqValues.parseStrict(matchDoc, ParseOptions.defaults(), schema);
+                        assertEquals(expectedMatch, v1);
+                        JqValue v2 = JqValues.parseStrict(mismatchDoc, ParseOptions.defaults(), schema);
+                        assertEquals(expectedMismatch, v2);
+                    }
+                    return null;
+                }));
+            }
+            for (var f : futures) {
+                f.get(30, java.util.concurrent.TimeUnit.SECONDS);
+            }
+            assertFalse(schema.shape.sharedKey0);
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
     // ========================================================================
     //  JqValue.asInt(int) tests
     // ========================================================================

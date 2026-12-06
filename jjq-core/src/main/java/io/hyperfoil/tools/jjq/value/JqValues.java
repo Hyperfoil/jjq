@@ -237,7 +237,7 @@ public final class JqValues {
         return name;
     }
 
-    private static boolean hasUnpairedSurrogate(String name) {
+    static boolean hasUnpairedSurrogate(String name) {
         for (int i = 0; i < name.length(); i++) {
             char c = name.charAt(i);
             if (!Character.isSurrogate(c)) continue;
@@ -1400,6 +1400,9 @@ public final class JqValues {
         reader.setDuplicatePolicy(options.duplicatePolicy());
         reader.loneReplace = options.loneSurrogatePolicy() == ParseOptions.LoneSurrogatePolicy.REPLACE;
         reader.schema = schema;
+        if (schema != null) {
+            reader.previousShape = schema.shape;
+        }
         JqValue result = parseValueBytes(reader, 0);
         reader.skipWs();
         if (reader.pos < reader.end) {
@@ -2931,7 +2934,7 @@ public final class JqValues {
         // post-order, so for nested schemas the previous completed object is never the same
         // schema and a one-entry cache never hits.
         private static final int SCHEMA_CACHE_SIZE = 16;
-        private static final int MAX_SPECULATIVE_KEYS = 256;
+        static final int MAX_SPECULATIVE_KEYS = 256;
         // Speculative key-shape cache: promoted lazily once a schema repeats at
         // least twice (3+ matching objects), so single objects and tiny 2-3 item
         // arrays pay zero setup while larger repeated arrays match expected UTF-8
@@ -3022,6 +3025,29 @@ public final class JqValues {
                 return true;
             }
 
+            private static void packKeyWords(byte[] rb, int i, byte[] framed,
+                                             long[] w0, long[] m0, long[] w1, int[] tl) {
+                int total = rb.length + 3; // '"' + rb + '"' + ':'
+                tl[i] = total;
+                if (total <= 16) {
+                    framed[0] = '"';
+                    System.arraycopy(rb, 0, framed, 1, rb.length);
+                    framed[rb.length + 1] = '"';
+                    framed[rb.length + 2] = ':';
+                    long m = total < 8 ? (-1L >>> (64 - (total << 3))) : -1L;
+                    m0[i] = m;
+                    w0[i] = SwarUtil.loadLong(framed, 0) & m;
+                    if (total > 8) {
+                        w1[i] = SwarUtil.loadLong(framed, total - 8);
+                    }
+                } else {
+                    framed[0] = '"';
+                    System.arraycopy(rb, 0, framed, 1, 7);
+                    m0[i] = -1L;
+                    w0[i] = SwarUtil.loadLong(framed, 0);
+                }
+            }
+
             static KeyShape of(String[] keys) {
                 if (!isPlainKey(keys[0])) {
                     return null;
@@ -3041,27 +3067,31 @@ public final class JqValues {
                     }
                     byte[] rb = k.getBytes(StandardCharsets.UTF_8);
                     raw[i] = rb;
-                    int total = rb.length + 3; // '"' + rb + '"' + ':'
-                    tl[i] = total;
-                    if (total <= 16) {
-                        framed[0] = '"';
-                        System.arraycopy(rb, 0, framed, 1, rb.length);
-                        framed[rb.length + 1] = '"';
-                        framed[rb.length + 2] = ':';
-                        long m = total < 8 ? (-1L >>> (64 - (total << 3))) : -1L;
-                        m0[i] = m;
-                        w0[i] = SwarUtil.loadLong(framed, 0) & m;
-                        if (total > 8) {
-                            w1[i] = SwarUtil.loadLong(framed, total - 8);
-                        }
-                    } else {
-                        framed[0] = '"';
-                        System.arraycopy(rb, 0, framed, 1, 7);
-                        m0[i] = -1L;
-                        w0[i] = SwarUtil.loadLong(framed, 0);
-                    }
+                    packKeyWords(rb, i, framed, w0, m0, w1, tl);
                 }
                 return new KeyShape(keys, raw, w0, m0, w1, tl);
+            }
+
+            /** Build an immutable KeyShape from caller-compiled unique keys and pre-validated UTF-8 encodings. */
+            static KeyShape of(String[] keys, byte[][] encodings) {
+                if (keys.length == 0 || encodings[0] == null) {
+                    return null;
+                }
+                int n = keys.length;
+                long[] w0 = new long[n];
+                long[] m0 = new long[n];
+                long[] w1 = new long[n];
+                int[] tl = new int[n];
+                byte[] framed = new byte[16];
+                for (int i = 0; i < n; i++) {
+                    byte[] rb = encodings[i];
+                    if (rb == null) {
+                        tl[i] = -1;
+                        continue;
+                    }
+                    packKeyWords(rb, i, framed, w0, m0, w1, tl);
+                }
+                return new KeyShape(keys, encodings, w0, m0, w1, tl);
             }
         }
         // Per-depth scratch buffers for objects with more than 8 members. The member count
@@ -3355,9 +3385,20 @@ public final class JqValues {
                         return shape;
                     }
                 }
-                return null;
+                return schema != null ? matchCompiledShapeAtKey0(d, p, e, lead, predicted) : null;
             }
             return matchShapeAtKey0Short(d, p, e, predicted);
+        }
+
+        private KeyShape matchCompiledShapeAtKey0(byte[] d, int p, int e, long lead, KeyShape predicted) {
+            KeyShape cs = schema.shape;
+            if (cs == null || cs == predicted) return null;
+            int next = matchKey0(cs, d, p, e, lead);
+            if (next >= 0) {
+                pos = next;
+                return cs;
+            }
+            return null;
         }
 
         /** Match key 1 of {@code shape} against {@code d[p..e)} using pre-loaded {@code lead}. */
@@ -3436,6 +3477,19 @@ public final class JqValues {
                     pos = cl + 1;
                     return shape;
                 }
+            }
+            return schema != null ? matchCompiledShapeAtKey0Short(d, k0, e, predicted) : null;
+        }
+
+        private KeyShape matchCompiledShapeAtKey0Short(byte[] d, int k0, int e, KeyShape predicted) {
+            KeyShape cs = schema.shape;
+            if (cs == null || cs == predicted) return null;
+            byte[] exp = cs.rawBytes[0];
+            int cl = k0 + exp.length;
+            if (cl < e && d[cl] == '"'
+                    && java.util.Arrays.equals(d, k0, cl, exp, 0, exp.length)) {
+                pos = cl + 1;
+                return cs;
             }
             return null;
         }
@@ -4178,7 +4232,7 @@ public final class JqValues {
         r.skipWs();
         if (r.pos < r.end && (r.data[r.pos] & 0xFF) == '}') { r.pos++; return JqObject.EMPTY; }
 
-        JsonByteReader.KeyShape predicted = (r.schema == null) ? r.previousShape : null;
+        JsonByteReader.KeyShape predicted = r.previousShape;
         if (predicted != null) {
             JqObject fast = tryParseObjectWithShape(r, depth, predicted);
             if (fast != null) return fast;
