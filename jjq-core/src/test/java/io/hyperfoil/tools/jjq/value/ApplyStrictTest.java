@@ -336,4 +336,15 @@ class ApplyStrictTest {
             assertEquals(expected, actual, "Twitter strict parity failed");
         }
     }
+
+    @Test
+    void trailingContentErrorOfARegionMatchesTheSameDocumentParsedAlone() {
+        byte[] doc = " {} x".getBytes(StandardCharsets.UTF_8);
+        byte[] padded = "LEFT {} xRIGHT".getBytes(StandardCharsets.UTF_8);
+        IllegalArgumentException alone = assertThrows(IllegalArgumentException.class,
+                () -> JqValues.parseStrict(doc));
+        IllegalArgumentException region = assertThrows(IllegalArgumentException.class,
+                () -> JqValues.parseStrict(padded, 4, doc.length, ParseOptions.defaults()));
+        assertEquals(alone.getMessage(), region.getMessage());
+    }
 }
