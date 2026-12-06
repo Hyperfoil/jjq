@@ -120,11 +120,12 @@ final class TapeParser {
         int p = start;
         while (p + 8 <= end) {
             long word = SwarUtil.loadLong(d, p);
-            long hit = SwarUtil.applyPattern(word, SwarUtil.QUOTE_PATTERN)
-                     | SwarUtil.applyPattern(word, SwarUtil.BACKSLASH_PATTERN);
+            long quoteHits = SwarUtil.applyPattern(word, SwarUtil.QUOTE_PATTERN);
+            long bsHits = SwarUtil.applyPattern(word, SwarUtil.BACKSLASH_PATTERN);
+            long hit = quoteHits | bsHits;
             if (hit != 0) {
                 p += SwarUtil.getIndex(hit);
-                return d[p] == '"' ? p : ~p;
+                return (bsHits & (hit & -hit)) == 0 ? p : ~p;
             }
             p += 8;
         }
@@ -758,22 +759,21 @@ final class TapeParser {
         }
 
         private int expectTrue(int p) {
-            if (strict && (p + 4 > end || d[p + 1] != 'r' || d[p + 2] != 'u' || d[p + 3] != 'e')) {
+            if (strict && (p + 4 > end || SwarUtil.loadInt(d, p) != SwarUtil.TRUE_INT)) {
                 throw strictError("Invalid literal, expected 'true'", p);
             }
             return p + 4;
         }
 
         private int expectFalse(int p) {
-            if (strict && (p + 5 > end || d[p + 1] != 'a' || d[p + 2] != 'l'
-                    || d[p + 3] != 's' || d[p + 4] != 'e')) {
+            if (strict && (p + 5 > end || SwarUtil.loadInt(d, p + 1) != SwarUtil.ALSE_INT)) {
                 throw strictError("Invalid literal, expected 'false'", p);
             }
             return p + 5;
         }
 
         private int expectNull(int p) {
-            if (strict && (p + 4 > end || d[p + 1] != 'u' || d[p + 2] != 'l' || d[p + 3] != 'l')) {
+            if (strict && (p + 4 > end || SwarUtil.loadInt(d, p) != SwarUtil.NULL_INT)) {
                 throw strictError("Invalid literal, expected 'null'", p);
             }
             return p + 4;

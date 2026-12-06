@@ -28,6 +28,12 @@ final class SwarUtil {
     static final VarHandle INT_BE_HANDLE =
             MethodHandles.byteArrayViewVarHandle(int[].class, ByteOrder.BIG_ENDIAN);
 
+    /** Big-endian 4-byte literal constants for {@link #loadInt}. */
+    static final int TRUE_INT = 0x74727565; // "true"
+    static final int FALS_INT = 0x66616C73; // "fals"
+    static final int ALSE_INT = 0x616C7365; // "alse"
+    static final int NULL_INT = 0x6E756C6C; // "null"
+
     /** Pre-compiled patterns for common JSON bytes. */
     static final long QUOTE_PATTERN = compilePattern((byte) '"');
     static final long BACKSLASH_PATTERN = compilePattern((byte) '\\');

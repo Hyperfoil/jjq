@@ -632,11 +632,12 @@ final class JsonByteSkipper {
         int p = pos + 1;
         while (p + 8 <= end) {
             long word = SwarUtil.loadLong(d, p);
-            long hit = SwarUtil.applyPattern(word, SwarUtil.QUOTE_PATTERN)
-                     | SwarUtil.applyPattern(word, SwarUtil.BACKSLASH_PATTERN);
+            long quoteHits = SwarUtil.applyPattern(word, SwarUtil.QUOTE_PATTERN);
+            long bsHits = SwarUtil.applyPattern(word, SwarUtil.BACKSLASH_PATTERN);
+            long hit = quoteHits | bsHits;
             if (hit != 0) {
                 p += SwarUtil.getIndex(hit);
-                return d[p] == '"' ? p + 1 : FALLBACK;
+                return (bsHits & (hit & -hit)) == 0 ? p + 1 : FALLBACK;
             }
             p += 8;
         }
@@ -657,11 +658,12 @@ final class JsonByteSkipper {
         int p = pos + 1;
         while (p + 8 <= end) {
             long word = SwarUtil.loadLong(d, p);
-            long hit = SwarUtil.applyPattern(word, SwarUtil.QUOTE_PATTERN)
-                     | SwarUtil.applyPattern(word, SwarUtil.BACKSLASH_PATTERN);
+            long quoteHits = SwarUtil.applyPattern(word, SwarUtil.QUOTE_PATTERN);
+            long bsHits = SwarUtil.applyPattern(word, SwarUtil.BACKSLASH_PATTERN);
+            long hit = quoteHits | bsHits;
             if (hit != 0) {
                 p += SwarUtil.getIndex(hit);
-                if (d[p] == '"') return p + 1;
+                if ((bsHits & (hit & -hit)) == 0) return p + 1;
                 p += 2; // skip backslash and escaped byte
                 continue;
             }
@@ -1274,7 +1276,7 @@ final class JsonByteSkipper {
     }
 
     private static boolean isTrueLiteral(byte[] d, int p, int end) {
-        if (p + 4 > end || d[p] != 't' || d[p + 1] != 'r' || d[p + 2] != 'u' || d[p + 3] != 'e') {
+        if (p + 4 > end || SwarUtil.loadInt(d, p) != SwarUtil.TRUE_INT) {
             return false;
         }
         if (p + 4 == end) return true;
@@ -1284,8 +1286,7 @@ final class JsonByteSkipper {
     }
 
     private static boolean isFalseLiteral(byte[] d, int p, int end) {
-        if (p + 5 > end || d[p] != 'f' || d[p + 1] != 'a' || d[p + 2] != 'l'
-                || d[p + 3] != 's' || d[p + 4] != 'e') {
+        if (p + 5 > end || SwarUtil.loadInt(d, p) != SwarUtil.FALS_INT || d[p + 4] != 'e') {
             return false;
         }
         if (p + 5 == end) return true;
@@ -1295,7 +1296,7 @@ final class JsonByteSkipper {
     }
 
     private static boolean isNullLiteral(byte[] d, int p, int end) {
-        if (p + 4 > end || d[p] != 'n' || d[p + 1] != 'u' || d[p + 2] != 'l' || d[p + 3] != 'l') {
+        if (p + 4 > end || SwarUtil.loadInt(d, p) != SwarUtil.NULL_INT) {
             return false;
         }
         if (p + 4 == end) return true;

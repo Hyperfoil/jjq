@@ -630,4 +630,169 @@ class ParserFastPathTest {
         assertEquals(JqValues.parse("[1,2]"), JqValues.parse("[1,2".getBytes(StandardCharsets.UTF_8)));
         assertEquals(JqValues.parse("[1,2,3]"), JqValues.parse("[1,2,3".getBytes(StandardCharsets.UTF_8)));
     }
+
+    @Test
+    void swarQuoteBackslashDisambiguationAcrossParsers() {
+        ParseOptions trustUnique = ParseOptions.defaults()
+                .withDuplicatePolicy(ParseOptions.DuplicatePolicy.TRUST_UNIQUE);
+        byte[][] knownTarget = { "target".getBytes(StandardCharsets.UTF_8) };
+        int[] knownHashes = { JqValues.hashFieldName(knownTarget[0], 0, knownTarget[0].length) };
+
+        // Cover closing quote and backslash at every SWAR lane (0..7) in both
+        // the first 8-byte word (lengths 0..7) and second 8-byte word (8..15),
+        // with quote-before-backslash AND backslash-before-quote in the same word.
+        for (int len = 0; len <= 16; len++) {
+            String prefix = "a".repeat(len);
+            // 1. Clean key followed immediately by value containing backslash in same 8B word
+            String cleanKeyJson = "{\"" + prefix + "\":\"\\\\x\",\"target\":1}";
+            byte[] cleanKeyBytes = cleanKeyJson.getBytes(StandardCharsets.UTF_8);
+            JqValue expectedClean = JqValues.parse(cleanKeyJson);
+            assertEquals(expectedClean, JqValues.parse(cleanKeyBytes), "lenient clean len=" + len);
+            assertEquals(expectedClean, JqValues.parseStrict(cleanKeyBytes), "strict clean len=" + len);
+            assertEquals(expectedClean, JqValues.parseDocument(cleanKeyBytes).toJqValue(), "doc lenient len=" + len);
+            assertEquals(expectedClean, JqValues.parseDocumentStrict(cleanKeyBytes, trustUnique).toJqValue(),
+                    "doc strict len=" + len);
+            assertTrue(StrictByteValidator.validate(cleanKeyBytes, 0, cleanKeyBytes.length, trustUnique),
+                    "validator clean len=" + len);
+            assertEquals(JqNumber.of(1),
+                    io.hyperfoil.tools.jjq.JqProgram.compile(".target").apply(cleanKeyBytes),
+                    "skipper clean len=" + len);
+
+            // 2. Escaped key at every lane (backslash before quote in same 8B word)
+            String escKeyJson = "{\"" + prefix + "\\n\":\"v\",\"target\":2}";
+            byte[] escKeyBytes = escKeyJson.getBytes(StandardCharsets.UTF_8);
+            JqValue expectedEscKey = JqValues.parse(escKeyJson);
+            assertEquals(expectedEscKey, JqValues.parse(escKeyBytes), "lenient escKey len=" + len);
+            assertEquals(expectedEscKey, JqValues.parseStrict(escKeyBytes), "strict escKey len=" + len);
+            assertEquals(expectedEscKey, JqValues.parseDocument(escKeyBytes).toJqValue(), "doc lenient escKey len=" + len);
+            assertEquals(expectedEscKey, JqValues.parseDocumentStrict(escKeyBytes, trustUnique).toJqValue(),
+                    "doc strict escKey len=" + len);
+            assertTrue(StrictByteValidator.validate(escKeyBytes, 0, escKeyBytes.length, trustUnique),
+                    "validator escKey len=" + len);
+
+            // 3. Escaped string value followed by clean tail of every length 0..16
+            //    (exercises parseDeferredWithEscapesBytes SWAR resume, skipStrictString,
+            //    TapeParser.scanCleanString, StrictByteValidator, and JsonByteSkipper.skipString)
+            String escValJson = "{\"skip\":\"x\\n" + prefix + "\",\"target\":3}";
+            byte[] escValBytes = escValJson.getBytes(StandardCharsets.UTF_8);
+            JqValue expectedEscVal = JqValues.parse(escValJson);
+            assertEquals(expectedEscVal, JqValues.parse(escValBytes), "lenient escVal len=" + len);
+            assertEquals(expectedEscVal, JqValues.parseStrict(escValBytes), "strict escVal len=" + len);
+            assertEquals(expectedEscVal, JqValues.parseDocument(escValBytes).toJqValue(), "doc lenient escVal len=" + len);
+            assertEquals(expectedEscVal, JqValues.parseDocumentStrict(escValBytes, trustUnique).toJqValue(),
+                    "doc strict escVal len=" + len);
+            assertTrue(StrictByteValidator.validate(escValBytes, 0, escValBytes.length, trustUnique),
+                    "validator escVal len=" + len);
+            assertEquals(JqNumber.of(3),
+                    io.hyperfoil.tools.jjq.JqProgram.compile(".target").apply(escValBytes),
+                    "skipper escVal len=" + len);
+
+            // 4. JqCursor.skipUnknownField -> skipStrictString for both clean & escaped strings
+            for (byte[] sample : new byte[][] {cleanKeyBytes, escValBytes}) {
+                JqValues.JqCursor c = JqValues.strictCursor(sample);
+                assertTrue(c.beginDocument() && c.beginObject());
+                assertTrue(c.nextField());
+                assertEquals(JqValues.JqCursor.UNKNOWN_FIELD, c.fieldIndexHashed(knownTarget, knownHashes));
+                assertTrue(c.skipUnknownField(), "skipUnknownField string len=" + len);
+                assertTrue(c.nextField());
+                assertEquals(0, c.fieldIndexHashed(knownTarget, knownHashes));
+                assertTrue(c.expectColon() && c.readInt());
+                assertFalse(c.nextField());
+                assertTrue(c.endInput());
+            }
+        }
+    }
+
+    @Test
+    void loadIntLiteralsAcrossParsersAndValidators() {
+        ParseOptions trustUnique = ParseOptions.defaults()
+                .withDuplicatePolicy(ParseOptions.DuplicatePolicy.TRUST_UNIQUE);
+        byte[][] knownTarget = { "target".getBytes(StandardCharsets.UTF_8) };
+        int[] knownHashes = { JqValues.hashFieldName(knownTarget[0], 0, knownTarget[0].length) };
+        io.hyperfoil.tools.jjq.JqProgram getA = io.hyperfoil.tools.jjq.JqProgram.compile(".a");
+
+        // Valid literals at exact EOF and inside containers
+        for (String lit : new String[] {"true", "false", "null"}) {
+            byte[] raw = lit.getBytes(StandardCharsets.UTF_8);
+            JqValue expected = JqValues.parseStrict(raw);
+            assertEquals(expected, JqValues.parseDocumentStrict(raw, trustUnique).toJqValue(), "doc top " + lit);
+            assertTrue(StrictByteValidator.validate(raw, 0, raw.length, trustUnique), "validator top " + lit);
+
+            byte[] inObj = ("{\"a\":" + lit + "}").getBytes(StandardCharsets.UTF_8);
+            assertEquals(JqValues.parseStrict(inObj),
+                    JqValues.parseDocumentStrict(inObj, trustUnique).toJqValue(), "doc obj " + lit);
+            assertTrue(StrictByteValidator.validate(inObj, 0, inObj.length, trustUnique), "validator obj " + lit);
+            assertEquals(expected, getA.apply(inObj), "skipper obj " + lit);
+
+            byte[] inArr = ("[" + lit + "," + lit + "]").getBytes(StandardCharsets.UTF_8);
+            assertEquals(JqValues.parseStrict(inArr),
+                    JqValues.parseDocumentStrict(inArr, trustUnique).toJqValue(), "doc arr " + lit);
+            assertTrue(StrictByteValidator.validate(inArr, 0, inArr.length, trustUnique), "validator arr " + lit);
+
+            // JqCursor.skipUnknownField -> skipStrictValue literal arms
+            byte[] skipObj = ("{\"extra\":" + lit + ",\"target\":7}").getBytes(StandardCharsets.UTF_8);
+            JqValues.JqCursor c = JqValues.strictCursor(skipObj);
+            assertTrue(c.beginDocument() && c.beginObject() && c.nextField());
+            assertEquals(JqValues.JqCursor.UNKNOWN_FIELD, c.fieldIndexHashed(knownTarget, knownHashes));
+            assertTrue(c.skipUnknownField(), "cursor skip " + lit);
+            assertTrue(c.nextField());
+            assertEquals(0, c.fieldIndexHashed(knownTarget, knownHashes));
+            assertTrue(c.expectColon() && c.readInt() && c.intValue() == 7);
+            assertFalse(c.nextField());
+            assertTrue(c.endInput());
+        }
+
+        // JqCursor.readBoolean / readNull valid + boundary cases
+        JqValues.JqCursor cTrue = JqValues.strictCursor("true".getBytes(StandardCharsets.UTF_8));
+        assertTrue(cTrue.readBoolean() && cTrue.booleanValue() && cTrue.endInput());
+        JqValues.JqCursor cFalse = JqValues.strictCursor("false".getBytes(StandardCharsets.UTF_8));
+        assertTrue(cFalse.readBoolean() && !cFalse.booleanValue() && cFalse.endInput());
+        JqValues.JqCursor cNull = JqValues.strictCursor("null".getBytes(StandardCharsets.UTF_8));
+        assertTrue(cNull.readNull() && cNull.endInput());
+
+        // Truncated and near-miss 4/5-byte spellings across all validators/parsers
+        String[] badLiterals = {
+                "t", "tr", "tru", "trux", "trueX", "tRue",
+                "f", "fa", "fal", "fals", "falsx", "falseX", "fAlse",
+                "n", "nu", "nul", "nulx", "nullX", "nUll"
+        };
+        for (String bad : badLiterals) {
+            byte[] raw = bad.getBytes(StandardCharsets.UTF_8);
+            assertThrows(IllegalArgumentException.class,
+                    () -> JqValues.parseDocumentStrict(raw, trustUnique),
+                    "doc top must reject: " + bad);
+            assertFalse(StrictByteValidator.validate(raw, 0, raw.length, trustUnique),
+                    "validator top must reject: " + bad);
+
+            byte[] inObj = ("{\"a\":" + bad + "}").getBytes(StandardCharsets.UTF_8);
+            assertThrows(IllegalArgumentException.class,
+                    () -> JqValues.parseDocumentStrict(inObj, trustUnique),
+                    "doc obj must reject: " + bad);
+            assertFalse(StrictByteValidator.validate(inObj, 0, inObj.length, trustUnique),
+                    "validator obj must reject: " + bad);
+
+            byte[] inArr = ("[" + bad + "]").getBytes(StandardCharsets.UTF_8);
+            assertThrows(IllegalArgumentException.class,
+                    () -> JqValues.parseDocumentStrict(inArr, trustUnique),
+                    "doc arr must reject: " + bad);
+            assertFalse(StrictByteValidator.validate(inArr, 0, inArr.length, trustUnique),
+                    "validator arr must reject: " + bad);
+
+            // JqCursor.readBoolean / readNull must either return false or leave trailing content
+            JqValues.JqCursor cb = JqValues.strictCursor(raw);
+            assertFalse(cb.readBoolean() && cb.endInput(), "cursor readBoolean must not consume: " + bad);
+            JqValues.JqCursor cn = JqValues.strictCursor(raw);
+            assertFalse(cn.readNull() && cn.endInput(), "cursor readNull must not consume: " + bad);
+
+            // JqCursor.skipUnknownField must reject invalid literal inside object
+            byte[] skipBad = ("{\"extra\":" + bad + ",\"target\":7}").getBytes(StandardCharsets.UTF_8);
+            JqValues.JqCursor cs = JqValues.strictCursor(skipBad);
+            if (cs.beginDocument() && cs.beginObject() && cs.nextField()
+                    && cs.fieldIndexHashed(knownTarget, knownHashes) == JqValues.JqCursor.UNKNOWN_FIELD) {
+                assertFalse(cs.skipUnknownField() && cs.nextField()
+                        && cs.fieldIndexHashed(knownTarget, knownHashes) == 0,
+                        "cursor skipUnknownField must reject: " + bad);
+            }
+        }
+    }
 }

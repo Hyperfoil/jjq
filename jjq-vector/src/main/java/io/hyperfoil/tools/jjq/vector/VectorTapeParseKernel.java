@@ -264,15 +264,15 @@ public final class VectorTapeParseKernel implements JsonTapeParseKernel {
                 tape[ti++] = packRange(TAG_NUMBER, p, numEnd - p);
                 p = numEnd;
             } else if (b == 't' && p + 4 <= end
-                    && d[p + 1] == 'r' && d[p + 2] == 'u' && d[p + 3] == 'e') {
+                    && VectorStrictValidateKernel.loadInt(d, p) == VectorStrictValidateKernel.TRUE_INT) {
                 tape[ti++] = (long) TAG_TRUE << 60;
                 p += 4;
             } else if (b == 'f' && p + 5 <= end
-                    && d[p + 1] == 'a' && d[p + 2] == 'l' && d[p + 3] == 's' && d[p + 4] == 'e') {
+                    && VectorStrictValidateKernel.loadInt(d, p + 1) == VectorStrictValidateKernel.ALSE_INT) {
                 tape[ti++] = (long) TAG_FALSE << 60;
                 p += 5;
             } else if (b == 'n' && p + 4 <= end
-                    && d[p + 1] == 'u' && d[p + 2] == 'l' && d[p + 3] == 'l') {
+                    && VectorStrictValidateKernel.loadInt(d, p) == VectorStrictValidateKernel.NULL_INT) {
                 tape[ti++] = (long) TAG_NULL << 60;
                 p += 4;
             } else {

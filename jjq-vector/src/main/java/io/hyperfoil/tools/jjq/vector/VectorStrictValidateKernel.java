@@ -157,9 +157,9 @@ public final class VectorStrictValidateKernel implements JsonStrictValidateKerne
             case '{': return validateObject(d, p, end, level + 1, maxDepth);
             case '[': return validateArray(d, p, end, level + 1, maxDepth);
             case '"': return validateString(d, p, end);
-            case 't': return expect(d, p, end, "true");
-            case 'f': return expect(d, p, end, "false");
-            case 'n': return expect(d, p, end, "null");
+            case 't': return p + 4 <= end && loadInt(d, p) == TRUE_INT ? p + 4 : -1;
+            case 'f': return p + 5 <= end && loadInt(d, p + 1) == ALSE_INT ? p + 5 : -1;
+            case 'n': return p + 4 <= end && loadInt(d, p) == NULL_INT ? p + 4 : -1;
             default:
                 return (b == '-' || (b >= '0' && b <= '9')) ? validateNumber(d, p, end) : -1;
         }
@@ -638,14 +638,14 @@ public final class VectorStrictValidateKernel implements JsonStrictValidateKerne
         int p = pos + 1;
         while (p + 8 <= end) {
             long word = loadLong(d, p);
-            long hit = applyPattern(word, QUOTE_PATTERN)
-                     | applyPattern(word, BACKSLASH_PATTERN)
-                     | (word & HIGH_BYTE_MASK);
+            long quoteHits = applyPattern(word, QUOTE_PATTERN);
+            long bsHits = applyPattern(word, BACKSLASH_PATTERN);
+            long hit = quoteHits | bsHits | (word & HIGH_BYTE_MASK);
             if (hit != 0) {
                 p += Long.numberOfTrailingZeros(hit) >>> 3;
-                byte b = d[p];
-                if (b == '"') return p + 1;
-                if (b == '\\') {
+                long first = hit & -hit;
+                if ((quoteHits & first) != 0) return p + 1;
+                if ((bsHits & first) != 0) {
                     p = validateEscape(d, p + 1, end);
                 } else {
                     p = Utf8.sequenceEnd(d, p, end);
@@ -750,6 +750,12 @@ public final class VectorStrictValidateKernel implements JsonStrictValidateKerne
     private static final java.lang.invoke.VarHandle LONG_HANDLE =
             java.lang.invoke.MethodHandles.byteArrayViewVarHandle(
                     long[].class, java.nio.ByteOrder.LITTLE_ENDIAN);
+    private static final java.lang.invoke.VarHandle INT_BE_HANDLE =
+            java.lang.invoke.MethodHandles.byteArrayViewVarHandle(
+                    int[].class, java.nio.ByteOrder.BIG_ENDIAN);
+    static final int TRUE_INT = 0x74727565; // "true"
+    static final int ALSE_INT = 0x616C7365; // "alse"
+    static final int NULL_INT = 0x6E756C6C; // "null"
     private static final long QUOTE_PATTERN = compilePattern((byte) '"');
     private static final long BACKSLASH_PATTERN = compilePattern((byte) '\\');
     /** Any byte with the high bit set (non-ASCII) in a SWAR word. */
@@ -769,12 +775,8 @@ public final class VectorStrictValidateKernel implements JsonStrictValidateKerne
         return (long) LONG_HANDLE.get(d, offset);
     }
 
-    static int expect(byte[] d, int p, int end, String lit) {
-        if (p + lit.length() > end) return -1;
-        for (int i = 0; i < lit.length(); i++) {
-            if ((d[p + i] & 0xFF) != lit.charAt(i)) return -1;
-        }
-        return p + lit.length();
+    static int loadInt(byte[] d, int offset) {
+        return (int) INT_BE_HANDLE.get(d, offset);
     }
 
     static int skipWs(byte[] d, int p, int end) {

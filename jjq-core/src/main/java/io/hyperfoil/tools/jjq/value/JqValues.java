@@ -1476,7 +1476,7 @@ public final class JqValues {
     /** Require an exact literal at the reader position (strict mode). */
     private static void expectTrue(JsonByteReader r) {
         int p = r.pos;
-        if (p + 4 <= r.end && SwarUtil.loadInt(r.data, p) == 0x74727565) {
+        if (p + 4 <= r.end && SwarUtil.loadInt(r.data, p) == SwarUtil.TRUE_INT) {
             r.pos = p + 4;
             return;
         }
@@ -1486,7 +1486,7 @@ public final class JqValues {
     private static void expectFalse(JsonByteReader r) {
         int p = r.pos;
         // Caller already verified r.data[p] == 'f'; match "alse" in one int load.
-        if (p + 5 <= r.end && SwarUtil.loadInt(r.data, p + 1) == 0x616C7365) {
+        if (p + 5 <= r.end && SwarUtil.loadInt(r.data, p + 1) == SwarUtil.ALSE_INT) {
             r.pos = p + 5;
             return;
         }
@@ -1495,7 +1495,7 @@ public final class JqValues {
 
     private static void expectNull(JsonByteReader r) {
         int p = r.pos;
-        if (p + 4 <= r.end && SwarUtil.loadInt(r.data, p) == 0x6E756C6C) {
+        if (p + 4 <= r.end && SwarUtil.loadInt(r.data, p) == SwarUtil.NULL_INT) {
             r.pos = p + 4;
             return;
         }
@@ -2183,22 +2183,21 @@ public final class JqValues {
             return switch (b) {
                 case '"' -> skipStrictString(r);
                 case 't' -> {
-                    if (p + 4 <= end && d[p + 1] == 'r' && d[p + 2] == 'u' && d[p + 3] == 'e') {
+                    if (p + 4 <= end && SwarUtil.loadInt(d, p) == SwarUtil.TRUE_INT) {
                         r.pos = p + 4;
                         yield true;
                     }
                     yield false;
                 }
                 case 'f' -> {
-                    if (p + 5 <= end && d[p + 1] == 'a' && d[p + 2] == 'l'
-                            && d[p + 3] == 's' && d[p + 4] == 'e') {
+                    if (p + 5 <= end && SwarUtil.loadInt(d, p + 1) == SwarUtil.ALSE_INT) {
                         r.pos = p + 5;
                         yield true;
                     }
                     yield false;
                 }
                 case 'n' -> {
-                    if (p + 4 <= end && d[p + 1] == 'u' && d[p + 2] == 'l' && d[p + 3] == 'l') {
+                    if (p + 4 <= end && SwarUtil.loadInt(d, p) == SwarUtil.NULL_INT) {
                         r.pos = p + 4;
                         yield true;
                     }
@@ -2217,13 +2216,18 @@ public final class JqValues {
             while (true) {
                 while (p + 8 <= end) {
                     long word = SwarUtil.loadLong(d, p);
-                    long hit = SwarUtil.applyPattern(word, SwarUtil.QUOTE_PATTERN)
-                            | SwarUtil.applyPattern(word, SwarUtil.BACKSLASH_PATTERN);
+                    long quoteHits = SwarUtil.applyPattern(word, SwarUtil.QUOTE_PATTERN);
+                    long bsHits = SwarUtil.applyPattern(word, SwarUtil.BACKSLASH_PATTERN);
+                    long hit = quoteHits | bsHits;
                     if (hit == 0) {
                         p += 8;
                         continue;
                     }
                     p += SwarUtil.getIndex(hit);
+                    if ((bsHits & (hit & -hit)) == 0) {
+                        r.pos = p + 1;
+                        return true;
+                    }
                     break;
                 }
                 if (p >= end) return false;
@@ -2835,22 +2839,18 @@ public final class JqValues {
             byte[] d = r.data;
             int p = r.pos;
             int e = r.end;
-            if (p < e && (d[p] & 0xFF) == 't') {
-                if (p + 4 <= e && d[p + 1] == 'r' && d[p + 2] == 'u' && d[p + 3] == 'e') {
+            if (p + 4 <= e) {
+                int w = SwarUtil.loadInt(d, p);
+                if (w == SwarUtil.TRUE_INT) {
                     r.pos = p + 4;
                     boolHolder = true;
                     return true;
                 }
-                return false;
-            }
-            if (p < e && (d[p] & 0xFF) == 'f') {
-                if (p + 5 <= e && d[p + 1] == 'a' && d[p + 2] == 'l'
-                        && d[p + 3] == 's' && d[p + 4] == 'e') {
+                if (w == SwarUtil.FALS_INT && p + 5 <= e && d[p + 4] == 'e') {
                     r.pos = p + 5;
                     boolHolder = false;
                     return true;
                 }
-                return false;
             }
             return false;
         }
@@ -2869,8 +2869,7 @@ public final class JqValues {
             byte[] d = r.data;
             int p = r.pos;
             int e = r.end;
-            if (p + 4 <= e && (d[p] & 0xFF) == 'n' && d[p + 1] == 'u'
-                    && d[p + 2] == 'l' && d[p + 3] == 'l') {
+            if (p + 4 <= e && SwarUtil.loadInt(d, p) == SwarUtil.NULL_INT) {
                 r.pos = p + 4;
                 return true;
             }
@@ -4724,8 +4723,9 @@ public final class JqValues {
                 continue;
             }
             long word = SwarUtil.loadLong(r.data, r.pos);
-            long anyHit = SwarUtil.applyPattern(word, SwarUtil.QUOTE_PATTERN)
-                    | SwarUtil.applyPattern(word, SwarUtil.BACKSLASH_PATTERN);
+            long quoteHits = SwarUtil.applyPattern(word, SwarUtil.QUOTE_PATTERN);
+            long bsHits = SwarUtil.applyPattern(word, SwarUtil.BACKSLASH_PATTERN);
+            long anyHit = quoteHits | bsHits;
             if (anyHit == 0) {
                 r.pos += 8;
                 streak = 0;
@@ -4733,8 +4733,7 @@ public final class JqValues {
             }
             streak++;
             r.pos += SwarUtil.getIndex(anyHit);
-            int b = r.data[r.pos] & 0xFF;
-            if (b == '"') {
+            if ((bsHits & (anyHit & -anyHit)) == 0) {
                 int contentEnd = r.pos;
                 r.pos++;
                 return JqString.deferredBytes(r.data, contentStart, contentEnd, true, r.loneReplace);
@@ -4802,11 +4801,12 @@ public final class JqValues {
         int p = start;
         if (p + 8 <= end) {
             long w0 = SwarUtil.loadLong(d, p);
-            long hit = SwarUtil.applyPattern(w0, SwarUtil.QUOTE_PATTERN)
-                     | SwarUtil.applyPattern(w0, SwarUtil.BACKSLASH_PATTERN);
+            long quoteHits = SwarUtil.applyPattern(w0, SwarUtil.QUOTE_PATTERN);
+            long bsHits = SwarUtil.applyPattern(w0, SwarUtil.BACKSLASH_PATTERN);
+            long hit = quoteHits | bsHits;
             if (hit != 0) {
                 int len = SwarUtil.getIndex(hit);
-                if ((d[start + len] & 0xFF) == '"') {
+                if ((bsHits & (hit & -hit)) == 0) {
                     r.pos = start + len + 1;
                     long masked = len == 0 ? 0L : (w0 & (-1L >>> (64 - (len << 3))));
                     return internShortKey(d, start, len, masked, r.readerL1());
@@ -4816,11 +4816,12 @@ public final class JqValues {
             p += 8;
             while (p + 8 <= end) {
                 long word = SwarUtil.loadLong(d, p);
-                hit = SwarUtil.applyPattern(word, SwarUtil.QUOTE_PATTERN)
-                    | SwarUtil.applyPattern(word, SwarUtil.BACKSLASH_PATTERN);
+                quoteHits = SwarUtil.applyPattern(word, SwarUtil.QUOTE_PATTERN);
+                bsHits = SwarUtil.applyPattern(word, SwarUtil.BACKSLASH_PATTERN);
+                hit = quoteHits | bsHits;
                 if (hit != 0) {
                     p += SwarUtil.getIndex(hit);
-                    if ((d[p] & 0xFF) == '"') {
+                    if ((bsHits & (hit & -hit)) == 0) {
                         r.pos = p + 1;
                         return internLongKey(d, start, p, w0, r.readerL1());
                     }

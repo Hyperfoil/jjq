@@ -756,6 +756,50 @@ class VectorStrictValidateKernelTest {
     // ------------------------------------------------------------------
 
     @Test
+    void loadIntLiteralsAndSwarScalarStringBoundaries() {
+        // Exact valid literals at EOF and inside containers
+        for (String valid : new String[] {"true", "false", "null", "[true,false,null]", "{\"a\":true,\"b\":false,\"c\":null}"}) {
+            byte[] b = utf8(valid);
+            assertTrue(kernel.validate(b, 0, b.length, 64), "valid: " + valid);
+        }
+        // Truncated and near-miss literals must be rejected cleanly without AIOOBE
+        for (String bad : new String[] {
+                "t", "tr", "tru", "trux", "trueX",
+                "f", "fa", "fal", "fals", "falsx", "falseX",
+                "n", "nu", "nul", "nulx", "nullX",
+                "[tru]", "[fals]", "[nul]", "{\"a\":trux}", "{\"a\":falsx}", "{\"a\":nulx}"
+        }) {
+            byte[] b = utf8(bad);
+            assertFalse(kernel.validate(b, 0, b.length, 64), "must reject: " + bad);
+        }
+        // 3-way SWAR validateStringScalar (quote, backslash, non-ASCII in same 8B word across lanes 0..7)
+        for (int len = 0; len <= 10; len++) {
+            String pad = "a".repeat(len);
+            String[] validStrings = {
+                    "\"" + pad + "é\"",
+                    "\"" + pad + "\\n" + pad + "\"",
+                    "\"" + pad + "é\\n\"",
+                    "\"" + pad + "\\né\"",
+                    "\"" + pad + "😀" + pad + "\""
+            };
+            for (String s : validStrings) {
+                byte[] b = utf8(s);
+                assertEquals(b.length, VectorStrictValidateKernel.validateStringScalar(b, 0, b.length),
+                        "scalar valid: " + s);
+            }
+            // Invalid escape and invalid UTF-8 byte after quote-less prefix
+            byte[] badEsc = utf8("\"" + pad + "\\q\"");
+            assertEquals(-1, VectorStrictValidateKernel.validateStringScalar(badEsc, 0, badEsc.length));
+            byte[] badUtf8 = new byte[len + 3];
+            badUtf8[0] = '"';
+            java.util.Arrays.fill(badUtf8, 1, 1 + len, (byte) 'a');
+            badUtf8[1 + len] = (byte) 0xFF;
+            badUtf8[2 + len] = '"';
+            assertEquals(-1, VectorStrictValidateKernel.validateStringScalar(badUtf8, 0, badUtf8.length));
+        }
+    }
+
+    @Test
     void serviceLoaderRouteResolves() {
         var it = ServiceLoader.load(JsonStrictValidateKernel.class).iterator();
         assertTrue(it.hasNext(), "jjq-vector must register the strict kernel");

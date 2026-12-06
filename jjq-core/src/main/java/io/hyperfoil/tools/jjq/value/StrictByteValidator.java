@@ -124,9 +124,9 @@ final class StrictByteValidator {
             case '{': return validateObject(d, p, end, level + 1, maxDepth, kernel);
             case '[': return validateArray(d, p, end, level + 1, maxDepth, kernel);
             case '"': return validateString(d, p, end, kernel);
-            case 't': return expect(d, p, end, "true");
-            case 'f': return expect(d, p, end, "false");
-            case 'n': return expect(d, p, end, "null");
+            case 't': return p + 4 <= end && SwarUtil.loadInt(d, p) == SwarUtil.TRUE_INT ? p + 4 : -1;
+            case 'f': return p + 5 <= end && SwarUtil.loadInt(d, p + 1) == SwarUtil.ALSE_INT ? p + 5 : -1;
+            case 'n': return p + 4 <= end && SwarUtil.loadInt(d, p) == SwarUtil.NULL_INT ? p + 4 : -1;
             default:
                 return (b == '-' || (b >= '0' && b <= '9')) ? validateNumber(d, p, end) : -1;
         }
@@ -204,11 +204,12 @@ final class StrictByteValidator {
         int p = pos + 1;
         while (p + 8 <= end) {
             long word = SwarUtil.loadLong(d, p);
-            long hit = SwarUtil.applyPattern(word, SwarUtil.QUOTE_PATTERN)
-                     | SwarUtil.applyPattern(word, SwarUtil.BACKSLASH_PATTERN);
+            long quoteHits = SwarUtil.applyPattern(word, SwarUtil.QUOTE_PATTERN);
+            long bsHits = SwarUtil.applyPattern(word, SwarUtil.BACKSLASH_PATTERN);
+            long hit = quoteHits | bsHits;
             if (hit != 0) {
                 p += SwarUtil.getIndex(hit);
-                if (d[p] == '"') return p + 1;
+                if ((bsHits & (hit & -hit)) == 0) return p + 1;
                 p = validateEscape(d, p + 1, end);
                 if (p < 0) return -1;
                 continue;
@@ -302,14 +303,6 @@ final class StrictByteValidator {
             if (exp == 0) return -1;
         }
         return p;
-    }
-
-    private static int expect(byte[] d, int p, int end, String literal) {
-        if (p + literal.length() > end) return -1;
-        for (int i = 0; i < literal.length(); i++) {
-            if ((d[p + i] & 0xFF) != literal.charAt(i)) return -1;
-        }
-        return p + literal.length();
     }
 
     private static boolean isDigit(byte b) {
