@@ -4882,4 +4882,233 @@ class JqValueTest {
         byte[] bytes = JqValues.serializeToBytes(JqObject.builder().put(key, 1).build());
         assertEquals("{\"?-bytes\":1}", new String(bytes, StandardCharsets.ISO_8859_1));
     }
+
+    // ---- JqObject ColdState and inline hashSlots (jjq#244) ----
+
+    @Test
+    void mapBackedObjectExercisesColdStateOperations() throws Exception {
+        // Empty external map returns EMPTY singleton
+        assertSame(JqObject.EMPTY, JqObject.ofTrusted(java.util.Map.of()));
+
+        // TreeMap is not LinkedHashMap, so ofTrusted(Map) keeps map-backed mode (ColdState.externalMap)
+        var raw = new java.util.TreeMap<String, JqValue>();
+        raw.put("b", JqNumber.of(2));
+        raw.put("a", JqNull.NULL);
+        raw.put("c", JqObject.of("nested", JqNumber.of(10)));
+        JqObject mapObj = JqObject.ofTrusted(java.util.Collections.unmodifiableMap(raw));
+
+        assertFalse(mapObj.isArrayBacked());
+        assertFalse(mapObj.sharesKeysWith(mapObj));
+        assertEquals(3, mapObj.size());
+        assertEquals("a", mapObj.keyAt(0));
+        assertEquals("b", mapObj.keyAt(1));
+        assertEquals("c", mapObj.keyAt(2));
+        assertEquals(JqNull.NULL, mapObj.valueAt(0));
+        assertEquals(JqNumber.of(2), mapObj.valueAt(1));
+        assertThrows(IndexOutOfBoundsException.class, () -> mapObj.keyAt(3));
+        assertThrows(IndexOutOfBoundsException.class, () -> mapObj.valueAt(3));
+
+        // Lookups distinguish present-null from missing
+        assertEquals(JqNull.NULL, mapObj.get("a"));
+        assertEquals(JqNumber.of(2), mapObj.get("b"));
+        assertEquals(JqNull.NULL, mapObj.get("missing"));
+        assertEquals(java.util.Optional.of(JqNull.NULL), mapObj.tryGet("a"));
+        assertEquals(java.util.Optional.of(JqNumber.of(2)), mapObj.tryGet("b"));
+        assertEquals(java.util.Optional.empty(), mapObj.tryGet("missing"));
+        assertTrue(mapObj.has("a"));
+        assertFalse(mapObj.has("missing"));
+        assertEquals(0, mapObj.indexOfKey("a"));
+        assertEquals(1, mapObj.indexOfKey(new String("b")));
+        assertEquals(-1, mapObj.indexOfKey("missing"));
+
+        // Iteration, views, and cached sorted keys
+        var seen = new java.util.ArrayList<String>();
+        mapObj.forEach((k, v) -> seen.add(k + "=" + v.toJsonString()));
+        assertEquals(List.of("a=null", "b=2", "c={\"nested\":10}"), seen);
+        assertEquals(List.of(JqNull.NULL, JqNumber.of(2), JqObject.of("nested", JqNumber.of(10))),
+                mapObj.valuesAsList());
+        assertEquals(raw, mapObj.objectValue());
+        JqArray sortedKeys = mapObj.sortedKeysAsArray();
+        assertEquals(JqArray.of(JqString.of("a"), JqString.of("b"), JqString.of("c")), sortedKeys);
+        assertSame(sortedKeys, mapObj.sortedKeysAsArray());
+        assertSame(mapObj.sortedKeys(), mapObj.sortedKeys());
+
+        // Source byte length coexists in ColdState alongside externalMap
+        assertEquals(1, mapObj.estimatedSizeInBytes());
+        mapObj.setSourceLengthBytes(777);
+        assertEquals(777, mapObj.estimatedSizeInBytes());
+        assertEquals(JqNumber.of(2), mapObj.get("b"));
+
+        // Copy-on-write mutations and merges
+        JqObject updated = mapObj.with("d", JqNumber.of(4));
+        assertEquals(4, updated.size());
+        assertEquals(JqNumber.of(4), updated.get("d"));
+        assertSame(mapObj, mapObj.without("missing"));
+        JqObject removed = mapObj.without("b");
+        assertEquals(2, removed.size());
+        assertFalse(removed.has("b"));
+        assertSame(JqObject.EMPTY, JqObject.ofTrusted(java.util.Map.of("only", JqNumber.of(1))).without("only"));
+
+        JqObject arrOther = JqObject.ofEntries("b", 20, "c", JqObject.of("extra", 99), "d", 4);
+        assertEquals(JqValues.parse("{\"a\":null,\"b\":20,\"c\":{\"extra\":99},\"d\":4}"),
+                mapObj.merge(arrOther));
+        assertEquals(JqValues.parse("{\"b\":2,\"c\":{\"nested\":10},\"d\":4,\"a\":null}"),
+                arrOther.merge(mapObj));
+        assertSame(mapObj, mapObj.merge(JqObject.EMPTY));
+        assertSame(mapObj, JqObject.EMPTY.merge(mapObj));
+
+        assertEquals(JqValues.parse("{\"a\":null,\"b\":20,\"c\":{\"nested\":10,\"extra\":99},\"d\":4}"),
+                mapObj.deepMerge(arrOther));
+        assertEquals(JqValues.parse("{\"b\":2,\"c\":{\"extra\":99,\"nested\":10},\"d\":4,\"a\":null}"),
+                arrOther.deepMerge(mapObj));
+        JqObject mapOther = JqObject.ofTrusted(java.util.Map.of("c", JqObject.ofTrusted(java.util.Map.of("extra", JqNumber.of(99)))));
+        assertEquals(JqValues.parse("{\"a\":null,\"b\":2,\"c\":{\"nested\":10,\"extra\":99}}"),
+                mapObj.deepMerge(mapOther));
+
+        // Serialization (text, StringBuilder, bytes) and equality/hashCode parity
+        String expectedJson = "{\"a\":null,\"b\":2,\"c\":{\"nested\":10}}";
+        assertEquals(expectedJson, mapObj.toJsonString());
+        var sb = new StringBuilder();
+        mapObj.appendTo(sb);
+        assertEquals(expectedJson, sb.toString());
+        assertEquals(expectedJson, new String(JqValues.serializeToBytes(mapObj), StandardCharsets.UTF_8));
+
+        JqObject equivArray = (JqObject) JqValues.parse(expectedJson);
+        assertEquals(equivArray, mapObj);
+        assertEquals(mapObj, equivArray);
+        assertEquals(equivArray.hashCode(), mapObj.hashCode());
+        assertEquals(0, mapObj.compareTo(equivArray));
+
+        // Java serialization proxy converts map-backed to array-backed cleanly
+        var baos = new java.io.ByteArrayOutputStream();
+        try (var oos = new java.io.ObjectOutputStream(baos)) {
+            oos.writeObject(mapObj);
+        }
+        JqObject deserialized;
+        try (var ois = new java.io.ObjectInputStream(new java.io.ByteArrayInputStream(baos.toByteArray()))) {
+            deserialized = (JqObject) ois.readObject();
+        }
+        assertTrue(deserialized.isArrayBacked());
+        assertEquals(mapObj, deserialized);
+        assertEquals(expectedJson, deserialized.toJsonString());
+    }
+
+    @Test
+    void arrayBackedLazyColdStateCachesIdentityAndSourceLength() {
+        JqObject obj = JqObject.builder().put("z", 1).put("a", 2).put("m", 3).build();
+        assertTrue(obj.isArrayBacked());
+        // Before ColdState allocation
+        assertEquals(1, obj.estimatedSizeInBytes());
+
+        // Populate ColdState via setSourceLengthBytes, mapView, and sortedKeys
+        obj.setSourceLengthBytes(512);
+        assertEquals(512, obj.estimatedSizeInBytes());
+
+        var mv1 = obj.objectValue();
+        var mv2 = obj.objectValue();
+        assertSame(mv1, mv2);
+        assertEquals(3, mv1.size());
+        assertFalse(mv1.isEmpty());
+        assertEquals(JqNumber.of(2), mv1.get("a"));
+        assertNull(mv1.get("missing"));
+        assertTrue(mv1.containsKey("m"));
+        assertFalse(mv1.containsKey("missing"));
+        assertEquals(List.of("z", "a", "m"), new java.util.ArrayList<>(mv1.keySet()));
+
+        JqArray sk1 = obj.sortedKeysAsArray();
+        JqArray sk2 = obj.sortedKeysAsArray();
+        assertSame(sk1, sk2);
+        assertEquals(JqArray.of(JqString.of("a"), JqString.of("m"), JqString.of("z")), sk1);
+        assertSame(obj.sortedKeys(), obj.sortedKeys());
+        assertArrayEquals(new String[]{"a", "m", "z"}, obj.sortedKeys());
+    }
+
+    @Test
+    void largeArrayBackedHashSlotsLookupAndSerialization() throws Exception {
+        for (int n : new int[]{33, 64, 128}) {
+            var builder = JqObject.builder(n);
+            for (int i = 0; i < n; i++) {
+                builder.put("field_" + i, i);
+            }
+            JqObject obj = builder.build();
+            assertTrue(obj.isArrayBacked());
+            assertEquals(n, obj.size());
+
+            // Verify both same-ref and freshly allocated String lookups + misses
+            for (int i = 0; i < n; i++) {
+                String k = new String("field_" + i);
+                assertEquals(JqNumber.of(i), obj.get(k));
+                assertEquals(java.util.Optional.of(JqNumber.of(i)), obj.tryGet(k));
+                assertTrue(obj.has(k));
+                assertEquals(i, obj.indexOfKey(k));
+            }
+            for (int i = 0; i < 16; i++) {
+                String missing = "absent_" + i;
+                assertEquals(JqNull.NULL, obj.get(missing));
+                assertEquals(java.util.Optional.empty(), obj.tryGet(missing));
+                assertFalse(obj.has(missing));
+                assertEquals(-1, obj.indexOfKey(missing));
+            }
+
+            // Verify Java Serialization round-trip rebuilds hashSlots lazily
+            var baos = new java.io.ByteArrayOutputStream();
+            try (var oos = new java.io.ObjectOutputStream(baos)) {
+                oos.writeObject(obj);
+            }
+            JqObject copy;
+            try (var ois = new java.io.ObjectInputStream(new java.io.ByteArrayInputStream(baos.toByteArray()))) {
+                copy = (JqObject) ois.readObject();
+            }
+            assertEquals(obj, copy);
+            assertEquals(JqNumber.of(n - 1), copy.get("field_" + (n - 1)));
+            assertEquals(n - 1, copy.indexOfKey("field_" + (n - 1)));
+            assertFalse(copy.has("absent_0"));
+        }
+    }
+
+    @Test
+    void concurrentReadsOnSharedLargeJqObject() throws Exception {
+        int n = 64;
+        var builder = JqObject.builder(n);
+        for (int i = 0; i < n; i++) {
+            builder.put(String.format("k%03d", n - 1 - i), i);
+        }
+        JqObject shared = builder.build();
+
+        int threads = 4;
+        var ready = new java.util.concurrent.CountDownLatch(threads);
+        var start = new java.util.concurrent.CountDownLatch(1);
+        var done = new java.util.concurrent.CountDownLatch(threads);
+        var failure = new java.util.concurrent.atomic.AtomicReference<Throwable>();
+
+        for (int t = 0; t < threads; t++) {
+            Thread.ofPlatform().start(() -> {
+                ready.countDown();
+                try {
+                    start.await();
+                    for (int iter = 0; iter < 50; iter++) {
+                        for (int i = 0; i < n; i++) {
+                            String key = String.format("k%03d", n - 1 - i);
+                            assertEquals(JqNumber.of(i), shared.get(key));
+                            assertEquals(i, shared.indexOfKey(key));
+                        }
+                        assertEquals(JqNull.NULL, shared.get("missing"));
+                        assertEquals(n, shared.sortedKeysAsArray().size());
+                        assertEquals("k000", shared.sortedKeysAsArray().elementAt(0).stringValue());
+                        assertEquals(n, shared.objectValue().size());
+                    }
+                } catch (Throwable ex) {
+                    failure.compareAndSet(null, ex);
+                } finally {
+                    done.countDown();
+                }
+            });
+        }
+        ready.await();
+        start.countDown();
+        done.await();
+        if (failure.get() != null) {
+            fail("Concurrent read failed", failure.get());
+        }
+    }
 }

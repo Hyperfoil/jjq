@@ -14,15 +14,12 @@ import java.util.*;
 public final class JqObject implements JqValue {
     private static final long serialVersionUID = 1L;
 
-    public static final JqObject EMPTY = new JqObject(new String[0], new JqValue[0], 0, null);
+    public static final JqObject EMPTY = new JqObject(new String[0], new JqValue[0], 0);
 
-    // Array-backed representation (null when map-backed)
+    // Array-backed representation (null when map-backed; invariant: keys == null <=> map-backed)
     private final String[] keys;
     private final JqValue[] values;
     private final int size;
-
-    // Map-backed representation (null when array-backed)
-    private final Map<String, JqValue> externalMap;
 
     /**
      * Threshold above which array-backed objects build a hash index for
@@ -37,25 +34,49 @@ public final class JqObject implements JqValue {
      */
     static final int HASH_THRESHOLD = 32;
 
-    // Cached views (lazy, transient — rebuilt on demand, not serialized)
-    private transient String[] sortedKeysCache;
-    private transient JqArray cachedKeysArray; // lazy, sorted JqArray of JqString keys for `keys` builtin
-    private transient Map<String, JqValue> mapView;
-    // Open-addressing hash index for O(1) key lookup on large objects.
-    // hashSlots[hash & mask] = key index into keys[]/values[], or -1 if empty.
-    // Collisions use linear probing. Cheaper than HashMap (no Node/Integer allocation).
+    // Open-addressing hash index for O(1) key lookup on large objects (> HASH_THRESHOLD).
+    // hashSlots[hash & (hashSlots.length - 1)] = key index into keys[]/values[], or -1 if empty.
+    // Always power-of-2 length; collisions use linear probing.
     private transient int[] hashSlots;
-    private transient int hashMask;
 
-    // Source byte length — set by JqValues.parse() on root values for cache weighing.
-    // 0 = not set (Java default), getter returns 1 for unset values.
-    private transient int sourceLengthBytes;
+    // Cold/lazy state (externalMap for map-backed adapters, sorted key caches, mapView,
+    // sourceLengthBytes). Null on nearly every parsed object to keep JqObject at 32 B.
+    private transient ColdState cold;
 
-    private JqObject(String[] keys, JqValue[] values, int size, Map<String, JqValue> externalMap) {
+    private static final class ColdState {
+        final Map<String, JqValue> externalMap;
+        String[] sortedKeysCache;
+        JqArray cachedKeysArray; // lazy, sorted JqArray of JqString keys for `keys` builtin
+        Map<String, JqValue> mapView;
+        // Source byte length — set by JqValues.parse() on root values for cache weighing.
+        // 0 = not set (Java default), getter returns 1 for unset values.
+        int sourceLengthBytes;
+
+        ColdState(Map<String, JqValue> externalMap) {
+            this.externalMap = externalMap;
+        }
+    }
+
+    private JqObject(String[] keys, JqValue[] values, int size) {
         this.keys = keys;
         this.values = values;
         this.size = size;
-        this.externalMap = externalMap;
+    }
+
+    private JqObject(Map<String, JqValue> externalMap) {
+        this.keys = null;
+        this.values = null;
+        this.size = externalMap.size();
+        this.cold = new ColdState(externalMap);
+    }
+
+    private ColdState ensureCold() {
+        ColdState c = this.cold;
+        if (c == null) {
+            c = new ColdState(null);
+            this.cold = c;
+        }
+        return c;
     }
 
     // ========================================================================
@@ -75,7 +96,7 @@ public final class JqObject implements JqValue {
             vals[i] = entry.getValue();
             i++;
         }
-        return new JqObject(keys, vals, n, null);
+        return new JqObject(keys, vals, n);
     }
 
     /**
@@ -94,7 +115,7 @@ public final class JqObject implements JqValue {
             vals[i] = entry.getValue();
             i++;
         }
-        return new JqObject(keys, vals, n, null);
+        return new JqObject(keys, vals, n);
     }
 
     /**
@@ -108,7 +129,7 @@ public final class JqObject implements JqValue {
             return ofTrusted(lhm);
         }
         // External map mode (lazy adapters)
-        return new JqObject(null, null, fields.size(), fields);
+        return new JqObject(fields);
     }
 
     /**
@@ -117,7 +138,7 @@ public final class JqObject implements JqValue {
      */
     public static JqObject ofArrays(String[] keys, JqValue[] values, int size) {
         if (size == 0) return EMPTY;
-        return new JqObject(keys, values, size, null);
+        return new JqObject(keys, values, size);
         // Hash index built lazily on first get()/has() call for objects > HASH_THRESHOLD
     }
 
@@ -129,11 +150,11 @@ public final class JqObject implements JqValue {
      */
     public JqObject withSharedKeys(String[] sharedKeys) {
         if (size == 0) return EMPTY;
-        return new JqObject(sharedKeys, values, size, null);
+        return new JqObject(sharedKeys, values, size);
     }
 
     public static JqObject of(String key, JqValue value) {
-        return new JqObject(new String[]{key}, new JqValue[]{value}, 1, null);
+        return new JqObject(new String[]{key}, new JqValue[]{value}, 1);
     }
 
     /**
@@ -154,7 +175,7 @@ public final class JqObject implements JqValue {
             keys[2 + i / 2] = (String) rest[i];
             vals[2 + i / 2] = (JqValue) rest[i + 1];
         }
-        return new JqObject(keys, vals, n, null);
+        return new JqObject(keys, vals, n);
     }
 
     // ========================================================================
@@ -216,7 +237,7 @@ public final class JqObject implements JqValue {
             keys[i] = k;
             vals[i] = coerceToJqValue(keysAndValues[i * 2 + 1]);
         }
-        return new JqObject(keys, vals, n, null);
+        return new JqObject(keys, vals, n);
     }
 
     /** Coerce a Java object to a JqValue for the auto-wrapping factory methods. */
@@ -242,8 +263,8 @@ public final class JqObject implements JqValue {
     public JqObject with(String key, JqValue value) {
         Objects.requireNonNull(key, "key");
         Objects.requireNonNull(value, "value");
-        if (externalMap != null) {
-            var map = new LinkedHashMap<>(externalMap);
+        if (keys == null) {
+            var map = new LinkedHashMap<>(cold.externalMap);
             map.put(key, value);
             return JqObject.ofTrusted(map);
         }
@@ -252,7 +273,7 @@ public final class JqObject implements JqValue {
             if (key.equals(keys[i])) {
                 JqValue[] newValues = Arrays.copyOf(values, size);
                 newValues[i] = value;
-                return new JqObject(Arrays.copyOf(keys, size), newValues, size, null);
+                return new JqObject(Arrays.copyOf(keys, size), newValues, size);
             }
         }
         // New key: extend arrays by 1
@@ -260,7 +281,7 @@ public final class JqObject implements JqValue {
         JqValue[] newValues = Arrays.copyOf(values, size + 1);
         newKeys[size] = key;
         newValues[size] = value;
-        return new JqObject(newKeys, newValues, size + 1, null);
+        return new JqObject(newKeys, newValues, size + 1);
     }
 
     /**
@@ -273,9 +294,10 @@ public final class JqObject implements JqValue {
      */
     public JqObject without(String key) {
         Objects.requireNonNull(key, "key");
-        if (externalMap != null) {
-            if (!externalMap.containsKey(key)) return this;
-            var map = new LinkedHashMap<>(externalMap);
+        if (keys == null) {
+            Map<String, JqValue> ext = cold.externalMap;
+            if (!ext.containsKey(key)) return this;
+            var map = new LinkedHashMap<>(ext);
             map.remove(key);
             return map.isEmpty() ? EMPTY : JqObject.ofTrusted(map);
         }
@@ -293,7 +315,7 @@ public final class JqObject implements JqValue {
         System.arraycopy(keys, idx + 1, newKeys, idx, size - idx - 1);
         System.arraycopy(values, 0, newValues, 0, idx);
         System.arraycopy(values, idx + 1, newValues, idx, size - idx - 1);
-        return new JqObject(newKeys, newValues, size - 1, null);
+        return new JqObject(newKeys, newValues, size - 1);
     }
 
     /**
@@ -309,26 +331,24 @@ public final class JqObject implements JqValue {
      * ({@link JqValue#multiply}).</p>
      */
     public JqObject merge(JqObject other) {
-        if (other.size == 0 && other.externalMap == null) return this;
-        if (other.externalMap != null && other.externalMap.isEmpty()) return this;
-        if (this.size == 0 && this.externalMap == null) return other;
-        if (this.externalMap != null && this.externalMap.isEmpty()) return other;
+        if (other.keys != null ? other.size == 0 : other.cold.externalMap.isEmpty()) return this;
+        if (this.keys != null ? this.size == 0 : this.cold.externalMap.isEmpty()) return other;
 
         // Use builder for clean construction
-        int thisSize = externalMap != null ? externalMap.size() : size;
-        int otherSize = other.externalMap != null ? other.externalMap.size() : other.size;
+        int thisSize = keys == null ? cold.externalMap.size() : size;
+        int otherSize = other.keys == null ? other.cold.externalMap.size() : other.size;
         var builder = new Builder(thisSize + otherSize);
 
         // Add all entries from this
-        if (externalMap != null) {
-            for (var e : externalMap.entrySet()) builder.put(e.getKey(), e.getValue());
+        if (keys == null) {
+            for (var e : cold.externalMap.entrySet()) builder.put(e.getKey(), e.getValue());
         } else {
             for (int i = 0; i < size; i++) builder.put(keys[i], values[i]);
         }
 
         // Merge entries from other (replaces in place for existing keys, appends new)
-        if (other.externalMap != null) {
-            for (var e : other.externalMap.entrySet()) builder.put(e.getKey(), e.getValue());
+        if (other.keys == null) {
+            for (var e : other.cold.externalMap.entrySet()) builder.put(e.getKey(), e.getValue());
         } else {
             for (int i = 0; i < other.size; i++) builder.put(other.keys[i], other.values[i]);
         }
@@ -530,7 +550,7 @@ public final class JqObject implements JqValue {
 
     /** Return the number of fields. */
     @Override
-    public int size() { return externalMap != null ? externalMap.size() : size; }
+    public int size() { return keys == null ? cold.externalMap.size() : size; }
 
     /**
      * Return the key at the given index (insertion order).
@@ -543,7 +563,7 @@ public final class JqObject implements JqValue {
         if (keys != null) return keys[index];
         // Map-backed: iterate to index (rare path — only for adapter-wrapped objects)
         int i = 0;
-        for (String key : externalMap.keySet()) {
+        for (String key : cold.externalMap.keySet()) {
             if (i == index) return key;
             i++;
         }
@@ -561,7 +581,7 @@ public final class JqObject implements JqValue {
         if (values != null) return values[index];
         // Map-backed: iterate to index (rare path — only for adapter-wrapped objects)
         int i = 0;
-        for (JqValue value : externalMap.values()) {
+        for (JqValue value : cold.externalMap.values()) {
             if (i == index) return value;
             i++;
         }
@@ -569,18 +589,21 @@ public final class JqObject implements JqValue {
     }
 
     @Override
-    public int estimatedSizeInBytes() { return sourceLengthBytes > 0 ? sourceLengthBytes : 1; }
+    public int estimatedSizeInBytes() {
+        ColdState c = this.cold;
+        return c != null && c.sourceLengthBytes > 0 ? c.sourceLengthBytes : 1;
+    }
 
     /** Package-private — called by JqValues.parse() to set source byte length on root values. */
-    void setSourceLengthBytes(int len) { this.sourceLengthBytes = len; }
+    void setSourceLengthBytes(int len) { ensureCold().sourceLengthBytes = len; }
 
     /**
      * Iterate all fields with zero allocation for array-backed objects.
      * Avoids {@link java.util.Map.Entry} creation that {@link #entries()} requires.
      */
     public void forEach(java.util.function.BiConsumer<String, JqValue> action) {
-        if (externalMap != null) {
-            externalMap.forEach(action);
+        if (keys == null) {
+            cold.externalMap.forEach(action);
         } else {
             for (int i = 0; i < size; i++) action.accept(keys[i], values[i]);
         }
@@ -599,8 +622,8 @@ public final class JqObject implements JqValue {
      * Used by the VM's EACH opcode to avoid ArrayList copy on every {@code .[]}.
      */
     public java.util.List<JqValue> valuesAsList() {
-        if (externalMap != null) {
-            return new java.util.ArrayList<>(externalMap.values());
+        if (keys == null) {
+            return new java.util.ArrayList<>(cold.externalMap.values());
         }
         if (size == 0) return java.util.List.of();
         return java.util.Arrays.asList(values).subList(0, size);
@@ -611,12 +634,19 @@ public final class JqObject implements JqValue {
 
     @Override
     public Map<String, JqValue> objectValue() {
-        if (externalMap != null) return externalMap;
-        Map<String, JqValue> mv = mapView;
-        if (mv == null) {
-            mv = new ArrayBackedMap();
-            mapView = mv;
+        if (keys == null) return cold.externalMap;
+        ColdState c = this.cold;
+        if (c != null) {
+            Map<String, JqValue> mv = c.mapView;
+            if (mv != null) return mv;
         }
+        return buildMapView();
+    }
+
+    private Map<String, JqValue> buildMapView() {
+        ColdState c = ensureCold();
+        Map<String, JqValue> mv = new ArrayBackedMap();
+        c.mapView = mv;
         return mv;
     }
 
@@ -641,15 +671,16 @@ public final class JqObject implements JqValue {
      * (see {@link JqValues#internFieldName}) skip character comparison.
      */
     public JqValue get(String key) {
-        if (externalMap != null) {
-            JqValue v = externalMap.get(key);
+        String[] ks = this.keys;
+        if (ks == null) {
+            JqValue v = cold.externalMap.get(key);
             return v != null ? v : JqNull.NULL;
         }
         if (size == 0) return JqNull.NULL;
-        if (size == 1) return key == keys[0] || key.equals(keys[0]) ? values[0] : JqNull.NULL;
+        if (size == 1) return key == ks[0] || key.equals(ks[0]) ? values[0] : JqNull.NULL;
         if (size <= HASH_THRESHOLD) {
             for (int i = 0; i < size; i++) {
-                if (key == keys[i]) return values[i];
+                if (key == ks[i]) return values[i];
             }
             int idx = linearScanEquals(key);
             return idx >= 0 ? values[idx] : JqNull.NULL;
@@ -673,23 +704,25 @@ public final class JqObject implements JqValue {
      * @see #has(String)
      */
     public Optional<JqValue> tryGet(String key) {
-        if (externalMap != null) {
+        String[] ks = this.keys;
+        if (ks == null) {
             // External maps (lazy adapters) never store Java null — JqNull.NULL is used instead.
             // If get() returns null, the key does not exist.
-            JqValue v = externalMap.get(key);
+            JqValue v = cold.externalMap.get(key);
             return v != null ? Optional.of(v) : Optional.empty();
         }
         if (size == 0) return Optional.empty();
-        if (size == 1) return key == keys[0] || key.equals(keys[0]) ? Optional.of(values[0]) : Optional.empty();
+        if (size == 1) return key == ks[0] || key.equals(ks[0]) ? Optional.of(values[0]) : Optional.empty();
         int idx = size <= HASH_THRESHOLD ? linearScan(key) : hashLookup(key);
         return idx >= 0 ? Optional.of(values[idx]) : Optional.empty();
     }
 
 
     public boolean has(String key) {
-        if (externalMap != null) return externalMap.containsKey(key);
+        String[] ks = this.keys;
+        if (ks == null) return cold.externalMap.containsKey(key);
         if (size == 0) return false;
-        if (size == 1) return key == keys[0] || key.equals(keys[0]);
+        if (size == 1) return key == ks[0] || key.equals(ks[0]);
         return (size <= HASH_THRESHOLD ? linearScan(key) : hashLookup(key)) >= 0;
     }
 
@@ -734,7 +767,7 @@ public final class JqObject implements JqValue {
         if (slots == null) {
             slots = buildHashSlots();
         }
-        int mask = hashMask;
+        int mask = slots.length - 1;
         int slot = mix(key.hashCode()) & mask;
         while (true) {
             int idx = slots[slot];
@@ -753,16 +786,17 @@ public final class JqObject implements JqValue {
      * consistent with {@link #keyAt(int)} and {@link #valueAt(int)}.
      */
     public int indexOfKey(String key) {
-        if (externalMap != null) {
+        String[] ks = this.keys;
+        if (ks == null) {
             int i = 0;
-            for (String k : externalMap.keySet()) {
+            for (String k : cold.externalMap.keySet()) {
                 if (key == k || key.equals(k)) return i;
                 i++;
             }
             return -1;
         }
         if (size == 0) return -1;
-        if (size == 1) return (key == keys[0] || key.equals(keys[0])) ? 0 : -1;
+        if (size == 1) return (key == ks[0] || key.equals(ks[0])) ? 0 : -1;
         return size <= HASH_THRESHOLD ? linearScan(key) : hashLookup(key);
     }
 
@@ -807,7 +841,6 @@ public final class JqObject implements JqValue {
             slots[slot] = i;
         }
         this.hashSlots = slots;
-        this.hashMask = mask;
         return slots;
     }
 
@@ -836,18 +869,16 @@ public final class JqObject implements JqValue {
             if (depth + frames.size() > JqValue.MAX_MERGE_DEPTH) {
                 throw new JqTypeError("Object merge too deep");
             }
-            if (right.size == 0 && right.externalMap == null) break;
-            if (right.externalMap != null && right.externalMap.isEmpty()) break;
-            if (left.size == 0 && left.externalMap == null) { left = right; break; }
-            if (left.externalMap != null && left.externalMap.isEmpty()) { left = right; break; }
+            if (right.keys != null ? right.size == 0 : right.cold.externalMap.isEmpty()) break;
+            if (left.keys != null ? left.size == 0 : left.cold.externalMap.isEmpty()) { left = right; break; }
 
-            int leftSize = left.externalMap != null ? left.externalMap.size() : left.size;
-            int rightSize = right.externalMap != null ? right.externalMap.size() : right.size;
+            int leftSize = left.keys == null ? left.cold.externalMap.size() : left.size;
+            int rightSize = right.keys == null ? right.cold.externalMap.size() : right.size;
             var builder = new Builder(leftSize + rightSize);
 
             // Add all from left
-            if (left.externalMap != null) {
-                for (var e : left.externalMap.entrySet()) builder.put(e.getKey(), e.getValue());
+            if (left.keys == null) {
+                for (var e : left.cold.externalMap.entrySet()) builder.put(e.getKey(), e.getValue());
             } else {
                 for (int i = 0; i < left.size; i++) builder.put(left.keys[i], left.values[i]);
             }
@@ -855,8 +886,8 @@ public final class JqObject implements JqValue {
             // Merge from right — find at most one key to tail-recurse on
             String tailKey = null;
             JqObject tailLeft = null, tailRight = null;
-            if (right.externalMap != null) {
-                for (var e : right.externalMap.entrySet()) {
+            if (right.keys == null) {
+                for (var e : right.cold.externalMap.entrySet()) {
                     JqValue existing = left.get(e.getKey());
                     if (existing instanceof JqObject eo && e.getValue() instanceof JqObject ov) {
                         if (tailKey == null) {
@@ -915,30 +946,46 @@ public final class JqObject implements JqValue {
      * re-wrapping key strings on repeated calls on the same object.
      */
     public JqArray sortedKeysAsArray() {
-        JqArray cached = cachedKeysArray;
-        if (cached == null) {
-            String[] sorted = sortedKeys();
-            JqValue[] wrapped = new JqValue[sorted.length];
-            for (int i = 0; i < sorted.length; i++) {
-                wrapped[i] = JqString.of(sorted[i]);
-            }
-            cached = JqArray.ofTrusted(wrapped);
-            cachedKeysArray = cached;
+        ColdState c = this.cold;
+        if (c != null) {
+            JqArray cached = c.cachedKeysArray;
+            if (cached != null) return cached;
         }
+        return buildSortedKeysArray();
+    }
+
+    private JqArray buildSortedKeysArray() {
+        ColdState c = ensureCold();
+        String[] sorted = sortedKeys(c);
+        JqValue[] wrapped = new JqValue[sorted.length];
+        for (int i = 0; i < sorted.length; i++) {
+            wrapped[i] = JqString.of(sorted[i]);
+        }
+        JqArray cached = JqArray.ofTrusted(wrapped);
+        c.cachedKeysArray = cached;
         return cached;
     }
 
     /** Returns sorted keys, cached for reuse in compareTo. */
     String[] sortedKeys() {
-        String[] cached = sortedKeysCache;
+        ColdState c = this.cold;
+        if (c != null) {
+            String[] cached = c.sortedKeysCache;
+            if (cached != null) return cached;
+        }
+        return sortedKeys(ensureCold());
+    }
+
+    private String[] sortedKeys(ColdState c) {
+        String[] cached = c.sortedKeysCache;
         if (cached == null) {
-            if (externalMap != null) {
-                cached = externalMap.keySet().toArray(new String[0]);
+            if (keys == null) {
+                cached = c.externalMap.keySet().toArray(new String[0]);
             } else {
                 cached = java.util.Arrays.copyOf(keys, size);
             }
             java.util.Arrays.sort(cached);
-            sortedKeysCache = cached;
+            c.sortedKeysCache = cached;
         }
         return cached;
     }
@@ -949,14 +996,13 @@ public final class JqObject implements JqValue {
 
     @Override
     public String toJsonString() {
-        if (size == 0 && externalMap == null) return "{}";
-        if (externalMap != null && externalMap.isEmpty()) return "{}";
+        if (keys != null ? size == 0 : cold.externalMap.isEmpty()) return "{}";
         return JqValues.serialize(this);
     }
 
     @Override
     public void appendTo(StringBuilder sb) {
-        if (externalMap != null) {
+        if (keys == null) {
             appendFromMap(sb);
             return;
         }
@@ -988,7 +1034,7 @@ public final class JqObject implements JqValue {
 
     @Override
     public void appendToBytes(BytOutput out) {
-        if (externalMap != null) {
+        if (keys == null) {
             appendFromMapBytes(out);
             return;
         }
@@ -1018,10 +1064,11 @@ public final class JqObject implements JqValue {
     }
 
     private void appendFromMapBytes(BytOutput out) {
-        if (externalMap.isEmpty()) { out.writeByte('{'); out.writeByte('}'); return; }
+        Map<String, JqValue> ext = cold.externalMap;
+        if (ext.isEmpty()) { out.writeByte('{'); out.writeByte('}'); return; }
         out.writeByte('{');
         boolean first = true;
-        for (var e : externalMap.entrySet()) {
+        for (var e : ext.entrySet()) {
             if (!first) out.writeByte(',');
             first = false;
             byte[] keyBytes = JqValues.internedJsonKeyBytes(e.getKey());
@@ -1039,10 +1086,11 @@ public final class JqObject implements JqValue {
     }
 
     private void appendFromMap(StringBuilder sb) {
-        if (externalMap.isEmpty()) { sb.append("{}"); return; }
+        Map<String, JqValue> ext = cold.externalMap;
+        if (ext.isEmpty()) { sb.append("{}"); return; }
         sb.append('{');
         boolean first = true;
-        for (var e : externalMap.entrySet()) {
+        for (var e : ext.entrySet()) {
             if (!first) sb.append(',');
             first = false;
             String jsonKey = JqValues.internedJsonKey(e.getKey());
@@ -1076,13 +1124,13 @@ public final class JqObject implements JqValue {
             if (depth > JqValue.MAX_MERGE_DEPTH) {
                 throw new JqTypeError("Equality check too deep");
             }
-            int aSize = a.externalMap != null ? a.externalMap.size() : a.size;
-            int bSize = b.externalMap != null ? b.externalMap.size() : b.size;
+            int aSize = a.keys == null ? a.cold.externalMap.size() : a.size;
+            int bSize = b.keys == null ? b.cold.externalMap.size() : b.size;
             if (aSize != bSize) return false;
             if (aSize == 0) return true;
 
             // Delegate to map-based comparison if either is map-backed
-            if (a.externalMap != null || b.externalMap != null) {
+            if (a.keys == null || b.keys == null) {
                 var aMap = a.objectValue();
                 var bMap = b.objectValue();
                 var iter = aMap.entrySet().iterator();
@@ -1147,7 +1195,7 @@ public final class JqObject implements JqValue {
 
     @Override
     public int hashCode() {
-        if (externalMap != null) return externalMap.hashCode();
+        if (keys == null) return cold.externalMap.hashCode();
         // Match AbstractMap.hashCode(): sum of (key.hashCode() ^ value.hashCode())
         int h = 0;
         for (int i = 0; i < size; i++) {
@@ -1244,13 +1292,14 @@ public final class JqObject implements JqValue {
      * map view) are rebuilt lazily after deserialization via ofArrays().
      */
     private Object writeReplace() {
-        if (externalMap != null) {
+        if (keys == null) {
             // Convert map-backed to array-backed for serialization
-            int n = externalMap.size();
+            Map<String, JqValue> ext = cold.externalMap;
+            int n = ext.size();
             String[] k = new String[n];
             JqValue[] v = new JqValue[n];
             int i = 0;
-            for (var entry : externalMap.entrySet()) {
+            for (var entry : ext.entrySet()) {
                 k[i] = entry.getKey();
                 v[i] = entry.getValue();
                 i++;

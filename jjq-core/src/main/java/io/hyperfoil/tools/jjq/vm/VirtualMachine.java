@@ -1085,10 +1085,46 @@ public final class VirtualMachine {
         if (size == 0) return JqArray.EMPTY;
 
         var result = JqArray.arrayBuilder(size);
+        int start = 0;
         JqObject layoutOwner = null;
         int idx = -1;
         boolean haveLayout = false;
-        for (int i = 0; i < size; i++) {
+
+        // Uniform-array fast path: resolve key index once on element 0 and
+        // scan consecutive shared-key objects without per-element layout/sign
+        // checks. Any non-matching element hands off to the general loop below.
+        if (arr.elementAt(0) instanceof JqObject first && first.isArrayBacked()) {
+            idx = first.indexOfKey(field);
+            layoutOwner = first;
+            haveLayout = true;
+            if (idx >= 0) {
+                result.setUnchecked(0, first.valueAt(idx));
+                int i = 1;
+                for (; i < size; i++) {
+                    if (arr.elementAt(i) instanceof JqObject obj && obj.sharesKeysWith(first)) {
+                        result.setUnchecked(i, obj.valueAt(idx));
+                    } else {
+                        break;
+                    }
+                }
+                if (i == size) return result.build(size);
+                start = i;
+            } else {
+                result.setUnchecked(0, JqNull.NULL);
+                int i = 1;
+                for (; i < size; i++) {
+                    if (arr.elementAt(i) instanceof JqObject obj && obj.sharesKeysWith(first)) {
+                        result.setUnchecked(i, JqNull.NULL);
+                    } else {
+                        break;
+                    }
+                }
+                if (i == size) return result.build(size);
+                start = i;
+            }
+        }
+
+        for (int i = start; i < size; i++) {
             JqValue item = arr.elementAt(i);
             if (item instanceof JqObject obj) {
                 if (haveLayout && obj.sharesKeysWith(layoutOwner)) {

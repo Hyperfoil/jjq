@@ -445,6 +445,74 @@ class VirtualMachineTest {
             assertEquals(each.getClass(), fused.getClass());
             assertEquals(each.getMessage(), fused.getMessage());
         }
+
+        @Test void uniformSingleElementPresentAndAbsent() {
+            assertCollect("[.[] | .a]", "[{\"a\":42,\"b\":1}]", JqNumber.of(42));
+            assertCollect("[.[] | .missing]", "[{\"a\":42,\"b\":1}]", JqNull.NULL);
+            assertCollect("[.[] | .[\"missing\"]]", "[{\"a\":42,\"b\":1}]", JqNull.NULL);
+        }
+
+        @Test void uniformSharedKeysLargePresentAndAbsent() {
+            int count = 64;
+            String[] sharedKeys = {"id", "metric", "tag"};
+            var items = new java.util.ArrayList<JqValue>(count);
+            var expectedMetrics = new JqValue[count];
+            var expectedMissing = new JqValue[count];
+            for (int i = 0; i < count; i++) {
+                items.add(JqObject.ofArrays(sharedKeys,
+                        new JqValue[]{JqNumber.of(i), JqNumber.of(i * 10), JqString.of("t")}, 3));
+                expectedMetrics[i] = JqNumber.of(i * 10);
+                expectedMissing[i] = JqNull.NULL;
+            }
+            JqValue arr = JqArray.of(items);
+            assertEquals(List.of(JqArray.of(List.of(expectedMetrics))),
+                    JqProgram.compile("[.[] | .metric]").applyAll(arr));
+            assertEquals(List.of(JqArray.of(List.of(expectedMissing))),
+                    JqProgram.compile("[.[] | .absent]").applyAll(arr));
+        }
+
+        @Test void midArrayDivergenceAfterUniformPrefix() {
+            String[] keysA = {"a", "b"};
+            String[] keysB = {"b", "a"};
+            JqObject a1 = JqObject.ofArrays(keysA, new JqValue[]{JqNumber.of(1), JqNumber.of(10)}, 2);
+            JqObject a2 = JqObject.ofArrays(keysA, new JqValue[]{JqNumber.of(2), JqNumber.of(20)}, 2);
+            JqObject a3 = JqObject.ofArrays(keysA, new JqValue[]{JqNumber.of(3), JqNumber.of(30)}, 2);
+            JqObject b1 = JqObject.ofArrays(keysB, new JqValue[]{JqNumber.of(40), JqNumber.of(4)}, 2);
+            JqObject mapElem = JqObject.ofTrusted(java.util.Map.of("a", JqNumber.of(5), "x", JqNumber.of(50)));
+
+            // Uniform prefix -> different schema -> null -> map-backed -> back to shared keys
+            JqValue mixed = JqArray.of(List.of(a1, a2, b1, JqNull.NULL, mapElem, a3));
+
+            // Present on element 0 (idx >= 0 fast path hands off at index 2)
+            assertEquals(List.of(JqArray.of(List.of(
+                    JqNumber.of(1), JqNumber.of(2), JqNumber.of(4), JqNull.NULL, JqNumber.of(5), JqNumber.of(3)))),
+                    JqProgram.compile("[.[] | .a]").applyAll(mixed));
+
+            // Absent on element 0 (idx < 0 fast path hands off at index 2, hits mapElem at index 4)
+            assertEquals(List.of(JqArray.of(List.of(
+                    JqNull.NULL, JqNull.NULL, JqNull.NULL, JqNull.NULL, JqNumber.of(50), JqNull.NULL))),
+                    JqProgram.compile("[.[] | .x]").applyAll(mixed));
+
+            // Uniform prefix followed by non-object error preserves exact dot vs bracket error semantics
+            JqValue withError = JqArray.of(List.of(a1, a2, JqNumber.of(99)));
+            RuntimeException unfusedDot = assertThrows(RuntimeException.class, () -> vm(".a", "99"));
+            RuntimeException fusedDotPresent = assertThrows(RuntimeException.class,
+                    () -> JqProgram.compile("[.[] | .a]").applyAll(withError));
+            assertEquals(unfusedDot.getClass(), fusedDotPresent.getClass());
+            assertEquals(unfusedDot.getMessage(), fusedDotPresent.getMessage());
+
+            RuntimeException unfusedDotMissing = assertThrows(RuntimeException.class, () -> vm(".x", "99"));
+            RuntimeException fusedDotMissing = assertThrows(RuntimeException.class,
+                    () -> JqProgram.compile("[.[] | .x]").applyAll(withError));
+            assertEquals(unfusedDotMissing.getClass(), fusedDotMissing.getClass());
+            assertEquals(unfusedDotMissing.getMessage(), fusedDotMissing.getMessage());
+
+            RuntimeException unfusedBracket = assertThrows(RuntimeException.class, () -> vm(".[\"x\"]", "99"));
+            RuntimeException fusedBracketMissing = assertThrows(RuntimeException.class,
+                    () -> JqProgram.compile("[.[] | .[\"x\"]]").applyAll(withError));
+            assertEquals(unfusedBracket.getClass(), fusedBracketMissing.getClass());
+            assertEquals(unfusedBracket.getMessage(), fusedBracketMissing.getMessage());
+        }
     }
 
     @Nested
