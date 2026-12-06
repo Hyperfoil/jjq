@@ -240,4 +240,99 @@ class Utf8Test {
         assertEquals(-1, Utf8.validate(new byte[]{(byte) 0xDF, (byte) 0xBF}, 0, 2));
         assertEquals(0, Utf8.validate(new byte[]{(byte) 0xDF, (byte) 0xC0}, 0, 2));
     }
+
+    @Test
+    void bulkTailAndAlignmentBoundaries() {
+        // Every length 64..140 exercises every residue mod 32 and mod 8 (0..7 tail bytes),
+        // both at offset 0 and with non-zero offset flanked by invalid/NUL sentinels.
+        for (int len = 64; len <= 140; len++) {
+            byte[] buf = new byte[len + 10];
+            java.util.Arrays.fill(buf, (byte) 'a');
+            buf[4] = (byte) 0xFF;
+            buf[5 + len] = (byte) 0xFF;
+            assertEquals(-1, Utf8.validate(buf, 5, len), "validate slice len=" + len);
+            assertEquals(-1, Utf8.validateNoNul(buf, 5, len), "validateNoNul slice len=" + len);
+
+            buf[4] = 0;
+            buf[5 + len] = 0;
+            assertEquals(-1, Utf8.validateNoNul(buf, 5, len), "validateNoNul NUL sentinels len=" + len);
+
+            // Corrupt the very first byte and each of the final 8 tail bytes.
+            for (int badOff : new int[]{0, len - 8, len - 4, len - 1}) {
+                byte[] bad = new byte[len + 10];
+                java.util.Arrays.fill(bad, (byte) 'a');
+                bad[5 + badOff] = (byte) 0x80;
+                assertEquals(5 + badOff, Utf8.validate(bad, 5, len),
+                        "validate bad at " + badOff + " len=" + len);
+                assertEquals(5 + badOff, Utf8.validateNoNul(bad, 5, len),
+                        "validateNoNul bad at " + badOff + " len=" + len);
+            }
+        }
+    }
+
+    @Test
+    void denseAlternatingAndMixedUnicodeValidation() {
+        String[] inputs = {
+                "\u00e9".repeat(80),                       // dense 2-byte
+                "\u65e5\u672c\u8a9e".repeat(40),           // dense 3-byte CJK
+                "\uD83D\uDE00".repeat(40),                 // dense 4-byte emoji
+                "a\u00e9".repeat(60),                      // alternating 1 ASCII + 2-byte
+                ("x".repeat(40) + "\u20ac" + "y".repeat(35) + "\uD83D\uDE00").repeat(4) + "tail123"
+        };
+        for (String s : inputs) {
+            byte[] bytes = s.getBytes(StandardCharsets.UTF_8);
+            assertTrue(bytes.length >= 64);
+            assertEquals(-1, Utf8.validate(bytes, 0, bytes.length));
+            assertEquals(-1, Utf8.validateNoNul(bytes, 0, bytes.length));
+
+            // Single corrupt byte at start, middle, and final byte.
+            for (int pos : new int[]{0, bytes.length / 2, bytes.length - 1}) {
+                byte[] bad = bytes.clone();
+                bad[pos] = (byte) 0xFF;
+                int expected = pos;
+                // Replacing a continuation byte invalidates the sequence starting at its lead byte.
+                while (expected > 0 && Utf8.isContinuation(bytes[expected])) expected--;
+                assertEquals(expected, Utf8.validate(bad, 0, bad.length));
+                assertEquals(expected, Utf8.validateNoNul(bad, 0, bad.length));
+            }
+        }
+    }
+
+    @Test
+    void validateNoNulPrecedenceAcrossMixedAndTailPaths() {
+        // 1. NUL at start, 32-byte boundary, 64-byte boundary, and very last byte.
+        int len = 100;
+        for (int nulPos : new int[]{0, 31, 32, 63, 64, 92, 99}) {
+            byte[] b = new byte[len];
+            java.util.Arrays.fill(b, (byte) 'k');
+            b[nulPos] = 0;
+            assertEquals(-(nulPos + 2), Utf8.validateNoNul(b, 0, len), "nulPos=" + nulPos);
+            // A second later NUL must still report the first NUL.
+            if (nulPos + 5 < len) {
+                b[nulPos + 5] = 0;
+                assertEquals(-(nulPos + 2), Utf8.validateNoNul(b, 0, len), "two NULs first=" + nulPos);
+            }
+        }
+        // 2. NUL in prefix followed by malformed UTF-8 -> malformed UTF-8 takes precedence.
+        byte[] nulThenBad = new byte[100];
+        java.util.Arrays.fill(nulThenBad, (byte) 'k');
+        nulThenBad[10] = 0;
+        nulThenBad[85] = (byte) 0xFE;
+        assertEquals(85, Utf8.validateNoNul(nulThenBad, 0, nulThenBad.length));
+
+        // 3. Valid UTF-8 before NUL (enters validateNoNulMixed), alone and with later malformed UTF-8.
+        byte[] utf8ThenNul = ("a".repeat(20) + "\u65e5\u672c" + "b".repeat(20) + "\0" + "c".repeat(40))
+                .getBytes(StandardCharsets.UTF_8);
+        int nulIdx = 20 + 6 + 20;
+        assertEquals(-(nulIdx + 2), Utf8.validateNoNul(utf8ThenNul, 0, utf8ThenNul.length));
+
+        byte[] utf8NulBad = utf8ThenNul.clone();
+        utf8NulBad[utf8NulBad.length - 3] = (byte) 0x80;
+        assertEquals(utf8NulBad.length - 3, Utf8.validateNoNul(utf8NulBad, 0, utf8NulBad.length));
+
+        // 4. Malformed UTF-8 before NUL -> reports malformed UTF-8.
+        byte[] badThenNul = utf8ThenNul.clone();
+        badThenNul[20] = (byte) 0xFF;
+        assertEquals(20, Utf8.validateNoNul(badThenNul, 0, badThenNul.length));
+    }
 }

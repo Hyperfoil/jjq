@@ -44,69 +44,133 @@ public final class Utf8 {
      */
     static int validateNoNul(byte[] bytes, int offset, int length) {
         int end = offset + length;
-        int firstNul = -1;
         int i = offset;
         if (length >= 64) {
-            while (i < end) {
-                while (i + 32 <= end) {
-                    long w0 = SwarUtil.loadLong(bytes, i);
-                    long w1 = SwarUtil.loadLong(bytes, i + 8);
-                    long w2 = SwarUtil.loadLong(bytes, i + 16);
-                    long w3 = SwarUtil.loadLong(bytes, i + 24);
-                    long bad = (w0 | (w0 - 0x0101010101010101L))
-                             | (w1 | (w1 - 0x0101010101010101L))
-                             | (w2 | (w2 - 0x0101010101010101L))
-                             | (w3 | (w3 - 0x0101010101010101L));
-                    if ((bad & 0x8080808080808080L) != 0) break;
-                    i += 32;
-                }
-                while (i + 8 <= end) {
-                    long w = SwarUtil.loadLong(bytes, i);
-                    if (((w | (w - 0x0101010101010101L)) & 0x8080808080808080L) != 0) break;
-                    i += 8;
-                }
-                if (i >= end) break;
-                int b = bytes[i] & 0xFF;
-                if (b < 0x80) {
-                    if (b == 0 && firstNul < 0) firstNul = i;
-                    i++;
-                    continue;
-                }
-                int next = sequenceEnd(bytes, i, end);
-                if (next < 0) return i;
-                i = next;
+            while (i + 32 <= end) {
+                long w0 = SwarUtil.loadLong(bytes, i);
+                long w1 = SwarUtil.loadLong(bytes, i + 8);
+                long w2 = SwarUtil.loadLong(bytes, i + 16);
+                long w3 = SwarUtil.loadLong(bytes, i + 24);
+                long bad = (w0 | (w0 - 0x0101010101010101L))
+                         | (w1 | (w1 - 0x0101010101010101L))
+                         | (w2 | (w2 - 0x0101010101010101L))
+                         | (w3 | (w3 - 0x0101010101010101L));
+                if ((bad & 0x8080808080808080L) != 0) break;
+                i += 32;
             }
-        } else {
-            while (i < end) {
-                int b = bytes[i] & 0xFF;
-                if (b < 0x80) {
-                    if (b == 0 && firstNul < 0) firstNul = i;
-                    i++;
-                    continue;
-                }
-                int next = sequenceEnd(bytes, i, end);
-                if (next < 0) return i;
-                i = next;
+            while (i + 8 <= end) {
+                long w = SwarUtil.loadLong(bytes, i);
+                if (((w | (w - 0x0101010101010101L)) & 0x8080808080808080L) != 0) break;
+                i += 8;
             }
+            while (i < end && bytes[i] > 0) {
+                i++;
+            }
+            if (i >= end) return -1;
+            if (bytes[i] == 0) {
+                int bad = validateBulk(bytes, i + 1, end);
+                return bad >= 0 ? bad : -(i + 2);
+            }
+            return validateNoNulMixed(bytes, i, end);
+        }
+        int firstNul = -1;
+        while (i < end) {
+            int b = bytes[i] & 0xFF;
+            if (b < 0x80) {
+                if (b == 0 && firstNul < 0) firstNul = i;
+                i++;
+                continue;
+            }
+            int next = sequenceEnd(bytes, i, end);
+            if (next < 0) return i;
+            i = next;
         }
         return firstNul < 0 ? -1 : -(firstNul + 2);
     }
 
-    private static int validateBulk(byte[] bytes, int i, int end) {
+    private static int validateNoNulMixed(byte[] bytes, int i, int end) {
         while (i < end) {
-            int b = bytes[i] & 0xFF;
-            if (b < 0x80) {
-                i++;
-                while (i + 32 <= end) {
-                    long w = SwarUtil.loadLong(bytes, i)
-                            | SwarUtil.loadLong(bytes, i + 8)
-                            | SwarUtil.loadLong(bytes, i + 16)
-                            | SwarUtil.loadLong(bytes, i + 24);
-                    if (!SwarUtil.isAscii8(w)) break;
-                    i += 32;
+            byte raw = bytes[i];
+            if (raw >= 0) {
+                if (raw == 0) {
+                    int bad = validateBulk(bytes, i + 1, end);
+                    return bad >= 0 ? bad : -(i + 2);
                 }
-                while (i + 8 <= end && SwarUtil.isAscii8(SwarUtil.loadLong(bytes, i))) {
+                i++;
+                if (i + 8 <= end) {
+                    long w = SwarUtil.loadLong(bytes, i);
+                    if (((w | (w - 0x0101010101010101L)) & 0x8080808080808080L) == 0) {
+                        i += 8;
+                        while (i + 32 <= end) {
+                            long w0 = SwarUtil.loadLong(bytes, i);
+                            long w1 = SwarUtil.loadLong(bytes, i + 8);
+                            long w2 = SwarUtil.loadLong(bytes, i + 16);
+                            long w3 = SwarUtil.loadLong(bytes, i + 24);
+                            long bad = (w0 | (w0 - 0x0101010101010101L))
+                                     | (w1 | (w1 - 0x0101010101010101L))
+                                     | (w2 | (w2 - 0x0101010101010101L))
+                                     | (w3 | (w3 - 0x0101010101010101L));
+                            if ((bad & 0x8080808080808080L) != 0) break;
+                            i += 32;
+                        }
+                        while (i + 8 <= end) {
+                            long w8 = SwarUtil.loadLong(bytes, i);
+                            if (((w8 | (w8 - 0x0101010101010101L)) & 0x8080808080808080L) != 0) break;
+                            i += 8;
+                        }
+                    }
+                }
+                while (i < end && bytes[i] > 0) {
+                    i++;
+                }
+                continue;
+            }
+            int next = sequenceEnd(bytes, i, end);
+            if (next < 0) return i;
+            i = next;
+        }
+        return -1;
+    }
+
+    private static int validateBulk(byte[] bytes, int i, int end) {
+        while (i + 32 <= end) {
+            long w = SwarUtil.loadLong(bytes, i)
+                    | SwarUtil.loadLong(bytes, i + 8)
+                    | SwarUtil.loadLong(bytes, i + 16)
+                    | SwarUtil.loadLong(bytes, i + 24);
+            if (!SwarUtil.isAscii8(w)) break;
+            i += 32;
+        }
+        while (i + 8 <= end && SwarUtil.isAscii8(SwarUtil.loadLong(bytes, i))) {
+            i += 8;
+        }
+        while (i < end && bytes[i] >= 0) {
+            i++;
+        }
+        if (i >= end) return -1;
+        return validateMixed(bytes, i, end);
+    }
+
+    private static int validateMixed(byte[] bytes, int i, int end) {
+        while (i < end) {
+            if (bytes[i] >= 0) {
+                i++;
+                if (i + 8 <= end && SwarUtil.isAscii8(SwarUtil.loadLong(bytes, i))) {
                     i += 8;
+                    while (i + 32 <= end) {
+                        long w = SwarUtil.loadLong(bytes, i)
+                                | SwarUtil.loadLong(bytes, i + 8)
+                                | SwarUtil.loadLong(bytes, i + 16)
+                                | SwarUtil.loadLong(bytes, i + 24);
+                        if (!SwarUtil.isAscii8(w)) break;
+                        i += 32;
+                    }
+                    while (i + 8 <= end && SwarUtil.isAscii8(SwarUtil.loadLong(bytes, i))) {
+                        i += 8;
+                    }
+                }
+                while (i < end && bytes[i] >= 0) {
+                    i++;
                 }
                 continue;
             }
