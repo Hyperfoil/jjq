@@ -277,4 +277,97 @@ class JqDocumentTest {
         JqDocument lrDoc = JqValues.parseDocumentStrict(utf8(lone), loneReplace);
         assertArrayEquals(JqValues.serializeToBytes(lrDoc.toJqValue()), lrDoc.toJsonBytes());
     }
+
+    @Test
+    void keysEqualAcrossAllLengthsAndHashBytesParity() {
+        ParseOptions reject = ParseOptions.defaults();
+        ParseOptions keepLast = ParseOptions.defaults()
+                .withDuplicatePolicy(ParseOptions.DuplicatePolicy.KEEP_LAST);
+
+        // Exercise 0, 1..8 (1-long masked), 9..16 (2-long overlapping), and 17..20 (Arrays.equals)
+        for (int len = 0; len <= 20; len++) {
+            String key = "a".repeat(len);
+            String dupJson = "{\"" + key + "\":1,\"" + key + "\":2}";
+            assertThrows(IllegalArgumentException.class,
+                    () -> JqValues.parseDocumentStrict(utf8(dupJson), reject),
+                    "Duplicate must be rejected for len=" + len);
+            assertStrictParity(dupJson, keepLast);
+
+            // Single-byte difference at every position 0..len-1 must stay distinct
+            for (int pos = 0; pos < len; pos++) {
+                char[] chars = key.toCharArray();
+                chars[pos] = 'b';
+                String other = new String(chars);
+                String okJson = "{\"" + key + "\":1,\"" + other + "\":2}";
+                assertStrictParity(okJson, reject);
+            }
+        }
+
+        // Wide object (> DUP_LINEAR_MAX=32) forces hashBytes + hash-table lookup across all key lengths,
+        // including >16B keys that share prefix+suffix and differ only in middle bytes.
+        StringBuilder wide = new StringBuilder("{");
+        for (int i = 0; i < 40; i++) {
+            if (i > 0) wide.append(',');
+            String k = switch (i % 5) {
+                case 0 -> "k" + i;                                           // 2-3 B (< 8)
+                case 1 -> String.format("key_%03d", i);                      // 7 B (< 8)
+                case 2 -> String.format("key_len_%04d", i);                  // 12 B (9..16)
+                case 3 -> String.format("key_len_16_%05d", i);               // 16 B (9..16)
+                default -> String.format("prefix_%04d_middle_suffix", i);    // 25 B (> 16)
+            };
+            wide.append('"').append(k).append("\":").append(i);
+        }
+        String wideOk = wide + "}";
+        assertStrictParity(wideOk, reject);
+
+        // Duplicate of a 12-byte key and a 25-byte key in a wide object
+        assertThrows(IllegalArgumentException.class,
+                () -> JqValues.parseDocumentStrict(utf8(wide + ",\"key_len_0002\":99}"), reject));
+        assertThrows(IllegalArgumentException.class,
+                () -> JqValues.parseDocumentStrict(utf8(wide + ",\"prefix_0004_middle_suffix\":99}"), reject));
+
+        // Escaped short key (< 8 B) colliding with a clean key in a wide object:
+        // verifies hashBytes masked loadLong matches byte-loop hash on decoded arrays.
+        StringBuilder escWide = new StringBuilder("{\"abc\":0");
+        for (int i = 1; i < 36; i++) escWide.append(",\"k").append(i).append("\":").append(i);
+        String escDup = escWide + ",\"a\\u0062c\":99}";
+        assertThrows(IllegalArgumentException.class,
+                () -> JqValues.parseDocumentStrict(utf8(escDup), reject));
+        assertStrictParity(escDup, keepLast);
+
+        // Near-EOF slice where start + 8 > end for short keys
+        byte[] nearEof = utf8("{\"a\":1,\"b\":2}");
+        JqDocument sliceDoc = JqValues.parseDocumentStrict(nearEof, 0, nearEof.length, reject);
+        assertEquals(JqValues.parseStrict(nearEof, reject), sliceDoc.toJqValue());
+        byte[] nearEofDup = utf8("{\"a\":1,\"a\":2}");
+        assertThrows(IllegalArgumentException.class,
+                () -> JqValues.parseDocumentStrict(nearEofDup, 0, nearEofDup.length, reject));
+    }
+
+    @Test
+    void scanNumberUnsignedDigitBoundaries() {
+        ParseOptions strict = ParseOptions.defaults();
+        String[] valid = {
+                "0", "-0", "0.0", "1", "9", "1234567890", "-9876543210",
+                "0.0123456789", "1e0", "1E0", "1e+9", "1E-09", "-9.87e-65"
+        };
+        for (String num : valid) {
+            assertStrictParity(num, strict);
+            assertStrictParity("[" + num + ",0]", strict);
+        }
+
+        // Boundary chars around '0'..'9': '/' (47), ':' (58), and non-ASCII negative byte
+        String[] invalid = {
+                "00", "01", "09", "-00", "-01", "-",
+                "1.", "1./", "1.:", "1.a",
+                "1e", "1E", "1e+", "1e-", "1e/", "1e:", "1e+/", "1e-:",
+                "/1", ":1", "-/", "-:", "0\u0080", "1.\u0080", "1e\u0080"
+        };
+        for (String bad : invalid) {
+            byte[] b = utf8(bad);
+            assertThrows(IllegalArgumentException.class,
+                    () -> JqValues.parseDocumentStrict(b, strict),
+                    "Strict TapeParser must reject invalid number: " + bad);
+        }
+    }
 }

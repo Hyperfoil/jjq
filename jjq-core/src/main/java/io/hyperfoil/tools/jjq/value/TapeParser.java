@@ -155,13 +155,16 @@ final class TapeParser {
     }
 
     /** Fast 64-bit word hash over a raw UTF-8 slice (zero allocation). */
-    private static int hashBytes(byte[] d, int start, int len) {
+    private static int hashBytes(byte[] d, int start, int len, int end) {
         long h;
         if (len >= 8) {
             long w0 = SwarUtil.loadLong(d, start);
             long wLast = SwarUtil.loadLong(d, start + len - 8);
             long w1 = len > 16 ? SwarUtil.loadLong(d, start + 8) : 0L;
             h = w0 ^ Long.rotateLeft(wLast, 17) ^ Long.rotateLeft(w1, 33) ^ ((long) len * 0x9E3779B97F4A7C15L);
+        } else if (len > 0 && start + 8 <= end) {
+            long w = SwarUtil.loadLong(d, start) & (-1L >>> (64 - (len << 3)));
+            h = w ^ ((long) len * 0x9E3779B97F4A7C15L);
         } else {
             long w = 0L;
             for (int i = 0; i < len; i++) {
@@ -780,51 +783,57 @@ final class TapeParser {
         }
 
         private int scanNumber(int p) {
-            if (!strict) {
-                byte b = d[p];
-                if (b == 'N') return Math.min(p + 3, end);
-                if (b == 'I') return Math.min(p + 8, end);
-                if (b == '-' && p + 1 < end) {
-                    if (d[p + 1] == 'I') return Math.min(p + 9, end);
-                    if (d[p + 1] == 'N') return Math.min(p + 4, end);
-                }
-                return scanNumberLenient(d, p, end);
-            }
-            byte b = d[p];
-            if (b == 'N') throw strictError("NaN is not valid JSON", p);
-            if (b == 'I') throw strictError("Infinity is not valid JSON", p);
-            if (b == '-') {
+            if (!strict) return scanNumberNonStrict(p);
+            final byte[] d = this.d;
+            final int end = this.end;
+            if (d[p] == '-') {
                 p++;
                 if (p >= end) throw strictError("Invalid number", p);
-                if (d[p] == 'I') throw strictError("Infinity is not valid JSON", p);
-                if (d[p] == 'N') throw strictError("NaN is not valid JSON", p);
             }
             byte first = d[p];
             if (first == '0') {
                 p++;
-                if (p < end && d[p] >= '0' && d[p] <= '9') {
+                if (p < end && Integer.compareUnsigned(d[p] - '0', 9) <= 0) {
                     throw strictError("Invalid number", p);
                 }
-            } else if (first >= '1' && first <= '9') {
+            } else if (Integer.compareUnsigned(first - '1', 8) <= 0) {
                 p++;
-                while (p < end && d[p] >= '0' && d[p] <= '9') p++;
+                while (p < end && Integer.compareUnsigned(d[p] - '0', 9) <= 0) p++;
             } else {
-                throw strictError("Invalid number", p);
+                throw invalidNumberError(p);
             }
             if (p < end && d[p] == '.') {
                 p++;
                 int fracStart = p;
-                while (p < end && d[p] >= '0' && d[p] <= '9') p++;
+                while (p < end && Integer.compareUnsigned(d[p] - '0', 9) <= 0) p++;
                 if (p == fracStart) throw strictError("Invalid number", p);
             }
             if (p < end && (d[p] == 'e' || d[p] == 'E')) {
                 p++;
                 if (p < end && (d[p] == '+' || d[p] == '-')) p++;
                 int expStart = p;
-                while (p < end && d[p] >= '0' && d[p] <= '9') p++;
+                while (p < end && Integer.compareUnsigned(d[p] - '0', 9) <= 0) p++;
                 if (p == expStart) throw strictError("Invalid number", p);
             }
             return p;
+        }
+
+        private int scanNumberNonStrict(int p) {
+            byte b = d[p];
+            if (b == 'N') return Math.min(p + 3, end);
+            if (b == 'I') return Math.min(p + 8, end);
+            if (b == '-' && p + 1 < end) {
+                if (d[p + 1] == 'I') return Math.min(p + 9, end);
+                if (d[p + 1] == 'N') return Math.min(p + 4, end);
+            }
+            return scanNumberLenient(d, p, end);
+        }
+
+        private IllegalArgumentException invalidNumberError(int p) {
+            byte b = d[p];
+            if (b == 'N') return strictError("NaN is not valid JSON", p);
+            if (b == 'I') return strictError("Infinity is not valid JSON", p);
+            return strictError("Invalid number", p);
         }
 
         // ------------------------------------------------------------------
@@ -951,10 +960,10 @@ final class TapeParser {
             int start = rangeStart(tape, keyIdx);
             int len = rangeLen(tape, keyIdx);
             if (tag == TAG_STRING_CLEAN) {
-                return hashBytes(d, start, len);
+                return hashBytes(d, start, len, end);
             }
             byte[] decoded = decodeKeyBytes(start, len);
-            return hashBytes(decoded, 0, decoded.length);
+            return hashBytes(decoded, 0, decoded.length, decoded.length);
         }
 
         private boolean keysEqual(long[] tape, int idx1, int idx2) {
@@ -972,6 +981,11 @@ final class TapeParser {
                 if (l1 <= 8 && s1 + 8 <= end && s2 + 8 <= end) {
                     long mask = -1L >>> (64 - (l1 << 3));
                     return ((SwarUtil.loadLong(d, s1) ^ SwarUtil.loadLong(d, s2)) & mask) == 0;
+                }
+                if (l1 > 8 && l1 <= 16) {
+                    long d0 = SwarUtil.loadLong(d, s1) ^ SwarUtil.loadLong(d, s2);
+                    long d1 = SwarUtil.loadLong(d, s1 + l1 - 8) ^ SwarUtil.loadLong(d, s2 + l1 - 8);
+                    return (d0 | d1) == 0;
                 }
                 return Arrays.equals(d, s1, s1 + l1, d, s2, s2 + l2);
             }
@@ -1045,6 +1059,9 @@ final class TapeParser {
         final long[] tape;
         int[] prevFlatObjIdx;
         int[] prevFlatCount;
+        int[][] prevNonFlatKeys;
+        int[] prevNonFlatCount;
+        int[][] linearKeyScratch;
         long[] dupSlots;
 
         TapeUniqueVerifier(byte[] d, int end, long[] tape) {
@@ -1061,6 +1078,14 @@ final class TapeParser {
             return true;
         }
 
+        private boolean verifyChild(int valIdx, int childDepth) {
+            long vw = tape[valIdx];
+            int vTag = (int) (vw >>> 60);
+            if (vTag == TAG_OBJECT) return verifyObject(valIdx, vw, childDepth);
+            if (vTag == TAG_ARRAY) return verifyArray(valIdx, vw, childDepth);
+            return true;
+        }
+
         private boolean verifyArray(int arrIdx, long w, int depth) {
             final long[] tape = this.tape;
             int endIdx = (int) (w & MASK_30);
@@ -1073,7 +1098,7 @@ final class TapeParser {
                 } else if (cTag == TAG_ARRAY) {
                     if (!verifyArray(i, cw, depth + 1)) return false;
                 }
-                i = skip(tape, i);
+                i = cTag >= TAG_OBJECT ? (int) (cw & MASK_30) : i + 1;
             }
             return true;
         }
@@ -1081,9 +1106,8 @@ final class TapeParser {
         private boolean verifyObject(int objIdx, long w, int depth) {
             final long[] tape = this.tape;
             int count = (int) ((w >>> 30) & MASK_30);
-            int endIdx = (int) (w & MASK_30);
             if (count == 0) return true;
-
+            int endIdx = (int) (w & MASK_30);
             // Flat object fast path: every pair occupies exactly 2 tape words
             // (1-word clean key + 1-word leaf or empty container) -> no child
             // recursion and O(1) key indexing at objIdx + 1 + 2 * k.
@@ -1130,36 +1154,104 @@ final class TapeParser {
                 }
                 return true;
             }
-
-            // General (non-flat) object: check keys and descend into child containers.
             if (count <= DUP_LINEAR_MAX) {
-                int[] keys = new int[count];
-                int seen = 0;
-                int i = objIdx + 1;
-                while (i < endIdx) {
-                    if (((int) (tape[i] >>> 60)) != TAG_STRING_CLEAN) return false;
-                    for (int j = 0; j < seen; j++) {
-                        if (cleanKeysEqual(keys[j], i)) return false;
-                    }
-                    if (seen < keys.length) keys[seen++] = i;
-                    int valIdx = i + 1;
-                    long vw = tape[valIdx];
-                    int vTag = (int) (vw >>> 60);
-                    if (vTag == TAG_OBJECT) {
-                        if (!verifyObject(valIdx, vw, depth + 1)) return false;
-                    } else if (vTag == TAG_ARRAY) {
-                        if (!verifyArray(valIdx, vw, depth + 1)) return false;
-                    }
-                    i = skip(tape, valIdx);
-                }
-                return true;
+                return verifyNonFlatLinear(objIdx, endIdx, count, depth);
             }
+            return verifyNonFlatWide(objIdx, endIdx, count, depth);
+        }
 
-            // Wide non-flat object: own hash table so child recursion cannot clobber it.
+        /**
+         * Single-pass verification for non-flat objects up to {@link #DUP_LINEAR_MAX}
+         * keys: zero-alloc fast paths for {@code count == 1} and {@code count == 2},
+         * per-depth exempt-shape matching for repeated schemas, and per-depth
+         * reusable scratch arrays to avoid per-object {@code int[]} allocations.
+         */
+        private boolean verifyNonFlatLinear(int objIdx, int endIdx, int count, int depth) {
+            final long[] tape = this.tape;
+            if (count == 1) {
+                int k0 = objIdx + 1;
+                if (((int) (tape[k0] >>> 60)) != TAG_STRING_CLEAN) return false;
+                return verifyChild(k0 + 1, depth + 1);
+            }
+            if (count == 2) {
+                int k0 = objIdx + 1;
+                if (((int) (tape[k0] >>> 60)) != TAG_STRING_CLEAN) return false;
+                int v0 = k0 + 1;
+                int k1 = skip(tape, v0);
+                if (((int) (tape[k1] >>> 60)) != TAG_STRING_CLEAN) return false;
+                if (cleanKeysEqual(k0, k1)) return false;
+                return verifyChild(v0, depth + 1) && verifyChild(k1 + 1, depth + 1);
+            }
+            int i = objIdx + 1;
+            int seen = 0;
+            int[] prevKeys = null;
+            if (depth < 32 && prevNonFlatCount != null && prevNonFlatCount[depth] == count) {
+                prevKeys = prevNonFlatKeys[depth];
+                if (cleanKeysEqual(prevKeys[0], i)) {
+                    int v0 = i + 1;
+                    if (!verifyChild(v0, depth + 1)) return false;
+                    i = skip(tape, v0);
+                    seen = 1;
+                    while (i < endIdx && seen < count && cleanKeysEqual(prevKeys[seen], i)) {
+                        int valIdx = i + 1;
+                        if (!verifyChild(valIdx, depth + 1)) return false;
+                        i = skip(tape, valIdx);
+                        seen++;
+                    }
+                    if (i >= endIdx && seen == count) return true;
+                }
+            }
+            int[] keys = checkoutLinearKeys(depth);
+            if (seen > 0) {
+                System.arraycopy(prevKeys, 0, keys, 0, seen);
+            }
+            while (i < endIdx) {
+                if (((int) (tape[i] >>> 60)) != TAG_STRING_CLEAN) return false;
+                for (int j = 0; j < seen; j++) {
+                    if (cleanKeysEqual(keys[j], i)) return false;
+                }
+                if (seen < keys.length) keys[seen++] = i;
+                int valIdx = i + 1;
+                if (!verifyChild(valIdx, depth + 1)) return false;
+                i = skip(tape, valIdx);
+            }
+            if (depth < 32 && seen == count) {
+                saveNonFlatKeys(depth, keys, count);
+            }
+            return true;
+        }
+
+        private int[] checkoutLinearKeys(int depth) {
+            if (depth >= 32) return new int[DUP_LINEAR_MAX];
+            if (linearKeyScratch == null) linearKeyScratch = new int[32][];
+            int[] arr = linearKeyScratch[depth];
+            if (arr == null) {
+                arr = new int[DUP_LINEAR_MAX];
+                linearKeyScratch[depth] = arr;
+            }
+            return arr;
+        }
+
+        private void saveNonFlatKeys(int depth, int[] keys, int count) {
+            if (prevNonFlatKeys == null) {
+                prevNonFlatKeys = new int[32][];
+                prevNonFlatCount = new int[32];
+            }
+            int[] prev = prevNonFlatKeys[depth];
+            if (prev == null) prev = new int[DUP_LINEAR_MAX];
+            prevNonFlatKeys[depth] = keys;
+            prevNonFlatCount[depth] = count;
+            linearKeyScratch[depth] = prev;
+        }
+
+        private boolean verifyNonFlatWide(int objIdx, int endIdx, int count, int depth) {
+            final long[] tape = this.tape;
             int cap = 128;
             while (cap * 3 <= count * 4) cap <<= 1;
-            long[] slots = new long[cap];
+            long[] slots = checkoutDupSlots(cap);
             int mask = cap - 1;
+            int firstChild = -1;
+            int lastChild = -1;
             int i = objIdx + 1;
             while (i < endIdx) {
                 if (((int) (tape[i] >>> 60)) != TAG_STRING_CLEAN) return false;
@@ -1178,28 +1270,56 @@ final class TapeParser {
                 int valIdx = i + 1;
                 long vw = tape[valIdx];
                 int vTag = (int) (vw >>> 60);
-                if (vTag == TAG_OBJECT) {
-                    if (!verifyObject(valIdx, vw, depth + 1)) return false;
-                } else if (vTag == TAG_ARRAY) {
-                    if (!verifyArray(valIdx, vw, depth + 1)) return false;
+                if (vTag == TAG_OBJECT || vTag == TAG_ARRAY) {
+                    int next = (int) (vw & MASK_30);
+                    if (next > valIdx + 1) {
+                        if (firstChild < 0) firstChild = valIdx;
+                        lastChild = valIdx;
+                    }
+                    i = next;
+                } else {
+                    i = vTag >= TAG_OBJECT ? (int) (vw & MASK_30) : valIdx + 1;
                 }
-                i = skip(tape, valIdx);
             }
-            return true;
+            return verifyNonFlatChildren(firstChild, lastChild, depth + 1);
+        }
+
+        private boolean verifyNonFlatChildren(int firstChild, int lastChild, int childDepth) {
+            if (firstChild < 0) return true;
+            if (firstChild == lastChild) return verifyChild(firstChild, childDepth);
+            final long[] tape = this.tape;
+            int valIdx = firstChild;
+            while (true) {
+                long vw = tape[valIdx];
+                int vTag = (int) (vw >>> 60);
+                if (vTag == TAG_OBJECT) {
+                    if (!verifyObject(valIdx, vw, childDepth)) return false;
+                } else if (vTag == TAG_ARRAY) {
+                    if (!verifyArray(valIdx, vw, childDepth)) return false;
+                }
+                if (valIdx == lastChild) return true;
+                int nextKey = vTag >= TAG_OBJECT ? (int) (vw & MASK_30) : valIdx + 1;
+                valIdx = nextKey + 1;
+            }
+        }
+
+        private long[] checkoutDupSlots(int cap) {
+            long[] slots = dupSlots;
+            if (slots == null || slots.length < cap) {
+                slots = new long[cap];
+                dupSlots = slots;
+            } else {
+                Arrays.fill(slots, 0, cap, 0L);
+            }
+            return slots;
         }
 
         private boolean verifyFlatHash(int base, int count) {
             final long[] tape = this.tape;
             int cap = 128;
             while (cap * 3 <= count * 4) cap <<= 1;
-            long[] slots = dupSlots;
-            if (slots == null || slots.length < cap) {
-                slots = new long[cap];
-                dupSlots = slots;
-            } else {
-                Arrays.fill(slots, 0L);
-            }
-            int mask = slots.length - 1;
+            long[] slots = checkoutDupSlots(cap);
+            int mask = cap - 1;
             for (int k = 0; k < count; k++) {
                 int ki = base + (k << 1);
                 if (((int) (tape[ki] >>> 60)) != TAG_STRING_CLEAN) return false;
@@ -1223,20 +1343,7 @@ final class TapeParser {
             long w = tape[idx];
             int s = (int) ((w >>> 29) & MASK_31);
             int l = (int) (w & MASK_29);
-            int h = l;
-            int p = s;
-            int e = s + l;
-            if (l >= 8) {
-                long w0 = SwarUtil.loadLong(d, s);
-                long wLast = SwarUtil.loadLong(d, e - 8);
-                long mix = w0 ^ Long.rotateLeft(wLast, 23) ^ l;
-                mix ^= mix >>> 33;
-                mix *= 0xff51afd7ed558ccdL;
-                mix ^= mix >>> 33;
-                return (int) mix;
-            }
-            while (p < e) h = 31 * h + (d[p++] & 0xFF);
-            return JqObject.mix(h);
+            return hashBytes(d, s, l, end);
         }
 
         private boolean cleanKeysEqual(int idx1, int idx2) {

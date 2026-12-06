@@ -306,6 +306,134 @@ class VectorTapeParseKernelTest {
         }
     }
 
+    @Test
+    void tapeUniqueVerifierNonFlatPathsAndExemptCache() {
+        ParseOptions reject = ParseOptions.defaults();
+        String head = padCompactKv("{\"h0\":\"v0\"");
+        String prefix = head.substring(0, head.length() - 1); // without closing '}'
+
+        // 1. count == 1 and count == 2 non-flat objects (unique + duplicate in parent & child)
+        byte[] c12Ok = utf8(prefix
+                + ",\"c1\":{\"only\":{\"a\":1,\"b\":2}}"
+                + ",\"c2\":{\"first\":[1,{\"x\":1,\"y\":2}],\"second\":{\"p\":1,\"q\":2}}}");
+        assertNotNull(kernel.parse(c12Ok, 0, c12Ok.length, 10_000));
+        assertParityWithToggle(c12Ok);
+
+        String[] c12Dups = {
+                prefix + ",\"c1\":{\"only\":{\"a\":1,\"a\":2}}}",
+                prefix + ",\"c2\":{\"k\":[1,2],\"k\":[3,4]}}",
+                prefix + ",\"c2\":{\"a\":{\"d\":1,\"d\":2},\"b\":[1]}}",
+                prefix + ",\"c2\":{\"a\":[1],\"b\":{\"d\":1,\"d\":2}}}"
+        };
+        for (String doc : c12Dups) {
+            assertExactDuplicateErrorParity(utf8(doc), reject);
+        }
+
+        // 2. Linear non-flat (3 <= count <= 32): repeated exempt shapes (single child, multi-child,
+        //    empty containers), valid mid-object divergence, duplicate after exempt prefix,
+        //    and duplicate inside a nested child while parent matches exempt shape.
+        String recA = "{\"id\":1,\"name\":\"alpha\",\"emptyObj\":{},\"tags\":[\"a\",\"b\"],"
+                + "\"meta\":{\"k1\":1,\"k2\":2},\"emptyArr\":[],\"flag\":true,\"score\":9.5}";
+        String recB = "{\"id\":2,\"name\":\"beta\",\"emptyObj\":{},\"tags\":[\"c\"],"
+                + "\"meta\":{\"k1\":3,\"k2\":4},\"emptyArr\":[],\"flag\":false,\"score\":8.5}";
+        String recDiv = "{\"id\":3,\"name\":\"gamma\",\"emptyObj\":{},\"tags\":[\"d\"],"
+                + "\"alt_meta\":{\"k1\":5,\"k2\":6},\"emptyArr\":[],\"flag\":true,\"score\":7.5}";
+        String recDivDupPrefix = "{\"id\":4,\"name\":\"delta\",\"emptyObj\":{},\"tags\":[\"e\"],"
+                + "\"name\":{\"k1\":7},\"emptyArr\":[],\"flag\":true,\"score\":6.5}";
+        String recChildDup = "{\"id\":5,\"name\":\"eps\",\"emptyObj\":{},\"tags\":[\"f\"],"
+                + "\"meta\":{\"k1\":1,\"k1\":2},\"emptyArr\":[],\"flag\":true,\"score\":5.5}";
+
+        byte[] linearOk = utf8(prefix + ",\"rows\":[" + recA + "," + recB + "," + recB
+                + "," + recDiv + "," + recDiv + "]}");
+        assertNotNull(kernel.parse(linearOk, 0, linearOk.length, 10_000));
+        assertParityWithToggle(linearOk);
+
+        // Single-child non-flat repeated array (hits firstChild == lastChild fast path)
+        String singleChildRec = "{\"id\":1,\"k2\":\"v2\",\"k3\":\"v3\",\"child\":{\"a\":1,\"b\":2},\"k5\":5}";
+        String singleChildDup = "{\"id\":1,\"k2\":\"v2\",\"k3\":\"v3\",\"child\":{\"a\":1,\"a\":2},\"k5\":5}";
+        byte[] scOk = utf8(prefix + ",\"sc\":[" + singleChildRec + "," + singleChildRec + "," + singleChildRec + "]}");
+        assertNotNull(kernel.parse(scOk, 0, scOk.length, 10_000));
+        assertParityWithToggle(scOk);
+        assertExactDuplicateErrorParity(utf8(prefix + ",\"sc\":[" + singleChildRec + "," + singleChildDup + "]}"), reject);
+
+        // Diverging linear non-flat whose diverging key duplicates a key from the matched exempt prefix
+        assertExactDuplicateErrorParity(utf8(prefix + ",\"rows\":[" + recA + "," + recDivDupPrefix + "]}"), reject);
+        // Exempt-matching linear non-flat whose child container has a duplicate key
+        assertExactDuplicateErrorParity(utf8(prefix + ",\"rows\":[" + recA + "," + recChildDup + "]}"), reject);
+
+        // 3. Wide non-flat (count > 32): repeated exempt shapes, mixed key lengths (<8, 9..16, >16),
+        //    divergence + duplicate of exempt prefix, child duplicate, and outlier-then-small slot clearing.
+        String wide40 = buildWideNonFlatObject(40, -1, null, false);
+        String wide40Div = buildWideNonFlatObject(40, 20, "diverged_key_20", false);
+        String wide40DivDupShort = buildWideNonFlatObject(40, 20, "k006", false); // duplicates key 6 (4 B) in prefix
+        String wide40DivDupLong = buildWideNonFlatObject(40, 20, "prefix_005_middle_tail_key", false); // duplicates key 5 (26 B) in prefix
+        String wide40ChildDup = buildWideNonFlatObject(40, -1, null, true);
+        String wide200 = buildWideNonFlatObject(200, -1, null, false);
+
+        byte[] wideOk = utf8(prefix + ",\"big\":" + wide200 + ",\"wideRows\":["
+                + wide40 + "," + wide40 + "," + wide40Div + "," + wide40Div + "]}");
+        assertNotNull(kernel.parse(wideOk, 0, wideOk.length, 10_000));
+        assertParityWithToggle(wideOk);
+
+        assertExactDuplicateErrorParity(utf8(prefix + ",\"wideRows\":[" + wide40 + "," + wide40DivDupShort + "]}"), reject);
+        assertExactDuplicateErrorParity(utf8(prefix + ",\"wideRows\":[" + wide40 + "," + wide40DivDupLong + "]}"), reject);
+        assertExactDuplicateErrorParity(utf8(prefix + ",\"wideRows\":[" + wide40 + "," + wide40ChildDup + "]}"), reject);
+
+        // 4. Deep nesting (depth >= 32) exercising non-flat linear & wide objects beyond depth cache limit
+        StringBuilder deepOk = new StringBuilder(prefix).append(",\"deep\":");
+        for (int d = 0; d < 36; d++) deepOk.append("{\"d\":");
+        deepOk.append("{\"a\":1,\"b\":[1,2],\"c\":{\"x\":1,\"y\":2},\"wide\":").append(wide40).append('}');
+        for (int d = 0; d < 36; d++) deepOk.append('}');
+        deepOk.append('}');
+        byte[] deepBytes = utf8(deepOk.toString());
+        assertNotNull(kernel.parse(deepBytes, 0, deepBytes.length, 10_000));
+        assertParityWithToggle(deepBytes);
+
+        StringBuilder deepDup = new StringBuilder(prefix).append(",\"deep\":");
+        for (int d = 0; d < 36; d++) deepDup.append("{\"d\":");
+        deepDup.append("{\"a\":1,\"b\":[1,2],\"c\":{\"x\":1,\"y\":2},\"a\":9}");
+        for (int d = 0; d < 36; d++) deepDup.append('}');
+        deepDup.append('}');
+        assertExactDuplicateErrorParity(utf8(deepDup.toString()), reject);
+    }
+
+    private static String buildWideNonFlatObject(int count, int replaceIdx, String replaceKey, boolean childDup) {
+        StringBuilder sb = new StringBuilder("{");
+        for (int i = 0; i < count; i++) {
+            if (i > 0) sb.append(',');
+            String key;
+            if (i == replaceIdx) {
+                key = replaceKey;
+            } else if (i % 3 == 0) {
+                key = String.format("k%03d", i);                         // 4 B (< 8)
+            } else if (i % 3 == 1) {
+                key = String.format("medium_key_%03d", i);               // 14 B (9..16)
+            } else {
+                key = String.format("prefix_%03d_middle_tail_key", i);   // 26 B (> 16)
+            }
+            sb.append('"').append(key).append("\":");
+            if (i == 10) {
+                sb.append("[1,2,3]");
+            } else if (i == 30) {
+                sb.append(childDup ? "{\"c\":1,\"c\":2}" : "{\"c\":1,\"d\":2}");
+            } else {
+                sb.append(i);
+            }
+        }
+        sb.append('}');
+        return sb.toString();
+    }
+
+    private void assertExactDuplicateErrorParity(byte[] bytes, ParseOptions reject) {
+        assertNotNull(kernel.parse(bytes, 0, bytes.length, 10_000),
+                "Kernel must engage so TapeUniqueVerifier runs");
+        IllegalArgumentException vecEx = assertThrows(IllegalArgumentException.class,
+                () -> JqValues.parseDocumentStrict(bytes, reject));
+        IllegalArgumentException scalarEx = assertThrows(IllegalArgumentException.class,
+                () -> withVectorDisabled(() -> JqValues.parseDocumentStrict(bytes, reject)));
+        assertEquals(scalarEx.getMessage(), vecEx.getMessage());
+    }
+
     private interface Supplier<T> {
         T get();
     }
