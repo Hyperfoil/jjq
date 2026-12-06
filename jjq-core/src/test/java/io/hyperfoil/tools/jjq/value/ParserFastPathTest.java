@@ -546,4 +546,88 @@ class ParserFastPathTest {
             assertThrows(IllegalArgumentException.class, cursor::readString, "should reject: " + bad);
         }
     }
+
+    @Test
+    void parseArrayBytesSizesNestingAndErrors() {
+        // 1. Sizes across 0, 1, 2 fast paths, inline 8, and doubling boundaries (compact + spaced)
+        int[] sizes = {0, 1, 2, 3, 7, 8, 9, 16, 17, 64, 100};
+        for (int n : sizes) {
+            StringBuilder compact = new StringBuilder("[");
+            StringBuilder spaced = new StringBuilder(" [ ");
+            for (int i = 0; i < n; i++) {
+                if (i > 0) {
+                    compact.append(',');
+                    spaced.append(" , ");
+                }
+                compact.append(i);
+                spaced.append(i);
+            }
+            compact.append(']');
+            spaced.append(" ] ");
+
+            for (String json : new String[]{compact.toString(), spaced.toString()}) {
+                byte[] bytes = json.getBytes(StandardCharsets.UTF_8);
+                JqValue lenient = JqValues.parse(bytes);
+                JqValue strict = JqValues.parseStrict(bytes);
+                assertEquals(n, lenient.size(), "lenient size for n=" + n);
+                assertEquals(lenient, strict, "lenient/strict mismatch for n=" + n);
+                if (n == 0) {
+                    assertSame(JqArray.EMPTY, lenient);
+                    assertSame(JqArray.EMPTY, strict);
+                } else {
+                    assertEquals(0L, ((JqArray) strict).get(0).longValue());
+                    assertEquals(n - 1L, ((JqArray) strict).get(n - 1).longValue());
+                }
+            }
+        }
+
+        // 2. Directly nested [[...]] arrays (including stackCounts growth > 16 and deep nesting)
+        String[] nested = {
+                "[[]]", "[[1]]", "[[1,2]]", "[[1,2,3]]",
+                "[[],[1],[1,2],[1,2,3,4,5,6,7,8,9]]",
+                " [ [ 1 , 2 ] , [ 3 , 4 ] ] "
+        };
+        for (String json : nested) {
+            byte[] bytes = json.getBytes(StandardCharsets.UTF_8);
+            JqValue lenient = JqValues.parse(bytes);
+            JqValue strict = JqValues.parseStrict(bytes);
+            assertEquals(lenient, strict, "nested mismatch: " + json);
+            assertEquals(JqValues.parse(json), strict);
+        }
+
+        // Deep nesting (200 levels) must succeed iteratively without StackOverflowError
+        String deep200 = "[".repeat(200) + "42" + "]".repeat(200);
+        JqValue deepVal = JqValues.parseStrict(deep200.getBytes(StandardCharsets.UTF_8));
+        JqValue cur = deepVal;
+        for (int i = 0; i < 200; i++) {
+            assertEquals(1, cur.size());
+            cur = ((JqArray) cur).get(0);
+        }
+        assertEquals(42L, cur.longValue());
+
+        // maxDepth enforcement on both single and nested arrays
+        ParseOptions depth2 = ParseOptions.defaults().withMaxDepth(2);
+        assertDoesNotThrow(() -> JqValues.parseStrict("[[1]]".getBytes(StandardCharsets.UTF_8), depth2));
+        assertThrows(IllegalArgumentException.class,
+                () -> JqValues.parseStrict("[[[1]]]".getBytes(StandardCharsets.UTF_8), depth2));
+
+        // 3. Strict syntax errors at every fast-path and loop boundary (0, 1, 2, 3+, nested)
+        String[] invalidStrict = {
+                "[", "[1", "[1,2", "[1,2,3", "[[", "[[1]", "[[1,2",
+                "[1 2]", "[1,2 3]", "[1,2,3 4]", "[[1] 2]",
+                "[1,]", "[1,2,]", "[1,2,3,]", "[[1],]"
+        };
+        for (String bad : invalidStrict) {
+            assertThrows(IllegalArgumentException.class,
+                    () -> JqValues.parseStrict(bad.getBytes(StandardCharsets.UTF_8)),
+                    "strict must reject: " + bad);
+        }
+
+        // 4. Lenient truncated arrays match existing lenient contract
+        assertEquals(1, JqValues.parse("[".getBytes(StandardCharsets.UTF_8)).size());
+        assertEquals(JqNull.NULL, ((JqArray) JqValues.parse("[".getBytes(StandardCharsets.UTF_8))).get(0));
+        assertEquals(JqValues.parse("[1]"), JqValues.parse("[1".getBytes(StandardCharsets.UTF_8)));
+        assertEquals(JqValues.parse("[1,2]"), JqValues.parse("[1,2".getBytes(StandardCharsets.UTF_8)));
+        assertEquals(JqValues.parse("[1,2,3]"), JqValues.parse("[1,2,3".getBytes(StandardCharsets.UTF_8)));
+    }
 }

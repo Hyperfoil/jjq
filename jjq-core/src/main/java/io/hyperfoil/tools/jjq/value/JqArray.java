@@ -52,10 +52,15 @@ public final class JqArray implements JqValue, Iterable<JqValue> {
         return ofRaw(elements, count);
     }
 
-    private static JqArray ofRaw(Object[] elements, int count) {
+    static JqArray ofRaw(Object[] elements, int count) {
         if (count == 0) return EMPTY;
         if (count == elements.length) return new JqArray(elements, null);
         return new JqArray(Arrays.copyOf(elements, count, Object[].class), null);
+    }
+
+    /** Create from an already exact-sized Object[] that the caller will not mutate. */
+    static JqArray ofExactRaw(Object[] elements) {
+        return elements.length == 0 ? EMPTY : new JqArray(elements, null);
     }
 
     public static JqArray of(JqValue... elements) {

@@ -3984,17 +3984,84 @@ public final class JqValues {
     }
 
     private static JqValue parseArrayBytes(JsonByteReader r, int depth) {
-        ArrayDeque<JqValue[]> stack = null;
-        int[] stackCounts = null;
-        int stackDepth = 0;
+        depth++;
+        if (depth > r.maxDepth) throw new IllegalArgumentException("Exceeds depth limit for parsing");
+        r.pos++; // skip '['
+        r.skipWs();
 
-        while (r.pos < r.end && (r.data[r.pos] & 0xFF) == '[') {
+        if (r.pos < r.end && r.data[r.pos] == ']') {
+            r.pos++;
+            return JqArray.EMPTY;
+        }
+        if (r.pos >= r.end) {
+            if (r.strict) throw strictError(r, "Unterminated array");
+            return JqArray.ofExactRaw(new Object[]{JqNull.NULL});
+        }
+        if (r.data[r.pos] == '[') {
+            return parseNestedArrayBytes(r, depth);
+        }
+
+        // Fast path for 1- and 2-element arrays (avoids allocating and discarding Object[8]).
+        JqValue v0 = parseValueBytes(r, depth);
+        r.skipWs();
+        if (r.pos >= r.end || r.data[r.pos] == ']') {
+            if (r.pos >= r.end) {
+                if (r.strict) throw strictError(r, "Unterminated array");
+            } else r.pos++;
+            return JqArray.ofExactRaw(new Object[]{v0});
+        }
+        if (r.strict && r.data[r.pos] != ',') {
+            throw strictError(r, "Expected ',' or ']' in array");
+        }
+        r.pos++;
+        JqValue v1 = parseValueBytes(r, depth);
+        r.skipWs();
+        if (r.pos >= r.end || r.data[r.pos] == ']') {
+            if (r.pos >= r.end) {
+                if (r.strict) throw strictError(r, "Unterminated array");
+            } else r.pos++;
+            return JqArray.ofExactRaw(new Object[]{v0, v1});
+        }
+        return parseArrayRestBytes(r, depth, v0, v1);
+    }
+
+    private static JqValue parseArrayRestBytes(JsonByteReader r, int depth, JqValue v0, JqValue v1) {
+        Object[] elems = new Object[8];
+        elems[0] = v0;
+        elems[1] = v1;
+        int count = 2;
+        while (r.pos < r.end && r.data[r.pos] != ']') {
+            if (r.strict && r.data[r.pos] != ',') {
+                throw strictError(r, "Expected ',' or ']' in array");
+            }
+            r.pos++;
+            if (count >= elems.length) {
+                elems = java.util.Arrays.copyOf(elems, elems.length * 2);
+            }
+            elems[count++] = parseValueBytes(r, depth);
+            r.skipWs();
+        }
+        if (r.pos >= r.end) {
+            if (r.strict) throw strictError(r, "Unterminated array");
+        } else r.pos++;
+        return JqArray.ofRaw(elems, count);
+    }
+
+    /** Iterative handler for directly nested {@code [[...]]} arrays (guards against deep stack recursion). */
+    private static JqValue parseNestedArrayBytes(JsonByteReader r, int depth) {
+        ArrayDeque<Object[]> stack = new ArrayDeque<>();
+        int[] stackCounts = new int[16];
+        int stackDepth = 0;
+        stack.push(new Object[8]);
+        stackCounts[stackDepth++] = 0;
+
+        while (r.pos < r.end && r.data[r.pos] == '[') {
             depth++;
             if (depth > r.maxDepth) throw new IllegalArgumentException("Exceeds depth limit for parsing");
             r.pos++;
             r.skipWs();
 
-            if (r.pos < r.end && (r.data[r.pos] & 0xFF) == ']') {
+            if (r.pos < r.end && r.data[r.pos] == ']') {
                 r.pos++;
                 return unwindArrayStackBytes(stack, stackCounts, stackDepth, JqArray.EMPTY, r, depth);
             }
@@ -4002,22 +4069,21 @@ public final class JqValues {
                 if (r.strict) throw strictError(r, "Unterminated array");
                 break;
             }
-            if ((r.data[r.pos] & 0xFF) == '[') {
-                if (stack == null) { stack = new ArrayDeque<>(); stackCounts = new int[16]; }
+            if (r.data[r.pos] == '[') {
                 if (stackDepth >= stackCounts.length) stackCounts = java.util.Arrays.copyOf(stackCounts, stackCounts.length * 2);
-                stack.push(new JqValue[8]);
+                stack.push(new Object[8]);
                 stackCounts[stackDepth++] = 0;
                 continue;
             }
             break;
         }
 
-        JqValue[] elems = new JqValue[8];
+        Object[] elems = new Object[8];
         int count = 0;
         elems[count++] = parseValueBytes(r, depth);
         r.skipWs();
-        while (r.pos < r.end && (r.data[r.pos] & 0xFF) != ']') {
-            if (r.strict && (r.data[r.pos] & 0xFF) != ',') {
+        while (r.pos < r.end && r.data[r.pos] != ']') {
+            if (r.strict && r.data[r.pos] != ',') {
                 throw strictError(r, "Expected ',' or ']' in array");
             }
             r.pos++;
@@ -4028,24 +4094,23 @@ public final class JqValues {
         if (r.pos >= r.end) {
             if (r.strict) throw strictError(r, "Unterminated array");
         } else r.pos++;
-        JqValue result = JqArray.ofTrusted(elems, count);
+        JqValue result = JqArray.ofRaw(elems, count);
         return unwindArrayStackBytes(stack, stackCounts, stackDepth, result, r, depth);
     }
 
-    private static JqValue unwindArrayStackBytes(ArrayDeque<JqValue[]> stack, int[] stackCounts,
+    private static JqValue unwindArrayStackBytes(ArrayDeque<Object[]> stack, int[] stackCounts,
                                                   int stackDepth, JqValue result,
                                                   JsonByteReader r, int depth) {
-        if (stack == null) return result;
         while (stackDepth > 0) {
             depth--;
             stackDepth--;
-            JqValue[] elems = stack.pop();
+            Object[] elems = stack.pop();
             int count = stackCounts[stackDepth];
             if (count >= elems.length) elems = java.util.Arrays.copyOf(elems, elems.length * 2);
             elems[count++] = result;
             r.skipWs();
-            while (r.pos < r.end && (r.data[r.pos] & 0xFF) != ']') {
-                if (r.strict && (r.data[r.pos] & 0xFF) != ',') {
+            while (r.pos < r.end && r.data[r.pos] != ']') {
+                if (r.strict && r.data[r.pos] != ',') {
                     throw strictError(r, "Expected ',' or ']' in array");
                 }
                 r.pos++;
@@ -4056,7 +4121,7 @@ public final class JqValues {
             if (r.pos >= r.end) {
                 if (r.strict) throw strictError(r, "Unterminated array");
             } else r.pos++;
-            result = JqArray.ofTrusted(elems, count);
+            result = JqArray.ofRaw(elems, count);
         }
         return result;
     }
