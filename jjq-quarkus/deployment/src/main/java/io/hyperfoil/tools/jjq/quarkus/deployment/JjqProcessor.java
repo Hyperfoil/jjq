@@ -25,8 +25,12 @@ import org.jboss.logging.Logger;
 import io.hyperfoil.tools.jjq.jakarta.JqBadRequestException;
 import io.hyperfoil.tools.jjq.jakarta.JqBadRequestExceptionMapper;
 import io.hyperfoil.tools.jjq.jakarta.JqValueParamConverterProvider;
+import io.hyperfoil.tools.jjq.quarkus.runtime.JjqClientMessageBodyReader;
+import io.hyperfoil.tools.jjq.quarkus.runtime.JjqClientMessageBodyWriter;
 import io.hyperfoil.tools.jjq.quarkus.runtime.JjqServerMessageBodyReader;
 import io.hyperfoil.tools.jjq.quarkus.runtime.JjqServerMessageBodyWriter;
+import io.hyperfoil.tools.jjq.quarkus.runtime.JjqValueClientMessageBodyReader;
+import io.hyperfoil.tools.jjq.quarkus.runtime.JjqValueClientMessageBodyWriter;
 import io.hyperfoil.tools.jjq.quarkus.runtime.JjqValueServerMessageBodyReader;
 import io.hyperfoil.tools.jjq.quarkus.runtime.JjqValueServerMessageBodyWriter;
 import io.hyperfoil.tools.jjq.mapper.BindingSchema;
@@ -227,6 +231,13 @@ public class JjqProcessor {
             JjqValueServerMessageBodyWriter.class.getName(),
             JqValueParamConverterProvider.class.getName(),
             JqBadRequestExceptionMapper.class.getName(),
+    };
+
+    private static final String[] CLIENT_BODY_PROVIDER_CLASSES = {
+            JjqClientMessageBodyReader.class.getName(),
+            JjqClientMessageBodyWriter.class.getName(),
+            JjqValueClientMessageBodyReader.class.getName(),
+            JjqValueClientMessageBodyWriter.class.getName(),
     };
 
     /**
@@ -2785,6 +2796,68 @@ public class JjqProcessor {
                     .setRuntimeType(RuntimeType.SERVER)
                     .build());
         }
+    }
+
+    /**
+     * Whether a Quarkus REST Client runtime is present: MicroProfile REST
+     * Client ({@code quarkus-rest-client}) carries a capability, while the
+     * lower-level Jakarta client ({@code quarkus-rest-client-jaxrs}) is
+     * detected by artifact coordinates.
+     */
+    static boolean restClientPresent(Capabilities capabilities,
+            Collection<ResolvedDependency> dependencies) {
+        return capabilities.isPresent(Capability.REST_CLIENT_REACTIVE)
+                || capabilities.isPresent(Capability.REST_CLIENT)
+                || dependencies.stream().anyMatch(d -> d.getGroupId().equals("io.quarkus")
+                        && "quarkus-rest-client-jaxrs".equals(d.getArtifactId()));
+    }
+
+    @BuildStep
+    void registerRestClientProviders(Capabilities capabilities,
+            CurateOutcomeBuildItem curateOutcome,
+            BuildProducer<AdditionalBeanBuildItem> additionalBeans,
+            BuildProducer<MessageBodyReaderBuildItem> additionalReaders,
+            BuildProducer<MessageBodyWriterBuildItem> additionalWriters) {
+        if (!restClientPresent(capabilities, curateOutcome.getApplicationModel().getDependencies())) {
+            return;
+        }
+        additionalBeans.produce(AdditionalBeanBuildItem.builder()
+                .addBeanClasses(List.of(CLIENT_BODY_PROVIDER_CLASSES))
+                .setDefaultScope(SINGLETON)
+                .setUnremovable()
+                .build());
+        // Same priority convention as server providers (ClientSerialisers
+        // inherits Serialisers' comparators: readers ascending, writers
+        // descending) so jjq wins over catch-all client providers while
+        // keeping builtin=true so explicit user @Providers take precedence.
+        additionalReaders.produce(new MessageBodyReaderBuildItem.Builder(
+                JjqClientMessageBodyReader.class.getName(), Object.class.getName())
+                .setMediaTypeStrings(List.of(JSON))
+                .setBuiltin(true)
+                .setPriority(Priorities.USER - 100)
+                .setRuntimeType(RuntimeType.CLIENT)
+                .build());
+        additionalWriters.produce(new MessageBodyWriterBuildItem.Builder(
+                JjqClientMessageBodyWriter.class.getName(), Object.class.getName())
+                .setMediaTypeStrings(List.of(JSON))
+                .setBuiltin(true)
+                .setPriority(Priorities.USER + 100)
+                .setRuntimeType(RuntimeType.CLIENT)
+                .build());
+        additionalReaders.produce(new MessageBodyReaderBuildItem.Builder(
+                JjqValueClientMessageBodyReader.class.getName(), JqValue.class.getName())
+                .setMediaTypeStrings(List.of(JSON))
+                .setBuiltin(true)
+                .setPriority(Priorities.USER - 100)
+                .setRuntimeType(RuntimeType.CLIENT)
+                .build());
+        additionalWriters.produce(new MessageBodyWriterBuildItem.Builder(
+                JjqValueClientMessageBodyWriter.class.getName(), JqValue.class.getName())
+                .setMediaTypeStrings(List.of(JSON))
+                .setBuiltin(true)
+                .setPriority(Priorities.USER + 100)
+                .setRuntimeType(RuntimeType.CLIENT)
+                .build());
     }
 
     /**

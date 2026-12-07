@@ -1,0 +1,51 @@
+package io.hyperfoil.tools.jjq.quarkus.runtime;
+
+import io.hyperfoil.tools.jjq.jakarta.JqMappedMessageBodyReader;
+import io.hyperfoil.tools.jjq.value.JqValue;
+import io.hyperfoil.tools.jjq.value.JqValues;
+import jakarta.inject.Singleton;
+import jakarta.ws.rs.Consumes;
+import jakarta.ws.rs.ProcessingException;
+import jakarta.ws.rs.WebApplicationException;
+import jakarta.ws.rs.core.MediaType;
+import jakarta.ws.rs.core.MultivaluedMap;
+import jakarta.ws.rs.ext.MessageBodyReader;
+
+import java.io.IOException;
+import java.io.InputStream;
+import java.lang.annotation.Annotation;
+import java.lang.reflect.Type;
+
+/**
+ * Quarkus REST Client {@link MessageBodyReader} for raw {@link JqValue}
+ * response bodies (issue #266).
+ */
+@Singleton
+@Consumes(MediaType.APPLICATION_JSON)
+public class JjqValueClientMessageBodyReader implements MessageBodyReader<JqValue> {
+
+    /** Creates a new JjqValueClientMessageBodyReader. */
+    public JjqValueClientMessageBodyReader() {}
+
+    @Override
+    public boolean isReadable(Class<?> type, Type genericType,
+            Annotation[] annotations, MediaType mediaType) {
+        return JqValue.class.isAssignableFrom(type);
+    }
+
+    @Override
+    public JqValue readFrom(Class<JqValue> type, Type genericType,
+            Annotation[] annotations, MediaType mediaType,
+            MultivaluedMap<String, String> httpHeaders, InputStream entityStream)
+            throws IOException, WebApplicationException {
+        byte[] bytes = JqMappedMessageBodyReader.readAllBytes(entityStream);
+        if (bytes.length == 0) {
+            return null;
+        }
+        try {
+            return JqValues.parseStrict(bytes);
+        } catch (IllegalArgumentException e) {
+            throw new ProcessingException("Invalid JSON response body", e);
+        }
+    }
+}
