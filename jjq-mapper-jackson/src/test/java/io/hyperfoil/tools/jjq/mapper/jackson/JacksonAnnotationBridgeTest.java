@@ -332,6 +332,125 @@ class JacksonAnnotationBridgeTest {
         assertEquals("{\"name\":\"n\",\"on\":2}", mapper.toJson(new DisabledAndActiveAnyPojo()));
     }
 
+    // ---- @JsonIgnoreProperties + @JsonAnySetter (issue #258) ----
+
+    @JsonIgnoreProperties("secret")
+    static class IgnoredUndeclaredAnyPojo {
+        public String name;
+        final java.util.Map<String, Object> extras = new java.util.LinkedHashMap<>();
+
+        public IgnoredUndeclaredAnyPojo() {}
+
+        @com.fasterxml.jackson.annotation.JsonAnySetter
+        public void put(String k, Object v) { extras.put(k, v); }
+    }
+
+    @JsonIgnoreProperties({"secret", "secret", "ignoredField"})
+    static class IgnoredDuplicateAndDeclaredAnyPojo {
+        public String name;
+        public String ignoredField;
+        final java.util.Map<String, Object> extras = new java.util.LinkedHashMap<>();
+
+        public IgnoredDuplicateAndDeclaredAnyPojo() {}
+
+        @com.fasterxml.jackson.annotation.JsonAnySetter
+        public void put(String k, Object v) { extras.put(k, v); }
+    }
+
+    @JsonIgnoreProperties("secret")
+    static class IgnoredParentBase {
+        public String name;
+    }
+
+    static class IgnoredChildAnyPojo extends IgnoredParentBase {
+        final java.util.Map<String, Object> extras = new java.util.LinkedHashMap<>();
+
+        public IgnoredChildAnyPojo() {}
+
+        @com.fasterxml.jackson.annotation.JsonAnySetter
+        public void put(String k, Object v) { extras.put(k, v); }
+    }
+
+    @JsonIgnoreProperties(value = "secret", allowSetters = true)
+    static class IgnoredAllowSettersAnyPojo {
+        public String name;
+        final java.util.Map<String, Object> extras = new java.util.LinkedHashMap<>();
+
+        public IgnoredAllowSettersAnyPojo() {}
+
+        @com.fasterxml.jackson.annotation.JsonAnySetter
+        public void put(String k, Object v) { extras.put(k, v); }
+    }
+
+    @JsonIgnoreProperties("secret")
+    static class StrictIgnoredUndeclaredPojo {
+        public String name;
+        public StrictIgnoredUndeclaredPojo() {}
+    }
+
+    @JsonIgnoreProperties("secret")
+    record StrictIgnoredUndeclaredRecord(String name) {}
+
+    @Test
+    void jsonIgnoreProperties_undeclaredNameNotForwardedToAnySetter() {
+        // Issue #258 repro
+        String json = "{\"name\":\"n\",\"secret\":1,\"k\":\"v\"}";
+        IgnoredUndeclaredAnyPojo fromTree = mapper.fromJqValue(JqValues.parse(json), IgnoredUndeclaredAnyPojo.class);
+        assertEquals("n", fromTree.name);
+        assertEquals(java.util.Map.of("k", "v"), fromTree.extras);
+
+        IgnoredUndeclaredAnyPojo fromStr = mapper.fromJson(json, IgnoredUndeclaredAnyPojo.class);
+        assertEquals("n", fromStr.name);
+        assertEquals(java.util.Map.of("k", "v"), fromStr.extras);
+    }
+
+    @Test
+    void jsonIgnoreProperties_duplicateAndDeclaredNamesNotForwardedToAnySetter() {
+        String json = "{\"name\":\"n\",\"ignoredField\":\"x\",\"secret\":1,\"k\":\"v\"}";
+        IgnoredDuplicateAndDeclaredAnyPojo p = mapper.fromJson(json, IgnoredDuplicateAndDeclaredAnyPojo.class);
+        assertEquals("n", p.name);
+        assertNull(p.ignoredField);
+        assertEquals(java.util.Map.of("k", "v"), p.extras);
+    }
+
+    @Test
+    void jsonIgnoreProperties_inheritedUndeclaredNameNotForwardedToAnySetter() {
+        String json = "{\"name\":\"n\",\"secret\":1,\"k\":\"v\"}";
+        IgnoredChildAnyPojo p = mapper.fromJson(json, IgnoredChildAnyPojo.class);
+        assertEquals("n", p.name);
+        assertEquals(java.util.Map.of("k", "v"), p.extras);
+    }
+
+    @Test
+    void jsonIgnoreProperties_allowSettersTrueStillForwardsToAnySetter() {
+        String json = "{\"name\":\"n\",\"secret\":1,\"k\":\"v\"}";
+        IgnoredAllowSettersAnyPojo p = mapper.fromJson(json, IgnoredAllowSettersAnyPojo.class);
+        assertEquals("n", p.name);
+        assertEquals(2, p.extras.size(), p.extras.toString());
+        assertEquals(1L, p.extras.get("secret"));
+        assertEquals("v", p.extras.get("k"));
+    }
+
+    @Test
+    void jsonIgnoreProperties_undeclaredNameAcceptedInStrictMode() {
+        JqMapper strict = JqMapper.builder()
+                .bridge(new JacksonAnnotationBridge())
+                .failOnUnknownProperties(true)
+                .build();
+
+        StrictIgnoredUndeclaredPojo pojo = strict.fromJson("{\"name\":\"n\",\"secret\":1}",
+                StrictIgnoredUndeclaredPojo.class);
+        assertEquals("n", pojo.name);
+        assertThrows(JqMapperException.class, () -> strict.fromJson(
+                "{\"name\":\"n\",\"secret\":1,\"other\":2}", StrictIgnoredUndeclaredPojo.class));
+
+        StrictIgnoredUndeclaredRecord rec = strict.fromJson("{\"name\":\"n\",\"secret\":1}",
+                StrictIgnoredUndeclaredRecord.class);
+        assertEquals("n", rec.name());
+        assertThrows(JqMapperException.class, () -> strict.fromJson(
+                "{\"name\":\"n\",\"secret\":1,\"other\":2}", StrictIgnoredUndeclaredRecord.class));
+    }
+
     // ---- @JsonValue / @JsonCreator (issue #88.4) ----
 
     enum AuthType {

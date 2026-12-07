@@ -17,6 +17,7 @@ final class MappingCodeGenerator {
                            String mappingClassName, List<JqMapperProcessor.ComponentInfo> components,
                            JqMapperProcessor.AnyInfo anyInfo, JqMapperProcessor.CreatorInfo creator,
                            List<String> required, io.hyperfoil.tools.jjq.mapper.JqOrder.Spec order,
+                           java.util.Collection<String> ignoredProperties,
                            java.util.function.Predicate<String> mappedTypeNames,
                            java.util.function.Function<String, java.util.List<String[]>> enumWireResolver) {
         var sb = new StringBuilder(1024);
@@ -178,11 +179,11 @@ final class MappingCodeGenerator {
         }
         sb.append("\n");
 
-        // Known-field set for unknown-key forwarding (issue #87)
+        // Known-field set for unknown-key forwarding (issue #87, #258)
         if (anyInfo.hasSetter()) {
-            generateAnyKnownSet(sb, knownJsonNamesRecord(deser));
+            generateAnyKnownSet(sb, mergeUnique(knownJsonNamesRecord(deser), ignoredProperties));
         } else if (!hasDelegating) {
-            generateStrictKnownSet(sb, knownJsonNamesRecord(deser));
+            generateStrictKnownSet(sb, mergeUnique(knownJsonNamesRecord(deser), ignoredProperties));
         }
         sb.append("\n");
 
@@ -1858,6 +1859,14 @@ final class MappingCodeGenerator {
         return names;
     }
 
+    /** Deduplicate base + class-level ignored names while preserving order (safe for Set.of). */
+    private static java.util.List<String> mergeUnique(java.util.List<String> base,
+                                                      java.util.Collection<String> extra) {
+        var merged = new java.util.LinkedHashSet<String>(base);
+        if (extra != null) merged.addAll(extra);
+        return new java.util.ArrayList<>(merged);
+    }
+
     /**
      * Emit the known-field-name set backing unknown-key forwarding (issue #87).
      * Mirrors the runtime rule: every non-program key, including ignored ones
@@ -2228,6 +2237,7 @@ final class MappingCodeGenerator {
                                     JqMapperProcessor.CreatorInfo creator,
                                     JqMapperProcessor.BuilderInfo builder,
                                     List<String> required, io.hyperfoil.tools.jjq.mapper.JqOrder.Spec order,
+                                    java.util.Collection<String> ignoredProperties,
                                     java.util.function.Predicate<String> mappedTypeNames,
                                     java.util.function.Function<String, java.util.List<String[]>> enumWireResolver) {
         var sb = new StringBuilder(1024);
@@ -2367,16 +2377,18 @@ final class MappingCodeGenerator {
         boolean hasPojoDelegating = creator != null && creator.delegating();
         boolean hasPojoCreator = creator != null && !creator.delegating();
         if (anyInfo.hasSetter()) {
-            generateAnyKnownSet(sb, knownJsonNamesPojo(properties));
+            var anyNames = new java.util.ArrayList<>(knownJsonNamesPojo(properties));
+            if (hasPojoCreator) {
+                for (var p : creator.params()) anyNames.add(p.jsonName());
+            }
+            generateAnyKnownSet(sb, mergeUnique(anyNames, ignoredProperties));
         } else if (hasPojoCreator) {
             // Creator wires bind too (a creator-only name must not fail).
             var strictNames = new java.util.ArrayList<>(knownJsonNamesPojo(properties));
-            for (var p : creator.params()) {
-                if (!strictNames.contains(p.jsonName())) strictNames.add(p.jsonName());
-            }
-            generateStrictKnownSet(sb, strictNames);
+            for (var p : creator.params()) strictNames.add(p.jsonName());
+            generateStrictKnownSet(sb, mergeUnique(strictNames, ignoredProperties));
         } else if (creator == null) {
-            generateStrictKnownSet(sb, knownJsonNamesPojo(properties));
+            generateStrictKnownSet(sb, mergeUnique(knownJsonNamesPojo(properties), ignoredProperties));
         }
         // (Delegating creators mismatch objects before any scan — no set.)
         sb.append("\n");
@@ -3224,23 +3236,25 @@ final class MappingCodeGenerator {
      * fast path.
      */
     private static String pojoWriteStatement(JqMapperProcessor.PropertyInfo prop, String writeExpr) {
-        if (prop.isPublicField() && prop.setterName() == null) {
-            // Direct public field write
-            return "instance." + prop.name() + " = " + writeExpr + ";";
-        } else if (prop.setterName() != null) {
+        if (prop.setterName() != null) {
             // Setter method
             return "instance." + prop.setterName() + "(" + writeExpr + ");";
+        } else if (prop.finalField()) {
+            // Final field with no setter — read-only (mirrors the runtime path)
+            return null;
+        } else if (prop.isPublicField()) {
+            // Direct public field write
+            return "instance." + prop.name() + " = " + writeExpr + ";";
         } else if (!prop.privateField()) {
             // Same-package field (package-private/protected): direct write
             // is legal (mirrors the read fallback in resolvePojoReadExpr)
             return "instance." + prop.name() + " = " + writeExpr + ";";
-        } else if (!prop.finalField()) {
+        } else {
             // Private non-final field: cached reflection handle, same
             // setAccessible semantics as the reflection path (issue #104)
             return "writeField(F_" + prop.name().toUpperCase() + ", instance, "
                     + writeExpr + ");";
         }
-        return null;
     }
 
     /**

@@ -3201,6 +3201,206 @@ class JqMapperProcessorTest {
     }
 
     @Test
+    void generatedMapping_jsonIgnorePropertiesUndeclaredNotForwardedToAnySetter() throws Exception {
+        // Issue #258: @JsonIgnoreProperties("secret") must suppress undeclared
+        // "secret" from @JsonAnySetter on @JqMapped POJOs.
+        String source = """
+                package test;
+
+                import com.fasterxml.jackson.annotation.JsonAnySetter;
+                import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
+                import io.hyperfoil.tools.jjq.mapper.JqMapped;
+                import java.util.LinkedHashMap;
+                import java.util.Map;
+
+                @JqMapped
+                @JsonIgnoreProperties("secret")
+                public class IgnoredUndeclaredPojo {
+                    public String name;
+                    final Map<String, Object> extras = new LinkedHashMap<>();
+
+                    public IgnoredUndeclaredPojo() {}
+
+                    @JsonAnySetter
+                    public void put(String k, Object v) { extras.put(k, v); }
+
+                    public Map<String, Object> extrasMap() { return extras; }
+                }
+                """;
+
+        Class<?> pojoClass = compileAndLoad("test.IgnoredUndeclaredPojo", source);
+        JqMapper mapper = JqMapper.create();
+        String json = "{\"name\":\"n\",\"secret\":1,\"k\":\"v\"}";
+
+        Object fromTree = mapper.fromJqValue(JqValues.parse(json), pojoClass);
+        assertEquals("n", pojoClass.getField("name").get(fromTree));
+        assertEquals(Map.of("k", "v"), pojoClass.getMethod("extrasMap").invoke(fromTree));
+
+        Object fromStr = mapper.fromJson(json, pojoClass);
+        assertEquals("n", pojoClass.getField("name").get(fromStr));
+        assertEquals(Map.of("k", "v"), pojoClass.getMethod("extrasMap").invoke(fromStr));
+    }
+
+    @Test
+    void generatedMapping_jsonIgnorePropertiesMixedDeclaredDuplicateAndInherited() throws Exception {
+        // Overlapping declared + undeclared + duplicate names must deduplicate
+        // safely in _ANY_KNOWN (Set.of) and work across inheritance.
+        String baseSource = """
+                package test;
+
+                import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
+
+                @JsonIgnoreProperties("parentSecret")
+                public class IgnoredBase {
+                }
+                """;
+        String subSource = """
+                package test;
+
+                import com.fasterxml.jackson.annotation.JsonAnySetter;
+                import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
+                import io.hyperfoil.tools.jjq.mapper.JqMapped;
+                import java.util.LinkedHashMap;
+                import java.util.Map;
+
+                @JqMapped
+                @JsonIgnoreProperties({"hidden", "secret", "secret"})
+                public class IgnoredSub extends IgnoredBase {
+                    public String name;
+                    public String hidden;
+                    final Map<String, Object> extras = new LinkedHashMap<>();
+
+                    public IgnoredSub() {}
+
+                    @JsonAnySetter
+                    public void put(String k, Object v) { extras.put(k, v); }
+
+                    public Map<String, Object> extrasMap() { return extras; }
+                }
+                """;
+
+        URLClassLoader loader = compileSources(
+                new String[]{"test.IgnoredBase", "test.IgnoredSub"},
+                new String[]{baseSource, subSource});
+        Class<?> pojoClass = Class.forName("test.IgnoredSub", true, loader);
+        JqMapper mapper = JqMapper.create();
+
+        String json = "{\"name\":\"n\",\"hidden\":\"x\",\"secret\":1,\"parentSecret\":2,\"k\":\"v\"}";
+        Object p = mapper.fromJson(json, pojoClass);
+        assertEquals("n", pojoClass.getField("name").get(p));
+        assertNull(pojoClass.getField("hidden").get(p));
+        assertEquals(Map.of("k", "v"), pojoClass.getMethod("extrasMap").invoke(p));
+        assertEquals("{\"name\":\"n\",\"extras\":{\"k\":\"v\"}}", mapper.toJson(p));
+    }
+
+    @Test
+    void generatedMapping_jsonIgnorePropertiesAllowSettersForwardsToAnySetter() throws Exception {
+        String source = """
+                package test;
+
+                import com.fasterxml.jackson.annotation.JsonAnySetter;
+                import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
+                import io.hyperfoil.tools.jjq.mapper.JqMapped;
+                import java.util.LinkedHashMap;
+                import java.util.Map;
+
+                @JqMapped
+                @JsonIgnoreProperties(value = "secret", allowSetters = true)
+                public class AllowSettersAnyPojo {
+                    public String name;
+                    final Map<String, Object> extras = new LinkedHashMap<>();
+
+                    public AllowSettersAnyPojo() {}
+
+                    @JsonAnySetter
+                    public void put(String k, Object v) { extras.put(k, v); }
+
+                    public Map<String, Object> extrasMap() { return extras; }
+                }
+                """;
+
+        Class<?> pojoClass = compileAndLoad("test.AllowSettersAnyPojo", source);
+        JqMapper mapper = JqMapper.create();
+        Object p = mapper.fromJson("{\"name\":\"n\",\"secret\":1,\"k\":\"v\"}", pojoClass);
+        Map<?, ?> extras = (Map<?, ?>) pojoClass.getMethod("extrasMap").invoke(p);
+        assertEquals(2, extras.size(), extras.toString());
+        assertEquals(1L, extras.get("secret"));
+        assertEquals("v", extras.get("k"));
+    }
+
+    @Test
+    void generatedMapping_jsonIgnorePropertiesUndeclaredOnRecordAndStrictMode() throws Exception {
+        String recordWithAny = """
+                package test;
+
+                import com.fasterxml.jackson.annotation.JsonAnySetter;
+                import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
+                import io.hyperfoil.tools.jjq.mapper.JqIgnore;
+                import io.hyperfoil.tools.jjq.mapper.JqMapped;
+                import java.util.LinkedHashMap;
+                import java.util.Map;
+
+                @JqMapped
+                @JsonIgnoreProperties("secret")
+                public record IgnoredRecordAny(String name, @JqIgnore Map<String, Object> extras) {
+                    public IgnoredRecordAny(String name, Map<String, Object> extras) {
+                        this.name = name;
+                        this.extras = extras != null ? extras : new LinkedHashMap<>();
+                    }
+
+                    @JsonAnySetter
+                    public void put(String k, Object v) { extras.put(k, v); }
+                }
+                """;
+        String strictRecord = """
+                package test;
+
+                import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
+                import io.hyperfoil.tools.jjq.mapper.JqMapped;
+
+                @JqMapped
+                @JsonIgnoreProperties("secret")
+                public record StrictIgnoredRecord(String name) {}
+                """;
+        String strictPojo = """
+                package test;
+
+                import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
+                import io.hyperfoil.tools.jjq.mapper.JqMapped;
+
+                @JqMapped
+                @JsonIgnoreProperties("secret")
+                public class StrictIgnoredPojo {
+                    public String name;
+                    public StrictIgnoredPojo() {}
+                }
+                """;
+
+        URLClassLoader loader = compileSources(
+                new String[]{"test.IgnoredRecordAny", "test.StrictIgnoredRecord", "test.StrictIgnoredPojo"},
+                new String[]{recordWithAny, strictRecord, strictPojo});
+        Class<?> recAnyClass = Class.forName("test.IgnoredRecordAny", true, loader);
+        Class<?> strictRecClass = Class.forName("test.StrictIgnoredRecord", true, loader);
+        Class<?> strictPojoClass = Class.forName("test.StrictIgnoredPojo", true, loader);
+
+        JqMapper mapper = JqMapper.create();
+        Object r = mapper.fromJson("{\"name\":\"n\",\"secret\":1,\"k\":\"v\"}", recAnyClass);
+        assertEquals("n", recAnyClass.getMethod("name").invoke(r));
+        assertEquals(Map.of("k", "v"), recAnyClass.getMethod("extras").invoke(r));
+
+        JqMapper strict = JqMapper.builder().failOnUnknownProperties(true).build();
+        Object sr = strict.fromJson("{\"name\":\"n\",\"secret\":1}", strictRecClass);
+        assertEquals("n", strictRecClass.getMethod("name").invoke(sr));
+        assertThrows(JqMapperException.class,
+                () -> strict.fromJson("{\"name\":\"n\",\"secret\":1,\"bad\":2}", strictRecClass));
+
+        Object sp = strict.fromJson("{\"name\":\"n\",\"secret\":1}", strictPojoClass);
+        assertEquals("n", strictPojoClass.getField("name").get(sp));
+        assertThrows(JqMapperException.class,
+                () -> strict.fromJson("{\"name\":\"n\",\"secret\":1,\"bad\":2}", strictPojoClass));
+    }
+
+    @Test
     void generatedMapping_jsonIncludeNonEmptyOmits() throws Exception {
         // Issue #107.2: bridged @JsonInclude was never resolved, so all three
         // serializers emitted every field unconditionally.

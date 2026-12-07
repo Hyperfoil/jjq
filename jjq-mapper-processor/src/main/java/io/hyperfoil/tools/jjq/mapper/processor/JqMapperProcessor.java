@@ -187,6 +187,7 @@ public class JqMapperProcessor extends AbstractProcessor {
 
         // Any-setter/getter first: any-getter-backed components are suppressed (issue #88.1)
         AnyInfo recordAnyInfo = resolveAnyInfo(recordType);
+        ClassIgnored recordClassIgnored = resolveJacksonIgnoredProperties(recordType);
 
         // Collect record component metadata
         List<ComponentInfo> components = new ArrayList<>();
@@ -199,7 +200,8 @@ public class JqMapperProcessor extends AbstractProcessor {
             if (enclosed instanceof RecordComponentElement rc) {
                 String name = rc.getSimpleName().toString();
                 String typeName = unannotatedTypeName(rc.asType());
-                boolean ignored = rc.getAnnotation(JqIgnore.class) != null;
+                boolean ignored = rc.getAnnotation(JqIgnore.class) != null
+                        || recordClassIgnored.bothDirections().contains(name);
                 if (!ignored && recordAnyInfo.hasGetter()
                         && (name.equals(recordAnyInfo.getterName())
                             || name.equals(anyGetterPropertyName(recordAnyInfo.getterName())))) {
@@ -326,7 +328,8 @@ public class JqMapperProcessor extends AbstractProcessor {
         if (!validateOrderSpec(recordType, components, ComponentInfo::jsonName, recordOrder)) return null;
         String source = MappingCodeGenerator.generate(
                 packageName, recordSourceName, recordQualifiedName, mappingClassName, components,
-                recordAnyInfo, recordCreator, recordRequired, recordOrder, this::isMappedTypeName,
+                recordAnyInfo, recordCreator, recordRequired, recordOrder,
+                recordClassIgnored.deserIgnored(), this::isMappedTypeName,
                 this::resolveEnumWires);
 
         // Write the generated source file
@@ -356,6 +359,7 @@ public class JqMapperProcessor extends AbstractProcessor {
 
         // Any-setter/getter first: any-getter-backed properties are suppressed (issue #88.1)
         AnyInfo pojoAnyInfo = resolveAnyInfo(classType);
+        ClassIgnored pojoClassIgnored = resolveJacksonIgnoredProperties(classType);
 
         // Getter visibility per class (issue #89): AutoDetect NONE suppresses getX/isX.
         // Native @JqVisibility NONE ORs in on top; bridges still apply under ANY (issue #114).
@@ -390,7 +394,8 @@ public class JqMapperProcessor extends AbstractProcessor {
 
             String name = field.getSimpleName().toString();
             String typeName = unannotatedTypeName(field.asType());
-            boolean ignored = field.getAnnotation(JqIgnore.class) != null;
+            boolean ignored = field.getAnnotation(JqIgnore.class) != null
+                    || pojoClassIgnored.bothDirections().contains(name);
 
             // Apply naming strategy
             String jsonName = namingStrategy.transform(name);
@@ -554,7 +559,8 @@ public class JqMapperProcessor extends AbstractProcessor {
         if (!validateOrderSpec(classType, properties, PropertyInfo::jsonName, pojoOrder)) return null;
         String source = MappingCodeGenerator.generateForClass(
                 packageName, classSourceName, classQualifiedName, mappingClassName, properties,
-                pojoAnyInfo, pojoCreator, pojoBuilder, pojoRequired, pojoOrder, this::isMappedTypeName,
+                pojoAnyInfo, pojoCreator, pojoBuilder, pojoRequired, pojoOrder,
+                pojoClassIgnored.deserIgnored(), this::isMappedTypeName,
                 this::resolveEnumWires);
 
         try {
@@ -728,6 +734,80 @@ public class JqMapperProcessor extends AbstractProcessor {
             }
         }
         return false;
+    }
+
+    /** Class-level {@code @JsonIgnoreProperties} names resolved across the hierarchy. */
+    private record ClassIgnored(java.util.Set<String> bothDirections,
+                                java.util.Set<String> deserIgnored) {
+        static final ClassIgnored NONE = new ClassIgnored(java.util.Set.of(), java.util.Set.of());
+    }
+
+    /**
+     * Resolve class-level Jackson {@code @JsonIgnoreProperties} names across
+     * {@code type}, its superclasses, and implemented interfaces (no Jackson dep).
+     * {@code bothDirections} holds names where neither {@code allowGetters} nor
+     * {@code allowSetters} is set; {@code deserIgnored} holds names where
+     * {@code allowSetters} is not {@code true} (suppressed from any-setter
+     * forwarding and strict unknown-key checks, issue #258).
+     */
+    private ClassIgnored resolveJacksonIgnoredProperties(TypeElement type) {
+        java.util.Set<String> both = null;
+        java.util.Set<String> deser = null;
+        var seen = new java.util.HashSet<String>();
+        var queue = new java.util.ArrayDeque<TypeElement>();
+        for (TypeElement t = type; t != null; t = superclassOf(t)) {
+            queue.addLast(t);
+        }
+        while (!queue.isEmpty()) {
+            TypeElement t = queue.removeFirst();
+            if (!seen.add(t.getQualifiedName().toString())) continue;
+            for (var mirror : t.getAnnotationMirrors()) {
+                if (!mirror.getAnnotationType().toString()
+                        .equals("com.fasterxml.jackson.annotation.JsonIgnoreProperties")) continue;
+                boolean allowGetters = false;
+                boolean allowSetters = false;
+                java.util.List<String> names = null;
+                for (var entry : mirror.getElementValues().entrySet()) {
+                    String member = entry.getKey().getSimpleName().toString();
+                    if (member.equals("allowGetters")) {
+                        allowGetters = Boolean.parseBoolean(entry.getValue().getValue().toString());
+                    } else if (member.equals("allowSetters")) {
+                        allowSetters = Boolean.parseBoolean(entry.getValue().getValue().toString());
+                    } else if (member.equals("value")) {
+                        Object value = entry.getValue().getValue();
+                        if (value instanceof java.util.List<?> items) {
+                            names = new ArrayList<>(items.size());
+                            for (Object item : items) {
+                                Object itemValue = item instanceof javax.lang.model.element.AnnotationValue av
+                                        ? av.getValue() : item;
+                                if (itemValue instanceof String s) names.add(s);
+                            }
+                        } else if (value instanceof String s) {
+                            names = List.of(s);
+                        }
+                    }
+                }
+                if (names != null && !names.isEmpty()) {
+                    if (!allowSetters) {
+                        if (deser == null) deser = new java.util.LinkedHashSet<>();
+                        deser.addAll(names);
+                    }
+                    if (!allowGetters && !allowSetters) {
+                        if (both == null) both = new java.util.LinkedHashSet<>();
+                        both.addAll(names);
+                    }
+                }
+            }
+            for (javax.lang.model.type.TypeMirror iface : t.getInterfaces()) {
+                if (iface.getKind() != javax.lang.model.type.TypeKind.DECLARED) continue;
+                Element element = ((javax.lang.model.type.DeclaredType) iface).asElement();
+                if (element instanceof TypeElement ite) queue.addLast(ite);
+            }
+        }
+        if (both == null && deser == null) return ClassIgnored.NONE;
+        return new ClassIgnored(
+                both != null ? both : java.util.Set.of(),
+                deser != null ? deser : java.util.Set.of());
     }
 
     /**

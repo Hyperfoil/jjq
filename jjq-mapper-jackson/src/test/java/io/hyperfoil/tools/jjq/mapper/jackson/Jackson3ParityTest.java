@@ -100,6 +100,32 @@ class Jackson3ParityTest {
         }
     }
 
+    @JsonIgnoreProperties("secret")
+    static class IgnoredUndeclaredAnyDto {
+        public String name;
+        transient final Map<String, Object> extras = new LinkedHashMap<>();
+
+        public IgnoredUndeclaredAnyDto() {}
+
+        @JsonAnySetter
+        public void put(String k, Object v) {
+            extras.put(k, v);
+        }
+    }
+
+    @JsonIgnoreProperties(value = "secret", allowSetters = true)
+    static class IgnoredAllowSettersAnyDto {
+        public String name;
+        transient final Map<String, Object> extras = new LinkedHashMap<>();
+
+        public IgnoredAllowSettersAnyDto() {}
+
+        @JsonAnySetter
+        public void put(String k, Object v) {
+            extras.put(k, v);
+        }
+    }
+
     static class ValueEnumDto {
         public Kind kind;
 
@@ -215,6 +241,24 @@ class Jackson3ParityTest {
         String beanJjq = mapper.toJson(beanDto);
         assertEquals(JqValues.parse(beanJackson3), JqValues.parse(beanJjq));
         assertTrue(beanJjq.contains("\"extras\":{\"k\":\"v\"}"), beanJjq);
+    }
+
+    @Test
+    void ignoredUndeclaredPropertyWithAnySetterMatchesJackson3() {
+        // Issue #258: undeclared @JsonIgnoreProperties name must not reach @JsonAnySetter
+        String json = "{\"name\":\"n\",\"secret\":1,\"k\":\"v\"}";
+        IgnoredUndeclaredAnyDto viaJjq = mapper.fromJqValue(JqValues.parse(json), IgnoredUndeclaredAnyDto.class);
+        IgnoredUndeclaredAnyDto viaJackson3 = jackson3.readValue(json, IgnoredUndeclaredAnyDto.class);
+        assertEquals(viaJackson3.name, viaJjq.name);
+        assertEquals(Map.of("k", "v"), viaJackson3.extras);
+        assertEquals(viaJackson3.extras, viaJjq.extras);
+
+        // allowSetters = true allows deserializing the listed name via @JsonAnySetter
+        IgnoredAllowSettersAnyDto allowJjq = mapper.fromJqValue(JqValues.parse(json), IgnoredAllowSettersAnyDto.class);
+        IgnoredAllowSettersAnyDto allowJackson3 = jackson3.readValue(json, IgnoredAllowSettersAnyDto.class);
+        assertEquals(allowJackson3.extras.keySet(), allowJjq.extras.keySet());
+        assertEquals("v", allowJjq.extras.get("k"));
+        assertTrue(allowJjq.extras.containsKey("secret"));
     }
 
     @Test

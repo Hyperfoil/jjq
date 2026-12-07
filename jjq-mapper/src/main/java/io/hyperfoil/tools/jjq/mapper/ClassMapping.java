@@ -121,7 +121,7 @@ final class ClassMapping<T> implements Mapping<T> {
                          Map<String, Integer> nameToIndex, boolean useForEachFastPath,
                          AnyHandlers anyHandlers, PolySerInfo polySer,
                          CreatorSpec creator, FieldMapping[] deserFields, BuilderSpec builder,
-                         Set<String> required, IdInfo idInfo) {
+                         Set<String> required, IdInfo idInfo, Set<String> classIgnored) {
         this.type = type;
         this.fields = fields;
         this.constructor = constructor;
@@ -185,6 +185,7 @@ final class ClassMapping<T> implements Mapping<T> {
                 java.util.Collections.addAll(known, field.aliases());
             }
         }
+        known.addAll(classIgnored);
         this.knownKeys = known;
         // Direct-read plan (#230): POJOs construct through the no-arg
         // constructor (creators and builders bind in phases the plan cannot
@@ -281,6 +282,7 @@ final class ClassMapping<T> implements Mapping<T> {
         // suppressed entirely (issue #88.1, Jackson parity)
         Method[] anyMethods = resolveAnyMethods(type, bridges);
         Method anyGetter = anyMethods[1];
+        Set<String> classIgnored = resolveClassIgnoredProperties(type, bridges);
 
         // Required wire names in declaration order (absent keys fail binding).
         Set<String> required = new java.util.LinkedHashSet<>();
@@ -494,8 +496,8 @@ final class ClassMapping<T> implements Mapping<T> {
 
         return new ClassMapping<>(type, fields, ctor, useSpread,
                 canUseFastPath ? nameMap : null, canUseFastPath,
-                resolveAnyHandlers(type, fields, anyMethods[0], anyMethods[1], lookup), polySer,
-                creator, deser, null, required, IdInfo.resolve(type, bridges));
+                resolveAnyHandlers(type, fields, anyMethods[0], anyMethods[1], classIgnored, lookup), polySer,
+                creator, deser, null, required, IdInfo.resolve(type, bridges), classIgnored);
     }
 
     /**
@@ -561,6 +563,7 @@ final class ClassMapping<T> implements Mapping<T> {
         // suppressed entirely (issue #88.1, Jackson parity)
         Method[] anyMethods = resolveAnyMethods(type, bridges);
         Method anyGetter = anyMethods[1];
+        Set<String> classIgnored = resolveClassIgnoredProperties(type, bridges);
 
         // Getter visibility per class: native @JqVisibility NONE suppresses
         // unconditionally; bridges still apply under native ANY (issue #114)
@@ -601,6 +604,7 @@ final class ClassMapping<T> implements Mapping<T> {
                     if (bridge.isIgnored(field)) { ignored = true; break; }
                 }
             }
+            if (!ignored && classIgnored.contains(name)) ignored = true;
             // Any-getter-backed properties are suppressed entirely (issue #88.1).
             // Public fields use direct access (no getter method): the implied
             // property-name rule covers them; method getters match by identity.
@@ -828,8 +832,8 @@ final class ClassMapping<T> implements Mapping<T> {
 
         return new ClassMapping<>(type, fields, ctor, null,
                 canUseFastPath ? nameMap : null, canUseFastPath,
-                resolveAnyHandlers(type, fields, anyMethods[0], anyMethods[1], lookup), polySer,
-                creator, deser, builder, required, IdInfo.resolve(type, bridges));
+                resolveAnyHandlers(type, fields, anyMethods[0], anyMethods[1], classIgnored, lookup), polySer,
+                creator, deser, builder, required, IdInfo.resolve(type, bridges), classIgnored);
     }
 
     /** Find a getter method for a field: getFieldName() or isFieldName() for booleans. Returns the Method (unreflect at site). */
@@ -1127,8 +1131,21 @@ final class ClassMapping<T> implements Mapping<T> {
         return Character.toLowerCase(stripped.charAt(0)) + stripped.substring(1);
     }
 
+    private static Set<String> resolveClassIgnoredProperties(Class<?> type, List<AnnotationBridge> bridges) {
+        Set<String> merged = null;
+        for (AnnotationBridge bridge : bridges) {
+            Set<String> names = bridge.resolveIgnoredProperties(type);
+            if (names != null && !names.isEmpty()) {
+                if (merged == null) merged = new java.util.LinkedHashSet<>();
+                merged.addAll(names);
+            }
+        }
+        return merged != null ? merged : Set.of();
+    }
+
     private static AnyHandlers resolveAnyHandlers(Class<?> type, FieldMapping[] fields,
                                                   Method setterMethod, Method getterMethod,
+                                                  Set<String> classIgnored,
                                                   MethodHandles.Lookup lookup) {
         if (setterMethod == null && getterMethod == null) return null;
         MethodHandle setter = null;
@@ -1143,7 +1160,8 @@ final class ClassMapping<T> implements Mapping<T> {
             }
             setterTakesJqValue = setterMethod.getParameterTypes()[1] == JqValue.class;
             // Known names: every direct-mapped key, including ignored ones (ignored
-            // keys are skipped entirely, never forwarded — Jackson parity).
+            // keys are skipped entirely, never forwarded — Jackson parity), plus
+            // class-level ignored names with no declared field (#258).
             // @JqField program fields are excluded: their jsonName is not a lookup key.
             knownNames = new java.util.HashSet<>();
             for (FieldMapping field : fields) {
@@ -1153,6 +1171,7 @@ final class ClassMapping<T> implements Mapping<T> {
                     java.util.Collections.addAll(knownNames, field.aliases());
                 }
             }
+            knownNames.addAll(classIgnored);
         }
         MethodHandle getter = null;
         boolean getterReturnsMap = false;

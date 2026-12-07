@@ -61,6 +61,22 @@ public interface AnnotationBridge {
     boolean isIgnored(AnnotatedElement element);
 
     /**
+     * Class-level ignored property names (e.g. Jackson
+     * {@code @JsonIgnoreProperties({"a", "b"})}), including names that do
+     * not correspond to any declared Java field on the type.
+     *
+     * <p>Listed names are suppressed from any-setter forwarding and strict
+     * unknown-property rejection (Jackson parity). The default
+     * implementation returns an empty set.</p>
+     *
+     * @param type the class to inspect
+     * @return the ignored property names for deserialization, or empty when none
+     */
+    default java.util.Set<String> resolveIgnoredProperties(Class<?> type) {
+        return java.util.Set.of();
+    }
+
+    /**
      * Resolve an inclusion strategy override from this bridge's annotations.
      *
      * @param element the field, record component, or class to inspect

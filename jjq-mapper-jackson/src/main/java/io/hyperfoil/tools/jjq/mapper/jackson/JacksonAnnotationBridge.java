@@ -51,10 +51,10 @@ public class JacksonAnnotationBridge implements AnnotationBridge {
     /** Creates a new JacksonAnnotationBridge. */
     public JacksonAnnotationBridge() {}
 
-    /** Last class's ignored property names from @JsonIgnoreProperties, published as one pair. */
+    /** Last class's ignored property names from @JsonIgnoreProperties, published as one tuple. */
     private volatile IgnoredProperties ignoredProperties;
 
-    private record IgnoredProperties(Class<?> type, Set<String> names) {}
+    private record IgnoredProperties(Class<?> type, Set<String> names, Set<String> deserNames) {}
 
     @Override
     public String resolveFieldName(AnnotatedElement element) {
@@ -520,15 +520,67 @@ public class JacksonAnnotationBridge implements AnnotationBridge {
         return null;
     }
 
+    @Override
+    public Set<String> resolveIgnoredProperties(Class<?> type) {
+        return getIgnoredPropertiesInfo(type).deserNames();
+    }
+
     private Set<String> getIgnoredProperties(Class<?> type) {
+        return getIgnoredPropertiesInfo(type).names();
+    }
+
+    private IgnoredProperties getIgnoredPropertiesInfo(Class<?> type) {
         IgnoredProperties cached = ignoredProperties;
         if (cached != null && cached.type() == type) {
-            return cached.names();
+            return cached;
         }
-        JsonIgnoreProperties props = type.getAnnotation(JsonIgnoreProperties.class);
-        Set<String> result = (props != null && props.value().length > 0)
-                ? Set.of(props.value()) : Set.of();
-        ignoredProperties = new IgnoredProperties(type, result);
+        Class<?> sup = type.getSuperclass();
+        Class<?>[] ifaces = type.getInterfaces();
+        if ((sup == null || sup == Object.class || sup == Record.class) && ifaces.length == 0) {
+            JsonIgnoreProperties props = type.getAnnotation(JsonIgnoreProperties.class);
+            Set<String> allSet;
+            Set<String> deserSet;
+            if (props != null && props.value().length > 0) {
+                var dedup = new java.util.LinkedHashSet<String>(props.value().length);
+                java.util.Collections.addAll(dedup, props.value());
+                allSet = Set.copyOf(dedup);
+                deserSet = props.allowSetters() ? Set.of() : allSet;
+            } else {
+                allSet = Set.of();
+                deserSet = Set.of();
+            }
+            IgnoredProperties result = new IgnoredProperties(type, allSet, deserSet);
+            ignoredProperties = result;
+            return result;
+        }
+        java.util.Set<String> all = null;
+        java.util.Set<String> deser = null;
+        var seen = new java.util.HashSet<Class<?>>();
+        var queue = new java.util.ArrayDeque<Class<?>>();
+        for (Class<?> c = type; c != null && c != Object.class && c != Record.class; c = c.getSuperclass()) {
+            queue.addLast(c);
+        }
+        while (!queue.isEmpty()) {
+            Class<?> c = queue.removeFirst();
+            if (!seen.add(c)) continue;
+            JsonIgnoreProperties props = c.getAnnotation(JsonIgnoreProperties.class);
+            if (props != null && props.value().length > 0) {
+                if (all == null) all = new java.util.LinkedHashSet<>();
+                java.util.Collections.addAll(all, props.value());
+                if (!props.allowSetters()) {
+                    if (deser == null) deser = new java.util.LinkedHashSet<>();
+                    java.util.Collections.addAll(deser, props.value());
+                }
+            }
+            for (Class<?> iface : c.getInterfaces()) {
+                queue.addLast(iface);
+            }
+        }
+        Set<String> allSet = all != null ? Set.copyOf(all) : Set.of();
+        Set<String> deserSet = (deser == null) ? Set.of()
+                : (deser.size() == allSet.size() ? allSet : Set.copyOf(deser));
+        IgnoredProperties result = new IgnoredProperties(type, allSet, deserSet);
+        ignoredProperties = result;
         return result;
     }
 
