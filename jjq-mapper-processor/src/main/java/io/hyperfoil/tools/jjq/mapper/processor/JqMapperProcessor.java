@@ -201,6 +201,7 @@ public class JqMapperProcessor extends AbstractProcessor {
                 String name = rc.getSimpleName().toString();
                 String typeName = unannotatedTypeName(rc.asType());
                 boolean ignored = rc.getAnnotation(JqIgnore.class) != null
+                        || hasJacksonJsonIgnoreForRecord(rc, recordType)
                         || recordClassIgnored.bothDirections().contains(name);
                 if (!ignored && recordAnyInfo.hasGetter()
                         && (name.equals(recordAnyInfo.getterName())
@@ -395,6 +396,7 @@ public class JqMapperProcessor extends AbstractProcessor {
             String name = field.getSimpleName().toString();
             String typeName = unannotatedTypeName(field.asType());
             boolean ignored = field.getAnnotation(JqIgnore.class) != null
+                    || hasJacksonJsonIgnore(field)
                     || pojoClassIgnored.bothDirections().contains(name);
 
             // Apply naming strategy
@@ -721,7 +723,31 @@ public class JqMapperProcessor extends AbstractProcessor {
      * Respects explicit {@code value = false} (means NOT ignored).
      */
     private static boolean hasJacksonJsonIgnore(javax.lang.model.element.Element e) {
-        if (e == null) return false;
+        return Boolean.TRUE.equals(jacksonJsonIgnoreFlag(e));
+    }
+
+    /**
+     * Stringly-typed Jackson {@code @JsonIgnore} presence for a record
+     * component (no Jackson dep). {@code @JsonIgnore} targets fields and
+     * methods (not {@code RECORD_COMPONENT}), so check the component first and
+     * fall back to the same-named backing field. Respects explicit
+     * {@code value = false}.
+     */
+    private static boolean hasJacksonJsonIgnoreForRecord(RecordComponentElement rc, TypeElement enclosing) {
+        Boolean direct = jacksonJsonIgnoreFlag(rc);
+        if (direct != null) return direct;
+        for (Element e : enclosing.getEnclosedElements()) {
+            if (e.getKind() == ElementKind.FIELD && e.getSimpleName().contentEquals(rc.getSimpleName())) {
+                Boolean onField = jacksonJsonIgnoreFlag(e);
+                if (onField != null) return onField;
+            }
+        }
+        return false;
+    }
+
+    /** Tri-state check for {@code @JsonIgnore}: TRUE, FALSE ({@code value = false}), or null (absent). */
+    private static Boolean jacksonJsonIgnoreFlag(javax.lang.model.element.Element e) {
+        if (e == null) return null;
         for (var mirror : e.getAnnotationMirrors()) {
             if (mirror.getAnnotationType().toString()
                     .equals("com.fasterxml.jackson.annotation.JsonIgnore")) {
@@ -730,10 +756,10 @@ public class JqMapperProcessor extends AbstractProcessor {
                         return Boolean.parseBoolean(entry.getValue().getValue().toString());
                     }
                 }
-                return true;
+                return Boolean.TRUE;
             }
         }
-        return false;
+        return null;
     }
 
     /** Class-level {@code @JsonIgnoreProperties} names resolved across the hierarchy. */
