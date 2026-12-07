@@ -164,6 +164,9 @@ final class MappingCodeGenerator {
         var typeRefs = new java.util.LinkedHashMap<String, String>();
         for (var comp : components) collectTypeRef(comp.typeName(), comp.name(), typeRefs, false);
         for (var comp : deser) collectTypeRef(comp.typeName(), comp.name(), typeRefs, false);
+        if (anyInfo.hasSetter() && !anyInfo.setterTakesJqValue() && !anyInfo.setterTakesObject()) {
+            collectTypeRef(anyInfo.setterValueType(), "_anyValue", typeRefs, true);
+        }
         for (var entry : typeRefs.entrySet()) {
             sb.append("    private static final java.lang.reflect.Type ").append(entry.getValue())
               .append(" = new io.hyperfoil.tools.jjq.mapper.TypeToken<").append(entry.getKey())
@@ -517,7 +520,7 @@ final class MappingCodeGenerator {
             } else {
                 emitConstructCatch(sb, "        ", recordSimpleName);
             }
-            generateAnySetterForward(sb, "instance", recordSimpleName, anyInfo);
+            generateAnySetterForward(sb, "instance", recordSimpleName, anyInfo, typeRefs);
             sb.append("        return instance;\n");
         } else {
             sb.append("        );\n");
@@ -1980,26 +1983,59 @@ final class MappingCodeGenerator {
     /** Emit the unknown-key forward loop into generated fromJqValue. */
     private static void generateAnySetterForward(StringBuilder sb, String target,
                                                  String ownerSimpleName,
-                                                 JqMapperProcessor.AnyInfo anyInfo) {
+                                                 JqMapperProcessor.AnyInfo anyInfo,
+                                                 java.util.Map<String, String> typeRefs) {
         sb.append("        if (input instanceof JqObject _uobj) {\n");
         sb.append("            for (int _ui = 0; _ui < _uobj.size(); _ui++) {\n");
         sb.append("                String _uk = _uobj.keyAt(_ui);\n");
         sb.append("                if (!_ANY_KNOWN.contains(_uk)) {\n");
-        sb.append("                    try {\n");
-        sb.append("                        ").append(target).append(".")
-          .append(anyInfo.setterName()).append("(_uk, ");
-        if (anyInfo.setterTakesJqValue()) {
-            sb.append("_uobj.valueAt(_ui));\n");
+        if (anyInfo.setterTakesJqValue() || anyInfo.setterTakesObject()) {
+            sb.append("                    try {\n");
+            sb.append("                        ").append(target).append(".")
+              .append(anyInfo.setterName()).append("(_uk, ");
+            if (anyInfo.setterTakesJqValue()) {
+                sb.append("_uobj.valueAt(_ui));\n");
+            } else {
+                sb.append("_uobj.valueAt(_ui).toJavaObject());\n");
+            }
+            sb.append("                    } catch (Exception _e) {\n");
+            sb.append("                        throw new io.hyperfoil.tools.jjq.mapper.JqMapperException(\"Failed to apply any-setter for key '\" + _uk + \"' on \" + ")
+              .append(ownerSimpleName).append(".class.getName(), _e);\n");
+            sb.append("                    }\n");
         } else {
-            sb.append("_uobj.valueAt(_ui).toJavaObject());\n");
+            String valType = anyInfo.setterValueType();
+            String extractExpr = buildExtraction(anyValueProperty(valType), "_uobj.valueAt(_ui)", typeRefs);
+            if (valType.startsWith("io.hyperfoil.tools.jjq.value.Jq")) {
+                extractExpr = "(" + valType + ") " + extractExpr;
+            } else if (extractExpr.startsWith("mapper.fromJqValue(") && !valType.contains("<") && !valType.endsWith("[]")) {
+                // Route through fromJqValue(JqValue, Type) so JSON null binds to Java null
+                // (mirroring ClassMapping / TypeConverter.convert) instead of constructing a default record/POJO.
+                extractExpr = "mapper.fromJqValue(_uobj.valueAt(_ui), (java.lang.reflect.Type) " + valType + ".class)";
+            }
+            sb.append("                    ").append(valType).append(" _uv;\n");
+            sb.append("                    try {\n");
+            sb.append("                        _uv = ").append(extractExpr).append(";\n");
+            sb.append("                    } catch (io.hyperfoil.tools.jjq.mapper.JqMapperException _e) {\n");
+            sb.append("                        throw _e.prependPath(_uk);\n");
+            sb.append("                    }\n");
+            sb.append("                    try {\n");
+            sb.append("                        ").append(target).append(".")
+              .append(anyInfo.setterName()).append("(_uk, _uv);\n");
+            sb.append("                    } catch (Exception _e) {\n");
+            sb.append("                        throw new io.hyperfoil.tools.jjq.mapper.JqMapperException(\"Failed to apply any-setter for key '\" + _uk + \"' on \" + ")
+              .append(ownerSimpleName).append(".class.getName(), _e);\n");
+            sb.append("                    }\n");
         }
-        sb.append("                    } catch (Exception _e) {\n");
-        sb.append("                        throw new io.hyperfoil.tools.jjq.mapper.JqMapperException(\"Failed to apply any-setter for key '\" + _uk + \"' on \" + ")
-          .append(ownerSimpleName).append(".class.getName(), _e);\n");
-        sb.append("                    }\n");
         sb.append("                }\n");
         sb.append("            }\n");
         sb.append("        }\n");
+    }
+
+    private static JqMapperProcessor.PropertyInfo anyValueProperty(String valueTypeName) {
+        return new JqMapperProcessor.PropertyInfo(
+                "_anyValue", "_anyValue", valueTypeName, null, false, false,
+                null, null, false, "ALWAYS", null, false, false,
+                false, false, false, false, null, null, java.util.List.of(), null, false);
     }
 
     /** Return the Java default value literal for a type name. */
@@ -2360,6 +2396,9 @@ final class MappingCodeGenerator {
         if (creator != null) {
             for (var p : creator.params()) collectTypeRef(p.typeName(), p.name(), typeRefs, true);
         }
+        if (anyInfo.hasSetter() && !anyInfo.setterTakesJqValue() && !anyInfo.setterTakesObject()) {
+            collectTypeRef(anyInfo.setterValueType(), "_anyValue", typeRefs, true);
+        }
         for (var entry : typeRefs.entrySet()) {
             sb.append("    private static final java.lang.reflect.Type ").append(entry.getValue())
               .append(" = new io.hyperfoil.tools.jjq.mapper.TypeToken<").append(entry.getKey())
@@ -2640,7 +2679,7 @@ final class MappingCodeGenerator {
         }
 
         if (anyInfo.hasSetter()) {
-            generateAnySetterForward(sb, "instance", classSimpleName, anyInfo);
+            generateAnySetterForward(sb, "instance", classSimpleName, anyInfo, typeRefs);
         }
         sb.append("        return instance;\n");
         sb.append("    }\n\n");
@@ -3258,6 +3297,9 @@ final class MappingCodeGenerator {
                 // generic (List/Map/Set/Optional/...) since the POJO path has
                 // no per-container branches; the runtime binds them from the
                 // captured Type exactly like the reflection path.
+                if (typeName.endsWith("[]")) {
+                    yield "mapper.fromJqValue(" + apply + ", (java.lang.reflect.Type) " + typeName + ".class)";
+                }
                 yield "mapper.fromJqValue(" + apply + ", " + typeLiteral(typeName, typeRefs) + ")";
             }
         };

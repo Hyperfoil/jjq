@@ -112,7 +112,8 @@ final class ClassMapping<T> implements Mapping<T> {
      * Cached any-setter/any-getter handles plus the known-field names used to
      * recognize unknown keys. Null when the class declares neither.
      */
-    private record AnyHandlers(MethodHandle setter, boolean setterTakesJqValue,
+    private record AnyHandlers(MethodHandle setter, Class<?> setterValueClass,
+                               Type setterValueType, TypeConverter.Kind setterValueKind,
                                MethodHandle getter, boolean getterReturnsMap,
                                java.util.Set<String> knownNames) {}
 
@@ -948,7 +949,7 @@ final class ClassMapping<T> implements Mapping<T> {
             if (args != null) {
                 TypeConverter.checkRequired(obj, required, type.getSimpleName());
                 T created = invokeCreatorOrConstruct(args);
-                applyAnySetter(created, obj);
+                applyAnySetter(created, obj, mapper);
                 return created;
             }
             // Fall through to per-field extraction if names didn't match
@@ -976,7 +977,7 @@ final class ClassMapping<T> implements Mapping<T> {
             }
         }
         T created = invokeCreatorOrConstruct(args);
-        applyAnySetter(created, value);
+        applyAnySetter(created, value, mapper);
         return created;
     }
 
@@ -1117,7 +1118,8 @@ final class ClassMapping<T> implements Mapping<T> {
     private static boolean isAnyGetterBacked(String fieldName, Method getterMethod, Method anyGetter) {
         if (anyGetter == null) return false;
         if (getterMethod != null && getterMethod.equals(anyGetter)) return true;
-        return fieldName.equals(anyGetterPropertyName(anyGetter.getName()));
+        String propName = anyGetterPropertyName(anyGetter.getName());
+        return fieldName.equals(propName != null ? propName : anyGetter.getName());
     }
 
     /** Implied property name of an any-getter: strip get/is prefix, decapitalize. Null when no prefix. */
@@ -1150,7 +1152,9 @@ final class ClassMapping<T> implements Mapping<T> {
                                                   MethodHandles.Lookup lookup) {
         if (setterMethod == null && getterMethod == null) return null;
         MethodHandle setter = null;
-        boolean setterTakesJqValue = false;
+        Class<?> setterValueClass = null;
+        Type setterValueType = null;
+        TypeConverter.Kind setterValueKind = null;
         java.util.Set<String> knownNames = null;
         if (setterMethod != null) {
             try {
@@ -1159,7 +1163,9 @@ final class ClassMapping<T> implements Mapping<T> {
                 throw new JqMapperException("Cannot access any-setter " + setterMethod.getName()
                         + " on " + type.getName(), e);
             }
-            setterTakesJqValue = setterMethod.getParameterTypes()[1] == JqValue.class;
+            setterValueClass = setterMethod.getParameterTypes()[1];
+            setterValueType = setterMethod.getGenericParameterTypes()[1];
+            setterValueKind = TypeConverter.resolveKind(setterValueClass, setterValueType);
             // Known names: every direct-mapped key, including ignored ones (ignored
             // keys are skipped entirely, never forwarded — Jackson parity), plus
             // class-level ignored names with no declared field (#258).
@@ -1185,16 +1191,16 @@ final class ClassMapping<T> implements Mapping<T> {
             }
             getterReturnsMap = Map.class.isAssignableFrom(getterMethod.getReturnType());
         }
-        return new AnyHandlers(setter, setterTakesJqValue, getter, getterReturnsMap, knownNames);
+        return new AnyHandlers(setter, setterValueClass, setterValueType, setterValueKind,
+                getter, getterReturnsMap, knownNames);
     }
 
     /** Fail fast on malformed any-setter signatures (checked once at introspection). */
     private static void validateAnySetter(Method m, Class<?> type) {
         Class<?>[] params = m.getParameterTypes();
         if (Modifier.isStatic(m.getModifiers()) || params.length != 2 || params[0] != String.class
-                || (params[1] != JqValue.class && params[1] != Object.class)
                 || m.getReturnType() != void.class) {
-            throw new JqMapperException("Any-setter must be a non-static void (String, JqValue|Object) method: "
+            throw new JqMapperException("Any-setter must be a non-static void (String, T) method: "
                     + type.getName() + "#" + m.getName());
         }
     }
@@ -1214,18 +1220,28 @@ final class ClassMapping<T> implements Mapping<T> {
 
     /** Forward unknown input keys to the any-setter. No-op without one (zero-cost gate). */
     @SuppressWarnings("unchecked")
-    private void applyAnySetter(T instance, JqValue value) {
+    private void applyAnySetter(T instance, JqValue value, JqMapper mapper) {
         if (anyHandlers == null || anyHandlers.setter() == null || !(value instanceof JqObject obj)) return;
+        Class<?> valClass = anyHandlers.setterValueClass();
         for (int i = 0; i < obj.size(); i++) {
             String key = obj.keyAt(i);
             if (anyHandlers.knownNames().contains(key)) continue;
             JqValue v = obj.valueAt(i);
-            try {
-                if (anyHandlers.setterTakesJqValue()) {
-                    anyHandlers.setter().invoke(instance, key, v);
-                } else {
-                    anyHandlers.setter().invoke(instance, key, v.toJavaObject());
+            Object converted;
+            if (valClass == JqValue.class) {
+                converted = v;
+            } else if (valClass == Object.class) {
+                converted = v.toJavaObject();
+            } else {
+                try {
+                    converted = TypeConverter.convert(v, anyHandlers.setterValueKind(),
+                            valClass, anyHandlers.setterValueType(), mapper);
+                } catch (JqMapperException e) {
+                    throw e.prependPath(key);
                 }
+            }
+            try {
+                anyHandlers.setter().invoke(instance, key, converted);
             } catch (Throwable e) {
                 throw new JqMapperException("Failed to apply any-setter for key '" + key
                         + "' on " + type.getName(), e);
@@ -1300,7 +1316,7 @@ final class ClassMapping<T> implements Mapping<T> {
         }
         try {
             T instance = (T) builder.build().invoke(current);
-            applyAnySetter(instance, value);
+            applyAnySetter(instance, value, mapper);
             return instance;
         } catch (JqMapperException e) {
             throw e;
@@ -1393,7 +1409,7 @@ final class ClassMapping<T> implements Mapping<T> {
             }
             field.writeValue(instance, converted);
         }
-        applyAnySetter(instance, value);
+        applyAnySetter(instance, value, mapper);
         return instance;
     }
 

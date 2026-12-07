@@ -307,4 +307,31 @@ class Jackson3ParityTest {
         assertEquals(42L, back.stampedAt());
         assertEquals(dto.id(), back.id());
     }
+
+    record TypedAnyItem(String name, int count) {}
+
+    static class TypedAnySetterDto {
+        public String id;
+        public final Map<String, TypedAnyItem> extras = new LinkedHashMap<>();
+
+        public TypedAnySetterDto() {}
+
+        @JsonAnySetter
+        public void put(String key, TypedAnyItem value) { extras.put(key, value); }
+
+        @JsonAnyGetter
+        public Map<String, TypedAnyItem> extras() { return extras; }
+    }
+
+    @Test
+    void typedAnySetterMatchesJackson3() {
+        // Issue #266: typed @JsonAnySetter void put(String, Item) matches Jackson 3
+        String json = "{\"id\":\"root\",\"first\":{\"name\":\"a\",\"count\":1},\"empty\":null}";
+        TypedAnySetterDto viaJjq = mapper.fromJqValue(JqValues.parse(json), TypedAnySetterDto.class);
+        TypedAnySetterDto viaJackson3 = jackson3.readValue(json, TypedAnySetterDto.class);
+        assertEquals(viaJackson3.id, viaJjq.id);
+        assertEquals(viaJackson3.extras, viaJjq.extras);
+        assertEquals(JqValues.parse(jackson3.writeValueAsString(viaJackson3)),
+                JqValues.parse(mapper.toJson(viaJjq)));
+    }
 }

@@ -5415,4 +5415,77 @@ class JqMapperTest {
         assertEquals("x", ((SubWithTag) s).tag);
         assertEquals("x", mapper.toJqValue(s).getField("tag").stringValue());
     }
+
+    // ---- Typed @JqAnySetter (issue #266) ----
+
+    record AnyItem(String name, int count) {}
+
+    static class TypedItemAnyPojo {
+        public String id;
+        private final Map<String, AnyItem> items = new LinkedHashMap<>();
+
+        public TypedItemAnyPojo() {}
+
+        @JqAnySetter
+        public void put(String key, AnyItem value) { items.put(key, value); }
+
+        @JqAnyGetter
+        public Map<String, AnyItem> items() { return items; }
+    }
+
+    static class TypedListAnyPojo {
+        public String id;
+        private final Map<String, List<AnyItem>> groups = new LinkedHashMap<>();
+
+        public TypedListAnyPojo() {}
+
+        @JqAnySetter
+        public void put(String key, List<AnyItem> value) { groups.put(key, value); }
+
+        @JqAnyGetter
+        public Map<String, List<AnyItem>> groups() { return groups; }
+    }
+
+    static class TypedIntAnyPojo {
+        public String id;
+        private final Map<String, Integer> scores = new LinkedHashMap<>();
+
+        public TypedIntAnyPojo() {}
+
+        @JqAnySetter
+        public void put(String key, int value) { scores.put(key, value); }
+    }
+
+    @Test
+    void typedAnySetter_bindsRecordListPrimitiveAndAttributesErrors() {
+        TypedItemAnyPojo p = mapper.fromJqValue(
+                JqValues.parse("{\"id\":\"g1\",\"a\":{\"name\":\"x\",\"count\":1},\"b\":null}"),
+                TypedItemAnyPojo.class);
+        assertEquals("g1", p.id);
+        assertEquals(new AnyItem("x", 1), p.items.get("a"));
+        assertTrue(p.items.containsKey("b"));
+        assertNull(p.items.get("b"));
+        assertEquals("{\"id\":\"g1\",\"a\":{\"name\":\"x\",\"count\":1},\"b\":null}", mapper.toJson(p));
+
+        ShapeMismatchException bad = assertThrows(ShapeMismatchException.class,
+                () -> mapper.fromJqValue(JqValues.parse("{\"id\":\"g1\",\"bad\":\"oops\"}"),
+                        TypedItemAnyPojo.class));
+        assertEquals("$.bad", bad.path());
+
+        TypedListAnyPojo lp = mapper.fromJqValue(
+                JqValues.parse("{\"id\":\"g2\",\"k\":[{\"name\":\"a\",\"count\":2}]}"),
+                TypedListAnyPojo.class);
+        assertEquals(List.of(new AnyItem("a", 2)), lp.groups.get("k"));
+
+        ShapeMismatchException badElem = assertThrows(ShapeMismatchException.class,
+                () -> mapper.fromJqValue(JqValues.parse("{\"id\":\"g2\",\"k\":[{\"name\":\"a\",\"count\":{}}]}"),
+                        TypedListAnyPojo.class));
+        assertEquals("$.k[0].count", badElem.path());
+
+        TypedIntAnyPojo ip = mapper.fromJqValue(
+                JqValues.parse("{\"id\":\"g3\",\"s1\":10,\"s2\":null}"),
+                TypedIntAnyPojo.class);
+        assertEquals(10, ip.scores.get("s1"));
+        assertEquals(0, ip.scores.get("s2"));
+    }
 }

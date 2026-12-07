@@ -10,9 +10,10 @@ import java.lang.annotation.Target;
  * deserialization — the native equivalent of Jackson's {@code @JsonAnySetter}.
  *
  * <p>The method must take exactly two parameters, the first a {@code String}
- * key. The second is either a {@link io.hyperfoil.tools.jjq.value.JqValue}
- * (preferred: exact values, no conversion) or an {@code Object} (converted
- * via Java maps/lists/scalars):</p>
+ * key. The second may be {@link io.hyperfoil.tools.jjq.value.JqValue} (exact
+ * values, no conversion), {@code Object} (converted via Java maps/lists/scalars),
+ * or any mappable Java type (scalars, records, POJOs, collections, enums, etc.),
+ * converted through the active {@link JqMapper}:</p>
  * <pre>{@code
  * private final Map<String, JqValue> extras = new LinkedHashMap<>();
  *

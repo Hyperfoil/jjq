@@ -5789,6 +5789,131 @@ class JqMapperProcessorTest {
         assertEquals("fromField", creatorCls.getMethod("getExtra").invoke(cr));
     }
 
+    @Test
+    void generatedMapping_typedAnySetterCompilesBindsAndReportsPaths() throws Exception {
+        // Issue #266: typed @JqAnySetter / @JsonAnySetter void put(String, T)
+        String itemSrc = """
+                package test;
+
+                import io.hyperfoil.tools.jjq.mapper.JqMapped;
+
+                @JqMapped
+                public record AnyItem(String name, int count) {}
+                """;
+        String pojoItemAnySrc = """
+                package test;
+
+                import com.fasterxml.jackson.annotation.JsonAnyGetter;
+                import com.fasterxml.jackson.annotation.JsonAnySetter;
+                import io.hyperfoil.tools.jjq.mapper.JqMapped;
+                import java.util.LinkedHashMap;
+                import java.util.Map;
+
+                @JqMapped
+                public class TypedAnyPojo {
+                    public String id;
+                    private final Map<String, AnyItem> items = new LinkedHashMap<>();
+
+                    public TypedAnyPojo() {}
+
+                    @JsonAnySetter
+                    public void put(String key, AnyItem value) { items.put(key, value); }
+
+                    @JsonAnyGetter
+                    public Map<String, AnyItem> items() { return items; }
+                }
+                """;
+        String pojoListAnySrc = """
+                package test;
+
+                import io.hyperfoil.tools.jjq.mapper.JqAnyGetter;
+                import io.hyperfoil.tools.jjq.mapper.JqAnySetter;
+                import io.hyperfoil.tools.jjq.mapper.JqMapped;
+                import java.util.LinkedHashMap;
+                import java.util.List;
+                import java.util.Map;
+
+                @JqMapped
+                public class TypedListAnyPojo {
+                    public String id;
+                    private final Map<String, List<AnyItem>> groups = new LinkedHashMap<>();
+
+                    public TypedListAnyPojo() {}
+
+                    @JqAnySetter
+                    public void put(String key, List<AnyItem> value) { groups.put(key, value); }
+
+                    @JqAnyGetter
+                    public Map<String, List<AnyItem>> groups() { return groups; }
+                }
+                """;
+        String recIntAnySrc = """
+                package test;
+
+                import io.hyperfoil.tools.jjq.mapper.JqAnySetter;
+                import io.hyperfoil.tools.jjq.mapper.JqMapped;
+                import java.util.LinkedHashMap;
+                import java.util.Map;
+
+                @JqMapped
+                public record TypedIntAnyRec(String id) {
+                    public static final Map<String, Integer> captured = new LinkedHashMap<>();
+                    @JqAnySetter
+                    public void put(String key, int value) { captured.put(key, value); }
+                }
+                """;
+
+        URLClassLoader loader = compileSources(
+                new String[]{"test.AnyItem", "test.TypedAnyPojo", "test.TypedListAnyPojo", "test.TypedIntAnyRec"},
+                new String[]{itemSrc, pojoItemAnySrc, pojoListAnySrc, recIntAnySrc});
+
+        Class<?> itemCls = Class.forName("test.AnyItem", true, loader);
+        Class<?> pojoCls = Class.forName("test.TypedAnyPojo", true, loader);
+        Class<?> listPojoCls = Class.forName("test.TypedListAnyPojo", true, loader);
+        Class<?> recCls = Class.forName("test.TypedIntAnyRec", true, loader);
+        Object expectedItem = itemCls.getDeclaredConstructor(String.class, int.class).newInstance("x", 1);
+
+        JqMapper mapper = JqMapper.create();
+
+        // 1. Typed POJO any-setter with nested record + null + round-trip + mismatch path
+        Object p = mapper.fromJqValue(
+                JqValues.parse("{\"id\":\"g1\",\"a\":{\"name\":\"x\",\"count\":1},\"b\":null}"),
+                pojoCls);
+        assertEquals("g1", pojoCls.getField("id").get(p));
+        @SuppressWarnings("unchecked")
+        var items = (java.util.Map<String, Object>) pojoCls.getMethod("items").invoke(p);
+        assertEquals(expectedItem, items.get("a"));
+        assertTrue(items.containsKey("b"));
+        assertNull(items.get("b"));
+        assertEquals("{\"id\":\"g1\",\"a\":{\"name\":\"x\",\"count\":1},\"b\":null}", mapper.toJson(p));
+
+        var bad = assertThrows(io.hyperfoil.tools.jjq.mapper.ShapeMismatchException.class,
+                () -> mapper.fromJqValue(JqValues.parse("{\"id\":\"g1\",\"bad\":\"oops\"}"), pojoCls));
+        assertEquals("$.bad", bad.path());
+
+        // 2. Typed POJO any-setter with generic List<AnyItem>
+        Object lp = mapper.fromJqValue(
+                JqValues.parse("{\"id\":\"g2\",\"k\":[{\"name\":\"x\",\"count\":1}]}"),
+                listPojoCls);
+        @SuppressWarnings("unchecked")
+        var groups = (java.util.Map<String, java.util.List<Object>>) listPojoCls.getMethod("groups").invoke(lp);
+        assertEquals(java.util.List.of(expectedItem), groups.get("k"));
+
+        var badElem = assertThrows(io.hyperfoil.tools.jjq.mapper.ShapeMismatchException.class,
+                () -> mapper.fromJqValue(JqValues.parse("{\"id\":\"g2\",\"k\":[{\"name\":\"x\",\"count\":{}}]}"),
+                        listPojoCls));
+        assertEquals("$.k[0].count", badElem.path());
+
+        // 3. Typed record any-setter with primitive int
+        @SuppressWarnings("unchecked")
+        var captured = (java.util.Map<String, Integer>) recCls.getField("captured").get(null);
+        captured.clear();
+        Object r = mapper.fromJqValue(JqValues.parse("{\"id\":\"r1\",\"n\":7,\"z\":null}"), recCls);
+        assertEquals("r1", recCls.getMethod("id").invoke(r));
+        assertEquals(7, captured.get("n"));
+        assertEquals(0, captured.get("z"));
+    }
+
     private static java.util.Map<String, Long> linkedMap(Object... kv) {
         var m = new java.util.LinkedHashMap<String, Long>();
         for (int i = 0; i < kv.length; i += 2) {

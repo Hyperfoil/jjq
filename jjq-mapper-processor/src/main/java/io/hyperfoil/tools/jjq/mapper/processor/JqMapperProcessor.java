@@ -488,6 +488,7 @@ public class JqMapperProcessor extends AbstractProcessor {
 
             if (!ignored && pojoAnyInfo.hasGetter()
                     && ((getterName != null && getterName.equals(pojoAnyInfo.getterName()))
+                        || name.equals(pojoAnyInfo.getterName())
                         || name.equals(anyGetterPropertyName(pojoAnyInfo.getterName())))) {
                 ignored = true;
             }
@@ -2078,15 +2079,17 @@ public class JqMapperProcessor extends AbstractProcessor {
                        boolean toStringForm) {}
 
     /**
-     * Any-setter/any-getter methods discovered on a mapped type (issue #87).
-     * Null names mean absent. {@code setterTakesJqValue} selects the value
-     * conversion (raw {@code JqValue} vs {@code toJavaObject()}).
+     * Any-setter/any-getter methods discovered on a mapped type (issues #87, #266).
+     * Null names mean absent. {@code setterValueType} holds the second parameter's
+     * unannotated Java type name ({@code JqValue}, {@code Object}, or any typed value).
      */
-    record AnyInfo(String setterName, boolean setterTakesJqValue, String getterName) {
-        static final AnyInfo NONE = new AnyInfo(null, false, null);
+    record AnyInfo(String setterName, String setterValueType, String getterName) {
+        static final AnyInfo NONE = new AnyInfo(null, null, null);
 
         boolean hasSetter() { return setterName != null; }
         boolean hasGetter() { return getterName != null; }
+        boolean setterTakesJqValue() { return "io.hyperfoil.tools.jjq.value.JqValue".equals(setterValueType); }
+        boolean setterTakesObject() { return "java.lang.Object".equals(setterValueType); }
     }
 
     /**
@@ -2137,13 +2140,13 @@ public class JqMapperProcessor extends AbstractProcessor {
             }
         }
         if (acc.setterName == null && acc.getterName == null) return AnyInfo.NONE;
-        return new AnyInfo(acc.setterName, acc.setterTakesJqValue, acc.getterName);
+        return new AnyInfo(acc.setterName, acc.setterValueType, acc.getterName);
     }
 
     /** Mutable accumulator for any-method discovery across the hierarchy walk. */
     private static final class AnyAcc {
         String setterName;
-        boolean setterTakesJqValue;
+        String setterValueType;
         String getterName;
         final java.util.List<javax.lang.model.element.ExecutableElement> disabledSetters =
                 new java.util.ArrayList<>();
@@ -2172,15 +2175,12 @@ public class JqMapperProcessor extends AbstractProcessor {
                     if (!method.getModifiers().contains(Modifier.STATIC)
                             && params.size() == 2
                             && unannotatedTypeName(params.get(0).asType()).equals("java.lang.String")
-                            && (unannotatedTypeName(params.get(1).asType()).equals("io.hyperfoil.tools.jjq.value.JqValue")
-                                || unannotatedTypeName(params.get(1).asType()).equals("java.lang.Object"))
                             && method.getReturnType().toString().equals("void")) {
                         acc.setterName = method.getSimpleName().toString();
-                        acc.setterTakesJqValue = unannotatedTypeName(params.get(1).asType())
-                                .equals("io.hyperfoil.tools.jjq.value.JqValue");
+                        acc.setterValueType = unannotatedTypeName(params.get(1).asType());
                     } else {
                         processingEnv.getMessager().printMessage(Diagnostic.Kind.ERROR,
-                                "Any-setter must be a non-static void (String, JqValue|Object) method",
+                                "Any-setter must be a non-static void (String, T) method",
                                 enclosed);
                         return false;
                     }
