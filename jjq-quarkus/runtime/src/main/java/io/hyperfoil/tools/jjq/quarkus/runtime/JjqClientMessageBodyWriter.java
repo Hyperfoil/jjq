@@ -1,6 +1,5 @@
 package io.hyperfoil.tools.jjq.quarkus.runtime;
 
-import io.hyperfoil.tools.jjq.jakarta.JqMappedMessageBodyWriter;
 import io.hyperfoil.tools.jjq.mapper.JqMapper;
 import io.hyperfoil.tools.jjq.value.BytOutput;
 import io.hyperfoil.tools.jjq.value.JqValues;
@@ -16,8 +15,6 @@ import java.io.IOException;
 import java.io.OutputStream;
 import java.lang.annotation.Annotation;
 import java.lang.reflect.Type;
-import java.util.Collection;
-import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
@@ -36,31 +33,9 @@ public class JjqClientMessageBodyWriter implements MessageBodyWriter<Object> {
     private final ClassValue<Boolean> directWriteable = new ClassValue<>() {
         @Override
         protected Boolean computeValue(Class<?> type) {
-            return JqMappedMessageBodyWriter.handlesType(type, type)
-                    || isErasedJsonContainer(type);
+            return JjqRestReplacement.handlesWriteType(type, type, restReplacement, true);
         }
     };
-
-    /**
-     * Quarkus REST Client's {@code RestClientRequestContext.writeEntity} passes
-     * {@code entityObject.getClass()} as both {@code type} and
-     * {@code genericType} unless the caller explicitly wraps in
-     * {@code GenericEntity}, erasing element types for {@code List<T>},
-     * {@code Set<T>}, and {@code Map<String, T>} request parameters.
-     * Accepting erased {@link Collection}/{@link Map} instances here (while
-     * excluding JAX-RS {@link MultivaluedMap} and JSON-P {@code jakarta.json.*}
-     * types) prevents client requests from falling back to
-     * {@code StringMessageBodyHandler.toString()}.
-     */
-    private static boolean isErasedJsonContainer(Class<?> type) {
-        if (!Collection.class.isAssignableFrom(type) && !Map.class.isAssignableFrom(type)) {
-            return false;
-        }
-        if (MultivaluedMap.class.isAssignableFrom(type)) {
-            return false;
-        }
-        return !type.getName().startsWith("jakarta.json.");
-    }
 
     private final ClassValue<ConcurrentHashMap<Type, Boolean>> genericWriteable = new ClassValue<>() {
         @Override
@@ -70,18 +45,35 @@ public class JjqClientMessageBodyWriter implements MessageBodyWriter<Object> {
     };
 
     private final JqMapper mapper;
+    private final boolean restReplacement;
 
     private record LastWriteable(Class<?> type, Type genericType, boolean result) {}
     private volatile LastWriteable lastWriteable;
 
     /**
-     * Creates the client writer bound to the application's shared mapper.
+     * Creates the client writer bound to the application's shared mapper and config.
      *
      * @param mapper the CDI-managed {@link JqMapper}
+     * @param config the extension build-time configuration
      */
     @Inject
+    public JjqClientMessageBodyWriter(JqMapper mapper, JjqBuildTimeConfig config) {
+        this(mapper, config.restReplacement());
+    }
+
+    /**
+     * Creates the client writer bound to the given mapper in default
+     * {@code @JqMapped}-only mode.
+     *
+     * @param mapper the {@link JqMapper}
+     */
     public JjqClientMessageBodyWriter(JqMapper mapper) {
+        this(mapper, false);
+    }
+
+    JjqClientMessageBodyWriter(JqMapper mapper, boolean restReplacement) {
         this.mapper = mapper;
+        this.restReplacement = restReplacement;
     }
 
     @Override
@@ -100,7 +92,7 @@ public class JjqClientMessageBodyWriter implements MessageBodyWriter<Object> {
         if (cached != null) {
             handles = cached;
         } else {
-            handles = JqMappedMessageBodyWriter.handlesType(type, genericType);
+            handles = JjqRestReplacement.handlesWriteType(type, genericType, restReplacement, true);
             byGeneric.putIfAbsent(genericType, handles);
         }
         lastWriteable = new LastWriteable(type, genericType, handles);
@@ -117,7 +109,7 @@ public class JjqClientMessageBodyWriter implements MessageBodyWriter<Object> {
         }
         BytOutput out = JqValues.acquireByteBuffer();
         try {
-            JqMappedMessageBodyWriter.serializeBody(mapper, value, type, out);
+            JjqRestReplacement.serializeBody(mapper, value, type, out, restReplacement);
         } catch (Throwable t) {
             JqValues.discardByteBuffer(out);
             throw t;

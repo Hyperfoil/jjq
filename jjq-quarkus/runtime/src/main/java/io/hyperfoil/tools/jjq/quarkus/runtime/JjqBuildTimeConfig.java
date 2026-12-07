@@ -40,4 +40,21 @@ public interface JjqBuildTimeConfig {
      */
     @WithDefault("true")
     boolean directReaders();
+
+    /**
+     * Act as a drop-in JSON REST replacement (server and client) for plain
+     * and Jackson-annotated models without requiring {@code @JqMapped}
+     * (issue #266).
+     *
+     * <p>Disabled by default so {@code jjq-quarkus} stays strictly scoped to
+     * {@code @JqMapped} / {@code @JqType} / {@code @JqKeys} types and
+     * {@code JqValue}. When enabled, REST readers and writers claim JSON
+     * model types (excluding standard JAX-RS/JDK carriers, Vert.x JSON
+     * types, JSON-P types, and {@code HttpProblem}), build-time discovery
+     * generates direct readers for eligible server request and client
+     * response models without {@code @JqMapped}, and discovered REST models
+     * are registered for reflection.</p>
+     */
+    @WithDefault("false")
+    boolean restReplacement();
 }

@@ -42,15 +42,15 @@ import java.util.concurrent.ConcurrentHashMap;
 public class JjqServerMessageBodyReader implements ServerMessageBodyReader<Object> {
 
     /** Zero-alloc dispatch-mode cache for non-parameterized types. */
-    private static final ClassValue<Integer> DIRECT_MODE = new ClassValue<>() {
+    private final ClassValue<Integer> directMode = new ClassValue<>() {
         @Override
         protected Integer computeValue(Class<?> type) {
-            return JqMappedMessageBodyReader.dispatchMode(type, type);
+            return JjqRestReplacement.dispatchMode(type, type, restReplacement);
         }
     };
 
     /** Zero-alloc-on-hit dispatch-mode cache for parameterized / array types. */
-    private static final ClassValue<ConcurrentHashMap<Type, Integer>> GENERIC_MODE = new ClassValue<>() {
+    private final ClassValue<ConcurrentHashMap<Type, Integer>> genericMode = new ClassValue<>() {
         @Override
         protected ConcurrentHashMap<Type, Integer> computeValue(Class<?> type) {
             return new ConcurrentHashMap<>(4);
@@ -58,36 +58,53 @@ public class JjqServerMessageBodyReader implements ServerMessageBodyReader<Objec
     };
 
     private final JqMapper mapper;
+    private final boolean restReplacement;
 
     /** 1-slot identity fast path avoiding ParameterizedTypeImpl.hashCode + CHM.get per request. */
     private record LastMode(Class<?> type, Type genericType, int mode) {}
     private volatile LastMode lastMode;
 
     /**
-     * Creates the reader bound to the application's shared mapper.
+     * Creates the reader bound to the application's shared mapper and config.
      *
      * @param mapper the CDI-managed {@link JqMapper}
+     * @param config the extension build-time configuration
      */
     @Inject
+    public JjqServerMessageBodyReader(JqMapper mapper, JjqBuildTimeConfig config) {
+        this(mapper, config.restReplacement());
+    }
+
+    /**
+     * Creates the reader bound to the given mapper in default
+     * {@code @JqMapped}-only mode.
+     *
+     * @param mapper the {@link JqMapper}
+     */
     public JjqServerMessageBodyReader(JqMapper mapper) {
+        this(mapper, false);
+    }
+
+    JjqServerMessageBodyReader(JqMapper mapper, boolean restReplacement) {
         this.mapper = mapper;
+        this.restReplacement = restReplacement;
     }
 
     private int cachedMode(Class<?> type, Type genericType) {
         if (genericType == null || genericType == type) {
-            return DIRECT_MODE.get(type);
+            return directMode.get(type);
         }
         LastMode hit = lastMode;
         if (hit != null && hit.type() == type && hit.genericType() == genericType) {
             return hit.mode();
         }
-        ConcurrentHashMap<Type, Integer> byGeneric = GENERIC_MODE.get(type);
+        ConcurrentHashMap<Type, Integer> byGeneric = genericMode.get(type);
         Integer cached = byGeneric.get(genericType);
         int mode;
         if (cached != null) {
             mode = cached;
         } else {
-            mode = JqMappedMessageBodyReader.dispatchMode(type, genericType);
+            mode = JjqRestReplacement.dispatchMode(type, genericType, restReplacement);
             byGeneric.putIfAbsent(genericType, mode);
         }
         lastMode = new LastMode(type, genericType, mode);
@@ -111,8 +128,9 @@ public class JjqServerMessageBodyReader implements ServerMessageBodyReader<Objec
             MediaType mediaType, ServerRequestContext context)
             throws WebApplicationException, IOException {
         byte[] bytes = JjqVertxBuffers.readBodyBytes(context);
+        Type effectiveType = genericType != null ? genericType : type;
         return JqMappedMessageBodyReader.decodeBytes(
-                mapper, type, genericType, cachedMode(type, genericType), bytes);
+                mapper, type, effectiveType, cachedMode(type, genericType), bytes);
     }
 
     @Override
@@ -121,7 +139,8 @@ public class JjqServerMessageBodyReader implements ServerMessageBodyReader<Objec
             MultivaluedMap<String, String> httpHeaders, InputStream entityStream)
             throws IOException, WebApplicationException {
         byte[] bytes = JqMappedMessageBodyReader.readAllBytes(entityStream);
+        Type effectiveType = genericType != null ? genericType : type;
         return JqMappedMessageBodyReader.decodeBytes(
-                mapper, type, genericType, cachedMode(type, genericType), bytes);
+                mapper, type, effectiveType, cachedMode(type, genericType), bytes);
     }
 }

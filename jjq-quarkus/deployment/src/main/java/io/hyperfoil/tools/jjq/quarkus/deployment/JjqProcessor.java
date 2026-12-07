@@ -202,6 +202,8 @@ public class JjqProcessor {
     private static final DotName JQ_TYPE = DotName.createSimple("io.hyperfoil.tools.jjq.mapper.JqType");
     private static final DotName JQ_NAME = DotName.createSimple("io.hyperfoil.tools.jjq.mapper.JqName");
     private static final DotName JQ_KEYS = DotName.createSimple("io.hyperfoil.tools.jjq.mapper.JqKeys");
+    private static final DotName JSON_TYPE_INFO =
+            DotName.createSimple("com.fasterxml.jackson.annotation.JsonTypeInfo");
     private static final DotName SINGLETON = DotName.createSimple(Singleton.class.getName());
 
     private static final String JSON = "application/json";
@@ -454,12 +456,24 @@ public class JjqProcessor {
     }
 
     @BuildStep
-    void discoverPolyFamilies(CombinedIndexBuildItem combinedIndex,
+    void discoverPolyFamilies(JjqBuildTimeConfig config,
+            CombinedIndexBuildItem combinedIndex,
             BuildProducer<JjqPolyFamilyBuildItem> families) {
         IndexView index = combinedIndex.getIndex();
+        Set<String> seen = new LinkedHashSet<>();
         for (DotName name : List.of(JQ_TYPE, JQ_KEYS)) {
             for (String className : annotatedClassNames(index, name)) {
-                families.produce(new JjqPolyFamilyBuildItem(className));
+                if (seen.add(className)) {
+                    families.produce(new JjqPolyFamilyBuildItem(className));
+                }
+            }
+        }
+        if (config.restReplacement()) {
+            Set<String> restModels = RestModelDiscovery.discover(index).allModelTypes();
+            for (String className : annotatedClassNames(index, JSON_TYPE_INFO)) {
+                if (restModels.contains(className) && seen.add(className)) {
+                    families.produce(new JjqPolyFamilyBuildItem(className));
+                }
             }
         }
     }
@@ -2231,9 +2245,13 @@ public class JjqProcessor {
     }
 
     @BuildStep
-    void registerForReflection(List<JjqMappedTypeBuildItem> mappedTypes,
+    void registerForReflection(JjqBuildTimeConfig config,
+            CombinedIndexBuildItem combinedIndex,
+            List<JjqMappedTypeBuildItem> mappedTypes,
             BuildProducer<ReflectiveClassBuildItem> reflective) {
+        Set<String> registered = new LinkedHashSet<>();
         for (JjqMappedTypeBuildItem type : mappedTypes) {
+            registered.add(type.getClassName());
             reflective.produce(ReflectiveClassBuildItem.builder(type.getClassName())
                     .methods().constructors()
                     .reason("jjq: @JqMapped record components accessed by generated mappings")
@@ -2244,6 +2262,18 @@ public class JjqProcessor {
                     .weak(true).constructors()
                     .reason("jjq: generated mapping fallback loading (JqMapper.loadGenerated)")
                     .build());
+        }
+        if (config.restReplacement()) {
+            RestModelDiscovery.Result discovered =
+                    RestModelDiscovery.discover(combinedIndex.getIndex());
+            for (String modelClass : discovered.allModelTypes()) {
+                if (registered.add(modelClass)) {
+                    reflective.produce(ReflectiveClassBuildItem.builder(modelClass)
+                            .methods().constructors().fields()
+                            .reason("jjq: REST model discovered under quarkus.jjq.rest-replacement")
+                            .build());
+                }
+            }
         }
     }
 
@@ -2341,6 +2371,7 @@ public class JjqProcessor {
         java.util.Map<String, Class<?>> reusedMappingListReaders = new java.util.LinkedHashMap<>();
         java.util.Map<String, Class<?>> reusedMappingArrayReaders = new java.util.LinkedHashMap<>();
         List<String> directReaderClassNames = generateDirectReaders(config.directReaders(),
+                config.restReplacement(),
                 combinedIndex.getIndex(), mappedTypes, bridges, config.failOnUnknownProperties(),
                 new GeneratedBeanGizmo2Adaptor(generatedBeans), directReaders,
                 directListReaders, directArrayReaders,
@@ -2377,6 +2408,23 @@ public class JjqProcessor {
             java.util.Set<String> reusedMappingDirectReadersOut,
             java.util.Map<String, Class<?>> reusedMappingListReadersOut,
             java.util.Map<String, Class<?>> reusedMappingArrayReadersOut) {
+        return generateDirectReaders(directReadersEnabled, false, index, mappedTypes, bridges,
+                failOnUnknown, output, produced, listReadersOut, arrayReadersOut,
+                compileTimeDirectReaderMappings, reusedMappingDirectReadersOut,
+                reusedMappingListReadersOut, reusedMappingArrayReadersOut);
+    }
+
+    static List<String> generateDirectReaders(boolean directReadersEnabled,
+            boolean restReplacement, IndexView index,
+            List<JjqMappedTypeBuildItem> mappedTypes, List<AnnotationBridge> bridges,
+            boolean failOnUnknown, ClassOutput output,
+            BuildProducer<JjqDirectReaderBuildItem> produced,
+            java.util.Map<Class<?>, String> listReadersOut,
+            java.util.Map<Class<?>, String> arrayReadersOut,
+            java.util.Map<String, String> compileTimeDirectReaderMappings,
+            java.util.Set<String> reusedMappingDirectReadersOut,
+            java.util.Map<String, Class<?>> reusedMappingListReadersOut,
+            java.util.Map<String, Class<?>> reusedMappingArrayReadersOut) {
         List<String> readers = new ArrayList<>();
         if (!directReadersEnabled) return readers;
         Set<String> mapped = new LinkedHashSet<>();
@@ -2386,6 +2434,12 @@ public class JjqProcessor {
         // Element readers serve direct, list and array requests alike (a
         // list/array reader drives its element reader per element).
         Set<String> requests = new LinkedHashSet<>(requestBodyClassNames(index, mapped));
+        if (restReplacement) {
+            RestModelDiscovery.Result discovered = RestModelDiscovery.discover(index);
+            requests.addAll(discovered.readBodyTypes());
+            listRequests.addAll(discovered.readListElementTypes());
+            arrayRequests.addAll(discovered.readArrayElementTypes());
+        }
         requests.addAll(listRequests);
         requests.addAll(arrayRequests);
         if (requests.isEmpty()) return readers;
@@ -2867,7 +2921,8 @@ public class JjqProcessor {
      * mapped-type and poly-family lists orders it after discovery.
      */
     @BuildStep
-    void reportJsonEndpoints(Capabilities capabilities,
+    void reportJsonEndpoints(JjqBuildTimeConfig config,
+            Capabilities capabilities,
             CombinedIndexBuildItem combinedIndex,
             List<JjqMappedTypeBuildItem> mappedTypes,
             List<JjqPolyFamilyBuildItem> polyFamilies,
@@ -2876,7 +2931,7 @@ public class JjqProcessor {
             return;
         }
         List<EndpointReport.Entry> entries =
-                EndpointReport.endpointReportEntries(combinedIndex.getIndex());
+                EndpointReport.endpointReportEntries(combinedIndex.getIndex(), config.restReplacement());
         report.produce(new JjqEndpointReportBuildItem(entries));
         long served = entries.stream().filter(e -> e.verdict() == EndpointReport.Verdict.SERVED).count();
         long declined = entries.stream().filter(e -> e.verdict() == EndpointReport.Verdict.DECLINED).count();

@@ -51,15 +51,15 @@ import java.util.concurrent.ConcurrentHashMap;
 public class JjqServerMessageBodyWriter implements ServerMessageBodyWriter<Object> {
 
     /** Fast zero-alloc writeability cache for non-parameterized types. */
-    private static final ClassValue<Boolean> DIRECT_WRITEABLE = new ClassValue<>() {
+    private final ClassValue<Boolean> directWriteable = new ClassValue<>() {
         @Override
         protected Boolean computeValue(Class<?> type) {
-            return JqMappedMessageBodyWriter.handlesType(type, type);
+            return JjqRestReplacement.handlesWriteType(type, type, restReplacement, false);
         }
     };
 
     /** Zero-alloc-on-hit writeability cache for parameterized / array generic types. */
-    private static final ClassValue<ConcurrentHashMap<Type, Boolean>> GENERIC_WRITEABLE = new ClassValue<>() {
+    private final ClassValue<ConcurrentHashMap<Type, Boolean>> genericWriteable = new ClassValue<>() {
         @Override
         protected ConcurrentHashMap<Type, Boolean> computeValue(Class<?> type) {
             return new ConcurrentHashMap<>(4);
@@ -67,38 +67,53 @@ public class JjqServerMessageBodyWriter implements ServerMessageBodyWriter<Objec
     };
 
     private final JqMapper mapper;
+    private final boolean restReplacement;
 
     /** 1-slot identity fast path avoiding ParameterizedTypeImpl.hashCode + CHM.get per request. */
     private record LastWriteable(Class<?> type, Type genericType, boolean result) {}
     private volatile LastWriteable lastWriteable;
 
     /**
-     * Creates the writer bound to the application's shared mapper.
+     * Creates the writer bound to the application's shared mapper and config.
      *
      * @param mapper the CDI-managed {@link JqMapper}
+     * @param config the extension build-time configuration
      */
     @Inject
-    public JjqServerMessageBodyWriter(JqMapper mapper) {
-        this.mapper = mapper;
+    public JjqServerMessageBodyWriter(JqMapper mapper, JjqBuildTimeConfig config) {
+        this(mapper, config.restReplacement());
     }
 
-    @Override
-    public boolean isWriteable(Class<?> type, Type genericType,
-            ResteasyReactiveResourceInfo resourceInfo, MediaType mediaType) {
+    /**
+     * Creates the writer bound to the given mapper in default
+     * {@code @JqMapped}-only mode.
+     *
+     * @param mapper the {@link JqMapper}
+     */
+    public JjqServerMessageBodyWriter(JqMapper mapper) {
+        this(mapper, false);
+    }
+
+    JjqServerMessageBodyWriter(JqMapper mapper, boolean restReplacement) {
+        this.mapper = mapper;
+        this.restReplacement = restReplacement;
+    }
+
+    private boolean cachedWriteable(Class<?> type, Type genericType) {
         if (genericType == null || genericType == type) {
-            return DIRECT_WRITEABLE.get(type);
+            return directWriteable.get(type);
         }
         LastWriteable hit = lastWriteable;
         if (hit != null && hit.type() == type && hit.genericType() == genericType) {
             return hit.result();
         }
-        ConcurrentHashMap<Type, Boolean> byGeneric = GENERIC_WRITEABLE.get(type);
+        ConcurrentHashMap<Type, Boolean> byGeneric = genericWriteable.get(type);
         Boolean cached = byGeneric.get(genericType);
         boolean handles;
         if (cached != null) {
             handles = cached;
         } else {
-            handles = JqMappedMessageBodyWriter.handlesType(type, genericType);
+            handles = JjqRestReplacement.handlesWriteType(type, genericType, restReplacement, false);
             byGeneric.putIfAbsent(genericType, handles);
         }
         lastWriteable = new LastWriteable(type, genericType, handles);
@@ -107,8 +122,14 @@ public class JjqServerMessageBodyWriter implements ServerMessageBodyWriter<Objec
 
     @Override
     public boolean isWriteable(Class<?> type, Type genericType,
+            ResteasyReactiveResourceInfo resourceInfo, MediaType mediaType) {
+        return cachedWriteable(type, genericType);
+    }
+
+    @Override
+    public boolean isWriteable(Class<?> type, Type genericType,
             Annotation[] annotations, MediaType mediaType) {
-        return JqMappedMessageBodyWriter.handlesType(type, genericType);
+        return cachedWriteable(type, genericType);
     }
 
     @Override
@@ -120,7 +141,7 @@ public class JjqServerMessageBodyWriter implements ServerMessageBodyWriter<Objec
         }
         BytOutput out = JqValues.acquireByteBuffer();
         try {
-            JqMappedMessageBodyWriter.serializeBody(mapper, value, value.getClass(), out);
+            JjqRestReplacement.serializeBody(mapper, value, value.getClass(), out, restReplacement);
         } catch (Throwable t) {
             JqValues.discardByteBuffer(out);
             throw t;
@@ -140,7 +161,7 @@ public class JjqServerMessageBodyWriter implements ServerMessageBodyWriter<Objec
         }
         BytOutput out = JqValues.acquireByteBuffer();
         try {
-            JqMappedMessageBodyWriter.serializeBody(mapper, value, type, out);
+            JjqRestReplacement.serializeBody(mapper, value, type, out, restReplacement);
         } catch (Throwable t) {
             JqValues.discardByteBuffer(out);
             throw t;

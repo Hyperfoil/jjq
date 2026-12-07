@@ -39,7 +39,7 @@ public class JjqClientMessageBodyReader implements MessageBodyReader<Object> {
     private final ClassValue<Integer> directMode = new ClassValue<>() {
         @Override
         protected Integer computeValue(Class<?> type) {
-            return JqMappedMessageBodyReader.dispatchMode(type, type);
+            return JjqRestReplacement.dispatchMode(type, type, restReplacement);
         }
     };
 
@@ -51,18 +51,35 @@ public class JjqClientMessageBodyReader implements MessageBodyReader<Object> {
     };
 
     private final JqMapper mapper;
+    private final boolean restReplacement;
 
     private record LastMode(Class<?> type, Type genericType, int mode) {}
     private volatile LastMode lastMode;
 
     /**
-     * Creates the client reader bound to the application's shared mapper.
+     * Creates the client reader bound to the application's shared mapper and config.
      *
      * @param mapper the CDI-managed {@link JqMapper}
+     * @param config the extension build-time configuration
      */
     @Inject
+    public JjqClientMessageBodyReader(JqMapper mapper, JjqBuildTimeConfig config) {
+        this(mapper, config.restReplacement());
+    }
+
+    /**
+     * Creates the client reader bound to the given mapper in default
+     * {@code @JqMapped}-only mode.
+     *
+     * @param mapper the {@link JqMapper}
+     */
     public JjqClientMessageBodyReader(JqMapper mapper) {
+        this(mapper, false);
+    }
+
+    JjqClientMessageBodyReader(JqMapper mapper, boolean restReplacement) {
         this.mapper = mapper;
+        this.restReplacement = restReplacement;
     }
 
     private int cachedMode(Class<?> type, Type genericType) {
@@ -79,7 +96,7 @@ public class JjqClientMessageBodyReader implements MessageBodyReader<Object> {
         if (cached != null) {
             mode = cached;
         } else {
-            mode = JqMappedMessageBodyReader.dispatchMode(type, genericType);
+            mode = JjqRestReplacement.dispatchMode(type, genericType, restReplacement);
             byGeneric.putIfAbsent(genericType, mode);
         }
         lastMode = new LastMode(type, genericType, mode);
@@ -99,12 +116,13 @@ public class JjqClientMessageBodyReader implements MessageBodyReader<Object> {
             throws IOException, WebApplicationException {
         byte[] bytes = JqMappedMessageBodyReader.readAllBytes(entityStream);
         int mode = cachedMode(type, genericType);
+        Type effectiveType = genericType != null ? genericType : type;
         try {
             if (mode == JqMappedMessageBodyReader.MODE_DIRECT) {
                 return mapper.fromJsonStrict(bytes, type);
             }
             if (mode == JqMappedMessageBodyReader.MODE_COLLECTION) {
-                return mapper.fromJsonStrict(bytes, genericType);
+                return mapper.fromJsonStrict(bytes, effectiveType);
             }
             if (bytes.length == 0) {
                 return null;
@@ -113,7 +131,7 @@ public class JjqClientMessageBodyReader implements MessageBodyReader<Object> {
             if (value instanceof JqNull) {
                 return null;
             }
-            return mapper.fromJqValue(value, genericType);
+            return mapper.fromJqValue(value, effectiveType);
         } catch (IllegalArgumentException e) {
             throw new ProcessingException("Invalid JSON response body", e);
         } catch (JqMapperException e) {

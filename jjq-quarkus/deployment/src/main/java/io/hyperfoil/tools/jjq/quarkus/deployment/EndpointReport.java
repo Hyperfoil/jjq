@@ -115,6 +115,16 @@ final class EndpointReport {
      * @return entries sorted by path, method, and direction (never null)
      */
     static List<Entry> endpointReportEntries(IndexView index) {
+        return endpointReportEntries(index, false);
+    }
+
+    /**
+     * Classify every JSON-producing/consuming resource method in the index.
+     * When {@code restReplacement} is enabled, non-excluded REST models,
+     * collections, maps, arrays, and scalars are reported as served under
+     * {@code rest-replacement}.
+     */
+    static List<Entry> endpointReportEntries(IndexView index, boolean restReplacement) {
         var entries = new ArrayList<Entry>();
         for (DotName httpMethod : HTTP_METHODS) {
             for (AnnotationInstance ann : index.getAnnotations(httpMethod)) {
@@ -123,8 +133,8 @@ final class EndpointReport {
                 ClassInfo resource = method.declaringClass();
                 String path = joinPath(pathOf(resource), pathOf(method));
                 String verb = httpMethod.withoutPackagePrefix();
-                classifyRequest(index, entries, verb, path, method);
-                classifyResponse(index, entries, verb, path, method);
+                classifyRequest(index, entries, verb, path, method, restReplacement);
+                classifyResponse(index, entries, verb, path, method, restReplacement);
             }
         }
         entries.sort(Comparator.comparing(Entry::path)
@@ -149,7 +159,7 @@ final class EndpointReport {
     }
 
     private static void classifyRequest(IndexView index, List<Entry> entries,
-            String verb, String path, MethodInfo method) {
+            String verb, String path, MethodInfo method, boolean restReplacement) {
         List<Type> entity = new ArrayList<>();
         for (MethodParameterInfo param : method.parameters()) {
             if (!isBoundParameter(param)) entity.add(param.type());
@@ -165,11 +175,11 @@ final class EndpointReport {
                     Verdict.SKIPPED, "non-json-media"));
             return;
         }
-        entries.add(classify(index, verb, path, Direction.IN, entity.get(0), false));
+        entries.add(classify(index, verb, path, Direction.IN, entity.get(0), false, restReplacement));
     }
 
     private static void classifyResponse(IndexView index, List<Entry> entries,
-            String verb, String path, MethodInfo method) {
+            String verb, String path, MethodInfo method, boolean restReplacement) {
         Type returns = method.returnType();
         if (returns.kind() == Type.Kind.VOID || returns.kind() == Type.Kind.PRIMITIVE) {
             return;
@@ -179,7 +189,7 @@ final class EndpointReport {
                     Verdict.SKIPPED, "non-json-media"));
             return;
         }
-        entries.add(classify(index, verb, path, Direction.OUT, returns, true));
+        entries.add(classify(index, verb, path, Direction.OUT, returns, true, restReplacement));
     }
 
     private static boolean isBoundParameter(MethodParameterInfo param) {
@@ -200,9 +210,9 @@ final class EndpointReport {
     }
 
     private static Entry classify(IndexView index, String verb, String path,
-            Direction direction, Type type, boolean unwrapAsync) {
+            Direction direction, Type type, boolean unwrapAsync, boolean restReplacement) {
         String display = type.toString();
-        if (isNonJsonType(type)) {
+        if (isNonJsonType(type, restReplacement)) {
             return new Entry(verb, path, direction, display, Verdict.SKIPPED, "non-json-type");
         }
         if (isJqValue(type)) {
@@ -213,10 +223,13 @@ final class EndpointReport {
             if (args.size() != 1) {
                 return new Entry(verb, path, direction, display, Verdict.DECLINED, "nested-generics");
             }
-            return classify(index, verb, path, direction, args.get(0), true);
+            return classify(index, verb, path, direction, args.get(0), true, restReplacement);
         }
         if (isResponseWrapper(type)) {
             return new Entry(verb, path, direction, display, Verdict.UNKNOWN, "response-wrapped");
+        }
+        if (restReplacement) {
+            return new Entry(verb, path, direction, display, Verdict.SERVED, "rest-replacement");
         }
         if (isScalar(type)) {
             return new Entry(verb, path, direction, display, Verdict.DECLINED, "scalar-type");
@@ -238,9 +251,22 @@ final class EndpointReport {
         return new Entry(verb, path, direction, display, Verdict.DECLINED, collectionReason);
     }
 
-    private static boolean isNonJsonType(Type type) {
+    private static boolean isNonJsonType(Type type, boolean restReplacement) {
         if (type.kind() == Type.Kind.CLASS) {
-            return NON_JSON_TYPES.contains(type.asClassType().name().toString());
+            String name = type.asClassType().name().toString();
+            if (NON_JSON_TYPES.contains(name)) {
+                return true;
+            }
+            if (restReplacement) {
+                return name.startsWith("io.vertx.core.json.")
+                        || name.startsWith("io.vertx.core.buffer.")
+                        || name.startsWith("io.netty.buffer.")
+                        || name.startsWith("jakarta.json.")
+                        || name.equals("java.io.Reader")
+                        || name.equals("java.nio.file.Path")
+                        || name.equals("io.quarkiverse.httpproblem.HttpProblem");
+            }
+            return false;
         }
         if (type.kind() == Type.Kind.ARRAY) {
             Type component = type.asArrayType().component();
