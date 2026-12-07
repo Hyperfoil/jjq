@@ -771,4 +771,44 @@ class DirectReaderGenerationTest {
             }
         }
     }
+
+    static int rejectingCalls;
+
+    @JqMapped
+    public record Rejecting(int x) {
+        public Rejecting {
+            rejectingCalls++;
+            throw new IllegalStateException("rejected");
+        }
+    }
+
+    @Test
+    void constructorFailureWrapsInJqMapperExceptionWithoutRetrying() throws Throwable {
+        // Issue #260: Quarkus build-time DirectReader must wrap constructor
+        // failures in JqMapperException (never leaking raw IllegalStateException
+        // and never triggering fallback retry).
+        @SuppressWarnings("unchecked")
+        DirectReader<Rejecting> reader = (DirectReader<Rejecting>) loadReader(Rejecting.class);
+        JqMapper withReader = JqMapper.builder().registerDirectReader(reader).build();
+        byte[] doc = bytes("{\"x\":1}");
+
+        rejectingCalls = 0;
+        JqMapperException directEx = assertThrows(JqMapperException.class,
+                () -> reader.read(doc, withReader));
+        assertEquals(IllegalStateException.class, directEx.getCause().getClass());
+        assertEquals("rejected", directEx.getCause().getMessage());
+        assertEquals(1, rejectingCalls);
+
+        rejectingCalls = 0;
+        JqMapperException strictEx = assertThrows(JqMapperException.class,
+                () -> withReader.fromJsonStrict(doc, Rejecting.class));
+        assertEquals(IllegalStateException.class, strictEx.getCause().getClass());
+        assertEquals(1, rejectingCalls);
+
+        rejectingCalls = 0;
+        JqMapperException lenientEx = assertThrows(JqMapperException.class,
+                () -> withReader.fromJson(doc, Rejecting.class));
+        assertEquals(IllegalStateException.class, lenientEx.getCause().getClass());
+        assertEquals(1, rejectingCalls);
+    }
 }

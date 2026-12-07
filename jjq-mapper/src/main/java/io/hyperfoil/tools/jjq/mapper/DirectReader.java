@@ -74,6 +74,31 @@ public interface DirectReader<T> {
     }
 
     /**
+     * Wrap a user constructor failure in {@link JqMapperException} without
+     * falling back to retry the constructor (issue #260).
+     *
+     * @param type  the target class being constructed
+     * @param cause the exception thrown by the constructor
+     * @return a {@link JqMapperException} wrapping {@code cause}
+     */
+    static JqMapperException constructFailed(Class<?> type, Throwable cause) {
+        return new JqMapperException("Failed to construct " + type.getName(), cause);
+    }
+
+    /**
+     * Wrap a user setter failure in {@link JqMapperException} without
+     * falling back to retry construction (issue #260).
+     *
+     * @param fieldName the Java field name being written
+     * @param type      the target class being populated
+     * @param cause     the exception thrown by the setter
+     * @return a {@link JqMapperException} wrapping {@code cause}
+     */
+    static JqMapperException writeFailed(String fieldName, Class<?> type, Throwable cause) {
+        return new JqMapperException("Failed to write field '" + fieldName + "' on " + type.getName(), cause);
+    }
+
+    /**
      * Bridge for generated list readers: decode one element, converting
      * any element failure (fallback signal, required-field error,
      * constructor failure) into a whole-list

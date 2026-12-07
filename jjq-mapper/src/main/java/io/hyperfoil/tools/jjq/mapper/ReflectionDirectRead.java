@@ -94,10 +94,13 @@ final class ReflectionDirectRead {
     private final MethodHandle spreader;
     /** POJO no-arg constructor (null on the record path). */
     private final MethodHandle noArgConstructor;
+    /** Non-null when {@code spreader} invokes a {@code @JqCreator}/{@code @JsonCreator}. */
+    private final String creatorLabel;
 
     private ReflectionDirectRead(Class<?> type, Slot[] slots, byte[][] keys, int[] hashes,
                                  int[] tableSlots, int[] requiredSlots,
-                                 MethodHandle spreader, MethodHandle noArgConstructor) {
+                                 MethodHandle spreader, MethodHandle noArgConstructor,
+                                 String creatorLabel) {
         this.type = type;
         this.slots = slots;
         this.keys = keys;
@@ -106,6 +109,7 @@ final class ReflectionDirectRead {
         this.requiredSlots = requiredSlots;
         this.spreader = spreader;
         this.noArgConstructor = noArgConstructor;
+        this.creatorLabel = creatorLabel;
     }
 
     /**
@@ -123,7 +127,7 @@ final class ReflectionDirectRead {
      */
     static ReflectionDirectRead create(Class<?> type, FieldMapping[] deser, boolean pojo,
                                        MethodHandle spreader, MethodHandle noArg,
-                                       Set<String> required) {
+                                       Set<String> required, String creatorLabel) {
         List<Slot> slotList = new ArrayList<>(deser.length);
         for (FieldMapping field : deser) {
             if (pojo) {
@@ -174,7 +178,7 @@ final class ReflectionDirectRead {
         }
         int[] tableSlots = n > KEY_TABLE_ABOVE_KEYS ? JqValues.buildKeySlots(keys, hashes) : null;
         return new ReflectionDirectRead(type, slots, keys, hashes, tableSlots, requiredSlots,
-                spreader, noArg);
+                spreader, noArg, creatorLabel);
     }
 
     /**
@@ -308,15 +312,26 @@ final class ReflectionDirectRead {
         if (spreader != null) {
             try {
                 return spreader.invoke(args);
+            } catch (Error err) {
+                throw err;
+            } catch (JqMapperException e) {
+                if (creatorLabel != null) throw e;
+                throw DirectReader.constructFailed(type, e);
             } catch (Throwable t) {
-                throw FALLBACK; // the tree re-runs and wraps identically
+                if (creatorLabel != null) {
+                    throw new JqMapperException("Failed to invoke " + creatorLabel
+                            + " for " + type.getName(), t);
+                }
+                throw DirectReader.constructFailed(type, t);
             }
         }
         Object instance;
         try {
             instance = noArgConstructor.invoke();
+        } catch (Error err) {
+            throw err;
         } catch (Throwable t) {
-            throw FALLBACK;
+            throw DirectReader.constructFailed(type, t);
         }
         for (int i = 0; i < n; i++) {
             if ((seen & (1L << i)) != 0L) {

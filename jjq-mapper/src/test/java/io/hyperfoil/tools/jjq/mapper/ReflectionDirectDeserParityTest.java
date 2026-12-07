@@ -22,6 +22,7 @@ import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -634,5 +635,108 @@ class ReflectionDirectDeserParityTest {
         assertThrows(DirectReadFallbackException.class,
                 () -> personCm.readDirect(
                         "{\"name\":\"a\",\"address\":{\"city\":\"Oslo\" \"zip\":\"0150\"}}".getBytes(), mapper));
+    }
+
+    // ---- Issue #260: constructor / setter failures must wrap without retrying ----
+
+    static int rejectingCalls;
+
+    public record Rejecting(int x) {
+        public Rejecting {
+            rejectingCalls++;
+            throw new IllegalStateException("rejected");
+        }
+    }
+
+    public record RejectingIae(int x) {
+        public RejectingIae {
+            rejectingCalls++;
+            throw new IllegalArgumentException("bad x");
+        }
+    }
+
+    public record RejectingCreator(int x) {
+        @JqCreator
+        public static RejectingCreator create(@JqName("x") int x) {
+            rejectingCalls++;
+            throw new IllegalStateException("creator rejected");
+        }
+    }
+
+    public static class RejectingCtorPojo {
+        public int x;
+
+        public RejectingCtorPojo() {
+            rejectingCalls++;
+            throw new IllegalStateException("ctor rejected");
+        }
+    }
+
+    public static class RejectingSetterPojo {
+        private int x;
+
+        public RejectingSetterPojo() {
+            rejectingCalls++;
+        }
+
+        public int getX() { return x; }
+
+        public void setX(int x) {
+            throw new IllegalStateException("setter rejected");
+        }
+    }
+
+    @Test
+    void constructorAndSetterFailuresWrapWithoutRetrying() {
+        byte[] json = "{\"x\":1}".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+
+        // Exact issue #260 repro: reflection DirectReader wraps once (calls == 1)
+        rejectingCalls = 0;
+        JqMapperException strictEx = assertThrows(JqMapperException.class,
+                () -> mapper.fromJsonStrict(json, Rejecting.class));
+        assertInstanceOf(IllegalStateException.class, strictEx.getCause());
+        assertEquals("rejected", strictEx.getCause().getMessage());
+        assertEquals(1, rejectingCalls);
+
+        // Lenient fromJson must also not retry
+        rejectingCalls = 0;
+        JqMapperException lenientEx = assertThrows(JqMapperException.class,
+                () -> mapper.fromJson(json, Rejecting.class));
+        assertInstanceOf(IllegalStateException.class, lenientEx.getCause());
+        assertEquals(1, rejectingCalls);
+
+        // IllegalArgumentException from a compact constructor must NOT trigger fromJson fallback retry
+        rejectingCalls = 0;
+        JqMapperException iaeStrict = assertThrows(JqMapperException.class,
+                () -> mapper.fromJsonStrict(json, RejectingIae.class));
+        assertInstanceOf(IllegalArgumentException.class, iaeStrict.getCause());
+        assertEquals(1, rejectingCalls);
+
+        rejectingCalls = 0;
+        JqMapperException iaeLenient = assertThrows(JqMapperException.class,
+                () -> mapper.fromJson(json, RejectingIae.class));
+        assertInstanceOf(IllegalArgumentException.class, iaeLenient.getCause());
+        assertEquals(1, rejectingCalls);
+
+        // Property @JqCreator failure wraps once without retrying
+        rejectingCalls = 0;
+        JqMapperException creatorEx = assertThrows(JqMapperException.class,
+                () -> mapper.fromJsonStrict(json, RejectingCreator.class));
+        assertInstanceOf(IllegalStateException.class, creatorEx.getCause());
+        assertEquals(1, rejectingCalls);
+
+        // POJO no-arg constructor failure wraps once without retrying
+        rejectingCalls = 0;
+        JqMapperException pojoCtorEx = assertThrows(JqMapperException.class,
+                () -> mapper.fromJsonStrict(json, RejectingCtorPojo.class));
+        assertInstanceOf(IllegalStateException.class, pojoCtorEx.getCause());
+        assertEquals(1, rejectingCalls);
+
+        // POJO setter failure wraps once without retrying
+        rejectingCalls = 0;
+        JqMapperException pojoSetterEx = assertThrows(JqMapperException.class,
+                () -> mapper.fromJsonStrict(json, RejectingSetterPojo.class));
+        assertInstanceOf(IllegalStateException.class, pojoSetterEx.getCause());
+        assertEquals(1, rejectingCalls);
     }
 }

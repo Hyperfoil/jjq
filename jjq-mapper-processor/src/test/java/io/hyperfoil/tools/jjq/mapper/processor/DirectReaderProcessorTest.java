@@ -537,4 +537,205 @@ class DirectReaderProcessorTest {
             assertEquals(oracle.getMessage(), actual.getMessage(), "parity for: " + bad);
         }
     }
+
+    @Test
+    void generatedDirectReaderAndMappingWrapConstructorAndSetterFailuresWithoutRetrying() throws Exception {
+        // Issue #260: @JqMapped direct readers and tree mappings must wrap
+        // constructor/creator/setter failures in JqMapperException with calls == 1.
+        String recSrc = """
+                package test;
+
+                import io.hyperfoil.tools.jjq.mapper.JqMapped;
+
+                @JqMapped
+                public record RejectingRec(int x) {
+                    public static int calls;
+                    public RejectingRec {
+                        calls++;
+                        throw new IllegalStateException("rejected");
+                    }
+                }
+                """;
+        String iaeRecSrc = """
+                package test;
+
+                import io.hyperfoil.tools.jjq.mapper.JqMapped;
+
+                @JqMapped
+                public record RejectingIaeRec(int x) {
+                    public static int calls;
+                    public RejectingIaeRec {
+                        calls++;
+                        throw new IllegalArgumentException("bad x");
+                    }
+                }
+                """;
+        String creatorRecSrc = """
+                package test;
+
+                import io.hyperfoil.tools.jjq.mapper.JqCreator;
+                import io.hyperfoil.tools.jjq.mapper.JqMapped;
+                import io.hyperfoil.tools.jjq.mapper.JqName;
+
+                @JqMapped
+                public record RejectingCreatorRec(String name, int age) {
+                    public static int calls;
+                    @JqCreator
+                    public static RejectingCreatorRec create(@JqName("name") String name, @JqName("age") int age) {
+                        calls++;
+                        throw new IllegalStateException("creator rejected");
+                    }
+                }
+                """;
+        String pojoCtorSrc = """
+                package test;
+
+                import io.hyperfoil.tools.jjq.mapper.JqMapped;
+
+                @JqMapped
+                public class RejectingCtorPojo {
+                    public static int calls;
+                    public int x;
+
+                    public RejectingCtorPojo() {
+                        calls++;
+                        throw new IllegalStateException("ctor rejected");
+                    }
+                }
+                """;
+        String pojoSetterSrc = """
+                package test;
+
+                import io.hyperfoil.tools.jjq.mapper.JqMapped;
+
+                @JqMapped
+                public class RejectingSetterPojo {
+                    public static int ctorCalls;
+                    public static int setterCalls;
+                    private int x;
+
+                    public RejectingSetterPojo() { ctorCalls++; }
+                    public int getX() { return x; }
+                    public void setX(int x) {
+                        setterCalls++;
+                        throw new IllegalStateException("setter rejected");
+                    }
+                }
+                """;
+
+        URLClassLoader loader = compile(
+                new String[]{"test.RejectingRec", "test.RejectingIaeRec", "test.RejectingCreatorRec",
+                        "test.RejectingCtorPojo", "test.RejectingSetterPojo"},
+                new String[]{recSrc, iaeRecSrc, creatorRecSrc, pojoCtorSrc, pojoSetterSrc});
+        Class<?> recCls = Class.forName("test.RejectingRec", true, loader);
+        Class<?> iaeRecCls = Class.forName("test.RejectingIaeRec", true, loader);
+        Class<?> creatorCls = Class.forName("test.RejectingCreatorRec", true, loader);
+        Class<?> pojoCtorCls = Class.forName("test.RejectingCtorPojo", true, loader);
+        Class<?> pojoSetterCls = Class.forName("test.RejectingSetterPojo", true, loader);
+
+        GeneratedMapping<?> recMap = loadMapping(loader, "test.RejectingRec");
+        GeneratedMapping<?> iaeMap = loadMapping(loader, "test.RejectingIaeRec");
+        GeneratedMapping<?> creatorMap = loadMapping(loader, "test.RejectingCreatorRec");
+        GeneratedMapping<?> pojoCtorMap = loadMapping(loader, "test.RejectingCtorPojo");
+        GeneratedMapping<?> pojoSetterMap = loadMapping(loader, "test.RejectingSetterPojo");
+        assertNotNull(recMap.directReader());
+        assertNotNull(pojoCtorMap.directReader());
+        assertNotNull(pojoSetterMap.directReader());
+
+        JqMapper mapper = JqMapper.builder()
+                .register(recMap)
+                .register(iaeMap)
+                .register(creatorMap)
+                .register(pojoCtorMap)
+                .register(pojoSetterMap)
+                .build();
+
+        byte[] json = utf8("{\"x\":1}");
+        byte[] extraJson = utf8("{\"x\":1,\"extra\":2}");
+
+        // 1. Record rejecting with IllegalStateException across all routes
+        recCls.getField("calls").setInt(null, 0);
+        JqMapperException e1 = assertThrows(JqMapperException.class,
+                () -> mapper.fromJsonStrict(json, recCls));
+        assertInstanceOf(IllegalStateException.class, e1.getCause());
+        assertEquals(1, recCls.getField("calls").getInt(null));
+
+        recCls.getField("calls").setInt(null, 0);
+        JqMapperException e2 = assertThrows(JqMapperException.class,
+                () -> mapper.fromJson(json, recCls));
+        assertInstanceOf(IllegalStateException.class, e2.getCause());
+        assertEquals(1, recCls.getField("calls").getInt(null));
+
+        // Positional fast path in fromJqValue
+        recCls.getField("calls").setInt(null, 0);
+        JqMapperException e3 = assertThrows(JqMapperException.class,
+                () -> mapper.fromJqValue(JqValues.parse(json), recCls));
+        assertInstanceOf(IllegalStateException.class, e3.getCause());
+        assertEquals(1, recCls.getField("calls").getInt(null));
+
+        // Slow path in fromJqValue
+        recCls.getField("calls").setInt(null, 0);
+        JqMapperException e4 = assertThrows(JqMapperException.class,
+                () -> mapper.fromJqValue(JqValues.parse(extraJson), recCls));
+        assertInstanceOf(IllegalStateException.class, e4.getCause());
+        assertEquals(1, recCls.getField("calls").getInt(null));
+
+        // 2. Record rejecting with IllegalArgumentException (must not retry in fromJson)
+        iaeRecCls.getField("calls").setInt(null, 0);
+        JqMapperException iaeEx = assertThrows(JqMapperException.class,
+                () -> mapper.fromJson(json, iaeRecCls));
+        assertInstanceOf(IllegalArgumentException.class, iaeEx.getCause());
+        assertEquals(1, iaeRecCls.getField("calls").getInt(null));
+
+        // 3. @JqCreator record positional fast path must not fall through and retry
+        creatorCls.getField("calls").setInt(null, 0);
+        JqMapperException c1 = assertThrows(JqMapperException.class,
+                () -> mapper.fromJqValue(JqValues.parse("{\"name\":\"a\",\"age\":1}"), creatorCls));
+        assertInstanceOf(IllegalStateException.class, c1.getCause());
+        assertEquals(1, creatorCls.getField("calls").getInt(null));
+
+        creatorCls.getField("calls").setInt(null, 0);
+        JqMapperException c2 = assertThrows(JqMapperException.class,
+                () -> mapper.fromJqValue(JqValues.parse("{\"age\":1,\"name\":\"a\"}"), creatorCls));
+        assertInstanceOf(IllegalStateException.class, c2.getCause());
+        assertEquals(1, creatorCls.getField("calls").getInt(null));
+
+        // 4. POJO rejecting in no-arg constructor across DirectReader and fromJqValue
+        pojoCtorCls.getField("calls").setInt(null, 0);
+        JqMapperException pc1 = assertThrows(JqMapperException.class,
+                () -> mapper.fromJsonStrict(json, pojoCtorCls));
+        assertInstanceOf(IllegalStateException.class, pc1.getCause());
+        assertEquals(1, pojoCtorCls.getField("calls").getInt(null));
+
+        pojoCtorCls.getField("calls").setInt(null, 0);
+        JqMapperException pc2 = assertThrows(JqMapperException.class,
+                () -> mapper.fromJqValue(JqValues.parse(json), pojoCtorCls));
+        assertInstanceOf(IllegalStateException.class, pc2.getCause());
+        assertEquals(1, pojoCtorCls.getField("calls").getInt(null));
+
+        // 5. POJO rejecting in setter across DirectReader and fromJqValue (positional + slow)
+        pojoSetterCls.getField("ctorCalls").setInt(null, 0);
+        pojoSetterCls.getField("setterCalls").setInt(null, 0);
+        JqMapperException ps1 = assertThrows(JqMapperException.class,
+                () -> mapper.fromJsonStrict(json, pojoSetterCls));
+        assertInstanceOf(IllegalStateException.class, ps1.getCause());
+        assertEquals(1, pojoSetterCls.getField("ctorCalls").getInt(null));
+        assertEquals(1, pojoSetterCls.getField("setterCalls").getInt(null));
+
+        pojoSetterCls.getField("ctorCalls").setInt(null, 0);
+        pojoSetterCls.getField("setterCalls").setInt(null, 0);
+        JqMapperException ps2 = assertThrows(JqMapperException.class,
+                () -> mapper.fromJqValue(JqValues.parse(json), pojoSetterCls));
+        assertInstanceOf(IllegalStateException.class, ps2.getCause());
+        assertEquals(1, pojoSetterCls.getField("ctorCalls").getInt(null));
+        assertEquals(1, pojoSetterCls.getField("setterCalls").getInt(null));
+
+        pojoSetterCls.getField("ctorCalls").setInt(null, 0);
+        pojoSetterCls.getField("setterCalls").setInt(null, 0);
+        JqMapperException ps3 = assertThrows(JqMapperException.class,
+                () -> mapper.fromJqValue(JqValues.parse(extraJson), pojoSetterCls));
+        assertInstanceOf(IllegalStateException.class, ps3.getCause());
+        assertEquals(1, pojoSetterCls.getField("ctorCalls").getInt(null));
+        assertEquals(1, pojoSetterCls.getField("setterCalls").getInt(null));
+    }
 }

@@ -359,4 +359,62 @@ class DirectReaderPojoTest {
         assertEquals(treeAbsent.getCount(), absent.getCount());
         assertEquals(treeAbsent.getBonus(), absent.getBonus());
     }
+
+    static int pojoCtorCalls;
+    static int pojoSetterCalls;
+
+    @JqMapped
+    static class RejectingCtorPojo {
+        public int x;
+
+        public RejectingCtorPojo() {
+            pojoCtorCalls++;
+            throw new IllegalStateException("ctor rejected");
+        }
+    }
+
+    @JqMapped
+    static class RejectingSetterPojo {
+        private int x;
+
+        public RejectingSetterPojo() { pojoCtorCalls++; }
+
+        public int getX() { return x; }
+
+        public void setX(int x) {
+            pojoSetterCalls++;
+            throw new IllegalStateException("setter rejected");
+        }
+    }
+
+    @Test
+    void pojoConstructorAndSetterFailuresWrapWithoutRetrying() throws Throwable {
+        // Issue #260: Quarkus build-time POJO DirectReader wraps constructor
+        // and setter failures in JqMapperException without retrying.
+        DirectReader<Object> ctorReader = reader(RejectingCtorPojo.class);
+        DirectReader<Object> setterReader = reader(RejectingSetterPojo.class);
+        JqMapper withReaders = JqMapper.builder()
+                .registerDirectReader(ctorReader)
+                .registerDirectReader(setterReader)
+                .build();
+        byte[] doc = "{\"x\":1}".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+
+        pojoCtorCalls = 0;
+        io.hyperfoil.tools.jjq.mapper.JqMapperException ctorEx =
+                org.junit.jupiter.api.Assertions.assertThrows(
+                        io.hyperfoil.tools.jjq.mapper.JqMapperException.class,
+                        () -> withReaders.fromJsonStrict(doc, RejectingCtorPojo.class));
+        assertEquals(IllegalStateException.class, ctorEx.getCause().getClass());
+        assertEquals(1, pojoCtorCalls);
+
+        pojoCtorCalls = 0;
+        pojoSetterCalls = 0;
+        io.hyperfoil.tools.jjq.mapper.JqMapperException setterEx =
+                org.junit.jupiter.api.Assertions.assertThrows(
+                        io.hyperfoil.tools.jjq.mapper.JqMapperException.class,
+                        () -> withReaders.fromJsonStrict(doc, RejectingSetterPojo.class));
+        assertEquals(IllegalStateException.class, setterEx.getCause().getClass());
+        assertEquals(1, pojoCtorCalls);
+        assertEquals(1, pojoSetterCalls);
+    }
 }

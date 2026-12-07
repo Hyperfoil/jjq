@@ -178,6 +178,11 @@ public class JjqProcessor {
     private static final MethodDesc M_DR_SHORT_ARRAY = MethodDesc.of(DirectReader.class, "readShortArray", short[].class, JqValues.JqCursor.class);
     private static final MethodDesc M_DR_BYTE_ARRAY = MethodDesc.of(DirectReader.class, "readByteArray", byte[].class, JqValues.JqCursor.class);
     private static final MethodDesc M_DR_CHAR_ARRAY = MethodDesc.of(DirectReader.class, "readCharArray", char[].class, JqValues.JqCursor.class);
+    /** Shared DirectReader constructor/setter error wrappers (#260). */
+    private static final MethodDesc M_DR_CONSTRUCT_FAILED = MethodDesc.of(
+            DirectReader.class, "constructFailed", JqMapperException.class, Class.class, Throwable.class);
+    private static final MethodDesc M_DR_WRITE_FAILED = MethodDesc.of(
+            DirectReader.class, "writeFailed", JqMapperException.class, String.class, Class.class, Throwable.class);
 
     private static final DotName JQ_MAPPED = DotName.createSimple(JqMapped.class.getName());
     private static final DotName JQ_TYPE = DotName.createSimple("io.hyperfoil.tools.jjq.mapper.JqType");
@@ -1371,7 +1376,13 @@ public class JjqProcessor {
                             // the write emission grew the non-grouped read()
                             // past a compile-quality threshold and cost
                             // more on every shape.
-                            LocalVar obj = bc.localVar("pojo", bc.new_(ConstructorDesc.of(type)));
+                            LocalVar obj = bc.localVar("pojo", Const.ofNull(type));
+                            bc.try_(tc -> {
+                                tc.body(b -> b.set(obj, b.new_(ConstructorDesc.of(type))));
+                                tc.catch_(Exception.class, "e", (b2, ex) -> b2.throw_(
+                                        b2.invokeStatic(M_DR_CONSTRUCT_FAILED,
+                                                List.of(Const.of(type), b2.cast(ex, Throwable.class)))));
+                            });
                             for (int i = 0; i < fields.size(); i++) {
                                 final int fi = i;
                                 final BindingSchema.PojoWrite write = pojoWrites[i];
@@ -1379,8 +1390,15 @@ public class JjqProcessor {
                                 bc.if_(bc.ne(bc.and(seenBits, Const.of(present)), Const.of(0L)),
                                         t -> {
                                             if (write.setter() != null) {
-                                                t.invokeVirtual(MethodDesc.of(write.setter()),
-                                                        obj, values.get(fi));
+                                                t.try_(tc -> {
+                                                    tc.body(b -> b.invokeVirtual(MethodDesc.of(write.setter()),
+                                                            obj, values.get(fi)));
+                                                    tc.catch_(Exception.class, "e", (b2, ex) -> b2.throw_(
+                                                            b2.invokeStatic(M_DR_WRITE_FAILED,
+                                                                    List.of(Const.of(fields.get(fi).javaName()),
+                                                                            Const.of(type),
+                                                                            b2.cast(ex, Throwable.class)))));
+                                                });
                                             } else {
                                                 t.set(obj.field(FieldDesc.of(write.field())),
                                                         values.get(fi));
@@ -1395,8 +1413,13 @@ public class JjqProcessor {
                             for (BindingSchema.Field field : byCtor) {
                                 args.add(values.get(fields.indexOf(field)));
                             }
-                            bc.return_(bc.new_(
-                                    ConstructorDesc.of(type, ctorTypes), args));
+                            bc.try_(tc -> {
+                                tc.body(b -> b.return_(b.new_(
+                                        ConstructorDesc.of(type, ctorTypes), args)));
+                                tc.catch_(Exception.class, "e", (b2, ex) -> b2.throw_(
+                                        b2.invokeStatic(M_DR_CONSTRUCT_FAILED,
+                                                List.of(Const.of(type), b2.cast(ex, Throwable.class)))));
+                            });
                         }
                     };
             cc.method("read", mc -> {

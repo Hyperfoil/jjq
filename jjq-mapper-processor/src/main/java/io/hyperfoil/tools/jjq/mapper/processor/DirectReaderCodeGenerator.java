@@ -378,14 +378,26 @@ final class DirectReaderCodeGenerator {
         }
 
         if (pojo) {
-            sb.append("            ").append(targetSourceName).append(" _obj = new ")
-              .append(targetSourceName).append("();\n");
+            sb.append("            ").append(targetSourceName).append(" _obj;\n");
+            sb.append("            try {\n");
+            sb.append("                _obj = new ").append(targetSourceName).append("();\n");
+            sb.append("            } catch (Exception _e) {\n");
+            sb.append("                throw io.hyperfoil.tools.jjq.mapper.DirectReader.constructFailed(")
+              .append(targetSourceName).append(".class, _e);\n");
+            sb.append("            }\n");
             for (int i = 0; i < bindable.size(); i++) {
                 FieldSpec f = bindable.get(i);
-                sb.append("            if ((_seen & ").append(1L << i).append("L) != 0L) ");
                 if (f.setterName() != null) {
-                    sb.append("_obj.").append(f.setterName()).append("(_v").append(i).append(");\n");
+                    sb.append("            if ((_seen & ").append(1L << i).append("L) != 0L) {\n");
+                    sb.append("                try {\n");
+                    sb.append("                    _obj.").append(f.setterName()).append("(_v").append(i).append(");\n");
+                    sb.append("                } catch (Exception _e) {\n");
+                    sb.append("                    throw io.hyperfoil.tools.jjq.mapper.DirectReader.writeFailed(\"")
+                      .append(escapeJava(f.javaName())).append("\", ").append(targetSourceName).append(".class, _e);\n");
+                    sb.append("                }\n");
+                    sb.append("            }\n");
                 } else {
+                    sb.append("            if ((_seen & ").append(1L << i).append("L) != 0L) ");
                     sb.append("_obj.").append(f.javaName()).append(" = _v").append(i).append(";\n");
                 }
             }
@@ -397,7 +409,8 @@ final class DirectReaderCodeGenerator {
             for (int i = 0; i < bindable.size(); i++) {
                 compToBind[bindable.get(i).recordComponentIndex()] = i;
             }
-            sb.append("            return new ").append(targetSourceName).append("(");
+            sb.append("            try {\n");
+            sb.append("                return new ").append(targetSourceName).append("(");
             for (int ci = 0; ci < allRecordComponents.size(); ci++) {
                 if (ci > 0) sb.append(", ");
                 if (compToBind[ci] >= 0) {
@@ -407,6 +420,10 @@ final class DirectReaderCodeGenerator {
                 }
             }
             sb.append(");\n");
+            sb.append("            } catch (Exception _e) {\n");
+            sb.append("                throw io.hyperfoil.tools.jjq.mapper.DirectReader.constructFailed(")
+              .append(targetSourceName).append(".class, _e);\n");
+            sb.append("            }\n");
         }
         sb.append("        }\n");
 

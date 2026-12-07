@@ -416,29 +416,46 @@ final class MappingCodeGenerator {
                   .append(comp.name().toUpperCase());
             }
             sb.append(") {\n");
+            for (int i = 0; i < components.size(); i++) {
+                var comp = components.get(i);
+                if (comp.ignored() || comp.skipDeserialize()) continue;
+                sb.append("            ").append(comp.typeName()).append(" _p").append(i)
+                  .append(" = ").append(isPrimitiveType(comp.typeName()) ? defaultLiteral(comp.typeName()) : "null")
+                  .append(";\n");
+            }
+            sb.append("            boolean _posOk = true;\n");
             sb.append("            try {\n");
-            sb.append("                return ").append(constructPrefix).append("\n");
             int slot = 0;
             for (int i = 0; i < components.size(); i++) {
                 var comp = components.get(i);
-                sb.append("                    ");
+                if (comp.ignored() || comp.skipDeserialize()) continue;
+                sb.append("                _p").append(i).append(" = ");
+                generateExtraction(sb, comp, "_o.valueAt(" + (slot++) + ")", typeRefs);
+                sb.append(";\n");
+            }
+            sb.append("            } catch (io.hyperfoil.tools.jjq.mapper.JqMapperException _e) {\n");
+            sb.append("                _posOk = false; // Fall through for precise failure paths\n");
+            sb.append("            }\n");
+            sb.append("            if (_posOk) {\n");
+            sb.append("                try {\n");
+            sb.append("                    return ").append(constructPrefix).append("\n");
+            for (int i = 0; i < components.size(); i++) {
+                var comp = components.get(i);
+                sb.append("                        ");
                 if (comp.ignored() || comp.skipDeserialize()) {
                     sb.append(defaultLiteral(comp.typeName()));
                 } else {
-                    generateExtraction(sb, comp, "_o.valueAt(" + (slot++) + ")", typeRefs);
+                    sb.append("_p").append(i);
                 }
                 if (i < components.size() - 1) sb.append(",");
                 sb.append("\n");
             }
-            sb.append("                );\n");
+            sb.append("                    );\n");
             if (creator != null) {
-                // Creator validation also fails here (not just conversion):
-                // fall through so the slow path reports the wrapped error.
-                sb.append("            } catch (RuntimeException _e) {\n");
+                emitCreatorCatch(sb, "                ", recordSimpleName, creator.label());
             } else {
-                sb.append("            } catch (io.hyperfoil.tools.jjq.mapper.JqMapperException _e) {\n");
+                emitConstructCatch(sb, "                ", recordSimpleName);
             }
-            sb.append("                // Fall through for precise failure paths\n");
             sb.append("            }\n");
             sb.append("        }\n");
         }
@@ -471,22 +488,13 @@ final class MappingCodeGenerator {
             sb.append("        }\n");
         }
 
-        if (anyInfo.hasSetter() && creator == null) {
-            sb.append("        ").append(recordSimpleName).append(" instance = ")
-              .append(constructPrefix).append("\n");
-        } else if (anyInfo.hasSetter()) {
-            // Creator validation failures wrap (runtime parity) before
-            // unknown-key forwarding runs against the built instance.
+        if (anyInfo.hasSetter()) {
             sb.append("        ").append(recordSimpleName).append(" instance;\n");
             sb.append("        try {\n");
             sb.append("            instance = ").append(constructPrefix).append("\n");
-        } else if (creator != null) {
-            // Creator validation failures wrap (runtime parity); the
-            // positional path above already fell through on the same error.
+        } else {
             sb.append("        try {\n");
             sb.append("            return ").append(constructPrefix).append("\n");
-        } else {
-            sb.append("        return ").append(constructPrefix).append("\n");
         }
 
         for (int i = 0; i < components.size(); i++) {
@@ -506,14 +514,18 @@ final class MappingCodeGenerator {
         if (anyInfo.hasSetter()) {
             sb.append("        );\n");
             if (creator != null) {
-                emitCreatorCatch(sb, recordSimpleName, creator.label());
+                emitCreatorCatch(sb, "        ", recordSimpleName, creator.label());
+            } else {
+                emitConstructCatch(sb, "        ", recordSimpleName);
             }
             generateAnySetterForward(sb, "instance", anyInfo);
             sb.append("        return instance;\n");
         } else {
             sb.append("        );\n");
             if (creator != null) {
-                emitCreatorCatch(sb, recordSimpleName, creator.label());
+                emitCreatorCatch(sb, "        ", recordSimpleName, creator.label());
+            } else {
+                emitConstructCatch(sb, "        ", recordSimpleName);
             }
         }
         sb.append("    }\n\n");
@@ -603,10 +615,11 @@ final class MappingCodeGenerator {
             sb.append("            throw _e.prependPath(\"").append(escapeJava(comp.jsonName())).append("\");\n");
             sb.append("        }\n");
         }
-        sb.append("        return new ").append(recordSimpleName).append("(\n");
+        sb.append("        try {\n");
+        sb.append("            return new ").append(recordSimpleName).append("(\n");
         for (int i = 0; i < components.size(); i++) {
             var comp = components.get(i);
-            sb.append("            ");
+            sb.append("                ");
             if (comp.ignored() || comp.skipDeserialize()) {
                 sb.append(defaultLiteral(comp.typeName()));
             } else if (isFallibleExtraction(comp)) {
@@ -618,7 +631,8 @@ final class MappingCodeGenerator {
             if (i < components.size() - 1) sb.append(",");
             sb.append("\n");
         }
-        sb.append("        );\n");
+        sb.append("            );\n");
+        emitConstructCatch(sb, "        ", recordSimpleName);
     }
 
     /**
@@ -627,12 +641,24 @@ final class MappingCodeGenerator {
      * creator kind (runtime parity).
      */
     private static void emitCreatorCatch(StringBuilder sb, String simpleName, String label) {
-        sb.append("        } catch (io.hyperfoil.tools.jjq.mapper.JqMapperException _e) {\n");
-        sb.append("            throw _e;\n");
-        sb.append("        } catch (RuntimeException _e) {\n");
-        sb.append("            throw new io.hyperfoil.tools.jjq.mapper.JqMapperException(\"Failed to invoke ")
+        emitCreatorCatch(sb, "        ", simpleName, label);
+    }
+
+    private static void emitCreatorCatch(StringBuilder sb, String indent, String simpleName, String label) {
+        sb.append(indent).append("} catch (io.hyperfoil.tools.jjq.mapper.JqMapperException _e) {\n");
+        sb.append(indent).append("    throw _e;\n");
+        sb.append(indent).append("} catch (Exception _e) {\n");
+        sb.append(indent).append("    throw new io.hyperfoil.tools.jjq.mapper.JqMapperException(\"Failed to invoke ")
           .append(label).append(" for ").append(simpleName).append("\", _e);\n");
-        sb.append("        }\n");
+        sb.append(indent).append("}\n");
+    }
+
+    /** Close a constructor try block, wrapping any exception in JqMapperException (issue #260). */
+    private static void emitConstructCatch(StringBuilder sb, String indent, String simpleName) {
+        sb.append(indent).append("} catch (Exception _e) {\n");
+        sb.append(indent).append("    throw io.hyperfoil.tools.jjq.mapper.DirectReader.constructFailed(")
+          .append(simpleName).append(".class, _e);\n");
+        sb.append(indent).append("}\n");
     }
 
     /**
@@ -2445,8 +2471,6 @@ final class MappingCodeGenerator {
             // only the builder is constructed here.
             sb.append("        ").append(builder.builderSourceName()).append(" _b = ")
               .append(builder.factory()).append(";\n");
-        } else {
-            sb.append("        ").append(classSimpleName).append(" instance = new ").append(classSimpleName).append("();\n");
         }
 
         if (!pojoPositional.isEmpty() && creator == null && builder == null) {
@@ -2463,16 +2487,32 @@ final class MappingCodeGenerator {
                   .append(prop.name().toUpperCase());
             }
             sb.append(") {\n");
+            for (int j = 0; j < pojoPositional.size(); j++) {
+                var prop = pojoPositional.get(j);
+                sb.append("            ").append(prop.typeName()).append(" _p").append(j)
+                  .append(" = ").append(isPrimitiveType(prop.typeName()) ? defaultLiteral(prop.typeName()) : "null")
+                  .append(";\n");
+            }
+            sb.append("            boolean _posOk = true;\n");
             sb.append("            try {\n");
-            int slot = 0;
-            for (var prop : pojoPositional) {
-                String statement = pojoWriteStatement(prop,
-                        buildExtraction(prop, "_o.valueAt(" + (slot++) + ")", typeRefs));
-                sb.append("                ").append(statement).append("\n");
+            for (int j = 0; j < pojoPositional.size(); j++) {
+                var prop = pojoPositional.get(j);
+                sb.append("                _p").append(j).append(" = ")
+                  .append(buildExtraction(prop, "_o.valueAt(" + j + ")", typeRefs)).append(";\n");
+            }
+            sb.append("            } catch (io.hyperfoil.tools.jjq.mapper.JqMapperException _e) {\n");
+            sb.append("                _posOk = false; // Fall through for precise failure paths\n");
+            sb.append("            }\n");
+            sb.append("            if (_posOk) {\n");
+            sb.append("                ").append(classSimpleName).append(" instance;\n");
+            sb.append("                try {\n");
+            sb.append("                    instance = new ").append(classSimpleName).append("();\n");
+            emitConstructCatch(sb, "                ", classSimpleName);
+            for (int j = 0; j < pojoPositional.size(); j++) {
+                var prop = pojoPositional.get(j);
+                emitPojoWrite(sb, "                ", prop, "_p" + j, classSimpleName);
             }
             sb.append("                return instance;\n");
-            sb.append("            } catch (io.hyperfoil.tools.jjq.mapper.JqMapperException _e) {\n");
-            sb.append("                // Fall through for precise failure paths\n");
             sb.append("            }\n");
             sb.append("        }\n");
         }
@@ -2481,6 +2521,12 @@ final class MappingCodeGenerator {
             generateStrictCheck(sb, classSimpleName);
         }
         emitRequiredCheck(sb, classSimpleName, required);
+        if (creator == null && builder == null) {
+            sb.append("        ").append(classSimpleName).append(" instance;\n");
+            sb.append("        try {\n");
+            sb.append("            instance = new ").append(classSimpleName).append("();\n");
+            emitConstructCatch(sb, "        ", classSimpleName);
+        }
 
         for (var prop : properties) {
             // Builder binding replaces the setter path wholesale (binders
@@ -2512,28 +2558,39 @@ final class MappingCodeGenerator {
                 writeExpr = buildExtraction(prop, optVar + ".get()", typeRefs);
             }
 
-            String statement = pojoWriteStatement(prop, writeExpr);
-            if (statement == null) {
-                // Private final field — read-only (the runtime path skips it too)
+            if (pojoWriteStatement(prop, "null") == null) {
+                // Final field with no setter — read-only (the runtime path skips it too)
                 continue;
             }
             if (prop.hasJqField()) {
                 // Custom @JqField expression: absence is unprovable, write always
-                sb.append("        ").append(statement).append("\n");
+                emitPojoWrite(sb, "        ", prop, writeExpr, classSimpleName);
             } else if (isFalliblePojoExtraction(prop)) {
                 // Fallible conversion: track the field in the failure path (issue #84)
                 sb.append("        if (").append(optVar).append(".isPresent()) {\n");
-                sb.append("            try {\n");
-                sb.append("                ").append(statement).append("\n");
-                sb.append("            } catch (io.hyperfoil.tools.jjq.mapper.JqMapperException _e) {\n");
-                sb.append("                throw _e.prependPath(\"").append(escapeJava(prop.jsonName())).append("\");\n");
-                sb.append("            }\n");
+                if (prop.setterName() != null) {
+                    String valVar = "_val_" + prop.name();
+                    sb.append("            ").append(prop.typeName()).append(" ").append(valVar).append(";\n");
+                    sb.append("            try {\n");
+                    sb.append("                ").append(valVar).append(" = ").append(writeExpr).append(";\n");
+                    sb.append("            } catch (io.hyperfoil.tools.jjq.mapper.JqMapperException _e) {\n");
+                    sb.append("                throw _e.prependPath(\"").append(escapeJava(prop.jsonName())).append("\");\n");
+                    sb.append("            }\n");
+                    emitPojoWrite(sb, "            ", prop, valVar, classSimpleName);
+                } else {
+                    sb.append("            try {\n");
+                    sb.append("                ").append(pojoWriteStatement(prop, writeExpr)).append("\n");
+                    sb.append("            } catch (io.hyperfoil.tools.jjq.mapper.JqMapperException _e) {\n");
+                    sb.append("                throw _e.prependPath(\"").append(escapeJava(prop.jsonName())).append("\");\n");
+                    sb.append("            }\n");
+                }
                 sb.append("        }\n");
             } else {
                 // Absent keys leave field initializers in place (issue #82).
                 // Explicit nulls still take the write path.
-                sb.append("        if (").append(optVar).append(".isPresent()) ")
-                        .append(statement).append("\n");
+                sb.append("        if (").append(optVar).append(".isPresent()) {\n");
+                emitPojoWrite(sb, "            ", prop, writeExpr, classSimpleName);
+                sb.append("        }\n");
             }
         }
 
@@ -3227,6 +3284,27 @@ final class MappingCodeGenerator {
         sb.append("        try {\n");
         sb.append("            instance = _b.").append(builder.build()).append("();\n");
         emitCreatorCatch(sb, classSimpleName, builder.label());
+    }
+
+    /**
+     * Emit one POJO property write, wrapping setter invocations in
+     * {@code DirectReader.writeFailed} so user setter exceptions wrap
+     * consistently without escaping raw (issue #260).
+     */
+    private static void emitPojoWrite(StringBuilder sb, String indent,
+                                      JqMapperProcessor.PropertyInfo prop,
+                                      String valueExpr, String classSimpleName) {
+        if (prop.setterName() != null) {
+            sb.append(indent).append("try {\n");
+            sb.append(indent).append("    instance.").append(prop.setterName())
+              .append("(").append(valueExpr).append(");\n");
+            sb.append(indent).append("} catch (Exception _e) {\n");
+            sb.append(indent).append("    throw io.hyperfoil.tools.jjq.mapper.DirectReader.writeFailed(\"")
+              .append(escapeJava(prop.name())).append("\", ").append(classSimpleName).append(".class, _e);\n");
+            sb.append(indent).append("}\n");
+        } else {
+            sb.append(indent).append(pojoWriteStatement(prop, valueExpr)).append("\n");
+        }
     }
 
     /**

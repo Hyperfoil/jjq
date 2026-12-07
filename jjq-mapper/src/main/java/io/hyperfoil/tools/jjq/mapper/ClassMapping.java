@@ -201,7 +201,8 @@ final class ClassMapping<T> implements Mapping<T> {
                         : creator == null || !creator.delegating());
         this.directRead = directReadEligible
                 ? ReflectionDirectRead.create(type, deserFields, pojoPath,
-                        spreadConstructor, constructor, required)
+                        spreadConstructor, constructor, required,
+                        creator != null ? creator.label() : null)
                 : null;
     }
 
