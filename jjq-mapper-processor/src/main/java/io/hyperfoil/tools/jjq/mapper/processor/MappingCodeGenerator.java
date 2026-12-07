@@ -403,11 +403,16 @@ final class MappingCodeGenerator {
                 .filter(c -> !c.ignored() && !c.skipDeserialize())
                 .anyMatch(JqMapperProcessor.ComponentInfo::hasJqField));
 
-        if (!positional.isEmpty()) {
+        boolean allRequiredInPositional = required.isEmpty() || positional.stream()
+                .map(JqMapperProcessor.ComponentInfo::jsonName)
+                .collect(java.util.stream.Collectors.toSet())
+                .containsAll(required);
+        if (!positional.isEmpty() && allRequiredInPositional) {
             // Positional fast path: an ordered doc with exactly the bindable keys
             // binds by index — pointer compares only, no hashing or equals.
-            // Anything else (reordered/extra/missing keys, non-objects) falls
-            // through to the slow path, which also re-attributes failures.
+            // Attribute extraction failures directly to the active wire field
+            // instead of falling through to the slow path, so nested/list
+            // constructors are never invoked twice (issue #262).
             sb.append("        if (input instanceof JqObject _o && _o.size() == ")
               .append(positional.size());
             for (int j = 0; j < positional.size(); j++) {
@@ -423,25 +428,25 @@ final class MappingCodeGenerator {
                   .append(" = ").append(isPrimitiveType(comp.typeName()) ? defaultLiteral(comp.typeName()) : "null")
                   .append(";\n");
             }
-            sb.append("            boolean _posOk = true;\n");
+            sb.append("            String _posField = null;\n");
             sb.append("            try {\n");
             int slot = 0;
             for (int i = 0; i < components.size(); i++) {
                 var comp = components.get(i);
                 if (comp.ignored() || comp.skipDeserialize()) continue;
+                sb.append("                _posField = K_").append(comp.name().toUpperCase()).append(";\n");
                 sb.append("                _p").append(i).append(" = ");
                 generateExtraction(sb, comp, "_o.valueAt(" + (slot++) + ")", typeRefs);
                 sb.append(";\n");
             }
             sb.append("            } catch (io.hyperfoil.tools.jjq.mapper.JqMapperException _e) {\n");
-            sb.append("                _posOk = false; // Fall through for precise failure paths\n");
+            sb.append("                throw _e.prependPath(_posField);\n");
             sb.append("            }\n");
-            sb.append("            if (_posOk) {\n");
-            sb.append("                try {\n");
-            sb.append("                    return ").append(constructPrefix).append("\n");
+            sb.append("            try {\n");
+            sb.append("                return ").append(constructPrefix).append("\n");
             for (int i = 0; i < components.size(); i++) {
                 var comp = components.get(i);
-                sb.append("                        ");
+                sb.append("                    ");
                 if (comp.ignored() || comp.skipDeserialize()) {
                     sb.append(defaultLiteral(comp.typeName()));
                 } else {
@@ -450,13 +455,12 @@ final class MappingCodeGenerator {
                 if (i < components.size() - 1) sb.append(",");
                 sb.append("\n");
             }
-            sb.append("                    );\n");
+            sb.append("                );\n");
             if (creator != null) {
-                emitCreatorCatch(sb, "                ", recordSimpleName, creator.label());
+                emitCreatorCatch(sb, "            ", recordSimpleName, creator.label());
             } else {
-                emitConstructCatch(sb, "                ", recordSimpleName);
+                emitConstructCatch(sb, "            ", recordSimpleName);
             }
-            sb.append("            }\n");
             sb.append("        }\n");
         }
 
@@ -2473,12 +2477,16 @@ final class MappingCodeGenerator {
               .append(builder.factory()).append(";\n");
         }
 
-        if (!pojoPositional.isEmpty() && creator == null && builder == null) {
+        boolean allPojoRequiredInPositional = required.isEmpty() || pojoPositional.stream()
+                .map(JqMapperProcessor.PropertyInfo::jsonName)
+                .collect(java.util.stream.Collectors.toSet())
+                .containsAll(required);
+        if (!pojoPositional.isEmpty() && allPojoRequiredInPositional && creator == null && builder == null) {
             // Ordered docs with exactly the bindable keys bind by index.
-            // Anything else (reordered/extra/missing keys, non-objects) falls
-            // through to the slow path, which also re-attributes failures.
             // Exact keys mean no unknown keys exist, so the any-setter forward
-            // (a proven no-op here) is correctly skipped.
+            // (a proven no-op here) is correctly skipped. Attribute extraction
+            // failures directly instead of falling through to the slow path,
+            // so nested/list constructors are never retried (issue #262).
             sb.append("        if (input instanceof JqObject _o && _o.size() == ")
               .append(pojoPositional.size());
             for (int j = 0; j < pojoPositional.size(); j++) {
@@ -2493,27 +2501,26 @@ final class MappingCodeGenerator {
                   .append(" = ").append(isPrimitiveType(prop.typeName()) ? defaultLiteral(prop.typeName()) : "null")
                   .append(";\n");
             }
-            sb.append("            boolean _posOk = true;\n");
+            sb.append("            String _posField = null;\n");
             sb.append("            try {\n");
             for (int j = 0; j < pojoPositional.size(); j++) {
                 var prop = pojoPositional.get(j);
+                sb.append("                _posField = K_").append(prop.name().toUpperCase()).append(";\n");
                 sb.append("                _p").append(j).append(" = ")
                   .append(buildExtraction(prop, "_o.valueAt(" + j + ")", typeRefs)).append(";\n");
             }
             sb.append("            } catch (io.hyperfoil.tools.jjq.mapper.JqMapperException _e) {\n");
-            sb.append("                _posOk = false; // Fall through for precise failure paths\n");
+            sb.append("                throw _e.prependPath(_posField);\n");
             sb.append("            }\n");
-            sb.append("            if (_posOk) {\n");
-            sb.append("                ").append(classSimpleName).append(" instance;\n");
-            sb.append("                try {\n");
-            sb.append("                    instance = new ").append(classSimpleName).append("();\n");
-            emitConstructCatch(sb, "                ", classSimpleName);
+            sb.append("            ").append(classSimpleName).append(" instance;\n");
+            sb.append("            try {\n");
+            sb.append("                instance = new ").append(classSimpleName).append("();\n");
+            emitConstructCatch(sb, "            ", classSimpleName);
             for (int j = 0; j < pojoPositional.size(); j++) {
                 var prop = pojoPositional.get(j);
-                emitPojoWrite(sb, "                ", prop, "_p" + j, classSimpleName);
+                emitPojoWrite(sb, "            ", prop, "_p" + j, classSimpleName);
             }
-            sb.append("                return instance;\n");
-            sb.append("            }\n");
+            sb.append("            return instance;\n");
             sb.append("        }\n");
         }
 

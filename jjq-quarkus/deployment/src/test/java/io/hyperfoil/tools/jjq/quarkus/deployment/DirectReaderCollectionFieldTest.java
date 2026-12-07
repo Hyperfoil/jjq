@@ -347,4 +347,82 @@ class DirectReaderCollectionFieldTest {
         assertTrue(node.ineligibilityReasons().toString().contains("recurses"),
                 node.ineligibilityReasons().toString());
     }
+
+    static int rejectingCalls;
+
+    @JqMapped
+    record Rejecting(int x) {
+        Rejecting {
+            rejectingCalls++;
+            throw new IllegalStateException("rejected");
+        }
+    }
+
+    @JqMapped
+    record RejectingListWrapper(List<Rejecting> items) {}
+
+    @JqMapped
+    record RejectingHolder(Rejecting r) {}
+
+    @JqMapped
+    record RejectingMapHolder(java.util.Map<String, Rejecting> m) {}
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void nestedRejectingConstructorsPropagatePathWithoutRetry() throws Throwable {
+        // Issue #262: Quarkus Gizmo2 direct readers propagate nested user failures
+        // with full paths and syntax-before-binding precedence (calls == 1).
+        DirectReader<RejectingListWrapper> listWrapperReader =
+                (DirectReader<RejectingListWrapper>) DirectReaderNestedTest.loadNestedReader(
+                        RejectingListWrapper.class, oracle);
+        DirectReader<RejectingHolder> holderReader =
+                (DirectReader<RejectingHolder>) DirectReaderNestedTest.loadNestedReader(
+                        RejectingHolder.class, oracle);
+        DirectReader<RejectingMapHolder> mapHolderReader =
+                (DirectReader<RejectingMapHolder>) DirectReaderNestedTest.loadNestedReader(
+                        RejectingMapHolder.class, oracle);
+        JqMapper mapper = JqMapper.builder()
+                .registerDirectReader(listWrapperReader)
+                .registerDirectReader(holderReader)
+                .registerDirectReader(mapHolderReader)
+                .build();
+
+        rejectingCalls = 0;
+        io.hyperfoil.tools.jjq.mapper.JqMapperException listEx = assertThrows(
+                io.hyperfoil.tools.jjq.mapper.JqMapperException.class,
+                () -> mapper.fromJsonStrict(
+                        "{\"items\":[null,{\"x\":1}]}".getBytes(StandardCharsets.UTF_8),
+                        RejectingListWrapper.class));
+        assertTrue(listEx.getCause() instanceof IllegalStateException);
+        assertTrue(listEx.getMessage().contains("$.items[1]"), listEx.getMessage());
+        assertEquals(1, rejectingCalls);
+
+        // Malformed trailing JSON preserves syntax-before-binding without retrying
+        rejectingCalls = 0;
+        assertThrows(IllegalArgumentException.class,
+                () -> mapper.fromJsonStrict(
+                        "{\"items\":[null,{\"x\":1},]}".getBytes(StandardCharsets.UTF_8),
+                        RejectingListWrapper.class));
+        assertEquals(1, rejectingCalls);
+
+        rejectingCalls = 0;
+        io.hyperfoil.tools.jjq.mapper.JqMapperException holderEx = assertThrows(
+                io.hyperfoil.tools.jjq.mapper.JqMapperException.class,
+                () -> mapper.fromJsonStrict(
+                        "{\"r\":{\"x\":1}}".getBytes(StandardCharsets.UTF_8),
+                        RejectingHolder.class));
+        assertTrue(holderEx.getCause() instanceof IllegalStateException);
+        assertTrue(holderEx.getMessage().contains("$.r"), holderEx.getMessage());
+        assertEquals(1, rejectingCalls);
+
+        rejectingCalls = 0;
+        io.hyperfoil.tools.jjq.mapper.JqMapperException mapEx = assertThrows(
+                io.hyperfoil.tools.jjq.mapper.JqMapperException.class,
+                () -> mapper.fromJsonStrict(
+                        "{\"m\":{\"k\":{\"x\":1}}}".getBytes(StandardCharsets.UTF_8),
+                        RejectingMapHolder.class));
+        assertTrue(mapEx.getCause() instanceof IllegalStateException);
+        assertTrue(mapEx.getMessage().contains("$.m.k"), mapEx.getMessage());
+        assertEquals(1, rejectingCalls);
+    }
 }

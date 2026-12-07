@@ -39,6 +39,7 @@ class DirectReaderListTest {
         static List<FlatOrder> flat;
         static List<Required> required;
         static List<Counted> counted;
+        static List<Rejecting> rejecting;
     }
 
     private static Type listType(Class<?> element) throws Exception {
@@ -229,5 +230,34 @@ class DirectReaderListTest {
         assertEquals(2, result.size());
         assertEquals(1, result.get(0).x());
         assertEquals(2, result.get(1).x());
+    }
+
+    static int rejectingCalls;
+
+    @JqMapped
+    record Rejecting(int x) {
+        Rejecting {
+            rejectingCalls++;
+            throw new IllegalStateException("rejected");
+        }
+    }
+
+    @Test
+    void listRejectingElementReportsPathWithoutRetry() throws Throwable {
+        // Issue #262: Quarkus _ListDirectReader must wrap element constructor
+        // failures at $[1] without retrying.
+        DirectReader<?> listReader = listReader(Rejecting.class);
+        JqMapper mapper = JqMapper.builder()
+                .registerDirectListReader(Rejecting.class, listReader)
+                .build();
+        byte[] json = "[null,{\"x\":1}]".getBytes(StandardCharsets.UTF_8);
+
+        rejectingCalls = 0;
+        io.hyperfoil.tools.jjq.mapper.JqMapperException ex = assertThrows(
+                io.hyperfoil.tools.jjq.mapper.JqMapperException.class,
+                () -> mapper.fromJsonStrict(json, listType(Rejecting.class)));
+        assertTrue(ex.getCause() instanceof IllegalStateException);
+        assertTrue(ex.getMessage().contains("$[1]"), ex.getMessage());
+        assertEquals(1, rejectingCalls);
     }
 }

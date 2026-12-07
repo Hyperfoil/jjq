@@ -99,18 +99,41 @@ public interface DirectReader<T> {
     }
 
     /**
-     * Bridge for generated list readers: decode one element, converting
-     * any element failure (fallback signal, required-field error,
-     * constructor failure) into a whole-list
-     * {@link DirectReadFallbackException} — the tree path then reports
-     * indexed binding errors and keeps syntax-before-binding precedence.
+     * Wrap a user creator invocation failure in {@link JqMapperException}
+     * marked as a user invocation failure so callers never retry it.
+     */
+    static JqMapperException creatorFailed(String label, Class<?> type, Throwable cause) {
+        return new JqMapperException("Failed to invoke " + label + " for " + type.getName(), cause, true);
+    }
+
+    /**
+     * Wrap a pre-{@code endInput()} nested user invocation failure so the
+     * top-level caller validates document syntax first and then rethrows
+     * {@code e} without retrying any constructor (issues #260, #262).
+     *
+     * @param e the {@link JqMapperException} thrown while decoding a nested field
+     * @return a {@link DirectReadFallbackException} carrying {@code e} when
+     *         it originated from user constructor/setter code, or {@link DirectReadFallbackException#INSTANCE}
+     */
+    static DirectReadFallbackException userFailure(JqMapperException e) {
+        if (e != null && e.isUserInvocationFailure()) {
+            return DirectReadFallbackException.partial(null, e);
+        }
+        return DirectReadFallbackException.INSTANCE;
+    }
+
+    /**
+     * Bridge for generated readers: decode one element or nested object,
+     * converting non-user failures (fallback signal, required-field error,
+     * cursor mismatch) into {@link DirectReadFallbackException#INSTANCE} while
+     * propagating user constructor/setter failures without retry (issues #260, #262).
      *
      * @param reader the element reader (generated, with {@link #readAt})
      * @param cursor the cursor positioned at the element's opening brace
      * @param mapper the application mapper
      * @param <E>    the element type
      * @return the constructed element
-     * @throws DirectReadFallbackException when the list must fall back
+     * @throws DirectReadFallbackException when the caller must fall back
      */
     static <E> E readElementAt(DirectReader<?> reader,
             io.hyperfoil.tools.jjq.value.JqValues.JqCursor cursor, JqMapper mapper) {
@@ -118,6 +141,66 @@ public interface DirectReader<T> {
             @SuppressWarnings("unchecked")
             E element = (E) reader.readAt(cursor, mapper);
             return element;
+        } catch (JqMapperException e) {
+            if (e.isUserInvocationFailure()) throw e;
+            throw DirectReadFallbackException.INSTANCE;
+        } catch (RuntimeException e) {
+            throw DirectReadFallbackException.INSTANCE;
+        }
+    }
+
+    /**
+     * Decode a nested mapped field via {@code reader.readAt}, prepending
+     * {@code fieldName} if a user constructor/setter fails (issue #262).
+     */
+    static <E> E readElementAt(DirectReader<?> reader,
+            io.hyperfoil.tools.jjq.value.JqValues.JqCursor cursor, JqMapper mapper,
+            String fieldName) {
+        try {
+            @SuppressWarnings("unchecked")
+            E element = (E) reader.readAt(cursor, mapper);
+            return element;
+        } catch (JqMapperException e) {
+            if (e.isUserInvocationFailure()) throw e.prependPath(fieldName);
+            throw DirectReadFallbackException.INSTANCE;
+        } catch (RuntimeException e) {
+            throw DirectReadFallbackException.INSTANCE;
+        }
+    }
+
+    /**
+     * Decode a nested collection/array element via {@code reader.readAt},
+     * prepending {@code index} and {@code fieldName} if a user constructor/setter fails (issue #262).
+     */
+    static <E> E readElementAt(DirectReader<?> reader,
+            io.hyperfoil.tools.jjq.value.JqValues.JqCursor cursor, JqMapper mapper,
+            String fieldName, int index) {
+        try {
+            @SuppressWarnings("unchecked")
+            E element = (E) reader.readAt(cursor, mapper);
+            return element;
+        } catch (JqMapperException e) {
+            if (e.isUserInvocationFailure()) throw e.prependPath(index).prependPath(fieldName);
+            throw DirectReadFallbackException.INSTANCE;
+        } catch (RuntimeException e) {
+            throw DirectReadFallbackException.INSTANCE;
+        }
+    }
+
+    /**
+     * Decode a nested map value via {@code reader.readAt}, prepending
+     * {@code mapKey} and {@code fieldName} if a user constructor/setter fails (issue #262).
+     */
+    static <E> E readElementAt(DirectReader<?> reader,
+            io.hyperfoil.tools.jjq.value.JqValues.JqCursor cursor, JqMapper mapper,
+            String fieldName, String mapKey) {
+        try {
+            @SuppressWarnings("unchecked")
+            E element = (E) reader.readAt(cursor, mapper);
+            return element;
+        } catch (JqMapperException e) {
+            if (e.isUserInvocationFailure()) throw e.prependPath(mapKey).prependPath(fieldName);
+            throw DirectReadFallbackException.INSTANCE;
         } catch (RuntimeException e) {
             throw DirectReadFallbackException.INSTANCE;
         }
@@ -134,6 +217,42 @@ public interface DirectReader<T> {
         DirectReader<E> nested = mapper.resolveDirectReader(type);
         if (nested == null) throw DirectReadFallbackException.INSTANCE;
         return readElementAt(nested, cursor, mapper);
+    }
+
+    /**
+     * Decode a nested mapped field via {@link #readElementAt(DirectReader, JqValues.JqCursor, JqMapper, String)}.
+     */
+    static <E> E readNested(Class<E> type,
+            io.hyperfoil.tools.jjq.value.JqValues.JqCursor cursor, JqMapper mapper,
+            String fieldName) {
+        if (mapper == null) throw DirectReadFallbackException.INSTANCE;
+        DirectReader<E> nested = mapper.resolveDirectReader(type);
+        if (nested == null) throw DirectReadFallbackException.INSTANCE;
+        return readElementAt(nested, cursor, mapper, fieldName);
+    }
+
+    /**
+     * Decode a nested collection/array element via {@link #readElementAt(DirectReader, JqValues.JqCursor, JqMapper, String, int)}.
+     */
+    static <E> E readNested(Class<E> type,
+            io.hyperfoil.tools.jjq.value.JqValues.JqCursor cursor, JqMapper mapper,
+            String fieldName, int index) {
+        if (mapper == null) throw DirectReadFallbackException.INSTANCE;
+        DirectReader<E> nested = mapper.resolveDirectReader(type);
+        if (nested == null) throw DirectReadFallbackException.INSTANCE;
+        return readElementAt(nested, cursor, mapper, fieldName, index);
+    }
+
+    /**
+     * Decode a nested map value via {@link #readElementAt(DirectReader, JqValues.JqCursor, JqMapper, String, String)}.
+     */
+    static <E> E readNested(Class<E> type,
+            io.hyperfoil.tools.jjq.value.JqValues.JqCursor cursor, JqMapper mapper,
+            String fieldName, String mapKey) {
+        if (mapper == null) throw DirectReadFallbackException.INSTANCE;
+        DirectReader<E> nested = mapper.resolveDirectReader(type);
+        if (nested == null) throw DirectReadFallbackException.INSTANCE;
+        return readElementAt(nested, cursor, mapper, fieldName, mapKey);
     }
 
     /**
@@ -157,6 +276,9 @@ public interface DirectReader<T> {
                     E element = (E) elemReader.readAt(cursor, mapper);
                     list.add(element);
                 } catch (DirectReadFallbackException e) {
+                    if (e.partialElementFailure() != null) {
+                        throw DirectReadFallbackException.partial(list, e.partialElementFailure());
+                    }
                     throw DirectReadFallbackException.partial(list);
                 } catch (JqMapperException e) {
                     if (e.isUserInvocationFailure()) {

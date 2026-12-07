@@ -835,4 +835,295 @@ class DirectReaderProcessorTest {
                 () -> mapper.fromJsonStrict(utf8("[{\"x\":1},{\"x\":-1},]"), listType));
         assertEquals(2, countedCls.getField("calls").getInt(null));
     }
+
+    @Test
+    void rejectingElementAndNestedContainersDoNotRetryOrLosePath() throws Exception {
+        // Issue #262: list binding and nested containers must wrap throwing
+        // constructors/setters with their full path and never retry them.
+        String rejectingSrc = """
+                package test;
+
+                import io.hyperfoil.tools.jjq.mapper.JqMapped;
+
+                @JqMapped
+                public record Rejecting(int x) {
+                    public static int calls;
+                    public Rejecting {
+                        calls++;
+                        throw new IllegalStateException("rejected");
+                    }
+                }
+                """;
+
+        String okSrc = """
+                package test;
+
+                import io.hyperfoil.tools.jjq.mapper.JqMapped;
+
+                @JqMapped
+                public record OkElem(int x) {
+                    public static int calls;
+                    public OkElem {
+                        calls++;
+                    }
+                }
+                """;
+
+        String rejectingPojoSrc = """
+                package test;
+
+                import io.hyperfoil.tools.jjq.mapper.JqMapped;
+
+                @JqMapped
+                public class RejectingPojo {
+                    public static int ctorCalls;
+                    public static int setterCalls;
+                    private int x;
+                    public RejectingPojo() { ctorCalls++; }
+                    public int getX() { return x; }
+                    public void setX(int x) {
+                        setterCalls++;
+                        throw new IllegalStateException("setter rejected");
+                    }
+                }
+                """;
+
+        String wrapperSrc = """
+                package test;
+
+                import io.hyperfoil.tools.jjq.mapper.JqMapped;
+                import java.util.List;
+
+                @JqMapped
+                public record Wrapper(List<Rejecting> items) {}
+                """;
+
+        String holderSrc = """
+                package test;
+
+                import io.hyperfoil.tools.jjq.mapper.JqMapped;
+
+                @JqMapped
+                public record Holder(Rejecting r) {}
+                """;
+
+        String mapHolderSrc = """
+                package test;
+
+                import io.hyperfoil.tools.jjq.mapper.JqMapped;
+                import java.util.Map;
+
+                @JqMapped
+                public record MapHolder(Map<String, Rejecting> m) {}
+                """;
+
+        String holderPojoSrc = """
+                package test;
+
+                import io.hyperfoil.tools.jjq.mapper.JqMapped;
+
+                @JqMapped
+                public class HolderPojo {
+                    public Rejecting r;
+                }
+                """;
+
+        String pairSrc = """
+                package test;
+
+                import io.hyperfoil.tools.jjq.mapper.JqMapped;
+
+                @JqMapped
+                public record Pair(OkElem a, Rejecting b) {}
+                """;
+
+        URLClassLoader loader = compile(
+                new String[]{
+                        "test.Rejecting", "test.OkElem", "test.RejectingPojo",
+                        "test.Wrapper", "test.Holder", "test.MapHolder",
+                        "test.HolderPojo", "test.Pair"
+                },
+                new String[]{
+                        rejectingSrc, okSrc, rejectingPojoSrc,
+                        wrapperSrc, holderSrc, mapHolderSrc,
+                        holderPojoSrc, pairSrc
+                });
+
+        Class<?> rejectingCls = Class.forName("test.Rejecting", true, loader);
+        Class<?> okCls = Class.forName("test.OkElem", true, loader);
+        Class<?> rejectingPojoCls = Class.forName("test.RejectingPojo", true, loader);
+        Class<?> wrapperCls = Class.forName("test.Wrapper", true, loader);
+        Class<?> holderCls = Class.forName("test.Holder", true, loader);
+        Class<?> mapHolderCls = Class.forName("test.MapHolder", true, loader);
+        Class<?> holderPojoCls = Class.forName("test.HolderPojo", true, loader);
+        Class<?> pairCls = Class.forName("test.Pair", true, loader);
+
+        JqMapper mapper = JqMapper.builder()
+                .register(loadMapping(loader, "test.Rejecting"))
+                .register(loadMapping(loader, "test.OkElem"))
+                .register(loadMapping(loader, "test.RejectingPojo"))
+                .register(loadMapping(loader, "test.Wrapper"))
+                .register(loadMapping(loader, "test.Holder"))
+                .register(loadMapping(loader, "test.MapHolder"))
+                .register(loadMapping(loader, "test.HolderPojo"))
+                .register(loadMapping(loader, "test.Pair"))
+                .build();
+
+        Type listType = listOf(rejectingCls);
+        Class<?> arrayType = rejectingCls.arrayType();
+
+        // 1. Exact issue #262 repro: [null,{"x":1}] strict & lenient, List & array
+        byte[] nullThenReject = utf8("[null,{\"x\":1}]");
+        rejectingCls.getField("calls").setInt(null, 0);
+        JqMapperException e1 = assertThrows(JqMapperException.class,
+                () -> mapper.fromJsonStrict(nullThenReject, listType));
+        assertInstanceOf(IllegalStateException.class, e1.getCause());
+        assertTrue(e1.getMessage().contains("$[1]"), e1.getMessage());
+        assertEquals(1, rejectingCls.getField("calls").getInt(null));
+
+        rejectingCls.getField("calls").setInt(null, 0);
+        JqMapperException e1Arr = assertThrows(JqMapperException.class,
+                () -> mapper.fromJsonStrict(nullThenReject, arrayType));
+        assertInstanceOf(IllegalStateException.class, e1Arr.getCause());
+        assertTrue(e1Arr.getMessage().contains("$[1]"), e1Arr.getMessage());
+        assertEquals(1, rejectingCls.getField("calls").getInt(null));
+
+        rejectingCls.getField("calls").setInt(null, 0);
+        JqMapperException e1Lenient = assertThrows(JqMapperException.class,
+                () -> mapper.fromJson(nullThenReject, listType));
+        assertInstanceOf(IllegalStateException.class, e1Lenient.getCause());
+        assertTrue(e1Lenient.getMessage().contains("$[1]"), e1Lenient.getMessage());
+        assertEquals(1, rejectingCls.getField("calls").getInt(null));
+
+        // 2. Element 0 rejects ([{\"x\":1}]), escaped key fallback ([null,{\"\\u0078\":1}]), trailing syntax error
+        rejectingCls.getField("calls").setInt(null, 0);
+        JqMapperException e0 = assertThrows(JqMapperException.class,
+                () -> mapper.fromJsonStrict(utf8("[{\"x\":1}]"), listType));
+        assertInstanceOf(IllegalStateException.class, e0.getCause());
+        assertTrue(e0.getMessage().contains("$[0]"), e0.getMessage());
+        assertEquals(1, rejectingCls.getField("calls").getInt(null));
+
+        rejectingCls.getField("calls").setInt(null, 0);
+        JqMapperException eEsc = assertThrows(JqMapperException.class,
+                () -> mapper.fromJsonStrict(utf8("[null,{\"\\u0078\":1}]"), listType));
+        assertInstanceOf(IllegalStateException.class, eEsc.getCause());
+        assertTrue(eEsc.getMessage().contains("$[1]"), eEsc.getMessage());
+        assertEquals(1, rejectingCls.getField("calls").getInt(null));
+
+        rejectingCls.getField("calls").setInt(null, 0);
+        assertThrows(IllegalArgumentException.class,
+                () -> mapper.fromJsonStrict(utf8("[null,{\"x\":1},]"), listType));
+        assertEquals(1, rejectingCls.getField("calls").getInt(null));
+
+        // 3. POJO setter throwing in List<RejectingPojo>
+        rejectingPojoCls.getField("ctorCalls").setInt(null, 0);
+        rejectingPojoCls.getField("setterCalls").setInt(null, 0);
+        JqMapperException ePojo = assertThrows(JqMapperException.class,
+                () -> mapper.fromJsonStrict(nullThenReject, listOf(rejectingPojoCls)));
+        assertInstanceOf(IllegalStateException.class, ePojo.getCause());
+        assertTrue(ePojo.getMessage().contains("$[1]"), ePojo.getMessage());
+        assertEquals(1, rejectingPojoCls.getField("ctorCalls").getInt(null));
+        assertEquals(1, rejectingPojoCls.getField("setterCalls").getInt(null));
+
+        // 4. Nested list field: Wrapper(List<Rejecting> items) via DirectReader, fromJson, and fromJqValue positional path
+        byte[] wrapperJson = utf8("{\"items\":[null,{\"x\":1}]}");
+        rejectingCls.getField("calls").setInt(null, 0);
+        JqMapperException eWrapDirect = assertThrows(JqMapperException.class,
+                () -> mapper.fromJsonStrict(wrapperJson, wrapperCls));
+        assertInstanceOf(IllegalStateException.class, eWrapDirect.getCause());
+        assertTrue(eWrapDirect.getMessage().contains("$.items[1]"), eWrapDirect.getMessage());
+        assertEquals(1, rejectingCls.getField("calls").getInt(null));
+
+        rejectingCls.getField("calls").setInt(null, 0);
+        JqMapperException eWrapLenient = assertThrows(JqMapperException.class,
+                () -> mapper.fromJson(wrapperJson, wrapperCls));
+        assertInstanceOf(IllegalStateException.class, eWrapLenient.getCause());
+        assertTrue(eWrapLenient.getMessage().contains("$.items[1]"), eWrapLenient.getMessage());
+        assertEquals(1, rejectingCls.getField("calls").getInt(null));
+
+        rejectingCls.getField("calls").setInt(null, 0);
+        JqMapperException eWrapPos = assertThrows(JqMapperException.class,
+                () -> mapper.fromJqValue(JqValues.parse(wrapperJson), wrapperCls));
+        assertInstanceOf(IllegalStateException.class, eWrapPos.getCause());
+        assertTrue(eWrapPos.getMessage().contains("$.items[1]"), eWrapPos.getMessage());
+        assertEquals(1, rejectingCls.getField("calls").getInt(null));
+
+        rejectingCls.getField("calls").setInt(null, 0);
+        assertThrows(IllegalArgumentException.class,
+                () -> mapper.fromJsonStrict(utf8("{\"items\":[null,{\"x\":1},]}"), wrapperCls));
+        assertEquals(1, rejectingCls.getField("calls").getInt(null));
+
+        // 5. Multi-level List<Wrapper> on [null,{"items":[null,{"x":1}]}]
+        rejectingCls.getField("calls").setInt(null, 0);
+        JqMapperException eListWrap = assertThrows(JqMapperException.class,
+                () -> mapper.fromJsonStrict(utf8("[null,{\"items\":[null,{\"x\":1}]}]"), listOf(wrapperCls)));
+        assertInstanceOf(IllegalStateException.class, eListWrap.getCause());
+        assertTrue(eListWrap.getMessage().contains("$[1].items[1]"), eListWrap.getMessage());
+        assertEquals(1, rejectingCls.getField("calls").getInt(null));
+
+        // 6. Nested object field & Map field & POJO positional fast path
+        byte[] holderJson = utf8("{\"r\":{\"x\":1}}");
+        rejectingCls.getField("calls").setInt(null, 0);
+        JqMapperException eHoldDirect = assertThrows(JqMapperException.class,
+                () -> mapper.fromJsonStrict(holderJson, holderCls));
+        assertInstanceOf(IllegalStateException.class, eHoldDirect.getCause());
+        assertTrue(eHoldDirect.getMessage().contains("$.r"), eHoldDirect.getMessage());
+        assertEquals(1, rejectingCls.getField("calls").getInt(null));
+
+        rejectingCls.getField("calls").setInt(null, 0);
+        JqMapperException eHoldPos = assertThrows(JqMapperException.class,
+                () -> mapper.fromJqValue(JqValues.parse(holderJson), holderCls));
+        assertInstanceOf(IllegalStateException.class, eHoldPos.getCause());
+        assertTrue(eHoldPos.getMessage().contains("$.r"), eHoldPos.getMessage());
+        assertEquals(1, rejectingCls.getField("calls").getInt(null));
+
+        rejectingCls.getField("calls").setInt(null, 0);
+        JqMapperException eHoldPojoDirect = assertThrows(JqMapperException.class,
+                () -> mapper.fromJsonStrict(holderJson, holderPojoCls));
+        assertInstanceOf(IllegalStateException.class, eHoldPojoDirect.getCause());
+        assertTrue(eHoldPojoDirect.getMessage().contains("$.r"), eHoldPojoDirect.getMessage());
+        assertEquals(1, rejectingCls.getField("calls").getInt(null));
+
+        rejectingCls.getField("calls").setInt(null, 0);
+        JqMapperException eHoldPojoPos = assertThrows(JqMapperException.class,
+                () -> mapper.fromJqValue(JqValues.parse(holderJson), holderPojoCls));
+        assertInstanceOf(IllegalStateException.class, eHoldPojoPos.getCause());
+        assertTrue(eHoldPojoPos.getMessage().contains("$.r"), eHoldPojoPos.getMessage());
+        assertEquals(1, rejectingCls.getField("calls").getInt(null));
+
+        byte[] mapJson = utf8("{\"m\":{\"k\":{\"x\":1}}}");
+        rejectingCls.getField("calls").setInt(null, 0);
+        JqMapperException eMapDirect = assertThrows(JqMapperException.class,
+                () -> mapper.fromJsonStrict(mapJson, mapHolderCls));
+        assertInstanceOf(IllegalStateException.class, eMapDirect.getCause());
+        assertTrue(eMapDirect.getMessage().contains("$.m.k"), eMapDirect.getMessage());
+        assertEquals(1, rejectingCls.getField("calls").getInt(null));
+
+        rejectingCls.getField("calls").setInt(null, 0);
+        JqMapperException eMapPos = assertThrows(JqMapperException.class,
+                () -> mapper.fromJqValue(JqValues.parse(mapJson), mapHolderCls));
+        assertInstanceOf(IllegalStateException.class, eMapPos.getCause());
+        assertTrue(eMapPos.getMessage().contains("$.m.k"), eMapPos.getMessage());
+        assertEquals(1, rejectingCls.getField("calls").getInt(null));
+
+        // 7. Sibling field a is not reconstructed when field b throws (DirectReader & positional fast path)
+        byte[] pairJson = utf8("{\"a\":{\"x\":1},\"b\":{\"x\":2}}");
+        okCls.getField("calls").setInt(null, 0);
+        rejectingCls.getField("calls").setInt(null, 0);
+        JqMapperException ePairDirect = assertThrows(JqMapperException.class,
+                () -> mapper.fromJsonStrict(pairJson, pairCls));
+        assertInstanceOf(IllegalStateException.class, ePairDirect.getCause());
+        assertTrue(ePairDirect.getMessage().contains("$.b"), ePairDirect.getMessage());
+        assertEquals(1, okCls.getField("calls").getInt(null));
+        assertEquals(1, rejectingCls.getField("calls").getInt(null));
+
+        okCls.getField("calls").setInt(null, 0);
+        rejectingCls.getField("calls").setInt(null, 0);
+        JqMapperException ePairPos = assertThrows(JqMapperException.class,
+                () -> mapper.fromJqValue(JqValues.parse(pairJson), pairCls));
+        assertInstanceOf(IllegalStateException.class, ePairPos.getCause());
+        assertTrue(ePairPos.getMessage().contains("$.b"), ePairPos.getMessage());
+        assertEquals(1, okCls.getField("calls").getInt(null));
+        assertEquals(1, rejectingCls.getField("calls").getInt(null));
+    }
 }

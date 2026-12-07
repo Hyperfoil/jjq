@@ -154,7 +154,7 @@ final class FieldMapping {
         try {
             setter.invoke(instance, value);
         } catch (Throwable e) {
-            throw new JqMapperException("Failed to write field '" + name + "' on " + instance.getClass().getName(), e);
+            throw DirectReader.writeFailed(name, instance.getClass(), e);
         }
     }
 

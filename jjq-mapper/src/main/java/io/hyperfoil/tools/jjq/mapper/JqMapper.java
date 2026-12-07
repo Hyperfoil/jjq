@@ -774,6 +774,10 @@ public final class JqMapper {
             try {
                 return reader.read(json, this);
             } catch (DirectReadFallbackException e) {
+                if (e.partialElementFailure() != null) {
+                    JqValues.parseStrict(json);
+                    throw e.partialElementFailure();
+                }
                 // Fall through to the generic route: it reproduces today's
                 // exact behavior for coercions, binding errors and syntax
                 // errors alike (syntax first, since binding runs on a fully
@@ -793,6 +797,10 @@ public final class JqMapper {
             try {
                 return cm.readDirect(json, this);
             } catch (DirectReadFallbackException e) {
+                if (e.partialElementFailure() != null) {
+                    JqValues.parseStrict(json);
+                    throw e.partialElementFailure();
+                }
                 // Fall through to the generic route below.
             }
         }
@@ -870,7 +878,13 @@ public final class JqMapper {
             if (reader != null) {
                 try {
                     return reader.read(json, this);
-                } catch (DirectReadFallbackException | IllegalArgumentException e) {
+                } catch (DirectReadFallbackException e) {
+                    if (e.partialElementFailure() != null) {
+                        JqValues.parse(json);
+                        throw e.partialElementFailure();
+                    }
+                    // Fall through to lenient parse + bind for lenient quirks.
+                } catch (IllegalArgumentException e) {
                     // Fall through to lenient parse + bind for lenient quirks.
                 }
             }
@@ -885,7 +899,13 @@ public final class JqMapper {
             if (mapping instanceof ClassMapping<T> cm && cm.supportsDirectRead()) {
                 try {
                     return cm.readDirect(json, this);
-                } catch (DirectReadFallbackException | IllegalArgumentException e) {
+                } catch (DirectReadFallbackException e) {
+                    if (e.partialElementFailure() != null) {
+                        JqValues.parse(json);
+                        throw e.partialElementFailure();
+                    }
+                    // Fall through to lenient parse + bind.
+                } catch (IllegalArgumentException e) {
                     // Fall through to lenient parse + bind.
                 }
             }
@@ -1005,6 +1025,14 @@ public final class JqMapper {
                             hasBuffered = true;
                             return true;
                         } catch (DirectReadFallbackException e) {
+                            if (e.partialElementFailure() != null) {
+                                if (strictOptions == null) {
+                                    JqValues.parse(raw);
+                                } else {
+                                    JqValues.parseStrict(raw);
+                                }
+                                throw e.partialElementFailure();
+                            }
                             // Fall through to standard path below.
                         } catch (IllegalArgumentException e) {
                             if (strictOptions != null) throw e;

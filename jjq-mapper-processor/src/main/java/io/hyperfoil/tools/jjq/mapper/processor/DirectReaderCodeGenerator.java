@@ -329,41 +329,52 @@ final class DirectReaderCodeGenerator {
             sb.append("            ").append(f.typeSpec().javaType()).append(" _v").append(i)
               .append(" = ").append(defaultExpr(f.typeSpec())).append(";\n");
         }
+        boolean hasNested = bindable.stream().anyMatch(f -> containsNested(f.typeSpec()));
         sb.append("            long _seen = 0L;\n");
-        sb.append("            while (_c.nextField()) {\n");
+        String loopInd = hasNested ? "                " : "            ";
+        if (hasNested) {
+            sb.append("            try {\n");
+        }
+        sb.append(loopInd).append("while (_c.nextField()) {\n");
         if (keyTable) {
-            sb.append("                int _k = _c.fieldIndexTable(KEYS, HASHES, SLOTS);\n");
+            sb.append(loopInd).append("    int _k = _c.fieldIndexTable(KEYS, HASHES, SLOTS);\n");
         } else {
-            sb.append("                int _k = _c.fieldIndexHashed(KEYS, HASHES);\n");
+            sb.append(loopInd).append("    int _k = _c.fieldIndexHashed(KEYS, HASHES);\n");
         }
-        sb.append("                if (_k < 0) {\n");
-        sb.append("                    if (_k == io.hyperfoil.tools.jjq.value.JqValues.JqCursor.UNKNOWN_FIELD\n");
-        sb.append("                            && (_mapper == null || !_mapper.isFailOnUnknownProperties())\n");
-        sb.append("                            && _c.skipUnknownField()) {\n");
-        sb.append("                        continue;\n");
-        sb.append("                    }\n");
-        sb.append("                    throw io.hyperfoil.tools.jjq.mapper.DirectReadFallbackException.INSTANCE;\n");
-        sb.append("                }\n");
+        sb.append(loopInd).append("    if (_k < 0) {\n");
+        sb.append(loopInd).append("        if (_k == io.hyperfoil.tools.jjq.value.JqValues.JqCursor.UNKNOWN_FIELD\n");
+        sb.append(loopInd).append("                && (_mapper == null || !_mapper.isFailOnUnknownProperties())\n");
+        sb.append(loopInd).append("                && _c.skipUnknownField()) {\n");
+        sb.append(loopInd).append("            continue;\n");
+        sb.append(loopInd).append("        }\n");
+        sb.append(loopInd).append("        throw io.hyperfoil.tools.jjq.mapper.DirectReadFallbackException.INSTANCE;\n");
+        sb.append(loopInd).append("    }\n");
         if (hasAliases) {
-            sb.append("                int _slot = KEY_TO_FIELD[_k];\n");
+            sb.append(loopInd).append("    int _slot = KEY_TO_FIELD[_k];\n");
         } else {
-            sb.append("                int _slot = _k;\n");
+            sb.append(loopInd).append("    int _slot = _k;\n");
         }
-        sb.append("                long _bit = 1L << _slot;\n");
-        sb.append("                if ((_seen & _bit) != 0L) throw io.hyperfoil.tools.jjq.mapper.DirectReadFallbackException.INSTANCE;\n");
-        sb.append("                _seen |= _bit;\n");
-        sb.append("                if (!_c.expectColon()) throw io.hyperfoil.tools.jjq.mapper.DirectReadFallbackException.INSTANCE;\n");
-        sb.append("                var _pk = _c.peekValue();\n");
-        sb.append("                switch (_slot) {\n");
+        sb.append(loopInd).append("    long _bit = 1L << _slot;\n");
+        sb.append(loopInd).append("    if ((_seen & _bit) != 0L) throw io.hyperfoil.tools.jjq.mapper.DirectReadFallbackException.INSTANCE;\n");
+        sb.append(loopInd).append("    _seen |= _bit;\n");
+        sb.append(loopInd).append("    if (!_c.expectColon()) throw io.hyperfoil.tools.jjq.mapper.DirectReadFallbackException.INSTANCE;\n");
+        sb.append(loopInd).append("    var _pk = _c.peekValue();\n");
+        sb.append(loopInd).append("    switch (_slot) {\n");
         for (int i = 0; i < bindable.size(); i++) {
             FieldSpec f = bindable.get(i);
-            sb.append("                    case ").append(i).append(" -> {\n");
-            emitFieldDecode(sb, f.typeSpec(), "_v" + i, enumHelpers, "                        ");
-            sb.append("                    }\n");
+            sb.append(loopInd).append("        case ").append(i).append(" -> {\n");
+            emitFieldDecode(sb, f.typeSpec(), f.wireName(), "_v" + i, enumHelpers, loopInd + "            ");
+            sb.append(loopInd).append("        }\n");
         }
-        sb.append("                    default -> throw io.hyperfoil.tools.jjq.mapper.DirectReadFallbackException.INSTANCE;\n");
-        sb.append("                }\n");
-        sb.append("            }\n");
+        sb.append(loopInd).append("        default -> throw io.hyperfoil.tools.jjq.mapper.DirectReadFallbackException.INSTANCE;\n");
+        sb.append(loopInd).append("    }\n");
+        sb.append(loopInd).append("}\n");
+        if (hasNested) {
+            sb.append("            } catch (io.hyperfoil.tools.jjq.mapper.JqMapperException _e) {\n");
+            sb.append("                if (_checkEnd) throw io.hyperfoil.tools.jjq.mapper.DirectReader.userFailure(_e);\n");
+            sb.append("                throw _e;\n");
+            sb.append("            }\n");
+        }
         sb.append("            if (_checkEnd && !_c.endInput()) throw io.hyperfoil.tools.jjq.mapper.DirectReadFallbackException.INSTANCE;\n");
 
         // Required checks run after full syntax validation
@@ -453,17 +464,22 @@ final class DirectReaderCodeGenerator {
         sb.append("    }\n");
     }
 
-    private static void emitFieldDecode(StringBuilder sb, TypeSpec spec, String targetVar,
+    private static boolean containsNested(TypeSpec spec) {
+        return spec != null && (spec.kind() == Kind.NESTED || containsNested(spec.inner()));
+    }
+
+    private static void emitFieldDecode(StringBuilder sb, TypeSpec spec, String fieldWire, String targetVar,
                                         Map<String, String> enumHelpers, String ind) {
         sb.append(ind).append("if (_pk == io.hyperfoil.tools.jjq.value.JqValues.JqCursor.ValueKind.NULL) {\n");
         sb.append(ind).append("    if (!_c.readNull()) throw io.hyperfoil.tools.jjq.mapper.DirectReadFallbackException.INSTANCE;\n");
         sb.append(ind).append("    ").append(targetVar).append(" = ").append(defaultExpr(spec)).append(";\n");
         sb.append(ind).append("} else {\n");
-        emitNonNullDecode(sb, spec, targetVar, "_pk", enumHelpers, ind + "    ");
+        emitNonNullDecode(sb, spec, fieldWire, null, targetVar, "_pk", enumHelpers, ind + "    ");
         sb.append(ind).append("}\n");
     }
 
-    private static void emitNonNullDecode(StringBuilder sb, TypeSpec spec, String targetVar, String pkVar,
+    private static void emitNonNullDecode(StringBuilder sb, TypeSpec spec, String fieldWire, String innerPathArg,
+                                          String targetVar, String pkVar,
                                           Map<String, String> enumHelpers, String ind) {
         switch (spec.kind()) {
             case STRING -> {
@@ -528,20 +544,29 @@ final class DirectReaderCodeGenerator {
             }
             case NESTED -> {
                 sb.append(ind).append(targetVar).append(" = io.hyperfoil.tools.jjq.mapper.DirectReader.readNested(")
-                  .append(spec.javaType()).append(".class, _c, _mapper);\n");
+                  .append(spec.javaType()).append(".class, _c, _mapper, \"")
+                  .append(escapeJava(fieldWire)).append("\"");
+                if (innerPathArg != null) {
+                    sb.append(", ").append(innerPathArg);
+                }
+                sb.append(");\n");
             }
             case OPTIONAL -> {
                 sb.append(ind).append(spec.inner().javaType()).append(" _optVal;\n");
-                emitNonNullDecode(sb, spec.inner(), "_optVal", pkVar, enumHelpers, ind);
+                emitNonNullDecode(sb, spec.inner(), fieldWire, null, "_optVal", pkVar, enumHelpers, ind);
                 sb.append(ind).append(targetVar).append(" = java.util.Optional.of(_optVal);\n");
             }
             case LIST, SET, ARRAY -> {
                 String elemType = spec.inner().javaType();
+                boolean nestedElem = spec.inner().kind() == Kind.NESTED;
                 String collImpl = spec.kind() == Kind.SET
                         ? "java.util.LinkedHashSet<" + elemType + ">"
                         : "java.util.ArrayList<" + elemType + ">";
                 sb.append(ind).append("if (!_c.beginArray()) throw io.hyperfoil.tools.jjq.mapper.DirectReadFallbackException.INSTANCE;\n");
                 sb.append(ind).append("var _coll = new ").append(collImpl).append("();\n");
+                if (nestedElem) {
+                    sb.append(ind).append("int _idx = 0;\n");
+                }
                 sb.append(ind).append("while (_c.nextElement()) {\n");
                 sb.append(ind).append("    var _ep = _c.peekValue();\n");
                 sb.append(ind).append("    if (_ep == io.hyperfoil.tools.jjq.value.JqValues.JqCursor.ValueKind.NULL) {\n");
@@ -549,9 +574,13 @@ final class DirectReaderCodeGenerator {
                 sb.append(ind).append("        _coll.add(null);\n");
                 sb.append(ind).append("    } else {\n");
                 sb.append(ind).append("        ").append(elemType).append(" _elem;\n");
-                emitNonNullDecode(sb, spec.inner(), "_elem", "_ep", enumHelpers, ind + "        ");
+                emitNonNullDecode(sb, spec.inner(), fieldWire, nestedElem ? "_idx" : null,
+                        "_elem", "_ep", enumHelpers, ind + "        ");
                 sb.append(ind).append("        _coll.add(_elem);\n");
                 sb.append(ind).append("    }\n");
+                if (nestedElem) {
+                    sb.append(ind).append("    _idx++;\n");
+                }
                 sb.append(ind).append("}\n");
                 if (spec.kind() == Kind.ARRAY) {
                     sb.append(ind).append(targetVar).append(" = _coll.toArray(new ").append(elemType).append("[0]);\n");
@@ -561,6 +590,7 @@ final class DirectReaderCodeGenerator {
             }
             case MAP -> {
                 String valType = spec.inner().javaType();
+                boolean nestedVal = spec.inner().kind() == Kind.NESTED;
                 sb.append(ind).append("if (!_c.beginObject()) throw io.hyperfoil.tools.jjq.mapper.DirectReadFallbackException.INSTANCE;\n");
                 sb.append(ind).append("var _map = new java.util.LinkedHashMap<String, ").append(valType).append(">();\n");
                 sb.append(ind).append("while (_c.nextField()) {\n");
@@ -572,7 +602,8 @@ final class DirectReaderCodeGenerator {
                 sb.append(ind).append("        _map.put(_mk, null);\n");
                 sb.append(ind).append("    } else {\n");
                 sb.append(ind).append("        ").append(valType).append(" _mv;\n");
-                emitNonNullDecode(sb, spec.inner(), "_mv", "_mp", enumHelpers, ind + "        ");
+                emitNonNullDecode(sb, spec.inner(), fieldWire, nestedVal ? "_mk" : null,
+                        "_mv", "_mp", enumHelpers, ind + "        ");
                 sb.append(ind).append("        _map.put(_mk, _mv);\n");
                 sb.append(ind).append("    }\n");
                 sb.append(ind).append("}\n");

@@ -115,11 +115,21 @@ public class JjqProcessor {
     /** Cursor read for plain-enum fields (#206): Enum.valueOf on the wire name. */
     private static final MethodDesc M_READ_ENUM = MethodDesc.of(
             JqValues.JqCursor.class, "readEnum", java.lang.Enum.class, Class.class);
-    /** Bridge for list/array elements and nested fields (#206/#7): converts
-     *  any per-element/per-field failure into a whole-document fallback. */
-    private static final MethodDesc M_READ_ELEMENT = MethodDesc.of(
+    /** Bridges for nested fields, collection elements and map values (#206/#7/#262):
+     *  convert non-user failures into whole-document fallback while propagating
+     *  user constructor/setter failures with their enclosing path segments. */
+    private static final MethodDesc M_READ_ELEMENT_FIELD = MethodDesc.of(
             DirectReader.class, "readElementAt", Object.class,
-            DirectReader.class, JqValues.JqCursor.class, JqMapper.class);
+            DirectReader.class, JqValues.JqCursor.class, JqMapper.class, String.class);
+    private static final MethodDesc M_READ_ELEMENT_INDEX = MethodDesc.of(
+            DirectReader.class, "readElementAt", Object.class,
+            DirectReader.class, JqValues.JqCursor.class, JqMapper.class, String.class, int.class);
+    private static final MethodDesc M_READ_ELEMENT_KEY = MethodDesc.of(
+            DirectReader.class, "readElementAt", Object.class,
+            DirectReader.class, JqValues.JqCursor.class, JqMapper.class, String.class, String.class);
+    private static final MethodDesc M_DR_USER_FAILURE = MethodDesc.of(
+            DirectReader.class, "userFailure", DirectReadFallbackException.class,
+            JqMapperException.class);
     /** Cursor array iteration for collection fields and top-level readers (#7). */
     private static final MethodDesc M_BEGIN_ARRAY = MethodDesc.of(
             JqValues.JqCursor.class, "beginArray", boolean.class);
@@ -1278,7 +1288,7 @@ public class JjqProcessor {
             // and into readAt() (list elements: loop then tail, no
             // endInput, which is document-scoped and belongs to the list
             // reader's outer frame).
-            FieldLoopEmitter emitFieldLoop = (bc, cursor, self, mapper) -> {
+            FieldLoopEmitter emitFieldLoop = (bc, cursor, self, mapper, wrapNestedFailure) -> {
                 // Typed locals start at their mapping defaults (JVM
                 // defaults): absent fields and explicit nulls both bind
                 // these, exactly like the tree-based mapping.
@@ -1290,61 +1300,72 @@ public class JjqProcessor {
                 // (long covers the >32-field grouped readers; narrow readers
                 // used to carry one boolean local per field).
                 LocalVar seenBits = bc.localVar("seenBits", 0L);
-                bc.while_(cond -> cond.yield(cond.invokeVirtual(mNext, cursor)), body -> {
-                    LocalVar key = body.localVar("k", keyTable
-                            ? body.invokeVirtual(mIndex, cursor,
-                                    body.get(self.field(keysDesc)),
-                                    body.get(self.field(hashesDesc)),
-                                    body.get(self.field(keySlotsDesc)))
-                            : body.invokeVirtual(mIndex, cursor,
-                                    body.get(self.field(keysDesc)),
-                                    body.get(self.field(hashesDesc))));
-                    body.ifElse(body.lt(key, 0), t -> {
-                        t.if_(t.ne(key, Const.of(JqValues.JqCursor.UNKNOWN_FIELD)),
-                                f -> f.throw_(f.getStaticField(FALLBACK_INSTANCE)));
-                        t.if_(t.isNotNull(mapper), nn -> nn.if_(
-                                nn.invokeVirtual(mFailOnUnknown, mapper),
-                                f -> f.throw_(f.getStaticField(FALLBACK_INSTANCE))));
-                        ifNotFallback(t, t.invokeVirtual(mSkipUnknown, cursor));
-                    }, e -> {
-                        // Aliased readers map the matched key slot to its
-                        // field; the duplicate check and dispatch switch on the
-                        // FIELD, so a primary-plus-alias double spelling of one
-                        // field falls back (the tree path's last-wins is not
-                        // expressible as presence bits) while alias-only
-                        // documents bind directly. Readers without aliases keep
-                        // key == field index, byte-identical to the historical
-                        // dispatch.
-                        LocalVar slot = hasAliases
-                                ? e.localVar("fk", e.get(self.field(keyToFieldDesc)).elem(key))
-                                : key;
-                        LocalVar bit = e.localVar("bit", e.shl(Const.of(1L), slot));
-                        e.if_(e.ne(e.and(seenBits, bit), Const.of(0L)),
-                                t -> t.throw_(t.getStaticField(FALLBACK_INSTANCE)));
-                        e.set(seenBits, e.or(seenBits, bit));
-                        e.switch_(slot, sc -> {
-                            for (int i = 0; i < fields.size(); i++) {
-                                if (grouped) {
-                                    int fi = i;
-                                    sc.caseOf(i, b -> {
-                                        b.set(values.get(fi), hasNested
-                                                ? b.invokeVirtual(fieldReaders.get(fi), self, cursor, mapper)
-                                                : b.invokeVirtual(fieldReaders.get(fi), self, cursor));
-                                    });
-                                } else {
-                                    emitFieldCase(sc, i, fields.get(i), cursor, values.get(i),
-                                            self, mapper, nestedReaderFields, arrayTemplateFields,
-                                            wireEnumHelpers,
-                                            cNull,
-                                            mColon, mPeek, cString, cNumber, cTrue, cFalse,
-                                            mReadString, mReadLong, mLongValue, mReadInt,
-                                            mIntValue, mReadBool, mBoolValue, mReadNull);
+                java.util.function.Consumer<BlockCreator> emitWhile = loopBc -> {
+                    loopBc.while_(cond -> cond.yield(cond.invokeVirtual(mNext, cursor)), body -> {
+                        LocalVar key = body.localVar("k", keyTable
+                                ? body.invokeVirtual(mIndex, cursor,
+                                        body.get(self.field(keysDesc)),
+                                        body.get(self.field(hashesDesc)),
+                                        body.get(self.field(keySlotsDesc)))
+                                : body.invokeVirtual(mIndex, cursor,
+                                        body.get(self.field(keysDesc)),
+                                        body.get(self.field(hashesDesc))));
+                        body.ifElse(body.lt(key, 0), t -> {
+                            t.if_(t.ne(key, Const.of(JqValues.JqCursor.UNKNOWN_FIELD)),
+                                    f -> f.throw_(f.getStaticField(FALLBACK_INSTANCE)));
+                            t.if_(t.isNotNull(mapper), nn -> nn.if_(
+                                    nn.invokeVirtual(mFailOnUnknown, mapper),
+                                    f -> f.throw_(f.getStaticField(FALLBACK_INSTANCE))));
+                            ifNotFallback(t, t.invokeVirtual(mSkipUnknown, cursor));
+                        }, e -> {
+                            // Aliased readers map the matched key slot to its
+                            // field; the duplicate check and dispatch switch on the
+                            // FIELD, so a primary-plus-alias double spelling of one
+                            // field falls back (the tree path's last-wins is not
+                            // expressible as presence bits) while alias-only
+                            // documents bind directly. Readers without aliases keep
+                            // key == field index, byte-identical to the historical
+                            // dispatch.
+                            LocalVar slot = hasAliases
+                                    ? e.localVar("fk", e.get(self.field(keyToFieldDesc)).elem(key))
+                                    : key;
+                            LocalVar bit = e.localVar("bit", e.shl(Const.of(1L), slot));
+                            e.if_(e.ne(e.and(seenBits, bit), Const.of(0L)),
+                                    t -> t.throw_(t.getStaticField(FALLBACK_INSTANCE)));
+                            e.set(seenBits, e.or(seenBits, bit));
+                            e.switch_(slot, sc -> {
+                                for (int i = 0; i < fields.size(); i++) {
+                                    if (grouped) {
+                                        int fi = i;
+                                        sc.caseOf(i, b -> {
+                                            b.set(values.get(fi), hasNested
+                                                    ? b.invokeVirtual(fieldReaders.get(fi), self, cursor, mapper)
+                                                    : b.invokeVirtual(fieldReaders.get(fi), self, cursor));
+                                        });
+                                    } else {
+                                        emitFieldCase(sc, i, fields.get(i), cursor, values.get(i),
+                                                self, mapper, nestedReaderFields, arrayTemplateFields,
+                                                wireEnumHelpers,
+                                                cNull,
+                                                mColon, mPeek, cString, cNumber, cTrue, cFalse,
+                                                mReadString, mReadLong, mLongValue, mReadInt,
+                                                mIntValue, mReadBool, mBoolValue, mReadNull);
+                                    }
                                 }
-                            }
-                            sc.default_(b -> b.throw_(b.getStaticField(FALLBACK_INSTANCE)));
+                                sc.default_(b -> b.throw_(b.getStaticField(FALLBACK_INSTANCE)));
+                            });
                         });
                     });
-                });
+                };
+                if (wrapNestedFailure) {
+                    bc.try_(tc -> {
+                        tc.body(emitWhile);
+                        tc.catch_(JqMapperException.class, "e", (b2, ex) -> b2.throw_(
+                                b2.invokeStatic(M_DR_USER_FAILURE, List.of(ex))));
+                    });
+                } else {
+                    emitWhile.accept(bc);
+                }
                 return new ReaderLoopState(values, seenBits);
             };
             java.util.function.BiConsumer<ReaderLoopState, io.quarkus.gizmo2.creator.BlockCreator> emitTail =
@@ -1438,7 +1459,7 @@ public class JjqProcessor {
                             bc.invokeStatic(mStrict, List.of(json)));
                     ifNotFallback(bc, bc.invokeVirtual(mBeginDoc, cursor));
                     ifNotFallback(bc, bc.invokeVirtual(mBeginObj, cursor));
-                    ReaderLoopState state = emitFieldLoop.emit(bc, cursor, mc.this_(), mapperParam);
+                    ReaderLoopState state = emitFieldLoop.emit(bc, cursor, mc.this_(), mapperParam, hasNested);
                     ifNotFallback(bc, bc.invokeVirtual(mEnd, cursor));
                     emitTail.accept(state, bc);
                 });
@@ -1449,15 +1470,15 @@ public class JjqProcessor {
                 // loop, required checks and construction as read(), minus
                 // the document framing (beginDocument/endInput belong to
                 // the caller). The bridge on DirectReader converts any
-                // element failure into a fallback so the list falls back
-                // whole and the tree path reports indexed errors.
+                // non-user element failure into a fallback while propagating
+                // user constructor/setter failures with their enclosing path.
                 mc.returning(Object.class);
                 var cursorParam = mc.parameter("cursor", JqValues.JqCursor.class);
                 var mapperParam = mc.parameter("mapper", JqMapper.class);
                 mc.body(bc -> {
                     LocalVar cursor = bc.localVar("cursor", cursorParam);
                     ifNotFallback(bc, bc.invokeVirtual(mBeginObj, cursor));
-                    ReaderLoopState state = emitFieldLoop.emit(bc, cursor, mc.this_(), mapperParam);
+                    ReaderLoopState state = emitFieldLoop.emit(bc, cursor, mc.this_(), mapperParam, false);
                     emitTail.accept(state, bc);
                 });
             });
@@ -1471,7 +1492,7 @@ public class JjqProcessor {
     @FunctionalInterface
     private interface FieldLoopEmitter {
         ReaderLoopState emit(io.quarkus.gizmo2.creator.BlockCreator bc, LocalVar cursor,
-                Expr self, Expr mapper);
+                Expr self, Expr mapper, boolean wrapNestedFailure);
     }
 
     /** Generated reader class name for top-level {@code List<elementType>} documents. */
@@ -1808,12 +1829,12 @@ public class JjqProcessor {
             }
             case RECORD -> {
                 // Nested eligible type: delegate to its colocated reader at
-                // the cursor through the same bridge list/array readers
-                // use, so any nested failure (fallback signal, required
-                // field, construction) becomes a whole-document fallback
-                // and the tree path reports the full nested path.
-                e.set(value, e.cast(e.invokeStatic(M_READ_ELEMENT,
-                        List.of(e.get(self.field(nestedReaders.get(field))), cursor, mapper)),
+                // the cursor, prepending the field wire name on user
+                // constructor/setter failure while falling back on non-user
+                // failures (#206/#7/#262).
+                e.set(value, e.cast(e.invokeStatic(M_READ_ELEMENT_FIELD,
+                        List.of(e.get(self.field(nestedReaders.get(field))), cursor, mapper,
+                                Const.of(field.wireName()))),
                         javaType));
             }
             case LIST, SET, ARRAY -> {
@@ -1869,7 +1890,7 @@ public class JjqProcessor {
                     e.set(value, e.invokeStatic(M_OPTIONAL_OF, map));
                 } else {
                     Expr inner = emitElementDecode(e, innerKind, innerClass, peek,
-                            cursor, self, mapper, field, nestedReaders, wireEnumHelpers,
+                            cursor, self, mapper, field, null, false, nestedReaders, wireEnumHelpers,
                             cString, cNumber, cTrue, cFalse,
                             mReadString, mReadLong, mLongValue, mReadInt, mIntValue,
                             mReadBool, mBoolValue);
@@ -1978,7 +1999,7 @@ public class JjqProcessor {
                     },
                     el -> el.invokeVirtual(M_MAP_PUT, map, key,
                             emitElementDecode(el, valueKind, valueClass, valPeek,
-                                    cursor, self, mapper, owner, nestedReaders,
+                                    cursor, self, mapper, owner, key, false, nestedReaders,
                                     wireEnumHelpers,
                                     cString, cNumber, cTrue, cFalse,
                                     mReadString, mReadLong, mLongValue, mReadInt,
@@ -2014,6 +2035,8 @@ public class JjqProcessor {
             // type).
             LocalVar list = e.localVar("c_" + javaName, java.util.ArrayList.class,
                     e.new_(ConstructorDesc.of(java.util.ArrayList.class)));
+            LocalVar idx = elementKind == TypeConverter.Kind.RECORD
+                    ? e.localVar("idx_" + javaName, 0) : null;
             e.while_(cond -> cond.yield(cond.invokeVirtual(M_NEXT_ELEMENT, cursor)), body -> {
                 LocalVar elementPeek = body.localVar("pke_" + javaName,
                         body.invokeVirtual(mPeek, cursor));
@@ -2024,11 +2047,14 @@ public class JjqProcessor {
                         },
                         el -> el.invokeVirtual(M_LIST_ADD, list,
                                 emitElementDecode(el, elementKind, elementClass, elementPeek,
-                                        cursor, self, mapper, owner, nestedReaders,
+                                        cursor, self, mapper, owner, idx, true, nestedReaders,
                                         wireEnumHelpers,
                                         cString, cNumber, cTrue, cFalse,
                                         mReadString, mReadLong, mLongValue, mReadInt,
                                         mIntValue, mReadBool, mBoolValue)));
+                if (idx != null) {
+                    body.set(idx, body.add(idx, Const.of(1)));
+                }
             });
             return e.cast(e.invokeVirtual(M_LIST_TO_ARRAY, list,
                     e.get(self.field(arrayTemplates.get(owner)))), declaredType);
@@ -2041,6 +2067,8 @@ public class JjqProcessor {
         MethodDesc mAdd = isSet ? M_SET_ADD : M_LIST_ADD;
         LocalVar collection = e.localVar("c_" + javaName, impl,
                 e.new_(ConstructorDesc.of(impl)));
+        LocalVar idx = elementKind == TypeConverter.Kind.RECORD
+                ? e.localVar("idx_" + javaName, 0) : null;
         e.while_(cond -> cond.yield(cond.invokeVirtual(M_NEXT_ELEMENT, cursor)), body -> {
             LocalVar elementPeek = body.localVar("pke_" + javaName,
                     body.invokeVirtual(mPeek, cursor));
@@ -2051,11 +2079,14 @@ public class JjqProcessor {
                     },
                     el -> el.invokeVirtual(mAdd, collection,
                             emitElementDecode(el, elementKind, elementClass, elementPeek,
-                                    cursor, self, mapper, owner, nestedReaders,
+                                    cursor, self, mapper, owner, idx, true, nestedReaders,
                                     wireEnumHelpers,
                                     cString, cNumber, cTrue, cFalse,
                                     mReadString, mReadLong, mLongValue, mReadInt,
                                     mIntValue, mReadBool, mBoolValue)));
+            if (idx != null) {
+                body.set(idx, body.add(idx, Const.of(1)));
+            }
         });
         return collection;
     }
@@ -2074,7 +2105,8 @@ public class JjqProcessor {
      */
     private static Expr emitElementDecode(BlockCreator e, TypeConverter.Kind kind,
             Class<?> javaType, LocalVar peek, Expr cursor, Expr self, Expr mapper,
-            BindingSchema.Field owner, Map<BindingSchema.Field, FieldDesc> nestedReaders,
+            BindingSchema.Field owner, Expr indexOrKey, boolean isIndex,
+            Map<BindingSchema.Field, FieldDesc> nestedReaders,
             Map<Class<?>, MethodDesc> wireEnumHelpers,
             Const cString, Const cNumber, Const cTrue, Const cFalse,
             MethodDesc mReadString, MethodDesc mReadLong, MethodDesc mLongValue,
@@ -2141,11 +2173,17 @@ public class JjqProcessor {
                 return e.cast(v, javaType);
             }
             case RECORD -> {
-                // Nested eligible element: same bridge as record fields and
-                // top-level list readers (element failures become a
-                // whole-document fallback, tree reports indexed paths).
-                return e.cast(e.invokeStatic(M_READ_ELEMENT,
-                        List.of(e.get(self.field(nestedReaders.get(owner))), cursor, mapper)),
+                // Nested eligible element: propagate user constructor/setter
+                // failures with their enclosing path segment(s) while falling
+                // back on non-user failures (#262).
+                Expr reader = e.get(self.field(nestedReaders.get(owner)));
+                if (indexOrKey == null) {
+                    return e.cast(e.invokeStatic(M_READ_ELEMENT_FIELD,
+                            List.of(reader, cursor, mapper, Const.of(owner.wireName()))),
+                            javaType);
+                }
+                return e.cast(e.invokeStatic(isIndex ? M_READ_ELEMENT_INDEX : M_READ_ELEMENT_KEY,
+                        List.of(reader, cursor, mapper, Const.of(owner.wireName()), indexOrKey)),
                         javaType);
             }
             default -> throw new IllegalArgumentException(

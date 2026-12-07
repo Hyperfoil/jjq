@@ -739,4 +739,80 @@ class ReflectionDirectDeserParityTest {
         assertInstanceOf(IllegalStateException.class, pojoSetterEx.getCause());
         assertEquals(1, rejectingCalls);
     }
+
+    record RejectingListWrapper(List<Rejecting> items) {}
+    record RejectingArrayWrapper(Rejecting[] items) {}
+    record RejectingHolder(Rejecting r) {}
+    record RejectingMapHolder(Map<String, Rejecting> m) {}
+    record RejectingCreatorHolder(RejectingCreator c) {}
+    record RejectingSetterHolder(RejectingSetterPojo p) {}
+
+    @Test
+    void nestedAndListRejectingConstructorsDoNotRetryOrLosePath() {
+        // Issue #262: reflection direct-read containers propagate user failures with paths & calls == 1
+        byte[] listJson = "{\"items\":[null,{\"x\":1}]}".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        rejectingCalls = 0;
+        JqMapperException listEx = assertThrows(JqMapperException.class,
+                () -> mapper.fromJsonStrict(listJson, RejectingListWrapper.class));
+        assertInstanceOf(IllegalStateException.class, listEx.getCause());
+        assertTrue(listEx.getMessage().contains("$.items[1]"), listEx.getMessage());
+        assertEquals(1, rejectingCalls);
+
+        rejectingCalls = 0;
+        JqMapperException lenientListEx = assertThrows(JqMapperException.class,
+                () -> mapper.fromJson(listJson, RejectingListWrapper.class));
+        assertInstanceOf(IllegalStateException.class, lenientListEx.getCause());
+        assertTrue(lenientListEx.getMessage().contains("$.items[1]"), lenientListEx.getMessage());
+        assertEquals(1, rejectingCalls);
+
+        // Trailing syntax error preserves syntax-before-binding without retrying
+        rejectingCalls = 0;
+        assertThrows(IllegalArgumentException.class,
+                () -> mapper.fromJsonStrict("{\"items\":[null,{\"x\":1},]}".getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                        RejectingListWrapper.class));
+        assertEquals(1, rejectingCalls);
+
+        // Array field
+        rejectingCalls = 0;
+        JqMapperException arrEx = assertThrows(JqMapperException.class,
+                () -> mapper.fromJsonStrict(listJson, RejectingArrayWrapper.class));
+        assertInstanceOf(IllegalStateException.class, arrEx.getCause());
+        assertTrue(arrEx.getMessage().contains("$.items[1]"), arrEx.getMessage());
+        assertEquals(1, rejectingCalls);
+
+        // Direct nested object field
+        rejectingCalls = 0;
+        JqMapperException holderEx = assertThrows(JqMapperException.class,
+                () -> mapper.fromJsonStrict("{\"r\":{\"x\":1}}".getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                        RejectingHolder.class));
+        assertInstanceOf(IllegalStateException.class, holderEx.getCause());
+        assertTrue(holderEx.getMessage().contains("$.r"), holderEx.getMessage());
+        assertEquals(1, rejectingCalls);
+
+        // Map field
+        rejectingCalls = 0;
+        JqMapperException mapEx = assertThrows(JqMapperException.class,
+                () -> mapper.fromJsonStrict("{\"m\":{\"k\":{\"x\":1}}}".getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                        RejectingMapHolder.class));
+        assertInstanceOf(IllegalStateException.class, mapEx.getCause());
+        assertTrue(mapEx.getMessage().contains("$.m.k"), mapEx.getMessage());
+        assertEquals(1, rejectingCalls);
+
+        // Nested @JqCreator and nested POJO setter failures
+        rejectingCalls = 0;
+        JqMapperException creatorEx = assertThrows(JqMapperException.class,
+                () -> mapper.fromJsonStrict("{\"c\":{\"x\":1}}".getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                        RejectingCreatorHolder.class));
+        assertInstanceOf(IllegalStateException.class, creatorEx.getCause());
+        assertTrue(creatorEx.getMessage().contains("$.c"), creatorEx.getMessage());
+        assertEquals(1, rejectingCalls);
+
+        rejectingCalls = 0;
+        JqMapperException setterEx = assertThrows(JqMapperException.class,
+                () -> mapper.fromJsonStrict("{\"p\":{\"x\":1}}".getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                        RejectingSetterHolder.class));
+        assertInstanceOf(IllegalStateException.class, setterEx.getCause());
+        assertTrue(setterEx.getMessage().contains("$.p"), setterEx.getMessage());
+        assertEquals(1, rejectingCalls);
+    }
 }

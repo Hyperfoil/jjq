@@ -7,7 +7,7 @@ package io.hyperfoil.tools.jjq.mapper;
  */
 public class JqMapperException extends RuntimeException {
 
-    private final boolean userInvocationFailure;
+    private boolean userInvocationFailure;
 
     /**
      * Creates a new mapper exception with the given message.
@@ -37,6 +37,11 @@ public class JqMapperException extends RuntimeException {
 
     boolean isUserInvocationFailure() {
         return userInvocationFailure;
+    }
+
+    JqMapperException markUserInvocationFailure() {
+        this.userInvocationFailure = true;
+        return this;
     }
 
     // Path segments prepended while unwinding through nested structures:

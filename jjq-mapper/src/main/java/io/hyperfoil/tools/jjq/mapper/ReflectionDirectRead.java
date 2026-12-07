@@ -293,6 +293,13 @@ final class ReflectionDirectRead {
             if (!c.expectColon()) throw FALLBACK;
             try {
                 args[slots[k].targetIndex] = decodeValue(c, slots[k], mapper, depth);
+            } catch (JqMapperException e) {
+                if (e.isUserInvocationFailure()) {
+                    e.prependPath(slots[k].field.jsonName());
+                    if (checkEnd) throw DirectReader.userFailure(e);
+                    throw e;
+                }
+                throw FALLBACK;
             } catch (RuntimeException e) {
                 // Conversion failures (bridge kinds) fall back so the tree
                 // path reports them with its own ordering and paths.
@@ -315,12 +322,11 @@ final class ReflectionDirectRead {
             } catch (Error err) {
                 throw err;
             } catch (JqMapperException e) {
-                if (creatorLabel != null) throw e;
+                if (creatorLabel != null) throw e.markUserInvocationFailure();
                 throw DirectReader.constructFailed(type, e);
             } catch (Throwable t) {
                 if (creatorLabel != null) {
-                    throw new JqMapperException("Failed to invoke " + creatorLabel
-                            + " for " + type.getName(), t);
+                    throw DirectReader.creatorFailed(creatorLabel, type, t);
                 }
                 throw DirectReader.constructFailed(type, t);
             }
@@ -435,8 +441,15 @@ final class ReflectionDirectRead {
                 java.util.Collection<Object> coll = s.kind == TypeConverter.Kind.SET
                         ? (s.raw == HashSet.class ? new HashSet<>() : new LinkedHashSet<>())
                         : new ArrayList<>();
+                int idx = 0;
                 while (c.nextElement()) {
-                    coll.add(decodeValue(c, s.element, mapper, depth));
+                    try {
+                        coll.add(decodeValue(c, s.element, mapper, depth));
+                    } catch (JqMapperException e) {
+                        if (e.isUserInvocationFailure()) throw e.prependPath(idx);
+                        throw FALLBACK;
+                    }
+                    idx++;
                 }
                 return coll;
             }
@@ -454,8 +467,15 @@ final class ReflectionDirectRead {
                 if (component == char.class) return DirectReader.readCharArray(c);
                 if (!c.beginArray()) throw FALLBACK;
                 List<Object> elements = new ArrayList<>();
+                int idx = 0;
                 while (c.nextElement()) {
-                    elements.add(decodeValue(c, s.element, mapper, depth));
+                    try {
+                        elements.add(decodeValue(c, s.element, mapper, depth));
+                    } catch (JqMapperException e) {
+                        if (e.isUserInvocationFailure()) throw e.prependPath(idx);
+                        throw FALLBACK;
+                    }
+                    idx++;
                 }
                 Object array = java.lang.reflect.Array.newInstance(component, elements.size());
                 for (int i = 0; i < elements.size(); i++) {
@@ -469,7 +489,12 @@ final class ReflectionDirectRead {
                 while (c.nextField()) {
                     String key = c.readObjectKey();
                     if (key == null || map.containsKey(key) || !c.expectColon()) throw FALLBACK;
-                    map.put(key, decodeValue(c, s.element, mapper, depth));
+                    try {
+                        map.put(key, decodeValue(c, s.element, mapper, depth));
+                    } catch (JqMapperException e) {
+                        if (e.isUserInvocationFailure()) throw e.prependPath(key);
+                        throw FALLBACK;
+                    }
                 }
                 return map;
             }
