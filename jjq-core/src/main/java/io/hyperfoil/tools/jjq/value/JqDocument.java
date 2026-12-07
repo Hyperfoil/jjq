@@ -114,10 +114,10 @@ public final class JqDocument {
      * {@link JqValues#serializeToBytes(JqValue) JqValues.serializeToBytes(toJqValue())}.
      */
     public byte[] toJsonBytes() {
-        BytOutput out = new BytOutput(new byte[Math.max(32, sourceLength)]);
+        BytOutput out = BytOutput.forExactSize(Math.max(32, sourceLength));
         var reader = new JqValues.JsonByteReader(data, sourceOffset, sourceOffset + sourceLength);
         appendTapeToBytes(out, reader, 0);
-        return out.pos == out.buf.length ? out.buf : out.toByteArray();
+        return out.toByteArray();
     }
 
     /**
@@ -126,7 +126,7 @@ public final class JqDocument {
      */
     public void writeTo(OutputStream out) throws IOException {
         Objects.requireNonNull(out, "out");
-        BytOutput buf = new BytOutput(new byte[Math.max(32, sourceLength)]);
+        BytOutput buf = new BytOutput(new byte[JqValues.withSerializeHeadroom(Math.max(32, sourceLength))]);
         var reader = new JqValues.JsonByteReader(data, sourceOffset, sourceOffset + sourceLength);
         appendTapeToBytes(buf, reader, 0);
         out.write(buf.buf, 0, buf.pos);

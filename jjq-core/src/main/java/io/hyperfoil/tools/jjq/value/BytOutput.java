@@ -45,18 +45,42 @@ public final class BytOutput {
     byte[] buf;
     int pos;
     private char[] charScratch;
+    private final boolean parkOnFirstGrow;
+    private byte[] overflowHead;
+    private int overflowHeadLen;
 
     public BytOutput(int initialCapacity) {
         this.buf = new byte[initialCapacity];
+        this.parkOnFirstGrow = false;
     }
 
     /** Create a BytOutput backed by the given buffer. Used for pre-sized serialization. */
     public BytOutput(byte[] buffer) {
         this.buf = buffer;
+        this.parkOnFirstGrow = false;
+    }
+
+    private BytOutput(byte[] buffer, boolean parkOnFirstGrow) {
+        this.buf = buffer;
+        this.parkOnFirstGrow = parkOnFirstGrow;
+    }
+
+    /**
+     * Create a pre-sized BytOutput targeting an exact-fit {@link #toByteArray()}
+     * return. If the estimate fits exactly, {@code toByteArray()} returns the
+     * primary buffer with zero copy. If a slight expansion or speculative write
+     * reservation overflows the primary buffer, the first {@link #grow(int)}
+     * parks the filled primary buffer and spills the tail into a small secondary
+     * buffer instead of doubling 2x and copying twice.
+     */
+    static BytOutput forExactSize(int capacity) {
+        return new BytOutput(new byte[capacity], true);
     }
 
     public void reset() {
         pos = 0;
+        overflowHead = null;
+        overflowHeadLen = 0;
     }
 
     // --- Primitive writes ---
@@ -670,7 +694,7 @@ public final class BytOutput {
 
     /** Number of bytes currently written to this buffer. */
     public int size() {
-        return pos;
+        return overflowHeadLen + pos;
     }
 
     /**
@@ -679,10 +703,24 @@ public final class BytOutput {
      * transport adapters that copy synchronously into a direct buffer.
      */
     public byte[] rawBytes() {
+        if (overflowHead != null) {
+            byte[] merged = toByteArray();
+            buf = merged;
+            pos = merged.length;
+            overflowHead = null;
+            overflowHeadLen = 0;
+        }
         return buf;
     }
 
     public byte[] toByteArray() {
+        if (overflowHead != null) {
+            // Arrays.copyOf lets C2 elide zero-initialization of the primary prefix;
+            // the subsequent arraycopy overwrites [overflowHeadLen, total).
+            byte[] result = Arrays.copyOf(overflowHead, overflowHeadLen + pos);
+            System.arraycopy(buf, 0, result, overflowHeadLen, pos);
+            return result;
+        }
         return (pos == buf.length) ? buf : Arrays.copyOf(buf, pos);
     }
 
@@ -694,6 +732,17 @@ public final class BytOutput {
 
     /** Out-of-line cold path so ensureCapacity stays under C2's MaxInlineSize (35 bytes). */
     private void grow(int needed) {
+        if (parkOnFirstGrow && overflowHead == null && pos > 0) {
+            // Park the filled primary buffer without copying it into a 2x array;
+            // spill the tail into a small secondary buffer and assemble once in toByteArray().
+            overflowHead = buf;
+            overflowHeadLen = pos;
+            int minTail = needed < Integer.MAX_VALUE - 16 ? needed + 16 : needed;
+            int slack = Math.max(256, buf.length >>> 8);
+            buf = new byte[Math.max(minTail, slack)];
+            pos = 0;
+            return;
+        }
         buf = Arrays.copyOf(buf, Math.max(buf.length * 2, pos + needed));
     }
 }

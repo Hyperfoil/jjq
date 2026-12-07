@@ -810,17 +810,55 @@ public final class JqValues {
     }
 
     /**
+     * Add bounded headroom to a pre-sized serialization buffer estimate so
+     * near-exact expansions (e.g., canonical number formatting or speculative
+     * UTF-8 reservations near the end of output) avoid a 2x buffer doubling.
+     *
+     * <p>Adds {@code max(64, estimate >>> 8)} (+0.39%, minimum 64 bytes),
+     * guarding against {@code int} overflow.</p>
+     */
+    static int withSerializeHeadroom(int estimate) {
+        int slack = Math.max(64, estimate >>> 8);
+        int cap = estimate + slack;
+        return cap > 0 ? cap : estimate;
+    }
+
+    /**
+     * Capacity for pooled {@link StringBuilder} serialization. When
+     * {@code estimate <= SERIALIZE_BUFFER_MAX_RETAINED}, headroom is clamped at
+     * {@code SERIALIZE_BUFFER_MAX_RETAINED} so exact-1 MB documents stay retained
+     * in {@link #SERIALIZER_BUFFER} rather than being evicted on every call.
+     */
+    private static int stringBuilderCapacity(int estimate) {
+        int cap = withSerializeHeadroom(estimate);
+        if (estimate <= SERIALIZE_BUFFER_MAX_RETAINED && cap > SERIALIZE_BUFFER_MAX_RETAINED) {
+            return SERIALIZE_BUFFER_MAX_RETAINED;
+        }
+        return cap;
+    }
+
+    /**
      * Serialize a JqValue to a JSON string using a pooled StringBuilder.
      * On platform threads the buffer is thread-local; on virtual threads it
      * is borrowed from a bounded striped lock-free pool.
      */
     public static String serialize(JqValue value) {
+        int estimate = value.estimatedSizeInBytes();
+        if (estimate > SERIALIZE_BUFFER_MAX_RETAINED) {
+            // Exceeds pool retention cap — allocate directly with headroom rather than
+            // growing the thread's pooled StringBuilder and discarding it on release.
+            StringBuilder sb = new StringBuilder(withSerializeHeadroom(estimate));
+            value.appendTo(sb);
+            return sb.toString();
+        }
         StringBuilder sb = SERIALIZER_BUFFER.acquire();
         try {
             sb.setLength(0);
-            int estimate = value.estimatedSizeInBytes();
-            if (estimate > 1 && estimate > sb.capacity()) {
-                sb.ensureCapacity(estimate);
+            if (estimate > 1) {
+                int cap = stringBuilderCapacity(estimate);
+                if (cap > sb.capacity()) {
+                    sb.ensureCapacity(cap);
+                }
             }
             value.appendTo(sb);
             return sb.toString();
@@ -833,12 +871,21 @@ public final class JqValues {
      * Serialize a JqValue directly to a Writer without constructing an intermediate String.
      */
     public static void serializeTo(JqValue value, Writer writer) throws IOException {
+        int estimate = value.estimatedSizeInBytes();
+        if (estimate > SERIALIZE_BUFFER_MAX_RETAINED) {
+            StringBuilder sb = new StringBuilder(withSerializeHeadroom(estimate));
+            value.appendTo(sb);
+            writer.append(sb);
+            return;
+        }
         StringBuilder sb = SERIALIZER_BUFFER.acquire();
         try {
             sb.setLength(0);
-            int estimate = value.estimatedSizeInBytes();
-            if (estimate > 1 && estimate > sb.capacity()) {
-                sb.ensureCapacity(estimate);
+            if (estimate > 1) {
+                int cap = stringBuilderCapacity(estimate);
+                if (cap > sb.capacity()) {
+                    sb.ensureCapacity(cap);
+                }
             }
             value.appendTo(sb);
             writer.append(sb);
@@ -876,15 +923,13 @@ public final class JqValues {
     public static byte[] serializeToBytes(JqValue value) {
         int estimate = value.estimatedSizeInBytes();
         if (estimate > 1) {
-            // Known size — allocate exact buffer, serialize into it.
-            // If the estimate is exact (common for parse→serialize pass-through),
-            // the buffer IS the result — zero copy.
-            BytOutput out = new BytOutput(new byte[estimate]);
+            // Known size — allocate exact buffer so exact-fit inputs return
+            // zero-copy. If output expands slightly or a speculative write
+            // reservation overshoots, forExactSize() parks the primary buffer
+            // and spills the tail into a small buffer instead of doubling 2x.
+            BytOutput out = BytOutput.forExactSize(estimate);
             value.appendToBytes(out);
-            if (out.pos == out.buf.length) {
-                return out.buf; // exact fit — no copy
-            }
-            return out.toByteArray(); // estimate was off — trim
+            return out.toByteArray();
         }
         // Unknown size — use pooled buffer with defensive copy
         BytOutput out = BYTE_SERIALIZER_BUFFER.acquireExclusive();
@@ -916,7 +961,8 @@ public final class JqValues {
      * Returns a {@link SerializedBytes} containing the raw buffer and valid length.
      *
      * <p>For values with known size ({@link JqValue#estimatedSizeInBytes()} > 1),
-     * allocates a pre-sized buffer. For others, uses the thread-local buffer and
+     * allocates a pre-sized buffer with modest headroom to avoid 2x doubling on
+     * near-exact expansions. For others, uses the thread-local buffer and
      * copies (same as {@link #serializeToBytes(JqValue)}).</p>
      *
      * @param value the JqValue to serialize
@@ -925,8 +971,8 @@ public final class JqValues {
     public static SerializedBytes serializeToByteOutput(JqValue value) {
         int estimate = value.estimatedSizeInBytes();
         if (estimate > 1) {
-            // Known size — allocate exact buffer, serialize into it
-            BytOutput out = new BytOutput(new byte[estimate]);
+            // Known size — allocate buffer with headroom to avoid near-exact 2x doubling
+            BytOutput out = new BytOutput(new byte[withSerializeHeadroom(estimate)]);
             value.appendToBytes(out);
             return new SerializedBytes(out.buf, out.pos);
         }

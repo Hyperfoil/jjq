@@ -370,4 +370,27 @@ class JqDocumentTest {
                     "Strict TapeParser must reject invalid number: " + bad);
         }
     }
+
+    @Test
+    void tapeSerializationHandlesNearExactNumericExpansion() throws Exception {
+        // 1e-5 (4 B) serializes as 0.00001 (7 B), expanding +60 B past sourceLength
+        StringBuilder sb = new StringBuilder("{\"vals\":[");
+        for (int i = 0; i < 20; i++) {
+            if (i > 0) sb.append(',');
+            sb.append("1e-5");
+        }
+        sb.append("],\"ok\":true}");
+        byte[] raw = utf8(sb.toString());
+
+        JqDocument doc = JqValues.parseDocumentStrict(raw);
+        byte[] expected = JqValues.serializeToBytes(doc.toJqValue());
+        assertEquals(raw.length + 60, expected.length);
+
+        assertArrayEquals(expected, doc.toJsonBytes());
+        assertEquals(new String(expected, java.nio.charset.StandardCharsets.UTF_8), doc.toJsonString());
+
+        var baos = new java.io.ByteArrayOutputStream();
+        doc.writeTo(baos);
+        assertArrayEquals(expected, baos.toByteArray());
+    }
 }

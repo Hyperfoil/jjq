@@ -4277,10 +4277,13 @@ class JqValueTest {
         assertEquals(1, JqObject.EMPTY.estimatedSizeInBytes());
         assertEquals(1, JqArray.EMPTY.estimatedSizeInBytes());
 
-        // Verify zero-copy serialization path sees exact size
+        // Verify byte serialization paths see the known estimate (headroom on
+        // serializeToByteOutput, exact-fit return on serializeToBytes)
         JqValues.SerializedBytes serialized = JqValues.serializeToByteOutput(strictObj);
-        assertEquals(objBytes.length, serialized.data().length);
+        assertEquals(JqValues.withSerializeHeadroom(objBytes.length), serialized.data().length);
         assertEquals(objBytes.length, serialized.length());
+        assertArrayEquals(objBytes, java.util.Arrays.copyOf(serialized.data(), serialized.length()));
+        assertArrayEquals(objBytes, JqValues.serializeToBytes(strictObj));
     }
 
     // ========================================================================
@@ -5110,5 +5113,162 @@ class JqValueTest {
         if (failure.get() != null) {
             fail("Concurrent read failed", failure.get());
         }
+    }
+
+    // ---- Pre-sized serialization buffer headroom & overflow parking (jjq#245) ----
+
+    @Test
+    void withSerializeHeadroomBoundsAndOverflowSafety() {
+        // Below 16384 B, slack is floored at 64 B
+        assertEquals(74, JqValues.withSerializeHeadroom(10));
+        assertEquals(106, JqValues.withSerializeHeadroom(42));
+        assertEquals(1088, JqValues.withSerializeHeadroom(1024));
+        assertEquals(16448, JqValues.withSerializeHeadroom(16384));
+
+        // Above 16384 B, slack is estimate >>> 8 (+0.39%)
+        assertEquals(102400 + (102400 >>> 8), JqValues.withSerializeHeadroom(102400));
+        assertEquals(1048576 + (1048576 >>> 8), JqValues.withSerializeHeadroom(1048576));
+        assertEquals(13687340 + (13687340 >>> 8), JqValues.withSerializeHeadroom(13687340));
+
+        // Overflow guard: never wraps negative near Integer.MAX_VALUE
+        assertEquals(Integer.MAX_VALUE, JqValues.withSerializeHeadroom(Integer.MAX_VALUE));
+        assertEquals(Integer.MAX_VALUE - 10, JqValues.withSerializeHeadroom(Integer.MAX_VALUE - 10));
+    }
+
+    @Test
+    void serializeNearExactExpansionAvoidsDoubling() throws Exception {
+        // 1e-5 (4 B) serializes as 0.00001 (7 B), expanding +3 B per entry -> +60 B over sourceLength
+        StringBuilder json = new StringBuilder("{\"nums\":[");
+        for (int i = 0; i < 20; i++) {
+            if (i > 0) json.append(',');
+            json.append("1e-5");
+        }
+        json.append("],\"tail\":\"abcdefghijklmnopqrstuvwxyz\"}");
+        byte[] raw = json.toString().getBytes(StandardCharsets.UTF_8);
+
+        JqValue parsed = JqValues.parse(raw);
+        int est = parsed.estimatedSizeInBytes();
+        assertEquals(raw.length, est);
+
+        // serializeToByteOutput on byte-parsed value fits inside +64 B headroom without 2x doubling
+        JqValues.SerializedBytes sbOut = JqValues.serializeToByteOutput(parsed);
+        assertEquals(raw.length + 60, sbOut.length());
+        assertEquals(JqValues.withSerializeHeadroom(est), sbOut.data().length);
+
+        String serializedStr = JqValues.serialize(parsed);
+        byte[] expectedBytes = serializedStr.getBytes(StandardCharsets.UTF_8);
+        assertEquals(raw.length + 60, expectedBytes.length);
+        assertArrayEquals(expectedBytes, java.util.Arrays.copyOf(sbOut.data(), sbOut.length()));
+
+        // serializeToBytes (overflow-tail parking), OutputStream, and Writer all match byte-for-byte
+        assertArrayEquals(expectedBytes, JqValues.serializeToBytes(JqValues.parse(raw)));
+        assertArrayEquals(expectedBytes, JqValues.serializeToBytes(parsed));
+
+        var baos = new java.io.ByteArrayOutputStream();
+        JqValues.serializeTo(parsed, baos);
+        assertArrayEquals(expectedBytes, baos.toByteArray());
+
+        var sw = new java.io.StringWriter();
+        JqValues.serializeTo(parsed, sw);
+        assertEquals(serializedStr, sw.toString());
+
+        // Materialized String-backed exact-fit document (triggers writeUTF8 len*3 reservation)
+        String exactJson = "{\"k\":\"" + "x".repeat(24) + "\"}";
+        JqValue materialized = JqValues.parse(exactJson);
+        assertEquals(exactJson, materialized.toJsonString()); // materialize JqString + cleanMemo
+        JqValues.SerializedBytes matOut = JqValues.serializeToByteOutput(materialized);
+        assertEquals(exactJson.length(), matOut.length());
+        assertEquals(JqValues.withSerializeHeadroom(exactJson.length()), matOut.data().length);
+        assertArrayEquals(exactJson.getBytes(StandardCharsets.UTF_8), JqValues.serializeToBytes(materialized));
+    }
+
+    @Test
+    void serializeExactOneMbAndOversizedStringBuilderPaths() throws Exception {
+        // Exact 1 MiB (1,048,576 B == SERIALIZE_BUFFER_MAX_RETAINED)
+        int oneMiB = 1024 * 1024;
+        String prefix = "{\"s\":\"";
+        String suffix = "\"}";
+        String exactOneMb = prefix + "a".repeat(oneMiB - prefix.length() - suffix.length()) + suffix;
+        assertEquals(oneMiB, exactOneMb.length());
+        JqValue v1 = JqValues.parse(exactOneMb.getBytes(StandardCharsets.UTF_8));
+        assertEquals(exactOneMb, JqValues.serialize(v1));
+        var sw1 = new java.io.StringWriter();
+        JqValues.serializeTo(v1, sw1);
+        assertEquals(exactOneMb, sw1.toString());
+
+        // Oversized (> 1 MiB) with near-exact numeric expansion (+60 B)
+        StringBuilder big = new StringBuilder("{\"nums\":[");
+        for (int i = 0; i < 20; i++) {
+            if (i > 0) big.append(',');
+            big.append("1e-5");
+        }
+        big.append("],\"pad\":\"");
+        int padLen = oneMiB + 512 - big.length() - 2;
+        big.append("b".repeat(padLen)).append("\"}");
+        byte[] bigBytes = big.toString().getBytes(StandardCharsets.UTF_8);
+        assertTrue(bigBytes.length > oneMiB);
+
+        JqValue vBig = JqValues.parse(bigBytes);
+        String bigOut = JqValues.serialize(vBig);
+        assertEquals(bigBytes.length + 60, bigOut.length());
+        var swBig = new java.io.StringWriter();
+        JqValues.serializeTo(vBig, swBig);
+        assertEquals(bigOut, swBig.toString());
+        assertArrayEquals(bigOut.getBytes(StandardCharsets.UTF_8), JqValues.serializeToBytes(vBig));
+    }
+
+    @Test
+    void bytOutputForExactSizeZeroCopyAndOverflowParking() {
+        // 1. Exact fit: zero-copy returns backing array directly
+        BytOutput exact = BytOutput.forExactSize(10);
+        byte[] ten = "0123456789".getBytes(StandardCharsets.UTF_8);
+        exact.writeBytes(ten);
+        assertEquals(10, exact.size());
+        byte[] exactResult = exact.toByteArray();
+        assertSame(exact.rawBytes(), exactResult);
+        assertArrayEquals(ten, exactResult);
+
+        // 2. Under-fit: trimmed copy
+        BytOutput under = BytOutput.forExactSize(20);
+        under.writeBytes(ten);
+        assertEquals(10, under.size());
+        byte[] underResult = under.toByteArray();
+        assertNotSame(under.rawBytes(), underResult);
+        assertArrayEquals(ten, underResult);
+
+        // 3. Single overflow (near-exact +60 B): parks primary buffer, assembles exact result
+        BytOutput single = BytOutput.forExactSize(64);
+        byte[] part1 = "A".repeat(64).getBytes(StandardCharsets.UTF_8);
+        byte[] part2 = "B".repeat(60).getBytes(StandardCharsets.UTF_8);
+        single.writeBytes(part1);
+        single.writeBytes(part2);
+        assertEquals(124, single.size());
+        assertEquals("A".repeat(64) + "B".repeat(60), new String(single.toByteArray(), StandardCharsets.UTF_8));
+
+        // 4. Speculative overshoot where final total <= initial capacity (e.g. writeUTF8 len*3)
+        BytOutput spec = BytOutput.forExactSize(50);
+        spec.writeBytes("X".repeat(30).getBytes(StandardCharsets.UTF_8));
+        spec.writeUTF8("Y".repeat(20)); // reserves 60 > remaining 20, writes only 20 (total == 50)
+        assertEquals(50, spec.size());
+        assertEquals("X".repeat(30) + "Y".repeat(20), new String(spec.toByteArray(), StandardCharsets.UTF_8));
+
+        // 5. Multi-overflow: first park + subsequent 2x tail growth + rawBytes() flattening + reset()
+        BytOutput multi = BytOutput.forExactSize(32);
+        var expected = new StringBuilder();
+        for (int i = 0; i < 40; i++) {
+            String chunk = String.format("chunk-%02d-", i);
+            multi.writeAsciiString(chunk);
+            expected.append(chunk);
+        }
+        assertEquals(expected.length(), multi.size());
+        assertEquals(expected.toString(), new String(multi.toByteArray(), StandardCharsets.UTF_8));
+        byte[] flattened = multi.rawBytes();
+        assertEquals(expected.length(), multi.size());
+        assertEquals(expected.toString(), new String(flattened, 0, multi.size(), StandardCharsets.UTF_8));
+
+        multi.reset();
+        assertEquals(0, multi.size());
+        multi.writeAsciiString("fresh");
+        assertEquals("fresh", new String(multi.toByteArray(), StandardCharsets.UTF_8));
     }
 }
