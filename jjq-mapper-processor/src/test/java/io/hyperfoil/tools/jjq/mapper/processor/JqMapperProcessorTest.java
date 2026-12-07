@@ -5215,6 +5215,261 @@ class JqMapperProcessorTest {
         }
     }
 
+    @Test
+    void generatedTreeBinding_wrapsConstructorBuilderAnySetterAndCreatorFailures() throws Exception {
+        // Issue #263: generated tree binding must wrap user constructor,
+        // builder, any-setter, creator, and setter failures in JqMapperException
+        // with full path attribution, matching reflection ClassMapping parity.
+        String rejectingRecSrc = """
+                package test;
+
+                import io.hyperfoil.tools.jjq.mapper.JqMapped;
+
+                @JqMapped
+                public record Rejecting(int x) {
+                    public Rejecting {
+                        throw new IllegalStateException("rejected");
+                    }
+                }
+                """;
+        String sparseRecSrc = """
+                package test;
+
+                import io.hyperfoil.tools.jjq.mapper.JqField;
+                import io.hyperfoil.tools.jjq.mapper.JqMapped;
+
+                @JqMapped
+                public record SparseRejecting(@JqField(".a.x") int x) {
+                    public SparseRejecting {
+                        throw new IllegalStateException("sparse rejected");
+                    }
+                }
+                """;
+        String badBuilderFactorySrc = """
+                package test;
+
+                import io.hyperfoil.tools.jjq.mapper.JqBuilder;
+                import io.hyperfoil.tools.jjq.mapper.JqMapped;
+
+                @JqMapped
+                @JqBuilder(value = BadBuilderFactory.B.class, factory = "builder", prefix = "")
+                public class BadBuilderFactory {
+                    final int x;
+                    private BadBuilderFactory(int x) { this.x = x; }
+                    public int getX() { return x; }
+                    public static B builder() { throw new IllegalStateException("factory boom"); }
+                    public static class B {
+                        int x;
+                        public B x(int x) { this.x = x; return this; }
+                        public BadBuilderFactory build() { return new BadBuilderFactory(x); }
+                    }
+                }
+                """;
+        String badBuilderSetterSrc = """
+                package test;
+
+                import io.hyperfoil.tools.jjq.mapper.JqBuilder;
+                import io.hyperfoil.tools.jjq.mapper.JqMapped;
+
+                @JqMapped
+                @JqBuilder(value = BadBuilderSetter.B.class, factory = "builder", prefix = "")
+                public class BadBuilderSetter {
+                    final int x;
+                    private BadBuilderSetter(int x) { this.x = x; }
+                    public int getX() { return x; }
+                    public static B builder() { return new B(); }
+                    public static class B {
+                        int x;
+                        public B x(int x) { throw new IllegalStateException("binder boom"); }
+                        public BadBuilderSetter build() { return new BadBuilderSetter(x); }
+                    }
+                }
+                """;
+        String badAnySetterRecSrc = """
+                package test;
+
+                import io.hyperfoil.tools.jjq.mapper.JqAnySetter;
+                import io.hyperfoil.tools.jjq.mapper.JqMapped;
+                import io.hyperfoil.tools.jjq.value.JqValue;
+
+                @JqMapped
+                public record BadAnyRec(int x) {
+                    @JqAnySetter
+                    public void put(String k, JqValue v) {
+                        throw new IllegalStateException("any rec boom: " + k);
+                    }
+                }
+                """;
+        String badAnySetterPojoSrc = """
+                package test;
+
+                import io.hyperfoil.tools.jjq.mapper.JqAnySetter;
+                import io.hyperfoil.tools.jjq.mapper.JqMapped;
+                import io.hyperfoil.tools.jjq.value.JqValue;
+
+                @JqMapped
+                public class BadAnyPojo {
+                    public int x;
+                    public BadAnyPojo() {}
+                    @JqAnySetter
+                    public void put(String k, JqValue v) {
+                        throw new IllegalStateException("any pojo boom: " + k);
+                    }
+                }
+                """;
+        String checkedDelegatingCreatorSrc = """
+                package test;
+
+                import io.hyperfoil.tools.jjq.mapper.JqCreator;
+                import io.hyperfoil.tools.jjq.mapper.JqMapped;
+                import java.io.IOException;
+
+                @JqMapped
+                public record CheckedCreator(String value) {
+                    @JqCreator
+                    public static CheckedCreator of(String value) throws IOException {
+                        throw new IOException("checked boom");
+                    }
+                }
+                """;
+        String pojoCreatorSrc = """
+                package test;
+
+                import io.hyperfoil.tools.jjq.mapper.JqCreator;
+                import io.hyperfoil.tools.jjq.mapper.JqMapped;
+                import io.hyperfoil.tools.jjq.mapper.JqName;
+
+                @JqMapped
+                public class PropCreatorPojo {
+                    private final int x;
+                    @JqCreator
+                    public PropCreatorPojo(@JqName("x") int x) { this.x = x; }
+                    public int getX() { return x; }
+                }
+                """;
+        String jqFieldPojoSrc = """
+                package test;
+
+                import io.hyperfoil.tools.jjq.mapper.JqField;
+                import io.hyperfoil.tools.jjq.mapper.JqMapped;
+
+                @JqMapped
+                public class JqFieldSetterPojo {
+                    @JqField(".a.x")
+                    private int x;
+                    public JqFieldSetterPojo() {}
+                    public int getX() { return x; }
+                    public void setX(int x) {
+                        if (x < 0) throw new IllegalStateException("neg x");
+                        this.x = x;
+                    }
+                }
+                """;
+
+        URLClassLoader loader = compileSources(
+                new String[]{
+                        "test.Rejecting", "test.SparseRejecting",
+                        "test.BadBuilderFactory", "test.BadBuilderSetter",
+                        "test.BadAnyRec", "test.BadAnyPojo",
+                        "test.CheckedCreator", "test.PropCreatorPojo",
+                        "test.JqFieldSetterPojo"
+                },
+                new String[]{
+                        rejectingRecSrc, sparseRecSrc,
+                        badBuilderFactorySrc, badBuilderSetterSrc,
+                        badAnySetterRecSrc, badAnySetterPojoSrc,
+                        checkedDelegatingCreatorSrc, pojoCreatorSrc,
+                        jqFieldPojoSrc
+                });
+
+        Class<?> rejectingCls = Class.forName("test.Rejecting", true, loader);
+        Class<?> sparseCls = Class.forName("test.SparseRejecting", true, loader);
+        Class<?> badFactoryCls = Class.forName("test.BadBuilderFactory", true, loader);
+        Class<?> badSetterCls = Class.forName("test.BadBuilderSetter", true, loader);
+        Class<?> badAnyRecCls = Class.forName("test.BadAnyRec", true, loader);
+        Class<?> badAnyPojoCls = Class.forName("test.BadAnyPojo", true, loader);
+        Class<?> checkedCreatorCls = Class.forName("test.CheckedCreator", true, loader);
+        Class<?> propCreatorCls = Class.forName("test.PropCreatorPojo", true, loader);
+        Class<?> jqFieldPojoCls = Class.forName("test.JqFieldSetterPojo", true, loader);
+
+        JqMapper mapper = JqMapper.create();
+
+        // 1. Exact issue #263 repro: positional fast path, slow path, and strict bytes
+        var ePos = assertThrows(io.hyperfoil.tools.jjq.mapper.JqMapperException.class,
+                () -> mapper.fromJqValue(JqValues.parse("{\"x\":1}"), rejectingCls));
+        assertInstanceOf(IllegalStateException.class, ePos.getCause());
+        assertEquals("rejected", ePos.getCause().getMessage());
+
+        var eSlow = assertThrows(io.hyperfoil.tools.jjq.mapper.JqMapperException.class,
+                () -> mapper.fromJqValue(JqValues.parse("{\"x\":1,\"extra\":2}"), rejectingCls));
+        assertInstanceOf(IllegalStateException.class, eSlow.getCause());
+
+        var eStrict = assertThrows(io.hyperfoil.tools.jjq.mapper.JqMapperException.class,
+                () -> mapper.fromJsonStrict("{\"x\":1}".getBytes(java.nio.charset.StandardCharsets.UTF_8), rejectingCls));
+        assertInstanceOf(IllegalStateException.class, eStrict.getCause());
+
+        // 2. Sparse @JqField projection record: fromJqValue, fromDocument, fromJsonStrict, fromJson
+        byte[] sparseBytes = "{\"a\":{\"x\":1}}".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        var eSp1 = assertThrows(io.hyperfoil.tools.jjq.mapper.JqMapperException.class,
+                () -> mapper.fromJqValue(JqValues.parse(sparseBytes), sparseCls));
+        assertInstanceOf(IllegalStateException.class, eSp1.getCause());
+        var eSp2 = assertThrows(io.hyperfoil.tools.jjq.mapper.JqMapperException.class,
+                () -> mapper.fromDocument(JqValues.parseDocument(sparseBytes), sparseCls));
+        assertInstanceOf(IllegalStateException.class, eSp2.getCause());
+        var eSp3 = assertThrows(io.hyperfoil.tools.jjq.mapper.JqMapperException.class,
+                () -> mapper.fromJsonStrict(sparseBytes, sparseCls));
+        assertInstanceOf(IllegalStateException.class, eSp3.getCause());
+        var eSp4 = assertThrows(io.hyperfoil.tools.jjq.mapper.JqMapperException.class,
+                () -> mapper.fromJson(sparseBytes, sparseCls));
+        assertInstanceOf(IllegalStateException.class, eSp4.getCause());
+
+        // 3. Builder factory throwing wraps in JqMapperException
+        var eFac = assertThrows(io.hyperfoil.tools.jjq.mapper.JqMapperException.class,
+                () -> mapper.fromJqValue(JqValues.parse("{\"x\":1}"), badFactoryCls));
+        assertInstanceOf(IllegalStateException.class, eFac.getCause());
+        assertEquals("factory boom", eFac.getCause().getMessage());
+
+        // 4. Builder binder throwing wraps in JqMapperException with field path $.x
+        var eBind = assertThrows(io.hyperfoil.tools.jjq.mapper.JqMapperException.class,
+                () -> mapper.fromJqValue(JqValues.parse("{\"x\":1}"), badSetterCls));
+        assertInstanceOf(IllegalStateException.class, eBind.getCause());
+        assertEquals("binder boom", eBind.getCause().getMessage());
+        assertTrue(eBind.getMessage().contains("$.x"), eBind.getMessage());
+
+        // 5. @JqAnySetter throwing wraps in JqMapperException on both records and POJOs
+        var eAnyRec = assertThrows(io.hyperfoil.tools.jjq.mapper.JqMapperException.class,
+                () -> mapper.fromJqValue(JqValues.parse("{\"x\":1,\"extra\":2}"), badAnyRecCls));
+        assertInstanceOf(IllegalStateException.class, eAnyRec.getCause());
+        assertEquals("any rec boom: extra", eAnyRec.getCause().getMessage());
+
+        var eAnyPojo = assertThrows(io.hyperfoil.tools.jjq.mapper.JqMapperException.class,
+                () -> mapper.fromJqValue(JqValues.parse("{\"x\":1,\"extra\":2}"), badAnyPojoCls));
+        assertInstanceOf(IllegalStateException.class, eAnyPojo.getCause());
+        assertEquals("any pojo boom: extra", eAnyPojo.getCause().getMessage());
+
+        // 6. Delegating @JqCreator throwing checked IOException compiles and wraps cleanly
+        var eChecked = assertThrows(io.hyperfoil.tools.jjq.mapper.JqMapperException.class,
+                () -> mapper.fromJqValue(JqValues.parse("\"hi\""), checkedCreatorCls));
+        assertInstanceOf(java.io.IOException.class, eChecked.getCause());
+        assertEquals("checked boom", eChecked.getCause().getMessage());
+
+        // 7. Property @JqCreator on POJO attributes extraction failure to $.x
+        var ePropCtor = assertThrows(io.hyperfoil.tools.jjq.mapper.ShapeMismatchException.class,
+                () -> mapper.fromJqValue(JqValues.parse("{\"x\":{}}"), propCreatorCls));
+        assertEquals("$.x", ePropCtor.path());
+
+        // 8. @JqField POJO setter: extraction mismatch stays ShapeMismatchException at $.x,
+        //    while throwing setter wraps in JqMapperException caused by IllegalStateException
+        var eFieldShape = assertThrows(io.hyperfoil.tools.jjq.mapper.ShapeMismatchException.class,
+                () -> mapper.fromJqValue(JqValues.parse("{\"a\":{\"x\":{}}}"), jqFieldPojoCls));
+        assertEquals("$.x", eFieldShape.path());
+
+        var eFieldSetter = assertThrows(io.hyperfoil.tools.jjq.mapper.JqMapperException.class,
+                () -> mapper.fromJqValue(JqValues.parse("{\"a\":{\"x\":-1}}"), jqFieldPojoCls));
+        assertInstanceOf(IllegalStateException.class, eFieldSetter.getCause());
+        assertEquals("neg x", eFieldSetter.getCause().getMessage());
+    }
+
     private static java.util.Map<String, Long> linkedMap(Object... kv) {
         var m = new java.util.LinkedHashMap<String, Long>();
         for (int i = 0; i < kv.length; i += 2) {

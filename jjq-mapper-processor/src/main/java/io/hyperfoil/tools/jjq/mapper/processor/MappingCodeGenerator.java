@@ -378,12 +378,7 @@ final class MappingCodeGenerator {
         sb.append("            return ").append(creator.constructPrefix());
         generateExtraction(sb, arg, "input", typeRefs);
         sb.append(");\n");
-        sb.append("        } catch (io.hyperfoil.tools.jjq.mapper.JqMapperException _e) {\n");
-        sb.append("            throw _e;\n");
-        sb.append("        } catch (RuntimeException _e) {\n");
-        sb.append("            throw new io.hyperfoil.tools.jjq.mapper.JqMapperException(\"Failed to invoke ")
-          .append(creator.label()).append(" for ").append(recordSimpleName).append("\", _e);\n");
-        sb.append("        }\n");
+        emitCreatorCatch(sb, recordSimpleName, creator.label());
         sb.append("    }\n\n");
     }
 
@@ -522,7 +517,7 @@ final class MappingCodeGenerator {
             } else {
                 emitConstructCatch(sb, "        ", recordSimpleName);
             }
-            generateAnySetterForward(sb, "instance", anyInfo);
+            generateAnySetterForward(sb, "instance", recordSimpleName, anyInfo);
             sb.append("        return instance;\n");
         } else {
             sb.append("        );\n");
@@ -1984,17 +1979,25 @@ final class MappingCodeGenerator {
 
     /** Emit the unknown-key forward loop into generated fromJqValue. */
     private static void generateAnySetterForward(StringBuilder sb, String target,
+                                                 String ownerSimpleName,
                                                  JqMapperProcessor.AnyInfo anyInfo) {
         sb.append("        if (input instanceof JqObject _uobj) {\n");
         sb.append("            for (int _ui = 0; _ui < _uobj.size(); _ui++) {\n");
         sb.append("                String _uk = _uobj.keyAt(_ui);\n");
-        sb.append("                if (!_ANY_KNOWN.contains(_uk)) ").append(target).append(".")
+        sb.append("                if (!_ANY_KNOWN.contains(_uk)) {\n");
+        sb.append("                    try {\n");
+        sb.append("                        ").append(target).append(".")
           .append(anyInfo.setterName()).append("(_uk, ");
         if (anyInfo.setterTakesJqValue()) {
             sb.append("_uobj.valueAt(_ui));\n");
         } else {
             sb.append("_uobj.valueAt(_ui).toJavaObject());\n");
         }
+        sb.append("                    } catch (Exception _e) {\n");
+        sb.append("                        throw new io.hyperfoil.tools.jjq.mapper.JqMapperException(\"Failed to apply any-setter for key '\" + _uk + \"' on \" + ")
+          .append(ownerSimpleName).append(".class.getName(), _e);\n");
+        sb.append("                    }\n");
+        sb.append("                }\n");
         sb.append("            }\n");
         sb.append("        }\n");
     }
@@ -2455,10 +2458,15 @@ final class MappingCodeGenerator {
         } else if (hasPojoCreator) {
             for (int i = 0; i < creator.params().size(); i++) {
                 var p = creator.params().get(i);
-                sb.append("        var _carg").append(i).append(" = ")
+                sb.append("        ").append(p.typeName()).append(" _carg").append(i).append(";\n");
+                sb.append("        try {\n");
+                sb.append("            _carg").append(i).append(" = ")
                   .append(buildExtraction(creatorProperty(p),
                           "input.tryGet(C_" + p.name().toUpperCase() + ").orElse(JqNull.NULL)", typeRefs))
                   .append(";\n");
+                sb.append("        } catch (io.hyperfoil.tools.jjq.mapper.JqMapperException _e) {\n");
+                sb.append("            throw _e.prependPath(\"").append(escapeJava(p.jsonName())).append("\");\n");
+                sb.append("        }\n");
             }
             sb.append("        ").append(classSimpleName).append(" instance;\n");
             sb.append("        try {\n");
@@ -2473,8 +2481,13 @@ final class MappingCodeGenerator {
         } else if (builder != null) {
             // Builder binding: instance materializes at the end (see below);
             // only the builder is constructed here.
-            sb.append("        ").append(builder.builderSourceName()).append(" _b = ")
-              .append(builder.factory()).append(";\n");
+            sb.append("        ").append(builder.builderSourceName()).append(" _b;\n");
+            sb.append("        try {\n");
+            sb.append("            _b = ").append(builder.factory()).append(";\n");
+            sb.append("        } catch (Exception _e) {\n");
+            sb.append("            throw new io.hyperfoil.tools.jjq.mapper.JqMapperException(\"Failed to create builder for \" + ")
+              .append(classSimpleName).append(".class.getName(), _e);\n");
+            sb.append("        }\n");
         }
 
         boolean allPojoRequiredInPositional = required.isEmpty() || pojoPositional.stream()
@@ -2571,7 +2584,24 @@ final class MappingCodeGenerator {
             }
             if (prop.hasJqField()) {
                 // Custom @JqField expression: absence is unprovable, write always
-                emitPojoWrite(sb, "        ", prop, writeExpr, classSimpleName);
+                if (isFalliblePojoExtraction(prop) && prop.setterName() != null) {
+                    String valVar = "_val_" + prop.name();
+                    sb.append("        ").append(prop.typeName()).append(" ").append(valVar).append(";\n");
+                    sb.append("        try {\n");
+                    sb.append("            ").append(valVar).append(" = ").append(writeExpr).append(";\n");
+                    sb.append("        } catch (io.hyperfoil.tools.jjq.mapper.JqMapperException _e) {\n");
+                    sb.append("            throw _e.prependPath(\"").append(escapeJava(prop.jsonName())).append("\");\n");
+                    sb.append("        }\n");
+                    emitPojoWrite(sb, "        ", prop, valVar, classSimpleName);
+                } else if (isFalliblePojoExtraction(prop)) {
+                    sb.append("        try {\n");
+                    sb.append("            ").append(pojoWriteStatement(prop, writeExpr)).append("\n");
+                    sb.append("        } catch (io.hyperfoil.tools.jjq.mapper.JqMapperException _e) {\n");
+                    sb.append("            throw _e.prependPath(\"").append(escapeJava(prop.jsonName())).append("\");\n");
+                    sb.append("        }\n");
+                } else {
+                    emitPojoWrite(sb, "        ", prop, writeExpr, classSimpleName);
+                }
             } else if (isFalliblePojoExtraction(prop)) {
                 // Fallible conversion: track the field in the failure path (issue #84)
                 sb.append("        if (").append(optVar).append(".isPresent()) {\n");
@@ -2606,7 +2636,7 @@ final class MappingCodeGenerator {
         }
 
         if (anyInfo.hasSetter()) {
-            generateAnySetterForward(sb, "instance", anyInfo);
+            generateAnySetterForward(sb, "instance", classSimpleName, anyInfo);
         }
         sb.append("        return instance;\n");
         sb.append("    }\n\n");
@@ -3270,21 +3300,35 @@ final class MappingCodeGenerator {
                   .append(prop.name().toUpperCase()).append(");\n");
                 writeExpr = buildExtraction(prop, optVar + ".get()", typeRefs);
             }
+            String valVar = "_bval_" + prop.name();
             String invoke = b.isVoid()
-                    ? "_b." + b.binderName() + "(" + writeExpr + ")"
-                    : "_b = _b." + b.binderName() + "(" + writeExpr + ")";
-            if (prop.hasJqField()) {
-                sb.append("        ").append(invoke).append(";\n");
-            } else if (isFalliblePojoExtraction(prop)) {
+                    ? "_b." + b.binderName() + "(" + valVar + ")"
+                    : "_b = _b." + b.binderName() + "(" + valVar + ")";
+            String innerInd = prop.hasJqField() ? "        " : "            ";
+            if (!prop.hasJqField()) {
                 sb.append("        if (").append(optVar).append(".isPresent()) {\n");
-                sb.append("            try {\n");
-                sb.append("                ").append(invoke).append(";\n");
-                sb.append("            } catch (io.hyperfoil.tools.jjq.mapper.JqMapperException _e) {\n");
-                sb.append("                throw _e.prependPath(\"").append(escapeJava(prop.jsonName())).append("\");\n");
-                sb.append("            }\n");
-                sb.append("        }\n");
+            }
+            sb.append(innerInd).append(prop.typeName()).append(" ").append(valVar).append(";\n");
+            if (isFalliblePojoExtraction(prop)) {
+                sb.append(innerInd).append("try {\n");
+                sb.append(innerInd).append("    ").append(valVar).append(" = ").append(writeExpr).append(";\n");
+                sb.append(innerInd).append("} catch (io.hyperfoil.tools.jjq.mapper.JqMapperException _e) {\n");
+                sb.append(innerInd).append("    throw _e.prependPath(\"").append(escapeJava(prop.jsonName())).append("\");\n");
+                sb.append(innerInd).append("}\n");
             } else {
-                sb.append("        if (").append(optVar).append(".isPresent()) ").append(invoke).append(";\n");
+                sb.append(innerInd).append(valVar).append(" = ").append(writeExpr).append(";\n");
+            }
+            sb.append(innerInd).append("try {\n");
+            sb.append(innerInd).append("    ").append(invoke).append(";\n");
+            sb.append(innerInd).append("} catch (io.hyperfoil.tools.jjq.mapper.JqMapperException _e) {\n");
+            sb.append(innerInd).append("    throw _e.prependPath(\"").append(escapeJava(prop.jsonName())).append("\");\n");
+            sb.append(innerInd).append("} catch (Exception _e) {\n");
+            sb.append(innerInd).append("    throw new io.hyperfoil.tools.jjq.mapper.JqMapperException(\"Failed to invoke builder method for '")
+              .append(escapeJava(prop.jsonName())).append("' on \" + ").append(classSimpleName)
+              .append(".class.getName(), _e).prependPath(\"").append(escapeJava(prop.jsonName())).append("\");\n");
+            sb.append(innerInd).append("}\n");
+            if (!prop.hasJqField()) {
+                sb.append("        }\n");
             }
         }
         sb.append("        ").append(classSimpleName).append(" instance;\n");
