@@ -782,8 +782,9 @@ public final class JqValues {
     }
 
     /**
-     * Return a pooled StringBuilder for JSON serialization.
-     * The caller must call {@link #releaseSerializerBuffer(StringBuilder)} after use.
+     * Take a pooled StringBuilder for JSON serialization, exclusive to the
+     * caller until it is handed, once, to {@link #releaseSerializerBuffer(StringBuilder)}
+     * or {@link #discardSerializerBuffer(StringBuilder)}.
      *
      * <p>Used by generated mapping classes and JqMapper for direct-to-JSON
      * serialization without allocating a new StringBuilder per call.</p>
@@ -791,22 +792,34 @@ public final class JqValues {
      * @return a reset StringBuilder ready for use
      */
     public static StringBuilder acquireSerializerBuffer() {
-        StringBuilder sb = SERIALIZER_BUFFER.acquire();
+        StringBuilder sb = SERIALIZER_BUFFER.acquireExclusive();
         sb.setLength(0);
         return sb;
     }
 
     /**
-     * Release the StringBuilder after use.
+     * Release the StringBuilder after use, returning its contents as a String.
      * If the buffer grew beyond the retention limit, it is discarded.
      *
      * @param sb the StringBuilder previously obtained from {@link #acquireSerializerBuffer()}
      * @return the serialized JSON string
      */
     public static String releaseSerializerBuffer(StringBuilder sb) {
-        String result = sb.toString();
-        SERIALIZER_BUFFER.release(sb);
-        return result;
+        try {
+            return sb.toString();
+        } finally {
+            SERIALIZER_BUFFER.releaseExclusive(sb);
+        }
+    }
+
+    /**
+     * Return the StringBuilder to the pool without extracting a String,
+     * applying the same retention cap as {@link #releaseSerializerBuffer(StringBuilder)}.
+     *
+     * @param sb the StringBuilder previously obtained from {@link #acquireSerializerBuffer()}
+     */
+    public static void discardSerializerBuffer(StringBuilder sb) {
+        SERIALIZER_BUFFER.releaseExclusive(sb);
     }
 
     /**
@@ -851,7 +864,7 @@ public final class JqValues {
             value.appendTo(sb);
             return sb.toString();
         }
-        StringBuilder sb = SERIALIZER_BUFFER.acquire();
+        StringBuilder sb = SERIALIZER_BUFFER.acquireExclusive();
         try {
             sb.setLength(0);
             if (estimate > 1) {
@@ -863,7 +876,7 @@ public final class JqValues {
             value.appendTo(sb);
             return sb.toString();
         } finally {
-            SERIALIZER_BUFFER.release(sb);
+            SERIALIZER_BUFFER.releaseExclusive(sb);
         }
     }
 
@@ -878,7 +891,7 @@ public final class JqValues {
             writer.append(sb);
             return;
         }
-        StringBuilder sb = SERIALIZER_BUFFER.acquire();
+        StringBuilder sb = SERIALIZER_BUFFER.acquireExclusive();
         try {
             sb.setLength(0);
             if (estimate > 1) {
@@ -890,7 +903,7 @@ public final class JqValues {
             value.appendTo(sb);
             writer.append(sb);
         } finally {
-            SERIALIZER_BUFFER.release(sb);
+            SERIALIZER_BUFFER.releaseExclusive(sb);
         }
     }
 
@@ -1020,13 +1033,13 @@ public final class JqValues {
             }
             return value.toJsonString();
         }
-        StringBuilder sb = SERIALIZER_BUFFER.acquire();
+        StringBuilder sb = SERIALIZER_BUFFER.acquireExclusive();
         try {
             sb.setLength(0);
             appendPretty(value, sb, 0, options);
             return sb.toString();
         } finally {
-            SERIALIZER_BUFFER.release(sb);
+            SERIALIZER_BUFFER.releaseExclusive(sb);
         }
     }
 
@@ -5546,13 +5559,13 @@ public final class JqValues {
      * recursing further — matching jq's behavior for extremely nested structures.
      */
     public static String toJsonStringDepthLimited(JqValue val) {
-        StringBuilder sb = SERIALIZER_BUFFER.acquire();
+        StringBuilder sb = SERIALIZER_BUFFER.acquireExclusive();
         try {
             sb.setLength(0);
             appendJsonDepthLimited(val, sb, 0);
             return sb.toString();
         } finally {
-            SERIALIZER_BUFFER.release(sb);
+            SERIALIZER_BUFFER.releaseExclusive(sb);
         }
     }
 

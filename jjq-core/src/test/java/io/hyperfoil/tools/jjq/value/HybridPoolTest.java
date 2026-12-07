@@ -3,10 +3,17 @@ package io.hyperfoil.tools.jjq.value;
 import io.hyperfoil.tools.jjq.JqProgram;
 import org.junit.jupiter.api.Test;
 
+import java.io.IOException;
+import java.io.StringWriter;
+import java.io.Writer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -161,6 +168,80 @@ class HybridPoolTest {
             for (Future<Void> f : exec.invokeAll(work)) {
                 f.get();
             }
+        }
+    }
+
+    @Test
+    void serializerBufferIsExclusiveAcrossNestedBorrowsOnPlatformThread() throws IOException {
+        StringBuilder outer = JqValues.acquireSerializerBuffer();
+        try {
+            outer.append("outer-prefix:");
+
+            StringBuilder inner = JqValues.acquireSerializerBuffer();
+            assertNotSame(outer, inner, "nested acquireSerializerBuffer must return an independent buffer");
+            inner.append("inner");
+            assertEquals("inner", JqValues.releaseSerializerBuffer(inner));
+
+            assertEquals("\"ser\"", JqValues.serialize(JqString.of("ser")));
+
+            StringWriter writer = new StringWriter();
+            JqValues.serializeTo(JqString.of("wr"), writer);
+            assertEquals("\"wr\"", writer.toString());
+
+            assertEquals("[ \"p\" ]", JqValues.toPrettyJsonString(
+                    JqArray.of(List.of(JqString.of("p"))), PrettyPrintOptions.JACKSON));
+
+            assertEquals("[\"dl\"]", JqValues.toJsonStringDepthLimited(
+                    JqArray.of(List.of(JqString.of("dl")))));
+
+            outer.append("outer-suffix");
+        } catch (Throwable t) {
+            JqValues.discardSerializerBuffer(outer);
+            throw t;
+        }
+        assertEquals("outer-prefix:outer-suffix", JqValues.releaseSerializerBuffer(outer));
+    }
+
+    @Test
+    void serializerBufferReturnsOnceOnVirtualThread() throws Throwable {
+        try (var exec = Executors.newVirtualThreadPerTaskExecutor()) {
+            exec.submit(() -> {
+                Set<StringBuilder> held = Collections.newSetFromMap(new IdentityHashMap<>());
+                try {
+                    StringBuilder sentinel = JqValues.acquireSerializerBuffer();
+                    held.add(JqValues.acquireSerializerBuffer());
+                    JqValues.discardSerializerBuffer(sentinel);
+
+                    // Failing Writer.append in serializeTo must return sentinel once
+                    Writer failingWriter = new Writer() {
+                        @Override
+                        public void write(char[] cbuf, int off, int len) throws IOException {
+                            throw new IOException("write failed");
+                        }
+
+                        @Override
+                        public void flush() {
+                        }
+
+                        @Override
+                        public void close() {
+                        }
+                    };
+                    assertThrows(IOException.class,
+                            () -> JqValues.serializeTo(JqString.of("boom"), failingWriter));
+
+                    StringBuilder first = JqValues.acquireSerializerBuffer();
+                    held.add(first);
+                    StringBuilder second = JqValues.acquireSerializerBuffer();
+                    held.add(second);
+                    assertEquals(1, (first == sentinel ? 1 : 0) + (second == sentinel ? 1 : 0));
+                } finally {
+                    held.forEach(JqValues::discardSerializerBuffer);
+                }
+                return null;
+            }).get();
+        } catch (ExecutionException e) {
+            throw e.getCause();
         }
     }
 }

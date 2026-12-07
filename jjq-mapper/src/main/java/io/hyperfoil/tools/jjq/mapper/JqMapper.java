@@ -1289,8 +1289,14 @@ public final class JqMapper {
         // Arrays, scalars, enums and collections have no mappable structure:
         // render through the tree like any other unmapped value.
         if (cls.isArray() || !TypeConverter.routesThroughMapping(cls)) {
+            JqValue tree = TypeConverter.toJqValue(value, this);
             StringBuilder sb = JqValues.acquireSerializerBuffer();
-            TypeConverter.toJqValue(value, this).appendTo(sb);
+            try {
+                tree.appendTo(sb);
+            } catch (Throwable t) {
+                JqValues.discardSerializerBuffer(sb);
+                throw t;
+            }
             return JqValues.releaseSerializerBuffer(sb);
         }
         Mapping<Object> mapping = (Mapping<Object>) getMapping(cls);
@@ -1301,7 +1307,12 @@ public final class JqMapper {
             }
         }
         StringBuilder sb = JqValues.acquireSerializerBuffer();
-        mapping.appendJson(value, sb, this);
+        try {
+            mapping.appendJson(value, sb, this);
+        } catch (Throwable t) {
+            JqValues.discardSerializerBuffer(sb);
+            throw t;
+        }
         return JqValues.releaseSerializerBuffer(sb);
     }
 
