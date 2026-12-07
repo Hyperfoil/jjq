@@ -1000,9 +1000,15 @@ final class TapeParser {
             if (t1 == TAG_STRING_CLEAN && t2 == TAG_STRING_CLEAN) {
                 return l1 == l2 && Arrays.equals(d, s1, s1 + l1, d, s2, s2 + l2);
             }
-            byte[] b1 = t1 == TAG_STRING_CLEAN ? Arrays.copyOfRange(d, s1, s1 + l1) : decodeKeyBytes(s1, l1);
-            byte[] b2 = t2 == TAG_STRING_CLEAN ? Arrays.copyOfRange(d, s2, s2 + l2) : decodeKeyBytes(s2, l2);
-            return Arrays.equals(b1, b2);
+            // Compare decoded Java Strings rather than re-encoding UTF-8 bytes
+            // so unpaired surrogates do not collapse to '?' and collide with
+            // literal '?' keys.
+            return decodeKeyString(t1, s1, l1).equals(decodeKeyString(t2, s2, l2));
+        }
+
+        private String decodeKeyString(int tag, int start, int len) {
+            String raw = new String(d, start, len, StandardCharsets.UTF_8);
+            return tag == TAG_STRING_CLEAN ? raw : JqString.unescapeJson(raw, 0, raw.length());
         }
 
         private byte[] decodeKeyBytes(int start, int len) {

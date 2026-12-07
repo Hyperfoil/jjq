@@ -173,8 +173,10 @@ final class ReflectionDirectRead {
         byte[][] keys = new byte[n][];
         int[] hashes = new int[n];
         for (int i = 0; i < n; i++) {
-            keys[i] = slots[i].field.jsonName().getBytes(java.nio.charset.StandardCharsets.UTF_8);
-            hashes[i] = JqValues.hashFieldName(keys[i], 0, keys[i].length);
+            byte[] encoded = JqValues.cleanUtf8Key(slots[i].field.jsonName());
+            if (encoded == null) return null;
+            keys[i] = encoded;
+            hashes[i] = JqValues.hashFieldName(encoded, 0, encoded.length);
         }
         int[] tableSlots = n > KEY_TABLE_ABOVE_KEYS ? JqValues.buildKeySlots(keys, hashes) : null;
         return new ReflectionDirectRead(type, slots, keys, hashes, tableSlots, requiredSlots,

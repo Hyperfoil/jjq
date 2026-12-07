@@ -557,6 +557,16 @@ public final class BindingSchema {
             if (!field.usesProgram()) {
                 known.add(field.jsonName());
                 known.addAll(aliases);
+                if (io.hyperfoil.tools.jjq.value.JqValues.cleanUtf8Key(field.jsonName()) == null) {
+                    reasons.add("field '" + field.name()
+                            + "' has wire name that cannot match raw UTF-8 bytes");
+                }
+                for (String alias : aliases) {
+                    if (io.hyperfoil.tools.jjq.value.JqValues.cleanUtf8Key(alias) == null) {
+                        reasons.add("field '" + field.name()
+                                + "' has alias that cannot match raw UTF-8 bytes");
+                    }
+                }
             }
             if (isRequired) required.add(field.jsonName());
             if (!field.usesProgram() && !field.hasCustomConverter() && !field.hasFormatter()

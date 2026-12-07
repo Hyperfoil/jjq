@@ -249,6 +249,12 @@ final class DirectReaderCodeGenerator {
                 }
             }
         }
+        byte[][] encodedKeys = new byte[keyList.size()][];
+        for (int i = 0; i < keyList.size(); i++) {
+            byte[] encoded = JqValues.cleanUtf8Key(keyList.get(i));
+            if (encoded == null) return;
+            encodedKeys[i] = encoded;
+        }
         boolean hasAliases = !aliasFields.isEmpty();
         boolean keyTable = keyList.size() > KEY_TABLE_ABOVE_KEYS;
 
@@ -281,7 +287,7 @@ final class DirectReaderCodeGenerator {
         sb.append("        };\n");
         sb.append("        private static final int[] HASHES = {");
         for (int i = 0; i < keyList.size(); i++) {
-            byte[] w = keyList.get(i).getBytes(StandardCharsets.UTF_8);
+            byte[] w = encodedKeys[i];
             if (i > 0) sb.append(", ");
             sb.append(JqValues.hashFieldName(w, 0, w.length));
         }
@@ -661,7 +667,13 @@ final class DirectReaderCodeGenerator {
                 case '\n' -> sb.append("\\n");
                 case '\r' -> sb.append("\\r");
                 case '\t' -> sb.append("\\t");
-                default -> sb.append(c);
+                default -> {
+                    if (c < 0x20 || Character.isSurrogate(c)) {
+                        sb.append(String.format("\\u%04x", (int) c));
+                    } else {
+                        sb.append(c);
+                    }
+                }
             }
         }
         return sb.toString();

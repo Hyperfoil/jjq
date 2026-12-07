@@ -3151,7 +3151,7 @@ public final class JqValues {
                         return false;
                     }
                 }
-                return true;
+                return !hasUnpairedSurrogate(k);
             }
 
             private static void packKeyWords(byte[] rb, int i, byte[] framed,

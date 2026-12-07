@@ -1,6 +1,5 @@
 package io.hyperfoil.tools.jjq.value;
 
-import java.nio.charset.StandardCharsets;
 import java.util.Objects;
 
 /**
@@ -60,21 +59,10 @@ public final class CompiledKeys {
                     }
                 }
             }
-            byte[] encoded = keys[i].getBytes(StandardCharsets.UTF_8);
             // Any key containing '"', '\\', an unescaped control byte or an
             // unpaired surrogate cannot match raw JSON bytes directly; mark
             // null so KeyShape and parseKeyWithSchema fall back to parseAndInternKeyBytes.
-            boolean clean = !JqValues.hasUnpairedSurrogate(keys[i]);
-            if (clean) {
-                for (byte b : encoded) {
-                    int ub = b & 0xFF;
-                    if (ub == '"' || ub == '\\' || ub < 0x20) {
-                        clean = false;
-                        break;
-                    }
-                }
-            }
-            encodings[i] = clean ? encoded : null;
+            encodings[i] = JsonByteSkipper.cleanUtf8Key(keys[i]);
         }
         JqValues.JsonByteReader.KeyShape shape = unique
                 ? JqValues.JsonByteReader.KeyShape.of(canonical, encodings)

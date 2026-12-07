@@ -57,10 +57,14 @@ final class JsonByteSkipper {
 
     /**
      * Encode a field name to clean raw UTF-8 bytes suitable for direct wire
-     * matching, or {@code null} if it contains {@code '"'}, {@code '\\'}, or
-     * a control byte {@code < 0x20}.
+     * matching, or {@code null} if it contains {@code '"'}, {@code '\\'},
+     * a control byte {@code < 0x20}, or an unpaired UTF-16 surrogate (which
+     * UTF-8 encoding would silently replace with {@code '?'}).
      */
     static byte[] cleanUtf8Key(String name) {
+        if (JqValues.hasUnpairedSurrogate(name)) {
+            return null;
+        }
         byte[] encoded = name.getBytes(StandardCharsets.UTF_8);
         for (byte b : encoded) {
             int ub = b & 0xFF;

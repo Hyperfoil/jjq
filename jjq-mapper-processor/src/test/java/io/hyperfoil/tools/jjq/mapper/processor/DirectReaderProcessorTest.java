@@ -1126,4 +1126,26 @@ class DirectReaderProcessorTest {
         assertEquals(1, okCls.getField("calls").getInt(null));
         assertEquals(1, rejectingCls.getField("calls").getInt(null));
     }
+
+    @Test
+    void unpairedSurrogateWireKeyDeclinesGeneratedDirectReader() throws Exception {
+        String src = """
+                package drtest;
+                import io.hyperfoil.tools.jjq.mapper.JqMapped;
+                import io.hyperfoil.tools.jjq.mapper.JqName;
+                @JqMapped
+                public record SurrogateKey(@JqName("\\uD800-k") int v) {}
+                """;
+        URLClassLoader loader = compile(new String[]{"drtest.SurrogateKey"}, new String[]{src});
+        Class<?> cls = Class.forName("drtest.SurrogateKey", true, loader);
+        GeneratedMapping<?> mapping = loadMapping(loader, "drtest.SurrogateKey");
+        assertNull(mapping.directReader(),
+                "unpaired-surrogate wire key must decline inline DirectReader");
+
+        JqMapper mapper = JqMapper.builder().register(mapping).build();
+        Object qmark = mapper.fromJsonStrict(utf8("{\"?-k\":42}"), cls);
+        assertEquals(0, cls.getMethod("v").invoke(qmark));
+        Object escaped = mapper.fromJson(utf8("{\"\\uD800-k\":42}"), cls);
+        assertEquals(42, cls.getMethod("v").invoke(escaped));
+    }
 }

@@ -4886,6 +4886,47 @@ class JqValueTest {
         assertEquals("{\"?-bytes\":1}", new String(bytes, StandardCharsets.ISO_8859_1));
     }
 
+    @Test
+    void keyShapeUnpairedSurrogateDoesNotMatchQuestionMark() {
+        // Issue #267: KeyShape at key 0
+        String json0 = "[{\"\\uD800-k\":1},{\"\\uD800-k\":2},{\"\\uD800-k\":3},{\"?-k\":4}]";
+        JqArray arr0 = (JqArray) JqValues.parse(json0.getBytes(StandardCharsets.UTF_8));
+        assertEquals(java.util.Set.of("\uD800-k"), ((JqObject) arr0.get(2)).keys());
+        assertEquals(java.util.Set.of("?-k"), ((JqObject) arr0.get(3)).keys());
+
+        // Issue #267: KeyShape at key i > 0
+        String jsonLater = "[{\"a\":1,\"\\uD800-k\":1},{\"a\":2,\"\\uD800-k\":2},{\"a\":3,\"\\uD800-k\":3},{\"a\":4,\"?-k\":4}]";
+        JqArray arrLater = (JqArray) JqValues.parse(jsonLater.getBytes(StandardCharsets.UTF_8));
+        assertEquals(java.util.Set.of("a", "\uD800-k"), ((JqObject) arrLater.get(2)).keys());
+        assertEquals(java.util.Set.of("a", "?-k"), ((JqObject) arrLater.get(3)).keys());
+
+        // Valid surrogate pair still works cleanly through KeyShape promotion
+        String jsonPair = "[{\"\\uD83D\\uDE00-k\":1},{\"\\uD83D\\uDE00-k\":2},{\"\\uD83D\\uDE00-k\":3},{\"\uD83D\uDE00-k\":4}]";
+        JqArray arrPair = (JqArray) JqValues.parse(jsonPair.getBytes(StandardCharsets.UTF_8));
+        assertEquals(java.util.Set.of("\uD83D\uDE00-k"), ((JqObject) arrPair.get(3)).keys());
+    }
+
+    @Test
+    void cleanUtf8KeyRejectsUnpairedSurrogatesAndAcceptsPairs() {
+        assertNull(JqValues.cleanUtf8Key("\uD800-k"));
+        assertNull(JqValues.cleanUtf8Key("a\uDC00"));
+        assertNull(JqValues.cleanUtf8Key("\uDC00\uD800"));
+        assertNull(JqValues.cleanUtf8Key("end\uD800"));
+        assertArrayEquals("\uD83D\uDE00-k".getBytes(StandardCharsets.UTF_8),
+                JqValues.cleanUtf8Key("\uD83D\uDE00-k"));
+    }
+
+    @Test
+    void tapeDocumentUnpairedSurrogateDoesNotCollideWithQuestionMark() {
+        // Issue #267 audit: TapeParser.keysEqualSlow must compare decoded Strings, not re-encoded UTF-8
+        byte[] json = "{\"\\uD800-k\":1,\"?-k\":2}".getBytes(StandardCharsets.UTF_8);
+        JqDocument doc = JqValues.parseDocument(json);
+        JqObject obj = (JqObject) doc.toJqValue();
+        assertEquals(2, obj.size());
+        assertEquals(JqNumber.of(1), obj.get("\uD800-k"));
+        assertEquals(JqNumber.of(2), obj.get("?-k"));
+    }
+
     // ---- JqObject ColdState and inline hashSlots (jjq#244) ----
 
     @Test

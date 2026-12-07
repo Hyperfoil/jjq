@@ -815,4 +815,22 @@ class ReflectionDirectDeserParityTest {
         assertTrue(setterEx.getMessage().contains("$.p"), setterEx.getMessage());
         assertEquals(1, rejectingCalls);
     }
+
+    // ---- Issue #267 audit: DirectReader wire keys must reject unpaired surrogates ----
+
+    record UnpairedWireKey(@JqName("\uD800-k") int v) {}
+    record UnpairedAliasKey(@JqAlias("\uD800-a") int v) {}
+
+    @Test
+    void unpairedSurrogateWireKeyDeclinesDirectReadAndDoesNotMatchQuestionMark() {
+        assertIneligible(UnpairedWireKey.class);
+        assertFalse(BindingSchema.forType(UnpairedWireKey.class, mapper).eligibleForDirectReader());
+        assertFalse(BindingSchema.forType(UnpairedAliasKey.class, mapper).eligibleForDirectReader());
+
+        byte[] qmark = "{\"?-k\":42}".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        assertEquals(0, mapper.fromJsonStrict(qmark, UnpairedWireKey.class).v());
+        assertEquals(0, mapper.fromJson(qmark, UnpairedWireKey.class).v());
+        assertEquals(42, mapper.fromJson("{\"\\uD800-k\":42}".getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                UnpairedWireKey.class).v());
+    }
 }

@@ -704,4 +704,39 @@ class BytePathApplyTest {
             assertThrows(RuntimeException.class, () -> p.apply(doc), "doc must throw: " + expr);
         }
     }
+
+    @Test
+    void bytePathPlanUnpairedSurrogateDoesNotMatchQuestionMark() {
+        // Issue #267: cleanUtf8Key must reject unpaired surrogates across field, has, select, and projection plans
+        byte[] doc = "{\"?-k\":42}".getBytes(StandardCharsets.UTF_8);
+        ParseOptions trustUnique = ParseOptions.defaults()
+                .withDuplicatePolicy(ParseOptions.DuplicatePolicy.TRUST_UNIQUE);
+
+        JqProgram fieldProg = JqProgram.compile(".[\"\\uD800-k\"]");
+        assertFalse(fieldProg.hasBytePathPlan());
+        assertEquals(JqNull.NULL, fieldProg.apply(doc));
+        assertEquals(JqNull.NULL, fieldProg.applyStrict(doc, trustUnique));
+
+        JqProgram hasProg = JqProgram.compile("has(\"\\uD800-k\")");
+        assertFalse(hasProg.hasBytePathPlan());
+        assertEquals(JqBoolean.FALSE, hasProg.apply(doc));
+        assertEquals(JqBoolean.FALSE, hasProg.applyStrict(doc, trustUnique));
+
+        JqProgram projProg = JqProgram.compile("{out: .[\"\\uD800-k\"]}");
+        assertFalse(projProg.hasBytePathPlan());
+        assertEquals(JqObject.of("out", JqNull.NULL), projProg.apply(doc));
+        assertEquals(JqObject.of("out", JqNull.NULL), projProg.applyStrict(doc, trustUnique));
+
+        byte[] arrDoc = "[{\"x\":\"?-v\"}]".getBytes(StandardCharsets.UTF_8);
+        JqProgram selectProg = JqProgram.compile("[.[] | select(.x == \"\\uD800-v\")]");
+        assertEquals(JqArray.EMPTY, selectProg.apply(arrDoc));
+        assertEquals(JqArray.EMPTY, selectProg.applyStrict(arrDoc, trustUnique));
+
+        // Positive control: valid surrogate pair still compiles and matches
+        byte[] pairDoc = "{\"\uD83D\uDE00-k\":99}".getBytes(StandardCharsets.UTF_8);
+        JqProgram pairProg = JqProgram.compile(".[\"\\uD83D\\uDE00-k\"]");
+        assertTrue(pairProg.hasBytePathPlan());
+        assertEquals(JqNumber.of(99), pairProg.apply(pairDoc));
+        assertEquals(JqNumber.of(99), pairProg.applyStrict(pairDoc, trustUnique));
+    }
 }
