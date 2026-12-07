@@ -56,11 +56,10 @@ public class CharOutputBenchmark {
             StringBuilder legacy = new StringBuilder();
             mapper.appendJson(value, legacy);
             String builderJson = legacy.toString();
-            String bufferedJson = mapper.toJsonBuffered(value);
+            String bufferedJson = mapper.toJson(value);
             if (!builderJson.equals(bufferedJson)) throw new IllegalStateException("String parity: " + shape);
-            if (!builderJson.equals(mapper.toJson(value))) throw new IllegalStateException("Default parity: " + shape);
             StringWriter check = new StringWriter();
-            mapper.writeJsonBuffered(value, check);
+            mapper.writeJson(value, check);
             if (!builderJson.equals(check.toString())) throw new IllegalStateException("Writer parity: " + shape);
         } else {
             try (InputStream input = getClass().getClassLoader()
@@ -70,9 +69,19 @@ public class CharOutputBenchmark {
             }
             StringWriter builder = new StringWriter();
             StringWriter candidate = new StringWriter();
-            JqValues.serializeTo(tree, builder);
-            JqValues.serializeBufferedTo(tree, candidate);
+            writeBuilder(tree, builder);
+            JqValues.serializeTo(tree, candidate);
             if (!builder.toString().equals(candidate.toString())) throw new IllegalStateException("Tree parity");
+        }
+    }
+
+    private static void writeBuilder(JqValue value, Writer writer) throws IOException {
+        StringBuilder sb = JqValues.acquireSerializerBuffer();
+        try {
+            value.appendTo(sb);
+            writer.append(sb);
+        } finally {
+            JqValues.discardSerializerBuffer(sb);
         }
     }
 
@@ -97,15 +106,20 @@ public class CharOutputBenchmark {
     @Benchmark
     public String serialize(Blackhole blackhole) throws IOException {
         if (tree == null) {
-            if (buffered) return mapper.toJsonBuffered(value);
+            if (buffered) return mapper.toJson(value);
             StringBuilder sb = JqValues.acquireSerializerBuffer();
-            mapper.appendJson(value, sb);
+            try {
+                mapper.appendJson(value, sb);
+            } catch (Throwable t) {
+                JqValues.discardSerializerBuffer(sb);
+                throw t;
+            }
             return JqValues.releaseSerializerBuffer(sb);
         }
         writer.blackhole = blackhole;
         writer.written = 0;
-        if (buffered) JqValues.serializeBufferedTo(tree, writer);
-        else JqValues.serializeTo(tree, writer);
+        if (buffered) JqValues.serializeTo(tree, writer);
+        else writeBuilder(tree, writer);
         blackhole.consume(writer.written);
         return null;
     }

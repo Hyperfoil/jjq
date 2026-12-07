@@ -502,6 +502,38 @@ public final class JqNumber implements JqValue {
     }
 
     @Override
+    public void appendTo(CharOutput out) {
+        if (isLong) {
+            out.append(longVal);
+            return;
+        }
+        if (isSpecial()) {
+            out.append("null");
+            return;
+        }
+        if (deferredDigits != null) {
+            out.append(renderDeferred());
+            return;
+        }
+        if (decimalVal == null) {
+            out.appendDouble(rawDouble);
+            return;
+        }
+        BigDecimal stripped = decimalVal.stripTrailingZeros();
+        if (stripped.scale() <= 0) {
+            if (stripped.scale() < -20) {
+                out.append(stripped.toString());
+            } else {
+                out.append(stripped.toBigInteger().toString());
+            }
+        } else if (stripped.scale() > 20) {
+            out.append(stripped.toString());
+        } else {
+            out.append(stripped.toPlainString());
+        }
+    }
+
+    @Override
     public void appendToBytes(BytOutput out) {
         if (isLong) {
             out.writeLong(longVal);

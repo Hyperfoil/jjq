@@ -197,21 +197,25 @@ class ReflectionDirectSerParityTest {
     }
 
     @Test
-    void topLevelScalarsAndCollectionsWorkOnAllEntryPoints() {
+    void topLevelScalarsAndCollectionsWorkOnAllEntryPoints() throws Exception {
         // All four entry points must agree for values without mappable
-        // structure (previously toJson / toJsonBuffered threw on scalars).
+        // structure (previously toJson / writeJson threw on scalars).
         for (Object value : new Object[]{"hello", 42, 3.5, true, null}) {
             String expected = value == null ? "null" : mapper.toJqValue(value).toJsonString();
             assertEquals(expected, mapper.toJson(value), "toJson: " + value);
             assertEquals(expected, new String(mapper.toJsonBytes(value),
                     java.nio.charset.StandardCharsets.UTF_8), "toJsonBytes: " + value);
-            assertEquals(expected, mapper.toJsonBuffered(value), "toJsonBuffered: " + value);
+            var sw = new java.io.StringWriter();
+            mapper.writeJson(value, sw);
+            assertEquals(expected, sw.toString(), "writeJson: " + value);
         }
         List<Integer> list = List.of(1, 2, 3);
         assertEquals("[1,2,3]", mapper.toJson(list));
         assertEquals("[1,2,3]", new String(mapper.toJsonBytes(list),
                 java.nio.charset.StandardCharsets.UTF_8));
-        assertEquals("[1,2,3]", mapper.toJsonBuffered(list));
+        var swList = new java.io.StringWriter();
+        mapper.writeJson(list, swList);
+        assertEquals("[1,2,3]", swList.toString());
         Map<String, Integer> map = Map.of("a", 1);
         assertEquals("{\"a\":1}", mapper.toJson(map));
     }

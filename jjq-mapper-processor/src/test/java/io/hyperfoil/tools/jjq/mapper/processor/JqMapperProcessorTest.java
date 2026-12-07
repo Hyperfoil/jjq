@@ -118,13 +118,25 @@ class JqMapperProcessorTest {
         legacyBean.getMethod("setValue", child).invoke(legacyBeanValue, childValue);
         Object beanValue = bean.getDeclaredConstructor().newInstance();
         bean.getMethod("setValue", JqValue.class).invoke(beanValue, tree);
-        Object[] values = {record.getDeclaredConstructor(JqValue.class).newInstance(tree),
+        Object[] bufferedValues = {record.getDeclaredConstructor(JqValue.class).newInstance(tree),
                 decimal.getDeclaredConstructor(java.math.BigDecimal.class)
-                        .newInstance(new java.math.BigDecimal("12345678901234567890.12500")), beanValue,
-                extras.getDeclaredConstructor(String.class).newInstance("extra"),
+                        .newInstance(new java.math.BigDecimal("12345678901234567890.12500")), beanValue};
+        Object[] legacyValues = {extras.getDeclaredConstructor(String.class).newInstance("extra"),
                 legacyContainer.getDeclaredConstructor(child).newInstance(childValue), legacyBeanValue};
         JqMapper mapper = JqMapper.create();
-        for (Object value : values) {
+        for (Object value : bufferedValues) {
+            Class<?> type = value.getClass();
+            Class<?> mapping = Class.forName(type.getName().replace('$', '_') + "_JqMapping", true, loader);
+            mapping.getDeclaredMethod("appendJson", type,
+                    io.hyperfoil.tools.jjq.value.CharOutput.class, JqMapper.class);
+            StringBuilder reference = new StringBuilder();
+            mapper.appendJson(value, reference);
+            assertEquals(reference.toString(), mapper.toJson(value));
+            var sw = new java.io.StringWriter();
+            mapper.writeJson(value, sw);
+            assertEquals(reference.toString(), sw.toString());
+        }
+        for (Object value : legacyValues) {
             Class<?> type = value.getClass();
             Class<?> mapping = Class.forName(type.getName().replace('$', '_') + "_JqMapping", true, loader);
             assertThrows(NoSuchMethodException.class, () -> mapping.getDeclaredMethod("appendJson", type,
@@ -132,7 +144,9 @@ class JqMapperProcessorTest {
             StringBuilder reference = new StringBuilder();
             mapper.appendJson(value, reference);
             assertEquals(reference.toString(), mapper.toJson(value));
-            assertEquals(reference.toString(), mapper.toJsonBuffered(value));
+            var sw = new java.io.StringWriter();
+            mapper.writeJson(value, sw);
+            assertEquals(reference.toString(), sw.toString());
         }
     }
 
@@ -145,7 +159,7 @@ class JqMapperProcessorTest {
                 @JqMapped
                 public record ReentrantMessage(String text) {
                     public String text() {
-                        JqMapper.create().toJsonBuffered(new Inner("nested"));
+                        JqMapper.create().toJson(new Inner("nested"));
                         return text;
                     }
                     public record Inner(String value) {}
@@ -154,10 +168,12 @@ class JqMapperProcessorTest {
         Class<?> type = compileAndLoad("test.ReentrantMessage", source);
         Object value = type.getDeclaredConstructor(String.class).newInstance("outer");
         JqMapper mapper = JqMapper.create();
-        String retained = mapper.toJsonBuffered(value);
+        String retained = mapper.toJson(value);
         assertEquals("{\"text\":\"outer\"}", retained);
-        assertEquals(retained, mapper.toJsonBuffered(value));
-        assertEquals("{\"text\":\"outer\"}", retained);
+        assertEquals(retained, mapper.toJson(value));
+        var sw = new java.io.StringWriter();
+        mapper.writeJson(value, sw);
+        assertEquals("{\"text\":\"outer\"}", sw.toString());
     }
 
     @Test
@@ -181,9 +197,8 @@ class JqMapperProcessorTest {
             StringBuilder reference = new StringBuilder();
             mapper.appendJson(value, reference);
             assertEquals(reference.toString(), mapper.toJson(value));
-            assertEquals(reference.toString(), mapper.toJsonBuffered(value));
             java.io.StringWriter writer = new java.io.StringWriter();
-            mapper.writeJsonBuffered(value, writer);
+            mapper.writeJson(value, writer);
             assertEquals(reference.toString(), writer.toString());
         }
     }
@@ -5097,7 +5112,9 @@ class JqMapperProcessorTest {
             String label = value.getClass().getSimpleName();
             String tree = mapper.toJqValue(value).toJsonString();
             assertEquals(tree, mapper.toJson(value), "toJson " + label);
-            assertEquals(tree, mapper.toJsonBuffered(value), "buffered " + label);
+            var sw = new java.io.StringWriter();
+            mapper.writeJson(value, sw);
+            assertEquals(tree, sw.toString(), "writeJson " + label);
             assertEquals(tree, new String(mapper.toJsonBytes(value), java.nio.charset.StandardCharsets.UTF_8),
                     "bytes " + label);
         }
@@ -5153,7 +5170,9 @@ class JqMapperProcessorTest {
                         ctor.newInstance("Ada", "Lovelace", "math")}) {
                     String tree = mapper.toJqValue(v).toJsonString();
                     assertEquals(tree, mapper.toJson(v));
-                    assertEquals(tree, mapper.toJsonBuffered(v));
+                    var sw = new java.io.StringWriter();
+                    mapper.writeJson(v, sw);
+                    assertEquals(tree, sw.toString());
                     assertEquals(tree, new String(mapper.toJsonBytes(v), java.nio.charset.StandardCharsets.UTF_8));
                 }
             }
@@ -5205,7 +5224,9 @@ class JqMapperProcessorTest {
                         cls.getMethod("setLevel", Integer.class).invoke(h, 5);
                         String tree = mapper.toJqValue(h).toJsonString();
                         assertEquals(tree, mapper.toJson(h));
-                        assertEquals(tree, mapper.toJsonBuffered(h));
+                        var sw = new java.io.StringWriter();
+                        mapper.writeJson(h, sw);
+                        assertEquals(tree, sw.toString());
                         assertEquals(tree, new String(mapper.toJsonBytes(h), java.nio.charset.StandardCharsets.UTF_8));
                     }
                 }

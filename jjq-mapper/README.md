@@ -139,23 +139,37 @@ fallback.
 ```java
 String json = mapper.toJson(user);          // To JSON string
 byte[] bytes = mapper.toJsonBytes(user);    // To JSON byte[]
+mapper.writeJson(user, writer);             // Stream directly to Writer (no intermediate String)
 JqValue value = mapper.toJqValue(user);     // To JqValue tree
 ```
 
-`toJson` and `toJsonBytes` use direct-to-JSON serialization when a generated
-mapping is available: field values are written straight to the output buffer
-(`Mapping.appendJson` / `Mapping.appendJsonBytes`), bypassing the intermediate
-`JqValue` tree entirely. Reflection-based mappings fall back to building the
-tree first. `toJqValue` always builds the tree (needed for queries and merging).
+`toJson`, `writeJson`, and `toJsonBytes` bypass intermediate `JqValue` tree
+construction whenever possible: generated mappings write directly into a pooled
+segmented `CharOutput` (for `toJson` / `writeJson`, falling back transparently
+for custom `StringBuilder` writers) or `BytOutput` (for `toJsonBytes`).
+Reflection-based mappings also stream eligible shapes directly without building
+a tree, falling back to `toJqValue` only when identity, `@JqAnyGetter`, or
+polymorphic hooks require it. `toJqValue` always builds the tree (needed for
+queries and merging).
 
 For streaming or reuse of buffers:
 
 ```java
+try (CharOutput out = CharOutput.acquire()) {
+    mapper.appendJson(user, out);           // Append to segmented CharOutput, no tree
+    out.writeTo(writer);                    // or out.toString()
+}
+
 StringBuilder sb = new StringBuilder();
-mapper.appendJson(user, sb);                // Append JSON, no intermediate tree
+mapper.appendJson(user, sb);                // Append JSON to StringBuilder, no tree
 
 BytOutput out = JqValues.acquireByteBuffer();
-mapper.appendJsonBytes(user, out);          // Append UTF-8 bytes, no tree
+try {
+    mapper.appendJsonBytes(user, out);      // Append UTF-8 bytes, no tree
+} catch (Throwable t) {
+    JqValues.discardByteBuffer(out);
+    throw t;
+}
 byte[] bytes = JqValues.releaseByteBuffer(out);
 ```
 

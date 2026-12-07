@@ -13,6 +13,13 @@ class BufferedJsonCompatibilityTest {
     record EncodedEnvelope(String label, WireValue value) {}
     record NativeEnvelope(WireValue value) {}
 
+    private static String toBuffered(JqMapper mapper, Object value) {
+        try (CharOutput out = CharOutput.acquire()) {
+            mapper.appendJson(value, out);
+            return out.toString();
+        }
+    }
+
     private static class LegacyWriter extends GeneratedMapping<WireValue> {
         @Override
         public Class<WireValue> type() {
@@ -98,21 +105,24 @@ class BufferedJsonCompatibilityTest {
         WireValue value = new WireValue("Ann", 3);
         String expected = "{\"age\":3,\"name\":\"Ann\"}";
         assertEquals(expected, mapper.toJson(value));
-        assertEquals(expected, mapper.toJsonBuffered(value));
+        assertEquals(expected, toBuffered(mapper, value));
         assertThrows(IllegalArgumentException.class,
-                () -> mapper.toJsonBuffered(new WireValue("bad", -1)));
+                () -> toBuffered(mapper, new WireValue("bad", -1)));
     }
 
     @Test
-    void bufferedOutputPreservesLegacyWriterAndRecoversAfterFailure() {
+    void bufferedOutputPreservesLegacyWriterAndRecoversAfterFailure() throws Exception {
         JqMapper mapper = JqMapper.builder().register(new LegacyWriter()).build();
         WireValue value = new WireValue("Ann", 3);
         String expected = "{\"age\":3,\"name\":\"Ann\"}";
-        assertEquals(expected, mapper.toJsonBuffered(value));
+        assertEquals(expected, toBuffered(mapper, value));
+        var sw = new java.io.StringWriter();
+        mapper.writeJson(value, sw);
+        assertEquals(expected, sw.toString());
         var error = assertThrows(IllegalArgumentException.class,
-                () -> mapper.toJsonBuffered(new WireValue("bad", -1)));
+                () -> toBuffered(mapper, new WireValue("bad", -1)));
         assertEquals("negative age", error.getMessage());
-        assertEquals(expected, mapper.toJsonBuffered(value));
+        assertEquals(expected, toBuffered(mapper, value));
     }
 
     @Test
@@ -140,17 +150,17 @@ class BufferedJsonCompatibilityTest {
                 out.append("{\"label\":");
                 JqValues.appendJsonString(out, value.label());
                 out.append(",\"encoded\":");
-                JqValues.appendJsonString(out, mapper.toJsonBuffered(value.value()));
+                JqValues.appendJsonString(out, toBuffered(mapper, value.value()));
                 out.append('}');
             }
         };
         JqMapper mapper = JqMapper.builder().register(new LegacyWriter()).register(envelope).build();
-        mapper.toJsonBuffered(new WireValue("prime", 0));
+        toBuffered(mapper, new WireValue("prime", 0));
         EncodedEnvelope value = new EncodedEnvelope("outer", new WireValue("inner", 1));
         String expected = "{\"label\":\"outer\",\"encoded\":\"{\\\"age\\\":1,\\\"name\\\":\\\"inner\\\"}\"}";
-        String retained = mapper.toJsonBuffered(value);
+        String retained = toBuffered(mapper, value);
         assertEquals(expected, retained);
-        assertEquals(expected, mapper.toJsonBuffered(value));
+        assertEquals(expected, toBuffered(mapper, value));
         assertEquals(expected, retained);
     }
 
@@ -160,9 +170,9 @@ class BufferedJsonCompatibilityTest {
         WireValue large = new WireValue("x".repeat(2 * 1024 * 1024), 1);
         StringBuilder expected = new StringBuilder();
         mapper.appendJson(large, expected);
-        String retained = mapper.toJsonBuffered(large);
+        String retained = toBuffered(mapper, large);
         assertEquals(expected.toString(), retained);
-        assertEquals("{\"age\":2,\"name\":\"small\"}", mapper.toJsonBuffered(new WireValue("small", 2)));
+        assertEquals("{\"age\":2,\"name\":\"small\"}", toBuffered(mapper, new WireValue("small", 2)));
         assertEquals(expected.toString(), retained);
     }
 
@@ -172,15 +182,15 @@ class BufferedJsonCompatibilityTest {
         try (var pool = java.util.concurrent.Executors.newFixedThreadPool(2)) {
             var left = pool.submit(() -> {
                 for (int i = 0; i < 100; i++) {
-                    assertEquals("{\"age\":1,\"name\":\"left\"}", mapper.toJsonBuffered(new WireValue("left", 1)));
+                    assertEquals("{\"age\":1,\"name\":\"left\"}", toBuffered(mapper, new WireValue("left", 1)));
                 }
-                return mapper.toJsonBuffered(new WireValue("left", 1));
+                return toBuffered(mapper, new WireValue("left", 1));
             });
             var right = pool.submit(() -> {
                 for (int i = 0; i < 100; i++) {
-                    assertEquals("{\"age\":2,\"name\":\"right\"}", mapper.toJsonBuffered(new WireValue("right", 2)));
+                    assertEquals("{\"age\":2,\"name\":\"right\"}", toBuffered(mapper, new WireValue("right", 2)));
                 }
-                return mapper.toJsonBuffered(new WireValue("right", 2));
+                return toBuffered(mapper, new WireValue("right", 2));
             });
             assertEquals("{\"age\":1,\"name\":\"left\"}", left.get());
             assertEquals("{\"age\":2,\"name\":\"right\"}", right.get());

@@ -109,37 +109,60 @@ byte[] jsonBytes = Files.readAllBytes(Path.of("data.json"));
 JqValue data = JqValues.parse(jsonBytes);
 ```
 
-### Serialize to byte[] (zero-copy path)
+### Serialize to byte[], OutputStream, or Writer (zero-copy paths)
 
 ```java
 // Serialize directly to UTF-8 bytes — no intermediate String allocation
 byte[] output = JqValues.serializeToBytes(data);
 
-// Also works with OutputStream (uses the byte path internally)
+// Stream directly to OutputStream (uses the byte path internally)
 JqValues.serializeTo(data, outputStream);
+
+// Stream directly to Writer via segmented CharOutput (char[] chunks, no intermediate String)
+JqValues.serializeTo(data, writer);
 ```
 
 For documents parsed from `byte[]`, deferred string values are copied as raw bytes without constructing Java Strings or re-encoding UTF-8. This makes the `parse(byte[])` -> `serializeToBytes()` round-trip optimal for pass-through workloads like database persistence and message queues.
 
 ### Reusable serialization buffers
 
-Both serialization paths reuse thread-local buffers. For tight loops, acquire the
-buffer directly to avoid per-call setup:
+All serialization paths reuse exclusive pooled buffers (thread-local on platform threads, bounded striped lock-free pool on virtual threads via `HybridPool`). For tight loops, acquire a buffer directly:
 
 ```java
-// String path — reuse the thread-local StringBuilder
+// Segmented char buffer — try-with-resources returns it automatically
+try (CharOutput out = CharOutput.acquire()) {
+    data.appendTo(out);
+    out.writeTo(writer); // or out.toString()
+}
+
+// StringBuilder path — pair with releaseSerializerBuffer / discardSerializerBuffer
 StringBuilder sb = JqValues.acquireSerializerBuffer();
-data.appendTo(sb);
+try {
+    data.appendTo(sb);
+} catch (Throwable t) {
+    JqValues.discardSerializerBuffer(sb);
+    throw t;
+}
 String json = JqValues.releaseSerializerBuffer(sb);
 
-// Byte path — reuse the thread-local BytOutput (public growable byte buffer)
+// Byte path — pair with releaseByteBuffer / writeByteBuffer / discardByteBuffer
 BytOutput out = JqValues.acquireByteBuffer();
-data.appendToBytes(out);
+try {
+    data.appendToBytes(out);
+} catch (Throwable t) {
+    JqValues.discardByteBuffer(out);
+    throw t;
+}
 byte[] bytes = JqValues.releaseByteBuffer(out);
 
 // Zero-copy stream write — no intermediate array
 BytOutput out2 = JqValues.acquireByteBuffer();
-data.appendToBytes(out2);
+try {
+    data.appendToBytes(out2);
+} catch (Throwable t) {
+    JqValues.discardByteBuffer(out2);
+    throw t;
+}
 JqValues.writeByteBuffer(out2, outputStream);
 ```
 
@@ -834,7 +857,7 @@ All JqValue types implement `Serializable` for Hibernate second-level cache supp
 - **On-demand path extraction** (`JqProgram.apply(byte[])`) — compile-time path plans (`BytePathPlan`) drive a zero-allocation SWAR skipper (`JsonByteSkipper`) that walks raw bytes, skipping unmatched strings and containers structurally and materializing only matched values. Strict variant (`applyStrict`) gates the fast path with a whole-document grammar validator (`StrictByteValidator`) that falls back to the full strict parser on any rejection, keeping results and errors identical
 - **Optional SIMD kernels** — `jjq-vector` (JDK 27+, opt-in) registers four Vector API kernels via `ServiceLoader`: a container skipper (5.9–8.2× over SWAR; 12–24 GB/s), a single-pass block-windowed strict validator for compact string and numeric KV runs (~3× over scalar on 14 MB string docs, ~2× on numeric telemetry), a clean-string validator for declined documents, and an escape-copy kernel for long strings. `jjq-core` stays dependency-free: without the module, the scalar paths run unchanged
 - **Direct digit accumulation** — integers and decimals parsed to `long`/`double` without `BigDecimal` or `substring()` for numbers with ≤15 significant digits
-- **Thread-local buffer reuse** — both char-based (StringBuilder) and byte-based (BytOutput) serialization buffers grow once and are reused across calls
+- **Hybrid-pooled buffer reuse** — segmented `CharOutput`, `StringBuilder`, and `BytOutput` buffers use exclusive per-caller borrows (thread-local on platform threads, bounded striped lock-free pool on virtual threads). `CharOutput` grows without copying completed segments and streams `char[]` chunks directly to `Writer` in `JqValues.serializeTo(JqValue, Writer)` without an intermediate `String`
 - **Direct byte serialization** (`JqValues.serializeToBytes(JqValue)`) — serializes directly to UTF-8 bytes without intermediate String. Deferred-bytes strings copy raw source bytes (zero encoding). Interned field names use pre-computed byte forms. Numbers serialize directly to ASCII digits.
 
 ## Building

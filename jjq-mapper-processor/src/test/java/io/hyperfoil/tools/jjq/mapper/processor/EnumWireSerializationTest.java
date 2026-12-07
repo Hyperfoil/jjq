@@ -50,8 +50,13 @@ class EnumWireSerializationTest extends JqMapperProcessorTest {
         JqMapper mapper = JqMapper.create();
         String expected = "{\"name\":\"ann\",\"color\":\"RED\",\"tier\":\"pro-tier\","
                 + "\"colors\":[\"RED\",\"GREEN\"],\"tiers\":[\"BASIC\",\"pro-tier\"]}";
+        Class<?> mapping = Class.forName("test.WithEnums_JqMapping", true, cls.getClassLoader());
+        mapping.getDeclaredMethod("appendJson", cls,
+                io.hyperfoil.tools.jjq.value.CharOutput.class, JqMapper.class);
         assertEquals(expected, mapper.toJson(value));
-        assertEquals(expected, mapper.toJsonBuffered(value));
+        var sw = new java.io.StringWriter();
+        mapper.writeJson(value, sw);
+        assertEquals(expected, sw.toString());
         assertEquals(expected, new String(mapper.toJsonBytes(value), StandardCharsets.UTF_8));
         // Tree path (toJqValue) renders the same wire names.
         assertEquals(expected, mapper.toJqValue(value).toJsonString());
@@ -201,6 +206,40 @@ class EnumWireSerializationTest extends JqMapperProcessorTest {
         // label is null but still a field; use a truly field-less member:
         // covered by the writer-level shape below.
         assertTrue(mapper.toJson(emptyBody).contains("\"type\":\"Circle\""));
+    }
+
+    @Test
+    void plainEnumWithUnmappedChildSkipsCharOutputEnumHelper() throws Exception {
+        String source = """
+                package test;
+                import io.hyperfoil.tools.jjq.mapper.JqMapped;
+                public class MixedEnumHolder {
+                    public enum Status { OPEN, CLOSED }
+                    public record Unmapped(String note) {}
+                    @JqMapped
+                    public record Mixed(Status status, Unmapped extra) {}
+                }
+                """;
+        Class<?> holder = compileAndLoad("test.MixedEnumHolder", source);
+        ClassLoader loader = holder.getClassLoader();
+        Class<?> mixed = Class.forName("test.MixedEnumHolder$Mixed", true, loader);
+        Class<?> status = Class.forName("test.MixedEnumHolder$Status", true, loader);
+        Class<?> unmapped = Class.forName("test.MixedEnumHolder$Unmapped", true, loader);
+        Class<?> mapping = Class.forName("test.MixedEnumHolder_Mixed_JqMapping", true, loader);
+        // Unmapped child keeps Mixed on StringBuilder — no CharOutput emitter or dead CharOutput enum helper.
+        for (Method m : mapping.getDeclaredMethods()) {
+            for (Class<?> pt : m.getParameterTypes()) {
+                assertTrue(pt != io.hyperfoil.tools.jjq.value.CharOutput.class,
+                        "unexpected CharOutput helper on StringBuilder-only mapping: " + m);
+            }
+        }
+        Object v = build(mixed, constant(status, "OPEN"), build(unmapped, "hi"));
+        JqMapper mapper = JqMapper.create();
+        String expected = "{\"status\":\"OPEN\",\"extra\":{\"note\":\"hi\"}}";
+        assertEquals(expected, mapper.toJson(v));
+        var sw = new java.io.StringWriter();
+        mapper.writeJson(v, sw);
+        assertEquals(expected, sw.toString());
     }
 
     // Helpers -------------------------------------------------------------

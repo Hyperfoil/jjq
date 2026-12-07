@@ -117,11 +117,11 @@ class CharOutputTest {
         JqValue objectChild = JqObject.of("v", (JqValue) null);
         assertThrows(NullPointerException.class, () -> objectChild.appendTo(new StringBuilder()));
         assertThrows(NullPointerException.class,
-                () -> JqValues.serializeBufferedTo(objectChild, new StringWriter()));
+                () -> JqValues.serializeTo(objectChild, new StringWriter()));
         JqValue arrayChild = JqArray.ofTrusted(new JqValue[]{null});
         assertThrows(NullPointerException.class, () -> arrayChild.appendTo(new StringBuilder()));
         assertThrows(NullPointerException.class,
-                () -> JqValues.serializeBufferedTo(arrayChild, new StringWriter()));
+                () -> JqValues.serializeTo(arrayChild, new StringWriter()));
         StringBuilder legacyHelper = new StringBuilder();
         JqValues.appendJqValue(legacyHelper, null);
         assertEquals("null", legacyHelper.toString());
@@ -158,10 +158,42 @@ class CharOutputTest {
             @Override
             public void close() { }
         };
-        assertThrows(IOException.class, () -> JqValues.serializeBufferedTo(value, failing));
+        assertThrows(IOException.class, () -> JqValues.serializeTo(value, failing));
         StringWriter recovered = new StringWriter();
-        JqValues.serializeBufferedTo(JqString.of("next"), recovered);
+        JqValues.serializeTo(JqString.of("next"), recovered);
         assertEquals("\"next\"", recovered.toString());
+    }
+
+    @Test
+    void serializeToWriterStreamsCharArraysWithoutStringMaterialization() throws Exception {
+        JqValue value = JqObject.builder(6)
+                .put("long", JqNumber.of(42L))
+                .put("double", JqNumber.of(3.125))
+                .put("negZero", JqNumber.of(-0.0))
+                .put("nan", JqNumber.of(Double.NaN))
+                .put("decimal", JqNumber.of(new java.math.BigDecimal("12345678901234567890.12500")))
+                .put("text", JqString.of("hello\n\"world\""))
+                .build();
+        StringBuilder captured = new StringBuilder();
+        Writer charArrayOnly = new Writer() {
+            @Override
+            public void write(char[] cbuf, int off, int len) {
+                captured.append(cbuf, off, len);
+            }
+
+            @Override
+            public void write(String str, int off, int len) {
+                throw new AssertionError("serializeTo(JqValue, Writer) must not materialize a String");
+            }
+
+            @Override
+            public void flush() { }
+
+            @Override
+            public void close() { }
+        };
+        JqValues.serializeTo(value, charArrayOnly);
+        assertEquals(JqValues.serialize(value), captured.toString());
     }
 
     @Test

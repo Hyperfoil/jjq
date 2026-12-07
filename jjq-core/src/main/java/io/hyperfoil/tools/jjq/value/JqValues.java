@@ -690,52 +690,65 @@ public final class JqValues {
         return out;
     }
 
-    // Provisional #207 overloads for generated char-buffer writers.
+    // CharOutput overloads for generated direct-to-char writers.
+
+    /**
+     * Append a JSON-quoted, escaped string to a {@link CharOutput} buffer.
+     * Null renders as the JSON literal {@code null} (unquoted).
+     *
+     * @param out   the target char buffer
+     * @param value the string to write (may be null)
+     */
     public static void appendJsonString(CharOutput out, String value) {
         out.appendJsonString(value);
     }
 
+    /**
+     * Append a boxed {@link Character} as a JSON-quoted, escaped single-char string.
+     * Null renders as the JSON literal {@code null}.
+     *
+     * @param out   the target char buffer
+     * @param value the character to write (may be null)
+     */
     public static void appendJsonString(CharOutput out, Character value) {
         out.appendJsonString(value == null ? null : String.valueOf((char) value));
     }
 
+    /** Append a primitive {@code double} as JSON into a {@link CharOutput} buffer. */
     public static void appendJsonDouble(CharOutput out, double value) {
         out.appendDouble(value);
     }
 
+    /** Append a primitive {@code float} as JSON into a {@link CharOutput} buffer. */
     public static void appendJsonDouble(CharOutput out, float value) {
         out.appendDouble(value);
     }
 
+    /** Append a boxed {@link Double} as JSON into a {@link CharOutput} buffer, or {@code null}. */
     public static void appendJsonDouble(CharOutput out, Double value) {
         if (value == null) out.append("null");
         else out.appendDouble(value);
     }
 
+    /** Append a boxed {@link Float} as JSON into a {@link CharOutput} buffer, or {@code null}. */
     public static void appendJsonDouble(CharOutput out, Float value) {
         if (value == null) out.append("null");
         else out.appendDouble(value);
     }
 
+    /** Append a {@link java.math.BigDecimal} as JSON using {@link JqNumber} formatting, or {@code null}. */
     public static void appendJsonDecimal(CharOutput out, java.math.BigDecimal value) {
         if (value == null) out.append("null");
         else out.appendValue(JqNumber.of(value));
     }
 
+    /** Append a {@link JqValue} as JSON into a {@link CharOutput} buffer, or {@code null}. */
     public static void appendJqValue(CharOutput out, JqValue value) {
         if (value == null) {
             out.append("null");
             return;
         }
         out.appendValue(value);
-    }
-
-    /** Provisional #207 Writer route with exception-safe buffer release. */
-    public static void serializeBufferedTo(JqValue value, Writer writer) throws IOException {
-        try (CharOutput out = CharOutput.acquire()) {
-            out.appendValue(value);
-            out.writeTo(writer);
-        }
     }
 
     /**
@@ -881,29 +894,20 @@ public final class JqValues {
     }
 
     /**
-     * Serialize a JqValue directly to a Writer without constructing an intermediate String.
+     * Serialize a JqValue directly to a {@link Writer} via a pooled segmented
+     * {@link CharOutput}, writing {@code char[]} chunks without constructing an
+     * intermediate {@link String}. Never closes or flushes the caller's writer.
+     *
+     * @param value  the value to serialize
+     * @param writer the destination writer
+     * @throws IOException if writing fails
      */
     public static void serializeTo(JqValue value, Writer writer) throws IOException {
-        int estimate = value.estimatedSizeInBytes();
-        if (estimate > SERIALIZE_BUFFER_MAX_RETAINED) {
-            StringBuilder sb = new StringBuilder(withSerializeHeadroom(estimate));
-            value.appendTo(sb);
-            writer.append(sb);
-            return;
-        }
-        StringBuilder sb = SERIALIZER_BUFFER.acquireExclusive();
-        try {
-            sb.setLength(0);
-            if (estimate > 1) {
-                int cap = stringBuilderCapacity(estimate);
-                if (cap > sb.capacity()) {
-                    sb.ensureCapacity(cap);
-                }
-            }
-            value.appendTo(sb);
-            writer.append(sb);
-        } finally {
-            SERIALIZER_BUFFER.releaseExclusive(sb);
+        java.util.Objects.requireNonNull(value, "value");
+        java.util.Objects.requireNonNull(writer, "writer");
+        try (CharOutput out = CharOutput.acquire()) {
+            out.appendValue(value);
+            out.writeTo(writer);
         }
     }
 

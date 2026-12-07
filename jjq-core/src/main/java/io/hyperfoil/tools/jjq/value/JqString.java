@@ -629,7 +629,6 @@ public final class JqString implements JqValue {
         sb.append('"');
     }
 
-    /** Provisional #207 route, retaining the existing deferred and memo rules. */
     @Override
     public void appendTo(CharOutput out) {
         out.append('"');

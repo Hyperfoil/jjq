@@ -212,7 +212,24 @@ class HybridPoolTest {
                     held.add(JqValues.acquireSerializerBuffer());
                     JqValues.discardSerializerBuffer(sentinel);
 
-                    // Failing Writer.append in serializeTo must return sentinel once
+                    assertEquals("\"ok\"", JqValues.serialize(JqString.of("ok")));
+
+                    StringBuilder first = JqValues.acquireSerializerBuffer();
+                    held.add(first);
+                    StringBuilder second = JqValues.acquireSerializerBuffer();
+                    held.add(second);
+                    assertEquals(1, (first == sentinel ? 1 : 0) + (second == sentinel ? 1 : 0));
+                } finally {
+                    held.forEach(JqValues::discardSerializerBuffer);
+                }
+
+                // Failing Writer in serializeTo must return the pooled CharOutput once
+                Set<CharOutput> heldChar = Collections.newSetFromMap(new IdentityHashMap<>());
+                try {
+                    CharOutput sentinel = CharOutput.acquire();
+                    heldChar.add(CharOutput.acquire());
+                    sentinel.close();
+
                     Writer failingWriter = new Writer() {
                         @Override
                         public void write(char[] cbuf, int off, int len) throws IOException {
@@ -230,13 +247,13 @@ class HybridPoolTest {
                     assertThrows(IOException.class,
                             () -> JqValues.serializeTo(JqString.of("boom"), failingWriter));
 
-                    StringBuilder first = JqValues.acquireSerializerBuffer();
-                    held.add(first);
-                    StringBuilder second = JqValues.acquireSerializerBuffer();
-                    held.add(second);
+                    CharOutput first = CharOutput.acquire();
+                    heldChar.add(first);
+                    CharOutput second = CharOutput.acquire();
+                    heldChar.add(second);
                     assertEquals(1, (first == sentinel ? 1 : 0) + (second == sentinel ? 1 : 0));
                 } finally {
-                    held.forEach(JqValues::discardSerializerBuffer);
+                    heldChar.forEach(CharOutput::close);
                 }
                 return null;
             }).get();

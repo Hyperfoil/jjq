@@ -943,7 +943,11 @@ public sealed interface JqValue extends Comparable<JqValue>, Serializable
      */
       void appendTo(StringBuilder sb);
 
-    /** Provisional #207 char-buffer route; the existing overload is unchanged. */
+    /**
+     * Serialize this value directly to a segmented {@link CharOutput} buffer.
+     *
+     * @param out the CharOutput to append to
+     */
     default void appendTo(CharOutput out) {
         out.appendValue(this);
     }

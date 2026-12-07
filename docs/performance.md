@@ -187,14 +187,25 @@ arrays instead of `LinkedHashMap`. Benefits:
 - **Hash index for large objects** (>32 keys) — lazily built `HashMap<String, Integer>`
   for O(1) lookup. Built eagerly at parse time for pre-parsed documents.
 
-### Serialization: Thread-Local StringBuilder Reuse
+### Serialization: Exclusive Pooled Buffers (`CharOutput`, `StringBuilder`, `BytOutput`)
 
-`JqValues.serialize()` uses a thread-local `StringBuilder` that grows once
-and is reused across calls. The `appendTo(StringBuilder)` method on each
-value type writes directly into the shared buffer — no intermediate
-StringBuilder allocation for nested structures.
+All serialization backends use exclusive per-caller borrows backed by
+`HybridPool` (thread-local on platform threads, bounded striped lock-free pool
+on virtual threads):
 
-**Impact:** -86% serialization allocation (316 MB -> 45.1 MB on 14MB file).
+- `JqValues.serialize()` reuses a pooled `StringBuilder` pre-sized from
+  `estimatedSizeInBytes()` with headroom.
+- `JqValues.serializeTo(JqValue, Writer)` and `JqMapper.toJson` / `writeJson`
+  (for eligible generated mappings) write into a segmented `CharOutput` whose
+  completed `char[]` segments never copy on growth and flush straight to a
+  `Writer` without constructing an intermediate `String`.
+- `JqValues.serializeToBytes()` / `serializeTo(JqValue, OutputStream)` write
+  UTF-8 directly into `BytOutput` with zero-copy passthrough for deferred
+  `byte[]`-backed strings.
+
+**Impact:** -86% serialization allocation (316 MB -> 45.1 MB on 14MB file) from
+pooled `StringBuilder` reuse, plus -70.7% `Writer` allocation from segmented
+`CharOutput` streaming.
 
 ## Best Practices
 
@@ -237,8 +248,11 @@ JqObject obj = JqObject.ofTrusted(map);
 ### Use streaming serialization for large outputs
 
 ```java
-// Good: writes directly to OutputStream (no intermediate String)
+// Good: writes UTF-8 directly to OutputStream (no intermediate String)
 JqValues.serializeTo(value, outputStream);
+
+// Good: writes char[] segments directly to Writer via CharOutput (no intermediate String)
+JqValues.serializeTo(value, writer);
 
 // Less efficient: creates intermediate String + byte[]
 outputStream.write(value.toJsonString().getBytes(UTF_8));

@@ -4826,7 +4826,9 @@ class JqMapperTest {
                 var rec = new SimpleRecord("user-" + id, id, (id & 1) == 0);
                 String expected = "{\"name\":\"user-" + id + "\",\"age\":" + id + ",\"active\":" + ((id & 1) == 0) + "}";
                 assertEquals(expected, mapper.toJson(rec));
-                assertEquals(expected, mapper.toJsonBuffered(rec));
+                var sw = new java.io.StringWriter();
+                mapper.writeJson(rec, sw);
+                assertEquals(expected, sw.toString());
                 assertEquals(expected, new String(mapper.toJsonBytes(rec), java.nio.charset.StandardCharsets.UTF_8));
                 var out = JqValues.acquireByteBuffer();
                 mapper.appendJsonArrayBytes(List.of(rec, rec), out);

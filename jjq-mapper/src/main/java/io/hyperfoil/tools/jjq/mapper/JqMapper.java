@@ -1320,18 +1320,6 @@ public final class JqMapper {
         return mapping instanceof GeneratedMapping<?> generated && generated.usesBufferedJsonWriter();
     }
 
-    /** Explicit buffered output, using a compatibility bridge for legacy writers. */
-    public String toJsonBuffered(Object value) {
-        if (value == null) return "null";
-        IdentityScope scope = IdentityScope.enterOwned();
-        if (scope == null) return toJsonBufferedInner(value);
-        try {
-            return toJsonBufferedInner(value);
-        } finally {
-            scope.close();
-        }
-    }
-
     /**
      * Run a batch of mapper operations under one object-identity scope, so
      * repeated instances across the batch deduplicate exactly as they would
@@ -1604,35 +1592,46 @@ public final class JqMapper {
         out.writeByte(']');
     }
 
-    private String toJsonBufferedInner(Object value) {
-        try (CharOutput out = CharOutput.acquire()) {
-            appendJson(value, out);
-            return out.toString();
-        }
-    }
-
-    /** Provisional #207 Writer route; never closes the caller's Writer. */
-    public void writeJsonBuffered(Object value, java.io.Writer writer) throws java.io.IOException {
+    /**
+     * Serialize a Java object directly to a {@link java.io.Writer} via a pooled
+     * segmented {@link CharOutput}, writing {@code char[]} chunks without
+     * constructing an intermediate {@link String}. Never closes or flushes the
+     * caller's writer.
+     *
+     * @param value  the object to serialize (may be null)
+     * @param writer the destination writer
+     * @throws java.io.IOException if writing fails
+     */
+    public void writeJson(Object value, java.io.Writer writer) throws java.io.IOException {
+        java.util.Objects.requireNonNull(writer, "writer");
         IdentityScope scope = IdentityScope.enterOwned();
         if (scope == null) {
-            writeJsonBufferedInner(value, writer);
+            writeJsonInner(value, writer);
             return;
         }
         try {
-            writeJsonBufferedInner(value, writer);
+            writeJsonInner(value, writer);
         } finally {
             scope.close();
         }
     }
 
-    private void writeJsonBufferedInner(Object value, java.io.Writer writer) throws java.io.IOException {
+    private void writeJsonInner(Object value, java.io.Writer writer) throws java.io.IOException {
         try (CharOutput out = CharOutput.acquire()) {
             appendJson(value, out);
             out.writeTo(writer);
         }
     }
 
-    /** Append through an opted-in char writer, or preserve the legacy writer through a bridge. */
+    /**
+     * Append the JSON serialization of a Java object directly to a segmented
+     * {@link CharOutput} buffer, bypassing intermediate {@link JqValue} tree
+     * construction when possible and bridging legacy {@code StringBuilder}
+     * writers transparently.
+     *
+     * @param value the object to serialize (may be null)
+     * @param out   the target char buffer
+     */
     @SuppressWarnings("unchecked")
     public void appendJson(Object value, CharOutput out) {
         IdentityScope scope = IdentityScope.enterOwned();

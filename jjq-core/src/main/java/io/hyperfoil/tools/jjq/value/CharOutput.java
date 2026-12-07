@@ -6,8 +6,13 @@ import java.util.Arrays;
 import java.util.Objects;
 
 /**
- * Segmented char-buffer backend for #207 serialization. Completed segments
- * never need copying during growth.
+ * Reusable segmented char buffer for direct JSON serialization.
+ *
+ * <p>Completed segments never need copying during growth, and {@link #writeTo(Writer)}
+ * streams {@code char[]} chunks straight to a {@link Writer} without constructing an
+ * intermediate {@link String}. Obtain a pooled instance via {@link #acquire()} in a
+ * try-with-resources block; each borrow is exclusive to its caller (including across
+ * reentrant calls and virtual threads).</p>
  */
 public final class CharOutput implements AutoCloseable {
     private static final int SEGMENT_CHARS = 8192;
@@ -257,17 +262,14 @@ public final class CharOutput implements AutoCloseable {
         }
     }
 
-    /** Tree fallback for the prototype. Generated scalar writers bypass it. */
+    /** Append a {@link JqValue} tree directly to this buffer. */
     public void appendValue(JqValue value) {
         java.util.Objects.requireNonNull(value, "null JqValue child");
         switch (value) {
             case JqNull ignored -> append("null");
             case JqString s -> s.appendTo(this);
             case JqBoolean b -> append(b.booleanValue());
-            case JqNumber n -> {
-                if (n.isLongBacked()) append(n.longValue());
-                else append(n.toJsonString());
-            }
+            case JqNumber n -> n.appendTo(this);
             case JqArray array -> {
                 append('[');
                 for (int i = 0; i < array.size(); i++) {

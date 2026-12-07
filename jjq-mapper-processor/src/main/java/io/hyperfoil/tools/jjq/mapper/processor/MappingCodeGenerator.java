@@ -254,7 +254,7 @@ final class MappingCodeGenerator {
                 .filter(c -> !c.ignored() && !c.skipSerialize())
                 .allMatch(c -> c.converterClass() == null && c.adapter() == null && !c.stringShape()
                         && (c.format() != null
-                                || isDirectBufferedType(c.typeName(), c.nestedMapped(), mappedTypeNames)));
+                                || isDirectBufferedType(c.typeName(), c.nestedMapped(), mappedTypeNames, wires)));
         if (buffered) {
             emitBufferedWriterOptIn(sb);
             generateAppendJson(sb, recordSimpleName, components, anyInfo, "CharOutput", mappedTypeNames, wires);
@@ -302,7 +302,7 @@ final class MappingCodeGenerator {
 
         DirectReaderCodeGenerator.emitForRecord(sb, recordSimpleName, components, anyInfo,
                 creator, required, mappedTypeNames, enumWireResolver);
-        wires.emitHelpers(sb);
+        wires.emitHelpers(sb, buffered);
         sb.append("}\n");
         return sb.toString();
     }
@@ -1167,30 +1167,32 @@ final class MappingCodeGenerator {
         sb.append("    protected boolean usesBufferedJsonWriter() { return true; }\n\n");
     }
 
-    /** Keep tree/converter fallbacks and unmapped child types on StringBuilder. */
-    private static boolean isDirectBufferedType(String typeName, boolean nested) {
-        return isDirectBufferedType(typeName, nested, t -> false);
-    }
-
+    /** Keep converter/unmapped child fallbacks on StringBuilder. */
     private static boolean isDirectBufferedType(String typeName, boolean nested,
-            java.util.function.Predicate<String> mappedTypeNames) {
+            java.util.function.Predicate<String> mappedTypeNames, EnumWires wires) {
         if (nested) return true;
         // Containers whose elements are directly encodable stream through the
         // shared emission (issue #214); fallback elements keep the tree path,
         // which the CharOutput overload cannot reach.
         if (typeName.startsWith("java.util.List<") || typeName.startsWith("java.util.Set<")
                 || typeName.startsWith("java.util.Optional<")) {
-            return isDirectBufferedElement(extractGenericArg(typeName), mappedTypeNames);
+            return isDirectBufferedElement(extractGenericArg(typeName), mappedTypeNames, wires);
         }
         if (typeName.startsWith("java.util.Map<")) {
-            return isDirectBufferedElement(extractMapValueType(typeName), mappedTypeNames);
+            return isDirectBufferedElement(extractMapValueType(typeName), mappedTypeNames, wires);
         }
+        if (typeName.equals("io.hyperfoil.tools.jjq.value.JqValue")
+                || typeName.equals("JqValue")
+                || typeName.startsWith("io.hyperfoil.tools.jjq.value.Jq")) {
+            return true;
+        }
+        if (wires.isBaked(typeName)) return true;
         return switch (typeName) {
             case "java.lang.String", "char", "java.lang.Character",
                     "int", "java.lang.Integer", "long", "java.lang.Long",
                     "double", "java.lang.Double", "float", "java.lang.Float",
                     "boolean", "java.lang.Boolean", "short", "java.lang.Short",
-                    "byte", "java.lang.Byte", "java.math.BigInteger",
+                    "byte", "java.lang.Byte", "java.math.BigDecimal", "java.math.BigInteger",
                     "java.util.UUID", "java.net.URI", "java.net.URL",
                     "java.time.Instant", "java.time.LocalDate", "java.time.LocalTime",
                     "java.time.LocalDateTime", "java.time.OffsetDateTime", "java.time.ZonedDateTime",
@@ -1202,13 +1204,17 @@ final class MappingCodeGenerator {
 
     /**
      * Whether a container element type streams through the shared CharOutput
-     * emission: scalars and {@code @JqMapped} types do; enums, unmapped
-     * POJOs, arrays and nested generics keep the per-element tree fallback.
+     * emission: scalars, JqValue, statically-plain enums, and {@code @JqMapped}
+     * types do; handled enums, unmapped POJOs, arrays and nested generics keep
+     * the per-element tree fallback.
      */
     private static boolean isDirectBufferedElement(String elementType,
-            java.util.function.Predicate<String> mappedTypeNames) {
+            java.util.function.Predicate<String> mappedTypeNames, EnumWires wires) {
         if (elementType == null || elementType.contains("<") || elementType.endsWith("[]")) return false;
-        if (elementType.startsWith("io.hyperfoil.tools.jjq.value.J")) return true;
+        if (elementType.equals("io.hyperfoil.tools.jjq.value.JqValue")
+                || elementType.equals("JqValue")
+                || elementType.startsWith("io.hyperfoil.tools.jjq.value.Jq")) return true;
+        if (wires.isBaked(elementType)) return true;
         return switch (elementType) {
             case "java.lang.String", "java.lang.Character",
                     "java.lang.Integer", "java.lang.Long", "java.lang.Short", "java.lang.Byte",
@@ -2809,10 +2815,10 @@ final class MappingCodeGenerator {
         // appendJson — direct-to-JSON, bypasses JqValue tree
         generateAppendJsonForPojo(sb, classSimpleName, properties, anyInfo, mappedTypeNames, wires);
         boolean buffered = !anyInfo.hasGetter() && properties.stream()
-                .filter(p -> !p.ignored() && !p.skipSerialize())
+                .filter(p -> !p.ignored() && !p.skipSerialize() && resolvePojoReadExpr(p) != null)
                 .allMatch(p -> p.converterClass() == null && p.adapter() == null && !p.stringShape()
                         && (p.format() != null
-                                || isDirectBufferedType(p.typeName(), p.nestedMapped(), mappedTypeNames)));
+                                || isDirectBufferedType(p.typeName(), p.nestedMapped(), mappedTypeNames, wires)));
         if (buffered) {
             emitBufferedWriterOptIn(sb);
             generateAppendJsonForPojo(sb, classSimpleName, properties, anyInfo, "CharOutput", mappedTypeNames, wires);
@@ -2833,7 +2839,7 @@ final class MappingCodeGenerator {
 
         DirectReaderCodeGenerator.emitForPojo(sb, classSimpleName, properties, anyInfo,
                 creator, builder, required, mappedTypeNames, enumWireResolver);
-        wires.emitHelpers(sb);
+        wires.emitHelpers(sb, buffered);
         sb.append("}\n");
         return sb.toString();
     }
@@ -3918,8 +3924,13 @@ final class MappingCodeGenerator {
             return base;
         }
 
+        /** Whether this enum type was baked into a wire helper by an earlier emitter pass. */
+        boolean isBaked(String typeName) {
+            return typeName != null && helperBases.containsKey(typeName);
+        }
+
         /** Emit the shared constants and helper methods for every used enum. */
-        void emitHelpers(StringBuilder sb) {
+        void emitHelpers(StringBuilder sb, boolean emitCharOutput) {
             for (var entry : used.entrySet()) {
                 String enumType = entry.getKey();
                 java.util.List<String[]> rows = entry.getValue();
@@ -3938,11 +3949,11 @@ final class MappingCodeGenerator {
                       .append(" = io.hyperfoil.tools.jjq.mapper.GeneratedMapping.quotedWireBytes(\"")
                       .append(escapeJava(row[1])).append("\");\n");
                 }
-                // StringBuilder and CharOutput overloads: the shared value
-                // emission text instantiates both output types, and every
-                // helper it calls (append) exists for both.
-                for (String output : new String[] {"java.lang.StringBuilder",
-                        "io.hyperfoil.tools.jjq.value.CharOutput"}) {
+                // StringBuilder overload, plus CharOutput overload only when the mapping opts in.
+                String[] outputs = emitCharOutput
+                        ? new String[] {"java.lang.StringBuilder", "io.hyperfoil.tools.jjq.value.CharOutput"}
+                        : new String[] {"java.lang.StringBuilder"};
+                for (String output : outputs) {
                     sb.append("\n    private static void ").append(base).append("(").append(output)
                       .append(" _sb, ").append(enumType).append(" _v) {\n");
                     sb.append("        if (_v == null) { _sb.append(\"null\"); return; }\n");
