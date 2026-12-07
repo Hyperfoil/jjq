@@ -2384,9 +2384,14 @@ final class MappingCodeGenerator {
                   .append(escapeJava(prop.format().locale())).append("\");\n");
             }
         }
+        boolean hasPojoDelegating = creator != null && creator.delegating();
+        boolean hasPojoCreator = creator != null && !creator.delegating();
         // Cached field handles for the private-field fallback (issue #104):
         // same setAccessible semantics as the reflection path, resolved once.
-        var fallbackProps = properties.stream().filter(MappingCodeGenerator::needsFieldHandle).toList();
+        boolean hasBuilder = builder != null;
+        var fallbackProps = properties.stream()
+                .filter(p -> needsFieldHandle(p, hasPojoDelegating, hasBuilder, creatorWires))
+                .toList();
         for (var prop : fallbackProps) {
             sb.append("    private static final java.lang.reflect.Field F_")
               .append(prop.name().toUpperCase())
@@ -2407,8 +2412,6 @@ final class MappingCodeGenerator {
             sb.append("        }\n");
             sb.append("    }\n");
         }
-        boolean hasPojoDelegating = creator != null && creator.delegating();
-        boolean hasPojoCreator = creator != null && !creator.delegating();
         if (anyInfo.hasSetter()) {
             var anyNames = new java.util.ArrayList<>(knownJsonNamesPojo(properties));
             if (hasPojoCreator) {
@@ -3429,14 +3432,21 @@ final class MappingCodeGenerator {
 
     /**
      * True when a property needs a cached reflection handle: a private field
-     * with no usable getter that is actually read or written by generated code
-     * (active direction only — mirrors the skip logic at the emission sites).
+     * that is either read without a usable getter or written without a setter
+     * (active directions only — mirrors the skip logic at the emission sites,
+     * issues #104 and #265).
      */
-    private static boolean needsFieldHandle(JqMapperProcessor.PropertyInfo prop) {
-        if (prop.ignored() || !prop.privateField() || prop.getterName() != null) return false;
-        if (!prop.skipSerialize()) return true;
-        return !prop.skipDeserialize() && !prop.finalField()
-                && !prop.isPublicField() && prop.setterName() == null;
+    private static boolean needsFieldHandle(JqMapperProcessor.PropertyInfo prop,
+                                            boolean hasPojoDelegating,
+                                            boolean hasBuilder,
+                                            java.util.Set<String> creatorWires) {
+        if (prop.ignored() || !prop.privateField()) return false;
+        boolean needsRead = !prop.skipSerialize() && prop.getterName() == null;
+        boolean needsWrite = !hasPojoDelegating && !hasBuilder
+                && !creatorWires.contains(prop.jsonName())
+                && !prop.skipDeserialize() && !prop.finalField()
+                && prop.setterName() == null;
+        return needsRead || needsWrite;
     }
 
     /** Generate an inclusion-conditional put for a POJO property. */

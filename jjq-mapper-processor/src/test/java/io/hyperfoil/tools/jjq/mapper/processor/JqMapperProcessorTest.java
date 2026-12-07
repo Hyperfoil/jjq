@@ -5653,6 +5653,142 @@ class JqMapperProcessorTest {
         assertEquals(1, delegatingPojoCls.getField("calls").getInt(null));
     }
 
+    @Test
+    void generatedMapping_getterOnlyPrivateFieldCompilesAndBindsLikeReflection() throws Exception {
+        // Issue #265: a POJO with a private non-final getter-only field must
+        // declare its F_ reflection handle for writeField in both positional
+        // and slow paths, while final/read-only/creator-bound fields skip it.
+        String getterPlainSrc = """
+                package test;
+
+                import io.hyperfoil.tools.jjq.mapper.JqMapped;
+
+                @JqMapped
+                public class GetterPlain {
+                    public String name;
+                    private String hidden = "initial";
+                    public String getHidden() { return hidden; }
+                }
+                """;
+        String getterPrimitiveSrc = """
+                package test;
+
+                import io.hyperfoil.tools.jjq.mapper.JqMapped;
+
+                @JqMapped
+                public class GetterPrimitive {
+                    public String name;
+                    private int count = 5;
+                    public int getCount() { return count; }
+                }
+                """;
+        String getterReadOnlySrc = """
+                package test;
+
+                import io.hyperfoil.tools.jjq.mapper.JqAccess;
+                import io.hyperfoil.tools.jjq.mapper.JqMapped;
+
+                @JqMapped
+                public class GetterReadOnly {
+                    public String name;
+                    private final String constant = "fixed";
+                    @JqAccess(JqAccess.Access.READ_ONLY)
+                    private String computed = "ro";
+                    public String getConstant() { return constant; }
+                    public String getComputed() { return computed; }
+                }
+                """;
+        String creatorGetterOnlySrc = """
+                package test;
+
+                import io.hyperfoil.tools.jjq.mapper.JqCreator;
+                import io.hyperfoil.tools.jjq.mapper.JqMapped;
+                import io.hyperfoil.tools.jjq.mapper.JqName;
+
+                @JqMapped
+                public class CreatorGetterOnly {
+                    private String hidden = "init";
+                    private String extra = "initExtra";
+
+                    @JqCreator
+                    public CreatorGetterOnly(@JqName("hidden") String hidden) {
+                        this.hidden = hidden;
+                    }
+
+                    public String getHidden() { return hidden; }
+                    public String getExtra() { return extra; }
+                }
+                """;
+
+        URLClassLoader loader = compileSources(
+                new String[]{
+                        "test.GetterPlain", "test.GetterPrimitive",
+                        "test.GetterReadOnly", "test.CreatorGetterOnly"
+                },
+                new String[]{
+                        getterPlainSrc, getterPrimitiveSrc,
+                        getterReadOnlySrc, creatorGetterOnlySrc
+                });
+
+        Class<?> plainCls = Class.forName("test.GetterPlain", true, loader);
+        Class<?> primCls = Class.forName("test.GetterPrimitive", true, loader);
+        Class<?> roCls = Class.forName("test.GetterReadOnly", true, loader);
+        Class<?> creatorCls = Class.forName("test.CreatorGetterOnly", true, loader);
+
+        // Verify F_ handles are declared only where actually needed
+        Class<?> roMapping = Class.forName("test.GetterReadOnly_JqMapping", true, loader);
+        assertThrows(NoSuchFieldException.class, () -> roMapping.getDeclaredField("F_CONSTANT"));
+        assertThrows(NoSuchFieldException.class, () -> roMapping.getDeclaredField("F_COMPUTED"));
+
+        Class<?> creatorMapping = Class.forName("test.CreatorGetterOnly_JqMapping", true, loader);
+        assertThrows(NoSuchFieldException.class, () -> creatorMapping.getDeclaredField("F_HIDDEN"));
+        assertNotNull(creatorMapping.getDeclaredField("F_EXTRA"));
+
+        JqMapper mapper = JqMapper.create();
+
+        // 1. Exact issue #265 repro: ordered (positional fast path) + out-of-order + absent (slow path)
+        Object pOrdered = mapper.fromJqValue(
+                JqValues.parse("{\"name\":\"ann\",\"hidden\":\"updated\"}"), plainCls);
+        assertEquals("ann", plainCls.getField("name").get(pOrdered));
+        assertEquals("updated", plainCls.getMethod("getHidden").invoke(pOrdered));
+        assertEquals("{\"name\":\"ann\",\"hidden\":\"updated\"}", mapper.toJson(pOrdered));
+
+        Object pReordered = mapper.fromJqValue(
+                JqValues.parse("{\"hidden\":\"reordered\",\"name\":\"bob\"}"), plainCls);
+        assertEquals("bob", plainCls.getField("name").get(pReordered));
+        assertEquals("reordered", plainCls.getMethod("getHidden").invoke(pReordered));
+
+        Object pAbsent = mapper.fromJqValue(JqValues.parse("{\"name\":\"carl\"}"), plainCls);
+        assertEquals("carl", plainCls.getField("name").get(pAbsent));
+        assertEquals("initial", plainCls.getMethod("getHidden").invoke(pAbsent));
+
+        Object pStrict = mapper.fromJsonStrict(
+                "{\"name\":\"dan\",\"hidden\":\"strict\"}".getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                plainCls);
+        assertEquals("dan", plainCls.getField("name").get(pStrict));
+        assertEquals("strict", plainCls.getMethod("getHidden").invoke(pStrict));
+
+        // 2. Primitive private getter-only field (auto-unboxes through writeField)
+        Object prim = mapper.fromJqValue(
+                JqValues.parse("{\"name\":\"p\",\"count\":42}"), primCls);
+        assertEquals("p", primCls.getField("name").get(prim));
+        assertEquals(42, primCls.getMethod("getCount").invoke(prim));
+        assertEquals("{\"name\":\"p\",\"count\":42}", mapper.toJson(prim));
+
+        // 3. Final & READ_ONLY getter-only fields keep their defaults on deser and serialize
+        Object ro = mapper.fromJqValue(
+                JqValues.parse("{\"name\":\"r\",\"constant\":\"x\",\"computed\":\"y\"}"), roCls);
+        assertEquals("r", roCls.getField("name").get(ro));
+        assertEquals("fixed", roCls.getMethod("getConstant").invoke(ro));
+        assertEquals("ro", roCls.getMethod("getComputed").invoke(ro));
+
+        // 4. Creator-bound getter-only field + non-creator getter-only field
+        Object cr = mapper.fromJqValue(
+                JqValues.parse("{\"hidden\":\"fromCtor\",\"extra\":\"fromField\"}"), creatorCls);
+        assertEquals("fromCtor", creatorCls.getMethod("getHidden").invoke(cr));
+        assertEquals("fromField", creatorCls.getMethod("getExtra").invoke(cr));
+    }
+
     private static java.util.Map<String, Long> linkedMap(Object... kv) {
         var m = new java.util.LinkedHashMap<String, Long>();
         for (int i = 0; i < kv.length; i += 2) {
