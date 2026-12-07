@@ -1273,4 +1273,37 @@ class JacksonAnnotationBridgeTest {
         }
         return wrong;
     }
+
+    static int enumCreatorCalls;
+
+    enum RejectingEnum {
+        A;
+
+        @JsonCreator
+        public static RejectingEnum of(String s) {
+            enumCreatorCalls++;
+            throw new IllegalStateException("bad enum: " + s);
+        }
+    }
+
+    record EnumHolder(RejectingEnum e) {}
+
+    @Test
+    void enumCreatorInDirectReadRecordNotRetried() {
+        // Reflection direct read must propagate throwing enum @JsonCreator
+        // with its field path and never fall back to call it twice (#264).
+        byte[] json = "{\"e\":\"x\"}".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        enumCreatorCalls = 0;
+        JqMapperException ex = assertThrows(JqMapperException.class,
+                () -> mapper.fromJsonStrict(json, EnumHolder.class));
+        assertTrue(ex.getMessage().contains("$.e"), ex.getMessage());
+        assertEquals(1, enumCreatorCalls);
+
+        // Trailing syntax error preserves syntax-before-binding without retry
+        enumCreatorCalls = 0;
+        assertThrows(IllegalArgumentException.class,
+                () -> mapper.fromJsonStrict("{\"e\":\"x\",]".getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                        EnumHolder.class));
+        assertEquals(1, enumCreatorCalls);
+    }
 }

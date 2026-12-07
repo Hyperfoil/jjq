@@ -1829,7 +1829,7 @@ public final class TypeConverter {
             if (handlers.creator() instanceof Constructor<?> c) return c.newInstance(arg);
             return ((Method) handlers.creator()).invoke(null, arg);
         } catch (ReflectiveOperationException | IllegalArgumentException e) {
-            throw new JqMapperException("Failed to invoke @JsonCreator for " + targetType.getName(), e);
+            throw new JqMapperException("Failed to invoke @JsonCreator for " + targetType.getName(), e, true);
         }
     }
 

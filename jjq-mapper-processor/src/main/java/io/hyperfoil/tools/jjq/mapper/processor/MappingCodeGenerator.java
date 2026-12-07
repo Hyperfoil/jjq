@@ -2357,7 +2357,7 @@ final class MappingCodeGenerator {
         // instance plus reflective superclass walk.
         var typeRefs = new java.util.LinkedHashMap<String, String>();
         for (var prop : properties) collectTypeRef(prop.typeName(), prop.name(), typeRefs, true);
-        if (creator != null && !creator.delegating()) {
+        if (creator != null) {
             for (var p : creator.params()) collectTypeRef(p.typeName(), p.name(), typeRefs, true);
         }
         for (var entry : typeRefs.entrySet()) {
@@ -2442,9 +2442,6 @@ final class MappingCodeGenerator {
         // fromJqValue: no-arg constructor + setters (or creator)
         sb.append("    @Override\n");
         sb.append("    public ").append(classSimpleName).append(" fromJqValue(JqValue input, JqMapper mapper) {\n");
-        emitObjectShapeGate(sb, classSimpleName, properties.stream()
-                .filter(p -> !p.ignored() && !p.skipDeserialize())
-                .anyMatch(JqMapperProcessor.PropertyInfo::hasJqField));
         if (hasPojoDelegating) {
             // Delegating creator owns binding: null stays lenient, objects
             // mismatch (creator validation cannot be bypassed), scalars convert.
@@ -2455,40 +2452,11 @@ final class MappingCodeGenerator {
             sb.append(buildExtraction(creatorProperty(creator.params().get(0)), "input", typeRefs));
             sb.append(");\n");
             emitCreatorCatch(sb, classSimpleName, creator.label());
-        } else if (hasPojoCreator) {
-            for (int i = 0; i < creator.params().size(); i++) {
-                var p = creator.params().get(i);
-                sb.append("        ").append(p.typeName()).append(" _carg").append(i).append(";\n");
-                sb.append("        try {\n");
-                sb.append("            _carg").append(i).append(" = ")
-                  .append(buildExtraction(creatorProperty(p),
-                          "input.tryGet(C_" + p.name().toUpperCase() + ").orElse(JqNull.NULL)", typeRefs))
-                  .append(";\n");
-                sb.append("        } catch (io.hyperfoil.tools.jjq.mapper.JqMapperException _e) {\n");
-                sb.append("            throw _e.prependPath(\"").append(escapeJava(p.jsonName())).append("\");\n");
-                sb.append("        }\n");
-            }
-            sb.append("        ").append(classSimpleName).append(" instance;\n");
-            sb.append("        try {\n");
-            sb.append("            instance = ")
-              .append(creator.constructPrefix());
-            for (int i = 0; i < creator.params().size(); i++) {
-                if (i > 0) sb.append(", ");
-                sb.append("_carg").append(i);
-            }
-            sb.append(");\n");
-            emitCreatorCatch(sb, classSimpleName, creator.label());
-        } else if (builder != null) {
-            // Builder binding: instance materializes at the end (see below);
-            // only the builder is constructed here.
-            sb.append("        ").append(builder.builderSourceName()).append(" _b;\n");
-            sb.append("        try {\n");
-            sb.append("            _b = ").append(builder.factory()).append(";\n");
-            sb.append("        } catch (Exception _e) {\n");
-            sb.append("            throw new io.hyperfoil.tools.jjq.mapper.JqMapperException(\"Failed to create builder for \" + ")
-              .append(classSimpleName).append(".class.getName(), _e);\n");
-            sb.append("        }\n");
-        }
+            sb.append("    }\n\n");
+        } else {
+        emitObjectShapeGate(sb, classSimpleName, properties.stream()
+                .filter(p -> !p.ignored() && !p.skipDeserialize())
+                .anyMatch(JqMapperProcessor.PropertyInfo::hasJqField));
 
         boolean allPojoRequiredInPositional = required.isEmpty() || pojoPositional.stream()
                 .map(JqMapperProcessor.PropertyInfo::jsonName)
@@ -2541,7 +2509,40 @@ final class MappingCodeGenerator {
             generateStrictCheck(sb, classSimpleName);
         }
         emitRequiredCheck(sb, classSimpleName, required);
-        if (creator == null && builder == null) {
+        if (hasPojoCreator) {
+            for (int i = 0; i < creator.params().size(); i++) {
+                var p = creator.params().get(i);
+                sb.append("        ").append(p.typeName()).append(" _carg").append(i).append(";\n");
+                sb.append("        try {\n");
+                sb.append("            _carg").append(i).append(" = ")
+                  .append(buildExtraction(creatorProperty(p),
+                          "input.tryGet(C_" + p.name().toUpperCase() + ").orElse(JqNull.NULL)", typeRefs))
+                  .append(";\n");
+                sb.append("        } catch (io.hyperfoil.tools.jjq.mapper.JqMapperException _e) {\n");
+                sb.append("            throw _e.prependPath(\"").append(escapeJava(p.jsonName())).append("\");\n");
+                sb.append("        }\n");
+            }
+            sb.append("        ").append(classSimpleName).append(" instance;\n");
+            sb.append("        try {\n");
+            sb.append("            instance = ")
+              .append(creator.constructPrefix());
+            for (int i = 0; i < creator.params().size(); i++) {
+                if (i > 0) sb.append(", ");
+                sb.append("_carg").append(i);
+            }
+            sb.append(");\n");
+            emitCreatorCatch(sb, classSimpleName, creator.label());
+        } else if (builder != null) {
+            // Builder binding: instance materializes at the end (see below);
+            // only the builder is constructed here.
+            sb.append("        ").append(builder.builderSourceName()).append(" _b;\n");
+            sb.append("        try {\n");
+            sb.append("            _b = ").append(builder.factory()).append(";\n");
+            sb.append("        } catch (Exception _e) {\n");
+            sb.append("            throw new io.hyperfoil.tools.jjq.mapper.JqMapperException(\"Failed to create builder for \" + ")
+              .append(classSimpleName).append(".class.getName(), _e);\n");
+            sb.append("        }\n");
+        } else {
             sb.append("        ").append(classSimpleName).append(" instance;\n");
             sb.append("        try {\n");
             sb.append("            instance = new ").append(classSimpleName).append("();\n");
@@ -2640,6 +2641,7 @@ final class MappingCodeGenerator {
         }
         sb.append("        return instance;\n");
         sb.append("    }\n\n");
+        }
 
         // toJqValue: getter calls (serialization iterates the ordered view;
         // binding above stays declaration-ordered for constructor alignment)

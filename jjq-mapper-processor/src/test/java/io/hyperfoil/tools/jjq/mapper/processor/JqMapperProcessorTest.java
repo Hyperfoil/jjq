@@ -5470,6 +5470,189 @@ class JqMapperProcessorTest {
         assertEquals("neg x", eFieldSetter.getCause().getMessage());
     }
 
+    @Test
+    void generatedMapping_throwingCreatorCalledOnceAndPojoCreatorsOrderCorrectly() throws Exception {
+        // Issue #264: generated binding must invoke a throwing @JqCreator
+        // exactly once across positional/slow/list/nested paths, POJO
+        // @JqCreator must check unknown/required before invoking, and
+        // POJO delegating @JqCreator must compile and bind cleanly.
+        String madeSrc = """
+                package test;
+
+                import io.hyperfoil.tools.jjq.mapper.JqCreator;
+                import io.hyperfoil.tools.jjq.mapper.JqMapped;
+                import io.hyperfoil.tools.jjq.mapper.JqName;
+
+                @JqMapped
+                public record Made(int x, int y) {
+                    public static int calls;
+                    @JqCreator
+                    public static Made of(@JqName("x") int x, @JqName("y") int y) {
+                        calls++;
+                        throw new IllegalStateException("creator");
+                    }
+                }
+                """;
+        String madeHolderSrc = """
+                package test;
+
+                import io.hyperfoil.tools.jjq.mapper.JqMapped;
+
+                @JqMapped
+                public record MadeHolder(Made m) {}
+                """;
+        String pojoCreatorSrc = """
+                package test;
+
+                import io.hyperfoil.tools.jjq.mapper.JqCreator;
+                import io.hyperfoil.tools.jjq.mapper.JqMapped;
+                import io.hyperfoil.tools.jjq.mapper.JqName;
+                import io.hyperfoil.tools.jjq.mapper.JqRequired;
+
+                @JqMapped
+                public class StrictCreatorPojo {
+                    public static int calls;
+                    private final int x;
+                    private final int y;
+
+                    @JqCreator
+                    public StrictCreatorPojo(@JqRequired @JqName("x") int x, @JqName("y") int y) {
+                        calls++;
+                        throw new IllegalStateException("pojo creator");
+                    }
+
+                    public int getX() { return x; }
+                    public int getY() { return y; }
+                }
+                """;
+        String pojoDelegatingSrc = """
+                package test;
+
+                import io.hyperfoil.tools.jjq.mapper.JqCreator;
+                import io.hyperfoil.tools.jjq.mapper.JqMapped;
+
+                @JqMapped
+                public class DelegatingPojo {
+                    public static int calls;
+                    private final String value;
+
+                    private DelegatingPojo(String value) { this.value = value; }
+
+                    public String getValue() { return value; }
+
+                    @JqCreator
+                    public static DelegatingPojo of(String raw) {
+                        calls++;
+                        if ("boom".equals(raw)) throw new IllegalStateException("delegating boom");
+                        return new DelegatingPojo(raw);
+                    }
+                }
+                """;
+
+        URLClassLoader loader = compileSources(
+                new String[]{"test.Made", "test.MadeHolder", "test.StrictCreatorPojo", "test.DelegatingPojo"},
+                new String[]{madeSrc, madeHolderSrc, pojoCreatorSrc, pojoDelegatingSrc});
+
+        Class<?> madeCls = Class.forName("test.Made", true, loader);
+        Class<?> holderCls = Class.forName("test.MadeHolder", true, loader);
+        Class<?> strictPojoCls = Class.forName("test.StrictCreatorPojo", true, loader);
+        Class<?> delegatingPojoCls = Class.forName("test.DelegatingPojo", true, loader);
+
+        JqMapper mapper = JqMapper.create();
+        JqMapper strictMapper = JqMapper.builder().failOnUnknownProperties(true).build();
+        byte[] madeBytes = "{\"x\":1,\"y\":2}".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+
+        // 1. Exact issue #264 repro (ordered positional fast path)
+        madeCls.getField("calls").setInt(null, 0);
+        var ePos = assertThrows(io.hyperfoil.tools.jjq.mapper.JqMapperException.class,
+                () -> mapper.fromJqValue(JqValues.parse("{\"x\":1,\"y\":2}"), madeCls));
+        assertEquals("Failed to invoke @JqCreator for Made", ePos.getMessage());
+        assertInstanceOf(IllegalStateException.class, ePos.getCause());
+        assertEquals("creator", ePos.getCause().getMessage());
+        assertEquals(1, madeCls.getField("calls").getInt(null));
+
+        // Reordered (slow path), fromJsonStrict, fromJson
+        madeCls.getField("calls").setInt(null, 0);
+        var eSlow = assertThrows(io.hyperfoil.tools.jjq.mapper.JqMapperException.class,
+                () -> mapper.fromJqValue(JqValues.parse("{\"y\":2,\"x\":1}"), madeCls));
+        assertInstanceOf(IllegalStateException.class, eSlow.getCause());
+        assertEquals(1, madeCls.getField("calls").getInt(null));
+
+        madeCls.getField("calls").setInt(null, 0);
+        var eStrict = assertThrows(io.hyperfoil.tools.jjq.mapper.JqMapperException.class,
+                () -> mapper.fromJsonStrict(madeBytes, madeCls));
+        assertInstanceOf(IllegalStateException.class, eStrict.getCause());
+        assertEquals(1, madeCls.getField("calls").getInt(null));
+
+        madeCls.getField("calls").setInt(null, 0);
+        var eLenient = assertThrows(io.hyperfoil.tools.jjq.mapper.JqMapperException.class,
+                () -> mapper.fromJson(madeBytes, madeCls));
+        assertInstanceOf(IllegalStateException.class, eLenient.getCause());
+        assertEquals(1, madeCls.getField("calls").getInt(null));
+
+        // List<Made> and nested MadeHolder(Made)
+        java.lang.reflect.Type listOfMade = new java.lang.reflect.ParameterizedType() {
+            @Override public java.lang.reflect.Type[] getActualTypeArguments() { return new java.lang.reflect.Type[]{madeCls}; }
+            @Override public java.lang.reflect.Type getRawType() { return java.util.List.class; }
+            @Override public java.lang.reflect.Type getOwnerType() { return null; }
+        };
+        madeCls.getField("calls").setInt(null, 0);
+        var eList = assertThrows(io.hyperfoil.tools.jjq.mapper.JqMapperException.class,
+                () -> mapper.fromJsonStrict("[null,{\"x\":1,\"y\":2}]".getBytes(java.nio.charset.StandardCharsets.UTF_8), listOfMade));
+        assertInstanceOf(IllegalStateException.class, eList.getCause());
+        assertTrue(eList.getMessage().contains("$[1]"), eList.getMessage());
+        assertEquals(1, madeCls.getField("calls").getInt(null));
+
+        byte[] holderBytes = "{\"m\":{\"x\":1,\"y\":2}}".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        madeCls.getField("calls").setInt(null, 0);
+        var eHoldStrict = assertThrows(io.hyperfoil.tools.jjq.mapper.JqMapperException.class,
+                () -> mapper.fromJsonStrict(holderBytes, holderCls));
+        assertInstanceOf(IllegalStateException.class, eHoldStrict.getCause());
+        assertTrue(eHoldStrict.getMessage().contains("$.m"), eHoldStrict.getMessage());
+        assertEquals(1, madeCls.getField("calls").getInt(null));
+
+        madeCls.getField("calls").setInt(null, 0);
+        var eHoldTree = assertThrows(io.hyperfoil.tools.jjq.mapper.JqMapperException.class,
+                () -> mapper.fromJqValue(JqValues.parse(holderBytes), holderCls));
+        assertInstanceOf(IllegalStateException.class, eHoldTree.getCause());
+        assertTrue(eHoldTree.getMessage().contains("$.m"), eHoldTree.getMessage());
+        assertEquals(1, madeCls.getField("calls").getInt(null));
+
+        // 2. POJO property @JqCreator: unknown/required checks run BEFORE creator invocation
+        strictPojoCls.getField("calls").setInt(null, 0);
+        assertThrows(io.hyperfoil.tools.jjq.mapper.JqMapperException.class,
+                () -> strictMapper.fromJqValue(JqValues.parse("{\"x\":1,\"y\":2,\"unknown\":3}"), strictPojoCls));
+        assertEquals(0, strictPojoCls.getField("calls").getInt(null));
+
+        strictPojoCls.getField("calls").setInt(null, 0);
+        var eMissingReq = assertThrows(io.hyperfoil.tools.jjq.mapper.JqMapperException.class,
+                () -> mapper.fromJqValue(JqValues.parse("{\"y\":2}"), strictPojoCls));
+        assertTrue(eMissingReq.getMessage().contains("$.x"), eMissingReq.getMessage());
+        assertEquals(0, strictPojoCls.getField("calls").getInt(null));
+
+        strictPojoCls.getField("calls").setInt(null, 0);
+        var ePojoCreator = assertThrows(io.hyperfoil.tools.jjq.mapper.JqMapperException.class,
+                () -> mapper.fromJqValue(JqValues.parse("{\"x\":1,\"y\":2}"), strictPojoCls));
+        assertInstanceOf(IllegalStateException.class, ePojoCreator.getCause());
+        assertEquals(1, strictPojoCls.getField("calls").getInt(null));
+
+        // 3. POJO delegating @JqCreator compiles, binds scalars, rejects objects, wraps failures once
+        delegatingPojoCls.getField("calls").setInt(null, 0);
+        Object ok = mapper.fromJqValue(JqValues.parse("\"hello\""), delegatingPojoCls);
+        assertEquals("hello", delegatingPojoCls.getMethod("getValue").invoke(ok));
+        assertEquals(1, delegatingPojoCls.getField("calls").getInt(null));
+
+        assertThrows(io.hyperfoil.tools.jjq.mapper.ShapeMismatchException.class,
+                () -> mapper.fromJqValue(JqValues.parse("{\"value\":\"hello\"}"), delegatingPojoCls));
+
+        delegatingPojoCls.getField("calls").setInt(null, 0);
+        var eDel = assertThrows(io.hyperfoil.tools.jjq.mapper.JqMapperException.class,
+                () -> mapper.fromJqValue(JqValues.parse("\"boom\""), delegatingPojoCls));
+        assertInstanceOf(IllegalStateException.class, eDel.getCause());
+        assertEquals("delegating boom", eDel.getCause().getMessage());
+        assertEquals(1, delegatingPojoCls.getField("calls").getInt(null));
+    }
+
     private static java.util.Map<String, Long> linkedMap(Object... kv) {
         var m = new java.util.LinkedHashMap<String, Long>();
         for (int i = 0; i < kv.length; i += 2) {
