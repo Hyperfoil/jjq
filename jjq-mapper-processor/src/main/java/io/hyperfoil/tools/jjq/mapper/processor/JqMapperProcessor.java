@@ -2022,7 +2022,7 @@ public class JqMapperProcessor extends AbstractProcessor {
         while (!queue.isEmpty()) {
             TypeElement t = queue.removeFirst();
             if (!seen.add(t.getQualifiedName().toString())) continue;
-            if (!scanAnyMethods(t, acc)) return AnyInfo.NONE;
+            if (!scanAnyMethods(type, t, acc)) return AnyInfo.NONE;
             if (acc.setterName != null && acc.getterName != null) break;
             for (javax.lang.model.type.TypeMirror iface : t.getInterfaces()) {
                 if (iface.getKind() != javax.lang.model.type.TypeKind.DECLARED) continue;
@@ -2039,6 +2039,10 @@ public class JqMapperProcessor extends AbstractProcessor {
         String setterName;
         boolean setterTakesJqValue;
         String getterName;
+        final java.util.List<javax.lang.model.element.ExecutableElement> disabledSetters =
+                new java.util.ArrayList<>();
+        final java.util.List<javax.lang.model.element.ExecutableElement> disabledGetters =
+                new java.util.ArrayList<>();
     }
 
     /**
@@ -2046,50 +2050,91 @@ public class JqMapperProcessor extends AbstractProcessor {
      *
      * @return false when a marked method is malformed (error already reported)
      */
-    private boolean scanAnyMethods(TypeElement t, AnyAcc acc) {
+    private boolean scanAnyMethods(TypeElement rootType, TypeElement t, AnyAcc acc) {
         for (Element enclosed : t.getEnclosedElements()) {
             if (enclosed.getKind() != ElementKind.METHOD) continue;
             var method = (javax.lang.model.element.ExecutableElement) enclosed;
-            if (acc.setterName == null
-                    && (enclosed.getAnnotation(JqAnySetter.class) != null
-                        || hasMirrorAnnotation(enclosed,
-                            "com.fasterxml.jackson.annotation.JsonAnySetter"))) {
-            var params = method.getParameters();
-            if (!method.getModifiers().contains(Modifier.STATIC)
-                    && params.size() == 2
-                    && unannotatedTypeName(params.get(0).asType()).equals("java.lang.String")
-                    && (unannotatedTypeName(params.get(1).asType()).equals("io.hyperfoil.tools.jjq.value.JqValue")
-                        || unannotatedTypeName(params.get(1).asType()).equals("java.lang.Object"))
-                    && method.getReturnType().toString().equals("void")) {
-                acc.setterName = method.getSimpleName().toString();
-                acc.setterTakesJqValue = unannotatedTypeName(params.get(1).asType())
-                        .equals("io.hyperfoil.tools.jjq.value.JqValue");
-            } else {
-                processingEnv.getMessager().printMessage(Diagnostic.Kind.ERROR,
-                        "Any-setter must be a non-static void (String, JqValue|Object) method",
-                        enclosed);
-                return false;
+            if (acc.setterName == null) {
+                boolean nativeSetter = enclosed.getAnnotation(JqAnySetter.class) != null;
+                Boolean jacksonSetter = nativeSetter ? null
+                        : mirrorEnabledFlag(enclosed, "com.fasterxml.jackson.annotation.JsonAnySetter");
+                if (Boolean.FALSE.equals(jacksonSetter)) {
+                    acc.disabledSetters.add(method);
+                } else if ((nativeSetter || Boolean.TRUE.equals(jacksonSetter))
+                        && !isOverriddenByAny(method, acc.disabledSetters, rootType)) {
+                    var params = method.getParameters();
+                    if (!method.getModifiers().contains(Modifier.STATIC)
+                            && params.size() == 2
+                            && unannotatedTypeName(params.get(0).asType()).equals("java.lang.String")
+                            && (unannotatedTypeName(params.get(1).asType()).equals("io.hyperfoil.tools.jjq.value.JqValue")
+                                || unannotatedTypeName(params.get(1).asType()).equals("java.lang.Object"))
+                            && method.getReturnType().toString().equals("void")) {
+                        acc.setterName = method.getSimpleName().toString();
+                        acc.setterTakesJqValue = unannotatedTypeName(params.get(1).asType())
+                                .equals("io.hyperfoil.tools.jjq.value.JqValue");
+                    } else {
+                        processingEnv.getMessager().printMessage(Diagnostic.Kind.ERROR,
+                                "Any-setter must be a non-static void (String, JqValue|Object) method",
+                                enclosed);
+                        return false;
+                    }
+                }
             }
-        }
-        if (acc.getterName == null
-                && (enclosed.getAnnotation(JqAnyGetter.class) != null
-                    || hasMirrorAnnotation(enclosed,
-                        "com.fasterxml.jackson.annotation.JsonAnyGetter"))) {
-            String rt = method.getReturnType().toString();
-            if (!method.getModifiers().contains(Modifier.STATIC)
-                    && method.getParameters().isEmpty()
-                    && (rt.startsWith("java.util.Map")
-                        || rt.equals("io.hyperfoil.tools.jjq.value.JqObject"))) {
-                acc.getterName = method.getSimpleName().toString();
-            } else {
-                processingEnv.getMessager().printMessage(Diagnostic.Kind.ERROR,
-                        "Any-getter must be a non-static no-arg method returning Map<String, ?> or JqObject",
-                        enclosed);
-                return false;
+            if (acc.getterName == null) {
+                boolean nativeGetter = enclosed.getAnnotation(JqAnyGetter.class) != null;
+                Boolean jacksonGetter = nativeGetter ? null
+                        : mirrorEnabledFlag(enclosed, "com.fasterxml.jackson.annotation.JsonAnyGetter");
+                if (Boolean.FALSE.equals(jacksonGetter)) {
+                    acc.disabledGetters.add(method);
+                } else if ((nativeGetter || Boolean.TRUE.equals(jacksonGetter))
+                        && !isOverriddenByAny(method, acc.disabledGetters, rootType)) {
+                    String rt = method.getReturnType().toString();
+                    if (!method.getModifiers().contains(Modifier.STATIC)
+                            && method.getParameters().isEmpty()
+                            && (rt.startsWith("java.util.Map")
+                                || rt.equals("io.hyperfoil.tools.jjq.value.JqObject"))) {
+                        acc.getterName = method.getSimpleName().toString();
+                    } else {
+                        processingEnv.getMessager().printMessage(Diagnostic.Kind.ERROR,
+                                "Any-getter must be a non-static no-arg method returning Map<String, ?> or JqObject",
+                                enclosed);
+                        return false;
+                    }
+                }
             }
-        }
         }
         return true;
+    }
+
+    private boolean isOverriddenByAny(javax.lang.model.element.ExecutableElement candidate,
+            java.util.List<javax.lang.model.element.ExecutableElement> overriders,
+            TypeElement rootType) {
+        for (var overrider : overriders) {
+            if (processingEnv.getElementUtils().overrides(overrider, candidate, rootType)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Tri-state check for a framework annotation with a boolean {@code enabled}
+     * member (default {@code true}): {@link Boolean#TRUE} when present and
+     * enabled, {@link Boolean#FALSE} when explicitly {@code enabled = false},
+     * {@code null} when absent.
+     */
+    private static Boolean mirrorEnabledFlag(Element element, String annotationName) {
+        for (var mirror : element.getAnnotationMirrors()) {
+            if (mirror.getAnnotationType().toString().equals(annotationName)) {
+                for (var entry : mirror.getElementValues().entrySet()) {
+                    if (entry.getKey().getSimpleName().contentEquals("enabled")) {
+                        return Boolean.parseBoolean(entry.getValue().getValue().toString());
+                    }
+                }
+                return Boolean.TRUE;
+            }
+        }
+        return null;
     }
 
     /**

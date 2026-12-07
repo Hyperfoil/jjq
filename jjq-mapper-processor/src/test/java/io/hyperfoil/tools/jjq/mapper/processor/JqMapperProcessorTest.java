@@ -1,6 +1,7 @@
 package io.hyperfoil.tools.jjq.mapper.processor;
 
 import io.hyperfoil.tools.jjq.mapper.JqMapper;
+import io.hyperfoil.tools.jjq.mapper.JqMapperException;
 import io.hyperfoil.tools.jjq.mapper.JqMapped;
 import io.hyperfoil.tools.jjq.mapper.ShapeMismatchException;
 import io.hyperfoil.tools.jjq.value.JqValues;
@@ -2987,6 +2988,216 @@ class JqMapperProcessorTest {
         String out = mapper.toJson(p);
         assertTrue(out.contains("\"mystery\""), out);
         assertFalse(out.contains("\"extras\""), out);
+    }
+
+    @Test
+    void generatedMapping_disabledBridgeAnyMethodsDoNotRun() throws Exception {
+        // Issue #257: @JsonAnyGetter(enabled = false) and @JsonAnySetter(enabled = false)
+        // must be ignored by @JqMapped generated mappings.
+        String source = """
+                package test;
+
+                import com.fasterxml.jackson.annotation.JsonAnyGetter;
+                import com.fasterxml.jackson.annotation.JsonAnySetter;
+                import io.hyperfoil.tools.jjq.mapper.JqIgnore;
+                import io.hyperfoil.tools.jjq.mapper.JqMapped;
+                import java.util.LinkedHashMap;
+                import java.util.Map;
+
+                @JqMapped
+                public class DisabledBridgeAny {
+                    public String name = "n";
+                    @JqIgnore
+                    public final Map<String, Object> captured = new LinkedHashMap<>();
+
+                    public DisabledBridgeAny() {}
+
+                    @JsonAnySetter(enabled = false)
+                    public void put(String key, Object value) { captured.put(key, value); }
+
+                    @JsonAnyGetter(enabled = false)
+                    public Map<String, Object> extras() { return Map.of("k", "v"); }
+                }
+                """;
+
+        Class<?> pojoClass = compileAndLoad("test.DisabledBridgeAny", source);
+        JqMapper mapper = JqMapper.create();
+
+        Object fresh = pojoClass.getDeclaredConstructor().newInstance();
+        assertEquals("{\"name\":\"n\"}", mapper.toJson(fresh));
+        assertEquals("{\"name\":\"n\"}", mapper.toJqValue(fresh).toJsonString());
+
+        String json = "{\"name\":\"n\",\"k\":\"v\"}";
+        Object fromTree = mapper.fromJqValue(JqValues.parse(json), pojoClass);
+        assertEquals("n", pojoClass.getField("name").get(fromTree));
+        assertTrue(((Map<?, ?>) pojoClass.getField("captured").get(fromTree)).isEmpty());
+
+        Object fromStr = mapper.fromJson(json, pojoClass);
+        assertEquals("n", pojoClass.getField("name").get(fromStr));
+        assertTrue(((Map<?, ?>) pojoClass.getField("captured").get(fromStr)).isEmpty());
+
+        JqMapper strict = JqMapper.builder().failOnUnknownProperties(true).build();
+        assertThrows(JqMapperException.class, () -> strict.fromJson(json, pojoClass));
+    }
+
+    @Test
+    void generatedMapping_disabledBridgeAnyGetterOnBeanGetterEmitsProperty() throws Exception {
+        String source = """
+                package test;
+
+                import com.fasterxml.jackson.annotation.JsonAnyGetter;
+                import io.hyperfoil.tools.jjq.mapper.JqMapped;
+                import java.util.LinkedHashMap;
+                import java.util.Map;
+
+                @JqMapped
+                public class DisabledBeanGetterAny {
+                    public String name = "n";
+                    private final Map<String, Object> extras = new LinkedHashMap<>(Map.of("k", "v"));
+
+                    public DisabledBeanGetterAny() {}
+
+                    @JsonAnyGetter(enabled = false)
+                    public Map<String, Object> getExtras() { return extras; }
+                }
+                """;
+
+        Class<?> pojoClass = compileAndLoad("test.DisabledBeanGetterAny", source);
+        JqMapper mapper = JqMapper.create();
+        Object fresh = pojoClass.getDeclaredConstructor().newInstance();
+        assertEquals("{\"name\":\"n\",\"extras\":{\"k\":\"v\"}}", mapper.toJson(fresh));
+        assertEquals("{\"name\":\"n\",\"extras\":{\"k\":\"v\"}}", mapper.toJqValue(fresh).toJsonString());
+    }
+
+    @Test
+    void generatedMapping_explicitEnabledBridgeAnyMethodsStillRun() throws Exception {
+        String source = """
+                package test;
+
+                import com.fasterxml.jackson.annotation.JsonAnyGetter;
+                import com.fasterxml.jackson.annotation.JsonAnySetter;
+                import io.hyperfoil.tools.jjq.mapper.JqMapped;
+                import io.hyperfoil.tools.jjq.value.JqValue;
+                import java.util.LinkedHashMap;
+                import java.util.Map;
+
+                @JqMapped
+                public class ExplicitEnabledBridgeAny {
+                    public String name;
+                    private final Map<String, JqValue> extras = new LinkedHashMap<>();
+
+                    public ExplicitEnabledBridgeAny() {}
+
+                    @JsonAnySetter(enabled = true)
+                    public void setExtra(String key, JqValue value) { extras.put(key, value); }
+
+                    @JsonAnyGetter(enabled = true)
+                    public Map<String, JqValue> getExtras() { return extras; }
+                }
+                """;
+
+        Class<?> pojoClass = compileAndLoad("test.ExplicitEnabledBridgeAny", source);
+        JqMapper mapper = JqMapper.create();
+
+        Object p = mapper.fromJson("{\"name\":\"n\",\"k\":\"v\"}", pojoClass);
+        assertEquals("{\"name\":\"n\",\"k\":\"v\"}", mapper.toJson(p));
+    }
+
+    @Test
+    void generatedMapping_subclassOverrideDisablesInheritedBridgeAnyMethods() throws Exception {
+        String baseSource = """
+                package test;
+
+                import com.fasterxml.jackson.annotation.JsonAnyGetter;
+                import com.fasterxml.jackson.annotation.JsonAnySetter;
+                import io.hyperfoil.tools.jjq.value.JqValue;
+                import java.util.LinkedHashMap;
+                import java.util.Map;
+
+                public class InheritedBridgeBase {
+                    public transient final Map<String, JqValue> captured = new LinkedHashMap<>();
+
+                    @JsonAnySetter
+                    public void put(String key, JqValue value) { captured.put(key, value); }
+
+                    @JsonAnyGetter
+                    public Map<String, Object> extras() { return Map.of("k", "v"); }
+                }
+                """;
+        String subSource = """
+                package test;
+
+                import com.fasterxml.jackson.annotation.JsonAnyGetter;
+                import com.fasterxml.jackson.annotation.JsonAnySetter;
+                import io.hyperfoil.tools.jjq.mapper.JqMapped;
+                import io.hyperfoil.tools.jjq.value.JqValue;
+                import java.util.Map;
+
+                @JqMapped
+                public class DisabledOverrideChild extends InheritedBridgeBase {
+                    public String name = "n";
+
+                    public DisabledOverrideChild() {}
+
+                    @Override
+                    @JsonAnySetter(enabled = false)
+                    public void put(String key, JqValue value) { super.put(key, value); }
+
+                    @Override
+                    @JsonAnyGetter(enabled = false)
+                    public Map<String, Object> extras() { return super.extras(); }
+                }
+                """;
+
+        URLClassLoader loader = compileSources(
+                new String[]{"test.InheritedBridgeBase", "test.DisabledOverrideChild"},
+                new String[]{baseSource, subSource});
+        Class<?> pojoClass = Class.forName("test.DisabledOverrideChild", true, loader);
+        JqMapper mapper = JqMapper.create();
+
+        Object fresh = pojoClass.getDeclaredConstructor().newInstance();
+        assertEquals("{\"name\":\"n\"}", mapper.toJson(fresh));
+
+        Object read = mapper.fromJson("{\"name\":\"n\",\"k\":\"v\"}", pojoClass);
+        assertEquals("n", pojoClass.getField("name").get(read));
+        assertTrue(((Map<?, ?>) pojoClass.getField("captured").get(read)).isEmpty());
+
+        JqMapper strict = JqMapper.builder().failOnUnknownProperties(true).build();
+        assertThrows(JqMapperException.class,
+                () -> strict.fromJson("{\"name\":\"n\",\"k\":\"v\"}", pojoClass));
+    }
+
+    @Test
+    void generatedMapping_disabledAnyMethodSkipsValidationAndAllowsActiveSibling() throws Exception {
+        String source = """
+                package test;
+
+                import com.fasterxml.jackson.annotation.JsonAnyGetter;
+                import com.fasterxml.jackson.annotation.JsonAnySetter;
+                import io.hyperfoil.tools.jjq.mapper.JqMapped;
+                import java.util.Map;
+
+                @JqMapped
+                public class DisabledPlusActiveAny {
+                    public String name = "n";
+
+                    public DisabledPlusActiveAny() {}
+
+                    @JsonAnySetter(enabled = false)
+                    public String invalidSetterSignature(int x) { return String.valueOf(x); }
+
+                    @JsonAnyGetter(enabled = false)
+                    public String invalidGetterSignature() { return "ignored"; }
+
+                    @JsonAnyGetter
+                    public Map<String, Object> activeExtras() { return Map.of("on", 2); }
+                }
+                """;
+
+        Class<?> pojoClass = compileAndLoad("test.DisabledPlusActiveAny", source);
+        JqMapper mapper = JqMapper.create();
+        Object fresh = pojoClass.getDeclaredConstructor().newInstance();
+        assertEquals("{\"name\":\"n\",\"on\":2}", mapper.toJson(fresh));
     }
 
     @Test

@@ -71,6 +71,35 @@ class Jackson3ParityTest {
         }
     }
 
+    static class DisabledAnyDto {
+        public String name = "n";
+        transient final Map<String, Object> captured = new LinkedHashMap<>();
+
+        public DisabledAnyDto() {}
+
+        @JsonAnySetter(enabled = false)
+        public void put(String key, Object value) {
+            captured.put(key, value);
+        }
+
+        @JsonAnyGetter(enabled = false)
+        public Map<String, Object> extras() {
+            return Map.of("k", "v");
+        }
+    }
+
+    static class DisabledBeanGetterAnyDto {
+        public String name = "n";
+        private final Map<String, Object> extras = new LinkedHashMap<>(Map.of("k", "v"));
+
+        public DisabledBeanGetterAnyDto() {}
+
+        @JsonAnyGetter(enabled = false)
+        public Map<String, Object> getExtras() {
+            return extras;
+        }
+    }
+
     static class ValueEnumDto {
         public Kind kind;
 
@@ -160,6 +189,32 @@ class Jackson3ParityTest {
 
         // any-getter emission agrees
         assertEquals(jackson3.writeValueAsString(viaJackson3), mapper.toJson(viaJjq));
+    }
+
+    @Test
+    void disabledAnySetterAndGetterMatchJackson3() {
+        // Issue #257: enabled = false suppresses both any-getter and any-setter
+        DisabledAnyDto dto = new DisabledAnyDto();
+        String viaJackson3 = jackson3.writeValueAsString(dto);
+        String viaJjq = mapper.toJson(dto);
+        assertEquals("{\"name\":\"n\"}", viaJackson3);
+        assertEquals(viaJackson3, viaJjq);
+
+        String json = "{\"name\":\"n\",\"k\":\"v\"}";
+        DisabledAnyDto readJjq = mapper.fromJqValue(JqValues.parse(json), DisabledAnyDto.class);
+        DisabledAnyDto readJackson3 = jackson3.readValue(json, DisabledAnyDto.class);
+        assertEquals(readJackson3.name, readJjq.name);
+        assertTrue(readJackson3.captured.isEmpty());
+        assertTrue(readJjq.captured.isEmpty());
+
+        // Disabled @JsonAnyGetter on a bean getter emits it as a regular property
+        // (Jackson 3 sorts properties alphabetically while jjq uses declaration order,
+        // so compare the parsed JSON structures).
+        DisabledBeanGetterAnyDto beanDto = new DisabledBeanGetterAnyDto();
+        String beanJackson3 = jackson3.writeValueAsString(beanDto);
+        String beanJjq = mapper.toJson(beanDto);
+        assertEquals(JqValues.parse(beanJackson3), JqValues.parse(beanJjq));
+        assertTrue(beanJjq.contains("\"extras\":{\"k\":\"v\"}"), beanJjq);
     }
 
     @Test

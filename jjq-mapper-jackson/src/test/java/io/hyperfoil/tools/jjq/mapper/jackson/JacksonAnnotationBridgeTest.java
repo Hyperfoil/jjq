@@ -11,6 +11,7 @@ import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import com.fasterxml.jackson.annotation.JsonPropertyOrder;
 import io.hyperfoil.tools.jjq.mapper.JqMapper;
+import io.hyperfoil.tools.jjq.mapper.JqMapperException;
 import io.hyperfoil.tools.jjq.mapper.JqMapped;
 import io.hyperfoil.tools.jjq.value.JqValue;
 import io.hyperfoil.tools.jjq.value.JqValues;
@@ -211,6 +212,124 @@ class JacksonAnnotationBridgeTest {
         JacksonExtrasPojo p = mapper.fromJqValue(json, JacksonExtrasPojo.class);
         String out = mapper.toJqValue(p).toJsonString();
         assertFalse(out.contains("\"extras\""), out);
+    }
+
+    static class DisabledAnyPojo {
+        public String name = "n";
+        transient final java.util.Map<String, Object> captured = new java.util.LinkedHashMap<>();
+
+        public DisabledAnyPojo() {}
+
+        @com.fasterxml.jackson.annotation.JsonAnySetter(enabled = false)
+        public void put(String key, Object value) { captured.put(key, value); }
+
+        @com.fasterxml.jackson.annotation.JsonAnyGetter(enabled = false)
+        public java.util.Map<String, Object> extras() { return java.util.Map.of("k", "v"); }
+    }
+
+    static class DisabledBeanGetterAnyPojo {
+        public String name = "n";
+        private final java.util.Map<String, Object> extras = new java.util.LinkedHashMap<>(java.util.Map.of("k", "v"));
+
+        public DisabledBeanGetterAnyPojo() {}
+
+        @com.fasterxml.jackson.annotation.JsonAnyGetter(enabled = false)
+        public java.util.Map<String, Object> getExtras() { return extras; }
+    }
+
+    static class ExplicitEnabledAnyPojo {
+        public String name;
+        private final java.util.Map<String, Object> extras = new java.util.LinkedHashMap<>();
+
+        public ExplicitEnabledAnyPojo() {}
+
+        @com.fasterxml.jackson.annotation.JsonAnySetter(enabled = true)
+        public void put(String key, Object value) { extras.put(key, value); }
+
+        @com.fasterxml.jackson.annotation.JsonAnyGetter(enabled = true)
+        public java.util.Map<String, Object> getExtras() { return extras; }
+    }
+
+    static class ChildDisablesAnyPojo extends JacksonExtrasPojo {
+        public ChildDisablesAnyPojo() {}
+
+        @Override
+        @com.fasterxml.jackson.annotation.JsonAnySetter(enabled = false)
+        public void setExtra(String key, Object value) { super.setExtra(key, value); }
+
+        @Override
+        @com.fasterxml.jackson.annotation.JsonAnyGetter(enabled = false)
+        public java.util.Map<String, Object> getExtras() { return super.getExtras(); }
+    }
+
+    static class DisabledAndActiveAnyPojo {
+        public String name = "n";
+
+        public DisabledAndActiveAnyPojo() {}
+
+        @com.fasterxml.jackson.annotation.JsonAnyGetter(enabled = false)
+        public java.util.Map<String, Object> ignoredExtras() { return java.util.Map.of("off", 1); }
+
+        @com.fasterxml.jackson.annotation.JsonAnyGetter
+        public java.util.Map<String, Object> activeExtras() { return java.util.Map.of("on", 2); }
+    }
+
+    @Test
+    void jsonAnyGetter_enabledFalseDoesNotRun() {
+        // Issue #257: @JsonAnyGetter(enabled = false) must not emit entries
+        DisabledAnyPojo pojo = new DisabledAnyPojo();
+        assertEquals("{\"name\":\"n\"}", mapper.toJson(pojo));
+        assertEquals("{\"name\":\"n\"}", mapper.toJqValue(pojo).toJsonString());
+
+        // When placed on a bean getter, disabling any-getter leaves it as a regular property
+        DisabledBeanGetterAnyPojo bean = new DisabledBeanGetterAnyPojo();
+        assertEquals("{\"name\":\"n\",\"extras\":{\"k\":\"v\"}}", mapper.toJson(bean));
+    }
+
+    @Test
+    void jsonAnySetter_enabledFalseDoesNotRun() {
+        // Issue #257: @JsonAnySetter(enabled = false) must not capture unknown keys
+        String json = "{\"name\":\"n\",\"k\":\"v\"}";
+        DisabledAnyPojo fromTree = mapper.fromJqValue(JqValues.parse(json), DisabledAnyPojo.class);
+        assertEquals("n", fromTree.name);
+        assertTrue(fromTree.captured.isEmpty(), fromTree.captured.toString());
+
+        DisabledAnyPojo fromStr = mapper.fromJson(json, DisabledAnyPojo.class);
+        assertEquals("n", fromStr.name);
+        assertTrue(fromStr.captured.isEmpty(), fromStr.captured.toString());
+
+        // Strict mode rejects unknown keys when any-setter is disabled
+        JqMapper strict = JqMapper.builder()
+                .bridge(new JacksonAnnotationBridge())
+                .failOnUnknownProperties(true)
+                .build();
+        assertThrows(JqMapperException.class, () -> strict.fromJson(json, DisabledAnyPojo.class));
+    }
+
+    @Test
+    void jsonAnyMethods_explicitEnabledTrueStillRuns() {
+        String json = "{\"name\":\"n\",\"k\":\"v\"}";
+        ExplicitEnabledAnyPojo p = mapper.fromJson(json, ExplicitEnabledAnyPojo.class);
+        assertEquals("n", p.name);
+        assertEquals(java.util.Map.of("k", "v"), p.getExtras());
+        assertEquals(json, mapper.toJson(p));
+    }
+
+    @Test
+    void jsonAnyMethods_subclassOverrideEnabledFalseDisablesInherited() {
+        String json = "{\"name\":\"t\",\"k\":\"v\"}";
+        ChildDisablesAnyPojo p = mapper.fromJson(json, ChildDisablesAnyPojo.class);
+        assertEquals("t", p.getName());
+        assertTrue(p.getExtras().isEmpty(), p.getExtras().toString());
+
+        p.getExtras().put("x", 1);
+        String out = mapper.toJson(p);
+        assertEquals("{\"name\":\"t\",\"extras\":{\"x\":1}}", out);
+    }
+
+    @Test
+    void jsonAnyGetter_disabledMethodDoesNotShadowActiveSibling() {
+        assertEquals("{\"name\":\"n\",\"on\":2}", mapper.toJson(new DisabledAndActiveAnyPojo()));
     }
 
     // ---- @JsonValue / @JsonCreator (issue #88.4) ----

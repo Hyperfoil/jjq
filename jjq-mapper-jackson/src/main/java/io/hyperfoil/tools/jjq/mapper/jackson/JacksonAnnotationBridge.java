@@ -464,7 +464,8 @@ public class JacksonAnnotationBridge implements AnnotationBridge {
     @Override
     public java.lang.reflect.Method resolveAnySetter(Class<?> type) {
         for (java.lang.reflect.Method m : type.getMethods()) {
-            if (m.isAnnotationPresent(JsonAnySetter.class)
+            JsonAnySetter ann = m.getAnnotation(JsonAnySetter.class);
+            if (ann != null && ann.enabled()
                     && m.getParameterCount() == 2
                     && m.getParameterTypes()[0] == String.class) {
                 return m;
@@ -476,7 +477,8 @@ public class JacksonAnnotationBridge implements AnnotationBridge {
     @Override
     public java.lang.reflect.Method resolveAnyGetter(Class<?> type) {
         for (java.lang.reflect.Method m : type.getMethods()) {
-            if (m.isAnnotationPresent(JsonAnyGetter.class) && m.getParameterCount() == 0) {
+            JsonAnyGetter ann = m.getAnnotation(JsonAnyGetter.class);
+            if (ann != null && ann.enabled() && m.getParameterCount() == 0) {
                 return m;
             }
         }
