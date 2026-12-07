@@ -738,4 +738,101 @@ class DirectReaderProcessorTest {
         assertEquals(1, pojoSetterCls.getField("ctorCalls").getInt(null));
         assertEquals(1, pojoSetterCls.getField("setterCalls").getInt(null));
     }
+
+    @Test
+    void listAndArrayFallbackDoNotReconstructEarlierElements() throws Exception {
+        // Issue #261: falling back on element k must not reconstruct elements 0..k-1
+        String countedSrc = """
+                package test;
+
+                import io.hyperfoil.tools.jjq.mapper.JqMapped;
+
+                @JqMapped
+                public record Counted(int x) {
+                    public static int calls;
+                    public Counted {
+                        calls++;
+                        if (x < 0) throw new IllegalStateException("negative: " + x);
+                    }
+                }
+                """;
+
+        URLClassLoader loader = compile(new String[]{"test.Counted"}, new String[]{countedSrc});
+        Class<?> countedCls = Class.forName("test.Counted", true, loader);
+        GeneratedMapping<?> mapping = loadMapping(loader, "test.Counted");
+        assertNotNull(mapping.directReader());
+
+        JqMapper mapper = JqMapper.builder().register(mapping).build();
+        Type listType = listOf(countedCls);
+        Class<?> arrayType = countedCls.arrayType();
+
+        // 1. Exact issue #261 repro: escaped key on element 1
+        byte[] escaped = utf8("[{\"x\":1},{\"\\u0078\":2}]");
+        countedCls.getField("calls").setInt(null, 0);
+        List<?> strictList = mapper.fromJsonStrict(escaped, listType);
+        assertEquals(2, strictList.size());
+        assertEquals(1, countedCls.getMethod("x").invoke(strictList.get(0)));
+        assertEquals(2, countedCls.getMethod("x").invoke(strictList.get(1)));
+        assertEquals(2, countedCls.getField("calls").getInt(null));
+
+        // 2. Top-level array strict
+        countedCls.getField("calls").setInt(null, 0);
+        Object[] strictArr = (Object[]) mapper.fromJsonStrict(escaped, arrayType);
+        assertEquals(2, strictArr.length);
+        assertEquals(1, countedCls.getMethod("x").invoke(strictArr[0]));
+        assertEquals(2, countedCls.getMethod("x").invoke(strictArr[1]));
+        assertEquals(2, countedCls.getField("calls").getInt(null));
+
+        // 3. Lenient fromJson with escaped key and scalar coercion on element 1
+        countedCls.getField("calls").setInt(null, 0);
+        List<?> lenientList = mapper.fromJson(utf8("[{\"x\":1},{\"x\":\"2\"}]"), listType);
+        assertEquals(2, lenientList.size());
+        assertEquals(1, countedCls.getMethod("x").invoke(lenientList.get(0)));
+        assertEquals(2, countedCls.getMethod("x").invoke(lenientList.get(1)));
+        assertEquals(2, countedCls.getField("calls").getInt(null));
+
+        countedCls.getField("calls").setInt(null, 0);
+        Object[] lenientArr = (Object[]) mapper.fromJson(escaped, arrayType);
+        assertEquals(2, lenientArr.length);
+        assertEquals(1, countedCls.getMethod("x").invoke(lenientArr[0]));
+        assertEquals(2, countedCls.getMethod("x").invoke(lenientArr[1]));
+        assertEquals(2, countedCls.getField("calls").getInt(null));
+
+        // 4. Binding error on element 1 keeps indexed path and calls == 1
+        countedCls.getField("calls").setInt(null, 0);
+        JqMapperException mismatch = assertThrows(JqMapperException.class,
+                () -> mapper.fromJsonStrict(utf8("[{\"x\":1},{\"x\":{}}]"), listType));
+        assertTrue(mismatch.getMessage().contains("$[1].x"), mismatch.getMessage());
+        assertEquals(1, countedCls.getField("calls").getInt(null));
+
+        // 5. Syntax error after element 0 throws IllegalArgumentException without re-running constructors
+        countedCls.getField("calls").setInt(null, 0);
+        assertThrows(IllegalArgumentException.class,
+                () -> mapper.fromJsonStrict(utf8("[{\"x\":1},{\"x\":2"), listType));
+        assertEquals(1, countedCls.getField("calls").getInt(null));
+
+        countedCls.getField("calls").setInt(null, 0);
+        assertThrows(IllegalArgumentException.class,
+                () -> mapper.fromJsonStrict(utf8("[{\"x\":1},{\"x\":2}"), listType));
+        assertEquals(2, countedCls.getField("calls").getInt(null));
+
+        countedCls.getField("calls").setInt(null, 0);
+        assertThrows(IllegalArgumentException.class,
+                () -> mapper.fromJsonStrict(utf8("[{\"x\":1}] trailing"), listType));
+        assertEquals(1, countedCls.getField("calls").getInt(null));
+
+        // 6. Constructor failure on element 1 wraps with $[1] and calls == 2 (no retry)
+        countedCls.getField("calls").setInt(null, 0);
+        JqMapperException ctorFail = assertThrows(JqMapperException.class,
+                () -> mapper.fromJsonStrict(utf8("[{\"x\":1},{\"x\":-1}]"), listType));
+        assertInstanceOf(IllegalStateException.class, ctorFail.getCause());
+        assertTrue(ctorFail.getMessage().contains("$[1]"), ctorFail.getMessage());
+        assertEquals(2, countedCls.getField("calls").getInt(null));
+
+        // 7. Syntax error AFTER element 1's failing constructor preserves syntax-before-binding
+        countedCls.getField("calls").setInt(null, 0);
+        assertThrows(IllegalArgumentException.class,
+                () -> mapper.fromJsonStrict(utf8("[{\"x\":1},{\"x\":-1},]"), listType));
+        assertEquals(2, countedCls.getField("calls").getInt(null));
+    }
 }

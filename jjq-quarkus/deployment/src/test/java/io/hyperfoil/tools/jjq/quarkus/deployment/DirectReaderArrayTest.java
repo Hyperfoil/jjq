@@ -180,4 +180,29 @@ class DirectReaderArrayTest {
             assertTrue(e.getMessage().contains("$[0]"), e.getMessage());
         }
     }
+
+    static int countedCalls;
+
+    @JqMapped
+    record Counted(int x) {
+        Counted { countedCalls++; }
+    }
+
+    @Test
+    void arrayFallbackDoesNotReconstructEarlierElements() throws Throwable {
+        // Issue #261: Quarkus build-time _ArrayDirectReader preserves earlier
+        // elements when a later element falls back (e.g. escaped field key).
+        DirectReader<Object[]> reader = arrayReader(Counted.class);
+        JqMapper mapper = JqMapper.builder()
+                .registerDirectArrayReader(Counted.class, reader)
+                .build();
+        byte[] json = "[{\"x\":1},{\"\\u0078\":2}]".getBytes(StandardCharsets.UTF_8);
+
+        countedCalls = 0;
+        Counted[] result = mapper.fromJsonStrict(json, Counted[].class);
+        assertEquals(2, countedCalls);
+        assertEquals(2, result.length);
+        assertEquals(1, result[0].x());
+        assertEquals(2, result[1].x());
+    }
 }

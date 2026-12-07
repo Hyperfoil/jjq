@@ -82,7 +82,7 @@ public interface DirectReader<T> {
      * @return a {@link JqMapperException} wrapping {@code cause}
      */
     static JqMapperException constructFailed(Class<?> type, Throwable cause) {
-        return new JqMapperException("Failed to construct " + type.getName(), cause);
+        return new JqMapperException("Failed to construct " + type.getName(), cause, true);
     }
 
     /**
@@ -95,7 +95,7 @@ public interface DirectReader<T> {
      * @return a {@link JqMapperException} wrapping {@code cause}
      */
     static JqMapperException writeFailed(String fieldName, Class<?> type, Throwable cause) {
-        return new JqMapperException("Failed to write field '" + fieldName + "' on " + type.getName(), cause);
+        return new JqMapperException("Failed to write field '" + fieldName + "' on " + type.getName(), cause, true);
     }
 
     /**
@@ -149,13 +149,26 @@ public interface DirectReader<T> {
         while (cursor.nextElement()) {
             var pk = cursor.peekValue();
             if (pk == JqValues.JqCursor.ValueKind.NULL) {
-                if (!cursor.readNull()) throw DirectReadFallbackException.INSTANCE;
+                if (!cursor.readNull()) throw DirectReadFallbackException.partial(list);
                 list.add(null);
             } else {
-                list.add(readElementAt(elemReader, cursor, mapper));
+                try {
+                    @SuppressWarnings("unchecked")
+                    E element = (E) elemReader.readAt(cursor, mapper);
+                    list.add(element);
+                } catch (DirectReadFallbackException e) {
+                    throw DirectReadFallbackException.partial(list);
+                } catch (JqMapperException e) {
+                    if (e.isUserInvocationFailure()) {
+                        throw DirectReadFallbackException.partial(list, e);
+                    }
+                    throw DirectReadFallbackException.partial(list);
+                } catch (RuntimeException e) {
+                    throw DirectReadFallbackException.partial(list);
+                }
             }
         }
-        if (!cursor.endInput()) throw DirectReadFallbackException.INSTANCE;
+        if (!cursor.endInput()) throw DirectReadFallbackException.partial(list);
         return list;
     }
 
@@ -170,6 +183,16 @@ public interface DirectReader<T> {
         java.util.List<E> list = readList(json, elemReader, mapper);
         E[] arr = (E[]) java.lang.reflect.Array.newInstance(componentType, list.size());
         return list.toArray(arr);
+    }
+
+    /**
+     * Decode a top-level JSON array directly into a typed {@code E[]} array
+     * using a pre-allocated zero-length {@code template} array (preserving
+     * partial-prefix fallback semantics via {@link #readList}).
+     */
+    static <E> E[] readArray(byte[] json, E[] template,
+            DirectReader<E> elemReader, JqMapper mapper) {
+        return readList(json, elemReader, mapper).toArray(template);
     }
 
     /**

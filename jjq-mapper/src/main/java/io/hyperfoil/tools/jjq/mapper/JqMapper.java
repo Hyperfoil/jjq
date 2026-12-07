@@ -614,6 +614,9 @@ public final class JqMapper {
                     try {
                         return (T) reader.read(json, this);
                     } catch (DirectReadFallbackException e) {
+                        if (e.hasPartialState()) {
+                            return (T) completePartialArray(json, (Class) element, e, true);
+                        }
                         // Fall through to the generic route.
                     }
                 } else {
@@ -622,6 +625,9 @@ public final class JqMapper {
                         try {
                             return (T) DirectReader.readArray(json, (Class) element, (DirectReader) elemReader, this);
                         } catch (DirectReadFallbackException e) {
+                            if (e.hasPartialState()) {
+                                return (T) completePartialArray(json, (Class) element, e, true);
+                            }
                             // Fall through to the generic route.
                         }
                     }
@@ -643,6 +649,9 @@ public final class JqMapper {
                     try {
                         return (T) reader.read(json, this);
                     } catch (DirectReadFallbackException e) {
+                        if (e.hasPartialState()) {
+                            return (T) completePartialList(json, (Class) element, e, true);
+                        }
                         // Fall through to the generic route.
                     }
                 } else {
@@ -651,6 +660,9 @@ public final class JqMapper {
                         try {
                             return (T) DirectReader.readList(json, (DirectReader) elemReader, this);
                         } catch (DirectReadFallbackException e) {
+                            if (e.hasPartialState()) {
+                                return (T) completePartialList(json, (Class) element, e, true);
+                            }
                             // Fall through to the generic route.
                         }
                     }
@@ -661,6 +673,56 @@ public final class JqMapper {
         JqValue value = JqValues.parseStrict(json);
         if (value instanceof JqNull) return null;
         return fromJqValue(value, type);
+    }
+
+    /**
+     * Finish a list direct read that fell back after constructing one or more
+     * elements (or after a user constructor/setter threw): parse the full
+     * document first (preserving syntax-before-binding precedence), then bind
+     * only the remaining tail so earlier elements are never constructed twice
+     * (issue #261).
+     */
+    @SuppressWarnings("unchecked")
+    private <E> List<E> completePartialList(byte[] json, Class<E> elementType,
+                                            DirectReadFallbackException fallback,
+                                            boolean strict) {
+        JqValue value = strict ? JqValues.parseStrict(json) : JqValues.parse(json);
+        if (value instanceof JqNull) return null;
+        if (!(value instanceof io.hyperfoil.tools.jjq.value.JqArray arr)) {
+            throw TypeConverter.mismatch(JqValue.Type.ARRAY,
+                    "array for List<" + elementType.getSimpleName() + ">", value);
+        }
+        List<E> prefix = (List<E>) fallback.partialElements();
+        int start = prefix != null ? prefix.size() : 0;
+        JqMapperException failure = fallback.partialElementFailure();
+        if (failure != null) {
+            throw failure.prependPath(start);
+        }
+        List<E> list = prefix != null ? prefix : new java.util.ArrayList<>(arr.size());
+        TypeConverter.Kind innerKind = TypeConverter.resolveKind(elementType, elementType);
+        IdentityScope scope = IdentityScope.enterOwned();
+        try {
+            for (int i = start; i < arr.size(); i++) {
+                try {
+                    list.add((E) TypeConverter.convert(arr.get(i), innerKind, elementType, elementType, this));
+                } catch (JqMapperException e) {
+                    throw e.prependPath(i);
+                }
+            }
+        } finally {
+            if (scope != null) scope.close();
+        }
+        return list;
+    }
+
+    @SuppressWarnings("unchecked")
+    private <E> E[] completePartialArray(byte[] json, Class<E> elementType,
+                                         DirectReadFallbackException fallback,
+                                         boolean strict) {
+        List<E> list = completePartialList(json, elementType, fallback, strict);
+        if (list == null) return null;
+        E[] array = (E[]) java.lang.reflect.Array.newInstance(elementType, list.size());
+        return list.toArray(array);
     }
 
     /**
@@ -1057,7 +1119,12 @@ public final class JqMapper {
                         if (reader != null) {
                             try {
                                 return (T) reader.read(json, this);
-                            } catch (DirectReadFallbackException | IllegalArgumentException e) {
+                            } catch (DirectReadFallbackException e) {
+                                if (e.hasPartialState()) {
+                                    return (T) completePartialArray(json, (Class) element, e, false);
+                                }
+                                // Fall through to lenient parse + bind.
+                            } catch (IllegalArgumentException e) {
                                 // Fall through to lenient parse + bind.
                             }
                         } else {
@@ -1065,7 +1132,12 @@ public final class JqMapper {
                             if (elemReader != null) {
                                 try {
                                     return (T) DirectReader.readArray(json, (Class) element, (DirectReader) elemReader, this);
-                                } catch (DirectReadFallbackException | IllegalArgumentException e) {
+                                } catch (DirectReadFallbackException e) {
+                                    if (e.hasPartialState()) {
+                                        return (T) completePartialArray(json, (Class) element, e, false);
+                                    }
+                                    // Fall through to lenient parse + bind.
+                                } catch (IllegalArgumentException e) {
                                     // Fall through to lenient parse + bind.
                                 }
                             }
@@ -1089,7 +1161,12 @@ public final class JqMapper {
                 if (reader != null) {
                     try {
                         return (T) reader.read(json, this);
-                    } catch (DirectReadFallbackException | IllegalArgumentException e) {
+                    } catch (DirectReadFallbackException e) {
+                        if (e.hasPartialState()) {
+                            return (T) completePartialList(json, (Class) element, e, false);
+                        }
+                        // Fall through to lenient parse + bind.
+                    } catch (IllegalArgumentException e) {
                         // Fall through to lenient parse + bind.
                     }
                 } else {
@@ -1097,7 +1174,12 @@ public final class JqMapper {
                     if (elemReader != null) {
                         try {
                             return (T) DirectReader.readList(json, (DirectReader) elemReader, this);
-                        } catch (DirectReadFallbackException | IllegalArgumentException e) {
+                        } catch (DirectReadFallbackException e) {
+                            if (e.hasPartialState()) {
+                                return (T) completePartialList(json, (Class) element, e, false);
+                            }
+                            // Fall through to lenient parse + bind.
+                        } catch (IllegalArgumentException e) {
                             // Fall through to lenient parse + bind.
                         }
                     }

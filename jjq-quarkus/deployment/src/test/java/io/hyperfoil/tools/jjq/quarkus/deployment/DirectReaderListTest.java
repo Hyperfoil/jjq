@@ -38,6 +38,7 @@ class DirectReaderListTest {
     private static final class Holder {
         static List<FlatOrder> flat;
         static List<Required> required;
+        static List<Counted> counted;
     }
 
     private static Type listType(Class<?> element) throws Exception {
@@ -203,5 +204,30 @@ class DirectReaderListTest {
         assertTrue(cursor.beginDocument());
         Object value = element.readAt(cursor, oracle);
         assertEquals(new FlatOrder("ann", 3, 100, true, 7), value);
+    }
+
+    static int countedCalls;
+
+    @JqMapped
+    record Counted(int x) {
+        Counted { countedCalls++; }
+    }
+
+    @Test
+    void listFallbackDoesNotReconstructEarlierElements() throws Throwable {
+        // Issue #261: Quarkus build-time _ListDirectReader preserves earlier
+        // elements when a later element falls back (e.g. escaped field key).
+        DirectReader<?> listReader = listReader(Counted.class);
+        JqMapper mapper = JqMapper.builder()
+                .registerDirectListReader(Counted.class, listReader)
+                .build();
+        byte[] json = "[{\"x\":1},{\"\\u0078\":2}]".getBytes(StandardCharsets.UTF_8);
+
+        countedCalls = 0;
+        List<Counted> result = mapper.fromJsonStrict(json, listType(Counted.class));
+        assertEquals(2, countedCalls);
+        assertEquals(2, result.size());
+        assertEquals(1, result.get(0).x());
+        assertEquals(2, result.get(1).x());
     }
 }

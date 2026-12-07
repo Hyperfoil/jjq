@@ -1497,16 +1497,8 @@ public class JjqProcessor {
     public static void generateDirectListReader(ClassOutput output, Class<?> elementType,
             String elementReaderBinary) {
         ClassDesc elementReaderDesc = ClassDesc.of(elementReaderBinary);
-        MethodDesc mStrict = MethodDesc.of(JqValues.class, "strictCursor",
-                JqValues.JqCursor.class, byte[].class);
-        MethodDesc mBeginDoc = MethodDesc.of(JqValues.JqCursor.class, "beginDocument", boolean.class);
-        MethodDesc mBeginArray = MethodDesc.of(JqValues.JqCursor.class, "beginArray", boolean.class);
-        MethodDesc mNextElement = MethodDesc.of(JqValues.JqCursor.class, "nextElement", boolean.class);
-        MethodDesc mEnd = MethodDesc.of(JqValues.JqCursor.class, "endInput", boolean.class);
-        MethodDesc mReadElement = MethodDesc.of(DirectReader.class, "readElementAt",
-                Object.class, DirectReader.class, JqValues.JqCursor.class, JqMapper.class);
-        MethodDesc mAdd = MethodDesc.of(java.util.ArrayList.class, "add",
-                boolean.class, Object.class);
+        MethodDesc mReadList = MethodDesc.of(DirectReader.class, "readList",
+                java.util.List.class, byte[].class, DirectReader.class, JqMapper.class);
 
         Gizmo gizmo = Gizmo.create(output).withDebugInfo(false).withParameters(false);
         gizmo.class_(directListReaderClassNameFor(elementType.getName()), cc -> {
@@ -1528,21 +1520,8 @@ public class JjqProcessor {
                 mc.returning(Object.class);
                 var json = mc.parameter("json", byte[].class);
                 var mapper = mc.parameter("mapper", JqMapper.class);
-                mc.body(bc -> {
-                    LocalVar cursor = bc.localVar("cursor",
-                            bc.invokeStatic(mStrict, List.of(json)));
-                    ifNotFallback(bc, bc.invokeVirtual(mBeginDoc, cursor));
-                    ifNotFallback(bc, bc.invokeVirtual(mBeginArray, cursor));
-                    LocalVar list = bc.localVar("list",
-                            bc.new_(ConstructorDesc.of(java.util.ArrayList.class)));
-                    bc.while_(cond -> cond.yield(cond.invokeVirtual(mNextElement, cursor)),
-                            body -> {
-                                body.invokeVirtual(mAdd, list, body.invokeStatic(mReadElement,
-                                        List.of(mc.this_().field(elementDesc), cursor, mapper)));
-                            });
-                    ifNotFallback(bc, bc.invokeVirtual(mEnd, cursor));
-                    bc.return_(list);
-                });
+                mc.body(bc -> bc.return_(bc.invokeStatic(mReadList,
+                        List.of(json, mc.this_().field(elementDesc), mapper))));
             });
         });
     }
@@ -1574,18 +1553,8 @@ public class JjqProcessor {
         ClassDesc elementReaderDesc = ClassDesc.of(elementReaderBinary);
         ClassDesc arrayDesc = ClassDesc.ofDescriptor(
                 "[L" + elementType.getName().replace('.', '/') + ";");
-        MethodDesc mStrict = MethodDesc.of(JqValues.class, "strictCursor",
-                JqValues.JqCursor.class, byte[].class);
-        MethodDesc mBeginDoc = MethodDesc.of(JqValues.JqCursor.class, "beginDocument", boolean.class);
-        MethodDesc mBeginArray = MethodDesc.of(JqValues.JqCursor.class, "beginArray", boolean.class);
-        MethodDesc mNextElement = MethodDesc.of(JqValues.JqCursor.class, "nextElement", boolean.class);
-        MethodDesc mEnd = MethodDesc.of(JqValues.JqCursor.class, "endInput", boolean.class);
-        MethodDesc mReadElement = MethodDesc.of(DirectReader.class, "readElementAt",
-                Object.class, DirectReader.class, JqValues.JqCursor.class, JqMapper.class);
-        MethodDesc mAdd = MethodDesc.of(java.util.ArrayList.class, "add",
-                boolean.class, Object.class);
-        MethodDesc mToArray = MethodDesc.of(java.util.ArrayList.class, "toArray",
-                Object[].class, Object[].class);
+        MethodDesc mReadArray = MethodDesc.of(DirectReader.class, "readArray",
+                Object[].class, byte[].class, Object[].class, DirectReader.class, JqMapper.class);
         MethodDesc mNewInstance = MethodDesc.of(java.lang.reflect.Array.class, "newInstance",
                 Object.class, Class.class, int.class);
 
@@ -1613,22 +1582,9 @@ public class JjqProcessor {
                 mc.returning(Object.class);
                 var json = mc.parameter("json", byte[].class);
                 var mapper = mc.parameter("mapper", JqMapper.class);
-                mc.body(bc -> {
-                    LocalVar cursor = bc.localVar("cursor",
-                            bc.invokeStatic(mStrict, List.of(json)));
-                    ifNotFallback(bc, bc.invokeVirtual(mBeginDoc, cursor));
-                    ifNotFallback(bc, bc.invokeVirtual(mBeginArray, cursor));
-                    LocalVar list = bc.localVar("list",
-                            bc.new_(ConstructorDesc.of(java.util.ArrayList.class)));
-                    bc.while_(cond -> cond.yield(cond.invokeVirtual(mNextElement, cursor)),
-                            body -> {
-                                body.invokeVirtual(mAdd, list, body.invokeStatic(mReadElement,
-                                        List.of(mc.this_().field(elementDesc), cursor, mapper)));
-                            });
-                    ifNotFallback(bc, bc.invokeVirtual(mEnd, cursor));
-                    bc.return_(bc.invokeVirtual(mToArray, list,
-                            bc.get(mc.this_().field(templateDesc))));
-                });
+                mc.body(bc -> bc.return_(bc.invokeStatic(mReadArray,
+                        List.of(json, mc.this_().field(templateDesc),
+                                mc.this_().field(elementDesc), mapper))));
             });
         });
     }
