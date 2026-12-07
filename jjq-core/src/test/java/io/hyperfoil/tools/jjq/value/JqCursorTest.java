@@ -1063,4 +1063,68 @@ class JqCursorTest {
             }
         }
     }
+
+    @Test
+    void unclosedNestedContainersAndMissingSeparatorsPoisonCursor() {
+        byte[][] knownValues = wires("values");
+        int[] hashesValues = { JqValues.hashFieldName(knownValues[0], 0, knownValues[0].length) };
+
+        // Issue #256: unclosed nested array {"values":[1} must NOT return false from nextElement()
+        JqValues.JqCursor c1 = JqValues.strictCursor(bytes("{\"values\":[1}"));
+        assertTrue(c1.beginDocument() && c1.beginObject() && c1.nextField());
+        assertEquals(0, c1.fieldIndexHashed(knownValues, hashesValues));
+        assertTrue(c1.expectColon() && c1.beginArray() && c1.nextElement());
+        assertTrue(c1.readInt() && c1.intValue() == 1);
+        assertTrue(c1.nextElement(), "unclosed nested array must not falsely report array end");
+        assertEquals(JqValues.JqCursor.ValueKind.OTHER, c1.peekValue());
+        assertFalse(c1.readInt());
+        assertFalse(c1.endInput());
+
+        // Missing comma in array [1 2]: must poison cursor so 2 is never decoded
+        JqValues.JqCursor c2 = JqValues.strictCursor(bytes("[1 2]"));
+        assertTrue(c2.beginDocument() && c2.beginArray() && c2.nextElement());
+        assertTrue(c2.readInt() && c2.intValue() == 1);
+        assertTrue(c2.nextElement());
+        assertEquals(JqValues.JqCursor.ValueKind.OTHER, c2.peekValue());
+        assertFalse(c2.readInt());
+        assertFalse(c2.endInput());
+
+        // Missing comma inside nested object {"inner":{"x":1 "y":2}}:
+        // nextField() must poison and return true so inner object never exits prematurely
+        byte[][] knownInner = wires("inner");
+        int[] hashesInner = { JqValues.hashFieldName(knownInner[0], 0, knownInner[0].length) };
+        byte[][] knownXY = wires("x", "y");
+        int[] hashesXY = {
+                JqValues.hashFieldName(knownXY[0], 0, knownXY[0].length),
+                JqValues.hashFieldName(knownXY[1], 0, knownXY[1].length)
+        };
+        JqValues.JqCursor c3 = JqValues.strictCursor(bytes("{\"inner\":{\"x\":1 \"y\":2}}"));
+        assertTrue(c3.beginDocument() && c3.beginObject() && c3.nextField());
+        assertEquals(0, c3.fieldIndexHashed(knownInner, hashesInner));
+        assertTrue(c3.expectColon() && c3.beginObject() && c3.nextField());
+        assertEquals(0, c3.fieldIndexHashed(knownXY, hashesXY));
+        assertTrue(c3.expectColon() && c3.readInt() && c3.intValue() == 1);
+        assertTrue(c3.nextField(), "missing comma in nested object must not falsely report object end");
+        assertEquals(-1, c3.fieldIndexHashed(knownXY, hashesXY));
+        assertNull(c3.readObjectKey());
+        assertFalse(c3.endInput());
+
+        // Valid empty and non-empty nested arrays/objects continue to close cleanly
+        JqValues.JqCursor ok = JqValues.strictCursor(bytes("[{\"values\":[]},{\"values\":[1,2]}]"));
+        assertTrue(ok.beginDocument() && ok.beginArray());
+        assertTrue(ok.nextElement() && ok.beginObject() && ok.nextField());
+        assertEquals(0, ok.fieldIndexHashed(knownValues, hashesValues));
+        assertTrue(ok.expectColon() && ok.beginArray());
+        assertFalse(ok.nextElement()); // closes []
+        assertFalse(ok.nextField());   // closes first object
+        assertTrue(ok.nextElement() && ok.beginObject() && ok.nextField());
+        assertEquals(0, ok.fieldIndexHashed(knownValues, hashesValues));
+        assertTrue(ok.expectColon() && ok.beginArray());
+        assertTrue(ok.nextElement() && ok.readInt() && ok.intValue() == 1);
+        assertTrue(ok.nextElement() && ok.readInt() && ok.intValue() == 2);
+        assertFalse(ok.nextElement()); // closes [1,2]
+        assertFalse(ok.nextField());   // closes second object
+        assertFalse(ok.nextElement()); // closes outer array
+        assertTrue(ok.endInput());
+    }
 }

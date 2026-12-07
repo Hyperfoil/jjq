@@ -1814,6 +1814,8 @@ public final class JqValues {
         private boolean commaRequired;
         /** True once an array element was decoded and a separator must follow. */
         private boolean arrayCommaRequired;
+        /** True once a missing delimiter poisoned the cursor for fallback. */
+        private boolean malformed;
         private int objectDepth;
         private long longHolder;
         private int intHolder;
@@ -1891,13 +1893,12 @@ public final class JqValues {
 
         /**
          * Advance to the next array element: consumes separators and the
-         * closing bracket, mirroring {@link #nextField}'s discipline. A
-         * missing separator with content remaining reports the end so
-         * {@link #endInput} falls back on that content (the existing path
-         * reports the separator error); end of input reports an element so
-         * the caller's value decode fails and falls back (a truncated
-         * array must never look complete — {@code endInput} alone cannot
-         * distinguish a consumed {@code ]} from EOF).
+         * closing bracket, mirroring {@link #nextField}'s discipline. Only a
+         * consumed {@code ]} returns {@code false}. A missing separator or
+         * unclosed array poisons the cursor ({@code pos = end}, {@code malformed = true})
+         * and returns {@code true} so the caller's immediate value decode
+         * fails and falls back (never falsely closing a nested array and never
+         * decoding a following token when a comma is missing).
          *
          * @return false when the closing bracket was consumed, true when an
          *         element may follow (the caller's decode confirms or
@@ -1924,10 +1925,14 @@ public final class JqValues {
                     r.skipWs();
                     return true;
                 }
-                // Missing separator: with content remaining, report the
-                // end so endInput falls back on it; at EOF report an
-                // element so the value decode fails instead.
-                return r.pos >= r.end;
+                // Missing ',' or ']': poison cursor so the caller's immediate
+                // element decode sees EOF and falls back right here — never
+                // return false (which would falsely close a nested array such
+                // as {"values":[1}) and never leave a value token readable
+                // (which would accept [1 2]).
+                r.pos = r.end;
+                malformed = true;
+                return true;
             }
             arrayCommaRequired = true;
             return true;
@@ -1952,11 +1957,12 @@ public final class JqValues {
 
         /**
          * Advance to the next field: consumes separators and the closing
-         * brace. A missing comma reports the end so {@link #endInput} falls
-         * back (the existing path then reports the separator error — the
-         * position is on the quote, never at EOF, so a real end is
-         * unmistakable); anything else reports a field so
-         * {@link #fieldIndex} confirms or falls back.
+         * brace. Only a consumed {@code }} returns {@code false}. A missing
+         * separator or unclosed object poisons the cursor ({@code pos = end},
+         * {@code malformed = true}) and returns {@code true} so the caller's
+         * immediate {@link #fieldIndex}/{@link #readObjectKey} call sees EOF
+         * and falls back before exiting the object (preventing premature
+         * constructor or required-field checks on malformed nested objects).
          *
          * @return false when the closing brace was consumed, true when a key
          *         may follow (call {@link #fieldIndex} to confirm)
@@ -1991,11 +1997,12 @@ public final class JqValues {
                     r.skipWs();
                     return true;
                 }
-                // A quote here is a missing comma (never a real end: the
-                // brace above would have matched). Anything else — EOF,
-                // garbage, brackets — goes to fieldIndex for fallback.
-                return r.pos < r.end && (r.data[r.pos] & 0xFF) == '"'
-                        ? false : true;
+                // Missing ',' or '}': poison cursor so the caller's immediate
+                // field-key read sees EOF and falls back right here rather than
+                // exiting a nested object without consuming '}'.
+                r.pos = r.end;
+                malformed = true;
+                return true;
             }
             return true;
         }
@@ -3005,6 +3012,7 @@ public final class JqValues {
          *         existing path then reports the trailing-content error)
          */
         public boolean endInput() {
+            if (malformed) return false;
             JsonByteReader r = this.r;
             r.skipWs();
             return r.pos >= r.end;

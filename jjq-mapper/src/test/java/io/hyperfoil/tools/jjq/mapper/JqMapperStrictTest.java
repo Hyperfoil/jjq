@@ -169,4 +169,101 @@ class JqMapperStrictTest {
         assertEquals(new Flat("a", 1), mapper.fromJson(bytes("{\"name\":\"a\",\"age\":1} trailing"), Flat.class));
         assertEquals(3, calls.get());
     }
+
+    // ---- Unclosed nested containers & missing separators (issue #256) ----
+
+    record Shell(int[] values) {}
+    record LongShell(long[] values) {}
+    record DoubleShell(double[] values) {}
+    record FloatShell(float[] values) {}
+    record BooleanShell(boolean[] values) {}
+    record ShortShell(short[] values) {}
+    record ByteShell(byte[] values) {}
+    record CharShell(char[] values) {}
+    record ListShell(java.util.List<Integer> values) {}
+    record SetShell(java.util.Set<String> values) {}
+    record StringArrayShell(String[] values) {}
+    record NestedListShell(java.util.List<java.util.List<Integer>> values) {}
+    record MapShell(java.util.Map<String, Integer> values) {}
+
+    static final java.util.concurrent.atomic.AtomicInteger GUARDED_CTOR_CALLS =
+            new java.util.concurrent.atomic.AtomicInteger();
+
+    record GuardedInner(int[] values, @JqRequired int req) {
+        GuardedInner {
+            GUARDED_CTOR_CALLS.incrementAndGet();
+        }
+    }
+    record GuardedOuter(GuardedInner inner) {}
+
+    record MissingCommaInner(int x, int y) {
+        MissingCommaInner {
+            GUARDED_CTOR_CALLS.incrementAndGet();
+        }
+    }
+    record MissingCommaOuter(MissingCommaInner inner) {}
+
+    private static void assertStrictSyntaxParity(JqMapper mapper, Class<?> type, String json) {
+        byte[] raw = bytes(json);
+        IllegalArgumentException oracle = assertThrows(IllegalArgumentException.class,
+                () -> JqValues.parseStrict(raw), "parseStrict oracle must reject: " + json);
+        IllegalArgumentException actual = assertThrows(IllegalArgumentException.class,
+                () -> mapper.fromJsonStrict(raw, type),
+                "fromJsonStrict(" + type.getSimpleName() + ") must reject: " + json);
+        assertEquals(oracle.getMessage(), actual.getMessage(),
+                "error message parity for " + type.getSimpleName() + " on " + json);
+    }
+
+    @Test
+    void fromJsonStrictRejectsUnclosedNestedArraysAndObjects() {
+        JqMapper mapper = JqMapper.create();
+
+        // Exact issue #256 reproducer
+        assertStrictSyntaxParity(mapper, Shell.class, "{\"values\":[1}");
+        assertStrictSyntaxParity(mapper, Shell.class, "{\"values\":[1,2}");
+        assertStrictSyntaxParity(mapper, Shell.class, "{\"values\":[null}");
+        assertStrictSyntaxParity(mapper, Shell.class, "{\"values\":[1 2]}");
+        assertStrictSyntaxParity(mapper, Shell.class, "{\"values\":[1,]}");
+        assertStrictSyntaxParity(mapper, Shell.class, "{\"values\":[}");
+
+        // All other primitive array types
+        assertStrictSyntaxParity(mapper, LongShell.class, "{\"values\":[1}");
+        assertStrictSyntaxParity(mapper, DoubleShell.class, "{\"values\":[1.5}");
+        assertStrictSyntaxParity(mapper, FloatShell.class, "{\"values\":[1.5}");
+        assertStrictSyntaxParity(mapper, BooleanShell.class, "{\"values\":[true}");
+        assertStrictSyntaxParity(mapper, ShortShell.class, "{\"values\":[1}");
+        assertStrictSyntaxParity(mapper, ByteShell.class, "{\"values\":[1}");
+        assertStrictSyntaxParity(mapper, CharShell.class, "{\"values\":[\"a\"}");
+
+        // Collections, object arrays, nested arrays, maps
+        assertStrictSyntaxParity(mapper, ListShell.class, "{\"values\":[1}");
+        assertStrictSyntaxParity(mapper, ListShell.class, "{\"values\":[1 2]}");
+        assertStrictSyntaxParity(mapper, SetShell.class, "{\"values\":[\"a\"}");
+        assertStrictSyntaxParity(mapper, StringArrayShell.class, "{\"values\":[\"a\"}");
+        assertStrictSyntaxParity(mapper, NestedListShell.class, "{\"values\":[[1]}");
+        assertStrictSyntaxParity(mapper, NestedListShell.class, "{\"values\":[[]}");
+        assertStrictSyntaxParity(mapper, NestedListShell.class, "{\"values\":[[1}");
+        assertStrictSyntaxParity(mapper, NestedListShell.class, "{\"values\":[[1] [2]]}");
+        assertStrictSyntaxParity(mapper, MapShell.class, "{\"values\":{\"a\":1 \"b\":2}}");
+        assertStrictSyntaxParity(mapper, MapShell.class, "{\"values\":{\"a\":1]}");
+
+        // Top-level array / List containing an object with an unclosed nested array
+        byte[] topArray = bytes("[{\"values\":[1}]");
+        IllegalArgumentException oracleArr = assertThrows(IllegalArgumentException.class,
+                () -> JqValues.parseStrict(topArray));
+        IllegalArgumentException actualArr = assertThrows(IllegalArgumentException.class,
+                () -> mapper.fromJsonStrict(topArray, Shell[].class));
+        assertEquals(oracleArr.getMessage(), actualArr.getMessage());
+        IllegalArgumentException actualList = assertThrows(IllegalArgumentException.class,
+                () -> mapper.fromJsonStrict(topArray, new TypeToken<java.util.List<Shell>>() {}.getType()));
+        assertEquals(oracleArr.getMessage(), actualList.getMessage());
+
+        // Syntax errors inside nested records must throw IllegalArgumentException BEFORE
+        // running nested constructors or @JqRequired checks
+        GUARDED_CTOR_CALLS.set(0);
+        assertStrictSyntaxParity(mapper, GuardedOuter.class, "{\"inner\":{\"values\":[1}}");
+        assertStrictSyntaxParity(mapper, MissingCommaOuter.class, "{\"inner\":{\"x\":1 \"y\":2}}");
+        assertEquals(0, GUARDED_CTOR_CALLS.get(),
+                "nested constructors must not run on syntax-invalid documents");
+    }
 }

@@ -514,5 +514,27 @@ class DirectReaderProcessorTest {
         Object fallbackResult = mapper.fromJsonStrict(quotedBd, eventCls);
         Object fallbackTree = mapper.fromJqValue(JqValues.parseStrict(quotedBd), eventCls);
         assertEquals(fallbackTree.toString(), fallbackResult.toString());
+
+        // Issue #256: unclosed nested arrays & missing separators in @JqMapped generated DirectReader
+        String[] malformed = {
+                "{\"buckets\":[1}",
+                "{\"buckets\":[1,2}",
+                "{\"buckets\":[1 2]}",
+                "{\"optBuckets\":[9}",
+                "{\"labels\":{\"a\":\"1\" \"b\":\"2\"}}",
+                "{\"labels\":{\"a\":\"1\"]}"
+        };
+        for (String bad : malformed) {
+            byte[] badBytes = utf8(bad);
+            assertThrows(io.hyperfoil.tools.jjq.mapper.DirectReadFallbackException.class,
+                    () -> dr.read(badBytes, mapper),
+                    "generated DirectReader must fall back on: " + bad);
+            IllegalArgumentException oracle = assertThrows(IllegalArgumentException.class,
+                    () -> JqValues.parseStrict(badBytes));
+            IllegalArgumentException actual = assertThrows(IllegalArgumentException.class,
+                    () -> mapper.fromJsonStrict(badBytes, eventCls),
+                    "fromJsonStrict(@JqMapped) must reject: " + bad);
+            assertEquals(oracle.getMessage(), actual.getMessage(), "parity for: " + bad);
+        }
     }
 }

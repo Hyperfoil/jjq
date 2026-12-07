@@ -614,4 +614,25 @@ class ReflectionDirectDeserParityTest {
                 () -> cm.readDirect(nestedPersonJson(66).getBytes(), mapper));
         assertEquals("n", mapper.fromJson(nestedPersonJson(66), Person.class).name());
     }
+
+    record IntArrayBox(int[] values) {}
+
+    @Test
+    void unclosedNestedContainersAlwaysFallBackFromDirectRead() {
+        @SuppressWarnings("unchecked")
+        ClassMapping<IntArrayBox> boxCm = (ClassMapping<IntArrayBox>) mapper.getMapping(IntArrayBox.class);
+        assertTrue(boxCm.supportsDirectRead());
+        assertDirectTaken(IntArrayBox.class, "{\"values\":[1,2]}");
+        assertDirectTaken(IntArrayBox.class, "{\"values\":[]}");
+        assertThrows(DirectReadFallbackException.class,
+                () -> boxCm.readDirect("{\"values\":[1}".getBytes(), mapper));
+        assertThrows(DirectReadFallbackException.class,
+                () -> boxCm.readDirect("{\"values\":[1 2]}".getBytes(), mapper));
+
+        @SuppressWarnings("unchecked")
+        ClassMapping<Person> personCm = (ClassMapping<Person>) mapper.getMapping(Person.class);
+        assertThrows(DirectReadFallbackException.class,
+                () -> personCm.readDirect(
+                        "{\"name\":\"a\",\"address\":{\"city\":\"Oslo\" \"zip\":\"0150\"}}".getBytes(), mapper));
+    }
 }
