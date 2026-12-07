@@ -1838,9 +1838,6 @@ public final class JqValues {
         private int intHolder;
         private boolean boolHolder;
         private double doubleHolder;
-        /** Scan state shared by the integer readers (magnitude limit varies). */
-        private boolean negated;
-        private long negatedAcc;
 
         /**
          * Expected field position for the positional fast path in
@@ -2710,9 +2707,7 @@ public final class JqValues {
          * @return true with {@link #longValue} set, false to fall back
          */
         public boolean readLong() {
-            if (!scanInteger(922337203685477580L)) return false;
-            longHolder = negatedAcc;
-            return true;
+            return scanInteger(922337203685477580L);
         }
 
         /** Decoded value of the last successful {@link #readLong}. */
@@ -2726,8 +2721,7 @@ public final class JqValues {
          */
         public boolean readInt() {
             if (!scanInteger(214748364L)) return false;
-            longHolder = negatedAcc;
-            intHolder = (int) negatedAcc;
+            intHolder = (int) longHolder;
             return true;
         }
 
@@ -2923,15 +2917,15 @@ public final class JqValues {
                 neg = true;
                 if (++p >= e) return false;
             }
-            byte b = d[p];
+            int d0 = d[p] - '0';
             long acc;
-            if (b == '0') {
+            if (d0 == 0) {
                 acc = 0;
                 p++;
                 // A digit after a leading zero is not canonical strict
                 // input; the fallback path reports "Invalid number".
                 if (p < e && Integer.compareUnsigned(d[p] - '0', 9) <= 0) return false;
-            } else if (Integer.compareUnsigned(b - '0', 9) <= 0) {
+            } else if (Integer.compareUnsigned(d0, 9) <= 0) {
                 acc = 0;
                 // SWAR 8-digit fast path: both readInt (cap 214_748_364) and
                 // readLong (cap 922_337_203_685_477_580) safely hold 8 digits;
@@ -2966,11 +2960,10 @@ public final class JqValues {
                 return false;
             }
             r.pos = p;
-            this.negated = neg;
             // Long.MIN accumulates to 9223372036854775808, which wraps to
             // Long.MIN on store; negating wraps back to Long.MIN — the exact
             // right answer by double-wrap (JLS modular arithmetic, no UB).
-            negatedAcc = neg ? -acc : acc;
+            longHolder = neg ? -acc : acc;
             return true;
         }
 
@@ -5297,20 +5290,8 @@ public final class JqValues {
         if (p < e && d[p] == '-') {
             negative = true;
             p++;
-            if (p < e) {
-                byte next = d[p];
-                if (next == 'I') {
-                    r.pos = p;
-                    if (r.strict) throw strictError(r, "Infinity is not valid JSON");
-                    r.pos = p + 8;
-                    return JqNumber.of(Double.NEGATIVE_INFINITY);
-                }
-                if (next == 'N') {
-                    r.pos = p;
-                    if (r.strict) throw strictError(r, "NaN is not valid JSON");
-                    r.pos = p + 3;
-                    return JqNumber.of(Double.NaN);
-                }
+            if (p < e && (d[p] == 'I' || d[p] == 'N')) {
+                return parseNegativeSpecial(r, p);
             }
         }
 
@@ -5341,6 +5322,28 @@ public final class JqValues {
             return parseNumberFallback(d, start, p, false, negative);
         }
 
+        return parseDecimalOrExpBytes(r, start, p, intStart, intDigitCount, acc, negative, sep);
+    }
+
+    private static JqNumber parseNegativeSpecial(JsonByteReader r, int p) {
+        byte next = r.data[p];
+        r.pos = p;
+        if (next == 'I') {
+            if (r.strict) throw strictError(r, "Infinity is not valid JSON");
+            r.pos = p + 8;
+            return JqNumber.of(Double.NEGATIVE_INFINITY);
+        }
+        if (r.strict) throw strictError(r, "NaN is not valid JSON");
+        r.pos = p + 3;
+        return JqNumber.of(Double.NaN);
+    }
+
+    /** Decimal / exponent tail of {@link #parseNumberBytes}, kept out-of-line so plain integers inline. */
+    private static JqNumber parseDecimalOrExpBytes(JsonByteReader r, int start, int p,
+                                                   int intStart, int intDigitCount,
+                                                   long acc, boolean negative, byte sep) {
+        final byte[] d = r.data;
+        final int e = r.end;
         // Reaching here guarantees sep is '.', 'e', or 'E' (plain integers
         // already returned above), so the literal is always float-lexed.
         long fracPart = 0;
