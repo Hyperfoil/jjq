@@ -175,37 +175,140 @@ class JqValueFormatMapperTest {
                         org.hibernate.type.descriptor.java.LongJavaType.INSTANCE, null));
     }
 
+    @Test
+    void mappedMapAndArrayRoundTripWhenJqMapperProvided() throws Exception {
+        var withMapper = new JqValueFormatMapper(io.hyperfoil.tools.jjq.mapper.JqMapper.create());
+
+        // Parameterized Map<String, MappedPayload>
+        var mapField = new Object() {
+            @SuppressWarnings("unused")
+            java.util.Map<String, MappedPayload> items;
+        }.getClass().getDeclaredField("items");
+        var mapJavaType = new SimpleJavaType<java.util.Map<String, MappedPayload>>(
+                (Class) java.util.Map.class, mapField.getGenericType());
+        var map = new java.util.LinkedHashMap<String, MappedPayload>();
+        map.put("first", new MappedPayload("hero", 99));
+        String mapJson = withMapper.toString(map, mapJavaType, null);
+        assertEquals("{\"first\":{\"label\":\"hero\",\"score\":99}}", mapJson);
+        assertEquals(map, withMapper.fromString(mapJson, mapJavaType, null));
+
+        // MappedPayload[] column
+        var arrayJavaType = new SimpleJavaType<>((Class) MappedPayload[].class);
+        MappedPayload[] array = {new MappedPayload("hero", 99), null, new MappedPayload("sidekick", 42)};
+        String arrayJson = withMapper.toString(array, arrayJavaType, null);
+        assertEquals("[{\"label\":\"hero\",\"score\":99},null,{\"label\":\"sidekick\",\"score\":42}]", arrayJson);
+        assertArrayEquals(array, (Object[]) withMapper.fromString(arrayJson, arrayJavaType, null));
+    }
+
     /**
-     * Minimal JavaType implementation for testing.
-     * Only {@code getJavaTypeClass()} / {@code getJavaType()} are used by JqValueFormatMapper.
+     * Issue #273: the char serialization path must be byte-identical to the
+     * REST byte path for every element dispatch — mapped records, nulls,
+     * {@code JqValue} elements, nested containers, and unmapped scalars
+     * through the tree.
      */
-    private static class SimpleJavaType<T> implements org.hibernate.type.descriptor.java.JavaType<T> {
-        private final Class<T> clazz;
-        private final java.lang.reflect.Type genericType;
+    @Test
+    void toStringCharPathMatchesRestBytePath() throws Exception {
+        var mapper = io.hyperfoil.tools.jjq.mapper.JqMapper.create();
+        var withMapper = new JqValueFormatMapper(mapper);
+        var listField = new Object() {
+            @SuppressWarnings("unused")
+            java.util.List<MappedPayload> items;
+        }.getClass().getDeclaredField("items");
+        var listJavaType = new SimpleJavaType<>(
+                (Class) java.util.List.class, listField.getGenericType());
 
-        SimpleJavaType(Class<T> clazz) {
-            this(clazz, clazz);
+        java.util.List<Object> mixed = java.util.Arrays.asList(
+                new MappedPayload("hero", 99),
+                null,
+                io.hyperfoil.tools.jjq.value.JqValues.parse("{\"tree\":true}"),
+                io.hyperfoil.tools.jjq.value.JqValues.parse("[7,8]"),
+                java.util.List.of(new MappedPayload("nested", 1)),
+                new int[]{1, 2, 3},
+                new String[]{"raw", "array"},
+                "plain string through the tree");
+        @SuppressWarnings("unchecked")
+        String charPath = withMapper.toString((Object) mixed,
+                (org.hibernate.type.descriptor.java.JavaType) listJavaType, null);
+        assertEquals(serializeViaBytes(mapper, mixed, java.util.ArrayList.class), charPath);
+
+        // Mixed-value maps and arrays keep the same guarantee.
+        java.util.Map<String, Object> mixedMap = new java.util.LinkedHashMap<>();
+        mixedMap.put("mapped", new MappedPayload("hero", 99));
+        mixedMap.put("absent", null);
+        mixedMap.put("tree", io.hyperfoil.tools.jjq.value.JqValues.parse("{\"t\":1}"));
+        var mapField = new Object() {
+            @SuppressWarnings("unused")
+            java.util.Map<String, MappedPayload> items;
+        }.getClass().getDeclaredField("items");
+        var mapJavaType = new SimpleJavaType<>(
+                (Class) java.util.Map.class, mapField.getGenericType());
+        @SuppressWarnings("unchecked")
+        String mapCharPath = withMapper.toString((Object) mixedMap,
+                (org.hibernate.type.descriptor.java.JavaType) mapJavaType, null);
+        assertEquals(serializeViaBytes(mapper, mixedMap, mixedMap.getClass()), mapCharPath);
+
+        Object[] mixedArray = {new MappedPayload("hero", 99), null,
+                io.hyperfoil.tools.jjq.value.JqValues.parse("42")};
+        var arrayJavaType = new SimpleJavaType<>((Class) MappedPayload[].class);
+        @SuppressWarnings("unchecked")
+        String arrayCharPath = withMapper.toString((Object) mixedArray,
+                (org.hibernate.type.descriptor.java.JavaType) arrayJavaType, null);
+        assertEquals(serializeViaBytes(mapper, mixedArray, mixedArray.getClass()), arrayCharPath);
+    }
+
+    private static String serializeViaBytes(io.hyperfoil.tools.jjq.mapper.JqMapper mapper,
+            Object value, Class<?> type) {
+        io.hyperfoil.tools.jjq.value.BytOutput out = io.hyperfoil.tools.jjq.value.JqValues.acquireByteBuffer();
+        try {
+            JqMappedMessageBodyWriter.serializeBody(mapper, value, type, out);
+            return new String(out.rawBytes(), 0, out.size(), java.nio.charset.StandardCharsets.UTF_8);
+        } finally {
+            io.hyperfoil.tools.jjq.value.JqValues.discardByteBuffer(out);
         }
+    }
 
-        SimpleJavaType(Class<T> clazz, java.lang.reflect.Type genericType) {
-            this.clazz = clazz;
-            this.genericType = genericType;
+    /**
+     * Issue #273: repeated and alternating column types serve correct cached
+     * verdicts — a {@code List<@JqMapped>} column binds, a {@code List<String>}
+     * column declines (fail-fast), and alternation between them stays exact.
+     */
+    @Test
+    void alternatingColumnTypesKeepCorrectVerdicts() throws Exception {
+        var withMapper = new JqValueFormatMapper(io.hyperfoil.tools.jjq.mapper.JqMapper.create());
+        var listOfMapped = listOfJavaType();
+        var listOfString = new SimpleJavaType<>(
+                (Class) java.util.List.class, stringListType());
+        java.util.List<MappedPayload> mapped = java.util.List.of(new MappedPayload("a", 1));
+
+        for (int i = 0; i < 3; i++) {
+            assertEquals(mapped, withMapper.fromString("[{\"label\":\"a\",\"score\":1}]", listOfMapped, null));
+            @SuppressWarnings("unchecked")
+            String written = withMapper.toString((Object) mapped,
+                    (org.hibernate.type.descriptor.java.JavaType) listOfMapped, null);
+            assertEquals("[{\"label\":\"a\",\"score\":1}]", written);
+            // Unmapped element type keeps failing fast through the cache
+            assertThrows(org.hibernate.HibernateException.class,
+                    () -> withMapper.fromString("[]", listOfString, null));
+            assertThrows(org.hibernate.HibernateException.class,
+                    () -> withMapper.toString(java.util.List.of("x"),
+                            (org.hibernate.type.descriptor.java.JavaType) listOfString, null));
         }
+    }
 
-        @Override
-        public Class<T> getJavaTypeClass() {
-            return clazz;
-        }
+    /** Declared {@code List<MappedPayload>} Java type via an anonymous-class field. */
+    private static SimpleJavaType<java.util.List<MappedPayload>> listOfJavaType() throws Exception {
+        var field = new Object() {
+            @SuppressWarnings("unused")
+            java.util.List<MappedPayload> items;
+        }.getClass().getDeclaredField("items");
+        return new SimpleJavaType<>((Class) java.util.List.class, field.getGenericType());
+    }
 
-        @Override
-        public java.lang.reflect.Type getJavaType() {
-            return genericType;
-        }
-
-        // All other methods throw -- not needed for testing
-        @Override public org.hibernate.type.descriptor.jdbc.JdbcType getRecommendedJdbcType(org.hibernate.type.descriptor.jdbc.JdbcTypeIndicators indicators) { throw new UnsupportedOperationException(); }
-        @Override public T fromString(CharSequence string) { throw new UnsupportedOperationException(); }
-        @Override public <X> X unwrap(T value, Class<X> type, org.hibernate.type.descriptor.WrapperOptions options) { throw new UnsupportedOperationException(); }
-        @Override public <X> T wrap(X value, org.hibernate.type.descriptor.WrapperOptions options) { throw new UnsupportedOperationException(); }
+    /** Declared {@code List<String>} generic type via an anonymous-class field. */
+    private static java.lang.reflect.Type stringListType() throws Exception {
+        return new Object() {
+            @SuppressWarnings("unused")
+            java.util.List<String> items;
+        }.getClass().getDeclaredField("items").getGenericType();
     }
 }

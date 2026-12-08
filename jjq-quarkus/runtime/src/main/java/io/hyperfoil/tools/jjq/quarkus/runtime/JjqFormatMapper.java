@@ -4,8 +4,8 @@ import io.hyperfoil.tools.jjq.jakarta.JqValueFormatMapper;
 import io.hyperfoil.tools.jjq.mapper.JqMapper;
 import io.quarkus.hibernate.orm.JsonFormat;
 import io.quarkus.hibernate.orm.PersistenceUnitExtension;
-import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
+import jakarta.inject.Singleton;
 
 /**
  * Hibernate {@link org.hibernate.type.format.FormatMapper} for jjq, wired as the
@@ -16,14 +16,16 @@ import jakarta.inject.Inject;
  * {@code @JdbcTypeCode(SqlTypes.JSON)} columns bind {@code @JqMapped}
  * records/POJOs (and homogeneous collections/maps/arrays of them) directly
  * alongside {@code JqValue} and {@code String} columns.</p>
+ *
+ * <p>{@code @Singleton} (like every jjq provider in this extension) instead
+ * of {@code @ApplicationScoped}: a pseudo-scoped bean is injected and looked
+ * up directly, so every JSON-column read and write calls the mapper without
+ * ArC {@code ClientProxy} indirection (issue #273).</p>
  */
-@ApplicationScoped
+@Singleton
 @PersistenceUnitExtension
 @JsonFormat
 public class JjqFormatMapper extends JqValueFormatMapper {
-
-    /** No-arg constructor for CDI proxy generation. */
-    public JjqFormatMapper() {}
 
     /**
      * Creates a new JjqFormatMapper backed by the application's shared mapper.

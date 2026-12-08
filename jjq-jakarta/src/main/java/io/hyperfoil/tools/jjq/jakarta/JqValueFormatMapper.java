@@ -1,7 +1,8 @@
 package io.hyperfoil.tools.jjq.jakarta;
 
 import io.hyperfoil.tools.jjq.mapper.JqMapper;
-import io.hyperfoil.tools.jjq.value.BytOutput;
+import io.hyperfoil.tools.jjq.mapper.TypeConverter;
+import io.hyperfoil.tools.jjq.value.CharOutput;
 import io.hyperfoil.tools.jjq.value.JqValue;
 import io.hyperfoil.tools.jjq.value.JqValues;
 import org.hibernate.type.descriptor.WrapperOptions;
@@ -9,7 +10,6 @@ import org.hibernate.type.descriptor.java.JavaType;
 import org.hibernate.type.format.FormatMapper;
 
 import java.lang.reflect.Type;
-import java.nio.charset.StandardCharsets;
 
 /**
  * Hibernate {@link FormatMapper} that uses jjq's built-in parser and serializer
@@ -21,6 +21,13 @@ import java.nio.charset.StandardCharsets;
  * {@link JqMapper}, also binds {@code @JqMapped} records/POJOs and homogeneous
  * collections, maps, and arrays of {@code @JqMapped} types directly.</p>
  *
+ * <p>Collection-binding verdicts are cached per {@link JavaType} descriptor
+ * (issue #273): Hibernate passes the same descriptor instance on every column
+ * access, so the steady-state check is an identity hit instead of a
+ * {@code ParameterizedType} walk. Collection/map/array columns serialize
+ * straight to chars ({@link CharOutput}) — no UTF-8 byte encode plus
+ * {@code new String(...)} decode round trip.</p>
+ *
  * <p>This class has no framework-specific annotations. Register it with your framework:</p>
  * <ul>
  *   <li><b>Quarkus:</b> Provided automatically by {@code jjq-quarkus} ({@code JjqFormatMapper})</li>
@@ -31,6 +38,13 @@ import java.nio.charset.StandardCharsets;
 public class JqValueFormatMapper implements FormatMapper {
 
     private final JqMapper mapper;
+
+    /**
+     * Collection-binding verdicts keyed by {@link JavaType} identity (issue
+     * #273): shared across mapper instances — the verdict is a pure
+     * reflection of the descriptor's generic type structure.
+     */
+    private static final JavaTypeVerdictCache BINDS_THROUGH_MAPPER = new JavaTypeVerdictCache();
 
     /** Creates a new JqValueFormatMapper supporting {@link JqValue} and {@link String} columns. */
     public JqValueFormatMapper() {
@@ -73,9 +87,8 @@ public class JqValueFormatMapper implements FormatMapper {
             if (CollectionSupport.isDirectlyMappable(target)) {
                 return mapper.fromJson(charSequence.toString(), target);
             }
-            Type generic = javaType.getJavaType();
-            if (CollectionSupport.bindsThroughMapper(generic)) {
-                return (T) mapper.fromJson(charSequence.toString(), generic);
+            if (BINDS_THROUGH_MAPPER.bindsThroughMapper(javaType)) {
+                return (T) mapper.fromJson(charSequence.toString(), javaType.getJavaType());
             }
         }
         // Unmapped types fail fast instead of guessing a conversion.
@@ -103,18 +116,37 @@ public class JqValueFormatMapper implements FormatMapper {
             if (CollectionSupport.isDirectlyMappable(runtimeType)) {
                 return mapper.toJson(value);
             }
-            Type generic = javaType != null ? javaType.getJavaType() : runtimeType;
-            if (CollectionSupport.bindsThroughMapper(generic)) {
-                BytOutput out = JqValues.acquireByteBuffer();
-                try {
-                    JqMappedMessageBodyWriter.serializeBody(mapper, value, runtimeType, out);
-                    return new String(out.rawBytes(), 0, out.size(), StandardCharsets.UTF_8);
-                } finally {
-                    JqValues.discardByteBuffer(out);
-                }
+            if (javaType == null
+                    ? CollectionSupport.bindsThroughMapper(runtimeType)
+                    : BINDS_THROUGH_MAPPER.bindsThroughMapper(javaType)) {
+                return serializeMapped(value);
             }
         }
         throw new org.hibernate.HibernateException(
                 "JqValueFormatMapper cannot write " + value.getClass().getName() + " as JSON");
+    }
+
+    /**
+     * Serialize a collection/map/array column straight to chars (issue
+     * #273): the byte path would serialize to UTF-8 and immediately decode
+     * back with {@code new String(...)}, so the char twin of the REST
+     * dispatch removes the whole round trip.
+     */
+    private String serializeMapped(Object value) {
+        try (CharOutput out = CharOutput.acquire()) {
+            if (value instanceof java.util.Collection<?> collection) {
+                mapper.appendJsonArray(collection, out);
+            } else if (value instanceof java.util.Map<?, ?> map) {
+                mapper.appendJsonMap(map, out);
+            } else if (value instanceof Object[] array) {
+                mapper.appendJsonArray(array, out);
+            } else {
+                // Defensive parity with the REST dispatch: anything else
+                // serializes through the tree under one identity scope.
+                mapper.runInIdentityScope(() ->
+                        TypeConverter.toJqValue(value, mapper).appendTo(out));
+            }
+            return out.toString();
+        }
     }
 }
