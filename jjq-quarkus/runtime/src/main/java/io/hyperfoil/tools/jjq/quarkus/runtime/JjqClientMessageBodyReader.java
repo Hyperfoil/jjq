@@ -19,7 +19,6 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.lang.annotation.Annotation;
 import java.lang.reflect.Type;
-import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Quarkus REST Client {@link MessageBodyReader} for {@code @JqMapped}
@@ -43,18 +42,20 @@ public class JjqClientMessageBodyReader implements MessageBodyReader<Object> {
         }
     };
 
-    private final ClassValue<ConcurrentHashMap<Type, Integer>> genericMode = new ClassValue<>() {
+    /**
+     * Contention-free dispatch-mode cache for parameterized types (#271):
+     * flat identity table per raw class, zero-alloc and zero-volatile-write
+     * on the steady-state hit.
+     */
+    final RestTypeVerdictCache genericMode = new RestTypeVerdictCache() {
         @Override
-        protected ConcurrentHashMap<Type, Integer> computeValue(Class<?> type) {
-            return new ConcurrentHashMap<>(4);
+        protected int compute(Class<?> type, Type genericType) {
+            return JjqRestReplacement.dispatchMode(type, genericType, restReplacement);
         }
     };
 
     private final JqMapper mapper;
     private final boolean restReplacement;
-
-    private record LastMode(Class<?> type, Type genericType, int mode) {}
-    private volatile LastMode lastMode;
 
     /**
      * Creates the client reader bound to the application's shared mapper and config.
@@ -86,21 +87,7 @@ public class JjqClientMessageBodyReader implements MessageBodyReader<Object> {
         if (genericType == null || genericType == type) {
             return directMode.get(type);
         }
-        LastMode hit = lastMode;
-        if (hit != null && hit.type() == type && hit.genericType() == genericType) {
-            return hit.mode();
-        }
-        ConcurrentHashMap<Type, Integer> byGeneric = genericMode.get(type);
-        Integer cached = byGeneric.get(genericType);
-        int mode;
-        if (cached != null) {
-            mode = cached;
-        } else {
-            mode = JjqRestReplacement.dispatchMode(type, genericType, restReplacement);
-            byGeneric.putIfAbsent(genericType, mode);
-        }
-        lastMode = new LastMode(type, genericType, mode);
-        return mode;
+        return genericMode.get(type, genericType);
     }
 
     @Override

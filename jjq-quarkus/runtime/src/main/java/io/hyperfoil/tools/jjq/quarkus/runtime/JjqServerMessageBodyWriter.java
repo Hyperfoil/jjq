@@ -18,7 +18,6 @@ import java.io.IOException;
 import java.io.OutputStream;
 import java.lang.annotation.Annotation;
 import java.lang.reflect.Type;
-import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Quarkus REST {@link ServerMessageBodyWriter} for {@code @JqMapped}
@@ -58,20 +57,20 @@ public class JjqServerMessageBodyWriter implements ServerMessageBodyWriter<Objec
         }
     };
 
-    /** Zero-alloc-on-hit writeability cache for parameterized / array generic types. */
-    private final ClassValue<ConcurrentHashMap<Type, Boolean>> genericWriteable = new ClassValue<>() {
+    /**
+     * Contention-free verdict cache for parameterized types (#271): flat
+     * identity table per raw class, zero-alloc and zero-volatile-write on
+     * the steady-state hit.
+     */
+    final RestTypeVerdictCache genericWriteable = new RestTypeVerdictCache() {
         @Override
-        protected ConcurrentHashMap<Type, Boolean> computeValue(Class<?> type) {
-            return new ConcurrentHashMap<>(4);
+        protected int compute(Class<?> type, Type genericType) {
+            return JjqRestReplacement.handlesWriteType(type, genericType, restReplacement, false) ? 1 : 0;
         }
     };
 
     private final JqMapper mapper;
     private final boolean restReplacement;
-
-    /** 1-slot identity fast path avoiding ParameterizedTypeImpl.hashCode + CHM.get per request. */
-    private record LastWriteable(Class<?> type, Type genericType, boolean result) {}
-    private volatile LastWriteable lastWriteable;
 
     /**
      * Creates the writer bound to the application's shared mapper and config.
@@ -100,24 +99,13 @@ public class JjqServerMessageBodyWriter implements ServerMessageBodyWriter<Objec
     }
 
     private boolean cachedWriteable(Class<?> type, Type genericType) {
-        if (genericType == null || genericType == type) {
+        // rest-replacement verdicts depend only on the raw type
+        // (handlesWriteType short-circuits to !isExcluded(type)), so the
+        // parameterized cache never applies (#271).
+        if (restReplacement || genericType == null || genericType == type) {
             return directWriteable.get(type);
         }
-        LastWriteable hit = lastWriteable;
-        if (hit != null && hit.type() == type && hit.genericType() == genericType) {
-            return hit.result();
-        }
-        ConcurrentHashMap<Type, Boolean> byGeneric = genericWriteable.get(type);
-        Boolean cached = byGeneric.get(genericType);
-        boolean handles;
-        if (cached != null) {
-            handles = cached;
-        } else {
-            handles = JjqRestReplacement.handlesWriteType(type, genericType, restReplacement, false);
-            byGeneric.putIfAbsent(genericType, handles);
-        }
-        lastWriteable = new LastWriteable(type, genericType, handles);
-        return handles;
+        return genericWriteable.get(type, genericType) != 0;
     }
 
     @Override
