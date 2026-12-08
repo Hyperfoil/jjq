@@ -23,10 +23,15 @@ import org.hibernate.type.descriptor.java.JavaType;
  * keys/values pair is published as one immutable snapshot, so a reader sees
  * either the old or the new complete pair.</p>
  *
- * <p>Safe to share across mapper instances: the verdict is a pure
- * reflection of the descriptor's generic type structure, which is fixed
- * per descriptor — {@code getJavaType()} may return a fresh instance per
- * call but always describes the same type.</p>
+ * <p>Instance-scoped (one cache per {@code JqValueFormatMapper}, matching
+ * the #271 REST verdict caches on the {@code @Singleton} providers): the
+ * table holds strong identity references without eviction, so it must die
+ * with its mapper instead of surviving {@code SessionFactory} restarts —
+ * each new factory's fresh descriptors would otherwise fill the cap and
+ * pin the old ones. The verdict itself is a pure reflection of the
+ * descriptor's generic type structure, which is fixed per descriptor:
+ * {@code getJavaType()} may return a fresh instance per call but always
+ * describes the same type.</p>
  */
 final class JavaTypeVerdictCache {
 

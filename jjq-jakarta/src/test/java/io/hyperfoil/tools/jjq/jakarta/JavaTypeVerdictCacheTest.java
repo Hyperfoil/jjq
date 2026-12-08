@@ -122,12 +122,74 @@ class JavaTypeVerdictCacheTest {
         for (int i = 0; i < 80; i++) {
             beyond.add(f.listOfMapped());
         }
-        for (var descriptor : beyond) {
-            assertTrue(f.cache.bindsThroughMapper(descriptor));
+        // Interleave a declining descriptor: past the cap its verdict must
+        // recompute to false — an uncached miss can never pick up a stale
+        // true from the 1-slot memo or the frozen table.
+        for (int i = 0; i < beyond.size(); i++) {
+            assertTrue(f.cache.bindsThroughMapper(beyond.get(i)));
+            assertFalse(f.cache.bindsThroughMapper(f.listOfString()));
         }
         assertEquals(64, f.cache.entryCount());
         // Past the cap the verdict is still correct (recomputed per call).
         assertTrue(f.cache.bindsThroughMapper(f.listOfMapped()));
+        assertFalse(f.cache.bindsThroughMapper(f.listOfString()));
         assertEquals(64, f.cache.entryCount());
+    }
+
+    /**
+     * Mirrors the #271 REST verdict-cache concurrency pin: 8 threads race a
+     * mix of shared and distinct descriptors (both verdicts) for many
+     * rounds; copy-on-write publication keeps every lookup consistent and
+     * the table bounded.
+     */
+    private record Probe(SimpleJavaType<?> descriptor, boolean expected) {}
+
+    @Test
+    void concurrentPopulationStaysConsistent() throws Exception {
+        ColumnsFixture f = new ColumnsFixture();
+        int threads = 8;
+        int probesPerThread = 16;
+        // Shared across every thread: the steady-state single-column shape.
+        SimpleJavaType<List<Mapped>> sharedMapped = f.listOfMapped();
+        SimpleJavaType<List<String>> sharedDeclined = f.listOfString();
+        Probe[][] probes = new Probe[threads][probesPerThread];
+        for (int t = 0; t < threads; t++) {
+            for (int i = 0; i < probesPerThread; i++) {
+                // Even: shared instances; odd: fresh distinct identities.
+                probes[t][i] = (i % 2 == 0)
+                        ? ((i % 4 == 0) ? new Probe(sharedMapped, true) : new Probe(sharedDeclined, false))
+                        : ((i % 3 == 0) ? new Probe(f.listOfString(), false) : new Probe(f.listOfMapped(), true));
+            }
+        }
+        java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(threads);
+        try {
+            java.util.concurrent.CountDownLatch start = new java.util.concurrent.CountDownLatch(1);
+            List<java.util.concurrent.Future<Boolean>> futures = new ArrayList<>();
+            for (int t = 0; t < threads; t++) {
+                final Probe[] mine = probes[t];
+                futures.add(pool.submit(() -> {
+                    start.await();
+                    boolean ok = true;
+                    for (int round = 0; round < 50; round++) {
+                        for (Probe probe : mine) {
+                            ok &= f.cache.bindsThroughMapper(probe.descriptor()) == probe.expected();
+                        }
+                    }
+                    return ok;
+                }));
+            }
+            start.countDown();
+            for (var future : futures) {
+                assertTrue(future.get(30, java.util.concurrent.TimeUnit.SECONDS),
+                        "all concurrent verdicts exact");
+            }
+            // Shared pair plus each thread's distinct descriptors, capped.
+            assertTrue(f.cache.entryCount() <= 64, "table stays bounded: " + f.cache.entryCount());
+            // Verdicts still exact after the race.
+            assertTrue(f.cache.bindsThroughMapper(sharedMapped));
+            assertFalse(f.cache.bindsThroughMapper(sharedDeclined));
+        } finally {
+            pool.shutdownNow();
+        }
     }
 }

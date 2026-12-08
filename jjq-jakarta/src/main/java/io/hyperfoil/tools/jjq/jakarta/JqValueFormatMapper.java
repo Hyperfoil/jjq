@@ -9,8 +9,6 @@ import org.hibernate.type.descriptor.WrapperOptions;
 import org.hibernate.type.descriptor.java.JavaType;
 import org.hibernate.type.format.FormatMapper;
 
-import java.lang.reflect.Type;
-
 /**
  * Hibernate {@link FormatMapper} that uses jjq's built-in parser and serializer
  * for JSON column serialization/deserialization.
@@ -41,10 +39,16 @@ public class JqValueFormatMapper implements FormatMapper {
 
     /**
      * Collection-binding verdicts keyed by {@link JavaType} identity (issue
-     * #273): shared across mapper instances — the verdict is a pure
-     * reflection of the descriptor's generic type structure.
+     * #273). Instance-scoped like the #271 REST verdict caches on the
+     * {@code @Singleton} providers: the table holds strong identity
+     * references without eviction, so it must live and die with one mapper
+     * lifecycle — a static cache would keep pinning descriptors of closed
+     * factories and, once restarts (Quarkus dev-mode reloads, test suites,
+     * multiple persistence units) had shown 64 distinct instances, would
+     * sit permanently at its cap and silently disable caching for every
+     * later factory.
      */
-    private static final JavaTypeVerdictCache BINDS_THROUGH_MAPPER = new JavaTypeVerdictCache();
+    private final JavaTypeVerdictCache bindsThroughMapper = new JavaTypeVerdictCache();
 
     /** Creates a new JqValueFormatMapper supporting {@link JqValue} and {@link String} columns. */
     public JqValueFormatMapper() {
@@ -87,7 +91,7 @@ public class JqValueFormatMapper implements FormatMapper {
             if (CollectionSupport.isDirectlyMappable(target)) {
                 return mapper.fromJson(charSequence.toString(), target);
             }
-            if (BINDS_THROUGH_MAPPER.bindsThroughMapper(javaType)) {
+            if (bindsThroughMapper.bindsThroughMapper(javaType)) {
                 return (T) mapper.fromJson(charSequence.toString(), javaType.getJavaType());
             }
         }
@@ -118,7 +122,7 @@ public class JqValueFormatMapper implements FormatMapper {
             }
             if (javaType == null
                     ? CollectionSupport.bindsThroughMapper(runtimeType)
-                    : BINDS_THROUGH_MAPPER.bindsThroughMapper(javaType)) {
+                    : bindsThroughMapper.bindsThroughMapper(javaType)) {
                 return serializeMapped(value);
             }
         }
