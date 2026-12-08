@@ -50,7 +50,11 @@ public class JjqValueServerMessageBodyWriter implements ServerMessageBodyWriter<
             context.serverResponse().end();
             return;
         }
-        BytOutput out = JqValues.acquireByteBuffer();
+        // Pre-sized acquisition (#272): pooled + reserved when the estimate
+        // fits retention, exact-size unpooled when it exceeds the cap (a
+        // pooled buffer would grow past retention, be discarded on release,
+        // and re-pay the full doubling chain on every large response).
+        BytOutput out = JqValues.acquireByteBufferFor(value.estimatedSizeInBytes());
         try {
             value.appendToBytes(out);
         } catch (Throwable t) {

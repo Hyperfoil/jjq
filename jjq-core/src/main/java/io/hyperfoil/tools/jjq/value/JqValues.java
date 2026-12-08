@@ -690,6 +690,35 @@ public final class JqValues {
         return out;
     }
 
+    /**
+     * Acquire a byte buffer for serializing a value with a known size
+     * estimate (issue #272): pooled and pre-sized when the estimate fits
+     * the retention cap (one capacity reservation instead of the
+     * {@code 8K -> 16K -> ...} doubling chain), or an exact-size unpooled
+     * buffer when the estimate exceeds the cap — where a pooled buffer
+     * would grow past retention and be discarded on release, re-paying
+     * the full growth chain on every request.
+     *
+     * <p>Both variants release through {@link #discardByteBuffer(BytOutput)}:
+     * the unpooled variant fails the retention check and becomes garbage
+     * without ever entering the pool.</p>
+     *
+     * @param estimatedSize the value's {@link JqValue#estimatedSizeInBytes()}
+     *                      (values {@code <= 1} mean unknown and take the
+     *                      plain pooled path)
+     * @return a reset {@code BytOutput} with room for the estimate
+     */
+    public static BytOutput acquireByteBufferFor(int estimatedSize) {
+        if (estimatedSize > SERIALIZE_BUFFER_MAX_RETAINED) {
+            return BytOutput.forExactSize(withSerializeHeadroom(estimatedSize));
+        }
+        BytOutput out = acquireByteBuffer();
+        if (estimatedSize > SERIALIZE_BUFFER_INIT) {
+            out.ensureCapacity(withSerializeHeadroom(estimatedSize));
+        }
+        return out;
+    }
+
     // CharOutput overloads for generated direct-to-char writers.
 
     /**

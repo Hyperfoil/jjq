@@ -724,7 +724,8 @@ public final class BytOutput {
         return (pos == buf.length) ? buf : Arrays.copyOf(buf, pos);
     }
 
-    private void ensureCapacity(int needed) {
+    /** Ensure room for at least {@code needed} additional bytes at the current position. */
+    void ensureCapacity(int needed) {
         if (pos + needed > buf.length) {
             grow(needed);
         }
