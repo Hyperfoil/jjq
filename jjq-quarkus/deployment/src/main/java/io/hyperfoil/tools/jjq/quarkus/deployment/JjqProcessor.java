@@ -1277,20 +1277,25 @@ public class JjqProcessor {
                     BindingSchema.Field field = fields.get(i);
                     // The mapper parameter exists only when nested fields
                     // need it, so grouped readers without nested fields keep
-                    // their exact historical signature.
+                    // their exact historical arity. Every variant receives
+                    // the dispatch site's peeked shape (issue #274): the
+                    // colon check and shape classification are hoisted at
+                    // the call site, so no readF method re-emits them.
                     MethodTypeDesc signature = hasNested
                             ? MethodTypeDesc.of(returnDescOf(field.javaType()),
                                     ClassDesc.of(JqValues.JqCursor.class.getName()),
+                                    kindDesc,
                                     ClassDesc.of(JqMapper.class.getName()))
                             : MethodTypeDesc.of(returnDescOf(field.javaType()),
-                                    ClassDesc.of(JqValues.JqCursor.class.getName()));
+                                    ClassDesc.of(JqValues.JqCursor.class.getName()),
+                                    kindDesc);
                     MethodDesc md = cc.method("readF" + i, signature, mc -> {
                         var cur = mc.parameter("cursor", JqValues.JqCursor.class);
+                        var pk = mc.parameter("peek", JqValues.JqCursor.ValueKind.class);
                         var map = hasNested ? mc.parameter("mapper", JqMapper.class) : null;
                         mc.body(bc -> {
                             LocalVar cursor = bc.localVar("cursor", cur);
-                            ifNotFallback(bc, bc.invokeVirtual(mColon, cur));
-                            LocalVar peek = bc.localVar("pk", bc.invokeVirtual(mPeek, cur));
+                            LocalVar peek = bc.localVar("peek", pk);
                             LocalVar value = newValueLocal(bc, field);
                             bc.ifElse(bc.eq(peek, cNull),
                                     t -> ifNotFallback(t, t.invokeVirtual(mReadNull, cur)),
@@ -1358,21 +1363,30 @@ public class JjqProcessor {
                             e.if_(e.ne(e.and(seenBits, bit), Const.of(0L)),
                                     t -> t.throw_(t.getStaticField(FALLBACK_INSTANCE)));
                             e.set(seenBits, e.or(seenBits, bit));
+                            // Hoisted once per matched field, matching
+                            // DirectReaderCodeGenerator (issue #274): the
+                            // colon check and shape classification run
+                            // before the dispatch, so no switch arm
+                            // (non-grouped) or readF method (grouped)
+                            // re-emits them — read() and readAt() each
+                            // shrink by one colon+peek pair per field.
+                            ifNotFallback(e, e.invokeVirtual(mColon, cursor));
+                            LocalVar peek = e.localVar("pk", e.invokeVirtual(mPeek, cursor));
                             e.switch_(slot, sc -> {
                                 for (int i = 0; i < fields.size(); i++) {
                                     if (grouped) {
                                         int fi = i;
                                         sc.caseOf(i, b -> {
                                             b.set(values.get(fi), hasNested
-                                                    ? b.invokeVirtual(fieldReaders.get(fi), self, cursor, mapper)
-                                                    : b.invokeVirtual(fieldReaders.get(fi), self, cursor));
+                                                    ? b.invokeVirtual(fieldReaders.get(fi), self, cursor, peek, mapper)
+                                                    : b.invokeVirtual(fieldReaders.get(fi), self, cursor, peek));
                                         });
                                     } else {
-                                        emitFieldCase(sc, i, fields.get(i), cursor, values.get(i),
+                                        emitFieldCase(sc, i, fields.get(i), cursor, values.get(i), peek,
                                                 self, mapper, nestedReaderFields, arrayTemplateFields,
                                                 wireEnumHelpers,
-                                                cNull,
-                                                mColon, mPeek, cString, cNumber, cTrue, cFalse,
+                                                cNull, mPeek,
+                                                cString, cNumber, cTrue, cFalse,
                                                 mReadString, mReadLong, mLongValue, mReadInt,
                                                 mIntValue, mReadBool, mBoolValue, mReadNull);
                                     }
@@ -1825,21 +1839,20 @@ public class JjqProcessor {
     /** Emit one field case: colon, peek, null-or-typed read (the duplicate
      *  check lives in the shared seenBits mask above the switch). */
     private static void emitFieldCase(io.quarkus.gizmo2.creator.SwitchCreator sc, int index,
-            BindingSchema.Field field, LocalVar cursor, LocalVar value,
+            BindingSchema.Field field, LocalVar cursor, LocalVar value, LocalVar peek,
             Expr self, Expr mapper, Map<BindingSchema.Field, FieldDesc> nestedReaders,
             Map<BindingSchema.Field, FieldDesc> arrayTemplates,
             Map<Class<?>, MethodDesc> wireEnumHelpers,
-            Const cNull, MethodDesc mColon, MethodDesc mPeek,
+            Const cNull, MethodDesc mPeek,
             Const cString, Const cNumber, Const cTrue, Const cFalse,
             MethodDesc mReadString, MethodDesc mReadLong, MethodDesc mLongValue,
             MethodDesc mReadInt, MethodDesc mIntValue, MethodDesc mReadBool, MethodDesc mBoolValue,
             MethodDesc mReadNull) {
         sc.caseOf(index, b -> {
-            ifNotFallback(b, b.invokeVirtual(mColon, cursor));
-            // The shape is classified after the colon, when the cursor is on
-            // the value (a peek at the colon would always read OTHER).
-            LocalVar peek = b.localVar("pk_" + field.javaName(), b.invokeVirtual(mPeek, cursor));
-            // Explicit null counts as present and keeps the mapping default.
+            // The caller hoisted expectColon() + peekValue() before the
+            // dispatch, so the cursor is on the value with its peeked shape
+            // (issue #274). Explicit null counts as present and keeps the
+            // mapping default.
             b.ifElse(b.eq(peek, cNull),
                     t -> ifNotFallback(t, t.invokeVirtual(mReadNull, cursor)),
                     e -> emitTypedRead(e, field, cursor, value, peek,
