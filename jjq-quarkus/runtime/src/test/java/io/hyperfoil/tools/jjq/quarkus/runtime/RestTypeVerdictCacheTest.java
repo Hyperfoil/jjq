@@ -207,7 +207,9 @@ class RestTypeVerdictCacheTest {
     void cacheBoundStopsGrowthAndKeepsVerdicts() {
         // Beyond MAX_ENTRIES the table stops growing and verdicts recompute
         // per call — still correct, just uncached. Distinct (non-equal)
-        // types via dedicated anonymous ParameterizedTypes.
+        // types via dedicated anonymous ParameterizedTypes, alternating a
+        // DECLINING type past the cap so uncached misses cannot return a
+        // stale accepted verdict.
         JjqServerMessageBodyWriter writer = serverWriter();
         for (int i = 0; i < 80; i++) {
             final int id = i;
@@ -223,9 +225,35 @@ class RestTypeVerdictCacheTest {
             };
             assertTrue(writer.isWriteable(List.class, distinct,
                     (org.jboss.resteasy.reactive.server.spi.ResteasyReactiveResourceInfo) null, null));
+            // Declining companion past the cap: every uncached miss must
+            // recompute the correct false, never a stale true.
+            Type declining = new ParameterizedType() {
+                @Override public Type[] getActualTypeArguments() { return new Type[]{String.class}; }
+                @Override public Type getRawType() { return List.class; }
+                @Override public Type getOwnerType() { return null; }
+                @Override public boolean equals(Object o) {
+                    return o instanceof ParameterizedType other
+                            && other.getRawType() == List.class && hashCode() == other.hashCode();
+                }
+                @Override public int hashCode() { return 2_000_000 + id; }
+            };
+            assertFalse(writer.isWriteable(List.class, declining,
+                    (org.jboss.resteasy.reactive.server.spi.ResteasyReactiveResourceInfo) null, null));
         }
         assertTrue(writer.genericWriteable.entryCount(List.class) <= 64,
                 "table growth is bounded");
+    }
+
+    @Test
+    void clientReaderSharesTheCacheBehavior() {
+        JjqClientMessageBodyReader reader = new JjqClientMessageBodyReader(JqMapper.create());
+        Type listOrders = new ListType(OrderDto.class);
+        assertTrue(reader.isReadable(List.class, listOrders, null, null));
+        assertTrue(reader.isReadable(List.class, new ListType(OrderDto.class), null, null));
+        assertEquals(1, reader.genericMode.entryCount(List.class),
+                "client reader dedupes equal-but-distinct instances identically");
+        assertFalse(reader.isReadable(List.class, new ListType(String.class), null, null));
+        assertEquals(2, reader.genericMode.entryCount(List.class));
     }
 
     @JqMapped

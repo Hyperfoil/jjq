@@ -47,6 +47,8 @@ public class RestVerdictCacheBenchmark {
     private Type listUsers;
     private Type listItems;
     private Type mapUsers;
+    /** Alternating (raw, generic) endpoint pairs — raw class matches each generic type's raw type. */
+    private Class<?>[] alternatingRaws;
     private Type[] alternating;
     private JjqServerMessageBodyWriter writer;
     private JjqServerMessageBodyReader reader;
@@ -74,6 +76,8 @@ public class RestVerdictCacheBenchmark {
         listItems = new Generic(java.util.List.class, ItemDto.class);
         mapUsers = new Generic(java.util.Map.class, String.class, UserDto.class);
         alternating = new Type[]{listOrders, listUsers, mapUsers, listItems};
+        alternatingRaws = new Class<?>[]{java.util.List.class, java.util.List.class,
+                java.util.Map.class, java.util.List.class};
         writer = new JjqServerMessageBodyWriter(mapper);
         reader = new JjqServerMessageBodyReader(mapper);
     }
@@ -88,8 +92,9 @@ public class RestVerdictCacheBenchmark {
     @Benchmark
     public boolean writer_fourEndpointsAlternating() {
         boolean r = false;
-        for (Type genericType : alternating) {
-            r ^= writer.isWriteable(java.util.List.class, genericType, (java.lang.annotation.Annotation[]) null, null);
+        for (int i = 0; i < alternating.length; i++) {
+            r ^= writer.isWriteable(alternatingRaws[i], alternating[i],
+                    (java.lang.annotation.Annotation[]) null, null);
         }
         return r;
     }
@@ -98,8 +103,9 @@ public class RestVerdictCacheBenchmark {
     @Benchmark
     public boolean reader_fourEndpointsAlternating() {
         boolean any = false;
-        for (Type genericType : alternating) {
-            any |= reader.isReadable(java.util.List.class, genericType, (java.lang.annotation.Annotation[]) null, null);
+        for (int i = 0; i < alternating.length; i++) {
+            any |= reader.isReadable(alternatingRaws[i], alternating[i],
+                    (java.lang.annotation.Annotation[]) null, null);
         }
         return any;
     }

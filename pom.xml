@@ -83,6 +83,7 @@
         <version.maven.javadoc>3.11.2</version.maven.javadoc>
         <version.maven.gpg>3.2.7</version.maven.gpg>
         <version.maven.antrun>3.1.0</version.maven.antrun>
+            <quarkus.version>4.0.1</quarkus.version>
     </properties>
 
     <dependencyManagement>

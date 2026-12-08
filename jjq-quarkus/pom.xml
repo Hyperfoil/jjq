@@ -20,7 +20,6 @@
     </modules>
 
     <properties>
-        <quarkus.version>4.0.1</quarkus.version>
     </properties>
 
     <dependencyManagement>

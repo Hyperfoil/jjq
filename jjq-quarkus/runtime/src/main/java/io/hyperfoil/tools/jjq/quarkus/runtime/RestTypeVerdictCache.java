@@ -34,43 +34,55 @@ abstract class RestTypeVerdictCache {
     /** Distinct generic types cached per raw class; beyond this, recompute. */
     private static final int MAX_ENTRIES = 64;
 
-    private static final Type[] NO_KEYS = new Type[0];
-    private static final int[] NO_VALUES = new int[0];
+    /**
+     * Immutable table snapshot: one volatile load serves a hit, and the
+     * keys/values pair can never be observed torn (no split-field write
+     * ordering to preserve).
+     */
+    private record Snapshot(Type[] keys, int[] values) {}
+
+    private static final Snapshot EMPTY = new Snapshot(new Type[0], new int[0]);
 
     /**
      * 1-slot memo for the single-endpoint steady state: one volatile read
-     * serves the hit. Written only on table misses (once per distinct
-     * type), never on table hits — multi-endpoint alternation never
-     * touches it, so no cross-core ping-pong.
+     * serves the hit. Written only on table insertions (once per distinct
+     * type, and never past the entry cap), never on table hits —
+     * multi-endpoint alternation and uncapped lookups never touch it, so
+     * no cross-core ping-pong.
      */
     private record Slot(Class<?> type, Type genericType, int verdict) {}
     private volatile Slot last;
 
     /** Flat per-raw-class table: identity-keyed (Type[], int[]) pairs. */
     private static final class Table {
-        volatile Type[] keys = NO_KEYS;
-        volatile int[] values = NO_VALUES;
+        volatile Snapshot snapshot = EMPTY;
 
-        synchronized void add(Type genericType, int verdict) {
-            Type[] ks = keys;
+        /**
+         * Insert an entry unless an equal one exists or the cap is reached.
+         *
+         * @return true when the entry was inserted (the caller may memo it)
+         */
+        synchronized boolean add(Type genericType, int verdict) {
+            Snapshot snap = snapshot;
+            Type[] ks = snap.keys();
             // Re-check under the lock: another thread may have added an
             // equal (or identical) entry while we computed.
             for (int i = 0; i < ks.length; i++) {
                 if (ks[i] == genericType || ks[i].equals(genericType)) {
-                    return;
+                    return false;
                 }
             }
             if (ks.length >= MAX_ENTRIES) {
-                return; // bounded: recompute per call instead of growing
+                return false; // bounded: recompute per call instead of growing
             }
             Type[] newKeys = new Type[ks.length + 1];
             int[] newValues = new int[ks.length + 1];
             System.arraycopy(ks, 0, newKeys, 0, ks.length);
-            System.arraycopy(values, 0, newValues, 0, ks.length);
+            System.arraycopy(snap.values(), 0, newValues, 0, ks.length);
             newKeys[ks.length] = genericType;
             newValues[ks.length] = verdict;
-            values = newValues; // publish values before keys: a reader that
-            keys = newKeys;    // sees the new keys also sees the new values
+            snapshot = new Snapshot(newKeys, newValues); // single atomic publication
+            return true;
         }
     }
 
@@ -98,30 +110,32 @@ abstract class RestTypeVerdictCache {
             return slot.verdict();
         }
         Table table = tables.get(type);
+        Snapshot snap = table.snapshot; // one volatile load per lookup
         // Identity scan: Quarkus passes constant Type singletons per endpoint.
-        Type[] ks = table.keys;
+        Type[] ks = snap.keys();
         for (int i = 0; i < ks.length; i++) {
             if (ks[i] == genericType) {
-                return table.values[i];
+                return snap.values()[i];
             }
         }
         // equals() scan: equal-but-distinct instances bind to the first
         // equal entry (ConcurrentHashMap.get semantics, no duplicate adds).
         for (int i = 0; i < ks.length; i++) {
             if (ks[i].equals(genericType)) {
-                return table.values[i];
+                return snap.values()[i];
             }
         }
         int verdict = compute(type, genericType);
-        table.add(genericType, verdict);
-        // Memo only the cold miss: table hits never write the shared slot,
-        // so multi-endpoint alternation cannot ping-pong it.
-        last = new Slot(type, genericType, verdict);
+        // Memo only real insertions: past the entry cap (or on a lost
+        // race), recompute silently — never write the shared slot.
+        if (table.add(genericType, verdict)) {
+            last = new Slot(type, genericType, verdict);
+        }
         return verdict;
     }
 
     /** Number of cached entries for a raw class (test hook). */
     final int entryCount(Class<?> type) {
-        return tables.get(type).keys.length;
+        return tables.get(type).snapshot.keys().length;
     }
 }
