@@ -1115,6 +1115,8 @@ public class JjqProcessor {
 
         MethodDesc mStrict = MethodDesc.of(JqValues.class, "strictCursor",
                 JqValues.JqCursor.class, byte[].class);
+        MethodDesc mStrictSlice = MethodDesc.of(JqValues.class, "strictCursor",
+                JqValues.JqCursor.class, byte[].class, int.class, int.class);
         MethodDesc mBeginDoc = MethodDesc.of(JqValues.JqCursor.class, "beginDocument", boolean.class);
         MethodDesc mBeginObj = MethodDesc.of(JqValues.JqCursor.class, "beginObject", boolean.class);
         MethodDesc mNext = MethodDesc.of(JqValues.JqCursor.class, "nextField", boolean.class);
@@ -1489,6 +1491,26 @@ public class JjqProcessor {
                     emitTail.accept(state, bc);
                 });
             });
+            cc.method("read", mc -> {
+                // Slice variant (issue #270): identical framing over
+                // json[offset, offset + length) — zero-copy decoding of
+                // borrowed buffers, with the end-of-input check still
+                // ahead of every required check and constructor (#260).
+                mc.returning(Object.class);
+                var json = mc.parameter("json", byte[].class);
+                var offset = mc.parameter("offset", int.class);
+                var length = mc.parameter("length", int.class);
+                var mapperParam = mc.parameter("mapper", JqMapper.class);
+                mc.body(bc -> {
+                    LocalVar cursor = bc.localVar("cursor",
+                            bc.invokeStatic(mStrictSlice, List.of(json, offset, length)));
+                    ifNotFallback(bc, bc.invokeVirtual(mBeginDoc, cursor));
+                    ifNotFallback(bc, bc.invokeVirtual(mBeginObj, cursor));
+                    ReaderLoopState state = emitFieldLoop.emit(bc, cursor, mc.this_(), mapperParam, hasNested);
+                    ifNotFallback(bc, bc.invokeVirtual(mEnd, cursor));
+                    emitTail.accept(state, bc);
+                });
+            });
             cc.method("readAt", mc -> {
                 // One object at the cursor's current position — the entry
                 // generated list readers drive per element. Same field
@@ -1545,6 +1567,8 @@ public class JjqProcessor {
         ClassDesc elementReaderDesc = ClassDesc.of(elementReaderBinary);
         MethodDesc mReadList = MethodDesc.of(DirectReader.class, "readList",
                 java.util.List.class, byte[].class, DirectReader.class, JqMapper.class);
+        MethodDesc mReadListSlice = MethodDesc.of(DirectReader.class, "readList",
+                java.util.List.class, byte[].class, int.class, int.class, DirectReader.class, JqMapper.class);
 
         Gizmo gizmo = Gizmo.create(output).withDebugInfo(false).withParameters(false);
         gizmo.class_(directListReaderClassNameFor(elementType.getName()), cc -> {
@@ -1568,6 +1592,18 @@ public class JjqProcessor {
                 var mapper = mc.parameter("mapper", JqMapper.class);
                 mc.body(bc -> bc.return_(bc.invokeStatic(mReadList,
                         List.of(json, mc.this_().field(elementDesc), mapper))));
+            });
+            cc.method("read", mc -> {
+                // Slice variant (issue #270): decode json[offset, offset +
+                // length) without copying (borrowed buffers are safe —
+                // elements materialize every value).
+                mc.returning(Object.class);
+                var json = mc.parameter("json", byte[].class);
+                var offset = mc.parameter("offset", int.class);
+                var length = mc.parameter("length", int.class);
+                var mapper = mc.parameter("mapper", JqMapper.class);
+                mc.body(bc -> bc.return_(bc.invokeStatic(mReadListSlice,
+                        List.of(json, offset, length, mc.this_().field(elementDesc), mapper))));
             });
         });
     }
@@ -1601,6 +1637,8 @@ public class JjqProcessor {
                 "[L" + elementType.getName().replace('.', '/') + ";");
         MethodDesc mReadArray = MethodDesc.of(DirectReader.class, "readArray",
                 Object[].class, byte[].class, Object[].class, DirectReader.class, JqMapper.class);
+        MethodDesc mReadArraySlice = MethodDesc.of(DirectReader.class, "readArray",
+                Object[].class, byte[].class, int.class, int.class, Object[].class, DirectReader.class, JqMapper.class);
         MethodDesc mNewInstance = MethodDesc.of(java.lang.reflect.Array.class, "newInstance",
                 Object.class, Class.class, int.class);
 
@@ -1630,6 +1668,18 @@ public class JjqProcessor {
                 var mapper = mc.parameter("mapper", JqMapper.class);
                 mc.body(bc -> bc.return_(bc.invokeStatic(mReadArray,
                         List.of(json, mc.this_().field(templateDesc),
+                                mc.this_().field(elementDesc), mapper))));
+            });
+            cc.method("read", mc -> {
+                // Slice variant (issue #270): decode json[offset, offset +
+                // length) without copying, then the typed toArray.
+                mc.returning(Object.class);
+                var json = mc.parameter("json", byte[].class);
+                var offset = mc.parameter("offset", int.class);
+                var length = mc.parameter("length", int.class);
+                var mapper = mc.parameter("mapper", JqMapper.class);
+                mc.body(bc -> bc.return_(bc.invokeStatic(mReadArraySlice,
+                        List.of(json, offset, length, mc.this_().field(templateDesc),
                                 mc.this_().field(elementDesc), mapper))));
             });
         });

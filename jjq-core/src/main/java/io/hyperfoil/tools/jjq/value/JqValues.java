@@ -1788,6 +1788,7 @@ public final class JqValues {
      * @return a cursor positioned before the slice
      */
     public static JqCursor strictCursor(byte[] bytes, int offset, int length, ParseOptions options) {
+        java.util.Objects.checkFromIndexSize(offset, length, bytes.length);
         return new JqCursor(bytes, offset, length, options);
     }
 

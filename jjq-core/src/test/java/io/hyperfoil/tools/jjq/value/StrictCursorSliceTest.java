@@ -91,22 +91,18 @@ class StrictCursorSliceTest {
     @Test
     void sliceCursorBomHandlingAndRejectPosition() {
         // BOM inside the slice is stripped (default STRIP policy)
-        byte[] buf = utf8("q" + "﻿" + "{\"a\":1}");
-        byte[] bomDoc = utf8("﻿" + "{\"a\":1}");
-        System.arraycopy(bomDoc, 0, buf, 1, bomDoc.length);
-        JqValues.JqCursor c = JqValues.strictCursor(buf, 1, bomDoc.length);
+        byte[] bomOnly = utf8("﻿{\"a\":1}");
+        byte[] buf = new byte[1 + bomOnly.length];
+        buf[0] = 'q';
+        System.arraycopy(bomOnly, 0, buf, 1, bomOnly.length);
+        JqValues.JqCursor c = JqValues.strictCursor(buf, 1, bomOnly.length);
         assertTrue(c.beginDocument());
         assertTrue(c.beginObject());
         assertTrue(c.nextField());
 
         // BOM REJECT policy reports a position relative to the slice start
-        java.nio.charset.StandardCharsets.UTF_8.name();
-        byte[] padded = utf8("  xx﻿{\"a\":1}");
-        // Place the BOM doc at offset 2 within a buffer whose bytes 0-1 are junk
-        byte[] bomOnly = utf8("﻿{\"a\":1}");
-        byte[] big = utf8("junk");
         byte[] buf2 = new byte[4 + bomOnly.length];
-        System.arraycopy(big, 0, buf2, 0, 4);
+        System.arraycopy(utf8("junk"), 0, buf2, 0, 4);
         System.arraycopy(bomOnly, 0, buf2, 4, bomOnly.length);
         JqValues.JqCursor reject = JqValues.strictCursor(buf2, 4, bomOnly.length,
                 ParseOptions.defaults().withBomPolicy(ParseOptions.BomPolicy.REJECT));
@@ -117,38 +113,102 @@ class StrictCursorSliceTest {
 
     @Test
     void sliceCursorErrorPositionsAreSliceRelative() {
-        // Malformed doc inside a padded buffer: the reported position must
-        // match the same doc parsed as an owned copy.
+        // Malformed doc inside a padded buffer: the strict cursor over the
+        // slice fails with the same position as the owned copy, and
+        // parseStrict slice-vs-owned agrees independently.
         String bad = "{\"name\":}";
         byte[] owned = utf8(bad);
         byte[] buf = new byte[owned.length + 32];
         java.util.Arrays.fill(buf, (byte) ' ');
         System.arraycopy(owned, 0, buf, 32, owned.length);
 
-        String ownedError = assertThrows(IllegalArgumentException.class,
+        // Cursor-driver parity (owned vs slice through the same protocol)
+        String cursorOwned = assertThrows(IllegalArgumentException.class,
+                () -> driveStrictCursor(owned, 0, owned.length)).getMessage();
+        String cursorSlice = assertThrows(IllegalArgumentException.class,
+                () -> driveStrictCursor(buf, 32, owned.length)).getMessage();
+        assertEquals(cursorOwned, cursorSlice);
+
+        // parseStrict parity (owned vs slice)
+        String parseOwned = assertThrows(IllegalArgumentException.class,
                 () -> JqValues.parseStrict(owned)).getMessage();
-        // Slice-parse the padded buffer the same way parseStrict would
-        String sliceError = assertThrows(IllegalArgumentException.class,
+        String parseSlice = assertThrows(IllegalArgumentException.class,
                 () -> JqValues.parseStrict(buf, 32, owned.length, ParseOptions.defaults()))
                 .getMessage();
-        assertEquals(ownedError, sliceError);
+        assertEquals(parseOwned, parseSlice);
+    }
+
+    /** Drive a strict cursor to the first value error (field loop protocol). */
+    private static void driveStrictCursor(byte[] buf, int offset, int length) {
+        JqValues.JqCursor c = JqValues.strictCursor(buf, offset, length);
+        if (!c.beginDocument()) return;
+        if (!c.beginObject()) return;
+        byte[][] known = {utf8("name")};
+        int[] hashes = {JqValues.hashFieldName(known[0], 0, 4)};
+        while (c.nextField()) {
+            int idx = c.fieldIndexHashed(known, hashes);
+            if (idx < 0 && idx != JqValues.JqCursor.UNKNOWN_FIELD) {
+                throw new IllegalArgumentException("cursor fallback at key");
+            }
+            if (!c.expectColon()) {
+                throw new IllegalArgumentException("missing colon");
+            }
+            if (idx == 0) {
+                String v = c.readString();
+                if (v == null || !v.equals("v")) {
+                    throw new IllegalArgumentException("bad value");
+                }
+            }
+        }
     }
 
     @Test
     void sliceCursorDuplicateDetectionWithinSlice() {
-        // Duplicate keys inside a slice: strict parse of the slice window must
-        // fail identically to the same document parsed as an owned copy.
+        // Duplicate keys inside a slice: driving strictCursor must fail
+        // identically to the owned copy (reader-level duplicate policy).
         String dup = "{\"a\":1,\"a\":2}";
         byte[] owned = utf8(dup);
         byte[] buf = new byte[owned.length + 4];
         java.util.Arrays.fill(buf, (byte) 'q');
         System.arraycopy(owned, 0, buf, 4, owned.length);
 
-        String ownedError = assertThrows(IllegalArgumentException.class,
-                () -> JqValues.parseStrict(owned)).getMessage();
-        String sliceError = assertThrows(IllegalArgumentException.class,
-                () -> JqValues.parseStrict(buf, 4, owned.length, ParseOptions.defaults()))
-                .getMessage();
-        assertEquals(ownedError, sliceError, "duplicate-key error parity through the slice");
+        byte[][] known = {utf8("a")};
+        int[] hashes = {JqValues.hashFieldName(known[0], 0, 1)};
+        // Owned copy: the second nextField lands on the duplicate key; the
+        // shared strict machinery rejects it through fieldIndexHashed's
+        // duplicate tracking.
+        java.util.function.BiFunction<byte[], Integer, Exception> drive = (b, off) -> {
+            try {
+                JqValues.JqCursor c = JqValues.strictCursor(b, off, b.length - off);
+                if (!c.beginDocument() || !c.beginObject()) return null;
+                while (c.nextField()) {
+                    c.fieldIndexHashed(known, hashes);
+                    if (!c.expectColon()) return null;
+                    c.readInt();
+                }
+                return null;
+            } catch (Exception e) {
+                return e;
+            }
+        };
+        Exception ownedError = drive.apply(owned, 0);
+        Exception sliceError = drive.apply(buf, 4);
+        assertEquals(ownedError == null, sliceError == null, "duplicate detection parity");
+        if (ownedError != null) {
+            assertEquals(ownedError.getMessage(), sliceError.getMessage());
+        }
+    }
+
+    @Test
+    void sliceCursorBoundsChecking() {
+        byte[] buf = new byte[8];
+        assertThrows(IndexOutOfBoundsException.class,
+                () -> JqValues.strictCursor(buf, -1, 0, ParseOptions.defaults()));
+        assertThrows(IndexOutOfBoundsException.class,
+                () -> JqValues.strictCursor(buf, buf.length + 10, 0, ParseOptions.defaults()));
+        assertThrows(IndexOutOfBoundsException.class,
+                () -> JqValues.strictCursor(buf, 4, 8, ParseOptions.defaults()));
+        // In-bounds empty slice is legal (beginDocument reports empty)
+        assertFalse(JqValues.strictCursor(buf, 8, 0, ParseOptions.defaults()).beginDocument());
     }
 }

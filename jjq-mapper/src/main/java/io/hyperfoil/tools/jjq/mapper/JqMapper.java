@@ -784,6 +784,19 @@ public final class JqMapper {
                 // parsed document there).
             }
         }
+        return fromJsonStrictTail(json, type, mapping);
+    }
+
+    /**
+     * Post-reader routes shared by the whole-array and slice entry points:
+     * mapping resolution (when the reader attempt found none), the
+     * reflection direct-read plan (#230), the document-read, and the tree
+     * fallback. Slice entry points pass an owned slice copy so these
+     * retaining routes never see a borrowed array — and never retry the
+     * reader, preserving the whole-array route's single-invocation
+     * contract on fallback.
+     */
+    private <T> T fromJsonStrictTail(byte[] json, Class<T> type, Mapping<T> mapping) {
         // A registered reader that fell back still owes the hooks below a
         // mapping resolution (the reflection plan and document-read apply).
         if (mapping == null && !type.isPrimitive() && !type.isArray()
@@ -848,28 +861,36 @@ public final class JqMapper {
      * @throws JqMapperException on binding failures (paths included)
      */
     public <T> T fromJsonStrict(byte[] json, int offset, int length, Class<T> type) {
-        java.util.Objects.checkFromToIndex(offset, offset + length, json.length);
+        java.util.Objects.checkFromIndexSize(offset, length, json.length);
         if (length == 0) return null;
-        DirectReader<T> reader = resolveDirectReader(type);
-        if (reader != null) {
-            try {
-                JqValues.JqCursor cursor = JqValues.strictCursor(json, offset, length);
-                if (!cursor.beginDocument()) return null;
-                T result = type.cast(reader.readAt(cursor, this));
-                if (!cursor.endInput()) throw DirectReadFallbackException.INSTANCE;
-                return result;
-            } catch (DirectReadFallbackException | UnsupportedOperationException e) {
-                if (e instanceof DirectReadFallbackException dfe
-                        && dfe.partialElementFailure() != null) {
-                    JqValues.parseStrict(json, offset, length, ParseOptions.defaults());
-                    throw dfe.partialElementFailure();
-                }
-                // UnsupportedOperationException: this reader does not
-                // support positional decoding (custom registration) —
-                // fall through to the copy route below.
+        // Mirror the whole-array route: registered reader first, then the
+        // generated reader from an upfront mapping resolution.
+        DirectReader<T> reader = directReaderFor(type);
+        Mapping<T> mapping = null;
+        if (reader == null) {
+            mapping = type.isPrimitive() || type.isArray() || type.isInterface()
+                    || type.isEnum() ? null : getMapping(type);
+            if (mapping instanceof GeneratedMapping<T> gen) {
+                reader = gen.directReader();
             }
         }
-        return fromJsonStrict(slice(json, offset, length), type);
+        if (reader != null) {
+            try {
+                // Generated readers decode the slice in place with the same
+                // framing as the whole-array read (end-of-input check ahead
+                // of every required check and constructor, #260); custom
+                // readers fall back to the default copy-and-delegate.
+                return reader.read(json, offset, length, this);
+            } catch (DirectReadFallbackException e) {
+                if (e.partialElementFailure() != null) {
+                    JqValues.parseStrict(json, offset, length, ParseOptions.defaults());
+                    throw e.partialElementFailure();
+                }
+                // Fall through to the post-reader routes below — no reader
+                // retry, preserving the single-invocation contract.
+            }
+        }
+        return fromJsonStrictTail(copySlice(json, offset, length), type, mapping);
     }
 
     /**
@@ -891,41 +912,71 @@ public final class JqMapper {
      */
     @SuppressWarnings({"unchecked", "rawtypes"})
     public <T> T fromJsonStrict(byte[] json, int offset, int length, Type type) {
-        java.util.Objects.checkFromToIndex(offset, offset + length, json.length);
+        java.util.Objects.checkFromIndexSize(offset, length, json.length);
         if (length == 0) return null;
         if (type instanceof Class<?> raw && raw.isArray()) {
             Class<?> element = raw.getComponentType();
-            if (!element.isPrimitive() && directArrayReaderFor(element) == null) {
-                DirectReader<?> elemReader = resolveDirectReader(element);
-                if (elemReader != null) {
+            if (!element.isPrimitive()) {
+                DirectReader<?> reader = directArrayReaderFor(element);
+                if (reader != null) {
                     try {
-                        return (T) DirectReader.readArray(json, offset, length,
-                                (Class) element, (DirectReader) elemReader, this);
+                        // Registered array readers (Quarkus generates these
+                        // for every POST T[] endpoint) decode the slice
+                        // natively; the default copies only when needed.
+                        return (T) reader.read(json, offset, length, this);
                     } catch (DirectReadFallbackException e) {
                         if (e.hasPartialState()) {
                             return (T) completePartialArray(
-                                    slice(json, offset, length), (Class) element, e, true);
+                                    copySlice(json, offset, length), (Class) element, e, true);
                         }
-                        // Fall through to the copy route.
+                        // Fall through to the tree tail below — no retry.
+                    }
+                } else {
+                    DirectReader<?> elemReader = resolveDirectReader(element);
+                    if (elemReader != null) {
+                        try {
+                            return (T) DirectReader.readArray(json, offset, length,
+                                    (Class) element, (DirectReader) elemReader, this);
+                        } catch (DirectReadFallbackException e) {
+                            if (e.hasPartialState()) {
+                                return (T) completePartialArray(
+                                        copySlice(json, offset, length), (Class) element, e, true);
+                            }
+                            // Fall through to the tree tail below.
+                        }
                     }
                 }
             }
         } else if (type instanceof ParameterizedType parameterized
                 && parameterized.getRawType() == java.util.List.class
                 && parameterized.getActualTypeArguments().length == 1
-                && parameterized.getActualTypeArguments()[0] instanceof Class<?> element
-                && directListReaderFor((Class) element) == null) {
-            DirectReader<?> elemReader = resolveDirectReader(element);
-            if (elemReader != null) {
+                && parameterized.getActualTypeArguments()[0] instanceof Class<?> element) {
+            DirectReader<List<?>> reader = directListReaderFor((Class) element);
+            if (reader != null) {
                 try {
-                    return (T) DirectReader.readList(json, offset, length,
-                            (DirectReader) elemReader, this);
+                    // Registered list readers (Quarkus generates these for
+                    // every POST List<T> endpoint) decode the slice natively.
+                    return (T) reader.read(json, offset, length, this);
                 } catch (DirectReadFallbackException e) {
                     if (e.hasPartialState()) {
                         return (T) completePartialList(
-                                slice(json, offset, length), (Class) element, e, true);
+                                copySlice(json, offset, length), (Class) element, e, true);
                     }
-                    // Fall through to the copy route.
+                    // Fall through to the tree tail below.
+                }
+            } else {
+                DirectReader<?> elemReader = resolveDirectReader(element);
+                if (elemReader != null) {
+                    try {
+                        return (T) DirectReader.readList(json, offset, length,
+                                (DirectReader) elemReader, this);
+                    } catch (DirectReadFallbackException e) {
+                        if (e.hasPartialState()) {
+                            return (T) completePartialList(
+                                    copySlice(json, offset, length), (Class) element, e, true);
+                        }
+                        // Fall through to the tree tail below.
+                    }
                 }
             }
         } else if (type instanceof Class<?> raw
@@ -933,11 +984,17 @@ public final class JqMapper {
                 && TypeConverter.routesThroughMapping(raw)) {
             return (T) fromJsonStrict(json, offset, length, (Class) raw);
         }
-        return fromJsonStrict(slice(json, offset, length), type);
+        // Tree tail on an owned slice copy (retaining route), mirroring the
+        // whole-array Type route's final parse-and-bind without retrying
+        // any reader.
+        byte[] slice = copySlice(json, offset, length);
+        JqValue value = JqValues.parseStrict(slice);
+        if (value instanceof JqNull) return null;
+        return fromJqValue(value, type);
     }
 
     /** Owned copy of a byte slice, for routes that retain the input. */
-    private static byte[] slice(byte[] json, int offset, int length) {
+    private static byte[] copySlice(byte[] json, int offset, int length) {
         return java.util.Arrays.copyOfRange(json, offset, offset + length);
     }
 

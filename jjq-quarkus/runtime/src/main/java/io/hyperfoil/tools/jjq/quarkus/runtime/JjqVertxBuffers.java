@@ -117,7 +117,13 @@ final class JjqVertxBuffers {
      */
     static BodySlice sliceOf(Buffer buf) {
         if (buf instanceof io.vertx.core.internal.buffer.BufferInternal internal) {
-            ByteBuf bb = internal.getByteBuf();
+            // unwrap() is a single field read; getByteBuf() would allocate a
+            // SlicedByteBuf per call. Safe: this helper never mutates indices
+            // or releases the buffer.
+            ByteBuf bb = internal.unwrap();
+            if (bb == null) {
+                bb = internal.getByteBuf();
+            }
             if (bb != null && bb.hasArray()) {
                 return new BodySlice(bb.array(), bb.arrayOffset() + bb.readerIndex(),
                         bb.readableBytes(), true);

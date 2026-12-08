@@ -132,9 +132,15 @@ public class JjqServerMessageBodyReader implements ServerMessageBodyReader<Objec
         // slice overloads copy internally on every retaining route.
         JjqVertxBuffers.BodySlice slice = JjqVertxBuffers.readBodySlice(context);
         Type effectiveType = genericType != null ? genericType : type;
+        if (slice.borrowed()) {
+            return JqMappedMessageBodyReader.decodeBytes(
+                    mapper, type, effectiveType, cachedMode(type, genericType),
+                    slice.data(), slice.offset(), slice.length());
+        }
+        // Already an owned copy (direct/composite buffer or InputStream):
+        // the whole-array decode avoids a second copy on retaining routes.
         return JqMappedMessageBodyReader.decodeBytes(
-                mapper, type, effectiveType, cachedMode(type, genericType),
-                slice.data(), slice.offset(), slice.length());
+                mapper, type, effectiveType, cachedMode(type, genericType), slice.data());
     }
 
     @Override

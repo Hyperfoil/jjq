@@ -130,7 +130,44 @@ public class JqMappedMessageBodyReader implements MessageBodyReader<Object> {
      */
     public static Object decodeBytes(JqMapper mapper, Class<?> type, Type genericType,
                                      int mode, byte[] bytes) {
-        return decodeBytes(mapper, type, genericType, mode, bytes, 0, bytes.length);
+        try {
+            if (mode == MODE_DIRECT) {
+                // Strict bytes-to-target dispatch: a registered direct
+                // reader decodes without a tree parse, otherwise this is
+                // exactly the strict parse-plus-map path below (empty and
+                // JSON-null bodies bind null, mirroring Jackson).
+                return mapper.fromJsonStrict(bytes, type);
+            }
+            if (mode == MODE_COLLECTION) {
+                // Homogeneous collections: List<E>/E[] targets with a
+                // registered direct reader decode element-by-element
+                // without a tree; every other shape (and every fallback)
+                // runs the strict parse-plus-bind route inside, with the
+                // same empty/JSON-null semantics.
+                return mapper.fromJsonStrict(bytes, genericType);
+            }
+            if (bytes.length == 0) {
+                return null;
+            }
+            final JqValue value;
+            try {
+                value = JqValues.parseStrict(bytes);
+            } catch (IllegalArgumentException e) {
+                throw JqBadRequestException.of("Invalid JSON request body", e);
+            }
+            if (value instanceof JqNull) {
+                return null;
+            }
+            try {
+                return mapper.fromJqValue(value, genericType);
+            } catch (JqMapperException e) {
+                throw JqBadRequestException.of("Cannot bind JSON request body", e);
+            }
+        } catch (IllegalArgumentException e) {
+            throw JqBadRequestException.of("Invalid JSON request body", e);
+        } catch (JqMapperException e) {
+            throw JqBadRequestException.of("Cannot bind JSON request body", e);
+        }
     }
 
     /**

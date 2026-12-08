@@ -2,6 +2,8 @@ package io.hyperfoil.tools.jjq.mapper;
 
 import org.junit.jupiter.api.Test;
 
+import io.hyperfoil.tools.jjq.value.JqValues;
+
 import java.lang.reflect.ParameterizedType;
 import java.lang.reflect.Type;
 import java.nio.charset.StandardCharsets;
@@ -132,29 +134,174 @@ class FromJsonStrictSliceTest {
     }
 
     @Test
-    void sliceCustomReaderWithoutPositionalDecodingCopies() {
-        // A registered reader that does NOT override readAt must still bind
-        // correctly through the copy route (UOE -> whole-array read).
+    void sliceCustomReaderDefaultsToCopyAndDelegate() {
+        // A registered reader that does NOT override the slice read gets the
+        // interface default: copy the slice, delegate to read(byte[], mapper).
+        int[] calls = new int[2]; // [0] = slice overload, [1] = whole-array read
         DirectReader<PlainDto> stub = new DirectReader<>() {
             @Override
             public Class<PlainDto> type() { return PlainDto.class; }
 
             @Override
             public PlainDto read(byte[] json, JqMapper m) {
-                // Fixed decode: real readers decode the bytes; a delegating
-                // stub would self-recurse through resolveDirectReader.
+                calls[1]++;
                 return new PlainDto("stub", 42);
+            }
+
+            @Override
+            public PlainDto read(byte[] json, int offset, int length, JqMapper m) {
+                calls[0]++;
+                return DirectReader.super.read(json, offset, length, m);
             }
         };
         JqMapper withStub = JqMapper.builder().registerDirectReader(stub).build();
         String doc = "{\"name\":\"k\",\"age\":5}";
         byte[] owned = doc.getBytes(StandardCharsets.UTF_8);
-        PlainDto expected = withStub.fromJsonStrict(owned, PlainDto.class);
-        assertEquals(new PlainDto("stub", 42), expected);
+        assertEquals(new PlainDto("stub", 42), withStub.fromJsonStrict(owned, PlainDto.class));
+        assertEquals(1, calls[1]);
+
         byte[] buf = padded(doc, 17);
-        // readAt default throws UnsupportedOperationException -> copy route
         PlainDto actual = withStub.fromJsonStrict(buf, 17, owned.length, PlainDto.class);
-        assertEquals(expected, actual, "UOE fallback binds via the whole-array route");
+        assertEquals(new PlainDto("stub", 42), actual);
+        assertEquals(1, calls[0], "slice overload dispatched");
+        assertEquals(2, calls[1], "default delegated to the whole-array read");
+
+        // Whole-buffer slice (offset 0, full length) still dispatches the
+        // 4-arg overload, but the default skips the copy (direct read call)
+        withStub.fromJsonStrict(owned, 0, owned.length, PlainDto.class);
+        assertEquals(2, calls[0], "slice overload dispatched again");
+        assertEquals(3, calls[1], "default skipped the copy (one direct read call)");
+    }
+
+    /**
+     * A minimal generated-reader stand-in: slice read with the exact
+     * generated framing — beginDocument, field decode, end-of-input check
+     * BEFORE the constructor invocation (#260 syntax-before-binding), and
+     * fallback on any deviation.
+     */
+    private static final class ProtocolReader implements DirectReader<UserDto> {
+        int constructorInvocations;
+
+        @Override
+        public Class<UserDto> type() { return UserDto.class; }
+
+        @Override
+        public UserDto read(byte[] json, JqMapper mapper) {
+            return read(json, 0, json.length, mapper);
+        }
+
+        @Override
+        public UserDto read(byte[] json, int offset, int length, JqMapper mapper) {
+            JqValues.JqCursor c = JqValues.strictCursor(json, offset, length);
+            if (!c.beginDocument()) throw DirectReadFallbackException.INSTANCE;
+            if (!c.beginObject()) throw DirectReadFallbackException.INSTANCE;
+            byte[][] known = {"name".getBytes(StandardCharsets.UTF_8),
+                    "age".getBytes(StandardCharsets.UTF_8),
+                    "active".getBytes(StandardCharsets.UTF_8)};
+            int[] hashes = new int[3];
+            for (int i = 0; i < 3; i++) {
+                hashes[i] = JqValues.hashFieldName(known[i], 0, known[i].length);
+            }
+            String name = null;
+            long age = 0;
+            boolean active = false;
+            while (c.nextField()) {
+                int idx = c.fieldIndexHashed(known, hashes);
+                if (idx < 0) throw DirectReadFallbackException.INSTANCE;
+                if (!c.expectColon()) throw DirectReadFallbackException.INSTANCE;
+                switch (idx) {
+                    case 0 -> name = c.readString();
+                    case 1 -> {
+                        if (!c.readLong()) throw DirectReadFallbackException.INSTANCE;
+                        age = c.longValue();
+                    }
+                    default -> {
+                        if (!c.readBoolean()) throw DirectReadFallbackException.INSTANCE;
+                        active = c.booleanValue();
+                    }
+                }
+            }
+            // End-of-input check BEFORE construction: user code never runs
+            // on syntactically invalid input (#260).
+            if (!c.endInput()) throw DirectReadFallbackException.INSTANCE;
+            constructorInvocations++;
+            if (name == null) {
+                throw new JqMapperException("Missing required field \"name\" for UserDto");
+            }
+            return new UserDto(name, (int) age, active);
+        }
+    }
+
+    @Test
+    void sliceReaderProtocolKeepsSyntaxBeforeBinding() {
+        JqMapper withProtocol = JqMapper.builder().registerDirectReader(new ProtocolReader()).build();
+
+        // 1. Valid document through the slice: constructor runs exactly once
+        String good = "{\"name\":\"ann\",\"age\":30,\"active\":true}";
+        byte[] goodOwned = good.getBytes(StandardCharsets.UTF_8);
+        ProtocolReader counting = new ProtocolReader();
+        JqMapper countingMapper = JqMapper.builder().registerDirectReader(counting).build();
+        UserDto result = countingMapper.fromJsonStrict(padded(good, 8), 8, goodOwned.length, UserDto.class);
+        assertEquals(new UserDto("ann", 30, true), result);
+        assertEquals(1, counting.constructorInvocations);
+
+        // 2. Trailing garbage: syntax error (IAE), constructor NEVER runs —
+        // endInput precedes construction (#260 syntax-before-binding)
+        String trailing = good + " trailing";
+        byte[] trailingOwned = trailing.getBytes(StandardCharsets.UTF_8);
+        ProtocolReader trailingReader = new ProtocolReader();
+        JqMapper trailingMapper = JqMapper.builder().registerDirectReader(trailingReader).build();
+        IllegalArgumentException syntaxError = assertThrows(IllegalArgumentException.class,
+                () -> trailingMapper.fromJsonStrict(padded(trailing, 4), 4,
+                        trailingOwned.length, UserDto.class));
+        assertTrue(syntaxError.getMessage().contains("trailing"), syntaxError.getMessage());
+        assertEquals(0, trailingReader.constructorInvocations,
+                "constructor must not run before the end-of-input check");
+
+        // 3. Missing required field + trailing garbage: still the syntax
+        // error, not the binding error (whole-array parity)
+        String missingAndTrailing = "{\"age\":30,\"active\":true} junk";
+        byte[] mtOwned = missingAndTrailing.getBytes(StandardCharsets.UTF_8);
+        assertThrows(IllegalArgumentException.class,
+                () -> withProtocol.fromJsonStrict(padded(missingAndTrailing, 2), 2,
+                        mtOwned.length, UserDto.class));
+
+        // 4. Missing required field alone: the binding error surfaces
+        // exactly as the whole-array route reports it
+        String missing = "{\"age\":30,\"active\":true}";
+        byte[] mOwned = missing.getBytes(StandardCharsets.UTF_8);
+        JqMapperException wholeArrayError = assertThrows(JqMapperException.class,
+                () -> withProtocol.fromJsonStrict(mOwned, UserDto.class));
+        JqMapperException sliceError = assertThrows(JqMapperException.class,
+                () -> withProtocol.fromJsonStrict(padded(missing, 6), 6, mOwned.length, UserDto.class));
+        assertEquals(wholeArrayError.getMessage(), sliceError.getMessage());
+    }
+
+    @Test
+    void sliceRegisteredListAndArrayReadersDecodeNatively() {
+        // Registered list/array readers (the Quarkus POST List<T>/T[]
+        // shape) take the zero-copy route: the slice overload dispatches
+        // reader.read(json, offset, length, mapper), not a copy.
+        DirectReader<UserDto> element = new ProtocolReader();
+        JqMapper withList = JqMapper.builder()
+                .registerDirectListReader(UserDto.class, DirectReader.listOf(element))
+                .build();
+        String doc = "[{\"name\":\"a\",\"age\":1,\"active\":true},{\"name\":\"b\",\"age\":2,\"active\":false}]";
+        byte[] owned = doc.getBytes(StandardCharsets.UTF_8);
+        Type listOfUsers = new ParameterizedType() {
+            @Override public Type[] getActualTypeArguments() { return new Type[]{UserDto.class}; }
+            @Override public Type getRawType() { return List.class; }
+            @Override public Type getOwnerType() { return null; }
+        };
+        List<UserDto> expected = withList.fromJsonStrict(owned, listOfUsers);
+        byte[] buf = padded(doc, 12);
+        assertEquals(expected, withList.fromJsonStrict(buf, 12, owned.length, listOfUsers));
+
+        JqMapper withArray = JqMapper.builder()
+                .registerDirectArrayReader(UserDto.class, DirectReader.arrayOf(UserDto.class, element))
+                .build();
+        assertArrayEquals(withArray.fromJsonStrict(owned, UserDto[].class),
+                withArray.fromJsonStrict(buf, 12, owned.length, UserDto[].class));
     }
 
     @Test

@@ -49,6 +49,33 @@ public interface DirectReader<T> {
     T read(byte[] json, JqMapper mapper);
 
     /**
+     * Slice variant of {@link #read(byte[], JqMapper)} (issue #270): decode
+     * the document in {@code json[offset, offset + length)}.
+     *
+     * <p>Generated readers override this with the same framing as
+     * {@code read} — {@code strictCursor(json, offset, length)} plus
+     * {@code beginDocument} and the end-of-input check <b>before</b> any
+     * required-field check or user constructor invocation, preserving the
+     * syntax-before-binding contract — decoding the slice in place with
+     * zero copy (borrowed buffers are safe: every value is materialized).
+     * The default implementation delegates to {@code read} over an owned
+     * copy of the slice, so custom readers bind identically.</p>
+     *
+     * @param json   the buffer holding the document
+     * @param offset the slice start
+     * @param length the slice length
+     * @param mapper the application mapper
+     * @return the constructed value (never a fallback signal)
+     * @throws DirectReadFallbackException to run the existing path instead
+     */
+    default T read(byte[] json, int offset, int length, JqMapper mapper) {
+        if (offset == 0 && length == json.length) {
+            return read(json, mapper);
+        }
+        return read(java.util.Arrays.copyOfRange(json, offset, offset + length), mapper);
+    }
+
+    /**
      * Decode one object at the cursor's current position: the same field
      * loop, required checks and construction as {@link #read}, minus the
      * document framing. Generated list readers drive this per array
@@ -335,6 +362,15 @@ public interface DirectReader<T> {
     }
 
     /**
+     * Slice variant of {@link #readArray(byte[], Object[], DirectReader, JqMapper)}
+     * over a zero-length template (issue #270).
+     */
+    static <E> E[] readArray(byte[] json, int offset, int length, E[] template,
+            DirectReader<E> elemReader, JqMapper mapper) {
+        return readList(json, offset, length, elemReader, mapper).toArray(template);
+    }
+
+    /**
      * Decode a top-level JSON array directly into a typed {@code E[]} array
      * using a pre-allocated zero-length {@code template} array (preserving
      * partial-prefix fallback semantics via {@link #readList}).
@@ -363,6 +399,11 @@ public interface DirectReader<T> {
             public java.util.List<E> read(byte[] json, JqMapper mapper) {
                 return readList(json, elementReader, mapper);
             }
+
+            @Override
+            public java.util.List<E> read(byte[] json, int offset, int length, JqMapper mapper) {
+                return readList(json, offset, length, elementReader, mapper);
+            }
         };
     }
 
@@ -387,6 +428,11 @@ public interface DirectReader<T> {
             @Override
             public E[] read(byte[] json, JqMapper mapper) {
                 return readList(json, elementReader, mapper).toArray(empty);
+            }
+
+            @Override
+            public E[] read(byte[] json, int offset, int length, JqMapper mapper) {
+                return readList(json, offset, length, elementReader, mapper).toArray(empty);
             }
         };
     }
