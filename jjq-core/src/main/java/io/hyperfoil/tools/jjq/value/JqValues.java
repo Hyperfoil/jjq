@@ -341,7 +341,13 @@ public final class JqValues {
 
     private static final HybridPool<BytOutput> BYTE_SERIALIZER_BUFFER = new HybridPool<>(
             () -> new BytOutput(SERIALIZE_BUFFER_INIT),
-            out -> out.buf.length <= SERIALIZE_BUFFER_MAX_RETAINED);
+            // poolCompatible() must be part of the check: an exact-size
+            // buffer that spilled and was discarded without a rawBytes()
+            // merge holds a multi-MB parked overflowHead behind a small
+            // spill buffer, which passes the length check alone — and its
+            // park-on-grow behavior would silently truncate the direct
+            // buf/pos release paths once pooled.
+            out -> out.buf.length <= SERIALIZE_BUFFER_MAX_RETAINED && out.poolCompatible());
 
     /** Returns the per-thread L1 intern cache on platform threads, or null on virtual threads. */
     private static InternSlot[] internL1() {
@@ -699,9 +705,14 @@ public final class JqValues {
      * would grow past retention and be discarded on release, re-paying
      * the full growth chain on every request.
      *
-     * <p>Both variants release through {@link #discardByteBuffer(BytOutput)}:
-     * the unpooled variant fails the retention check and becomes garbage
-     * without ever entering the pool.</p>
+     * <p>Both variants are safe with every release path. The pooled
+     * variant re-enters the pool when within retention; the exact-size
+     * variant never enters it — if its output expands past the
+     * reservation, {@code grow} parks the primary array in an overflow
+     * head, which {@link #releaseByteBuffer(BytOutput)} merges,
+     * {@link #writeByteBuffer(BytOutput, java.io.OutputStream)} drains
+     * head-then-tail, and {@link #discardByteBuffer(BytOutput)} drops
+     * whole (its pool check rejects parked buffers).</p>
      *
      * @param estimatedSize the value's {@link JqValue#estimatedSizeInBytes()}
      *                      (values {@code <= 1} mean unknown and take the
@@ -714,7 +725,10 @@ public final class JqValues {
         }
         BytOutput out = acquireByteBuffer();
         if (estimatedSize > SERIALIZE_BUFFER_INIT) {
-            out.ensureCapacity(withSerializeHeadroom(estimatedSize));
+            // reserveReset (not ensureCapacity): an exact-size replacement
+            // on the just-reset buffer never doubles a smaller retained
+            // buffer past the retention cap and copies no dead bytes.
+            out.reserveReset(byteBufferCapacity(estimatedSize));
         }
         return out;
     }
@@ -783,13 +797,20 @@ public final class JqValues {
     /**
      * Release the thread-local byte buffer, returning its contents as a
      * freshly allocated array (safe ownership transfer — the thread-local
-     * buffer is never aliased to the caller).
+     * buffer is never aliased to the caller). Buffers whose output spilled
+     * past an exact-size reservation (issue #272) merge their parked
+     * overflow head here.
      *
      * @param out the buffer previously obtained from {@link #acquireByteBuffer()}
      * @return the serialized JSON bytes
      */
     public static byte[] releaseByteBuffer(BytOutput out) {
         try {
+            if (out.isParked()) {
+                // toByteArray() assembles head + tail into a fresh array
+                // (never aliases the buffer, unlike the rawBytes() merge).
+                return out.toByteArray();
+            }
             return java.util.Arrays.copyOf(out.buf, out.pos);
         } finally {
             BYTE_SERIALIZER_BUFFER.releaseExclusive(out);
@@ -799,7 +820,9 @@ public final class JqValues {
     /**
      * Write the contents of a byte buffer to an OutputStream without copying,
      * then return the buffer to the pool (applying the retention cap),
-     * also when the write fails.
+     * also when the write fails. Buffers whose output spilled past an
+     * exact-size reservation (issue #272) drain their parked overflow head
+     * first, with no merge copy.
      *
      * @param out the buffer previously obtained from {@link #acquireByteBuffer()}
      * @param os the target stream
@@ -807,7 +830,11 @@ public final class JqValues {
      */
     public static void writeByteBuffer(BytOutput out, java.io.OutputStream os) throws java.io.IOException {
         try {
-            os.write(out.buf, 0, out.pos);
+            if (out.isParked()) {
+                out.writeParkedTo(os);
+            } else {
+                os.write(out.buf, 0, out.pos);
+            }
         } finally {
             BYTE_SERIALIZER_BUFFER.releaseExclusive(out);
         }
@@ -890,6 +917,18 @@ public final class JqValues {
             return SERIALIZE_BUFFER_MAX_RETAINED;
         }
         return cap;
+    }
+
+    /**
+     * Capacity for pooled {@link BytOutput} serialization (issue #272):
+     * headroom clamped at {@code SERIALIZE_BUFFER_MAX_RETAINED} (mirroring
+     * {@link #stringBuilderCapacity}) so estimates just under the cap stay
+     * retained in {@link #BYTE_SERIALIZER_BUFFER} rather than being evicted
+     * on every call. Callers guarantee {@code estimate <= SERIALIZE_BUFFER_MAX_RETAINED}.
+     */
+    private static int byteBufferCapacity(int estimate) {
+        int cap = withSerializeHeadroom(estimate);
+        return cap > SERIALIZE_BUFFER_MAX_RETAINED ? SERIALIZE_BUFFER_MAX_RETAINED : cap;
     }
 
     /**

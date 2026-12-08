@@ -725,10 +725,50 @@ public final class BytOutput {
     }
 
     /** Ensure room for at least {@code needed} additional bytes at the current position. */
-    void ensureCapacity(int needed) {
+    private void ensureCapacity(int needed) {
         if (pos + needed > buf.length) {
             grow(needed);
         }
+    }
+
+    /**
+     * Reserve capacity for a fresh serialization on a just-reset buffer
+     * ({@code pos == 0}, issue #272): when the backing array is too small,
+     * replace it with an exact-size allocation. Unlike {@link #grow(int)},
+     * this never doubles past a pool retention cap and copies no dead
+     * bytes — the old contents are stale after {@link #reset()}.
+     */
+    void reserveReset(int capacity) {
+        if (buf.length < capacity) {
+            buf = new byte[capacity];
+        }
+    }
+
+    /**
+     * True when this buffer may re-enter {@link JqValues}' pool: exact-size
+     * buffers (whose {@link #grow} parks the primary array and swaps in a
+     * small spill buffer) and any buffer holding a parked overflow head
+     * must be discarded, never retained — a parked buffer passes a plain
+     * length check on its spill buffer while holding the multi-MB primary
+     * array, and its park-on-grow behavior would silently truncate the
+     * direct {@code buf}/{@code pos} release paths.
+     */
+    boolean poolCompatible() {
+        return !parkOnFirstGrow && overflowHead == null;
+    }
+
+    /** True when a {@link #grow} parked the primary array and the tail lives in the spill buffer. */
+    boolean isParked() {
+        return overflowHead != null;
+    }
+
+    /**
+     * Drain parked contents to the stream head-first without merging:
+     * {@code overflowHead[0, overflowHeadLen)} then {@code buf[0, pos)}.
+     */
+    void writeParkedTo(java.io.OutputStream os) throws java.io.IOException {
+        os.write(overflowHead, 0, overflowHeadLen);
+        os.write(buf, 0, pos);
     }
 
     /** Out-of-line cold path so ensureCapacity stays under C2's MaxInlineSize (35 bytes). */

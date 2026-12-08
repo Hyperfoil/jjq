@@ -117,11 +117,12 @@ class JjqValueServerMessageBodyWriterTest {
 
     @Test
     void escapedExpansionBeyondEstimateStillSerializes() throws Exception {
-        // Escaped source (\n is 2 source bytes -> 1 output byte) and number
-        // expansion (1e-5 -> 0.00001) both make output DIFFER from the
-        // source-length estimate; the pre-sized buffer must grow past the
-        // reservation without corruption (pooled doubling or the exact-size
-        // overflow-parking path).
+        // JSON \n escapes round-trip 2 source bytes -> 2 output bytes
+        // (they exercise the escape path but do not expand); the real
+        // expansion is numeric: 1e-5 (4 source bytes) -> 0.00001 (7 output
+        // bytes), 5000x. Output beyond the source-length estimate must
+        // grow past the reservation without corruption (pooled doubling or
+        // the exact-size overflow-parking path).
         StringBuilder sb = new StringBuilder("{\"vals\":[");
         for (int i = 0; i < 5000; i++) {
             if (i > 0) sb.append(',');
