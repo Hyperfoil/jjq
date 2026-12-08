@@ -1113,8 +1113,6 @@ public class JjqProcessor {
         // order, then constant names — the tree path's handler order).
         Map<Class<?>, Map<String, String>> enumWires = schema.enumWireNames();
 
-        MethodDesc mStrict = MethodDesc.of(JqValues.class, "strictCursor",
-                JqValues.JqCursor.class, byte[].class);
         MethodDesc mStrictSlice = MethodDesc.of(JqValues.class, "strictCursor",
                 JqValues.JqCursor.class, byte[].class, int.class, int.class);
         MethodDesc mBeginDoc = MethodDesc.of(JqValues.JqCursor.class, "beginDocument", boolean.class);
@@ -1481,15 +1479,11 @@ public class JjqProcessor {
                 // reader; flat readers ignore it (everything is baked at
                 // build time).
                 var mapperParam = mc.parameter("mapper", JqMapper.class);
-                mc.body(bc -> {
-                    LocalVar cursor = bc.localVar("cursor",
-                            bc.invokeStatic(mStrict, List.of(json)));
-                    ifNotFallback(bc, bc.invokeVirtual(mBeginDoc, cursor));
-                    ifNotFallback(bc, bc.invokeVirtual(mBeginObj, cursor));
-                    ReaderLoopState state = emitFieldLoop.emit(bc, cursor, mc.this_(), mapperParam, hasNested);
-                    ifNotFallback(bc, bc.invokeVirtual(mEnd, cursor));
-                    emitTail.accept(state, bc);
-                });
+                mc.body(bc -> bc.return_(bc.invokeInterface(
+                        MethodDesc.of(DirectReader.class, "read", Object.class,
+                                byte[].class, int.class, int.class, JqMapper.class),
+                        mc.this_(), List.of(json, Const.of(0),
+                                json.length(), mapperParam))));
             });
             cc.method("read", mc -> {
                 // Slice variant (issue #270): identical framing over

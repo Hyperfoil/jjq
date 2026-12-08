@@ -174,10 +174,12 @@ class FromJsonStrictSliceTest {
     }
 
     /**
-     * A minimal generated-reader stand-in: slice read with the exact
-     * generated framing — beginDocument, field decode, end-of-input check
-     * BEFORE the constructor invocation (#260 syntax-before-binding), and
-     * fallback on any deviation.
+     * A minimal generated-reader stand-in mirroring the generated shape
+     * exactly: a shared {@code readObject(cursor, checkEnd)} where the
+     * end-of-input check (gated by {@code checkEnd}) runs BEFORE the
+     * constructor invocation (#260) — {@code read} passes {@code true},
+     * {@code readAt} (list elements, #261 partial-state design) passes
+     * {@code false} and the list reader owns endInput at the array level.
      */
     private static final class ProtocolReader implements DirectReader<UserDto> {
         int constructorInvocations;
@@ -194,6 +196,15 @@ class FromJsonStrictSliceTest {
         public UserDto read(byte[] json, int offset, int length, JqMapper mapper) {
             JqValues.JqCursor c = JqValues.strictCursor(json, offset, length);
             if (!c.beginDocument()) throw DirectReadFallbackException.INSTANCE;
+            return readObject(c, true);
+        }
+
+        @Override
+        public UserDto readAt(JqValues.JqCursor c, JqMapper mapper) {
+            return readObject(c, false);
+        }
+
+        private UserDto readObject(JqValues.JqCursor c, boolean checkEnd) {
             if (!c.beginObject()) throw DirectReadFallbackException.INSTANCE;
             byte[][] known = {"name".getBytes(StandardCharsets.UTF_8),
                     "age".getBytes(StandardCharsets.UTF_8),
@@ -221,9 +232,9 @@ class FromJsonStrictSliceTest {
                     }
                 }
             }
-            // End-of-input check BEFORE construction: user code never runs
-            // on syntactically invalid input (#260).
-            if (!c.endInput()) throw DirectReadFallbackException.INSTANCE;
+            // End-of-input check BEFORE construction on the document route:
+            // user code never runs on syntactically invalid input (#260).
+            if (checkEnd && !c.endInput()) throw DirectReadFallbackException.INSTANCE;
             constructorInvocations++;
             if (name == null) {
                 throw new JqMapperException("Missing required field \"name\" for UserDto");
@@ -281,10 +292,11 @@ class FromJsonStrictSliceTest {
     void sliceRegisteredListAndArrayReadersDecodeNatively() {
         // Registered list/array readers (the Quarkus POST List<T>/T[]
         // shape) take the zero-copy route: the slice overload dispatches
-        // reader.read(json, offset, length, mapper), not a copy.
-        DirectReader<UserDto> element = new ProtocolReader();
+        // reader.read(json, offset, length, mapper), and the element reader
+        // constructs each element through readAt (no tree fallback).
+        ProtocolReader listElement = new ProtocolReader();
         JqMapper withList = JqMapper.builder()
-                .registerDirectListReader(UserDto.class, DirectReader.listOf(element))
+                .registerDirectListReader(UserDto.class, DirectReader.listOf(listElement))
                 .build();
         String doc = "[{\"name\":\"a\",\"age\":1,\"active\":true},{\"name\":\"b\",\"age\":2,\"active\":false}]";
         byte[] owned = doc.getBytes(StandardCharsets.UTF_8);
@@ -295,13 +307,26 @@ class FromJsonStrictSliceTest {
         };
         List<UserDto> expected = withList.fromJsonStrict(owned, listOfUsers);
         byte[] buf = padded(doc, 12);
-        assertEquals(expected, withList.fromJsonStrict(buf, 12, owned.length, listOfUsers));
+        List<UserDto> actual = withList.fromJsonStrict(buf, 12, owned.length, listOfUsers);
+        assertEquals(expected, actual);
+        // 2 elements constructed per list decode (owned + slice) — the
+        // readAt path served both, never the tree fallback.
+        assertEquals(4, listElement.constructorInvocations,
+                "both list decodes construct through readAt");
 
+        ProtocolReader arrayElement = new ProtocolReader();
         JqMapper withArray = JqMapper.builder()
-                .registerDirectArrayReader(UserDto.class, DirectReader.arrayOf(UserDto.class, element))
+                .registerDirectArrayReader(UserDto.class,
+                        DirectReader.arrayOf(UserDto.class, arrayElement))
                 .build();
-        assertArrayEquals(withArray.fromJsonStrict(owned, UserDto[].class),
-                withArray.fromJsonStrict(buf, 12, owned.length, UserDto[].class));
+        // T[] endpoints reach the Type overload's array branch (the reader
+        // registry is keyed by the ELEMENT type), so route through Type.
+        Type userArrayType = UserDto[].class;
+        UserDto[] expectedArray = withArray.fromJsonStrict(owned, userArrayType);
+        UserDto[] actualArray = withArray.fromJsonStrict(buf, 12, owned.length, userArrayType);
+        assertArrayEquals(expectedArray, actualArray);
+        assertEquals(4, arrayElement.constructorInvocations,
+                "both array decodes construct through readAt");
     }
 
     @Test

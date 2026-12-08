@@ -113,23 +113,26 @@ class StrictCursorSliceTest {
 
     @Test
     void sliceCursorErrorPositionsAreSliceRelative() {
-        // Malformed doc inside a padded buffer: the strict cursor over the
-        // slice fails with the same position as the owned copy, and
-        // parseStrict slice-vs-owned agrees independently.
-        String bad = "{\"name\":}";
+        // Invalid escape inside a string: readString throws a positioned
+        // strict error — the slice cursor must report the same position as
+        // the owned copy (positions are relative to the slice start).
+        String bad = "{\"name\":\"a\\q\"}";
         byte[] owned = utf8(bad);
         byte[] buf = new byte[owned.length + 32];
         java.util.Arrays.fill(buf, (byte) ' ');
         System.arraycopy(owned, 0, buf, 32, owned.length);
 
-        // Cursor-driver parity (owned vs slice through the same protocol)
+        // Cursor-driver parity (owned vs slice through the same protocol):
+        // readString throws with a line/column computed from the reader base.
         String cursorOwned = assertThrows(IllegalArgumentException.class,
                 () -> driveStrictCursor(owned, 0, owned.length)).getMessage();
         String cursorSlice = assertThrows(IllegalArgumentException.class,
                 () -> driveStrictCursor(buf, 32, owned.length)).getMessage();
         assertEquals(cursorOwned, cursorSlice);
+        assertTrue(cursorOwned.contains("at line 1, column"),
+                "cursor error carries a position: " + cursorOwned);
 
-        // parseStrict parity (owned vs slice)
+        // parseStrict parity (owned vs slice) through the tree machinery
         String parseOwned = assertThrows(IllegalArgumentException.class,
                 () -> JqValues.parseStrict(owned)).getMessage();
         String parseSlice = assertThrows(IllegalArgumentException.class,
@@ -164,39 +167,23 @@ class StrictCursorSliceTest {
 
     @Test
     void sliceCursorDuplicateDetectionWithinSlice() {
-        // Duplicate keys inside a slice: driving strictCursor must fail
-        // identically to the owned copy (reader-level duplicate policy).
+        // Duplicate keys are a TREE-level concern (callers track presence
+        // bits; the cursor's fieldIndexHashed re-matches by design), so the
+        // meaningful slice pin is tree parity: parseStrict over the slice
+        // window rejects duplicates identically to the owned copy.
         String dup = "{\"a\":1,\"a\":2}";
         byte[] owned = utf8(dup);
         byte[] buf = new byte[owned.length + 4];
         java.util.Arrays.fill(buf, (byte) 'q');
         System.arraycopy(owned, 0, buf, 4, owned.length);
 
-        byte[][] known = {utf8("a")};
-        int[] hashes = {JqValues.hashFieldName(known[0], 0, 1)};
-        // Owned copy: the second nextField lands on the duplicate key; the
-        // shared strict machinery rejects it through fieldIndexHashed's
-        // duplicate tracking.
-        java.util.function.BiFunction<byte[], Integer, Exception> drive = (b, off) -> {
-            try {
-                JqValues.JqCursor c = JqValues.strictCursor(b, off, b.length - off);
-                if (!c.beginDocument() || !c.beginObject()) return null;
-                while (c.nextField()) {
-                    c.fieldIndexHashed(known, hashes);
-                    if (!c.expectColon()) return null;
-                    c.readInt();
-                }
-                return null;
-            } catch (Exception e) {
-                return e;
-            }
-        };
-        Exception ownedError = drive.apply(owned, 0);
-        Exception sliceError = drive.apply(buf, 4);
-        assertEquals(ownedError == null, sliceError == null, "duplicate detection parity");
-        if (ownedError != null) {
-            assertEquals(ownedError.getMessage(), sliceError.getMessage());
-        }
+        String ownedError = assertThrows(IllegalArgumentException.class,
+                () -> JqValues.parseStrict(owned)).getMessage();
+        String sliceError = assertThrows(IllegalArgumentException.class,
+                () -> JqValues.parseStrict(buf, 4, owned.length, ParseOptions.defaults()))
+                .getMessage();
+        assertEquals(ownedError, sliceError, "duplicate-key error parity through the slice");
+        assertTrue(ownedError.contains("Duplicate"), "duplicate actually rejected: " + ownedError);
     }
 
     @Test
