@@ -24,11 +24,28 @@ final class CollectionSupport {
 
     private CollectionSupport() {}
 
+    /**
+     * Verdict cache for {@link #isDirectlyMappable(Class)}: every REST
+     * response, request, and Hibernate JSON-column access consults it, and
+     * the three {@code isAnnotationPresent} lookups behind it (annotation
+     * map + {@code Class.annotationData()} each) miss expensively on
+     * collection/map runtime classes before the {@code instanceof} fallback
+     * (issue #269). A {@code ClassValue} hit is a zero-allocation array
+     * load, thread-safe by construction, and exact: annotations on a loaded
+     * class never change.
+     */
+    private static final ClassValue<Boolean> DIRECTLY_MAPPABLE = new ClassValue<>() {
+        @Override
+        protected Boolean computeValue(Class<?> type) {
+            return type.isAnnotationPresent(JqMapped.class)
+                    || type.isAnnotationPresent(JqType.class)
+                    || type.isAnnotationPresent(JqKeys.class);
+        }
+    };
+
     /** Raw types bound directly: records, POJOs, and polymorphic families. */
     static boolean isDirectlyMappable(Class<?> type) {
-        return type.isAnnotationPresent(JqMapped.class)
-                || type.isAnnotationPresent(JqType.class)
-                || type.isAnnotationPresent(JqKeys.class);
+        return DIRECTLY_MAPPABLE.get(type);
     }
 
     /**
@@ -101,10 +118,10 @@ final class CollectionSupport {
     private static boolean isMappableElement(Type type) {
         Class<?> element = upperBound(type);
         if (element == null) return false;
-        return element.isAnnotationPresent(JqMapped.class)
-                || element.isAnnotationPresent(JqType.class)
-                || element.isAnnotationPresent(JqKeys.class)
-                || JqValue.class.isAssignableFrom(element);
+        // Routed through the verdict cache: collection responses pay this
+        // per response (their own runtime class is a cached miss), and the
+        // three annotation lookups are the expensive part of the check.
+        return isDirectlyMappable(element) || JqValue.class.isAssignableFrom(element);
     }
 
     /** Map keys stay strings on the wire (Jackson parity). */

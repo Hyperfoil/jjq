@@ -720,4 +720,81 @@ class JqMappedMessageBodyTest {
         assertEquals(java.util.List.of(new SimpleUser("Alice", 30, true)), result);
         assertEquals(0, stub.invocations);
     }
+
+    // ---- isDirectlyMappable verdict cache (#269) ----
+
+    /** Annotated custom collection subclass: must stay directly mappable through the cache. */
+    @JqMapped
+    static class MappedCollection extends java.util.AbstractList<SimpleUser> {
+        private final java.util.List<SimpleUser> delegate = java.util.List.of();
+        @Override public SimpleUser get(int index) { return delegate.get(index); }
+        @Override public int size() { return delegate.size(); }
+    }
+
+    @Test
+    void isDirectlyMappableVerdictsAreExactAndStable() {
+        // Annotated shapes stay true — including the custom-collection
+        // subclass the issue calls out as an exact-semantics case.
+        assertTrue(CollectionSupport.isDirectlyMappable(SimpleUser.class));
+        assertTrue(CollectionSupport.isDirectlyMappable(MappedCollection.class));
+        assertTrue(CollectionSupport.isDirectlyMappable(PolyFamily.class));
+        assertTrue(CollectionSupport.isDirectlyMappable(KeyFamily.class));
+        // Unannotated runtime classes stay false across collection/map/scalar shapes.
+        assertFalse(CollectionSupport.isDirectlyMappable(java.util.ArrayList.class));
+        assertFalse(CollectionSupport.isDirectlyMappable(java.util.List.of().getClass()));
+        assertFalse(CollectionSupport.isDirectlyMappable(java.util.HashMap.class));
+        assertFalse(CollectionSupport.isDirectlyMappable(String.class));
+        assertFalse(CollectionSupport.isDirectlyMappable(int.class));
+        assertFalse(CollectionSupport.isDirectlyMappable(PlainRecord.class));
+        // Repeated queries return the same verdict (cache stability).
+        for (int i = 0; i < 10_000; i++) {
+            assertTrue(CollectionSupport.isDirectlyMappable(SimpleUser.class));
+            assertFalse(CollectionSupport.isDirectlyMappable(java.util.ArrayList.class));
+        }
+    }
+
+    @Test
+    void collectionElementRoutingStaysExact() {
+        // bindsThroughMapper keeps accepting homogeneous mappable elements,
+        // JqValue elements, and string-keyed maps; declining everything else.
+        assertTrue(CollectionSupport.bindsThroughMapper(listOfUsers()));
+        assertTrue(CollectionSupport.bindsThroughMapper(
+                new java.lang.reflect.ParameterizedType() {
+                    @Override public java.lang.reflect.Type[] getActualTypeArguments() {
+                        return new java.lang.reflect.Type[]{JqValue.class};
+                    }
+                    @Override public java.lang.reflect.Type getRawType() { return java.util.List.class; }
+                    @Override public java.lang.reflect.Type getOwnerType() { return null; }
+                }));
+        assertTrue(CollectionSupport.bindsThroughMapper(
+                new java.lang.reflect.ParameterizedType() {
+                    @Override public java.lang.reflect.Type[] getActualTypeArguments() {
+                        return new java.lang.reflect.Type[]{String.class, SimpleUser.class};
+                    }
+                    @Override public java.lang.reflect.Type getRawType() { return java.util.Map.class; }
+                    @Override public java.lang.reflect.Type getOwnerType() { return null; }
+                }));
+        assertFalse(CollectionSupport.bindsThroughMapper(
+                new java.lang.reflect.ParameterizedType() {
+                    @Override public java.lang.reflect.Type[] getActualTypeArguments() {
+                        return new java.lang.reflect.Type[]{PlainRecord.class};
+                    }
+                    @Override public java.lang.reflect.Type getRawType() { return java.util.List.class; }
+                    @Override public java.lang.reflect.Type getOwnerType() { return null; }
+                }));
+        assertFalse(CollectionSupport.bindsThroughMapper(
+                new java.lang.reflect.ParameterizedType() {
+                    @Override public java.lang.reflect.Type[] getActualTypeArguments() {
+                        return new java.lang.reflect.Type[]{SimpleUser.class, SimpleUser.class};
+                    }
+                    @Override public java.lang.reflect.Type getRawType() { return java.util.Map.class; }
+                    @Override public java.lang.reflect.Type getOwnerType() { return null; }
+                }));
+        // End-to-end dispatch verdicts through the cached path.
+        assertTrue(JqMappedMessageBodyWriter.handlesType(SimpleUser.class, SimpleUser.class));
+        assertTrue(JqMappedMessageBodyWriter.handlesType(java.util.ArrayList.class, listOfUsers()));
+        assertTrue(JqMappedMessageBodyReader.dispatchMode(java.util.ArrayList.class, listOfUsers())
+                == JqMappedMessageBodyReader.MODE_COLLECTION);
+        assertFalse(JqMappedMessageBodyWriter.handlesType(PlainRecord.class, PlainRecord.class));
+    }
 }
