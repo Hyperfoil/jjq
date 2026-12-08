@@ -261,7 +261,20 @@ public interface DirectReader<T> {
      * tree allocation.
      */
     static <E> java.util.List<E> readList(byte[] json, DirectReader<E> elemReader, JqMapper mapper) {
-        var cursor = JqValues.strictCursor(json);
+        return readList(json, 0, json.length, elemReader, mapper);
+    }
+
+    /**
+     * Slice variant of {@link #readList(byte[], DirectReader, JqMapper)}
+     * (issue #270): decodes the document in {@code json[offset, offset +
+     * length)} without copying the slice. The element reader materializes
+     * every value, so the input array is never retained; callers whose
+     * buffer is borrowed (e.g. a heap-backed Netty {@code ByteBuf}) stay
+     * zero-copy through the direct path.
+     */
+    static <E> java.util.List<E> readList(byte[] json, int offset, int length,
+            DirectReader<E> elemReader, JqMapper mapper) {
+        var cursor = JqValues.strictCursor(json, offset, length);
         if (!cursor.beginDocument()) throw DirectReadFallbackException.INSTANCE;
         if (!cursor.beginArray()) throw DirectReadFallbackException.INSTANCE;
         var list = new java.util.ArrayList<E>();
@@ -303,6 +316,20 @@ public interface DirectReader<T> {
     static <E> E[] readArray(byte[] json, Class<E> componentType,
             DirectReader<E> elemReader, JqMapper mapper) {
         java.util.List<E> list = readList(json, elemReader, mapper);
+        E[] arr = (E[]) java.lang.reflect.Array.newInstance(componentType, list.size());
+        return list.toArray(arr);
+    }
+
+    /**
+     * Slice variant of {@link #readArray(byte[], Class, DirectReader, JqMapper)}
+     * (issue #270): decodes the document in {@code json[offset, offset +
+     * length)} without copying the slice (see
+     * {@link #readList(byte[], int, int, DirectReader, JqMapper)}).
+     */
+    @SuppressWarnings("unchecked")
+    static <E> E[] readArray(byte[] json, int offset, int length, Class<E> componentType,
+            DirectReader<E> elemReader, JqMapper mapper) {
+        java.util.List<E> list = readList(json, offset, length, elemReader, mapper);
         E[] arr = (E[]) java.lang.reflect.Array.newInstance(componentType, list.size());
         return list.toArray(arr);
     }

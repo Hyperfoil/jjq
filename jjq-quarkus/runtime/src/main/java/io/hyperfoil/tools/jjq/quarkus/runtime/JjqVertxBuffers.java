@@ -76,4 +76,54 @@ final class JjqVertxBuffers {
         }
         return JqMappedMessageBodyReader.readAllBytes(context.getInputStream());
     }
+
+    /**
+     * A request body as a byte slice: either an owned copy or a borrowed
+     * window into a larger buffer (issue #270). Borrowed slices are only
+     * valid for decodes that never retain the backing array — the
+     * {@code RoutingContext} owns the buffer for the duration of the
+     * request.
+     */
+    record BodySlice(byte[] data, int offset, int length, boolean borrowed) {}
+
+    /**
+     * Read the request body as a slice (issue #270): when Vert.x buffered
+     * the body in a heap-backed Netty {@code ByteBuf} (the
+     * {@code BodyHandler} default on Vert.x 5), expose
+     * {@code (array, arrayOffset + readerIndex, readableBytes)} directly —
+     * zero {@code byte[]} allocation, zero copy. Direct or composite
+     * buffers, and {@code InputStream} paths, produce an owned copy.
+     */
+    static BodySlice readBodySlice(ServerRequestContext context) throws IOException {
+        if (context instanceof VertxResteasyReactiveRequestContext vertxCtx
+                && !vertxCtx.hasInputStream()) {
+            RequestBody body = vertxCtx.getContext().body();
+            if (body != null) {
+                Buffer buf = body.buffer();
+                if (buf != null) {
+                    return sliceOf(buf);
+                }
+            }
+        }
+        byte[] bytes = JqMappedMessageBodyReader.readAllBytes(context.getInputStream());
+        return new BodySlice(bytes, 0, bytes.length, false);
+    }
+
+    /**
+     * Slice of a Vert.x {@link Buffer}: heap-backed buffers expose their
+     * array zero-copy; anything else copies once. The buffer is owned by
+     * the {@code RoutingContext} — never retained or released here, only
+     * read synchronously during body decoding.
+     */
+    static BodySlice sliceOf(Buffer buf) {
+        if (buf instanceof io.vertx.core.internal.buffer.BufferInternal internal) {
+            ByteBuf bb = internal.getByteBuf();
+            if (bb != null && bb.hasArray()) {
+                return new BodySlice(bb.array(), bb.arrayOffset() + bb.readerIndex(),
+                        bb.readableBytes(), true);
+            }
+        }
+        byte[] copy = buf.getBytes();
+        return new BodySlice(copy, 0, copy.length, false);
+    }
 }

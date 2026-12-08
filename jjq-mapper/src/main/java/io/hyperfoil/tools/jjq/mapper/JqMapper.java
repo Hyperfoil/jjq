@@ -821,6 +821,126 @@ public final class JqMapper {
         return fromJqValue(value, type);
     }
 
+    /**
+     * Slice variant of {@link #fromJsonStrict(byte[], Class)} (issue #270):
+     * decodes the document in {@code json[offset, offset + length)}.
+     *
+     * <p>When a direct reader with positional decoding is available
+     * (compile-time generated readers implement {@code readAt}), the slice
+     * is decoded in place with <b>zero copy</b> — callers may pass a
+     * borrowed buffer (e.g. a heap-backed Netty {@code ByteBuf}'s array),
+     * since generated readers materialize every value and never retain the
+     * input. Every other route — reader fallback, reflection plans,
+     * document reads, tree parses — copies the slice once and takes the
+     * existing whole-array path, because those routes retain the input
+     * array (deferred strings, tape documents). Empty or whitespace-only
+     * input binds null, mirroring the whole-array contract.</p>
+     *
+     * @param json   the buffer holding the document
+     * @param offset the slice start
+     * @param length the slice length
+     * @param type   the target type
+     * @param <T>    the target type
+     * @return the bound value, or null for empty or JSON-null input
+     * @throws IllegalArgumentException on malformed input (positions
+     *         relative to the slice start, as
+     *         {@link JqValues#parseStrict(byte[], int, int, ParseOptions)})
+     * @throws JqMapperException on binding failures (paths included)
+     */
+    public <T> T fromJsonStrict(byte[] json, int offset, int length, Class<T> type) {
+        java.util.Objects.checkFromToIndex(offset, offset + length, json.length);
+        if (length == 0) return null;
+        DirectReader<T> reader = resolveDirectReader(type);
+        if (reader != null) {
+            try {
+                JqValues.JqCursor cursor = JqValues.strictCursor(json, offset, length);
+                if (!cursor.beginDocument()) return null;
+                T result = type.cast(reader.readAt(cursor, this));
+                if (!cursor.endInput()) throw DirectReadFallbackException.INSTANCE;
+                return result;
+            } catch (DirectReadFallbackException | UnsupportedOperationException e) {
+                if (e instanceof DirectReadFallbackException dfe
+                        && dfe.partialElementFailure() != null) {
+                    JqValues.parseStrict(json, offset, length, ParseOptions.defaults());
+                    throw dfe.partialElementFailure();
+                }
+                // UnsupportedOperationException: this reader does not
+                // support positional decoding (custom registration) —
+                // fall through to the copy route below.
+            }
+        }
+        return fromJsonStrict(slice(json, offset, length), type);
+    }
+
+    /**
+     * Slice variant of {@link #fromJsonStrict(byte[], Type)} (issue #270):
+     * array and {@code List<E>} targets whose element reader supports
+     * positional decoding run zero-copy over the slice (see
+     * {@link #fromJsonStrict(byte[], int, int, Class)}); every other route
+     * copies once and takes the existing whole-array path.
+     *
+     * @param json   the buffer holding the document
+     * @param offset the slice start
+     * @param length the slice length
+     * @param type   the target type ({@code Class}, {@code List<E>} or
+     *               {@code E[]})
+     * @param <T>    the target type
+     * @return the bound value, or null for empty or JSON-null input
+     * @throws IllegalArgumentException on malformed input (positions included)
+     * @throws JqMapperException on binding failures (paths included)
+     */
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    public <T> T fromJsonStrict(byte[] json, int offset, int length, Type type) {
+        java.util.Objects.checkFromToIndex(offset, offset + length, json.length);
+        if (length == 0) return null;
+        if (type instanceof Class<?> raw && raw.isArray()) {
+            Class<?> element = raw.getComponentType();
+            if (!element.isPrimitive() && directArrayReaderFor(element) == null) {
+                DirectReader<?> elemReader = resolveDirectReader(element);
+                if (elemReader != null) {
+                    try {
+                        return (T) DirectReader.readArray(json, offset, length,
+                                (Class) element, (DirectReader) elemReader, this);
+                    } catch (DirectReadFallbackException e) {
+                        if (e.hasPartialState()) {
+                            return (T) completePartialArray(
+                                    slice(json, offset, length), (Class) element, e, true);
+                        }
+                        // Fall through to the copy route.
+                    }
+                }
+            }
+        } else if (type instanceof ParameterizedType parameterized
+                && parameterized.getRawType() == java.util.List.class
+                && parameterized.getActualTypeArguments().length == 1
+                && parameterized.getActualTypeArguments()[0] instanceof Class<?> element
+                && directListReaderFor((Class) element) == null) {
+            DirectReader<?> elemReader = resolveDirectReader(element);
+            if (elemReader != null) {
+                try {
+                    return (T) DirectReader.readList(json, offset, length,
+                            (DirectReader) elemReader, this);
+                } catch (DirectReadFallbackException e) {
+                    if (e.hasPartialState()) {
+                        return (T) completePartialList(
+                                slice(json, offset, length), (Class) element, e, true);
+                    }
+                    // Fall through to the copy route.
+                }
+            }
+        } else if (type instanceof Class<?> raw
+                && !raw.isPrimitive() && !raw.isInterface()
+                && TypeConverter.routesThroughMapping(raw)) {
+            return (T) fromJsonStrict(json, offset, length, (Class) raw);
+        }
+        return fromJsonStrict(slice(json, offset, length), type);
+    }
+
+    /** Owned copy of a byte slice, for routes that retain the input. */
+    private static byte[] slice(byte[] json, int offset, int length) {
+        return java.util.Arrays.copyOfRange(json, offset, offset + length);
+    }
+
     @SuppressWarnings("unchecked")
     private <T> T fromJqValueInner(JqValue value, Class<T> type) {
         if (type.isEnum()) {

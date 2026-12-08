@@ -1756,6 +1756,42 @@ public final class JqValues {
     }
 
     /**
+     * Open a strict token cursor over a byte slice (issue #270): the document
+     * occupies {@code bytes[offset, offset + length)}. Identical grammar and
+     * options handling to {@link #strictCursor(byte[], ParseOptions)}; error
+     * positions are relative to the slice start, matching
+     * {@link #parseStrict(byte[], int, int, ParseOptions)}.
+     *
+     * <p>Lets callers decode documents living inside a larger buffer (e.g. a
+     * heap-backed Netty {@code ByteBuf}'s array) without copying the slice
+     * first — provided the decode never retains the array (generated
+     * {@code DirectReader}s materialize every value; tree parses do not and
+     * must receive an owned copy).</p>
+     *
+     * @param bytes  the buffer holding the document
+     * @param offset the slice start
+     * @param length the slice length
+     * @return a cursor positioned before the slice
+     */
+    public static JqCursor strictCursor(byte[] bytes, int offset, int length) {
+        return new JqCursor(bytes, offset, length, ParseOptions.defaults());
+    }
+
+    /**
+     * Open a strict token cursor over a byte slice with explicit options
+     * (see {@link #strictCursor(byte[], int, int)}).
+     *
+     * @param bytes   the buffer holding the document
+     * @param offset  the slice start
+     * @param length  the slice length
+     * @param options the strict-parse options (non-null)
+     * @return a cursor positioned before the slice
+     */
+    public static JqCursor strictCursor(byte[] bytes, int offset, int length, ParseOptions options) {
+        return new JqCursor(bytes, offset, length, options);
+    }
+
+    /**
      * Strict single-object token cursor for generated typed readers
      * (issue #172).
      *
@@ -1849,13 +1885,18 @@ public final class JqValues {
         private int positionalHint;
 
         private JqCursor(byte[] bytes, ParseOptions options) {
-            validateStrictInput(bytes, 0, bytes.length, options);
+            this(bytes, 0, bytes.length, options);
+        }
+
+        private JqCursor(byte[] bytes, int offset, int length, ParseOptions options) {
+            validateStrictInput(bytes, offset, length, options);
             this.options = options;
-            JsonByteReader reader = new JsonByteReader(bytes, 0, bytes.length);
+            JsonByteReader reader = new JsonByteReader(bytes, offset, offset + length);
             reader.strict = true;
+            reader.base = offset;
             reader.maxDepth = options.maxDepth();
             reader.setDuplicatePolicy(options.duplicatePolicy());
-        reader.loneReplace = options.loneSurrogatePolicy() == ParseOptions.LoneSurrogatePolicy.REPLACE;
+            reader.loneReplace = options.loneSurrogatePolicy() == ParseOptions.LoneSurrogatePolicy.REPLACE;
             this.r = reader;
         }
 
@@ -1869,14 +1910,17 @@ public final class JqValues {
             JsonByteReader r = this.r;
             byte[] d = r.data;
             int e = r.end;
-            int p = 0;
+            // Start at the reader's position: zero for whole-buffer cursors,
+            // the slice start for strictCursor(bytes, offset, length) (#270).
+            int docStart = r.pos;
+            int p = docStart;
             while (p < e && isWsByte(d[p])) p++;
             if (p >= e) return false;
             if (e - p >= 3 && (d[p] & 0xFF) == 0xEF
                     && (d[p + 1] & 0xFF) == 0xBB && (d[p + 2] & 0xFF) == 0xBF) {
                 if (options.bomPolicy() == ParseOptions.BomPolicy.REJECT) {
                     StringBuilder sb = new StringBuilder("Byte-order mark (BOM) rejected");
-                    appendPosition(sb, d, 0, p);
+                    appendPosition(sb, d, docStart, p);
                     throw new IllegalArgumentException(sb.toString());
                 }
                 p += 3;

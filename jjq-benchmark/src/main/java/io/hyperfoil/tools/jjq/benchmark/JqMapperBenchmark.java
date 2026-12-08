@@ -93,6 +93,9 @@ public class JqMapperBenchmark {
     // Large-integer fixtures (values outside the JqNumber value cache)
     private String idsJson;
     private byte[] idsJsonBytes;
+    /** Padding prefix/suffix around idsJsonBytes for slice benchmarks (#270). */
+    private static final int PAD = 64;
+    private byte[] paddedIdsBytes;
     private byte[] idsReorderedJsonBytes;
     private JqValue idsJqValue;
 
@@ -205,6 +208,9 @@ public class JqMapperBenchmark {
         idsJson = "{\"id\":1732627200000123,\"timestamp\":9223372036854775,"
                 + "\"count\":2000000000,\"tag\":\"ann\"}";
         idsJsonBytes = idsJson.getBytes();
+        paddedIdsBytes = new byte[idsJsonBytes.length + 2 * PAD];
+        java.util.Arrays.fill(paddedIdsBytes, (byte) 'x');
+        System.arraycopy(idsJsonBytes, 0, paddedIdsBytes, PAD, idsJsonBytes.length);
         // Same document with reversed key order: the positional fast
         // path fails on the first key, forcing the generated slow path.
         idsReorderedJsonBytes = ("{\"tag\":\"ann\",\"count\":2000000000,"
@@ -492,6 +498,18 @@ public class JqMapperBenchmark {
     @Benchmark
     public BenchmarkRecords.GenIdsRecord deser_ids_jjq_generated_fromBytes() {
         return jqMapper.fromJson(idsJsonBytes, BenchmarkRecords.GenIdsRecord.class);
+    }
+
+    /**
+     * Zero-copy slice decode (issue #270): the same generated-reader path
+     * driven from a padded buffer via
+     * {@code fromJsonStrict(bytes, offset, length, type)} — the shape the
+     * Quarkus reader serves for heap-buffered Vert.x request bodies.
+     */
+    @Benchmark
+    public BenchmarkRecords.GenIdsRecord deser_ids_jjq_generated_fromBytesSlice() {
+        return jqMapper.fromJsonStrict(paddedIdsBytes, PAD, idsJsonBytes.length,
+                BenchmarkRecords.GenIdsRecord.class);
     }
 
     /** Control: steady state on a stable tree through the generated mapping. */

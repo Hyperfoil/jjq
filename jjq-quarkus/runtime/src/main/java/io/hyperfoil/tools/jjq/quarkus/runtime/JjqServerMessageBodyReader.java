@@ -127,10 +127,14 @@ public class JjqServerMessageBodyReader implements ServerMessageBodyReader<Objec
     public Object readFrom(Class<Object> type, Type genericType,
             MediaType mediaType, ServerRequestContext context)
             throws WebApplicationException, IOException {
-        byte[] bytes = JjqVertxBuffers.readBodyBytes(context);
+        // Zero-copy slice from heap-buffered Vert.x bodies (issue #270):
+        // generated readers decode borrowed arrays without retention; the
+        // slice overloads copy internally on every retaining route.
+        JjqVertxBuffers.BodySlice slice = JjqVertxBuffers.readBodySlice(context);
         Type effectiveType = genericType != null ? genericType : type;
         return JqMappedMessageBodyReader.decodeBytes(
-                mapper, type, effectiveType, cachedMode(type, genericType), bytes);
+                mapper, type, effectiveType, cachedMode(type, genericType),
+                slice.data(), slice.offset(), slice.length());
     }
 
     @Override

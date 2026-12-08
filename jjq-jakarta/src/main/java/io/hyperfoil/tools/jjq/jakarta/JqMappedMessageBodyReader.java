@@ -130,28 +130,44 @@ public class JqMappedMessageBodyReader implements MessageBodyReader<Object> {
      */
     public static Object decodeBytes(JqMapper mapper, Class<?> type, Type genericType,
                                      int mode, byte[] bytes) {
+        return decodeBytes(mapper, type, genericType, mode, bytes, 0, bytes.length);
+    }
+
+    /**
+     * Slice variant of {@link #decodeBytes(JqMapper, Class, Type, int, byte[])}
+     * (issue #270): the document occupies {@code bytes[offset, offset +
+     * length)}. Direct and collection routes decode the slice in place when
+     * the underlying reader supports positional decoding (generated
+     * readers — zero copy, safe for borrowed buffers); every retaining
+     * route (tree fallback) copies the slice first.
+     *
+     * @param mapper the mapper binding the body's types
+     * @param type   the declared or runtime body class
+     * @param genericType the generic body type
+     * @param mode   a previously computed dispatch mode
+     * @param bytes  the buffer holding the body
+     * @param offset the slice start
+     * @param length the slice length
+     * @return the bound value (null for empty or JSON-null bodies)
+     */
+    public static Object decodeBytes(JqMapper mapper, Class<?> type, Type genericType,
+                                     int mode, byte[] bytes, int offset, int length) {
         try {
             if (mode == MODE_DIRECT) {
-                // Strict bytes-to-target dispatch: a registered direct
-                // reader decodes without a tree parse, otherwise this is
-                // exactly the strict parse-plus-map path below (empty and
-                // JSON-null bodies bind null, mirroring Jackson).
-                return mapper.fromJsonStrict(bytes, type);
+                // Zero-copy through generated readers when available; the
+                // slice overloads copy internally on every retaining route.
+                return mapper.fromJsonStrict(bytes, offset, length, type);
             }
             if (mode == MODE_COLLECTION) {
-                // Homogeneous collections: List<E>/E[] targets with a
-                // registered direct reader decode element-by-element
-                // without a tree; every other shape (and every fallback)
-                // runs the strict parse-plus-bind route inside, with the
-                // same empty/JSON-null semantics.
-                return mapper.fromJsonStrict(bytes, genericType);
+                return mapper.fromJsonStrict(bytes, offset, length, genericType);
             }
-            if (bytes.length == 0) {
+            if (length == 0) {
                 return null;
             }
+            byte[] slice = java.util.Arrays.copyOfRange(bytes, offset, offset + length);
             final JqValue value;
             try {
-                value = JqValues.parseStrict(bytes);
+                value = JqValues.parseStrict(slice);
             } catch (IllegalArgumentException e) {
                 throw JqBadRequestException.of("Invalid JSON request body", e);
             }
