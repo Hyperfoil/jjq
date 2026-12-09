@@ -125,6 +125,9 @@ public class JjqProcessor {
     /** Cursor read for plain-enum fields (#206): Enum.valueOf on the wire name. */
     private static final MethodDesc M_READ_ENUM = MethodDesc.of(
             JqValues.JqCursor.class, "readEnum", java.lang.Enum.class, Class.class);
+    /** Cursor classification of an enum value token against baked spellings (#277). */
+    private static final MethodDesc M_INDEX_ENUM_VALUE = MethodDesc.of(
+            JqValues.JqCursor.class, "indexEnumValue", int.class, byte[][].class, int[].class);
     /** Bridges for nested fields, collection elements and map values (#206/#7/#262):
      *  convert non-user failures into whole-document fallback while propagating
      *  user constructor/setter failures with their enclosing path segments. */
@@ -1231,42 +1234,67 @@ public class JjqProcessor {
             }
             // Wire-name lookup helpers, one per referenced enum type (an
             // instance method: gizmo2 offers no static body creator, and
-            // readers are stateless singletons): wire names in declaration
-            // order, then constant names, else null (the caller falls back
-            // so the tree path reports the unknown-constant error with its
-            // attribution).
+            // readers are stateless singletons). Byte-level matching
+            // (issue #277): the helper hands the cursor to
+            // JqCursor.indexEnumValue over baked spelling tables — no
+            // per-field String allocation and no equals chain. Candidates
+            // follow the tree path's handler order: wire names in
+            // declaration order, then constant names no wire entry already
+            // covers (the codegen twin's dedup — a constant whose name
+            // appears as a wire value always resolves through the wire
+            // match first, so its constant-name check was dead). No match
+            // (unknown, escaped, or malformed) returns null and the caller
+            // falls back so the tree path reports the error with its
+            // attribution.
             Map<Class<?>, MethodDesc> wireEnumHelpers = new LinkedHashMap<>();
+            Map<Class<?>, List<String>> wireSpellings = new LinkedHashMap<>();
+            Map<Class<?>, FieldDesc> wireKeyFields = new LinkedHashMap<>();
+            Map<Class<?>, FieldDesc> wireHashFields = new LinkedHashMap<>();
             Set<String> helperNames = new LinkedHashSet<>();
             for (Map.Entry<Class<?>, Map<String, String>> wire : enumWires.entrySet()) {
                 Class<?> enumType = wire.getKey();
+                List<String> spellings = new ArrayList<>();
+                List<String> constants = new ArrayList<>();
+                for (Map.Entry<String, String> entry : wire.getValue().entrySet()) {
+                    spellings.add(entry.getValue());
+                    constants.add(entry.getKey());
+                }
+                for (Object constant : enumType.getEnumConstants()) {
+                    String constantName = ((Enum<?>) constant).name();
+                    if (!wire.getValue().containsValue(constantName)) {
+                        spellings.add(constantName);
+                        constants.add(constantName);
+                    }
+                }
+                wireSpellings.put(enumType, spellings);
                 String methodName = "wire$" + enumType.getSimpleName().replace('$', '_');
                 while (!helperNames.add(methodName)) {
                     methodName = methodName + "$";
                 }
+                FieldDesc enumKeysDesc = cc.field(methodName + "$keys",
+                        fc -> fc.setType(byte[][].class));
+                FieldDesc enumHashesDesc = cc.field(methodName + "$hashes",
+                        fc -> fc.setType(int[].class));
+                wireKeyFields.put(enumType, enumKeysDesc);
+                wireHashFields.put(enumType, enumHashesDesc);
                 MethodDesc md = cc.method(methodName,
                         MethodTypeDesc.of(returnDescOf(enumType),
-                                ClassDesc.of(String.class.getName())),
+                                ClassDesc.of(JqValues.JqCursor.class.getName())),
                         mc -> {
-                            var nameParam = mc.parameter("name", String.class);
+                            var cursorParam = mc.parameter("cursor", JqValues.JqCursor.class);
                             mc.body(bc -> {
-                                for (Map.Entry<String, String> entry : wire.getValue().entrySet()) {
-                                    bc.if_(bc.invokeVirtual(
-                                            MethodDesc.of(String.class, "equals",
-                                                    boolean.class, Object.class),
-                                            nameParam, Const.of(entry.getValue())),
-                                            t -> t.return_(t.getStaticField(
-                                                    FieldDesc.of(enumType, entry.getKey()))));
-                                }
-                                for (Object constant : enumType.getEnumConstants()) {
-                                    String constantName = ((Enum<?>) constant).name();
-                                    bc.if_(bc.invokeVirtual(
-                                            MethodDesc.of(String.class, "equals",
-                                                    boolean.class, Object.class),
-                                            nameParam, Const.of(constantName)),
-                                            t -> t.return_(t.getStaticField(
-                                                    FieldDesc.of(enumType, constantName))));
-                                }
-                                bc.return_(Const.ofNull(enumType));
+                                LocalVar idx = bc.localVar("idx", bc.invokeVirtual(
+                                        M_INDEX_ENUM_VALUE, cursorParam,
+                                        bc.get(mc.this_().field(enumKeysDesc)),
+                                        bc.get(mc.this_().field(enumHashesDesc))));
+                                bc.switch_(idx, sc -> {
+                                    for (int i = 0; i < constants.size(); i++) {
+                                        String constant = constants.get(i);
+                                        sc.caseOf(i, b -> b.return_(b.getStaticField(
+                                                FieldDesc.of(enumType, constant))));
+                                    }
+                                    sc.default_(b -> b.return_(Const.ofNull(enumType)));
+                                });
                             });
                         });
                 wireEnumHelpers.put(enumType, md);
@@ -1301,6 +1329,26 @@ public class JjqProcessor {
                                     int[].class, byte[][].class, int[].class),
                             List.of(mc.this_().field(keysDesc),
                                     mc.this_().field(hashesDesc))));
+                }
+                // Wire-enum spelling tables (issue #277): UTF-8 bytes and
+                // precomputed hashes of each candidate, the same shape the
+                // cursor's value classifier probes.
+                for (Map.Entry<Class<?>, List<String>> enumEntry : wireSpellings.entrySet()) {
+                    List<Expr> wireKeyExprs = new ArrayList<>();
+                    List<Expr> wireHashExprs = new ArrayList<>();
+                    for (String spelling : enumEntry.getValue()) {
+                        byte[] spellingBytes = spelling.getBytes(StandardCharsets.UTF_8);
+                        wireKeyExprs.add(bc.invokeVirtual(
+                                MethodDesc.of(String.class, "getBytes", byte[].class, Charset.class),
+                                Const.of(spelling),
+                                bc.getStaticField(FieldDesc.of(StandardCharsets.class, "UTF_8"))));
+                        wireHashExprs.add(Const.of(JqValues.hashFieldName(
+                                spellingBytes, 0, spellingBytes.length)));
+                    }
+                    bc.set(mc.this_().field(wireKeyFields.get(enumEntry.getKey())),
+                            bc.newArray(ClassDesc.ofDescriptor("[B"), wireKeyExprs));
+                    bc.set(mc.this_().field(wireHashFields.get(enumEntry.getKey())),
+                            bc.newArray(ClassDesc.ofDescriptor("I"), wireHashExprs));
                 }
                 for (Map.Entry<BindingSchema.Field, FieldDesc> nested : nestedReaderFields.entrySet()) {
                     bc.set(mc.this_().field(nested.getValue()), bc.new_(ConstructorDesc.of(
@@ -1945,14 +1993,13 @@ public class JjqProcessor {
                 ifNotFallback(e, e.eq(peek, cString));
                 MethodDesc wireHelper = wireEnumHelpers.get(javaType);
                 if (wireHelper != null) {
-                    // Wire-named: the baked helper matches wire names first
-                    // (declaration order), then constant names — the tree
-                    // path's handler order — and returns null for unknown.
-                    LocalVar s = e.localVar("s_" + field.javaName(),
-                            e.invokeVirtual(mReadString, cursor));
-                    e.ifNull(s, t -> t.throw_(t.getStaticField(FALLBACK_INSTANCE)));
+                    // Wire-named: the baked helper classifies the quoted
+                    // token against the spelling tables (issue #277) — no
+                    // String allocation, no equals chain — and returns null
+                    // for unknown, escaped, or malformed values, so the
+                    // tree path reports the error with its attribution.
                     LocalVar v = e.localVar("v_" + field.javaName(),
-                            e.invokeVirtual(wireHelper, self, s));
+                            e.invokeVirtual(wireHelper, self, cursor));
                     e.ifNull(v, t -> t.throw_(t.getStaticField(FALLBACK_INSTANCE)));
                     e.set(value, v);
                 } else {
@@ -2295,9 +2342,8 @@ public class JjqProcessor {
                 ifNotFallback(e, e.eq(peek, cString));
                 MethodDesc wireHelper = wireEnumHelpers.get(javaType);
                 if (wireHelper != null) {
-                    LocalVar s = e.localVar("es", e.invokeVirtual(mReadString, cursor));
-                    e.ifNull(s, t -> t.throw_(t.getStaticField(FALLBACK_INSTANCE)));
-                    LocalVar v = e.localVar("ev", e.invokeVirtual(wireHelper, self, s));
+                    // Byte-level spelling match (issue #277) — the field-case twin.
+                    LocalVar v = e.localVar("ev", e.invokeVirtual(wireHelper, self, cursor));
                     e.ifNull(v, t -> t.throw_(t.getStaticField(FALLBACK_INSTANCE)));
                     return v;
                 }

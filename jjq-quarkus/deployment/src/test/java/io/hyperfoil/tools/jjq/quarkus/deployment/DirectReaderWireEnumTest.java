@@ -144,6 +144,96 @@ class DirectReaderWireEnumTest {
         assertTrue(e.getMessage().contains("zz"), e.getMessage());
     }
 
+    /**
+     * Escaped spellings (issue #277): byte-level matching bails on the
+     * backslash and falls back — the tree path then decodes the escape and
+     * binds the same constant, so the outcome is identical, just slower.
+     */
+    @Test
+    void escapedWireStringsFallBackAndTreeBinds() throws Throwable {
+        DirectReader<?> reader = DirectReaderNestedTest.loadNestedReader(WithWireEnum.class, oracle);
+        // "wire\u002Dred" decodes to "wire-red" — the direct reader falls
+        // back, the tree binds RED.
+        String doc = "{\"name\":\"ann\",\"color\":\"wire\\u002Dred\",\"tier\":\"BASIC\"}";
+        Outcome outcome = drive(reader, doc);
+        assertTrue(outcome.fellBack(), "escaped spelling falls back");
+        assertEquals(new WithWireEnum("ann", WireColor.RED, Tier.BASIC), outcome.value());
+        // Escaped content in an unrelated position round-trips through the
+        // fallback too ("a\u006Enn" decodes to "annn").
+        String nameDoc = "{\"name\":\"a\\u006Enn\",\"color\":\"wire-blue\",\"tier\":\"BASIC\"}";
+        assertEquals(new WithWireEnum("annn", WireColor.BLUE, Tier.BASIC),
+                drive(reader, nameDoc).value());
+    }
+
+    /**
+     * A constant whose name equals another constant's wire name resolves
+     * through the WIRE match first (the tree path's handler order); the
+     * deduped candidate table skips the dead constant-name check without
+     * changing the outcome (issue #277).
+     */
+    enum Colliding {
+        @JqName("B") A,
+        B
+    }
+
+    @JqMapped
+    record WithColliding(Colliding e) {}
+
+    @Test
+    void collidingWireAndConstantNamesKeepWirePrecedence() throws Throwable {
+        DirectReader<?> reader = DirectReaderNestedTest.loadNestedReader(WithColliding.class, oracle);
+        // "B" is A's wire name — wire precedence binds A, not constant B.
+        assertEquals(new WithColliding(Colliding.A), readDirect(reader, "{\"e\":\"B\"}"));
+        // The bare constant-name spelling of A still binds A.
+        assertEquals(new WithColliding(Colliding.A), readDirect(reader, "{\"e\":\"A\"}"));
+        // Unknown falls back with the tree's error.
+        String doc = "{\"e\":\"C\"}";
+        Outcome outcome = drive(reader, doc);
+        assertTrue(outcome.fellBack(), doc);
+        RuntimeException e = assertThrows(RuntimeException.class, () -> oracle.fromJqValue(
+                JqValues.parseStrict(doc.getBytes(StandardCharsets.UTF_8)),
+                WithColliding.class));
+        assertTrue(e.getMessage().contains("C"), e.getMessage());
+    }
+
+    /** 24 wire-named constants: the table lookup scales past the equals chain. */
+    enum ManyStatus {
+        @JqName("st-open") S00, @JqName("st-pending") S01, @JqName("st-held") S02,
+        @JqName("st-billed") S03, @JqName("st-paid") S04, @JqName("st-void") S05,
+        @JqName("st-refund") S06, @JqName("st-review") S07, @JqName("st-armed") S08,
+        @JqName("st-blocked") S09, @JqName("st-trial") S10, @JqName("st-expired") S11,
+        @JqName("st-grace") S12, @JqName("st-paused") S13, @JqName("st-frozen") S14,
+        @JqName("st-merged") S15, @JqName("st-split") S16, @JqName("st-clone") S17,
+        @JqName("st-archived") S18, @JqName("st-deleted") S19, @JqName("st-shadow") S20,
+        @JqName("st-legacy") S21, @JqName("st-beta") S22, @JqName("st-alpha") S23
+    }
+
+    @JqMapped
+    record WithManyStatus(String name, ManyStatus status, List<ManyStatus> trail) {}
+
+    @Test
+    void manyWireConstantsDecodeDirectly() throws Throwable {
+        DirectReader<?> reader = DirectReaderNestedTest.loadNestedReader(WithManyStatus.class, oracle);
+        // Every wire spelling binds directly (first, middle, last).
+        assertEquals(new WithManyStatus("a", ManyStatus.S00, List.of()),
+                readDirect(reader, "{\"name\":\"a\",\"status\":\"st-open\",\"trail\":[]}"));
+        assertEquals(new WithManyStatus("a", ManyStatus.S11, List.of()),
+                readDirect(reader, "{\"name\":\"a\",\"status\":\"st-expired\",\"trail\":[]}"));
+        assertEquals(new WithManyStatus("a", ManyStatus.S23, List.of()),
+                readDirect(reader, "{\"name\":\"a\",\"status\":\"st-alpha\",\"trail\":[]}"));
+        // Mixed wire spellings as elements, in any order.
+        assertEquals(new WithManyStatus("a", ManyStatus.S05,
+                        java.util.Arrays.asList(ManyStatus.S23, ManyStatus.S00, ManyStatus.S12, null)),
+                readDirect(reader, "{\"name\":\"a\",\"status\":\"st-void\","
+                        + "\"trail\":[\"st-alpha\",\"st-open\",\"st-grace\",null]}"));
+        // Unknown past the table still falls back with the tree's error.
+        String doc = "{\"name\":\"a\",\"status\":\"st-missing\",\"trail\":[]}";
+        Outcome outcome = drive(reader, doc);
+        assertTrue(outcome.fellBack(), doc);
+        assertTrue(String.valueOf(outcome.value()).contains("st-missing"),
+                String.valueOf(outcome.value()));
+    }
+
     @Test
     void schemaCarriesTheWireTables() {
         BindingSchema schema = oracle.bindingSchemaFor(WithWireEnum.class);

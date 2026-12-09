@@ -58,6 +58,18 @@ public class JqDirectReaderFeatureBenchmark {
         @JqName("idle-status") IDLE
     }
 
+    /** Issue #277: a 24-constant wire-named enum, past the equals-chain scale. */
+    public enum BigWireStatus {
+        @JqName("st-open") S00, @JqName("st-pending") S01, @JqName("st-held") S02,
+        @JqName("st-billed") S03, @JqName("st-paid") S04, @JqName("st-void") S05,
+        @JqName("st-refund") S06, @JqName("st-review") S07, @JqName("st-armed") S08,
+        @JqName("st-blocked") S09, @JqName("st-trial") S10, @JqName("st-expired") S11,
+        @JqName("st-grace") S12, @JqName("st-paused") S13, @JqName("st-frozen") S14,
+        @JqName("st-merged") S15, @JqName("st-split") S16, @JqName("st-clone") S17,
+        @JqName("st-archived") S18, @JqName("st-deleted") S19, @JqName("st-shadow") S20,
+        @JqName("st-legacy") S21, @JqName("st-beta") S22, @JqName("st-alpha") S23
+    }
+
     @JqMapped
     public record EnumDoc(String name, Status status, Tier tier, int qty) {}
 
@@ -84,6 +96,9 @@ public class JqDirectReaderFeatureBenchmark {
     public record WireEnumDoc(String name, WireStatus status, List<WireStatus> history) {}
 
     @JqMapped
+    public record BigWireEnumDoc(String name, BigWireStatus status, List<BigWireStatus> trail) {}
+
+    @JqMapped
     public record ExtendedDoc(java.util.UUID id, java.math.BigDecimal amount,
                               java.time.Instant createdAt, java.time.LocalDate day,
                               int[] buckets, Map<String, String> labels) {}
@@ -92,7 +107,7 @@ public class JqDirectReaderFeatureBenchmark {
     public record MapNestedDoc(String name, Map<String, Inner> items) {}
 
     /** Which fixture the current iteration decodes. */
-    @Param({"enum", "alias", "nested", "optional", "wireEnum", "extended", "mapNested"})
+    @Param({"enum", "alias", "nested", "optional", "wireEnum", "wireEnumBig", "extended", "mapNested"})
     public String fixture;
 
     /** ordered: canonical keys; reordered: shuffled; unknown: one unknown key (fallback). */
@@ -111,6 +126,9 @@ public class JqDirectReaderFeatureBenchmark {
             case "optional" -> "{\"name\":\"u042\",\"inner\":{\"a\":\"x\",\"b\":7},\"age\":41}";
             case "wireEnum" -> "{\"name\":\"u042\",\"status\":\"active-status\","
                     + "\"history\":[\"idle-status\",\"active-status\"]}";
+            case "wireEnumBig" -> "{\"name\":\"u042\",\"status\":\"st-expired\","
+                    + "\"trail\":[\"st-alpha\",\"st-open\",\"st-grace\",\"st-void\","
+                    + "\"st-archived\",\"st-pending\",\"st-frozen\",\"st-paid\"]}";
             case "extended" -> "{\"id\":\"550e8400-e29b-41d4-a716-446655440000\","
                     + "\"amount\":12345.67,\"createdAt\":\"2026-12-03T18:30:00Z\","
                     + "\"day\":\"2026-12-03\",\"buckets\":[1,2,3,4,5],"
@@ -129,6 +147,9 @@ public class JqDirectReaderFeatureBenchmark {
                 case "optional" -> "{\"age\":41,\"inner\":{\"b\":7,\"a\":\"x\"},\"name\":\"u042\"}";
                 case "wireEnum" -> "{\"history\":[\"active-status\",\"idle-status\"],"
                         + "\"name\":\"u042\",\"status\":\"idle-status\"}";
+                case "wireEnumBig" -> "{\"trail\":[\"st-paid\",\"st-frozen\",\"st-pending\","
+                        + "\"st-archived\",\"st-void\",\"st-grace\",\"st-open\",\"st-alpha\"],"
+                        + "\"name\":\"u042\",\"status\":\"st-alpha\"}";
                 case "extended" -> "{\"labels\":{\"region\":\"eu-west\",\"env\":\"prod\"},"
                         + "\"buckets\":[1,2,3,4,5],\"day\":\"2026-12-03\","
                         + "\"createdAt\":\"2026-12-03T18:30:00Z\",\"amount\":12345.67,"
@@ -152,6 +173,7 @@ public class JqDirectReaderFeatureBenchmark {
             case "alias" -> AliasDoc.class;
             case "optional" -> OptionalDoc.class;
             case "wireEnum" -> WireEnumDoc.class;
+            case "wireEnumBig" -> BigWireEnumDoc.class;
             case "extended" -> ExtendedDoc.class;
             case "mapNested" -> MapNestedDoc.class;
             default -> NestedDoc.class;

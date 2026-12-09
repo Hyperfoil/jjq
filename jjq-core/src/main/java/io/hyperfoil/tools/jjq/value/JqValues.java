@@ -2277,6 +2277,45 @@ public final class JqValues {
         }
 
         /**
+         * Classify the quoted string at the cursor against candidate enum
+         * wire spellings (issue #277): the value-token twin of
+         * {@link #fieldIndexHashed(byte[][], int[])} with no positional-hint
+         * or comma-state interaction — keys arm those, and value readers
+         * must not. On a match the cursor advances past the closing quote
+         * and the candidate index is returned; {@code -1} falls back for a
+         * non-quote token, escaped content, an unterminated string, or no
+         * match — the tree path then binds and reports with its exact
+         * attribution (escaped spellings decode and bind there).
+         *
+         * @param known  candidate spellings as UTF-8 bytes, lookup
+         *               precedence order (wire names first)
+         * @param hashes {@link #hashFieldName} of each candidate, same order
+         * @return the matched candidate index, or -1 to fall back
+         */
+        public int indexEnumValue(byte[][] known, int[] hashes) {
+            JsonByteReader r = this.r;
+            int p = r.pos;
+            int e = r.end;
+            byte[] d = r.data;
+            if (p >= e || d[p] != '"') return -1;
+            int start = p + 1;
+            long packed = scanAndHashKey(d, start, e);
+            if (packed < 0) return -1;
+            int end = (int) (packed >>> 32);
+            int h = (int) packed;
+            int len = end - start;
+            int n = Math.min(known.length, hashes.length);
+            for (int i = 0; i < n; i++) {
+                if (hashes[i] != h) continue;
+                if (keyEquals(d, start, known[i], len)) {
+                    r.pos = end + 1;
+                    return i;
+                }
+            }
+            return -1;
+        }
+
+        /**
          * SWAR scan for an unescaped key closing quote starting at {@code start}
          * and compute its word-level {@link #hashFieldName} hash. Returns
          * {@code ((long) quotePos << 32) | (hash & 0xFFFFFFFFL)} ({@code >= 0}),
