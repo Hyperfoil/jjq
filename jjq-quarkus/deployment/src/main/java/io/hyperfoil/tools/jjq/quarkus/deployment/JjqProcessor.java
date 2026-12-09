@@ -2527,15 +2527,18 @@ public class JjqProcessor {
                 // inside *_JqMapping, reuse it instead of generating duplicate
                 // *_DirectReader / *_ListDirectReader / *_ArrayDirectReader bytecode.
                 if (GeneratedMapping.class.isAssignableFrom(mappingCls)) {
-                    try {
-                        GeneratedMapping<?> gm = (GeneratedMapping<?>) mappingCls
-                                .getDeclaredConstructor().newInstance();
-                        if (gm.directReader() != null) {
-                            compileTimeDirectReaderMappings.put(
-                                    type.getClassName(), type.getMappingClassName());
-                        }
-                    } catch (ReflectiveOperationException | LinkageError ignored) {
-                        // Fall through to build-time DirectReader generation if eligible.
+                    // The processor emits an overriding directReader() only
+                    // when it generated a compile-time DirectReader (issue
+                    // #281): a declared-method check detects it without
+                    // instantiating the mapping, which would trigger
+                    // <clinit> of the mapping, its domain class, and the
+                    // DIRECT_READER singleton's key/hash tables during
+                    // augmentation — for every @JqMapped type, including
+                    // those never used as request bodies.
+                    if (hasDeclaredDirectReader(combinedIndex.getIndex(),
+                            type.getMappingClassName(), mappingCls)) {
+                        compileTimeDirectReaderMappings.put(
+                                type.getClassName(), type.getMappingClassName());
                     }
                 }
             } catch (ClassNotFoundException e) {
@@ -2606,6 +2609,32 @@ public class JjqProcessor {
                 reusedMappingDirectReaders, reusedMappingListReaders, reusedMappingArrayReaders,
                 polyFamilies, keyFamilies,
                 httpProblemPresent(curateOutcome.getApplicationModel().getDependencies()));
+    }
+
+    /**
+     * Whether the generated mapping class declares an overriding
+     * {@code directReader()} (issue #281): the annotation processor emits
+     * the override only when it generated a compile-time {@code DirectReader}
+     * — non-eligible mappings inherit the null-returning default from
+     * {@code GeneratedMapping}. Detected without instantiating or
+     * initializing the class: Jandex first (the mapping is an application
+     * class and indexed), falling back to a no-init {@code getDeclaredMethod}
+     * when the index lacks it.
+     */
+    static boolean hasDeclaredDirectReader(IndexView index, String mappingClassName,
+            Class<?> mappingCls) {
+        org.jboss.jandex.ClassInfo info =
+                index.getClassByName(DotName.createSimple(mappingClassName));
+        if (info != null) {
+            return info.method("directReader") != null;
+        }
+        try {
+            // No <clinit>: loading happened with initialize=false and
+            // method lookup reads metadata only.
+            return mappingCls.getDeclaredMethod("directReader") != null;
+        } catch (NoSuchMethodException e) {
+            return false;
+        }
     }
 
     /**
