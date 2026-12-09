@@ -3,12 +3,10 @@ package io.hyperfoil.tools.jjq.quarkus.deployment;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-import org.jboss.jandex.DotName;
 import org.jboss.jandex.Index;
 import org.jboss.jandex.IndexView;
 import org.junit.jupiter.api.Test;
 
-import io.hyperfoil.tools.jjq.quarkus.test.DirectEligible;
 import io.hyperfoil.tools.jjq.quarkus.test.DirectEligible_JqMapping;
 
 /**
@@ -43,12 +41,6 @@ class JjqDeclaredDirectReaderTest {
                 "declared override detected through Jandex");
         assertTrue(viaReflection(DirectEligible_JqMapping.class),
                 "declared override detected through the no-init reflection fallback");
-        assertTrue(DirectEligible_JqMapping.class.getName()
-                .equals(DirectEligible_JqMapping.class.getName()));
-        // The domain class remains un-initialized by the reflection path
-        // (metadata-only lookup); the mapping class is loadable either way.
-        assertFalse(java.lang.reflect.Modifier.isAbstract(
-                DirectEligible_JqMapping.class.getModifiers()));
     }
 
     @Test
@@ -68,5 +60,45 @@ class JjqDeclaredDirectReaderTest {
         Class<?> greetingMapping = Class.forName(
                 "io.hyperfoil.tools.jjq.quarkus.test.Greeting_JqMapping");
         assertTrue(viaJandex(greetingMapping), "eligible mapping declares the override");
+    }
+
+    /** No-<clinit> observer: the flag lives outside the probe so reading it never initializes the probe. */
+    public static class InitFlag {
+        public static boolean initialized;
+    }
+
+    /** Detection must not initialize the mapping: <clinit> sets the flag. */
+    public static class NoInitProbe extends io.hyperfoil.tools.jjq.mapper.GeneratedMapping<Object> {
+        static {
+            InitFlag.initialized = true;
+        }
+
+        @Override
+        public Class<Object> type() {
+            return Object.class;
+        }
+
+        @Override
+        public io.hyperfoil.tools.jjq.value.JqValue toJqValue(Object value,
+                io.hyperfoil.tools.jjq.mapper.JqMapper mapper) {
+            return io.hyperfoil.tools.jjq.value.JqValues.fromJavaObject(value);
+        }
+
+        @Override
+        public Object fromJqValue(io.hyperfoil.tools.jjq.value.JqValue value,
+                io.hyperfoil.tools.jjq.mapper.JqMapper mapper) {
+            return value.toJavaObject();
+        }
+    }
+
+    @Test
+    void reflectionRouteNeverRunsClassInitializers() throws Exception {
+        Class<?> probe = Class.forName(NoInitProbe.class.getName(), false,
+                JjqDeclaredDirectReaderTest.class.getClassLoader());
+        assertFalse(InitFlag.initialized, "loading with initialize=false runs no <clinit>");
+        assertFalse(viaReflection(probe),
+                "inherited default detected on the un-initialized probe");
+        assertFalse(InitFlag.initialized,
+                "getDeclaredMethod reads metadata only — still no <clinit>");
     }
 }

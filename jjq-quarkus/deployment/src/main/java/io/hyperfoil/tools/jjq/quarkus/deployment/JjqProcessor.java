@@ -2632,7 +2632,11 @@ public class JjqProcessor {
             // No <clinit>: loading happened with initialize=false and
             // method lookup reads metadata only.
             return mappingCls.getDeclaredMethod("directReader") != null;
-        } catch (NoSuchMethodException e) {
+        } catch (NoSuchMethodException | LinkageError e) {
+            // Same defensive fallback as the previous instantiation check:
+            // an unindexed mapping referencing a missing optional type in
+            // a method signature reports no reader, and build-time
+            // generation still serves the type if eligible.
             return false;
         }
     }
