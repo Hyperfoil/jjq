@@ -971,17 +971,6 @@ public class JjqProcessor {
     private static final DotName JAX_PATCH = DotName.createSimple("jakarta.ws.rs.PATCH");
 
     /**
-     * Request body types for direct-reader generation: {@code @JqMapped}
-     * types taken directly as parameters of {@code @POST}/{@code @PUT}/
-     * {@code @PATCH} resource methods. One reader is generated per type no
-     * matter how many endpoints share it; serialization-only models get
-     * none. Generic wrappers (lists, maps) stay on the existing path.
-     *
-     * @param index  the application Jandex index
-     * @param mapped discovered {@code @JqMapped} class names (Jandex dotted form)
-     * @return request body class names, in discovery order
-     */
-    /**
      * Request-body classification from one pass over the body-carrying
      * HTTP methods (issue #280): direct bodies ({@code X} parameters of
      * {@code @POST}/{@code @PUT}/{@code @PATCH} resource methods), element
@@ -991,13 +980,17 @@ public class JjqProcessor {
      * path, whose binding builds the declared collection implementation.
      * One reader is generated per type no matter how many endpoints share
      * it; serialization-only models get none.
+     */
+    record RequestTypes(Set<String> bodies, Set<String> listElements, Set<String> arrayElements) {}
+
+    /**
+     * Classify the request parameters of every {@code @POST}/{@code @PUT}/
+     * {@code @PATCH} resource method in one index pass.
      *
      * @param index  the application Jandex index
      * @param mapped discovered {@code @JqMapped} class names (Jandex dotted form)
      * @return the three request-target sets, in discovery order
      */
-    record RequestTypes(Set<String> bodies, Set<String> listElements, Set<String> arrayElements) {}
-
     static RequestTypes requestClassNames(IndexView index, Set<String> mapped) {
         Set<String> bodies = new LinkedHashSet<>();
         Set<String> listElements = new LinkedHashSet<>();
@@ -2473,7 +2466,6 @@ public class JjqProcessor {
 
     @BuildStep
     void registerForReflection(JjqRestReplacementBuildItem restReplacement,
-            CombinedIndexBuildItem combinedIndex,
             List<JjqMappedTypeBuildItem> mappedTypes,
             List<JjqRestModelsBuildItem> restModelItems,
             BuildProducer<ReflectiveClassBuildItem> reflective) {
