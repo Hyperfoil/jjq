@@ -42,6 +42,7 @@ final class FieldMapping {
     private final boolean skipDeserialize; // true if excluded from deserialization (READ_ONLY)
     private final JqInclude.Include inclusion; // serialization inclusion strategy
     private final TypeConverter.Kind conversionKind; // pre-resolved conversion strategy
+    private final boolean generic; // declared type carries type variables (generic bean field, issue #283)
     private final ValueConverter<?> customConverter; // custom converter (from @JqConverter), null if none
     private final java.time.format.DateTimeFormatter formatter; // custom string format (from @JqFormat), null if none
     private final boolean stringShaped; // quote numbers/booleans on ser (from @JqFormat shape, validated at creation)
@@ -84,6 +85,27 @@ final class FieldMapping {
         this.aliases = aliases;
         this.conversionKind = ignored ? TypeConverter.Kind.DEFAULT
                                      : TypeConverter.resolveKind(type, genericType);
+        this.generic = !ignored && carriesTypeVariable(genericType);
+    }
+
+    /** Whether the declared type mentions a {@link java.lang.reflect.TypeVariable} anywhere. */
+    private static boolean carriesTypeVariable(Type type) {
+        if (type instanceof java.lang.reflect.TypeVariable<?>) return true;
+        if (type instanceof java.lang.reflect.ParameterizedType pt) {
+            for (Type argument : pt.getActualTypeArguments()) {
+                if (carriesTypeVariable(argument)) return true;
+            }
+            return false;
+        }
+        if (type instanceof java.lang.reflect.GenericArrayType array) {
+            return carriesTypeVariable(array.getGenericComponentType());
+        }
+        if (type instanceof java.lang.reflect.WildcardType wildcard) {
+            for (Type bound : wildcard.getUpperBounds()) {
+                if (carriesTypeVariable(bound)) return true;
+            }
+        }
+        return false;
     }
 
     /** Extract the field value from a JqValue (deserialization only). */
@@ -135,6 +157,22 @@ final class FieldMapping {
         }
         if (formatter != null) {
             return TypeConverter.convertTemporal(extracted, type, formatter);
+        }
+        // Generic bean fields (issue #283): when the enclosing bean was bound
+        // through a parameterized target (Page<Order> via TypeToken), the
+        // declared variables resolve now — List<T> becomes List<Order>, T
+        // becomes Order — and the kind/raw class re-derive from the resolved
+        // type. Non-generic binds never take this path (zero overhead), and
+        // raw-class bean binds resolve nothing (erasure leniency, Jackson
+        // parity).
+        if (generic) {
+            Type resolved = TypeBindings.resolveActive(genericType);
+            if (resolved != genericType) {
+                Class<?> resolvedClass = TypeConverter.rawClass(resolved);
+                return TypeConverter.convert(extracted,
+                        TypeConverter.resolveKind(resolvedClass, resolved),
+                        resolvedClass, resolved, mapper);
+            }
         }
         return TypeConverter.convert(extracted, conversionKind, type, genericType, mapper);
     }

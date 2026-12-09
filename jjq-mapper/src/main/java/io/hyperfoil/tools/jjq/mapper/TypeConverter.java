@@ -419,15 +419,57 @@ public final class TypeConverter {
             }
             case RECORD -> {
                 if (value == null || value instanceof JqNull) yield null;
-                if (value instanceof JqObject) yield mapper.fromJqValue(value, targetType);
-                // Scalars/arrays targeting records: identity refs and delegating
-                // creators reach the mapping (which resolves or binds); anything
-                // else mismatches as before (collections of identity types share
-                // this path — direct fields bypass via the same gate).
-                yield bindBeanScalar(value, targetType, mapper);
+                yield bindRecord(value, targetType, genericType, mapper);
             }
             case DEFAULT -> toJava(value, targetType, genericType, mapper);
         };
+    }
+
+    /**
+     * Record/{@code @JqMapped} bean binding with generic-target support
+     * (issue #283): a parameterized target ({@code Page<Order>} via
+     * {@code TypeToken}, REST, or a nested field) binds the owner's type
+     * variables for the whole bean bind, so field declarations
+     * ({@code List<T>}, {@code Map<String, T>}, {@code T[]}) resolve
+     * instead of erasing to {@code Object}. Raw-class targets observe no
+     * bindings and keep the documented erasure leniency (Jackson parity).
+     * The previous context is restored around the bind so a sibling field
+     * of an enclosing generic bean keeps its own variables.
+     */
+    private static Object bindRecord(JqValue value, Class<?> targetType, Type genericType,
+            JqMapper mapper) {
+        if (genericType instanceof ParameterizedType pt && pt.getRawType() == targetType) {
+            TypeBindings outer = TypeBindings.enter(pt);
+            try {
+                return value instanceof JqObject
+                        ? mapper.fromJqValue(value, targetType)
+                        : bindBeanScalar(value, targetType, mapper);
+            } finally {
+                TypeBindings.restore(outer);
+            }
+        }
+        return value instanceof JqObject
+                ? mapper.fromJqValue(value, targetType)
+                : bindBeanScalar(value, targetType, mapper);
+    }
+
+    /**
+     * Structural plain-POJO bind with generic-target support (issue #283):
+     * the {@code TypeToken<ApiResponse<Order>>} twin of {@link #bindRecord}
+     * — a parameterized target binds the owner's variables for the whole
+     * bind; raw-class targets keep the erasure leniency.
+     */
+    private static Object bindPlainPojo(JqValue value, Class<?> targetType, Type genericType,
+            JqMapper mapper) {
+        if (genericType instanceof ParameterizedType pt && pt.getRawType() == targetType) {
+            TypeBindings outer = TypeBindings.enter(pt);
+            try {
+                return mapper.fromJqValue(value, targetType);
+            } finally {
+                TypeBindings.restore(outer);
+            }
+        }
+        return mapper.fromJqValue(value, targetType);
     }
 
     /**
@@ -671,7 +713,7 @@ public final class TypeConverter {
         if (value instanceof JqObject) {
             // Structural bind for plain POJOs (Jackson parity). Still fails loudly
             // for unsuitable classes (no no-arg constructor, JDK internals, ...).
-            if (isPojoLike(targetType)) return mapper.fromJqValue(value, targetType);
+            if (isPojoLike(targetType)) return bindPlainPojo(value, targetType, genericType, mapper);
             return value.toJavaObject();
         }
         if (isPojoLike(targetType)) {
@@ -1620,6 +1662,19 @@ public final class TypeConverter {
     static Class<?> rawClass(Type type) {
         if (type instanceof Class<?> c) return c;
         if (type instanceof ParameterizedType pt) return (Class<?>) pt.getRawType();
+        if (type instanceof java.lang.reflect.WildcardType wildcard) {
+            // Upper bound when bounded (List<? extends Order> binds Orders);
+            // unbounded wildcards keep Object.
+            Type[] upper = wildcard.getUpperBounds();
+            if (upper.length > 0 && !(upper[0] == Object.class)) return rawClass(upper[0]);
+            return Object.class;
+        }
+        if (type instanceof java.lang.reflect.GenericArrayType array) {
+            // T[] with T resolved (or any generic array): the raw form is
+            // the component's raw class as an array class.
+            Class<?> component = rawClass(array.getGenericComponentType());
+            return component.arrayType();
+        }
         return Object.class;
     }
 

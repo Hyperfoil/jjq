@@ -154,6 +154,21 @@ public class JqMapperProcessor extends AbstractProcessor {
                 continue;
             }
             TypeElement typeElement = (TypeElement) element;
+            if (!typeElement.getTypeParameters().isEmpty()) {
+                // Generic declarations stay on the reflection path (issue
+                // #283): generated code cannot express owner type variables
+                // (raw GeneratedMapping<T> plus unresolvable T references
+                // do not compile), and the runtime TypeBindings context
+                // binds them correctly per call. A note, never an error:
+                // the bean keeps working.
+                processingEnv.getMessager().printMessage(Diagnostic.Kind.NOTE,
+                        "@JqMapped on generic " + typeElement.getQualifiedName()
+                                + " uses the reflection path with per-call type"
+                                + " variable resolution (bind it through a"
+                                + " parameterized type, e.g. TypeToken)",
+                        element);
+                continue;
+            }
             String mappingClassName;
             if (element.getKind() == ElementKind.RECORD) {
                 mappingClassName = processRecord(typeElement);
