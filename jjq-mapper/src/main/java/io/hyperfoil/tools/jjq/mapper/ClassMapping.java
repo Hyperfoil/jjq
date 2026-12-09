@@ -84,6 +84,9 @@ final class ClassMapping<T> implements Mapping<T> {
     // on identity scope / catch-all entries / discriminator injection the
     // direct loop cannot express cheaply).
     private final boolean directSerializeEligible;
+    /** Jackson @JsonIgnoreProperties(ignoreUnknown = true) per type
+     *  (issue #285): strict mode never fails this type's unknown keys. */
+    private final boolean ignoresUnknown;
     /** Serialized (non-ignored, non-skipSerialize) fields in emission order. */
     private final FieldMapping[] serFields;
     /** Pre-encoded {@code "key":} byte constants per serialized field, null when ineligible. */
@@ -122,7 +125,9 @@ final class ClassMapping<T> implements Mapping<T> {
                          Map<String, Integer> nameToIndex, boolean useForEachFastPath,
                          AnyHandlers anyHandlers, PolySerInfo polySer,
                          CreatorSpec creator, FieldMapping[] deserFields, BuilderSpec builder,
-                         Set<String> required, IdInfo idInfo, Set<String> classIgnored) {
+                         Set<String> required, IdInfo idInfo, Set<String> classIgnored,
+                         List<AnnotationBridge> bridges) {
+        this.ignoresUnknown = bridges != null && bridges.stream().anyMatch(b -> b.ignoresUnknownProperties(type));
         this.type = type;
         this.fields = fields;
         this.constructor = constructor;
@@ -499,7 +504,7 @@ final class ClassMapping<T> implements Mapping<T> {
         return new ClassMapping<>(type, fields, ctor, useSpread,
                 canUseFastPath ? nameMap : null, canUseFastPath,
                 resolveAnyHandlers(type, fields, anyMethods[0], anyMethods[1], classIgnored, lookup), polySer,
-                creator, deser, null, required, IdInfo.resolve(type, bridges), classIgnored);
+                creator, deser, null, required, IdInfo.resolve(type, bridges), classIgnored, bridges);
     }
 
     /**
@@ -606,7 +611,13 @@ final class ClassMapping<T> implements Mapping<T> {
                     if (bridge.isIgnored(field)) { ignored = true; break; }
                 }
             }
-            if (!ignored && classIgnored.contains(name)) ignored = true;
+            // classIgnored (the bridge's class-level ignore set) no longer
+            // force-drops fields: the Jackson bridge's isIgnored already
+            // applies the class-level verdict with directionality (issue
+            // #285 — a listed name waived by allowGetters/allowSetters in
+            // one direction must not vanish), and the directional residuals
+            // ride the skipOnSerialize/skipOnDeserialize hooks. classIgnored
+            // keeps serving known-key and any-setter suppression below.
             // Any-getter-backed properties are suppressed entirely (issue #88.1).
             // Public fields use direct access (no getter method): the implied
             // property-name rule covers them; method getters match by identity.
@@ -835,7 +846,7 @@ final class ClassMapping<T> implements Mapping<T> {
         return new ClassMapping<>(type, fields, ctor, null,
                 canUseFastPath ? nameMap : null, canUseFastPath,
                 resolveAnyHandlers(type, fields, anyMethods[0], anyMethods[1], classIgnored, lookup), polySer,
-                creator, deser, builder, required, IdInfo.resolve(type, bridges), classIgnored);
+                creator, deser, builder, required, IdInfo.resolve(type, bridges), classIgnored, bridges);
     }
 
     /** Find a getter method for a field: getFieldName() or isFieldName() for booleans. Returns the Method (unreflect at site). */
@@ -958,7 +969,8 @@ final class ClassMapping<T> implements Mapping<T> {
         // Opt-in strict: unknown keys fail (any-setter classes forward them
         // instead — checked inside). The fast path above only succeeds when
         // every key matched, so reaching here is the only fallthrough cost.
-        if (mapper.isFailOnUnknownProperties() && value instanceof JqObject strictObj
+        if (mapper.isFailOnUnknownProperties() && !ignoresUnknown
+                && value instanceof JqObject strictObj
                 && (anyHandlers == null || anyHandlers.setter() == null)) {
             failOnUnknown(strictObj);
         }
@@ -1361,7 +1373,8 @@ final class ClassMapping<T> implements Mapping<T> {
         }
         // Opt-in strict: unknown keys fail before binding (any-setter classes
         // forward them instead — checked inside).
-        if (mapper.isFailOnUnknownProperties() && value instanceof JqObject strictObj
+        if (mapper.isFailOnUnknownProperties() && !ignoresUnknown
+                && value instanceof JqObject strictObj
                 && (anyHandlers == null || anyHandlers.setter() == null)) {
             failOnUnknown(strictObj);
         }

@@ -1722,9 +1722,16 @@ public class JqMapperProcessor extends AbstractProcessor {
                     for (var entry : mirror.getElementValues().entrySet()) {
                         String member = entry.getKey().getSimpleName().toString();
                         Object value = entry.getValue().getValue();
-                        if (!(value instanceof String s) || s.isEmpty() || s.equals("<none>")) continue;
-                        if (member.equals("buildMethodName")) build = s;
-                        else if (member.equals("withPrefix")) prefix = s;
+                        if (!(value instanceof String s) || s.equals("<none>")) continue;
+                        // An empty withPrefix is meaningful (issue #285):
+                        // Lombok @Builder/@Jacksonized fluent setters are
+                        // name(v), not withName(v); only an empty
+                        // buildMethodName keeps its default.
+                        if (member.equals("buildMethodName")) {
+                            if (!s.isEmpty()) build = s;
+                        } else if (member.equals("withPrefix")) {
+                            prefix = s;
+                        }
                     }
                 }
             }

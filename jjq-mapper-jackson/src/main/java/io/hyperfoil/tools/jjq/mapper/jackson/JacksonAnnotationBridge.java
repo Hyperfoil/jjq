@@ -54,7 +54,8 @@ public class JacksonAnnotationBridge implements AnnotationBridge {
     /** Last class's ignored property names from @JsonIgnoreProperties, published as one tuple. */
     private volatile IgnoredProperties ignoredProperties;
 
-    private record IgnoredProperties(Class<?> type, Set<String> names, Set<String> deserNames) {}
+    private record IgnoredProperties(Class<?> type, Set<String> names, Set<String> deserNames,
+            Set<String> serNames, boolean ignoreUnknown) {}
 
     @Override
     public String resolveFieldName(AnnotatedElement element) {
@@ -78,13 +79,20 @@ public class JacksonAnnotationBridge implements AnnotationBridge {
         JsonIgnore ignore = effective.getAnnotation(JsonIgnore.class);
         if (ignore != null && ignore.value()) return true;
 
-        // Check @JsonIgnoreProperties at the declaring class level
+        // Check @JsonIgnoreProperties at the declaring class level: a
+        // listed property is fully excluded only while ignore applies in
+        // BOTH directions (issue #285) — allowGetters or allowSetters
+        // re-admits the field for its cleared direction, and the mapper's
+        // directional skip hooks carry the residual.
         String fieldName = getFieldName(element);
         if (fieldName != null) {
             Class<?> declaringClass = getDeclaringClass(element);
             if (declaringClass != null) {
-                Set<String> ignored = getIgnoredProperties(declaringClass);
-                if (ignored.contains(fieldName)) return true;
+                IgnoredProperties ignored = getIgnoredPropertiesInfo(declaringClass);
+                if (ignored.deserNames().contains(fieldName)
+                        && ignored.serNames().contains(fieldName)) {
+                    return true;
+                }
             }
         }
 
@@ -230,6 +238,15 @@ public class JacksonAnnotationBridge implements AnnotationBridge {
     @Override
     public boolean skipOnSerialize(AnnotatedElement element) {
         if (resolveAccess(element) == JsonProperty.Access.WRITE_ONLY) return true;
+        // @JsonIgnoreProperties(allowGetters = false, ...) keeps the listed
+        // names ignored on serialization (issue #285); allowGetters clears
+        // the whole class-level ignore for this direction.
+        String fieldName = getFieldName(element);
+        Class<?> declaringClass = getDeclaringClass(element);
+        if (fieldName != null && declaringClass != null
+                && getIgnoredPropertiesInfo(declaringClass).serNames().contains(fieldName)) {
+            return true;
+        }
         // @JsonIgnore on the getter suppresses serialization only (Jackson split semantics)
         return hasAccessorIgnore(element, true);
     }
@@ -237,6 +254,14 @@ public class JacksonAnnotationBridge implements AnnotationBridge {
     @Override
     public boolean skipOnDeserialize(AnnotatedElement element) {
         if (resolveAccess(element) == JsonProperty.Access.READ_ONLY) return true;
+        // The deser counterpart of the serNames check above
+        // (issue #285): allowSetters clears the class-level ignore.
+        String fieldName = getFieldName(element);
+        Class<?> declaringClass = getDeclaringClass(element);
+        if (fieldName != null && declaringClass != null
+                && getIgnoredPropertiesInfo(declaringClass).deserNames().contains(fieldName)) {
+            return true;
+        }
         // @JsonIgnore on the setter suppresses deserialization only (Jackson split semantics)
         return hasAccessorIgnore(element, false);
     }
@@ -408,7 +433,10 @@ public class JacksonAnnotationBridge implements AnnotationBridge {
                     build = buildName;
                 }
                 String withPrefix = invokeStringMember(ann, "withPrefix");
-                if (withPrefix != null && !withPrefix.isEmpty() && !"<none>".equals(withPrefix)) {
+                // An empty withPrefix is meaningful (issue #285): Lombok
+                // @Builder/@Jacksonized fluent setters are name(v), not
+                // withName(v) — only the "<none>" sentinel keeps the default.
+                if (withPrefix != null && !"<none>".equals(withPrefix)) {
                     prefix = withPrefix;
                 }
             }
@@ -498,17 +526,46 @@ public class JacksonAnnotationBridge implements AnnotationBridge {
     }
 
     @Override
+    public boolean ignoresUnknownProperties(Class<?> type) {
+        return getIgnoredPropertiesInfo(type).ignoreUnknown();
+    }
+
+    @Override
+    public java.util.Optional<Boolean> explicitCreatorDelegation(
+            java.lang.reflect.Executable creator) {
+        JsonCreator ann = creator.getAnnotation(JsonCreator.class);
+        if (ann == null) return java.util.Optional.empty();
+        if (ann.mode() == JsonCreator.Mode.DELEGATING) return java.util.Optional.of(true);
+        if (ann.mode() == JsonCreator.Mode.PROPERTIES) return java.util.Optional.of(false);
+        return java.util.Optional.empty();
+    }
+
+    @Override
     public java.lang.reflect.Executable resolveJsonCreator(Class<?> type) {
         // Jackson DEFAULT parity: single-arg (delegating) or multi-arg
         // (properties); explicit PROPERTIES the same; explicit DELEGATING
         // needs exactly one argument. Property-based creators bind via
         // @JsonProperty/@JqName parameter names (CreatorSpec).
-        for (java.lang.reflect.Method m : type.getMethods()) {
-            JsonCreator ann = m.getAnnotation(JsonCreator.class);
-            if (ann == null || !java.lang.reflect.Modifier.isStatic(m.getModifiers())) continue;
-            if (ann.mode() == JsonCreator.Mode.PROPERTIES && m.getParameterCount() >= 1) return m;
-            if (ann.mode() == JsonCreator.Mode.DELEGATING && m.getParameterCount() == 1) return m;
-            if (ann.mode() == JsonCreator.Mode.DEFAULT && m.getParameterCount() >= 1) return m;
+        // Declared methods across the hierarchy (issue #285): package-
+        // private and private static factories are legal creators, exactly
+        // like the getDeclaredConstructors() pass below them.
+        for (Class<?> c = type; c != null && c != Object.class; c = c.getSuperclass()) {
+            for (java.lang.reflect.Method m : c.getDeclaredMethods()) {
+                JsonCreator ann = m.getAnnotation(JsonCreator.class);
+                if (ann == null || !java.lang.reflect.Modifier.isStatic(m.getModifiers())) continue;
+                if (ann.mode() == JsonCreator.Mode.PROPERTIES && m.getParameterCount() >= 1) return m;
+                if (ann.mode() == JsonCreator.Mode.DELEGATING && m.getParameterCount() == 1) return m;
+                if (ann.mode() == JsonCreator.Mode.DEFAULT && m.getParameterCount() >= 1) return m;
+            }
+            for (Class<?> iface : c.getInterfaces()) {
+                for (java.lang.reflect.Method m : iface.getMethods()) {
+                    JsonCreator ann = m.getAnnotation(JsonCreator.class);
+                    if (ann == null || !java.lang.reflect.Modifier.isStatic(m.getModifiers())) continue;
+                    if (ann.mode() == JsonCreator.Mode.PROPERTIES && m.getParameterCount() >= 1) return m;
+                    if (ann.mode() == JsonCreator.Mode.DELEGATING && m.getParameterCount() == 1) return m;
+                    if (ann.mode() == JsonCreator.Mode.DEFAULT && m.getParameterCount() >= 1) return m;
+                }
+            }
         }
         for (java.lang.reflect.Constructor<?> c : type.getDeclaredConstructors()) {
             JsonCreator ann = c.getAnnotation(JsonCreator.class);
@@ -540,21 +597,29 @@ public class JacksonAnnotationBridge implements AnnotationBridge {
             JsonIgnoreProperties props = type.getAnnotation(JsonIgnoreProperties.class);
             Set<String> allSet;
             Set<String> deserSet;
+            Set<String> serSet;
+            boolean ignoreUnknown = false;
             if (props != null && props.value().length > 0) {
                 var dedup = new java.util.LinkedHashSet<String>(props.value().length);
                 java.util.Collections.addAll(dedup, props.value());
                 allSet = Set.copyOf(dedup);
                 deserSet = props.allowSetters() ? Set.of() : allSet;
+                serSet = props.allowGetters() ? Set.of() : allSet;
+                ignoreUnknown = props.ignoreUnknown();
             } else {
                 allSet = Set.of();
                 deserSet = Set.of();
+                serSet = Set.of();
+                ignoreUnknown = props != null && props.ignoreUnknown();
             }
-            IgnoredProperties result = new IgnoredProperties(type, allSet, deserSet);
+            IgnoredProperties result = new IgnoredProperties(type, allSet, deserSet, serSet, ignoreUnknown);
             ignoredProperties = result;
             return result;
         }
         java.util.Set<String> all = null;
         java.util.Set<String> deser = null;
+        java.util.Set<String> ser = null;
+        boolean ignoreUnknown = false;
         var seen = new java.util.HashSet<Class<?>>();
         var queue = new java.util.ArrayDeque<Class<?>>();
         for (Class<?> c = type; c != null && c != Object.class && c != Record.class; c = c.getSuperclass()) {
@@ -564,12 +629,19 @@ public class JacksonAnnotationBridge implements AnnotationBridge {
             Class<?> c = queue.removeFirst();
             if (!seen.add(c)) continue;
             JsonIgnoreProperties props = c.getAnnotation(JsonIgnoreProperties.class);
-            if (props != null && props.value().length > 0) {
-                if (all == null) all = new java.util.LinkedHashSet<>();
-                java.util.Collections.addAll(all, props.value());
-                if (!props.allowSetters()) {
-                    if (deser == null) deser = new java.util.LinkedHashSet<>();
-                    java.util.Collections.addAll(deser, props.value());
+            if (props != null) {
+                ignoreUnknown |= props.ignoreUnknown();
+                if (props.value().length > 0) {
+                    if (all == null) all = new java.util.LinkedHashSet<>();
+                    java.util.Collections.addAll(all, props.value());
+                    if (!props.allowSetters()) {
+                        if (deser == null) deser = new java.util.LinkedHashSet<>();
+                        java.util.Collections.addAll(deser, props.value());
+                    }
+                    if (!props.allowGetters()) {
+                        if (ser == null) ser = new java.util.LinkedHashSet<>();
+                        java.util.Collections.addAll(ser, props.value());
+                    }
                 }
             }
             for (Class<?> iface : c.getInterfaces()) {
@@ -579,7 +651,9 @@ public class JacksonAnnotationBridge implements AnnotationBridge {
         Set<String> allSet = all != null ? Set.copyOf(all) : Set.of();
         Set<String> deserSet = (deser == null) ? Set.of()
                 : (deser.size() == allSet.size() ? allSet : Set.copyOf(deser));
-        IgnoredProperties result = new IgnoredProperties(type, allSet, deserSet);
+        Set<String> serSet = (ser == null) ? Set.of()
+                : (ser.size() == allSet.size() ? allSet : Set.copyOf(ser));
+        IgnoredProperties result = new IgnoredProperties(type, allSet, deserSet, serSet, ignoreUnknown);
         ignoredProperties = result;
         return result;
     }

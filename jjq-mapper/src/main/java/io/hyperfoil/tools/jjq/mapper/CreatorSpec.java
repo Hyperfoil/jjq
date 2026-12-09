@@ -93,8 +93,13 @@ record CreatorSpec(MethodHandle spreader, FieldMapping[] params, boolean delegat
         Parameter[] parameters = e.getParameters();
         // Delegating creators (single unnamed parameter) bind the whole
         // document: no property name is ever resolved for the argument.
-        boolean delegating = parameters.length == 1
-                && explicitName(parameters[0], bridges) == null;
+        // An explicit bridge mode wins over the inference (issue #285):
+        // @JsonCreator(mode = PROPERTIES) with one unnamed parameter binds
+        // as properties (the -parameters name), and mode = DELEGATING with
+        // an explicitly named parameter still binds the whole document.
+        boolean delegating = explicitDelegation(e, nativeAnn, bridges)
+                .orElseGet(() -> parameters.length == 1
+                        && explicitName(parameters[0], bridges) == null);
         FieldMapping[] params = new FieldMapping[parameters.length];
         java.util.Set<String> required = new java.util.LinkedHashSet<>();
         for (int i = 0; i < parameters.length; i++) {
@@ -197,5 +202,20 @@ record CreatorSpec(MethodHandle spreader, FieldMapping[] params, boolean delegat
             if (wire != null && !wire.isEmpty()) return wire;
         }
         return null;
+    }
+
+    /**
+     * The bridge's explicit delegating/properties intent for a creator
+     * (issue #285): the first bridge declaration about this executable
+     * wins, and native {@code @JqCreator} executables never consult one.
+     */
+    private static java.util.Optional<Boolean> explicitDelegation(Executable e, boolean nativeAnn,
+            List<AnnotationBridge> bridges) {
+        if (nativeAnn) return java.util.Optional.empty();
+        for (AnnotationBridge bridge : bridges) {
+            java.util.Optional<Boolean> mode = bridge.explicitCreatorDelegation(e);
+            if (mode.isPresent()) return mode;
+        }
+        return java.util.Optional.empty();
     }
 }

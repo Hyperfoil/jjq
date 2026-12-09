@@ -13,7 +13,7 @@ import java.util.List;
  *
  * @param property the id property name
  */
-record IdInfo(String property) {
+record IdInfo(Class<?> type, String property) {
 
     /**
      * Resolve identity for a concrete type, or null when unconfigured.
@@ -29,12 +29,12 @@ record IdInfo(String property) {
                 throw new JqMapperException("@JqId on " + type.getName()
                         + " needs a property name");
             }
-            return new IdInfo(spec.value());
+            return new IdInfo(type, spec.value());
         }
         for (AnnotationBridge bridge : bridges) {
             String property = bridge.resolveIdentity(type);
             if (property != null && !property.isEmpty()) {
-                return new IdInfo(property);
+                return new IdInfo(type, property);
             }
         }
         return null;
@@ -52,7 +52,7 @@ record IdInfo(String property) {
     Object lookupDeser(JqValue idValue, IdentityScope scope) {
         if (scope == null || !scope.isActive() || idValue == null) return null;
         if (scope.byId().isEmpty()) return null;
-        return scope.byId().get(idValue.toJsonString());
+        return scope.byId().get(new IdentityScope.IdKey(type, idValue.toJsonString()));
     }
 
     /**
@@ -62,7 +62,7 @@ record IdInfo(String property) {
      */
     void registerDeser(JqValue idValue, Object instance, IdentityScope scope) {
         if (scope == null || !scope.isActive() || idValue == null || instance == null) return;
-        scope.byId().put(idValue.toJsonString(), instance);
+        scope.byId().put(new IdentityScope.IdKey(type, idValue.toJsonString()), instance);
     }
 
     /**

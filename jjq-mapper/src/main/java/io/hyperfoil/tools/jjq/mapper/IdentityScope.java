@@ -25,7 +25,10 @@ final class IdentityScope {
 
     private static final ThreadLocal<IdentityScope> CURRENT = new ThreadLocal<>();
 
-    private Map<String, Object> byId;
+    /** Keyed by (type, id wire form): two @JqId / @JsonIdentityInfo types
+     *  sharing an id value in one document never collide (issue #285). */
+    record IdKey(Class<?> type, String id) {}
+    private Map<IdKey, Object> byId;
     private Map<Object, JqValue> byInstance;
     private int depth;
 
@@ -105,7 +108,7 @@ final class IdentityScope {
     }
 
     /** Id to instance map, created on first identity bind. */
-    Map<String, Object> byId() {
+    Map<IdKey, Object> byId() {
         if (byId == null) byId = new HashMap<>();
         return byId;
     }

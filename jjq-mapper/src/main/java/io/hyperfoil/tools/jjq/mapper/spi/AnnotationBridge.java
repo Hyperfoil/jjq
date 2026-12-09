@@ -64,6 +64,39 @@ public interface AnnotationBridge {
     }
 
     /**
+     * Whether the type opts out of strict unknown-key rejection (issue
+     * #285 — Jackson {@code @JsonIgnoreProperties(ignoreUnknown = true)}):
+     * unknown input keys are skipped for this type even when the mapper
+     * runs with {@code failOnUnknownProperties(true)}.
+     *
+     * <p>The default implementation returns {@code false} (strict applies).</p>
+     *
+     * @param type the class to inspect
+     * @return true when unknown keys must never fail binding for this type
+     */
+    default boolean ignoresUnknownProperties(Class<?> type) {
+        return false;
+    }
+
+    /**
+     * Explicit delegating-vs-properties intent for a bridge-resolved
+     * creator (issue #285 — Jackson {@code @JsonCreator(mode = ...)}):
+     * the mapper still infers the default (single unnamed parameter
+     * delegates) when the bridge has no explicit mode.
+     *
+     * <p>The default implementation returns empty (infer).</p>
+     *
+     * @param creator the executable {@link #resolveJsonCreator} returned
+     * @return {@link java.util.Optional#empty() Optional.empty()} when the
+     *         mode is unspecified; {@code Optional.of(true)} for explicit
+     *         delegating; {@code Optional.of(false)} for explicit properties
+     */
+    default java.util.Optional<Boolean> explicitCreatorDelegation(
+            java.lang.reflect.Executable creator) {
+        return java.util.Optional.empty();
+    }
+
+    /**
      * Resolve a field name override from this bridge's annotations.
      *
      * @param element the field or record component to inspect
