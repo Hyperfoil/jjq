@@ -1255,13 +1255,33 @@ public class JjqProcessor {
                 Class<?> enumType = wire.getKey();
                 List<String> spellings = new ArrayList<>();
                 List<String> constants = new ArrayList<>();
+                // Every wire spelling counts for precedence even when
+                // skipped below: a non-clean spelling must still suppress
+                // the constant-name check for the same text (wire wins),
+                // and duplicate @JqName spellings dedupe here.
+                Set<String> wireTexts = new LinkedHashSet<>(wire.getValue().values());
                 for (Map.Entry<String, String> entry : wire.getValue().entrySet()) {
-                    spellings.add(entry.getValue());
+                    String spelling = entry.getValue();
+                    // Clean-UTF-8 gate (issue #277 review): the cursor's
+                    // byte scan stops only at the closing quote and a
+                    // backslash — it does not reject unescaped control
+                    // characters, and an unpaired surrogate encodes to
+                    // '?' (0x3F) under getBytes(UTF_8), which a literal
+                    // question-mark token would false-match. A spelling
+                    // that cannot appear as clean raw bytes in valid JSON
+                    // stays off the table: its (escaped) spellings fall
+                    // back and the tree path decodes and binds them
+                    // exactly.
+                    if (JqValues.cleanUtf8Key(spelling) == null) {
+                        continue;
+                    }
+                    spellings.add(spelling);
                     constants.add(entry.getKey());
                 }
                 for (Object constant : enumType.getEnumConstants()) {
                     String constantName = ((Enum<?>) constant).name();
-                    if (!wire.getValue().containsValue(constantName)) {
+                    if (!wireTexts.contains(constantName)
+                            && JqValues.cleanUtf8Key(constantName) != null) {
                         spellings.add(constantName);
                         constants.add(constantName);
                     }

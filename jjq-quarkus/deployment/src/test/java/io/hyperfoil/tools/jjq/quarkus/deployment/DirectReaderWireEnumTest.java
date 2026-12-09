@@ -158,11 +158,12 @@ class DirectReaderWireEnumTest {
         Outcome outcome = drive(reader, doc);
         assertTrue(outcome.fellBack(), "escaped spelling falls back");
         assertEquals(new WithWireEnum("ann", WireColor.RED, Tier.BASIC), outcome.value());
-        // Escaped content in an unrelated position round-trips through the
-        // fallback too ("a\u006Enn" decodes to "annn").
+        // Escaped content in a regular string field decodes directly via
+        // readString (no fallback — only enum tokens decline on backslash);
+        // "a\u006Enn" decodes to "annn".
         String nameDoc = "{\"name\":\"a\\u006Enn\",\"color\":\"wire-blue\",\"tier\":\"BASIC\"}";
         assertEquals(new WithWireEnum("annn", WireColor.BLUE, Tier.BASIC),
-                drive(reader, nameDoc).value());
+                readDirect(reader, nameDoc));
     }
 
     /**
@@ -194,6 +195,81 @@ class DirectReaderWireEnumTest {
                 JqValues.parseStrict(doc.getBytes(StandardCharsets.UTF_8)),
                 WithColliding.class));
         assertTrue(e.getMessage().contains("C"), e.getMessage());
+    }
+
+    /**
+     * Clean-UTF-8 gate (issue #277 review): wire spellings that cannot
+     * appear as raw bytes in valid JSON stay off the baked table. A raw
+     * control character inside the token is invalid JSON — the byte match
+     * must decline and the strict re-parse must fail; the escaped spelling
+     * decodes on the tree path and binds; clean spellings of the same enum
+     * keep binding directly.
+     */
+    enum ControlName {
+        @JqName("a\nb") CTRL,
+        PLAIN
+    }
+
+    @JqMapped
+    record WithControlName(ControlName e) {}
+
+    @Test
+    void nonCleanWireSpellingsFallBackCleanly() throws Throwable {
+        DirectReader<?> reader = DirectReaderNestedTest.loadNestedReader(WithControlName.class, oracle);
+        // Raw 0x0A inside the string token: the gated table declines (the
+        // spelling cannot appear as clean bytes), the reader falls back,
+        // and the tree path binds the same constant — identical outcome,
+        // slower route. (The byte scan cannot enforce any character-level
+        // policy, which is exactly why non-clean spellings must stay off
+        // the table.)
+        Outcome raw = drive(reader, "{\"e\":\"a\nb\"}");
+        assertTrue(raw.fellBack(), "raw control char must fall back");
+        assertEquals(new WithControlName(ControlName.CTRL), raw.value());
+        // The escaped spelling decodes to the wire name and binds through
+        // the tree path (the token carries a backslash, so the byte path
+        // declines).
+        Outcome escaped = drive(reader, "{\"e\":\"a\\nb\"}");
+        assertTrue(escaped.fellBack(), "escaped spelling falls back");
+        assertEquals(new WithControlName(ControlName.CTRL), escaped.value());
+        // Clean spellings of the same enum keep binding directly.
+        assertEquals(new WithControlName(ControlName.PLAIN),
+                readDirect(reader, "{\"e\":\"PLAIN\"}"));
+    }
+
+    /**
+     * An unpaired surrogate in a wire name encodes to {@code '?'} (0x3F)
+     * under {@code String.getBytes(UTF_8)} — the clean-UTF-8 gate keeps it
+     * off the table so a literal question-mark token cannot false-bind it
+     * (issue #277 review; the tree path compares the decoded String and
+     * never matches the surrogate either).
+     */
+    enum SurrogateName {
+        @JqName("\uD800") BAD,
+        OK
+    }
+
+    @JqMapped
+    record WithSurrogateName(SurrogateName e) {}
+
+    @Test
+    void unpairedSurrogateWireNamesCannotFalseMatch() throws Throwable {
+        DirectReader<?> reader = DirectReaderNestedTest.loadNestedReader(WithSurrogateName.class, oracle);
+        // A literal "?" is the surrogate's UTF-8 encoding artifact — the
+        // gated table must not carry it, so the token falls back and the
+        // tree reports the unknown constant.
+        Outcome question = drive(reader, "{\"e\":\"?\"}");
+        assertTrue(question.fellBack(), "question mark must not byte-match the surrogate artifact");
+        assertTrue(String.valueOf(question.value()).contains("?"),
+                String.valueOf(question.value()));
+        // The replacement character is a different token entirely — also
+        // unknown, never the surrogate's spelling.
+        Outcome replacement = drive(reader, "{\"e\":\"\uFFFD\"}");
+        assertTrue(replacement.fellBack(), "replacement char must not byte-match");
+        assertTrue(String.valueOf(replacement.value()).contains("\uFFFD"),
+                String.valueOf(replacement.value()));
+        // The clean spelling of the same enum binds directly.
+        assertEquals(new WithSurrogateName(SurrogateName.OK),
+                readDirect(reader, "{\"e\":\"OK\"}"));
     }
 
     /** 24 wire-named constants: the table lookup scales past the equals chain. */

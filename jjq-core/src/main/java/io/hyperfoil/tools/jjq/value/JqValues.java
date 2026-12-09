@@ -2287,6 +2287,14 @@ public final class JqValues {
          * match — the tree path then binds and reports with its exact
          * attribution (escaped spellings decode and bind there).
          *
+         * <p>Candidates must be vetted with {@link JqValues#cleanUtf8Key}:
+         * the byte scan stops only at the closing quote and a backslash and
+         * does not reject unescaped control characters, so a spelling
+         * containing them (or an unpaired surrogate, which encodes as
+         * U+FFFD) could otherwise match invalid raw-byte input. Non-clean
+         * spellings must stay off the candidate table; their escaped forms
+         * fall back to the tree path.</p>
+         *
          * @param known  candidate spellings as UTF-8 bytes, lookup
          *               precedence order (wire names first)
          * @param hashes {@link #hashFieldName} of each candidate, same order
