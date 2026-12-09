@@ -22,8 +22,9 @@ import org.jboss.jandex.ParameterizedType;
 import org.jboss.jandex.Type;
 
 /**
- * Pure-Jandex discovery of REST JSON model types when
- * {@code quarkus.jjq.rest-replacement=true} (issue #266).
+ * Pure-Jandex discovery of REST JSON model types when REST replacement mode
+ * is enabled (the default unless another JSON REST engine is present;
+ * issues #266, #282).
  *
  * <p>Scans both server resources and REST client interfaces without
  * classloading: server request bodies and client response bodies feed

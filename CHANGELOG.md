@@ -2,6 +2,15 @@
 
 ## [Unreleased] - 0.2.4
 
+- `jjq-quarkus`: `quarkus.jjq.rest-replacement` now defaults on when jjq
+  is the sole JSON REST engine, making plain, Jackson-annotated, and
+  JSON-B-annotated models work across server and client without
+  `@JqMapped` (issue #282). When `quarkus-rest-jsonb` /
+  `quarkus-resteasy-jsonb` is present the default flips to off so JSON-B
+  keeps serving its models; an explicit `true`/`false` always wins. The
+  resolved mode is computed once at augmentation and recorded as a
+  singleton bean; provider constructors now take that bean instead of the
+  build-time config.
 - Opt-in direct byte-to-record readers for REST requests (issues
   #170-#175): Quarkus augmentation compiles one reusable reader per
   eligible flat `@JqMapped` request record (`String`/`int`/`long`/

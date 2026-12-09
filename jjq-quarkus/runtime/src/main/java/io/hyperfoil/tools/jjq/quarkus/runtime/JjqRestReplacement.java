@@ -26,8 +26,9 @@ import java.util.concurrent.CompletionStage;
 
 /**
  * Shared type-eligibility and serialization dispatch for Quarkus REST server
- * and client providers, supporting both the default {@code @JqMapped}-only
- * scoping and opt-in {@code quarkus.jjq.rest-replacement} mode (issue #266).
+ * and client providers, supporting both strict {@code @JqMapped}-only scoping
+ * and the default {@code quarkus.jjq.rest-replacement} mode (issues #266,
+ * #282).
  */
 final class JjqRestReplacement {
 
@@ -35,7 +36,7 @@ final class JjqRestReplacement {
 
     /**
      * Types that jjq's generic {@code Object} REST providers must never claim,
-     * even when {@code quarkus.jjq.rest-replacement=true}: raw text/binary/stream
+     * even in {@code quarkus.jjq.rest-replacement} mode: raw text/binary/stream
      * carriers, JAX-RS/async wrappers, Vert.x JSON and Netty buffers, JSON-P
      * types, {@code HttpProblem}, and raw {@link JqValue} (served by the
      * dedicated {@code JjqValue*} providers).

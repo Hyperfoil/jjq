@@ -73,14 +73,15 @@ public class JjqServerMessageBodyWriter implements ServerMessageBodyWriter<Objec
     private final boolean restReplacement;
 
     /**
-     * Creates the writer bound to the application's shared mapper and config.
+     * Creates the writer bound to the application's shared mapper and
+     * augmentation-resolved replacement mode.
      *
      * @param mapper the CDI-managed {@link JqMapper}
-     * @param config the extension build-time configuration
+     * @param mode the resolved {@code quarkus.jjq.rest-replacement} mode
      */
     @Inject
-    public JjqServerMessageBodyWriter(JqMapper mapper, JjqBuildTimeConfig config) {
-        this(mapper, config.restReplacement());
+    public JjqServerMessageBodyWriter(JqMapper mapper, JjqRestReplacementMode mode) {
+        this(mapper, mode.enabled());
     }
 
     /**

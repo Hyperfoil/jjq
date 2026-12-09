@@ -2,6 +2,8 @@ package io.hyperfoil.tools.jjq.quarkus.runtime;
 
 import static io.quarkus.runtime.annotations.ConfigPhase.BUILD_AND_RUN_TIME_FIXED;
 
+import java.util.Optional;
+
 import io.quarkus.runtime.annotations.ConfigRoot;
 import io.smallrye.config.ConfigMapping;
 import io.smallrye.config.WithDefault;
@@ -42,19 +44,23 @@ public interface JjqBuildTimeConfig {
     boolean directReaders();
 
     /**
-     * Act as a drop-in JSON REST replacement (server and client) for plain
-     * and Jackson-annotated models without requiring {@code @JqMapped}
-     * (issue #266).
+     * Act as a drop-in JSON REST replacement (server and client) for plain,
+     * Jackson-annotated, and JSON-B-annotated models without requiring
+     * {@code @JqMapped} (issues #266, #282).
      *
-     * <p>Disabled by default so {@code jjq-quarkus} stays strictly scoped to
-     * {@code @JqMapped} / {@code @JqType} / {@code @JqKeys} types and
-     * {@code JqValue}. When enabled, REST readers and writers claim JSON
-     * model types (excluding standard JAX-RS/JDK carriers, Vert.x JSON
-     * types, JSON-P types, and {@code HttpProblem}), build-time discovery
-     * generates direct readers for eligible server request and client
-     * response models without {@code @JqMapped}, and discovered REST models
-     * are registered for reflection.</p>
+     * <p>Enabled by default when jjq is the only JSON REST engine on the
+     * classpath. When another JSON REST engine is present (in practice the
+     * JSON-B variants; Jackson cannot coexist with this extension), the
+     * default flips to {@code false} so that engine keeps serving its
+     * models, and applications opt in explicitly. An explicit {@code true}
+     * or {@code false} always wins.</p>
+     *
+     * <p>When enabled, REST readers and writers claim JSON model types
+     * (excluding standard JAX-RS/JDK carriers, Vert.x JSON types, JSON-P
+     * types, and {@code HttpProblem}), build-time discovery generates
+     * direct readers for eligible server request and client response models
+     * without {@code @JqMapped}, and discovered REST models are registered
+     * for reflection.</p>
      */
-    @WithDefault("false")
-    boolean restReplacement();
+    Optional<Boolean> restReplacement();
 }

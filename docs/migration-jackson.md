@@ -67,23 +67,28 @@ that text keep working, but only because this contract exists.
 **Verify:** round-trip a JSON-text column through the mapper and assert
 the text is byte-identical.
 
-## 5. Scalar collections and unmapped POJOs decline
+## 5. Scalar collections and unmapped POJOs
 
-**Symptom if skipped:** homogeneous scalar containers have no writer;
-with no container default the runtime falls back to `toString()` with
-HTTP 200 — silent garbage. The h5m instance was
-`Map<String, Integer>` rendering `{count-test=0}` as
-`application/json`.
+**Symptom if skipped (historical):** before REST replacement mode,
+homogeneous scalar containers had no writer; with no container default
+the runtime fell back to `toString()` with HTTP 200 — silent garbage.
+The h5m instance was `Map<String, Integer>` rendering
+`{count-test=0}` as `application/json`.
 
-**Fix:** change the endpoint shape (e.g. to `JqObject`), keep a
-fallback engine, or bind through the mapper with annotated element
-types. Do not discover this in production.
+**Fix:** keep the default `quarkus.jjq.rest-replacement` (on when jjq is
+the only JSON REST engine; off when a JSON-B REST extension is present,
+unless set to `true`). It claims plain, Jackson-annotated, and
+JSON-B-annotated models, scalar collections, maps, and arrays without
+requiring `@JqMapped`, so the endpoint shape no longer needs to change.
+Keep `@JqMapped` on hot types to retain the generated mapping and
+DirectReader fast path.
 
 **Verify:** read the build log. The #198 endpoint report lists every
 JSON endpoint as served, declined (with reason), or unverifiable —
-`raw-collection-element` and `unmapped-pojo` lines are the migration
-TODO list. Add an endpoint returning an unhandled type and the report
-tells you immediately.
+`rest-replacement` entries are served by jjq, while
+`raw-collection-element` and `unmapped-pojo` only appear when
+replacement mode is explicitly disabled. Add an endpoint returning an
+unhandled type and the report tells you immediately.
 
 ## 6. OpenAPI stays hand-maintained
 

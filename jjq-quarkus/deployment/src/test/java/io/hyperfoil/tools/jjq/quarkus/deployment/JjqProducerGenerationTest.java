@@ -8,6 +8,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
 import org.junit.jupiter.api.Test;
 
@@ -123,6 +124,18 @@ class JjqProducerGenerationTest {
         assertFalse(JjqProcessor.problemWriterWanted(List.of(problem, jackson)));
         assertFalse(JjqProcessor.problemWriterWanted(List.of(jsonb)));
         assertFalse(JjqProcessor.problemWriterWanted(List.of()));
+    }
+
+    @Test
+    void restReplacementDefaultsAutoSafe() {
+        assertTrue(JjqProcessor.restReplacementEnabled(Optional.empty(), false),
+                "sole JSON engine: replacement is on by default");
+        assertFalse(JjqProcessor.restReplacementEnabled(Optional.empty(), true),
+                "coexisting JSON engine: replacement is off by default");
+        assertTrue(JjqProcessor.restReplacementEnabled(Optional.of(true), true),
+                "explicit true wins over a coexisting engine");
+        assertFalse(JjqProcessor.restReplacementEnabled(Optional.of(false), false),
+                "explicit false wins over the sole-engine default");
     }
 
     private static ResolvedDependency dependency(String group, String artifact) {

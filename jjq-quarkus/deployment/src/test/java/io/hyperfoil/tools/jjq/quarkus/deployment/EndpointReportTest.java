@@ -92,7 +92,7 @@ class EndpointReportTest {
 
     @Test
     void mappedPojoServedBothDirections() throws Exception {
-        var entries = EndpointReport.endpointReportEntries(Index.of(ReportResource.class, ReportHero.class, PlainPojo.class));
+        var entries = EndpointReport.endpointReportEntries(Index.of(ReportResource.class, ReportHero.class, PlainPojo.class), false);
         var in = find(entries, "POST", "/report/hero", EndpointReport.Direction.IN);
         assertEquals(EndpointReport.Verdict.SERVED, in.verdict());
         assertEquals("directly-mappable", in.reason());
@@ -105,7 +105,7 @@ class EndpointReportTest {
     void rawScalarMapDeclinedBothDirections() throws Exception {
         // The h5m shape: Map<String, Integer> is not a homogeneous
         // mappable collection, so the container default serves it.
-        var entries = EndpointReport.endpointReportEntries(Index.of(ReportResource.class, ReportHero.class, PlainPojo.class));
+        var entries = EndpointReport.endpointReportEntries(Index.of(ReportResource.class, ReportHero.class, PlainPojo.class), false);
         var in = find(entries, "POST", "/report/raw", EndpointReport.Direction.IN);
         assertEquals(EndpointReport.Verdict.DECLINED, in.verdict());
         assertEquals("raw-collection-element", in.reason());
@@ -115,7 +115,7 @@ class EndpointReportTest {
 
     @Test
     void plainStringSkipped() throws Exception {
-        var entries = EndpointReport.endpointReportEntries(Index.of(ReportResource.class, ReportHero.class, PlainPojo.class));
+        var entries = EndpointReport.endpointReportEntries(Index.of(ReportResource.class, ReportHero.class, PlainPojo.class), false);
         var out = find(entries, "GET", "/report/name", EndpointReport.Direction.OUT);
         assertEquals(EndpointReport.Verdict.SKIPPED, out.verdict());
         assertTrue(entries.stream().noneMatch(e -> e.httpMethod().equals("GET")
@@ -124,7 +124,7 @@ class EndpointReportTest {
 
     @Test
     void asyncCollectionServedAfterUnwrap() throws Exception {
-        var entries = EndpointReport.endpointReportEntries(Index.of(ReportResource.class, ReportHero.class, PlainPojo.class));
+        var entries = EndpointReport.endpointReportEntries(Index.of(ReportResource.class, ReportHero.class, PlainPojo.class), false);
         var out = find(entries, "GET", "/report/heroes", EndpointReport.Direction.OUT);
         assertEquals(EndpointReport.Verdict.SERVED, out.verdict());
         assertEquals("collection-through-mapper", out.reason());
@@ -132,7 +132,7 @@ class EndpointReportTest {
 
     @Test
     void responseWrappedIsUnknown() throws Exception {
-        var entries = EndpointReport.endpointReportEntries(Index.of(ReportResource.class, ReportHero.class, PlainPojo.class));
+        var entries = EndpointReport.endpointReportEntries(Index.of(ReportResource.class, ReportHero.class, PlainPojo.class), false);
         var out = find(entries, "GET", "/report/maybe", EndpointReport.Direction.OUT);
         assertEquals(EndpointReport.Verdict.UNKNOWN, out.verdict());
         assertEquals("response-wrapped", out.reason());
@@ -140,7 +140,7 @@ class EndpointReportTest {
 
     @Test
     void unmappedPojoDeclinedBothDirections() throws Exception {
-        var entries = EndpointReport.endpointReportEntries(Index.of(ReportResource.class, ReportHero.class, PlainPojo.class));
+        var entries = EndpointReport.endpointReportEntries(Index.of(ReportResource.class, ReportHero.class, PlainPojo.class), false);
         var in = find(entries, "POST", "/report/plain", EndpointReport.Direction.IN);
         assertEquals(EndpointReport.Verdict.DECLINED, in.verdict());
         assertEquals("unmapped-pojo", in.reason());

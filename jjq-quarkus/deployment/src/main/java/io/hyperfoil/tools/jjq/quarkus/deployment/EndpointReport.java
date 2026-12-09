@@ -109,20 +109,17 @@ final class EndpointReport {
 
     /**
      * Classify every JSON-producing/consuming resource method in the index.
-     * Pure function of the index for unit testing; the build step logs it.
-     *
-     * @param index the application index (non-null)
-     * @return entries sorted by path, method, and direction (never null)
-     */
-    static List<Entry> endpointReportEntries(IndexView index) {
-        return endpointReportEntries(index, false);
-    }
-
-    /**
-     * Classify every JSON-producing/consuming resource method in the index.
      * When {@code restReplacement} is enabled, non-excluded REST models,
      * collections, maps, arrays, and scalars are reported as served under
-     * {@code rest-replacement}.
+     * {@code rest-replacement}; otherwise only {@code @JqMapped} shapes are
+     * served and the rest are declined with a reason.
+     *
+     * <p>Pure function of the index for unit testing; the build step logs
+     * it with the augmentation-resolved mode.</p>
+     *
+     * @param index the application index (non-null)
+     * @param restReplacement whether REST replacement mode is enabled
+     * @return entries sorted by path, method, and direction (never null)
      */
     static List<Entry> endpointReportEntries(IndexView index, boolean restReplacement) {
         var entries = new ArrayList<Entry>();

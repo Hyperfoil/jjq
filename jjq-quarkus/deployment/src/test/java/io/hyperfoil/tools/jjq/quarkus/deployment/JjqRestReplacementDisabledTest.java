@@ -18,9 +18,9 @@ import jakarta.ws.rs.Produces;
 import jakarta.ws.rs.core.MediaType;
 
 /**
- * Verifies default behavior ({@code quarkus.jjq.rest-replacement=false}):
+ * Verifies explicit opt-out ({@code quarkus.jjq.rest-replacement=false}):
  * non-{@code @JqMapped} models remain declined by the REST providers and do
- * not get build-time direct readers unless opted in (issue #266).
+ * not get build-time direct readers (issues #266, #282).
  */
 class JjqRestReplacementDisabledTest {
 
@@ -39,13 +39,14 @@ class JjqRestReplacementDisabledTest {
     @RegisterExtension
     static final QuarkusExtensionTest UNIT_TEST = new QuarkusExtensionTest()
             .withApplicationRoot(jar -> jar.addClasses(
-                    UnmappedItem.class, DisabledResource.class));
+                    UnmappedItem.class, DisabledResource.class))
+            .overrideConfigKey("quarkus.jjq.rest-replacement", "false");
 
     @Inject
     JqMapper mapper;
 
     @Test
-    void unmappedModelIsDeclinedWhenRestReplacementIsDefaultFalse() {
+    void unmappedModelIsDeclinedWhenRestReplacementIsOptedOut() {
         assertNull(mapper.directReaderFor(UnmappedItem.class));
         given()
                 .contentType("application/json")

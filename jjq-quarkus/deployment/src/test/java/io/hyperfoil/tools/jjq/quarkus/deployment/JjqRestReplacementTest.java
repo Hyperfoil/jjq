@@ -43,11 +43,13 @@ import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.Response;
 
 /**
- * End-to-end Quarkus integration test for {@code quarkus.jjq.rest-replacement=true}
- * (issue #266): Jackson-only and plain REST models work across server and client
- * without {@code @JqMapped}, get build-time direct readers when eligible, preserve
- * strict body validation before any user code runs, and keep raw {@code String},
- * Vert.x {@link JsonObject}/{@link JsonArray}, and {@link JqValue} exclusions intact.
+ * End-to-end Quarkus integration test for the default REST replacement mode
+ * (issues #266, #282): with jjq as the sole JSON REST engine, Jackson-only
+ * and plain REST models work across server and client without
+ * {@code @JqMapped}, get build-time direct readers when eligible, preserve
+ * strict body validation before any user code runs, and keep raw
+ * {@code String}, Vert.x {@link JsonObject}/{@link JsonArray}, and
+ * {@link JqValue} exclusions intact.
  */
 class JjqRestReplacementTest {
 
@@ -330,8 +332,7 @@ class JjqRestReplacementTest {
                     PlainEventA.class,
                     PlainEventB.class,
                     ReplacementResource.class,
-                    ReplacementClient.class))
-            .overrideConfigKey("quarkus.jjq.rest-replacement", "true");
+                    ReplacementClient.class));
 
     @Inject
     JqMapper mapper;

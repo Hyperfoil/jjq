@@ -37,6 +37,30 @@ dependency order.
 |---|---|---|
 | `quarkus.jjq.fail-on-unknown-properties` | `false` | Fail request binding on unrecognized JSON properties (Jackson `FAIL_ON_UNKNOWN_PROPERTIES` parity); otherwise unknown keys are ignored. |
 | `quarkus.jjq.direct-readers` | `true` | Generate direct byte-to-record readers for eligible flat request records (see below) and consult them before the tree path. Set `false` to keep request handling exactly on the strict parse-plus-map path. |
+| `quarkus.jjq.rest-replacement` | auto: `true` when jjq is the only JSON REST engine, `false` when a JSON-B REST extension is present | Serve plain, Jackson-annotated, and JSON-B-annotated REST models (server and client) without `@JqMapped`. Set `true`/`false` to override. |
+
+## REST replacement mode (default, auto-safe)
+
+When `quarkus.jjq.rest-replacement` resolves to `true`, jjq's server and
+client providers claim JSON model types without requiring `@JqMapped`:
+records and POJOs, `List<T>`, `T[]`, `Map<String, T>`, and scalars, plus
+build-time direct readers and native-image reflection registration for
+discovered request and response models. `@JqMapped` types keep their
+generated mapping and DirectReader fast path; replacement mode only adds
+shapes that previously had no jjq provider.
+
+Raw carriers stay excluded: `String`, `byte[]`, streams, `Response`,
+`Uni`/`Multi`, Vert.x `JsonObject`/`JsonArray`/`Buffer`, JSON-P types,
+`HttpProblem`, and `JqValue` (served by the dedicated providers).
+
+The default is auto-safe:
+
+- jjq is the only JSON REST engine (`quarkus-jackson` already fails the
+  build fast) → replacement is **on**.
+- `quarkus-rest-jsonb` / `quarkus-resteasy-jsonb` is present →
+  replacement defaults to **off**, so JSON-B keeps serving its models and
+  adapters. Set `quarkus.jjq.rest-replacement=true` to opt in anyway.
+- An explicit `true` or `false` always wins.
 
 ## Direct readers (default on)
 

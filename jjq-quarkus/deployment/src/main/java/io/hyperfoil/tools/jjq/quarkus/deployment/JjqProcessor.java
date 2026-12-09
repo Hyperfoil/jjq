@@ -14,6 +14,7 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 
 import org.jboss.jandex.AnnotationInstance;
@@ -50,17 +51,22 @@ import io.hyperfoil.tools.jjq.mapper.TypeConverter;
 import io.hyperfoil.tools.jjq.mapper.spi.AnnotationBridge;
 import io.hyperfoil.tools.jjq.quarkus.runtime.JjqFormatMapper;
 import io.hyperfoil.tools.jjq.quarkus.runtime.JjqBuildTimeConfig;
+import io.hyperfoil.tools.jjq.quarkus.runtime.JjqConfigRecorder;
+import io.hyperfoil.tools.jjq.quarkus.runtime.JjqRestReplacementMode;
 import io.hyperfoil.tools.jjq.value.JqString;
 import io.hyperfoil.tools.jjq.value.JqValue;
 import io.hyperfoil.tools.jjq.value.JqValues;
 import io.quarkus.arc.deployment.AdditionalBeanBuildItem;
 import io.quarkus.arc.deployment.GeneratedBeanBuildItem;
 import io.quarkus.arc.deployment.GeneratedBeanGizmo2Adaptor;
+import io.quarkus.arc.deployment.SyntheticBeanBuildItem;
 import io.quarkus.arc.deployment.ValidationPhaseBuildItem;
 import io.quarkus.deployment.Capabilities;
 import io.quarkus.deployment.Capability;
 import io.quarkus.deployment.annotations.BuildProducer;
 import io.quarkus.deployment.annotations.BuildStep;
+import io.quarkus.deployment.annotations.ExecutionTime;
+import io.quarkus.deployment.annotations.Record;
 import io.quarkus.deployment.builditem.CombinedIndexBuildItem;
 import io.quarkus.deployment.builditem.FeatureBuildItem;
 import io.quarkus.deployment.builditem.nativeimage.ReflectiveClassBuildItem;
@@ -455,8 +461,51 @@ public class JjqProcessor {
         }
     }
 
+    /**
+     * Resolve {@code quarkus.jjq.rest-replacement} once for the whole
+     * augmentation (issue #282): an explicit configuration value always
+     * wins; when unset, replacement stays on only if no other JSON REST
+     * engine is present, so a coexisting JSON-B extension keeps serving
+     * its models.
+     */
     @BuildStep
-    void discoverPolyFamilies(JjqBuildTimeConfig config,
+    JjqRestReplacementBuildItem resolveRestReplacement(JjqBuildTimeConfig config,
+            CurateOutcomeBuildItem curateOutcome) {
+        Optional<Boolean> configured = config.restReplacement();
+        boolean jsonEngine = jsonEnginePresent(curateOutcome.getApplicationModel().getDependencies());
+        if (configured.isEmpty() && jsonEngine) {
+            LOG.info("jjq: quarkus.jjq.rest-replacement defaults to false because another"
+                    + " JSON REST engine is present; set it explicitly to override");
+        }
+        return new JjqRestReplacementBuildItem(restReplacementEnabled(configured, jsonEngine));
+    }
+
+    /**
+     * Explicit configuration wins; otherwise REST replacement is on unless
+     * another JSON REST engine can serve the same models.
+     */
+    static boolean restReplacementEnabled(Optional<Boolean> explicit, boolean jsonEnginePresent) {
+        return explicit.orElse(!jsonEnginePresent);
+    }
+
+    /**
+     * Record the resolved mode as a singleton bean for the runtime
+     * providers (issue #282). Static init keeps it fixed at build time in
+     * JVM and native-image runs.
+     */
+    @BuildStep
+    @Record(ExecutionTime.STATIC_INIT)
+    SyntheticBeanBuildItem recordRestReplacementMode(JjqRestReplacementBuildItem mode,
+            JjqConfigRecorder recorder) {
+        return SyntheticBeanBuildItem.configure(JjqRestReplacementMode.class)
+                .scope(Singleton.class)
+                .runtimeValue(recorder.restReplacementMode(mode.enabled()))
+                .unremovable()
+                .done();
+    }
+
+    @BuildStep
+    void discoverPolyFamilies(JjqRestReplacementBuildItem restReplacement,
             CombinedIndexBuildItem combinedIndex,
             BuildProducer<JjqPolyFamilyBuildItem> families) {
         IndexView index = combinedIndex.getIndex();
@@ -468,7 +517,7 @@ public class JjqProcessor {
                 }
             }
         }
-        if (config.restReplacement()) {
+        if (restReplacement.enabled()) {
             Set<String> restModels = RestModelDiscovery.discover(index).allModelTypes();
             for (String className : annotatedClassNames(index, JSON_TYPE_INFO)) {
                 if (restModels.contains(className) && seen.add(className)) {
@@ -2305,7 +2354,7 @@ public class JjqProcessor {
     }
 
     @BuildStep
-    void registerForReflection(JjqBuildTimeConfig config,
+    void registerForReflection(JjqRestReplacementBuildItem restReplacement,
             CombinedIndexBuildItem combinedIndex,
             List<JjqMappedTypeBuildItem> mappedTypes,
             BuildProducer<ReflectiveClassBuildItem> reflective) {
@@ -2323,7 +2372,7 @@ public class JjqProcessor {
                     .reason("jjq: generated mapping fallback loading (JqMapper.loadGenerated)")
                     .build());
         }
-        if (config.restReplacement()) {
+        if (restReplacement.enabled()) {
             RestModelDiscovery.Result discovered =
                     RestModelDiscovery.discover(combinedIndex.getIndex());
             for (String modelClass : discovered.allModelTypes()) {
@@ -2347,6 +2396,7 @@ public class JjqProcessor {
      */
     @BuildStep
     void createMapperBean(JjqBuildTimeConfig config,
+            JjqRestReplacementBuildItem restReplacement,
             CurateOutcomeBuildItem curateOutcome,
             CombinedIndexBuildItem combinedIndex,
             List<JjqMappedTypeBuildItem> mappedTypes,
@@ -2431,7 +2481,7 @@ public class JjqProcessor {
         java.util.Map<String, Class<?>> reusedMappingListReaders = new java.util.LinkedHashMap<>();
         java.util.Map<String, Class<?>> reusedMappingArrayReaders = new java.util.LinkedHashMap<>();
         List<String> directReaderClassNames = generateDirectReaders(config.directReaders(),
-                config.restReplacement(),
+                restReplacement.enabled(),
                 combinedIndex.getIndex(), mappedTypes, bridges, config.failOnUnknownProperties(),
                 new GeneratedBeanGizmo2Adaptor(generatedBeans), directReaders,
                 directListReaders, directArrayReaders,
@@ -2981,7 +3031,7 @@ public class JjqProcessor {
      * mapped-type and poly-family lists orders it after discovery.
      */
     @BuildStep
-    void reportJsonEndpoints(JjqBuildTimeConfig config,
+    void reportJsonEndpoints(JjqRestReplacementBuildItem restReplacement,
             Capabilities capabilities,
             CombinedIndexBuildItem combinedIndex,
             List<JjqMappedTypeBuildItem> mappedTypes,
@@ -2991,7 +3041,7 @@ public class JjqProcessor {
             return;
         }
         List<EndpointReport.Entry> entries =
-                EndpointReport.endpointReportEntries(combinedIndex.getIndex(), config.restReplacement());
+                EndpointReport.endpointReportEntries(combinedIndex.getIndex(), restReplacement.enabled());
         report.produce(new JjqEndpointReportBuildItem(entries));
         long served = entries.stream().filter(e -> e.verdict() == EndpointReport.Verdict.SERVED).count();
         long declined = entries.stream().filter(e -> e.verdict() == EndpointReport.Verdict.DECLINED).count();
