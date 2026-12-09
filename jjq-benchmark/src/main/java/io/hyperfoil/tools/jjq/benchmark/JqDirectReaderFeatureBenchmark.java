@@ -101,13 +101,19 @@ public class JqDirectReaderFeatureBenchmark {
     @JqMapped
     public record ExtendedDoc(java.util.UUID id, java.math.BigDecimal amount,
                               java.time.Instant createdAt, java.time.LocalDate day,
-                              int[] buckets, Map<String, String> labels) {}
+                              int[] buckets, Map<String, String> labels,
+                              Map<String, Integer> counts) {}
+
+    /** Issue #278: map-dominated row — one String-valued map, 16 entries. */
+    @JqMapped
+    public record MapHeavyDoc(Map<String, String> fields) {}
 
     @JqMapped
     public record MapNestedDoc(String name, Map<String, Inner> items) {}
 
     /** Which fixture the current iteration decodes. */
-    @Param({"enum", "alias", "nested", "optional", "wireEnum", "wireEnumBig", "extended", "mapNested"})
+    @Param({"enum", "alias", "nested", "optional", "wireEnum", "wireEnumBig", "extended",
+            "mapNested", "mapHeavy"})
     public String fixture;
 
     /** ordered: canonical keys; reordered: shuffled; unknown: one unknown key (fallback). */
@@ -132,10 +138,16 @@ public class JqDirectReaderFeatureBenchmark {
             case "extended" -> "{\"id\":\"550e8400-e29b-41d4-a716-446655440000\","
                     + "\"amount\":12345.67,\"createdAt\":\"2026-12-03T18:30:00Z\","
                     + "\"day\":\"2026-12-03\",\"buckets\":[1,2,3,4,5],"
-                    + "\"labels\":{\"env\":\"prod\",\"region\":\"eu-west\"}}";
+                    + "\"labels\":{\"env\":\"prod\",\"region\":\"eu-west\"},"
+                    + "\"counts\":{\"a\":1,\"b\":22,\"c\":333,\"d\":4444}}";
             case "mapNested" -> "{\"name\":\"u042\",\"items\":{"
                     + "\"k1\":{\"a\":\"x\",\"b\":1},\"k2\":{\"a\":\"y\",\"b\":2},"
                     + "\"k3\":{\"a\":\"z\",\"b\":3}}}";
+            case "mapHeavy" -> "{\"fields\":{"
+                    + "\"f00\":\"v00\",\"f01\":\"v01\",\"f02\":\"v02\",\"f03\":\"v03\","
+                    + "\"f04\":\"v04\",\"f05\":\"v05\",\"f06\":\"v06\",\"f07\":\"v07\","
+                    + "\"f08\":\"v08\",\"f09\":\"v09\",\"f10\":\"v10\",\"f11\":\"v11\","
+                    + "\"f12\":\"v12\",\"f13\":\"v13\",\"f14\":\"v14\",\"f15\":\"v15\"}}";
             default -> "{\"name\":\"u042\",\"inner\":{\"a\":\"x\",\"b\":7},"
                     + "\"other\":{\"c\":\"y\",\"d\":91},\"active\":true}";
         };
@@ -151,11 +163,17 @@ public class JqDirectReaderFeatureBenchmark {
                         + "\"st-archived\",\"st-void\",\"st-grace\",\"st-open\",\"st-alpha\"],"
                         + "\"name\":\"u042\",\"status\":\"st-alpha\"}";
                 case "extended" -> "{\"labels\":{\"region\":\"eu-west\",\"env\":\"prod\"},"
+                        + "\"counts\":{\"d\":4444,\"c\":333,\"b\":22,\"a\":1},"
                         + "\"buckets\":[1,2,3,4,5],\"day\":\"2026-12-03\","
                         + "\"createdAt\":\"2026-12-03T18:30:00Z\",\"amount\":12345.67,"
                         + "\"id\":\"550e8400-e29b-41d4-a716-446655440000\"}";
                 case "mapNested" -> "{\"items\":{\"k3\":{\"b\":3,\"a\":\"z\"},"
                         + "\"k2\":{\"b\":2,\"a\":\"y\"},\"k1\":{\"b\":1,\"a\":\"x\"}},\"name\":\"u042\"}";
+                case "mapHeavy" -> "{\"fields\":{"
+                        + "\"f15\":\"v15\",\"f14\":\"v14\",\"f13\":\"v13\",\"f12\":\"v12\","
+                        + "\"f11\":\"v11\",\"f10\":\"v10\",\"f09\":\"v09\",\"f08\":\"v08\","
+                        + "\"f07\":\"v07\",\"f06\":\"v06\",\"f05\":\"v05\",\"f04\":\"v04\","
+                        + "\"f03\":\"v03\",\"f02\":\"v02\",\"f01\":\"v01\",\"f00\":\"v00\"}}";
                 default -> "{\"active\":true,\"other\":{\"d\":91,\"c\":\"y\"},"
                         + "\"inner\":{\"b\":7,\"a\":\"x\"},\"name\":\"u042\"}";
             };
@@ -176,6 +194,7 @@ public class JqDirectReaderFeatureBenchmark {
             case "wireEnumBig" -> BigWireEnumDoc.class;
             case "extended" -> ExtendedDoc.class;
             case "mapNested" -> MapNestedDoc.class;
+            case "mapHeavy" -> MapHeavyDoc.class;
             default -> NestedDoc.class;
         };
         treeMapper = JqMapper.create();

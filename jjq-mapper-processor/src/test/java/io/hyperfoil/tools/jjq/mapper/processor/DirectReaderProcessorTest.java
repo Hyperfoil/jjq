@@ -507,6 +507,24 @@ class DirectReaderProcessorTest {
                 () -> dr.read(dupNullMap, mapper));
         assertThrows(IllegalArgumentException.class, () -> mapper.fromJsonStrict(dupNullMap, eventCls));
 
+        // Null-second and null-null duplicates too (issue #278: the codegen's
+        // size-delta check must catch every shape single-put)
+        for (String dup : new String[] {
+                "{\"labels\":{\"a\":\"2\",\"a\":null}}",
+                "{\"labels\":{\"a\":null,\"a\":null}}",
+                "{\"counts\":{\"x\":3,\"x\":4}}",
+        }) {
+            byte[] dupBytes = utf8(dup);
+            assertThrows(io.hyperfoil.tools.jjq.mapper.DirectReadFallbackException.class,
+                    () -> dr.read(dupBytes, mapper), dup);
+            assertThrows(IllegalArgumentException.class, () -> mapper.fromJsonStrict(dupBytes, eventCls), dup);
+        }
+        // Record-valued maps keep the pre-decode containsKey guard
+        byte[] dupTags = utf8("{\"tags\":{\"t\":{\"k\":\"cpu\",\"weight\":7},"
+                + "\"t\":{\"k\":\"io\",\"weight\":1}}}");
+        assertThrows(io.hyperfoil.tools.jjq.mapper.DirectReadFallbackException.class,
+                () -> dr.read(dupTags, mapper));
+
         // Quoted BigDecimal / fractional epoch / invalid UUID fall back cleanly and match tree path
         byte[] quotedBd = utf8("{\"amount\":\"99.950\",\"createdAt\":1733250600.5}");
         assertThrows(io.hyperfoil.tools.jjq.mapper.DirectReadFallbackException.class,

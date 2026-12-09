@@ -148,6 +148,21 @@ class DirectReaderExtendedTypesTest {
                 reader.read("{\"labels\":{\"a\":\"1\",\"a\":\"2\"}}".getBytes(StandardCharsets.UTF_8), oracle));
         assertThrows(DirectReadFallbackException.class, () ->
                 reader.read("{\"labels\":{\"a\":null,\"a\":\"2\"}}".getBytes(StandardCharsets.UTF_8), oracle));
+        // Null-second and null-null duplicates too (issue #278: the
+        // size-delta check must catch every shape single-put)
+        assertThrows(DirectReadFallbackException.class, () ->
+                reader.read("{\"labels\":{\"a\":\"2\",\"a\":null}}".getBytes(StandardCharsets.UTF_8), oracle));
+        assertThrows(DirectReadFallbackException.class, () ->
+                reader.read("{\"labels\":{\"a\":null,\"a\":null}}".getBytes(StandardCharsets.UTF_8), oracle));
+        // Integer-valued maps (Optional<Map<String, Integer>>) take the same
+        // single-put path
+        assertThrows(DirectReadFallbackException.class, () ->
+                reader.read("{\"counts\":{\"x\":3,\"x\":4}}".getBytes(StandardCharsets.UTF_8), oracle));
+        // Record-valued maps keep the pre-decode guard: the duplicate's
+        // constructor must never run (pinned below with CountingTag)
+        assertThrows(DirectReadFallbackException.class, () ->
+                reader.read(("{\"tags\":{\"t\":{\"k\":\"cpu\",\"weight\":7},"
+                        + "\"t\":{\"k\":\"io\",\"weight\":1}}}").getBytes(StandardCharsets.UTF_8), oracle));
 
         // Non-canonical coercions (quoted BigDecimal, short overflow, invalid UUID, multi-char char,
         // invalid leap-day) MUST fall back
@@ -197,5 +212,41 @@ class DirectReaderExtendedTypesTest {
         assertEquals(Optional.empty(), r.discount());
         assertEquals(Optional.empty(), r.counts());
         assertEquals(Optional.empty(), r.optBuckets());
+    }
+
+    /**
+     * Pins the pre-decode guard for record-valued maps (issue #278): the
+     * duplicate key's value must never reach the nested constructor —
+     * the size-delta check fires only after the put, too late to keep a
+     * duplicate from constructing.
+     */
+    @JqMapped
+    record CountingTag(String k, int weight) {
+        static int constructed;
+
+        CountingTag {
+            constructed++;
+        }
+    }
+
+    @JqMapped
+    record WithCountingTags(Map<String, CountingTag> tags) {}
+
+    @Test
+    void recordValuedMapDuplicatesNeverConstructTheSecondValue() throws Throwable {
+        DirectReader<?> reader = DirectReaderNestedTest.loadNestedReader(WithCountingTags.class, oracle);
+        CountingTag.constructed = 0;
+        assertThrows(DirectReadFallbackException.class, () -> reader.read(
+                "{\"tags\":{\"a\":{\"k\":\"x\",\"weight\":1},\"a\":{\"k\":\"y\",\"weight\":2}}}"
+                        .getBytes(StandardCharsets.UTF_8), oracle));
+        assertEquals(1, CountingTag.constructed,
+                "the duplicate key's constructor must not run (pre-decode containsKey guard)");
+        // Canonical distinct keys construct once each.
+        CountingTag.constructed = 0;
+        WithCountingTags bound = (WithCountingTags) reader.read(
+                "{\"tags\":{\"a\":{\"k\":\"x\",\"weight\":1},\"b\":{\"k\":\"y\",\"weight\":2}}}"
+                        .getBytes(StandardCharsets.UTF_8), oracle);
+        assertEquals(2, CountingTag.constructed);
+        assertEquals(new CountingTag("x", 1), bound.tags().get("a"));
     }
 }
