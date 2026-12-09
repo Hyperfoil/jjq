@@ -610,6 +610,14 @@ public class JacksonAnnotationBridge implements AnnotationBridge {
      * pre-filtering classloads a candidate only when one of these appears
      * in its Jandex class info. Must stay a superset of the annotations
      * referenced above — see {@link AnnotationBridge#annotationNames()}.
+     *
+     * <p>Note the databind-only annotations: {@code @JsonPropertyOrder},
+     * {@code @JsonNaming}, {@code @JsonDeserialize}, and
+     * {@code @JsonPOJOBuilder} are matched by simple name above (they live
+     * in an optional dependency and moved packages between Jackson 2
+     * {@code com.fasterxml.jackson.databind.annotation} and Jackson 3
+     * {@code tools.jackson.databind.annotation}), so both placements are
+     * listed.</p>
      */
     @Override
     public java.util.Set<String> annotationNames() {
@@ -625,10 +633,17 @@ public class JacksonAnnotationBridge implements AnnotationBridge {
                 "com.fasterxml.jackson.annotation.JsonIgnoreProperties",
                 "com.fasterxml.jackson.annotation.JsonInclude",
                 "com.fasterxml.jackson.annotation.JsonProperty",
+                "com.fasterxml.jackson.annotation.JsonPropertyOrder",
                 "com.fasterxml.jackson.annotation.JsonSubTypes",
                 "com.fasterxml.jackson.annotation.JsonTypeInfo",
                 "com.fasterxml.jackson.annotation.JsonTypeName",
-                "com.fasterxml.jackson.annotation.JsonValue");
+                "com.fasterxml.jackson.annotation.JsonValue",
+                "com.fasterxml.jackson.databind.annotation.JsonDeserialize",
+                "com.fasterxml.jackson.databind.annotation.JsonNaming",
+                "com.fasterxml.jackson.databind.annotation.JsonPOJOBuilder",
+                "tools.jackson.databind.annotation.JsonDeserialize",
+                "tools.jackson.databind.annotation.JsonNaming",
+                "tools.jackson.databind.annotation.JsonPOJOBuilder");
     }
 
     private static Class<?> getDeclaringClass(AnnotatedElement element) {

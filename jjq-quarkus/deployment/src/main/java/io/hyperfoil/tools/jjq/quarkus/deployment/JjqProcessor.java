@@ -678,25 +678,17 @@ public class JjqProcessor {
 
     /**
      * Whether the Jandex class info declares any of the given annotations —
-     * on the class, its methods (parameters included), or its fields (issue
-     * #279). The necessary condition for classloading an enum candidate:
-     * the enum-handler resolution reads native annotations plus whatever
-     * the active bridges declare, and an enum carrying none of them can
-     * never resolve handlers.
+     * on the class, its methods (parameters included), its fields, or its
+     * record components (issue #279): {@link org.jboss.jandex.ClassInfo#annotations()}
+     * carries every annotation declared within the class, all targets. The
+     * necessary condition for classloading an enum candidate: the
+     * enum-handler resolution reads native annotations plus whatever the
+     * active bridges declare, and an enum carrying none of them can never
+     * resolve handlers.
      */
     static boolean carriesAnyAnnotation(org.jboss.jandex.ClassInfo clazz, Set<DotName> names) {
         for (AnnotationInstance instance : clazz.annotations()) {
             if (names.contains(instance.name())) return true;
-        }
-        for (org.jboss.jandex.MethodInfo method : clazz.methods()) {
-            for (AnnotationInstance instance : method.annotations()) {
-                if (names.contains(instance.name())) return true;
-            }
-        }
-        for (org.jboss.jandex.FieldInfo field : clazz.fields()) {
-            for (AnnotationInstance instance : field.annotations()) {
-                if (names.contains(instance.name())) return true;
-            }
         }
         return false;
     }

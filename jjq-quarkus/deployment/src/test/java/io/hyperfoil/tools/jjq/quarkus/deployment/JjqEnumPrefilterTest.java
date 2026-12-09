@@ -43,6 +43,14 @@ class JjqEnumPrefilterTest {
         }
     }
 
+    /** Parameter-target only: no other relevant annotation anywhere. */
+    enum ParamOnly {
+        A;
+        static ParamOnly of(@JsonProperty("v") String v) {
+            return A;
+        }
+    }
+
     enum ParamAnnotated {
         A;
         @JsonCreator
@@ -73,6 +81,13 @@ class JjqEnumPrefilterTest {
         assertTrue(carries(Lenient.class), "class-level @JqEnum");
         assertTrue(carries(WireNamed.class), "constant-field @JsonProperty and @JqName");
         assertTrue(carries(Accessor.class), "method-level @JsonValue");
-        assertTrue(carries(ParamAnnotated.class), "method @JsonCreator and parameter @JsonProperty");
+        // Parameter target in isolation: no other relevant annotation on
+        // the class, so only parameter visibility can produce the match.
+        assertTrue(JjqProcessor.carriesAnyAnnotation(
+                        Index.of(ParamOnly.class)
+                                .getClassByName(DotName.createSimple(ParamOnly.class.getName())),
+                        Set.of(DotName.createSimple("com.fasterxml.jackson.annotation.JsonProperty"))),
+                "parameter-level @JsonProperty alone");
+        assertTrue(carries(ParamAnnotated.class), "method @JsonCreator plus parameter @JsonProperty");
     }
 }
