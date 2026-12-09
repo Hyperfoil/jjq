@@ -1684,7 +1684,12 @@ public final class TypeConverter {
         if (type instanceof ParameterizedType pt) return (Class<?>) pt.getRawType();
         if (type instanceof java.lang.reflect.WildcardType wildcard) {
             // Upper bound when bounded (List<? extends Order> binds Orders);
+            // lower bound when super-bounded (List<? super Order> binds
+            // Orders for deserialization, matching extractTypeArgument);
             // unbounded wildcards keep Object.
+            if (wildcard.getLowerBounds().length > 0) {
+                return rawClass(wildcard.getLowerBounds()[0]);
+            }
             Type[] upper = wildcard.getUpperBounds();
             if (upper.length > 0 && !(upper[0] == Object.class)) return rawClass(upper[0]);
             return Object.class;

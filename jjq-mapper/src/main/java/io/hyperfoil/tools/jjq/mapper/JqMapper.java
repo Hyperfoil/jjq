@@ -1010,11 +1010,13 @@ public final class JqMapper {
         }
         // Concrete subclass of a generic superclass (issue #283): the
         // inherited fields' variables bind from the superclass declaration
-        // (OrderPage extends Base<Order>). Entered only when no bindings are
-        // active — a caller that entered parameterized bindings for THIS
-        // class already resolved the chain against actual arguments, and a
-        // raw superchain enter would clobber them with unresolved variables.
-        if (TypeBindings.bindingsActive() || !TypeBindings.hasGenericSuperchain(type)) {
+        // (OrderPage extends Base<Order>). Entered only when the active
+        // bindings are not already FOR this class — a caller that entered
+        // parameterized bindings for it resolved the chain against actual
+        // arguments, and a raw superchain enter would clobber them with
+        // unresolved variables. Bindings for a different bean (an outer
+        // generic context, e.g. inside a custom converter) do not block it.
+        if (TypeBindings.isActiveFor(type) || !TypeBindings.hasGenericSuperchain(type)) {
             return getMapping(type).fromJqValue(value, this);
         }
         TypeBindings token = TypeBindings.enterFor(type, type);

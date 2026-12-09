@@ -1222,7 +1222,19 @@ final class ClassMapping<T> implements Mapping<T> {
     @SuppressWarnings("unchecked")
     private void applyAnySetter(T instance, JqValue value, JqMapper mapper) {
         if (anyHandlers == null || anyHandlers.setter() == null || !(value instanceof JqObject obj)) return;
-        Class<?> valClass = anyHandlers.setterValueClass();
+        // Generic any-setter value types resolve active bindings (issue
+        // #283 reviews): a T-typed setter on a generic POJO binds the
+        // parameterized target's argument. Resolved BEFORE the Object.class
+        // fast path — an erased T arrives as Object.class and must not
+        // short-circuit to the structural toJavaObject — and the kind/raw
+        // class re-derive from the resolved type like FieldMapping does.
+        Type resolvedValueType = TypeBindings.resolveActive(anyHandlers.setterValueType());
+        boolean resolved = resolvedValueType != anyHandlers.setterValueType();
+        Class<?> valClass = resolved
+                ? TypeConverter.rawClass(resolvedValueType) : anyHandlers.setterValueClass();
+        TypeConverter.Kind valKind = resolved
+                ? TypeConverter.resolveKind(valClass, resolvedValueType)
+                : anyHandlers.setterValueKind();
         for (int i = 0; i < obj.size(); i++) {
             String key = obj.keyAt(i);
             if (anyHandlers.knownNames().contains(key)) continue;
@@ -1234,11 +1246,7 @@ final class ClassMapping<T> implements Mapping<T> {
                 converted = v.toJavaObject();
             } else {
                 try {
-                    // Generic any-setter value types resolve active bindings
-                    // (issue #283 review): a T-typed setterValueType on a
-                    // generic POJO binds the parameterized target's argument.
-                    converted = TypeConverter.convert(v, anyHandlers.setterValueKind(),
-                            valClass, TypeBindings.resolveActive(anyHandlers.setterValueType()), mapper);
+                    converted = TypeConverter.convert(v, valKind, valClass, resolvedValueType, mapper);
                 } catch (JqMapperException e) {
                     throw e.prependPath(key);
                 }

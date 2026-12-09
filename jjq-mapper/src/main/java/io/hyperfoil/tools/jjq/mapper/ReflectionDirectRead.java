@@ -140,7 +140,12 @@ final class ReflectionDirectRead {
                 if (field.isIgnored() || field.skipDeserialize()) return null;
             }
             if (field.usesProgram() || field.aliases() != null
-                    || field.hasCustomConverter() || field.hasFormatter()) {
+                    || field.hasCustomConverter() || field.hasFormatter()
+                    || field.isGeneric()) {
+                // Programs, aliases, converters, formatters, and
+                // type-variable declarations (issue #283 review: a bounded
+                // T erases to a concrete class that would silently drop the
+                // parameterized argument) all stay on ClassMapping.
                 return null;
             }
             int targetIndex = pojo ? slotList.size() : field.constructorIndex();

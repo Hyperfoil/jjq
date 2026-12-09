@@ -1,6 +1,7 @@
 package io.hyperfoil.tools.jjq.mapper;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -219,5 +220,128 @@ class GenericBeanBindingTest {
                 OrderPage.class);
         assertEquals("l", page.label);
         assertEquals(new Order("o1", 5), page.data);
+    }
+
+    /** Plain intermediate superclass between the target and the generic base. */
+    public static class ExtendedOrderPage extends OrderPage {
+        public String extra;
+    }
+
+    @Test
+    void plainIntermediateSuperclassIsSteppedPast() {
+        ExtendedOrderPage page = mapper.fromJson(
+                "{\"data\":{\"id\":\"o1\",\"qty\":6},\"label\":\"l\",\"extra\":\"e\"}",
+                ExtendedOrderPage.class);
+        assertEquals("e", page.extra);
+        assertEquals(new Order("o1", 6), page.data);
+    }
+
+    /** Non-final Order stand-in so bounded subclasses can extend it. */
+    public static class BaseOrder {
+        public String id;
+        public int qty;
+        public BaseOrder() {}
+        public BaseOrder(String id, int qty) {
+            this.id = id;
+            this.qty = qty;
+        }
+        @Override
+        public boolean equals(Object o) {
+            return o instanceof BaseOrder other && java.util.Objects.equals(id, other.id) && qty == other.qty;
+        }
+        @Override
+        public int hashCode() {
+            return java.util.Objects.hash(id, qty);
+        }
+        @Override
+        public String toString() {
+            return "BaseOrder[id=" + id + ", qty=" + qty + "]";
+        }
+    }
+
+    /** Bounded type variable: T extends BaseOrder erases to a concrete raw class. */
+    public static class BoundedBase<T extends BaseOrder> {
+        public T item;
+    }
+
+    public static class SpecialOrder extends BaseOrder {
+        public SpecialOrder() {}
+        public SpecialOrder(String id, int qty) {
+            super(id, qty);
+        }
+    }
+
+    public static class SpecialHolder extends BoundedBase<SpecialOrder> {
+        public String tag;
+    }
+
+    @Test
+    void boundedTypeVariablesBindThroughTheReflectionPath() {
+        // The bounded T erases to Order.class — direct-read paths would
+        // bind it as a plain Order (or via schema eligibility) and drop the
+        // SpecialOrder argument; both must decline the field so the
+        // ClassMapping + TypeBindings path serves it.
+        SpecialHolder holder = mapper.fromJson(
+                "{\"item\":{\"id\":\"s1\",\"qty\":7},\"tag\":\"t\"}",
+                SpecialHolder.class);
+        assertEquals("t", holder.tag);
+        assertEquals(SpecialOrder.class, holder.item.getClass());
+        assertEquals(new SpecialOrder("s1", 7), holder.item);
+        // And the schema declines the bean for direct readers.
+        BindingSchema schema = mapper.bindingSchemaFor(SpecialHolder.class);
+        assertFalse(schema.eligibleForDirectReader(),
+                "bounded type-variable fields must not take the direct-reader path");
+    }
+
+    /** Any-setter with the owner's variable: put(String k, T v). */
+    public static class AnySetterPojo<T> {
+        public java.util.Map<String, Object> captured = new java.util.LinkedHashMap<>();
+
+        @io.hyperfoil.tools.jjq.mapper.JqAnySetter
+        public void put(String key, T value) {
+            captured.put(key, value);
+        }
+    }
+
+    @Test
+    void typedAnySetterBindsResolvedValues() {
+        AnySetterPojo<BaseOrder> pojo = mapper.fromJson(
+                "{\"extra\":{\"id\":\"o1\",\"qty\":8}}",
+                new TypeToken<AnySetterPojo<BaseOrder>>() {}.getType());
+        // The T-typed setter erases to Object.class — without resolving
+        // before the fast path, the unknown key would bind a structural map.
+        BaseOrder extra = (BaseOrder) pojo.captured.get("extra");
+        assertEquals(new BaseOrder("o1", 8), extra);
+    }
+
+    /** Bounded any-setter variable: put(String k, T v) with T extends Order. */
+    public static class BoundedAnySetterPojo<T extends BaseOrder> {
+        public java.util.Map<String, Object> captured = new java.util.LinkedHashMap<>();
+
+        @io.hyperfoil.tools.jjq.mapper.JqAnySetter
+        public void put(String key, T value) {
+            captured.put(key, value);
+        }
+    }
+
+    @Test
+    void boundedAnySetterBindsResolvedValues() {
+        BoundedAnySetterPojo<SpecialOrder> pojo = mapper.fromJson(
+                "{\"zz\":{\"id\":\"s2\",\"qty\":9}}",
+                new TypeToken<BoundedAnySetterPojo<SpecialOrder>>() {}.getType());
+        Object value = pojo.captured.get("zz");
+        assertEquals(SpecialOrder.class, value.getClass());
+        assertEquals(new SpecialOrder("s2", 9), value);
+    }
+
+    /** Lower-bounded wildcard raw-class consistency (nit parity with extractTypeArgument). */
+    @Test
+    void lowerBoundedWildcardErasesToItsBound() {
+        // List<? super Order> elements bind as Order for deserialization.
+        record SuperPage(List<? super Order> items) {}
+        SuperPage page = mapper.fromJson(
+                "{\"items\":[{\"id\":\"o1\",\"qty\":2}]}",
+                new TypeToken<SuperPage>() {}.getType());
+        assertEquals(new Order("o1", 2), page.items().get(0));
     }
 }

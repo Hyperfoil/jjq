@@ -78,10 +78,30 @@ final class TypeBindings {
         return CURRENT.get() != null;
     }
 
+    /**
+     * Whether the active bindings were entered for exactly this bean class —
+     * a caller that resolved the parameterized target (bindRecord /
+     * bindPlainPojo / FieldMapping) already handled the chain, so the raw
+     * Class-path bind must not re-enter. Bindings entered for a DIFFERENT
+     * bean (an outer generic context, e.g. inside a custom converter) do
+     * not block entering for this one.
+     */
+    static boolean isActiveFor(Class<?> type) {
+        TypeBindings current = CURRENT.get();
+        return current != null && current.owner == type;
+    }
+
     private final Map<TypeVariable<?>, Type> bindings;
+    /** Raw class these bindings were entered for (the bean being bound). */
+    private final Class<?> owner;
 
     private TypeBindings(Map<TypeVariable<?>, Type> bindings) {
+        this(bindings, null);
+    }
+
+    private TypeBindings(Map<TypeVariable<?>, Type> bindings, Class<?> owner) {
         this.bindings = bindings;
+        this.owner = owner;
     }
 
     /**
@@ -99,10 +119,18 @@ final class TypeBindings {
         // Generic superclasses: substitute the chain's arguments through the
         // cumulative map, so Sub<T> extends Base<T> with T=Order binds
         // Base's distinct T variable too, and OrderPage extends Base<Order>
-        // binds it from the declaration alone.
+        // binds it from the declaration alone. Plain non-generic
+        // intermediate superclasses are stepped past (ExtendedOrderPage
+        // extends OrderPage extends BasePojo<Order> — matching the
+        // GENERIC_SUPERCHAIN walk exactly).
         Class<?> current = raw;
         while (current != null && current != Object.class) {
             Type superclass = current.getGenericSuperclass();
+
+            if (superclass instanceof Class<?> superCls) {
+                current = superCls;
+                continue;
+            }
             if (!(superclass instanceof ParameterizedType superPt)
                     || !(superPt.getRawType() instanceof Class<?> superRaw)
                     || superRaw.getTypeParameters().length == 0) {
@@ -123,7 +151,7 @@ final class TypeBindings {
             return NONE;
         }
         TypeBindings previous = CURRENT.get();
-        CURRENT.set(new TypeBindings(map));
+        CURRENT.set(new TypeBindings(map, raw));
         return previous != null ? previous : EMPTY;
     }
 

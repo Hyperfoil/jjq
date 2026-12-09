@@ -263,4 +263,13 @@ final class FieldMapping {
     boolean hasFormatter() { return formatter != null; }
     /** True when numbers/booleans serialize quoted (from {@code @JqFormat} shape). */
     boolean isStringShaped() { return stringShaped; }
+
+    /**
+     * Whether the declared type carries a type variable (issue #283): the
+     * field's binding depends on the enclosing bean's parameterized target,
+     * so direct-read paths (ReflectionDirectRead, BindingSchema readers)
+     * must decline it — only ClassMapping with the TypeBindings context
+     * resolves it.
+     */
+    boolean isGeneric() { return generic; }
 }

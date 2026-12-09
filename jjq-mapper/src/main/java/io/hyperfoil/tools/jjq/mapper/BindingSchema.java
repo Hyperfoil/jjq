@@ -543,6 +543,15 @@ public final class BindingSchema {
         java.util.Map<Class<?>, java.util.Map<String, String>> enumWires = new java.util.LinkedHashMap<>();
         for (FieldMapping field : mapping.deserFields()) {
             if (field.isIgnored() || field.skipDeserialize()) continue;
+            if (field.isGeneric()) {
+                // Type-variable declarations bind through the TypeBindings
+                // context (issue #283 review): a bounded T (T extends Item)
+                // erases to a concrete raw class that direct-read paths
+                // would happily bind — wrongly, dropping the argument.
+                reasons.add("field '" + field.name()
+                        + "' has a type-variable declaration (generic bean)");
+                continue;
+            }
             boolean isRequired = mapping.required().contains(field.jsonName());
             MissingPolicy missing = isRequired ? MissingPolicy.FAIL
                     : field.type().isPrimitive() ? MissingPolicy.BIND_PRIMITIVE_DEFAULT
