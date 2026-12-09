@@ -292,7 +292,7 @@ public abstract non-sealed class GeneratedMapping<T> implements Mapping<T> {
         } else if (extras instanceof java.util.Map<?, ?> map) {
             for (java.util.Map.Entry<?, ?> entry : map.entrySet()) {
                 // toJqValue passes JqValue through and maps null to JqNull
-                builder.put(String.valueOf(entry.getKey()),
+                builder.put(TypeConverter.mapWireKey(entry.getKey(), mapper),
                         TypeConverter.toJqValue(entry.getValue(), mapper));
             }
         }

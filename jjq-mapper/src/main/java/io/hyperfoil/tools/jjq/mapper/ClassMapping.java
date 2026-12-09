@@ -1274,7 +1274,7 @@ final class ClassMapping<T> implements Mapping<T> {
         } else if (extras instanceof Map<?, ?> map) {
             for (Map.Entry<?, ?> entry : map.entrySet()) {
                 // toJqValue passes JqValue through and maps null to JqNull
-                builder.put(String.valueOf(entry.getKey()),
+                builder.put(TypeConverter.mapWireKey(entry.getKey(), mapper),
                         TypeConverter.toJqValue(entry.getValue(), mapper));
             }
         }
@@ -1519,12 +1519,12 @@ final class ClassMapping<T> implements Mapping<T> {
                 mapper.appendJsonBytes(value, out);
             case LIST, SET -> {
                 if (value == null) out.writeNull();
-                // Mirror TypeConverter.toJqValue's runtime check exactly:
-                // only List and Set instances stream element-wise. Queues and
-                // other Collections render via the tree (whose fromJavaObject
-                // fallback stringifies non-List/Set iterables).
-                else if (value instanceof java.util.List<?> || value instanceof java.util.Set<?>) {
-                    mapper.appendJsonArrayBytes((java.util.Collection<?>) value, out);
+                // Every Collection streams element-wise (issue #284 review:
+                // queues/deques included, matching TypeConverter.toJqValue's
+                // unified Collection check); non-Collection iterables reach
+                // toJqValue's Iterable branch through the tree below.
+                else if (value instanceof java.util.Collection<?> collection) {
+                    mapper.appendJsonArrayBytes(collection, out);
                 } else {
                     TypeConverter.toJqValue(value, mapper).appendToBytes(out);
                 }

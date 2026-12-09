@@ -1287,7 +1287,7 @@ final class MappingCodeGenerator {
             sb.append("                for (var _e : _c.entrySet()) {\n");
             sb.append("                    if (_csep) _sb.append(',');\n");
             sb.append("                    _csep = true;\n");
-            sb.append("                    ").append(values).append(".appendJsonString(_sb, String.valueOf(_e.getKey()));\n");
+            sb.append("                    ").append(values).append(".appendJsonString(_sb, io.hyperfoil.tools.jjq.mapper.TypeConverter.mapWireKey(_e.getKey(), mapper));\n");
             sb.append("                    _sb.append(':');\n");
             appendElementValue(sb, extractMapValueType(typeName), "_e.getValue()", mappedTypeNames, 20, wires);
             sb.append("                }\n");
@@ -1377,7 +1377,7 @@ final class MappingCodeGenerator {
             sb.append("                for (var _e : _c.entrySet()) {\n");
             sb.append("                    if (_csep) _out.writeByte(',');\n");
             sb.append("                    _csep = true;\n");
-            sb.append("                    ").append(values).append(".appendJsonString(_out, String.valueOf(_e.getKey()));\n");
+            sb.append("                    ").append(values).append(".appendJsonString(_out, io.hyperfoil.tools.jjq.mapper.TypeConverter.mapWireKey(_e.getKey(), mapper));\n");
             sb.append("                    _out.writeByte(':');\n");
             appendElementBytesValue(sb, extractMapValueType(typeName), "_e.getValue()", mappedTypeNames, 20, wires);
             sb.append("                }\n");

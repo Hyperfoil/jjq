@@ -353,7 +353,9 @@ public final class TypeConverter {
                 Type valueType = extractTypeArgument(genericType, 1);
                 Class<?> valueClass = rawClass(valueType);
                 Kind innerKind = resolveKind(valueClass, valueType);
-                boolean stringKeys = keyClass == String.class;
+                // Raw Map/Object keys stay in their wire (String) form
+                // without JqString boxing (issue #284 review).
+                boolean stringKeys = keyClass == String.class || keyClass == Object.class;
                 int n = obj.size();
                 Map<Object, Object> map = newMapFor(targetType, keyClass, n);
                 for (int i = 0; i < n; i++) {
@@ -753,6 +755,10 @@ public final class TypeConverter {
         if (JqValue.class.isAssignableFrom(targetType)) return false;
         if (java.util.Collection.class.isAssignableFrom(targetType)
                 || java.util.Map.class.isAssignableFrom(targetType)) return false;
+        // Non-Collection Iterables serialize as JSON arrays (toJqValue);
+        // routing them to ClassMapping would throw on lambdas and emit {}
+        // for custom implementations (issue #284 review).
+        if (java.lang.Iterable.class.isAssignableFrom(targetType)) return false;
         if (targetType == java.util.Optional.class) return false;
         if (Number.class.isAssignableFrom(targetType) || targetType == Boolean.class
                 || targetType == Character.class || targetType == String.class) return false;
@@ -1593,6 +1599,17 @@ public final class TypeConverter {
         if (value instanceof Optional<?> opt) {
             return opt.map(v -> toJqValue(v, mapper)).orElse(JqNull.NULL);
         }
+        // Records and @JqMapped types serialize through their mappings even
+        // when they also implement Collection/Iterable (issue #284 review):
+        // routesThroughMapping checks these first for toJson, so toJqValue
+        // must agree — a record implementing Iterable<T> is an object with
+        // an iterability side-channel, not an array.
+        if (value.getClass().isRecord()) {
+            return mapper.toJqValue(value);
+        }
+        if (value.getClass().isAnnotationPresent(JqMapped.class)) {
+            return mapper.toJqValue(value);
+        }
         if (value instanceof java.util.Collection<?> collection) {
             // Every Collection serializes as a JSON array (issue #284):
             // List and Set always did, but Queue/Deque/ArrayDeque and custom
@@ -1607,7 +1624,8 @@ public final class TypeConverter {
         }
         if (value instanceof Iterable<?> iterable) {
             // Non-Collection iterables (streams' cousins, custom iterators):
-            // same array shape as Jackson.
+            // same array shape as Jackson — reached only for values that
+            // are nothing BUT iterable (records handled above).
             java.util.List<JqValue> elements = new ArrayList<>();
             for (Object element : iterable) {
                 elements.add(toJqValue(element, mapper));
@@ -1638,12 +1656,6 @@ public final class TypeConverter {
             String wireName = enumWireName((Enum<?>) value, mapper);
             if (wireName != null) return JqString.of(wireName);
             return JqString.of(((Enum<?>) value).name());
-        }
-        if (value.getClass().isRecord()) {
-            return mapper.toJqValue(value);
-        }
-        if (value.getClass().isAnnotationPresent(JqMapped.class)) {
-            return mapper.toJqValue(value);
         }
         if (isPojoLike(value.getClass()) && !isJdkClass(value.getClass())) {
             // Plain POJOs bind structurally, mirroring the deserialization

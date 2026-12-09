@@ -107,9 +107,10 @@ class MapKeysAndCollectionShapesTest {
         assertEquals("[\"a\",\"b\"]", mapper.toJson(deque));
         Queue<Integer> queue = new ArrayDeque<>(List.of(1, 2));
         assertEquals("[1,2]", mapper.toJson(queue));
-        // A non-Collection Iterable gets the same array shape.
-        Iterable<String> iterable = List.of("x");
-        assertEquals("[\"x\"]", mapper.toJson(iterable));
+        // A TRUE non-Collection Iterable gets the same array shape (a
+        // List-of would exercise the Collection branch, not this one).
+        Iterable<String> iterable = () -> java.util.Arrays.asList("x", "y").iterator();
+        assertEquals("[\"x\",\"y\"]", mapper.toJson(iterable));
         // Bean fields serialize the same way (through toJqValue).
         WithQueues holder = new WithQueues();
         holder.queue = new ArrayDeque<>(List.of("q1"));
@@ -144,5 +145,38 @@ class MapKeysAndCollectionShapesTest {
     public static class WithMaps {
         public Map<Integer, String> byId = new LinkedHashMap<>();
         public Map<Txn, Integer> byTxn = new HashMap<>();
+    }
+
+    /** A mapped record that also implements Iterable: object shape, not array. */
+    @JqMapped
+    public record IterableRecord(String name, List<String> tags) implements Iterable<String> {
+        @Override
+        public java.util.Iterator<String> iterator() {
+            return tags.iterator();
+        }
+    }
+
+    @Test
+    void mappedRecordsImplementingIterableStayObjects() {
+        IterableRecord record = new IterableRecord("n", List.of("a", "b"));
+        String json = mapper.toJson(record);
+        assertEquals("{\"name\":\"n\",\"tags\":[\"a\",\"b\"]}", json);
+        // toJqValue and toJson agree for every shape that is both mapped
+        // and iterable.
+        assertEquals(json, TypeConverter.toJqValue(record, mapper).toJsonString());
+        assertEquals(record, mapper.fromJson(json, IterableRecord.class));
+    }
+
+    /** Generated mappings honor enum wire names as map keys (issue #284 review). */
+    @JqMapped
+    public record WithEnumKeyMap(Map<Status, Integer> rates) {}
+
+    @Test
+    void generatedMappingsUseWireKeysForEnumKeyMaps() {
+        WithEnumKeyMap bean = new WithEnumKeyMap(Map.of(Status.OPEN, 1));
+        String json = mapper.toJson(bean);
+        assertEquals("{\"rates\":{\"wire-open\":1}}", json,
+                "the generated mapping routes map keys through mapWireKey");
+        assertEquals(bean, mapper.fromJson(json, WithEnumKeyMap.class));
     }
 }
