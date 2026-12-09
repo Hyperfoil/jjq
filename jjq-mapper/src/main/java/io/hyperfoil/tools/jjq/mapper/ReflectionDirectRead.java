@@ -380,13 +380,13 @@ final class ReflectionDirectRead {
                 return c.floatValue();
             }
             case SHORT -> {
-                return DirectReader.readShort(c);
+                return DirectReader.readShort(c, pk);
             }
             case BYTE -> {
-                return DirectReader.readByte(c);
+                return DirectReader.readByte(c, pk);
             }
             case CHAR -> {
-                return DirectReader.readChar(c);
+                return DirectReader.readChar(c, pk);
             }
             case BOOLEAN -> {
                 if ((pk != JqValues.JqCursor.ValueKind.TRUE && pk != JqValues.JqCursor.ValueKind.FALSE)
@@ -394,34 +394,34 @@ final class ReflectionDirectRead {
                 return c.booleanValue();
             }
             case BIG_DECIMAL -> {
-                return DirectReader.readBigDecimal(c);
+                return DirectReader.readBigDecimal(c, pk);
             }
             case BIG_INTEGER -> {
-                return DirectReader.readBigInteger(c);
+                return DirectReader.readBigInteger(c, pk);
             }
             case UUID -> {
-                return DirectReader.readUuid(c);
+                return DirectReader.readUuid(c, pk);
             }
             case INSTANT -> {
-                return DirectReader.readInstant(c);
+                return DirectReader.readInstant(c, pk);
             }
             case LOCAL_DATE -> {
-                return DirectReader.readLocalDate(c);
+                return DirectReader.readLocalDate(c, pk);
             }
             case LOCAL_TIME -> {
-                return DirectReader.readLocalTime(c);
+                return DirectReader.readLocalTime(c, pk);
             }
             case LOCAL_DATE_TIME -> {
-                return DirectReader.readLocalDateTime(c);
+                return DirectReader.readLocalDateTime(c, pk);
             }
             case OFFSET_DATE_TIME -> {
-                return DirectReader.readOffsetDateTime(c);
+                return DirectReader.readOffsetDateTime(c, pk);
             }
             case ZONED_DATE_TIME -> {
-                return DirectReader.readZonedDateTime(c);
+                return DirectReader.readZonedDateTime(c, pk);
             }
             case DURATION -> {
-                return DirectReader.readDuration(c);
+                return DirectReader.readDuration(c, pk);
             }
             case ENUM, URI, URL, PERIOD, YEAR, YEAR_MONTH, MONTH_DAY, OFFSET_TIME,
                     ZONE_ID, ZONE_OFFSET -> {

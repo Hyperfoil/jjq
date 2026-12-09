@@ -438,11 +438,13 @@ public interface DirectReader<T> {
     }
 
     // ------------------------------------------------------------------
-    // Shared value-scalar and primitive-array cursor readers (#227)
+    // Shared value-scalar and primitive-array cursor readers (#227).
+    // Each scalar reader takes the peeked ValueKind so callers pass their
+    // already-computed classification instead of re-peeking (issue #276).
     // ------------------------------------------------------------------
 
-    static short readShort(JqValues.JqCursor cursor) {
-        if (cursor.peekValue() != JqValues.JqCursor.ValueKind.NUMBER || !cursor.readInt()) {
+    static short readShort(JqValues.JqCursor cursor, JqValues.JqCursor.ValueKind pk) {
+        if (pk != JqValues.JqCursor.ValueKind.NUMBER || !cursor.readInt()) {
             throw DirectReadFallbackException.INSTANCE;
         }
         int v = cursor.intValue();
@@ -450,8 +452,8 @@ public interface DirectReader<T> {
         return (short) v;
     }
 
-    static byte readByte(JqValues.JqCursor cursor) {
-        if (cursor.peekValue() != JqValues.JqCursor.ValueKind.NUMBER || !cursor.readInt()) {
+    static byte readByte(JqValues.JqCursor cursor, JqValues.JqCursor.ValueKind pk) {
+        if (pk != JqValues.JqCursor.ValueKind.NUMBER || !cursor.readInt()) {
             throw DirectReadFallbackException.INSTANCE;
         }
         int v = cursor.intValue();
@@ -459,8 +461,8 @@ public interface DirectReader<T> {
         return (byte) v;
     }
 
-    static char readChar(JqValues.JqCursor cursor) {
-        if (cursor.peekValue() != JqValues.JqCursor.ValueKind.STRING) {
+    static char readChar(JqValues.JqCursor cursor, JqValues.JqCursor.ValueKind pk) {
+        if (pk != JqValues.JqCursor.ValueKind.STRING) {
             throw DirectReadFallbackException.INSTANCE;
         }
         String s = cursor.readString();
@@ -470,8 +472,8 @@ public interface DirectReader<T> {
         throw DirectReadFallbackException.INSTANCE;
     }
 
-    static java.math.BigDecimal readBigDecimal(JqValues.JqCursor cursor) {
-        if (cursor.peekValue() != JqValues.JqCursor.ValueKind.NUMBER) {
+    static java.math.BigDecimal readBigDecimal(JqValues.JqCursor cursor, JqValues.JqCursor.ValueKind pk) {
+        if (pk != JqValues.JqCursor.ValueKind.NUMBER) {
             throw DirectReadFallbackException.INSTANCE;
         }
         java.math.BigDecimal v = cursor.readBigDecimal();
@@ -479,15 +481,15 @@ public interface DirectReader<T> {
         return v;
     }
 
-    static java.math.BigInteger readBigInteger(JqValues.JqCursor cursor) {
-        if (cursor.peekValue() != JqValues.JqCursor.ValueKind.NUMBER || !cursor.readLong()) {
+    static java.math.BigInteger readBigInteger(JqValues.JqCursor cursor, JqValues.JqCursor.ValueKind pk) {
+        if (pk != JqValues.JqCursor.ValueKind.NUMBER || !cursor.readLong()) {
             throw DirectReadFallbackException.INSTANCE;
         }
         return java.math.BigInteger.valueOf(cursor.longValue());
     }
 
-    static java.util.UUID readUuid(JqValues.JqCursor cursor) {
-        if (cursor.peekValue() != JqValues.JqCursor.ValueKind.STRING) {
+    static java.util.UUID readUuid(JqValues.JqCursor cursor, JqValues.JqCursor.ValueKind pk) {
+        if (pk != JqValues.JqCursor.ValueKind.STRING) {
             throw DirectReadFallbackException.INSTANCE;
         }
         String s = cursor.readString();
@@ -499,8 +501,7 @@ public interface DirectReader<T> {
         }
     }
 
-    static java.time.Instant readInstant(JqValues.JqCursor cursor) {
-        var pk = cursor.peekValue();
+    static java.time.Instant readInstant(JqValues.JqCursor cursor, JqValues.JqCursor.ValueKind pk) {
         if (pk == JqValues.JqCursor.ValueKind.STRING) {
             String s = cursor.readString();
             if (s == null) throw DirectReadFallbackException.INSTANCE;
@@ -518,8 +519,8 @@ public interface DirectReader<T> {
         throw DirectReadFallbackException.INSTANCE;
     }
 
-    static java.time.LocalDate readLocalDate(JqValues.JqCursor cursor) {
-        if (cursor.peekValue() != JqValues.JqCursor.ValueKind.STRING) {
+    static java.time.LocalDate readLocalDate(JqValues.JqCursor cursor, JqValues.JqCursor.ValueKind pk) {
+        if (pk != JqValues.JqCursor.ValueKind.STRING) {
             throw DirectReadFallbackException.INSTANCE;
         }
         String s = cursor.readString();
@@ -533,8 +534,8 @@ public interface DirectReader<T> {
         }
     }
 
-    static java.time.LocalTime readLocalTime(JqValues.JqCursor cursor) {
-        if (cursor.peekValue() != JqValues.JqCursor.ValueKind.STRING) {
+    static java.time.LocalTime readLocalTime(JqValues.JqCursor cursor, JqValues.JqCursor.ValueKind pk) {
+        if (pk != JqValues.JqCursor.ValueKind.STRING) {
             throw DirectReadFallbackException.INSTANCE;
         }
         String s = cursor.readString();
@@ -548,8 +549,8 @@ public interface DirectReader<T> {
         }
     }
 
-    static java.time.LocalDateTime readLocalDateTime(JqValues.JqCursor cursor) {
-        if (cursor.peekValue() != JqValues.JqCursor.ValueKind.STRING) {
+    static java.time.LocalDateTime readLocalDateTime(JqValues.JqCursor cursor, JqValues.JqCursor.ValueKind pk) {
+        if (pk != JqValues.JqCursor.ValueKind.STRING) {
             throw DirectReadFallbackException.INSTANCE;
         }
         String s = cursor.readString();
@@ -680,8 +681,7 @@ public interface DirectReader<T> {
         }
     }
 
-    static java.time.OffsetDateTime readOffsetDateTime(JqValues.JqCursor cursor) {
-        var pk = cursor.peekValue();
+    static java.time.OffsetDateTime readOffsetDateTime(JqValues.JqCursor cursor, JqValues.JqCursor.ValueKind pk) {
         if (pk == JqValues.JqCursor.ValueKind.STRING) {
             String s = cursor.readString();
             if (s == null) throw DirectReadFallbackException.INSTANCE;
@@ -697,8 +697,7 @@ public interface DirectReader<T> {
         throw DirectReadFallbackException.INSTANCE;
     }
 
-    static java.time.ZonedDateTime readZonedDateTime(JqValues.JqCursor cursor) {
-        var pk = cursor.peekValue();
+    static java.time.ZonedDateTime readZonedDateTime(JqValues.JqCursor cursor, JqValues.JqCursor.ValueKind pk) {
         if (pk == JqValues.JqCursor.ValueKind.STRING) {
             String s = cursor.readString();
             if (s == null) throw DirectReadFallbackException.INSTANCE;
@@ -714,8 +713,7 @@ public interface DirectReader<T> {
         throw DirectReadFallbackException.INSTANCE;
     }
 
-    static java.time.Duration readDuration(JqValues.JqCursor cursor) {
-        var pk = cursor.peekValue();
+    static java.time.Duration readDuration(JqValues.JqCursor cursor, JqValues.JqCursor.ValueKind pk) {
         if (pk == JqValues.JqCursor.ValueKind.STRING) {
             String s = cursor.readString();
             if (s == null) throw DirectReadFallbackException.INSTANCE;
@@ -844,7 +842,7 @@ public interface DirectReader<T> {
                 if (!cursor.readNull()) throw DirectReadFallbackException.INSTANCE;
                 buf[size++] = (short) 0;
             } else {
-                buf[size++] = readShort(cursor);
+                buf[size++] = readShort(cursor, pk);
             }
         } while (cursor.nextElement());
         return size == buf.length ? buf : java.util.Arrays.copyOf(buf, size);
@@ -862,7 +860,7 @@ public interface DirectReader<T> {
                 if (!cursor.readNull()) throw DirectReadFallbackException.INSTANCE;
                 buf[size++] = (byte) 0;
             } else {
-                buf[size++] = readByte(cursor);
+                buf[size++] = readByte(cursor, pk);
             }
         } while (cursor.nextElement());
         return size == buf.length ? buf : java.util.Arrays.copyOf(buf, size);
@@ -880,7 +878,7 @@ public interface DirectReader<T> {
                 if (!cursor.readNull()) throw DirectReadFallbackException.INSTANCE;
                 buf[size++] = '\0';
             } else {
-                buf[size++] = readChar(cursor);
+                buf[size++] = readChar(cursor, pk);
             }
         } while (cursor.nextElement());
         return size == buf.length ? buf : java.util.Arrays.copyOf(buf, size);

@@ -523,19 +523,19 @@ final class DirectReaderCodeGenerator {
                   .append(pkVar).append(" != io.hyperfoil.tools.jjq.value.JqValues.JqCursor.ValueKind.FALSE) || !_c.readBoolean()) throw io.hyperfoil.tools.jjq.mapper.DirectReadFallbackException.INSTANCE;\n");
                 sb.append(ind).append(targetVar).append(" = _c.booleanValue();\n");
             }
-            case SHORT, BOXED_SHORT -> sb.append(ind).append(targetVar).append(" = io.hyperfoil.tools.jjq.mapper.DirectReader.readShort(_c);\n");
-            case BYTE, BOXED_BYTE -> sb.append(ind).append(targetVar).append(" = io.hyperfoil.tools.jjq.mapper.DirectReader.readByte(_c);\n");
-            case CHAR, BOXED_CHAR -> sb.append(ind).append(targetVar).append(" = io.hyperfoil.tools.jjq.mapper.DirectReader.readChar(_c);\n");
-            case BIG_DECIMAL -> sb.append(ind).append(targetVar).append(" = io.hyperfoil.tools.jjq.mapper.DirectReader.readBigDecimal(_c);\n");
-            case BIG_INTEGER -> sb.append(ind).append(targetVar).append(" = io.hyperfoil.tools.jjq.mapper.DirectReader.readBigInteger(_c);\n");
-            case UUID -> sb.append(ind).append(targetVar).append(" = io.hyperfoil.tools.jjq.mapper.DirectReader.readUuid(_c);\n");
-            case INSTANT -> sb.append(ind).append(targetVar).append(" = io.hyperfoil.tools.jjq.mapper.DirectReader.readInstant(_c);\n");
-            case LOCAL_DATE -> sb.append(ind).append(targetVar).append(" = io.hyperfoil.tools.jjq.mapper.DirectReader.readLocalDate(_c);\n");
-            case LOCAL_TIME -> sb.append(ind).append(targetVar).append(" = io.hyperfoil.tools.jjq.mapper.DirectReader.readLocalTime(_c);\n");
-            case LOCAL_DATE_TIME -> sb.append(ind).append(targetVar).append(" = io.hyperfoil.tools.jjq.mapper.DirectReader.readLocalDateTime(_c);\n");
-            case OFFSET_DATE_TIME -> sb.append(ind).append(targetVar).append(" = io.hyperfoil.tools.jjq.mapper.DirectReader.readOffsetDateTime(_c);\n");
-            case ZONED_DATE_TIME -> sb.append(ind).append(targetVar).append(" = io.hyperfoil.tools.jjq.mapper.DirectReader.readZonedDateTime(_c);\n");
-            case DURATION -> sb.append(ind).append(targetVar).append(" = io.hyperfoil.tools.jjq.mapper.DirectReader.readDuration(_c);\n");
+            case SHORT, BOXED_SHORT -> sb.append(ind).append(targetVar).append(" = io.hyperfoil.tools.jjq.mapper.DirectReader.readShort(_c, ").append(pkVar).append(");\n");
+            case BYTE, BOXED_BYTE -> sb.append(ind).append(targetVar).append(" = io.hyperfoil.tools.jjq.mapper.DirectReader.readByte(_c, ").append(pkVar).append(");\n");
+            case CHAR, BOXED_CHAR -> sb.append(ind).append(targetVar).append(" = io.hyperfoil.tools.jjq.mapper.DirectReader.readChar(_c, ").append(pkVar).append(");\n");
+            case BIG_DECIMAL -> sb.append(ind).append(targetVar).append(" = io.hyperfoil.tools.jjq.mapper.DirectReader.readBigDecimal(_c, ").append(pkVar).append(");\n");
+            case BIG_INTEGER -> sb.append(ind).append(targetVar).append(" = io.hyperfoil.tools.jjq.mapper.DirectReader.readBigInteger(_c, ").append(pkVar).append(");\n");
+            case UUID -> sb.append(ind).append(targetVar).append(" = io.hyperfoil.tools.jjq.mapper.DirectReader.readUuid(_c, ").append(pkVar).append(");\n");
+            case INSTANT -> sb.append(ind).append(targetVar).append(" = io.hyperfoil.tools.jjq.mapper.DirectReader.readInstant(_c, ").append(pkVar).append(");\n");
+            case LOCAL_DATE -> sb.append(ind).append(targetVar).append(" = io.hyperfoil.tools.jjq.mapper.DirectReader.readLocalDate(_c, ").append(pkVar).append(");\n");
+            case LOCAL_TIME -> sb.append(ind).append(targetVar).append(" = io.hyperfoil.tools.jjq.mapper.DirectReader.readLocalTime(_c, ").append(pkVar).append(");\n");
+            case LOCAL_DATE_TIME -> sb.append(ind).append(targetVar).append(" = io.hyperfoil.tools.jjq.mapper.DirectReader.readLocalDateTime(_c, ").append(pkVar).append(");\n");
+            case OFFSET_DATE_TIME -> sb.append(ind).append(targetVar).append(" = io.hyperfoil.tools.jjq.mapper.DirectReader.readOffsetDateTime(_c, ").append(pkVar).append(");\n");
+            case ZONED_DATE_TIME -> sb.append(ind).append(targetVar).append(" = io.hyperfoil.tools.jjq.mapper.DirectReader.readZonedDateTime(_c, ").append(pkVar).append(");\n");
+            case DURATION -> sb.append(ind).append(targetVar).append(" = io.hyperfoil.tools.jjq.mapper.DirectReader.readDuration(_c, ").append(pkVar).append(");\n");
             case PRIMITIVE_ARRAY -> {
                 String helper = switch (spec.javaType()) {
                     case "int[]" -> "readIntArray";

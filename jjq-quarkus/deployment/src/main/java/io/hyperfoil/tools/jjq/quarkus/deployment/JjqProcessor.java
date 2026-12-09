@@ -171,19 +171,19 @@ public class JjqProcessor {
     private static final MethodDesc M_MAP_PUT = MethodDesc.of(
             java.util.HashMap.class, "put", Object.class, Object.class, Object.class);
     /** Shared DirectReader scalar & primitive-array helpers (#227). */
-    private static final MethodDesc M_DR_SHORT = MethodDesc.of(DirectReader.class, "readShort", short.class, JqValues.JqCursor.class);
-    private static final MethodDesc M_DR_BYTE = MethodDesc.of(DirectReader.class, "readByte", byte.class, JqValues.JqCursor.class);
-    private static final MethodDesc M_DR_CHAR = MethodDesc.of(DirectReader.class, "readChar", char.class, JqValues.JqCursor.class);
-    private static final MethodDesc M_DR_BIG_DECIMAL = MethodDesc.of(DirectReader.class, "readBigDecimal", java.math.BigDecimal.class, JqValues.JqCursor.class);
-    private static final MethodDesc M_DR_BIG_INTEGER = MethodDesc.of(DirectReader.class, "readBigInteger", java.math.BigInteger.class, JqValues.JqCursor.class);
-    private static final MethodDesc M_DR_UUID = MethodDesc.of(DirectReader.class, "readUuid", java.util.UUID.class, JqValues.JqCursor.class);
-    private static final MethodDesc M_DR_INSTANT = MethodDesc.of(DirectReader.class, "readInstant", java.time.Instant.class, JqValues.JqCursor.class);
-    private static final MethodDesc M_DR_LOCAL_DATE = MethodDesc.of(DirectReader.class, "readLocalDate", java.time.LocalDate.class, JqValues.JqCursor.class);
-    private static final MethodDesc M_DR_LOCAL_TIME = MethodDesc.of(DirectReader.class, "readLocalTime", java.time.LocalTime.class, JqValues.JqCursor.class);
-    private static final MethodDesc M_DR_LOCAL_DATE_TIME = MethodDesc.of(DirectReader.class, "readLocalDateTime", java.time.LocalDateTime.class, JqValues.JqCursor.class);
-    private static final MethodDesc M_DR_OFFSET_DATE_TIME = MethodDesc.of(DirectReader.class, "readOffsetDateTime", java.time.OffsetDateTime.class, JqValues.JqCursor.class);
-    private static final MethodDesc M_DR_ZONED_DATE_TIME = MethodDesc.of(DirectReader.class, "readZonedDateTime", java.time.ZonedDateTime.class, JqValues.JqCursor.class);
-    private static final MethodDesc M_DR_DURATION = MethodDesc.of(DirectReader.class, "readDuration", java.time.Duration.class, JqValues.JqCursor.class);
+    private static final MethodDesc M_DR_SHORT = MethodDesc.of(DirectReader.class, "readShort", short.class, JqValues.JqCursor.class, JqValues.JqCursor.ValueKind.class);
+    private static final MethodDesc M_DR_BYTE = MethodDesc.of(DirectReader.class, "readByte", byte.class, JqValues.JqCursor.class, JqValues.JqCursor.ValueKind.class);
+    private static final MethodDesc M_DR_CHAR = MethodDesc.of(DirectReader.class, "readChar", char.class, JqValues.JqCursor.class, JqValues.JqCursor.ValueKind.class);
+    private static final MethodDesc M_DR_BIG_DECIMAL = MethodDesc.of(DirectReader.class, "readBigDecimal", java.math.BigDecimal.class, JqValues.JqCursor.class, JqValues.JqCursor.ValueKind.class);
+    private static final MethodDesc M_DR_BIG_INTEGER = MethodDesc.of(DirectReader.class, "readBigInteger", java.math.BigInteger.class, JqValues.JqCursor.class, JqValues.JqCursor.ValueKind.class);
+    private static final MethodDesc M_DR_UUID = MethodDesc.of(DirectReader.class, "readUuid", java.util.UUID.class, JqValues.JqCursor.class, JqValues.JqCursor.ValueKind.class);
+    private static final MethodDesc M_DR_INSTANT = MethodDesc.of(DirectReader.class, "readInstant", java.time.Instant.class, JqValues.JqCursor.class, JqValues.JqCursor.ValueKind.class);
+    private static final MethodDesc M_DR_LOCAL_DATE = MethodDesc.of(DirectReader.class, "readLocalDate", java.time.LocalDate.class, JqValues.JqCursor.class, JqValues.JqCursor.ValueKind.class);
+    private static final MethodDesc M_DR_LOCAL_TIME = MethodDesc.of(DirectReader.class, "readLocalTime", java.time.LocalTime.class, JqValues.JqCursor.class, JqValues.JqCursor.ValueKind.class);
+    private static final MethodDesc M_DR_LOCAL_DATE_TIME = MethodDesc.of(DirectReader.class, "readLocalDateTime", java.time.LocalDateTime.class, JqValues.JqCursor.class, JqValues.JqCursor.ValueKind.class);
+    private static final MethodDesc M_DR_OFFSET_DATE_TIME = MethodDesc.of(DirectReader.class, "readOffsetDateTime", java.time.OffsetDateTime.class, JqValues.JqCursor.class, JqValues.JqCursor.ValueKind.class);
+    private static final MethodDesc M_DR_ZONED_DATE_TIME = MethodDesc.of(DirectReader.class, "readZonedDateTime", java.time.ZonedDateTime.class, JqValues.JqCursor.class, JqValues.JqCursor.ValueKind.class);
+    private static final MethodDesc M_DR_DURATION = MethodDesc.of(DirectReader.class, "readDuration", java.time.Duration.class, JqValues.JqCursor.class, JqValues.JqCursor.ValueKind.class);
     private static final MethodDesc M_DR_INT_ARRAY = MethodDesc.of(DirectReader.class, "readIntArray", int[].class, JqValues.JqCursor.class);
     private static final MethodDesc M_DR_LONG_ARRAY = MethodDesc.of(DirectReader.class, "readLongArray", long[].class, JqValues.JqCursor.class);
     private static final MethodDesc M_DR_DOUBLE_ARRAY = MethodDesc.of(DirectReader.class, "readDoubleArray", double[].class, JqValues.JqCursor.class);
@@ -2006,38 +2006,39 @@ public class JjqProcessor {
                 e.set(value, javaType.isPrimitive() ? holder : e.box(holder));
             }
             case BOOLEAN -> {
-                e.ifElse(e.eq(peek, cTrue),
-                        t -> ifNotFallback(t, t.invokeVirtual(mReadBool, cursor)),
-                        u -> {
-                            ifNotFallback(u, u.eq(peek, cFalse));
-                            ifNotFallback(u, u.invokeVirtual(mReadBool, cursor));
-                        });
+                // Single readBoolean() path (issue #276): the peek already
+                // classified the literal, so one readBoolean()+booleanValue()
+                // pair serves both TRUE and FALSE — matching the codegen
+                // twin's combined check instead of a branch per literal.
+                e.if_(e.ne(peek, cTrue), t -> t.if_(t.ne(peek, cFalse),
+                        f -> f.throw_(f.getStaticField(FALLBACK_INSTANCE))));
+                ifNotFallback(e, e.invokeVirtual(mReadBool, cursor));
                 LocalVar holder = e.localVar("h_" + field.javaName(),
                         e.invokeVirtual(mBoolValue, cursor));
                 e.set(value, javaType.isPrimitive() ? holder : e.box(holder));
             }
             case SHORT -> {
-                LocalVar holder = e.localVar("h_" + field.javaName(), e.invokeStatic(M_DR_SHORT, cursor));
+                LocalVar holder = e.localVar("h_" + field.javaName(), e.invokeStatic(M_DR_SHORT, cursor, peek));
                 e.set(value, javaType.isPrimitive() ? holder : e.box(holder));
             }
             case BYTE -> {
-                LocalVar holder = e.localVar("h_" + field.javaName(), e.invokeStatic(M_DR_BYTE, cursor));
+                LocalVar holder = e.localVar("h_" + field.javaName(), e.invokeStatic(M_DR_BYTE, cursor, peek));
                 e.set(value, javaType.isPrimitive() ? holder : e.box(holder));
             }
             case CHAR -> {
-                LocalVar holder = e.localVar("h_" + field.javaName(), e.invokeStatic(M_DR_CHAR, cursor));
+                LocalVar holder = e.localVar("h_" + field.javaName(), e.invokeStatic(M_DR_CHAR, cursor, peek));
                 e.set(value, javaType.isPrimitive() ? holder : e.box(holder));
             }
-            case BIG_DECIMAL -> e.set(value, e.invokeStatic(M_DR_BIG_DECIMAL, cursor));
-            case BIG_INTEGER -> e.set(value, e.invokeStatic(M_DR_BIG_INTEGER, cursor));
-            case UUID -> e.set(value, e.invokeStatic(M_DR_UUID, cursor));
-            case INSTANT -> e.set(value, e.invokeStatic(M_DR_INSTANT, cursor));
-            case LOCAL_DATE -> e.set(value, e.invokeStatic(M_DR_LOCAL_DATE, cursor));
-            case LOCAL_TIME -> e.set(value, e.invokeStatic(M_DR_LOCAL_TIME, cursor));
-            case LOCAL_DATE_TIME -> e.set(value, e.invokeStatic(M_DR_LOCAL_DATE_TIME, cursor));
-            case OFFSET_DATE_TIME -> e.set(value, e.invokeStatic(M_DR_OFFSET_DATE_TIME, cursor));
-            case ZONED_DATE_TIME -> e.set(value, e.invokeStatic(M_DR_ZONED_DATE_TIME, cursor));
-            case DURATION -> e.set(value, e.invokeStatic(M_DR_DURATION, cursor));
+            case BIG_DECIMAL -> e.set(value, e.invokeStatic(M_DR_BIG_DECIMAL, cursor, peek));
+            case BIG_INTEGER -> e.set(value, e.invokeStatic(M_DR_BIG_INTEGER, cursor, peek));
+            case UUID -> e.set(value, e.invokeStatic(M_DR_UUID, cursor, peek));
+            case INSTANT -> e.set(value, e.invokeStatic(M_DR_INSTANT, cursor, peek));
+            case LOCAL_DATE -> e.set(value, e.invokeStatic(M_DR_LOCAL_DATE, cursor, peek));
+            case LOCAL_TIME -> e.set(value, e.invokeStatic(M_DR_LOCAL_TIME, cursor, peek));
+            case LOCAL_DATE_TIME -> e.set(value, e.invokeStatic(M_DR_LOCAL_DATE_TIME, cursor, peek));
+            case OFFSET_DATE_TIME -> e.set(value, e.invokeStatic(M_DR_OFFSET_DATE_TIME, cursor, peek));
+            case ZONED_DATE_TIME -> e.set(value, e.invokeStatic(M_DR_ZONED_DATE_TIME, cursor, peek));
+            case DURATION -> e.set(value, e.invokeStatic(M_DR_DURATION, cursor, peek));
             default -> throw new IllegalArgumentException(
                     "jjq: field '" + field.wireName() + "' has kind " + field.kind());
         }
@@ -2222,27 +2223,25 @@ public class JjqProcessor {
                         cursor)));
             }
             case BOOLEAN -> {
-                e.ifElse(e.eq(peek, cTrue),
-                        t -> ifNotFallback(t, t.invokeVirtual(mReadBool, cursor)),
-                        u -> {
-                            ifNotFallback(u, u.eq(peek, cFalse));
-                            ifNotFallback(u, u.invokeVirtual(mReadBool, cursor));
-                        });
+                // Single readBoolean() path (issue #276) — the field-case twin.
+                e.if_(e.ne(peek, cTrue), t -> t.if_(t.ne(peek, cFalse),
+                        f -> f.throw_(f.getStaticField(FALLBACK_INSTANCE))));
+                ifNotFallback(e, e.invokeVirtual(mReadBool, cursor));
                 return e.box(e.localVar("eh", e.invokeVirtual(mBoolValue, cursor)));
             }
-            case SHORT -> { return e.box(e.localVar("eh", e.invokeStatic(M_DR_SHORT, cursor))); }
-            case BYTE -> { return e.box(e.localVar("eh", e.invokeStatic(M_DR_BYTE, cursor))); }
-            case CHAR -> { return e.box(e.localVar("eh", e.invokeStatic(M_DR_CHAR, cursor))); }
-            case BIG_DECIMAL -> { return e.invokeStatic(M_DR_BIG_DECIMAL, cursor); }
-            case BIG_INTEGER -> { return e.invokeStatic(M_DR_BIG_INTEGER, cursor); }
-            case UUID -> { return e.invokeStatic(M_DR_UUID, cursor); }
-            case INSTANT -> { return e.invokeStatic(M_DR_INSTANT, cursor); }
-            case LOCAL_DATE -> { return e.invokeStatic(M_DR_LOCAL_DATE, cursor); }
-            case LOCAL_TIME -> { return e.invokeStatic(M_DR_LOCAL_TIME, cursor); }
-            case LOCAL_DATE_TIME -> { return e.invokeStatic(M_DR_LOCAL_DATE_TIME, cursor); }
-            case OFFSET_DATE_TIME -> { return e.invokeStatic(M_DR_OFFSET_DATE_TIME, cursor); }
-            case ZONED_DATE_TIME -> { return e.invokeStatic(M_DR_ZONED_DATE_TIME, cursor); }
-            case DURATION -> { return e.invokeStatic(M_DR_DURATION, cursor); }
+            case SHORT -> { return e.box(e.localVar("eh", e.invokeStatic(M_DR_SHORT, cursor, peek))); }
+            case BYTE -> { return e.box(e.localVar("eh", e.invokeStatic(M_DR_BYTE, cursor, peek))); }
+            case CHAR -> { return e.box(e.localVar("eh", e.invokeStatic(M_DR_CHAR, cursor, peek))); }
+            case BIG_DECIMAL -> { return e.invokeStatic(M_DR_BIG_DECIMAL, cursor, peek); }
+            case BIG_INTEGER -> { return e.invokeStatic(M_DR_BIG_INTEGER, cursor, peek); }
+            case UUID -> { return e.invokeStatic(M_DR_UUID, cursor, peek); }
+            case INSTANT -> { return e.invokeStatic(M_DR_INSTANT, cursor, peek); }
+            case LOCAL_DATE -> { return e.invokeStatic(M_DR_LOCAL_DATE, cursor, peek); }
+            case LOCAL_TIME -> { return e.invokeStatic(M_DR_LOCAL_TIME, cursor, peek); }
+            case LOCAL_DATE_TIME -> { return e.invokeStatic(M_DR_LOCAL_DATE_TIME, cursor, peek); }
+            case OFFSET_DATE_TIME -> { return e.invokeStatic(M_DR_OFFSET_DATE_TIME, cursor, peek); }
+            case ZONED_DATE_TIME -> { return e.invokeStatic(M_DR_ZONED_DATE_TIME, cursor, peek); }
+            case DURATION -> { return e.invokeStatic(M_DR_DURATION, cursor, peek); }
             case ENUM -> {
                 ifNotFallback(e, e.eq(peek, cString));
                 MethodDesc wireHelper = wireEnumHelpers.get(javaType);
