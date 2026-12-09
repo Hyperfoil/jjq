@@ -364,13 +364,18 @@ public final class TypeConverter {
                     throw mismatch(JqValue.Type.ARRAY, "array for " + targetType.getSimpleName(), value);
                 }
                 Class<?> component = targetType.getComponentType();
-                Kind innerKind = resolveKind(component, component);
+                // Generic array components keep their type arguments (issue
+                // #283): Page<Order>[] elements bind T=Order instead of
+                // erasing through the raw component class.
+                Type componentType = genericType instanceof java.lang.reflect.GenericArrayType gat
+                        ? gat.getGenericComponentType() : component;
+                Kind innerKind = resolveKind(component, componentType);
                 int n = arr.size();
                 Object result = java.lang.reflect.Array.newInstance(component, n);
                 for (int i = 0; i < n; i++) {
                     try {
                         java.lang.reflect.Array.set(result, i,
-                                convert(arr.get(i), innerKind, component, component, mapper));
+                                convert(arr.get(i), innerKind, component, componentType, mapper));
                     } catch (JqMapperException e) {
                         throw e.prependPath(i);
                     }
@@ -438,19 +443,14 @@ public final class TypeConverter {
      */
     private static Object bindRecord(JqValue value, Class<?> targetType, Type genericType,
             JqMapper mapper) {
-        if (genericType instanceof ParameterizedType pt && pt.getRawType() == targetType) {
-            TypeBindings outer = TypeBindings.enter(pt);
-            try {
-                return value instanceof JqObject
-                        ? mapper.fromJqValue(value, targetType)
-                        : bindBeanScalar(value, targetType, mapper);
-            } finally {
-                TypeBindings.restore(outer);
-            }
+        TypeBindings bindings = TypeBindings.enterFor(genericType, targetType);
+        try {
+            return value instanceof JqObject
+                    ? mapper.fromJqValue(value, targetType)
+                    : bindBeanScalar(value, targetType, mapper);
+        } finally {
+            TypeBindings.leave(bindings);
         }
-        return value instanceof JqObject
-                ? mapper.fromJqValue(value, targetType)
-                : bindBeanScalar(value, targetType, mapper);
     }
 
     /**
@@ -461,15 +461,12 @@ public final class TypeConverter {
      */
     private static Object bindPlainPojo(JqValue value, Class<?> targetType, Type genericType,
             JqMapper mapper) {
-        if (genericType instanceof ParameterizedType pt && pt.getRawType() == targetType) {
-            TypeBindings outer = TypeBindings.enter(pt);
-            try {
-                return mapper.fromJqValue(value, targetType);
-            } finally {
-                TypeBindings.restore(outer);
-            }
+        TypeBindings bindings = TypeBindings.enterFor(genericType, targetType);
+        try {
+            return mapper.fromJqValue(value, targetType);
+        } finally {
+            TypeBindings.leave(bindings);
         }
-        return mapper.fromJqValue(value, targetType);
     }
 
     /**
@@ -720,7 +717,15 @@ public final class TypeConverter {
             // Identity refs and delegating creators bind scalars through the
             // mapping (collections of identity POJOs share this path);
             // anything else mismatches as before. (Nulls return early above.)
-            return bindBeanScalar(value, targetType, mapper);
+            // Generic targets bind their variables around the scalar bind
+            // too (issue #283 review: delegating creators on generic POJOs
+            // resolve their T-typed argument).
+            TypeBindings bindings = TypeBindings.enterFor(genericType, targetType);
+            try {
+                return bindBeanScalar(value, targetType, mapper);
+            } finally {
+                TypeBindings.leave(bindings);
+            }
         }
         return value.toJavaObject();
     }
@@ -1653,7 +1658,22 @@ public final class TypeConverter {
     private static Type extractTypeArgument(Type genericType, int index) {
         if (genericType instanceof ParameterizedType pt) {
             Type[] args = pt.getActualTypeArguments();
-            if (args.length > index) return args[index];
+            if (args.length > index) {
+                Type arg = args[index];
+                // Bounded wildcards bind as their bound (issue #283):
+                // List<? extends Page<Order>> extracts Page<Order>, not a
+                // wildcard that parameterized-target checks cannot see.
+                if (arg instanceof java.lang.reflect.WildcardType wildcard) {
+                    if (wildcard.getLowerBounds().length > 0) {
+                        return wildcard.getLowerBounds()[0];
+                    }
+                    Type[] upper = wildcard.getUpperBounds();
+                    if (upper.length > 0 && !(upper[0] == Object.class)) {
+                        return upper[0];
+                    }
+                }
+                return arg;
+            }
         }
         return Object.class;
     }

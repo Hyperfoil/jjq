@@ -104,6 +104,9 @@ final class FieldMapping {
             for (Type bound : wildcard.getUpperBounds()) {
                 if (carriesTypeVariable(bound)) return true;
             }
+            for (Type bound : wildcard.getLowerBounds()) {
+                if (carriesTypeVariable(bound)) return true;
+            }
         }
         return false;
     }

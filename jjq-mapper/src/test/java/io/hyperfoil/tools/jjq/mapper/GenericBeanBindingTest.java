@@ -10,9 +10,6 @@ import java.util.Optional;
 
 import org.junit.jupiter.api.Test;
 
-import io.hyperfoil.tools.jjq.value.JqValue;
-import io.hyperfoil.tools.jjq.value.JqValues;
-
 /**
  * Generic bean type binding (issue #283): a parameterized target
  * ({@code TypeToken<Page<Order>>}, a REST entity type, or a nested field)
@@ -141,5 +138,86 @@ class GenericBeanBindingTest {
         Object item = raw.items().get(0);
         // Erasure: structural map, no typed binding — same as before #283.
         assertInstanceOf(Map.class, item);
+    }
+
+    /** Wildcard with the owner's variable: List<? extends T>. */
+    public record VarWildcardPage<T>(List<? extends T> items) {}
+
+    @Test
+    void wildcardWithOwnerVariableResolves() {
+        VarWildcardPage<Order> page = mapper.fromJson(
+                "{\"items\":[{\"id\":\"o1\",\"qty\":7}]}",
+                new TypeToken<VarWildcardPage<Order>>() {}.getType());
+        Order order = page.items().get(0);
+        assertEquals(new Order("o1", 7), order);
+    }
+
+    /** Concrete parameterized wildcard bound: List<? extends Page<Order>>. */
+    public record WildcardNestedPage(List<? extends Page<Order>> pages) {}
+
+    @Test
+    void wildcardWithParameterizedBoundResolves() {
+        WildcardNestedPage nested = mapper.fromJson(
+                "{\"pages\":[{\"items\":[{\"id\":\"o1\",\"qty\":1}],\"total\":1}]}",
+                new TypeToken<WildcardNestedPage>() {}.getType());
+        Order order = nested.pages().get(0).items().get(0);
+        assertEquals(new Order("o1", 1), order);
+    }
+
+    /** Arrays of parameterized elements: T[] with T=Page<Order>. */
+    public static class PageArrayHolder<T> {
+        public T[] pages;
+    }
+
+    @Test
+    void arrayOfParameterizedElementsResolves() {
+        PageArrayHolder<Page<Order>> holder = mapper.fromJson(
+                "{\"pages\":[{\"items\":[{\"id\":\"o1\",\"qty\":1}],\"total\":1}]}",
+                new TypeToken<PageArrayHolder<Page<Order>>>() {}.getType());
+        assertEquals(1, holder.pages.length);
+        Order order = holder.pages[0].items().get(0);
+        assertEquals(new Order("o1", 1), order);
+    }
+
+    @Test
+    void topLevelArrayOfParameterizedElementsResolves() {
+        Page<Order>[] pages = mapper.fromJson(
+                "[{\"items\":[{\"id\":\"o1\",\"qty\":1}],\"total\":1}]",
+                new TypeToken<Page<Order>[]>() {}.getType());
+        assertEquals(1, pages.length);
+        Order order = pages[0].items().get(0);
+        assertEquals(new Order("o1", 1), order);
+    }
+
+    /** Generic superclass chain: Sub's T feeds Base's distinct T. */
+    public static class BasePojo<T> {
+        public T data;
+    }
+
+    public static class SubPojo<T> extends BasePojo<T> {
+        public String tag;
+    }
+
+    @Test
+    void genericSuperclassVariablesResolveThroughTheChain() {
+        SubPojo<Order> sub = mapper.fromJson(
+                "{\"data\":{\"id\":\"o1\",\"qty\":4},\"tag\":\"t\"}",
+                new TypeToken<SubPojo<Order>>() {}.getType());
+        assertEquals("t", sub.tag);
+        assertEquals(new Order("o1", 4), sub.data);
+    }
+
+    /** Concrete subclass of a generic superclass: no ParameterizedType at the target. */
+    public static class OrderPage extends BasePojo<Order> {
+        public String label;
+    }
+
+    @Test
+    void concreteSubclassBindsGenericSuperclassFields() {
+        OrderPage page = mapper.fromJson(
+                "{\"data\":{\"id\":\"o1\",\"qty\":5},\"label\":\"l\"}",
+                OrderPage.class);
+        assertEquals("l", page.label);
+        assertEquals(new Order("o1", 5), page.data);
     }
 }

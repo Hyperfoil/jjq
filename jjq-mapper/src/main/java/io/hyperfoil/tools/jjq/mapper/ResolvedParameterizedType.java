@@ -71,9 +71,13 @@ final class ResolvedParameterizedType implements ParameterizedType {
     /**
      * Substitute the given type variables throughout a type (issue #283):
      * variables map through the bindings (unbound ones stay), parameterized
-     * arguments rebuild recursively, and a generic array whose component
+     * arguments rebuild recursively, a generic array whose component
      * resolves to a concrete class collapses to that class's array type
-     * ({@code T[]} with {@code T=Order} becomes {@code Order[].class}).
+     * ({@code T[]} with {@code T=Order} becomes {@code Order[].class}), and
+     * a bounded wildcard whose bound carries variables unwraps to the
+     * substituted bound ({@code ? extends T} with {@code T=Order} becomes
+     * {@code Order} — the element binding semantics of a bounded wildcard
+     * are its bound's).
      */
     static Type substitute(Type type, Map<TypeVariable<?>, Type> bindings) {
         if (type instanceof TypeVariable<?> variable) {
@@ -90,6 +94,21 @@ final class ResolvedParameterizedType implements ParameterizedType {
             }
             return changed && pt.getRawType() instanceof Class<?> raw
                     ? of(raw, resolved) : type;
+        }
+        if (type instanceof java.lang.reflect.WildcardType wildcard) {
+            // Upper-bounded: unwrap to the substituted bound. Lower-bounded
+            // (? super T): the bound drives element binding the same way.
+            if (wildcard.getLowerBounds().length > 0) {
+                Type bound = wildcard.getLowerBounds()[0];
+                Type resolved = substitute(bound, bindings);
+                return resolved != bound ? resolved : type;
+            }
+            Type[] upper = wildcard.getUpperBounds();
+            if (upper.length > 0 && !(upper[0] == Object.class)) {
+                Type resolved = substitute(upper[0], bindings);
+                return resolved != upper[0] ? resolved : type;
+            }
+            return type;
         }
         if (type instanceof GenericArrayType array) {
             Type component = substitute(array.getGenericComponentType(), bindings);

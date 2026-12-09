@@ -42,7 +42,11 @@ class JjqGenericBeanRestTest {
         @Consumes(MediaType.APPLICATION_JSON)
         @Produces(MediaType.APPLICATION_JSON)
         public Page<Order> echoPage(Page<Order> page) {
-            return page;
+            // Typed access INSIDE the endpoint (issue #283 review): an
+            // untyped LinkedHashMap element would throw here before the
+            // response serializes, pinning typed binding over HTTP.
+            Order first = page.items().get(0);
+            return new Page<>(List.of(new Order(first.id() + "-typed", first.qty())), page.total());
         }
     }
 
@@ -66,8 +70,8 @@ class JjqGenericBeanRestTest {
                 .then()
                 .statusCode(200)
                 .body("total", equalTo(2))
-                .body("items[0].id", equalTo("o1"))
-                .body("items[1].qty", equalTo(5));
+                .body("items[0].id", equalTo("o1-typed"))
+                .body("items[0].qty", equalTo(3));
     }
 
     @Test

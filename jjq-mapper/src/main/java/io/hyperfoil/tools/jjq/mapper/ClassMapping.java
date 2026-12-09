@@ -1234,8 +1234,11 @@ final class ClassMapping<T> implements Mapping<T> {
                 converted = v.toJavaObject();
             } else {
                 try {
+                    // Generic any-setter value types resolve active bindings
+                    // (issue #283 review): a T-typed setterValueType on a
+                    // generic POJO binds the parameterized target's argument.
                     converted = TypeConverter.convert(v, anyHandlers.setterValueKind(),
-                            valClass, anyHandlers.setterValueType(), mapper);
+                            valClass, TypeBindings.resolveActive(anyHandlers.setterValueType()), mapper);
                 } catch (JqMapperException e) {
                     throw e.prependPath(key);
                 }

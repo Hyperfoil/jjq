@@ -9,7 +9,11 @@ import java.util.Map;
 /**
  * Per-binding type-variable resolution for generic bean types (issue #283).
  * A parameterized target ({@code Page<Order>} via {@code TypeToken}) binds
- * the owner class's {@link TypeVariable}s to its actual arguments; field
+ * the owner class's {@link TypeVariable}s to its actual arguments — and,
+ * transitively, every generic superclass's variables through the chain
+ * ({@code class Sub<T> extends Base<T>} bound as {@code Sub<Order>} binds
+ * {@code Base}'s distinct {@code T} too; {@code class OrderPage extends
+ * Base<Order>} binds it from the superclass declaration alone). Field
  * bindings inside the bean then substitute variables ({@code List<T>} with
  * {@code T=Order} becomes {@code List<Order>}) instead of erasing them to
  * {@code Object}.
@@ -17,19 +21,62 @@ import java.util.Map;
  * <p>The mapping structure (fields, kinds, raw classes) stays cached per
  * raw {@code Class} — only the variable resolution varies per call, so it
  * rides a {@code ThreadLocal} context exactly like {@link IdentityScope}:
- * pushed when a parameterized target enters bean binding, restored when it
- * leaves, never leaking across calls or threads. Substitution is
- * transitive through type arguments: a field resolving to another
- * parameterized type ({@code ApiResponse<Page<Order>>}'s {@code T}) re-enters
- * binding with its own variables, so no parent chain is needed.</p>
+ * pushed when a parameterized (or generically-derived) target enters bean
+ * binding, restored when it leaves, never leaking across calls or threads.
+ * Substitution is transitive through type arguments: a field resolving to
+ * another parameterized type ({@code ApiResponse<Page<Order>>}'s
+ * {@code T}) re-enters binding with its own variables, so no parent chain
+ * is needed.</p>
  *
- * <p>Beans bound through their raw class (no parameterized target) observe
- * no active bindings and keep today's erasure behavior — the documented
- * leniency for raw-type usage, matching Jackson.</p>
+ * <p>Beans bound through their raw class with no generic ancestry observe
+ * no bindings and keep today's erasure behavior — the documented leniency
+ * for raw-type usage, matching Jackson.</p>
  */
 final class TypeBindings {
 
     private static final ThreadLocal<TypeBindings> CURRENT = new ThreadLocal<>();
+
+    /** Token from {@link #enterFor}: nothing was bound, {@link #leave} is a no-op. */
+    static final TypeBindings NONE = new TypeBindings(null);
+
+    /** Token meaning "restore to no active bindings" (the context before a top-level enter). */
+    private static final TypeBindings EMPTY = new TypeBindings(new HashMap<>());
+
+    /**
+     * Whether a class's superclass chain carries a parameterized step whose
+     * raw type declares variables ({@code OrderPage extends Base<Order>}) —
+     * cached per class so the hot Class-overload bind path pays one array
+     * load for the overwhelmingly common no-generics case.
+     */
+    private static final java.lang.ClassValue<Boolean> GENERIC_SUPERCHAIN =
+            new java.lang.ClassValue<>() {
+                @Override
+                protected Boolean computeValue(Class<?> type) {
+                    for (Class<?> c = type; c != null && c != Object.class; ) {
+                        Type superclass = c.getGenericSuperclass();
+                        if (superclass instanceof ParameterizedType pt
+                                && pt.getRawType() instanceof Class<?> raw
+                                && raw.getTypeParameters().length > 0) {
+                            return true;
+                        }
+                        if (!(superclass instanceof Class<?> cls)) {
+                            break;
+                        }
+                        c = cls;
+                    }
+                    return false;
+                }
+            };
+
+    /** Whether the class inherits generic type arguments through its superclass chain. */
+    static boolean hasGenericSuperchain(Class<?> type) {
+        return GENERIC_SUPERCHAIN.get(type);
+    }
+
+    /** Whether type-variable bindings are currently active on this thread. */
+    static boolean bindingsActive() {
+        return CURRENT.get() != null;
+    }
 
     private final Map<TypeVariable<?>, Type> bindings;
 
@@ -38,29 +85,74 @@ final class TypeBindings {
     }
 
     /**
-     * Push bindings for a parameterized owner ({@code Page<Order>} binds
-     * {@code Page}'s variables), returning the previous context for
-     * {@link #restore} in a {@code finally}.
+     * Enter bindings for a bean target when it carries type variables: a
+     * parameterized type whose raw type matches ({@code Page<Order>}), or
+     * the class's generic superclass chain declaring arguments
+     * ({@code OrderPage extends Base<Order>}). Returns the token for
+     * {@link #leave} — {@link #NONE} when nothing was bound.
      */
-    static TypeBindings enter(ParameterizedType owner) {
-        TypeBindings previous = CURRENT.get();
-        Class<?> raw = (Class<?>) owner.getRawType();
-        TypeVariable<?>[] variables = raw.getTypeParameters();
-        Type[] arguments = owner.getActualTypeArguments();
-        Map<TypeVariable<?>, Type> map = new HashMap<>(variables.length * 2);
-        for (int i = 0; i < Math.min(variables.length, arguments.length); i++) {
-            map.put(variables[i], arguments[i]);
+    static TypeBindings enterFor(Type genericType, Class<?> raw) {
+        Map<TypeVariable<?>, Type> map = null;
+        if (genericType instanceof ParameterizedType pt && pt.getRawType() == raw) {
+            map = newMap(raw.getTypeParameters(), pt.getActualTypeArguments());
         }
+        // Generic superclasses: substitute the chain's arguments through the
+        // cumulative map, so Sub<T> extends Base<T> with T=Order binds
+        // Base's distinct T variable too, and OrderPage extends Base<Order>
+        // binds it from the declaration alone.
+        Class<?> current = raw;
+        while (current != null && current != Object.class) {
+            Type superclass = current.getGenericSuperclass();
+            if (!(superclass instanceof ParameterizedType superPt)
+                    || !(superPt.getRawType() instanceof Class<?> superRaw)
+                    || superRaw.getTypeParameters().length == 0) {
+                break;
+            }
+            if (map == null) {
+                map = new HashMap<>();
+            }
+            Type[] declared = superPt.getActualTypeArguments();
+            Type[] args = new Type[declared.length];
+            for (int i = 0; i < args.length; i++) {
+                args[i] = ResolvedParameterizedType.substitute(declared[i], map);
+            }
+            putAll(superRaw.getTypeParameters(), args, map);
+            current = superRaw;
+        }
+        if (map == null || map.isEmpty()) {
+            return NONE;
+        }
+        TypeBindings previous = CURRENT.get();
         CURRENT.set(new TypeBindings(map));
-        return previous;
+        return previous != null ? previous : EMPTY;
     }
 
-    /** Restore the previous context (the value {@link #enter} returned). */
-    static void restore(TypeBindings previous) {
-        if (previous == null) {
+    /**
+     * Restore the context {@link #enterFor} replaced. {@link #NONE} is a
+     * no-op (nothing entered); {@code EMPTY} clears the active bindings
+     * (a top-level enter had no previous context).
+     */
+    static void leave(TypeBindings token) {
+        if (token == NONE) {
+            return;
+        }
+        if (token == EMPTY) {
             CURRENT.remove();
-        } else {
-            CURRENT.set(previous);
+            return;
+        }
+        CURRENT.set(token);
+    }
+
+    private static Map<TypeVariable<?>, Type> newMap(TypeVariable<?>[] variables, Type[] arguments) {
+        Map<TypeVariable<?>, Type> map = new HashMap<>(Math.max(2, variables.length * 2));
+        putAll(variables, arguments, map);
+        return map;
+    }
+
+    private static void putAll(TypeVariable<?>[] variables, Type[] arguments,
+            Map<TypeVariable<?>, Type> map) {
+        for (int i = 0; i < Math.min(variables.length, arguments.length); i++) {
+            map.put(variables[i], arguments[i]);
         }
     }
 

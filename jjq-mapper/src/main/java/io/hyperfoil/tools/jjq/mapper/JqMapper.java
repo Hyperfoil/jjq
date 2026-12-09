@@ -1008,7 +1008,21 @@ public final class JqMapper {
             T result = (T) TypeConverter.convert(value, TypeConverter.Kind.ENUM, type, type, this);
             return result;
         }
-        return getMapping(type).fromJqValue(value, this);
+        // Concrete subclass of a generic superclass (issue #283): the
+        // inherited fields' variables bind from the superclass declaration
+        // (OrderPage extends Base<Order>). Entered only when no bindings are
+        // active — a caller that entered parameterized bindings for THIS
+        // class already resolved the chain against actual arguments, and a
+        // raw superchain enter would clobber them with unresolved variables.
+        if (TypeBindings.bindingsActive() || !TypeBindings.hasGenericSuperchain(type)) {
+            return getMapping(type).fromJqValue(value, this);
+        }
+        TypeBindings token = TypeBindings.enterFor(type, type);
+        try {
+            return getMapping(type).fromJqValue(value, this);
+        } finally {
+            TypeBindings.leave(token);
+        }
     }
 
     /**
