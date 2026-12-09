@@ -222,6 +222,12 @@ final class ReflectionDirectRead {
                 if (raw != java.util.Map.class && raw != LinkedHashMap.class && raw != HashMap.class) {
                     return null; // sorted/custom map shapes keep the tree path
                 }
+                if (TypeConverter.rawClass(typeArgument(generic, 0)) != String.class) {
+                    // Non-String keys keep the tree path (issue #284): keys
+                    // convert per the declared key type there, exactly like
+                    // the generated-reader gate (String keys only).
+                    return null;
+                }
                 Type inner = typeArgument(generic, 1);
                 element = buildSlot(null, TypeConverter.rawClass(inner), inner, depth + 1, 0);
             }

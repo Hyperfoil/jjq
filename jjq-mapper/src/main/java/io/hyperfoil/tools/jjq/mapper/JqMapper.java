@@ -1684,7 +1684,7 @@ public final class JqMapper {
         for (var entry : map.entrySet()) {
             if (!first) out.writeByte(',');
             first = false;
-            JqValues.appendJsonString(out, String.valueOf(entry.getKey()));
+            JqValues.appendJsonString(out, TypeConverter.mapWireKey(entry.getKey(), this));
             out.writeByte(':');
             Object value = entry.getValue();
             if (value instanceof JqValue jv) {
@@ -1926,7 +1926,7 @@ public final class JqMapper {
         for (var entry : map.entrySet()) {
             if (!first) out.append(',');
             first = false;
-            out.appendJsonString(String.valueOf(entry.getKey()));
+            out.appendJsonString(TypeConverter.mapWireKey(entry.getKey(), this));
             out.append(':');
             Object value = entry.getValue();
             if (value instanceof JqValue jv) {

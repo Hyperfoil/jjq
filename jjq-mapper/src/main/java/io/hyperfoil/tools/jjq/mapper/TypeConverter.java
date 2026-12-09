@@ -342,14 +342,25 @@ public final class TypeConverter {
                 if (!(value instanceof JqObject obj)) {
                     throw mismatch(JqValue.Type.OBJECT, "object for " + mapTarget(targetType, genericType), value);
                 }
+                // Map keys convert per the declared key type (issue #284):
+                // JSON keys are always strings, so non-String keys parse
+                // from their wire form — scalars coerce (Jackson accepts
+                // "1" for Integer keys), UUID/java.time parse, and enums
+                // resolve through the same wire-name-first path as values.
+                Type keyType = extractTypeArgument(genericType, 0);
+                Class<?> keyClass = rawClass(keyType);
+                Kind keyKind = resolveKind(keyClass, keyType);
                 Type valueType = extractTypeArgument(genericType, 1);
                 Class<?> valueClass = rawClass(valueType);
                 Kind innerKind = resolveKind(valueClass, valueType);
+                boolean stringKeys = keyClass == String.class;
                 int n = obj.size();
-                Map<String, Object> map = newMapFor(targetType, n);
+                Map<Object, Object> map = newMapFor(targetType, keyClass, n);
                 for (int i = 0; i < n; i++) {
                     try {
-                        map.put(obj.keyAt(i), convert(obj.valueAt(i), innerKind, valueClass, valueType, mapper));
+                        Object mapKey = stringKeys ? obj.keyAt(i)
+                                : convert(JqString.of(obj.keyAt(i)), keyKind, keyClass, keyType, mapper);
+                        map.put(mapKey, convert(obj.valueAt(i), innerKind, valueClass, valueType, mapper));
                     } catch (JqMapperException e) {
                         throw e.prependPath(obj.keyAt(i));
                     }
@@ -1477,10 +1488,19 @@ public final class TypeConverter {
 
     /**
      * Mutable map matching the declared type: sorted maps order naturally,
-     * everything else a {@code LinkedHashMap} (insertion order, matching
-     * JSON document order).
+     * {@code EnumMap} uses its compact representation (and rejects non-enum
+     * key types fail-fast, like {@code EnumSet}), everything else a
+     * {@code LinkedHashMap} (insertion order, matching JSON document order).
      */
-    private static Map<String, Object> newMapFor(Class<?> targetType, int size) {
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    private static Map<Object, Object> newMapFor(Class<?> targetType, Class<?> keyClass, int size) {
+        if (targetType == EnumMap.class) {
+            if (!keyClass.isEnum()) {
+                throw new JqMapperException("EnumMap requires an enum key type, not "
+                        + keyClass.getName());
+            }
+            return (Map<Object, Object>) (Map<?, ?>) new EnumMap((Class) keyClass);
+        }
         if (targetType == java.util.TreeMap.class || targetType == java.util.SortedMap.class
                 || targetType == java.util.NavigableMap.class) {
             return new java.util.TreeMap<>();
@@ -1491,9 +1511,7 @@ public final class TypeConverter {
             // its no-arg constructor, LinkedHashMap as fallback.
             Object custom = newNoArg(targetType);
             if (custom instanceof Map<?, ?> m) {
-                @SuppressWarnings("unchecked")
-                Map<String, Object> typed = (Map<String, Object>) m;
-                return typed;
+                return (Map<Object, Object>) m;
             }
         }
         return new LinkedHashMap<>(size * 4 / 3 + 1);
@@ -1513,10 +1531,27 @@ public final class TypeConverter {
             return null;
         }
     }
-    /** Target description for Map mismatches, e.g. {@code Map<String, Integer>}. */
+    /** Target description for Map mismatches, e.g. {@code Map<Integer, Integer>}. */
     private static String mapTarget(Class<?> targetType, Type genericType) {
+        Type keyType = extractTypeArgument(genericType, 0);
         Type valueType = extractTypeArgument(genericType, 1);
-        return "Map<String, " + rawClass(valueType).getSimpleName() + ">";
+        return "Map<" + rawClass(keyType).getSimpleName() + ", "
+                + rawClass(valueType).getSimpleName() + ">";
+    }
+
+    /**
+     * Wire form of a map key (issue #284): JSON object keys are strings, so
+     * enum keys render through the same wire-name resolution as enum values
+     * — compiled binding, {@code @JsonValue} accessor, then
+     * {@code @JqName}/{@code @JsonProperty} names, else the constant name —
+     * and every other key type renders via its string form.
+     */
+    public static String mapWireKey(Object key, JqMapper mapper) {
+        if (key instanceof Enum<?> constant) {
+            JqValue wire = toJqValue(constant, mapper);
+            return wire instanceof JqString s ? s.stringValue() : wire.toJsonString();
+        }
+        return String.valueOf(key);
     }
 
     /**
@@ -1558,20 +1593,26 @@ public final class TypeConverter {
         if (value instanceof Optional<?> opt) {
             return opt.map(v -> toJqValue(v, mapper)).orElse(JqNull.NULL);
         }
-        if (value instanceof List<?> list) {
-            JqValue[] elements = new JqValue[list.size()];
-            for (int i = 0; i < list.size(); i++) {
-                elements[i] = toJqValue(list.get(i), mapper);
-            }
-            return JqArray.ofTrusted(elements);
-        }
-        if (value instanceof Set<?> set) {
-            JqValue[] elements = new JqValue[set.size()];
+        if (value instanceof java.util.Collection<?> collection) {
+            // Every Collection serializes as a JSON array (issue #284):
+            // List and Set always did, but Queue/Deque/ArrayDeque and custom
+            // Collection implementations fell through to the structural
+            // path and emitted toString() text like "[a, b]".
+            JqValue[] elements = new JqValue[collection.size()];
             int i = 0;
-            for (Object element : set) {
+            for (Object element : collection) {
                 elements[i++] = toJqValue(element, mapper);
             }
             return JqArray.ofTrusted(elements);
+        }
+        if (value instanceof Iterable<?> iterable) {
+            // Non-Collection iterables (streams' cousins, custom iterators):
+            // same array shape as Jackson.
+            java.util.List<JqValue> elements = new ArrayList<>();
+            for (Object element : iterable) {
+                elements.add(toJqValue(element, mapper));
+            }
+            return JqArray.ofTrusted(elements.toArray(new JqValue[0]));
         }
         if (value.getClass().isArray()) {
             int len = java.lang.reflect.Array.getLength(value);
@@ -1584,7 +1625,7 @@ public final class TypeConverter {
         if (value instanceof Map<?, ?> map) {
             var builder = JqObject.builder(map.size());
             for (var entry : map.entrySet()) {
-                builder.put(String.valueOf(entry.getKey()), toJqValue(entry.getValue(), mapper));
+                builder.put(mapWireKey(entry.getKey(), mapper), toJqValue(entry.getValue(), mapper));
             }
             return builder.build();
         }
