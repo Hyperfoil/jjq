@@ -508,9 +508,29 @@ public class JjqProcessor {
                 .done();
     }
 
+    /**
+     * Discover the REST model closure once (issue #280): the scan walks
+     * every JAX-RS HTTP method annotation in the combined index and
+     * computes the transitive type closure — work that three build steps
+     * previously repeated. Produced only while rest-replacement is
+     * enabled; consumers read it through
+     * {@link JjqRestModelsBuildItem#single}.
+     */
+    @BuildStep
+    void discoverRestModels(JjqRestReplacementBuildItem restReplacement,
+            CombinedIndexBuildItem combinedIndex,
+            BuildProducer<JjqRestModelsBuildItem> restModels) {
+        if (!restReplacement.enabled()) {
+            return;
+        }
+        restModels.produce(new JjqRestModelsBuildItem(
+                RestModelDiscovery.discover(combinedIndex.getIndex())));
+    }
+
     @BuildStep
     void discoverPolyFamilies(JjqRestReplacementBuildItem restReplacement,
             CombinedIndexBuildItem combinedIndex,
+            List<JjqRestModelsBuildItem> restModelItems,
             BuildProducer<JjqPolyFamilyBuildItem> families) {
         IndexView index = combinedIndex.getIndex();
         Set<String> seen = new LinkedHashSet<>();
@@ -522,7 +542,7 @@ public class JjqProcessor {
             }
         }
         if (restReplacement.enabled()) {
-            Set<String> restModels = RestModelDiscovery.discover(index).allModelTypes();
+            Set<String> restModels = JjqRestModelsBuildItem.single(restModelItems).allModelTypes();
             for (String className : annotatedClassNames(index, JSON_TYPE_INFO)) {
                 if (restModels.contains(className) && seen.add(className)) {
                     families.produce(new JjqPolyFamilyBuildItem(className));
@@ -961,72 +981,60 @@ public class JjqProcessor {
      * @param mapped discovered {@code @JqMapped} class names (Jandex dotted form)
      * @return request body class names, in discovery order
      */
-    static Set<String> requestBodyClassNames(IndexView index, Set<String> mapped) {
-        Set<String> found = new LinkedHashSet<>();
-        for (DotName method : List.of(JAX_POST, JAX_PUT, JAX_PATCH)) {
-            for (AnnotationInstance ann : index.getAnnotations(method)) {
-                if (ann.target().kind() != AnnotationTarget.Kind.METHOD) continue;
-                for (org.jboss.jandex.MethodParameterInfo param : ann.target().asMethod().parameters()) {
-                    if (param.type().kind() != org.jboss.jandex.Type.Kind.CLASS) continue;
-                    String name = param.type().asClassType().name().toString();
-                    if (mapped.contains(name)) found.add(name);
-                }
-            }
-        }
-        return found;
-    }
-
     /**
-     * Element types of {@code List<X>} request-body parameters where
-     * {@code X} is a mapped type: each becomes a generated list reader
-     * (driving the element reader per array element). Only exact
-     * {@code java.util.List} declarations qualify — other collection
-     * shapes keep the tree path, whose binding builds the declared
-     * collection implementation.
+     * Request-body classification from one pass over the body-carrying
+     * HTTP methods (issue #280): direct bodies ({@code X} parameters of
+     * {@code @POST}/{@code @PUT}/{@code @PATCH} resource methods), element
+     * types of exact {@code List<X>} declarations, and element types of
+     * single-dimension {@code X[]} declarations — previously three
+     * separate full index scans. Other collection shapes keep the tree
+     * path, whose binding builds the declared collection implementation.
+     * One reader is generated per type no matter how many endpoints share
+     * it; serialization-only models get none.
+     *
+     * @param index  the application Jandex index
+     * @param mapped discovered {@code @JqMapped} class names (Jandex dotted form)
+     * @return the three request-target sets, in discovery order
      */
-    static Set<String> requestListElementClassNames(IndexView index, Set<String> mapped) {
-        Set<String> found = new LinkedHashSet<>();
+    record RequestTypes(Set<String> bodies, Set<String> listElements, Set<String> arrayElements) {}
+
+    static RequestTypes requestClassNames(IndexView index, Set<String> mapped) {
+        Set<String> bodies = new LinkedHashSet<>();
+        Set<String> listElements = new LinkedHashSet<>();
+        Set<String> arrayElements = new LinkedHashSet<>();
         DotName listName = DotName.createSimple(java.util.List.class.getName());
         for (DotName method : List.of(JAX_POST, JAX_PUT, JAX_PATCH)) {
             for (AnnotationInstance ann : index.getAnnotations(method)) {
                 if (ann.target().kind() != AnnotationTarget.Kind.METHOD) continue;
                 for (org.jboss.jandex.MethodParameterInfo param : ann.target().asMethod().parameters()) {
-                    if (param.type().kind() != org.jboss.jandex.Type.Kind.PARAMETERIZED_TYPE) continue;
-                    org.jboss.jandex.ParameterizedType pt = param.type().asParameterizedType();
-                    if (!listName.equals(pt.name())) continue;
-                    List<org.jboss.jandex.Type> args = pt.arguments();
-                    if (args.size() != 1
-                            || args.get(0).kind() != org.jboss.jandex.Type.Kind.CLASS) continue;
-                    String name = args.get(0).asClassType().name().toString();
-                    if (mapped.contains(name)) found.add(name);
+                    org.jboss.jandex.Type type = param.type();
+                    switch (type.kind()) {
+                        case CLASS -> {
+                            String name = type.asClassType().name().toString();
+                            if (mapped.contains(name)) bodies.add(name);
+                        }
+                        case PARAMETERIZED_TYPE -> {
+                            org.jboss.jandex.ParameterizedType pt = type.asParameterizedType();
+                            List<org.jboss.jandex.Type> args = pt.arguments();
+                            if (!listName.equals(pt.name()) || args.size() != 1
+                                    || args.get(0).kind() != org.jboss.jandex.Type.Kind.CLASS) {
+                                continue;
+                            }
+                            String name = args.get(0).asClassType().name().toString();
+                            if (mapped.contains(name)) listElements.add(name);
+                        }
+                        case ARRAY -> {
+                            org.jboss.jandex.Type component = type.asArrayType().component();
+                            if (component.kind() != org.jboss.jandex.Type.Kind.CLASS) continue;
+                            String name = component.asClassType().name().toString();
+                            if (mapped.contains(name)) arrayElements.add(name);
+                        }
+                        default -> { }
+                    }
                 }
             }
         }
-        return found;
-    }
-
-    /**
-     * Element types of {@code X[]} request-body parameters where {@code X}
-     * is a mapped type: each becomes a generated array reader (driving the
-     * element reader per element, then a typed toArray). Only
-     * single-dimension arrays with a class element qualify — the tree path
-     * builds every other array shape.
-     */
-    static Set<String> requestArrayElementClassNames(IndexView index, Set<String> mapped) {
-        Set<String> found = new LinkedHashSet<>();
-        for (DotName method : List.of(JAX_POST, JAX_PUT, JAX_PATCH)) {
-            for (AnnotationInstance ann : index.getAnnotations(method)) {
-                if (ann.target().kind() != AnnotationTarget.Kind.METHOD) continue;
-                for (org.jboss.jandex.MethodParameterInfo param : ann.target().asMethod().parameters()) {
-                    if (param.type().kind() != org.jboss.jandex.Type.Kind.ARRAY) continue;
-                    org.jboss.jandex.Type component = param.type().asArrayType().component();
-                    if (component.kind() != org.jboss.jandex.Type.Kind.CLASS) continue;
-                    String name = component.asClassType().name().toString();
-                    if (mapped.contains(name)) found.add(name);
-                }
-            }
-        }
-        return found;
+        return new RequestTypes(bodies, listElements, arrayElements);
     }
 
     /**
@@ -2467,6 +2475,7 @@ public class JjqProcessor {
     void registerForReflection(JjqRestReplacementBuildItem restReplacement,
             CombinedIndexBuildItem combinedIndex,
             List<JjqMappedTypeBuildItem> mappedTypes,
+            List<JjqRestModelsBuildItem> restModelItems,
             BuildProducer<ReflectiveClassBuildItem> reflective) {
         Set<String> registered = new LinkedHashSet<>();
         for (JjqMappedTypeBuildItem type : mappedTypes) {
@@ -2484,7 +2493,7 @@ public class JjqProcessor {
         }
         if (restReplacement.enabled()) {
             RestModelDiscovery.Result discovered =
-                    RestModelDiscovery.discover(combinedIndex.getIndex());
+                    JjqRestModelsBuildItem.single(restModelItems);
             for (String modelClass : discovered.allModelTypes()) {
                 if (registered.add(modelClass)) {
                     reflective.produce(ReflectiveClassBuildItem.builder(modelClass)
@@ -2512,6 +2521,7 @@ public class JjqProcessor {
             List<JjqMappedTypeBuildItem> mappedTypes,
             List<JjqEnumBindingBuildItem> enumBindings,
             List<JjqPolyFamilyBuildItem> polyFamilyItems,
+            List<JjqRestModelsBuildItem> restModelItems,
             BuildProducer<GeneratedBeanBuildItem> generatedBeans,
             BuildProducer<JjqDirectReaderBuildItem> directReaders) {
         ClassLoader cl = Thread.currentThread().getContextClassLoader();
@@ -2591,7 +2601,8 @@ public class JjqProcessor {
         java.util.Map<String, Class<?>> reusedMappingListReaders = new java.util.LinkedHashMap<>();
         java.util.Map<String, Class<?>> reusedMappingArrayReaders = new java.util.LinkedHashMap<>();
         List<String> directReaderClassNames = generateDirectReaders(config.directReaders(),
-                restReplacement.enabled(),
+                restReplacement.enabled()
+                        ? JjqRestModelsBuildItem.single(restModelItems) : null,
                 combinedIndex.getIndex(), mappedTypes, bridges, config.failOnUnknownProperties(),
                 new GeneratedBeanGizmo2Adaptor(generatedBeans), directReaders,
                 directListReaders, directArrayReaders,
@@ -2628,14 +2639,14 @@ public class JjqProcessor {
             java.util.Set<String> reusedMappingDirectReadersOut,
             java.util.Map<String, Class<?>> reusedMappingListReadersOut,
             java.util.Map<String, Class<?>> reusedMappingArrayReadersOut) {
-        return generateDirectReaders(directReadersEnabled, false, index, mappedTypes, bridges,
+        return generateDirectReaders(directReadersEnabled, null, index, mappedTypes, bridges,
                 failOnUnknown, output, produced, listReadersOut, arrayReadersOut,
                 compileTimeDirectReaderMappings, reusedMappingDirectReadersOut,
                 reusedMappingListReadersOut, reusedMappingArrayReadersOut);
     }
 
     static List<String> generateDirectReaders(boolean directReadersEnabled,
-            boolean restReplacement, IndexView index,
+            RestModelDiscovery.Result restModels, IndexView index,
             List<JjqMappedTypeBuildItem> mappedTypes, List<AnnotationBridge> bridges,
             boolean failOnUnknown, ClassOutput output,
             BuildProducer<JjqDirectReaderBuildItem> produced,
@@ -2649,16 +2660,19 @@ public class JjqProcessor {
         if (!directReadersEnabled) return readers;
         Set<String> mapped = new LinkedHashSet<>();
         for (JjqMappedTypeBuildItem type : mappedTypes) mapped.add(type.getClassName());
-        Set<String> listRequests = requestListElementClassNames(index, mapped);
-        Set<String> arrayRequests = requestArrayElementClassNames(index, mapped);
+        // One pass over the body-carrying HTTP methods classifies every
+        // request parameter (issue #280): direct bodies, List<X> elements,
+        // and X[] elements — previously three separate full index scans.
+        RequestTypes requestTypes = requestClassNames(index, mapped);
         // Element readers serve direct, list and array requests alike (a
         // list/array reader drives its element reader per element).
-        Set<String> requests = new LinkedHashSet<>(requestBodyClassNames(index, mapped));
-        if (restReplacement) {
-            RestModelDiscovery.Result discovered = RestModelDiscovery.discover(index);
-            requests.addAll(discovered.readBodyTypes());
-            listRequests.addAll(discovered.readListElementTypes());
-            arrayRequests.addAll(discovered.readArrayElementTypes());
+        Set<String> listRequests = requestTypes.listElements();
+        Set<String> arrayRequests = requestTypes.arrayElements();
+        Set<String> requests = new LinkedHashSet<>(requestTypes.bodies());
+        if (restModels != null) {
+            requests.addAll(restModels.readBodyTypes());
+            listRequests.addAll(restModels.readListElementTypes());
+            arrayRequests.addAll(restModels.readArrayElementTypes());
         }
         requests.addAll(listRequests);
         requests.addAll(arrayRequests);

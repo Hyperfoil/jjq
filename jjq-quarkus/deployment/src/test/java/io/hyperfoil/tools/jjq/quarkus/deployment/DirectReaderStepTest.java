@@ -46,8 +46,8 @@ class DirectReaderStepTest {
     void requestDiscoveryFindsMutatingParams() throws Exception {
         var index = Index.of(StepEndpoints.class);
         assertEquals(Set.of(DirectEligible.class.getName(), DirectNested.class.getName()),
-                JjqProcessor.requestBodyClassNames(index, Set.of(DirectEligible.class.getName(),
-                        DirectNested.class.getName(), "com.example.Missing")));
+                JjqProcessor.requestClassNames(index, Set.of(DirectEligible.class.getName(),
+                        DirectNested.class.getName(), "com.example.Missing")).bodies());
     }
 
     @Test

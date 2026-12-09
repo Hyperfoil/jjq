@@ -33,14 +33,18 @@ import org.jboss.jandex.Type;
  * setters, creators, typed any-setters, sealed permits, and subtype
  * annotations feeds native-image reflection registration.</p>
  */
-final class RestModelDiscovery {
+public final class RestModelDiscovery {
 
-    record Result(
+    public record Result(
             Set<String> readBodyTypes,
             Set<String> readListElementTypes,
             Set<String> readArrayElementTypes,
             Set<String> allModelTypes) {
     }
+
+    /** No discovered models — served to consumers when rest-replacement is off. */
+    public static final Result EMPTY =
+            new Result(Set.of(), Set.of(), Set.of(), Set.of());
 
     private static final DotName JAX_CONSUMES = DotName.createSimple("jakarta.ws.rs.Consumes");
     private static final DotName JAX_PRODUCES = DotName.createSimple("jakarta.ws.rs.Produces");

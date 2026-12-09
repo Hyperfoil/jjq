@@ -534,7 +534,7 @@ class DirectReaderGenerationTest {
         var index = Index.of(Endpoints.class);
         var mapped = java.util.Set.of(FlatOrder.class.getName(), Renamed.class.getName(),
                 Nested.class.getName());
-        var found = JjqProcessor.requestBodyClassNames(index, mapped);
+        var found = JjqProcessor.requestClassNames(index, mapped).bodies();
         assertEquals(java.util.Set.of(FlatOrder.class.getName(), Renamed.class.getName(),
                 Nested.class.getName()), found);
     }
