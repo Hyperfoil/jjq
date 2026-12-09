@@ -44,6 +44,26 @@ import java.lang.reflect.AnnotatedElement;
 public interface AnnotationBridge {
 
     /**
+     * Annotation types (dotted binary names) this bridge reads anywhere —
+     * class, method, field, parameter, or record-component targets. Used
+     * by build-time pre-filtering to skip classes that cannot carry bridge
+     * metadata without classloading them (issue #279).
+     *
+     * <p>The default implementation returns an empty set: an unknown
+     * annotation set disables pre-filtering while this bridge is active
+     * (every candidate is inspected reflectively, exactly as before).
+     * Bridges with a static annotation surface override this with their
+     * <b>full</b> set — a superset is safe (it only widens the filter);
+     * a missing name is not (it could skip a bindable class).</p>
+     *
+     * @return the dotted annotation names this bridge can read, or empty
+     *         when the set is unknown
+     */
+    default java.util.Set<String> annotationNames() {
+        return java.util.Set.of();
+    }
+
+    /**
      * Resolve a field name override from this bridge's annotations.
      *
      * @param element the field or record component to inspect

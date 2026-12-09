@@ -211,6 +211,7 @@ public class JjqProcessor {
     private static final DotName JQ_TYPE = DotName.createSimple("io.hyperfoil.tools.jjq.mapper.JqType");
     private static final DotName JQ_NAME = DotName.createSimple("io.hyperfoil.tools.jjq.mapper.JqName");
     private static final DotName JQ_KEYS = DotName.createSimple("io.hyperfoil.tools.jjq.mapper.JqKeys");
+    private static final DotName JQ_ENUM = DotName.createSimple("io.hyperfoil.tools.jjq.mapper.JqEnum");
     private static final DotName JSON_TYPE_INFO =
             DotName.createSimple("com.fasterxml.jackson.annotation.JsonTypeInfo");
     private static final DotName SINGLETON = DotName.createSimple(Singleton.class.getName());
@@ -676,6 +677,31 @@ public class JjqProcessor {
     }
 
     /**
+     * Whether the Jandex class info declares any of the given annotations —
+     * on the class, its methods (parameters included), or its fields (issue
+     * #279). The necessary condition for classloading an enum candidate:
+     * the enum-handler resolution reads native annotations plus whatever
+     * the active bridges declare, and an enum carrying none of them can
+     * never resolve handlers.
+     */
+    static boolean carriesAnyAnnotation(org.jboss.jandex.ClassInfo clazz, Set<DotName> names) {
+        for (AnnotationInstance instance : clazz.annotations()) {
+            if (names.contains(instance.name())) return true;
+        }
+        for (org.jboss.jandex.MethodInfo method : clazz.methods()) {
+            for (AnnotationInstance instance : method.annotations()) {
+                if (names.contains(instance.name())) return true;
+            }
+        }
+        for (org.jboss.jandex.FieldInfo field : clazz.fields()) {
+            for (AnnotationInstance instance : field.annotations()) {
+                if (names.contains(instance.name())) return true;
+            }
+        }
+        return false;
+    }
+
+    /**
      * Class names carrying an annotation (Jandex dotted form, CLASS targets
      * only — the shape every jjq annotation uses).
      */
@@ -709,8 +735,34 @@ public class JjqProcessor {
             }
         }
         ClassOutput output = new GeneratedBeanGizmo2Adaptor(generatedBeans);
+        // Issue #279: pre-filter via Jandex before Class.forName. The
+        // combined index carries hundreds of library enums (Quarkus, Vert.x,
+        // Netty, Hibernate, ...) that never carry bridge annotations;
+        // classloading and reflectively scanning each is pure augmentation
+        // cost. A candidate is loaded only when Jandex reports a
+        // handler-relevant annotation — native @JqEnum/@JqName, or any
+        // annotation the active bridges declare. A bridge with an unknown
+        // annotation set (empty) disables the filter: every candidate is
+        // scanned reflectively, exactly as before.
+        Set<DotName> handlerAnnotations = new LinkedHashSet<>();
+        handlerAnnotations.add(JQ_ENUM);
+        handlerAnnotations.add(JQ_NAME);
+        boolean prefilter = true;
+        for (AnnotationBridge bridge : bridges) {
+            Set<String> bridgeNames = bridge.annotationNames();
+            if (bridgeNames.isEmpty()) {
+                prefilter = false;
+                break;
+            }
+            for (String name : bridgeNames) {
+                handlerAnnotations.add(DotName.createSimple(name));
+            }
+        }
         for (var clazz : combinedIndex.getIndex().getKnownClasses()) {
             if (!clazz.isEnum() || clazz.name().toString().startsWith("java.")) {
+                continue;
+            }
+            if (prefilter && !carriesAnyAnnotation(clazz, handlerAnnotations)) {
                 continue;
             }
             String enumName = clazz.name().toString();

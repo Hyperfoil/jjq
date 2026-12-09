@@ -158,4 +158,19 @@ public class JsonbAnnotationBridge implements AnnotationBridge {
         // JSON-B doesn't have a naming strategy annotation
         return null;
     }
+
+    /**
+     * Every JSON-B annotation this bridge reads (issue #279): build-time
+     * pre-filtering classloads a candidate only when one of these appears
+     * in its Jandex class info. Must stay a superset of the annotations
+     * referenced above — see {@link AnnotationBridge#annotationNames()}.
+     */
+    @Override
+    public java.util.Set<String> annotationNames() {
+        return java.util.Set.of(
+                "jakarta.json.bind.annotation.JsonbCreator",
+                "jakarta.json.bind.annotation.JsonbNillable",
+                "jakarta.json.bind.annotation.JsonbProperty",
+                "jakarta.json.bind.annotation.JsonbTransient");
+    }
 }

@@ -605,6 +605,32 @@ public class JacksonAnnotationBridge implements AnnotationBridge {
         return null;
     }
 
+    /**
+     * Every Jackson annotation this bridge reads (issue #279): build-time
+     * pre-filtering classloads a candidate only when one of these appears
+     * in its Jandex class info. Must stay a superset of the annotations
+     * referenced above — see {@link AnnotationBridge#annotationNames()}.
+     */
+    @Override
+    public java.util.Set<String> annotationNames() {
+        return java.util.Set.of(
+                "com.fasterxml.jackson.annotation.JsonAlias",
+                "com.fasterxml.jackson.annotation.JsonAnyGetter",
+                "com.fasterxml.jackson.annotation.JsonAnySetter",
+                "com.fasterxml.jackson.annotation.JsonAutoDetect",
+                "com.fasterxml.jackson.annotation.JsonCreator",
+                "com.fasterxml.jackson.annotation.JsonFormat",
+                "com.fasterxml.jackson.annotation.JsonIdentityInfo",
+                "com.fasterxml.jackson.annotation.JsonIgnore",
+                "com.fasterxml.jackson.annotation.JsonIgnoreProperties",
+                "com.fasterxml.jackson.annotation.JsonInclude",
+                "com.fasterxml.jackson.annotation.JsonProperty",
+                "com.fasterxml.jackson.annotation.JsonSubTypes",
+                "com.fasterxml.jackson.annotation.JsonTypeInfo",
+                "com.fasterxml.jackson.annotation.JsonTypeName",
+                "com.fasterxml.jackson.annotation.JsonValue");
+    }
+
     private static Class<?> getDeclaringClass(AnnotatedElement element) {
         if (element instanceof RecordComponent rc) return rc.getDeclaringRecord();
         if (element instanceof Field f) return f.getDeclaringClass();
