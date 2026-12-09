@@ -329,6 +329,13 @@ class DirectReaderGenerationTest {
         // Wide key sets dispatch through the cursor's slot table.
         assertTrue(pool.contains("fieldIndexTable"), "wide reader should use the table dispatch");
         assertTrue(pool.contains("buildKeySlots"), "wide reader should build the slot table");
+        // (issue #274) grouped helpers receive the dispatch site's hoisted
+        // peek: the ValueKind parameter pins the colon/peek hoist against
+        // regressions (a per-helper re-emission would drop the parameter).
+        DirectReader<?> wide = loadReader(Wide40.class);
+        assertNotNull(wide.getClass().getDeclaredMethod("readF0",
+                JqValues.JqCursor.class, JqValues.JqCursor.ValueKind.class),
+                "readF0 must take (JqCursor, ValueKind) — the hoisted peek");
         // Small readers keep the single-method shape AND the linear
         // dispatch (emission stays byte-identical below the threshold).
         BindingSchema small = JqMapper.create().bindingSchemaFor(FlatOrder.class);

@@ -1294,12 +1294,14 @@ public class JjqProcessor {
                         var pk = mc.parameter("peek", JqValues.JqCursor.ValueKind.class);
                         var map = hasNested ? mc.parameter("mapper", JqMapper.class) : null;
                         mc.body(bc -> {
-                            LocalVar cursor = bc.localVar("cursor", cur);
-                            LocalVar peek = bc.localVar("peek", pk);
+                            // The dispatch site hoisted the colon check and
+                            // shape peek (issue #274); cur and pk are used
+                            // directly — emitTypedRead and emitElementDecode
+                            // only read the peek, so no local slot copies.
                             LocalVar value = newValueLocal(bc, field);
-                            bc.ifElse(bc.eq(peek, cNull),
+                            bc.ifElse(bc.eq(pk, cNull),
                                     t -> ifNotFallback(t, t.invokeVirtual(mReadNull, cur)),
-                                    e -> emitTypedRead(e, field, cur, value, peek,
+                                    e -> emitTypedRead(e, field, cur, value, pk,
                                             mc.this_(), map, nestedReaderFields,
                                             arrayTemplateFields, wireEnumHelpers,
                                             cNull, mPeek, mReadNull,
@@ -1836,8 +1838,10 @@ public class JjqProcessor {
                 "jjq: field '" + field.wireName() + "' has unsupported type " + javaType.getName());
     }
 
-    /** Emit one field case: colon, peek, null-or-typed read (the duplicate
-     *  check lives in the shared seenBits mask above the switch). */
+    /** Emit one field case: null-or-typed read. The duplicate check, the
+     *  colon check, and the shape peek are hoisted to the caller above the
+     *  switch (issue #274); the case starts on the value with the peeked
+     *  shape. */
     private static void emitFieldCase(io.quarkus.gizmo2.creator.SwitchCreator sc, int index,
             BindingSchema.Field field, LocalVar cursor, LocalVar value, LocalVar peek,
             Expr self, Expr mapper, Map<BindingSchema.Field, FieldDesc> nestedReaders,
@@ -1866,7 +1870,7 @@ public class JjqProcessor {
 
     /** Emit the canonical typed read for one field (mismatch means fallback). */
     private static void emitTypedRead(BlockCreator e, BindingSchema.Field field,
-            Expr cursor, LocalVar value, LocalVar peek,
+            Expr cursor, LocalVar value, Expr peek,
             Expr self, Expr mapper, Map<BindingSchema.Field, FieldDesc> nestedReaders,
             Map<BindingSchema.Field, FieldDesc> arrayTemplates,
             Map<Class<?>, MethodDesc> wireEnumHelpers,
@@ -2186,7 +2190,7 @@ public class JjqProcessor {
      * move both.
      */
     private static Expr emitElementDecode(BlockCreator e, TypeConverter.Kind kind,
-            Class<?> javaType, LocalVar peek, Expr cursor, Expr self, Expr mapper,
+            Class<?> javaType, Expr peek, Expr cursor, Expr self, Expr mapper,
             BindingSchema.Field owner, Expr indexOrKey, boolean isIndex,
             Map<BindingSchema.Field, FieldDesc> nestedReaders,
             Map<Class<?>, MethodDesc> wireEnumHelpers,
