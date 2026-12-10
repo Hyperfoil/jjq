@@ -669,7 +669,7 @@ final class ClassMapping<T> implements Mapping<T> {
 
         // Getter visibility per class: native @JqVisibility NONE suppresses
         // unconditionally; bridges still apply under native ANY (issue #114)
-        JqVisibility visibility = type.getAnnotation(JqVisibility.class);
+        JqVisibility visibility = inheritedAnnotation(type, JqVisibility.class);
         boolean useGetters = visibility == null
                 || visibility.getters() == JqVisibility.Visibility.ANY;
         boolean useIsGetters = visibility == null
@@ -2189,15 +2189,32 @@ final class ClassMapping<T> implements Mapping<T> {
         return annotation != null && !annotation.value().isEmpty();
     }
 
+    /**
+     * Nearest annotation in the superclass chain (issue #290): Jackson
+     * inherits class-level mapping annotations from superclasses. Does not
+     * walk interfaces — Jackson's AnnotatedClass handles them too, but
+     * abstract base classes are the common pattern; interface support can
+     * follow when needed.
+     */
+    static <A extends java.lang.annotation.Annotation> A inheritedAnnotation(
+            Class<?> type, Class<A> annotationType) {
+        for (Class<?> level = type; level != null && level != Object.class;
+                level = level.getSuperclass()) {
+            A ann = level.getAnnotation(annotationType);
+            if (ann != null) return ann;
+        }
+        return null;
+    }
+
     /** Resolve class-level @JqInclude, defaulting to ALWAYS. */
     private static JqInclude.Include resolveClassInclusion(Class<?> type) {
-        JqInclude classInclude = type.getAnnotation(JqInclude.class);
+        JqInclude classInclude = inheritedAnnotation(type, JqInclude.class);
         return classInclude != null ? classInclude.value() : JqInclude.Include.ALWAYS;
     }
 
     /** Resolve class-level @JqNaming, defaulting to IDENTITY. */
     private static JqNaming.Strategy resolveNamingStrategy(Class<?> type) {
-        JqNaming naming = type.getAnnotation(JqNaming.class);
+        JqNaming naming = inheritedAnnotation(type, JqNaming.class);
         return naming != null ? naming.value() : JqNaming.Strategy.IDENTITY;
     }
 

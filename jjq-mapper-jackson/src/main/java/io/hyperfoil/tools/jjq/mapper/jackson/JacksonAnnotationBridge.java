@@ -182,9 +182,25 @@ public class JacksonAnnotationBridge implements AnnotationBridge {
         return null;
     }
 
+    /**
+     * Nearest annotation in the superclass chain (issue #290): Jackson
+     * inherits class-level mapping annotations from superclasses.
+     */
+    private static <A extends java.lang.annotation.Annotation> A inheritedAnnotation(
+            Class<?> type, Class<A> annotationType) {
+        for (Class<?> level = type; level != null && level != Object.class;
+                level = level.getSuperclass()) {
+            A ann = level.getAnnotation(annotationType);
+            if (ann != null) return ann;
+        }
+        return null;
+    }
+
     /** Inclusion for one annotated element (class or member), null when absent. */
     private static JqInclude.Include resolveInclusionOn(AnnotatedElement effective) {
-        JsonInclude include = effective.getAnnotation(JsonInclude.class);
+        JsonInclude include = effective instanceof Class<?> cls
+                ? inheritedAnnotation(cls, JsonInclude.class)
+                : effective.getAnnotation(JsonInclude.class);
         if (include == null) return null;
         return switch (include.value()) {
             case ALWAYS -> JqInclude.Include.ALWAYS;
@@ -235,8 +251,11 @@ public class JacksonAnnotationBridge implements AnnotationBridge {
         // Jackson's @JsonNaming lives in databind (naming strategy classes
         // too), which this module deliberately does not depend on — match by
         // simple name and map the well-known strategies (covers Jackson 2+3).
-        // Anything custom (or absent) returns null: naming stays identity.
-        for (java.lang.annotation.Annotation ann : type.getAnnotations()) {
+        // Inherited from superclasses (issue #290). Anything custom (or
+        // absent) returns null: naming stays identity.
+        for (Class<?> level = type; level != null && level != Object.class;
+                level = level.getSuperclass()) {
+        for (java.lang.annotation.Annotation ann : level.getAnnotations()) {
             if (!ann.annotationType().getSimpleName().equals("JsonNaming")) continue;
             String strategyClass;
             try {
@@ -256,6 +275,7 @@ public class JacksonAnnotationBridge implements AnnotationBridge {
                 case "LowerDotCaseStrategy" -> JqNaming.Strategy.LOWER_DOT_CASE;
                 default -> null;
             };
+        }
         }
         return null;
     }
@@ -296,23 +316,21 @@ public class JacksonAnnotationBridge implements AnnotationBridge {
 
     @Override
     public boolean includeGetters(Class<?> type) {
-        JsonAutoDetect autoDetect = type.getAnnotation(JsonAutoDetect.class);
+        JsonAutoDetect autoDetect = inheritedAnnotation(type, JsonAutoDetect.class);
         return autoDetect == null
                 || autoDetect.getterVisibility() != JsonAutoDetect.Visibility.NONE;
     }
 
     @Override
     public boolean includeIsGetters(Class<?> type) {
-        JsonAutoDetect autoDetect = type.getAnnotation(JsonAutoDetect.class);
+        JsonAutoDetect autoDetect = inheritedAnnotation(type, JsonAutoDetect.class);
         return autoDetect == null
                 || autoDetect.isGetterVisibility() != JsonAutoDetect.Visibility.NONE;
     }
 
     @Override
     public boolean includeFields(Class<?> type) {
-        // Jackson default is PUBLIC_ONLY for fields; only ANY and
-        // NON_PRIVATE opt non-public fields into detection (issue #290).
-        JsonAutoDetect autoDetect = type.getAnnotation(JsonAutoDetect.class);
+        JsonAutoDetect autoDetect = inheritedAnnotation(type, JsonAutoDetect.class);
         if (autoDetect == null) return false;
         JsonAutoDetect.Visibility field = autoDetect.fieldVisibility();
         return field == JsonAutoDetect.Visibility.ANY
