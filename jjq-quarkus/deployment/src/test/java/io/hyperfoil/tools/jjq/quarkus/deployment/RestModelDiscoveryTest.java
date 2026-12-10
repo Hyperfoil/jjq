@@ -11,13 +11,17 @@ import java.util.concurrent.CompletableFuture;
 
 import org.eclipse.microprofile.rest.client.inject.RegisterRestClient;
 import org.jboss.jandex.Index;
+import org.jboss.resteasy.reactive.PartType;
 import org.jboss.resteasy.reactive.RestForm;
 import org.junit.jupiter.api.Test;
 
 import com.fasterxml.jackson.annotation.JsonAnySetter;
+import com.fasterxml.jackson.annotation.JsonCreator;
 import com.fasterxml.jackson.annotation.JsonSubTypes;
 import com.fasterxml.jackson.annotation.JsonTypeInfo;
 
+import io.hyperfoil.tools.jjq.mapper.JqKey;
+import io.hyperfoil.tools.jjq.mapper.JqKeys;
 import io.hyperfoil.tools.jjq.value.JqValue;
 import io.vertx.core.json.JsonArray;
 import io.vertx.core.json.JsonObject;
@@ -198,9 +202,47 @@ class RestModelDiscoveryTest {
 
     public record MultipartPart(String value) {}
 
+    public record SetterPart(String value) {}
+
+    public record InheritedPart(String value) {}
+
+    public record XmlPart(String value) {}
+
     public static class MultipartForm {
         @RestForm
         public MultipartPart part;
+    }
+
+    /** Parts carried by setter parameters (the compilable form: @RestForm/@BeanParam target fields and parameters). */
+    public static class SetterForm {
+        private SetterPart part;
+        private MultipartForm sub;
+
+        public void setPart(@RestForm SetterPart part) {
+            this.part = part;
+        }
+
+        public SetterPart part() {
+            return part;
+        }
+
+        public void setSub(@BeanParam MultipartForm sub) {
+            this.sub = sub;
+        }
+
+        public MultipartForm sub() {
+            return sub;
+        }
+    }
+
+    public static class BaseForm {
+        @RestForm
+        public InheritedPart inherited;
+    }
+
+    public static class DerivedForm extends BaseForm {
+        @RestForm
+        public SetterPart own;
     }
 
     @Path("/multipart")
@@ -215,6 +257,27 @@ class RestModelDiscoveryTest {
         @Path("/bean")
         @Consumes("multipart/form-data")
         public String uploadBean(@BeanParam MultipartForm form) {
+            return "ok";
+        }
+
+        @POST
+        @Path("/setter-bean")
+        @Consumes("multipart/form-data")
+        public String uploadSetterBean(@BeanParam SetterForm form) {
+            return "ok";
+        }
+
+        @POST
+        @Path("/derived-bean")
+        @Consumes("multipart/form-data")
+        public String uploadDerivedBean(@BeanParam DerivedForm form) {
+            return "ok";
+        }
+
+        @POST
+        @Path("/xml")
+        @Consumes("multipart/form-data")
+        public String uploadXml(@RestForm @PartType("application/xml") XmlPart part) {
             return "ok";
         }
     }
@@ -234,6 +297,39 @@ class RestModelDiscoveryTest {
 
     public static class ExternalPolySub extends ExternalPoly {
         public String value;
+    }
+
+    public static class CreatorPayload {
+        public String value;
+    }
+
+    public static class HelperPayload {
+        public String value;
+    }
+
+    public static class ExternalKeySub {
+        public String value;
+    }
+
+    @JqKeys(value = @JqKey(value = "k", type = ExternalKeySub.class),
+            defaultSubtype = ExternalKeySub.class)
+    public static class ExternalKeyed {
+        @JsonCreator
+        public static ExternalKeyed from(CreatorPayload payload) {
+            return new ExternalKeyed();
+        }
+
+        /** Multi-arg helpers must not pull their parameter types in. */
+        public void helper(HelperPayload first, HelperPayload second) {
+        }
+    }
+
+    static class ExternalKeyedResource {
+        @POST
+        @Consumes("application/json")
+        public String create(ExternalKeyed body) {
+            return "ok";
+        }
     }
 
     static class ExternalPolyResource {
@@ -328,12 +424,22 @@ class RestModelDiscoveryTest {
 
     @Test
     void discoversMultipartRestFormAndBeanParamParts() throws Exception {
-        var index = Index.of(MultipartResource.class, MultipartForm.class, MultipartPart.class);
+        var index = Index.of(MultipartResource.class, MultipartForm.class, MultipartPart.class,
+                SetterForm.class, SetterPart.class,
+                DerivedForm.class, BaseForm.class, InheritedPart.class, XmlPart.class);
 
         RestModelDiscovery.Result res = RestModelDiscovery.discover(index);
 
         assertTrue(res.allModelTypes().contains(MultipartPart.class.getName()));
         assertTrue(res.readBodyTypes().contains(MultipartPart.class.getName()));
+        // Setter-parameter @RestForm/@BeanParam parts are parts too.
+        assertTrue(res.readBodyTypes().contains(SetterPart.class.getName()),
+                "setter-parameter @RestForm part");
+        // Members inherited from a bean-param superclass are parts too.
+        assertTrue(res.readBodyTypes().contains(InheritedPart.class.getName()),
+                "inherited @RestForm part");
+        // An explicit non-JSON @PartType is neither read nor claimed.
+        assertFalse(res.readBodyTypes().contains(XmlPart.class.getName()));
     }
 
     @Test
@@ -354,6 +460,21 @@ class RestModelDiscoveryTest {
 
         assertTrue(res.allModelTypes().contains(ExternalPoly.class.getName()));
         assertTrue(res.allModelTypes().contains(ExternalPolySub.class.getName()));
+    }
+
+    @Test
+    void expandsUnindexedExternalKeysAndCreatorsOnly() throws Exception {
+        var index = Index.of(ExternalKeyedResource.class);
+
+        RestModelDiscovery.Result res = RestModelDiscovery.discover(index);
+
+        // @JqKeys rules/default are followed reflectively.
+        assertTrue(res.allModelTypes().contains(ExternalKeyed.class.getName()));
+        assertTrue(res.allModelTypes().contains(ExternalKeySub.class.getName()));
+        // A static @JsonCreator factory contributes its parameter type.
+        assertTrue(res.allModelTypes().contains(CreatorPayload.class.getName()));
+        // Multi-arg helper parameters stay out of the closure.
+        assertFalse(res.allModelTypes().contains(HelperPayload.class.getName()));
     }
 
     @Test

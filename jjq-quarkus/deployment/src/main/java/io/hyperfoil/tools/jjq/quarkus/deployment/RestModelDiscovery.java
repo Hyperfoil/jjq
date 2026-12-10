@@ -51,7 +51,10 @@ public final class RestModelDiscovery {
     private static final DotName JAX_PRODUCES = DotName.createSimple("jakarta.ws.rs.Produces");
     private static final DotName REST_FORM =
             DotName.createSimple("org.jboss.resteasy.reactive.RestForm");
+    private static final DotName PART_TYPE =
+            DotName.createSimple("org.jboss.resteasy.reactive.PartType");
     private static final DotName BEAN_PARAM = DotName.createSimple("jakarta.ws.rs.BeanParam");
+    private static final DotName JAVA_OBJECT = DotName.createSimple("java.lang.Object");
     private static final DotName REGISTER_REST_CLIENT =
             DotName.createSimple("org.eclipse.microprofile.rest.client.inject.RegisterRestClient");
     private static final DotName JAVA_LIST = DotName.createSimple(java.util.List.class.getName());
@@ -190,7 +193,7 @@ public final class RestModelDiscovery {
             Set<String> readLists, Set<String> readArrays) {
         for (MethodParameterInfo param : method.parameters()) {
             if (param.annotation(REST_FORM) != null) {
-                collectFormPart(index, param.type(), serverSide, worklist,
+                collectFormPart(index, param.type(), serverSide && isJsonPart(param), worklist,
                         readBodies, readLists, readArrays);
             } else if (param.annotation(BEAN_PARAM) != null) {
                 collectBeanParamParts(index, param.type(), serverSide, worklist,
@@ -214,9 +217,25 @@ public final class RestModelDiscovery {
             collectReferencedClasses(beanType, worklist);
             return;
         }
+        collectBeanParamMembers(index, bean, serverSide, worklist,
+                readBodies, readLists, readArrays, seenBeans);
+    }
+
+    /**
+     * Fields, methods, and constructor parameters of a bean param,
+     * including members inherited from indexed superclasses. Parameter
+     * annotations cover setter-style carriers
+     * ({@code void setValue(@RestForm T)}); method-level annotations are
+     * also honored defensively for bytecode that carries them, even though
+     * {@code @RestForm}/{@code @BeanParam} target only fields and parameters
+     * in Java source.
+     */
+    private static void collectBeanParamMembers(IndexView index, ClassInfo bean,
+            boolean serverSide, Queue<DotName> worklist, Set<String> readBodies,
+            Set<String> readLists, Set<String> readArrays, Set<DotName> seenBeans) {
         for (FieldInfo field : bean.fields()) {
             if (field.hasAnnotation(REST_FORM)) {
-                collectFormPart(index, field.type(), serverSide, worklist,
+                collectFormPart(index, field.type(), serverSide && isJsonPart(field), worklist,
                         readBodies, readLists, readArrays);
             } else if (field.hasAnnotation(BEAN_PARAM)) {
                 collectBeanParamParts(index, field.type(), serverSide, worklist,
@@ -227,13 +246,31 @@ public final class RestModelDiscovery {
             if (method.isSynthetic() || method.isBridge()) {
                 continue;
             }
-            if (method.hasAnnotation(REST_FORM) && method.parametersCount() == 0) {
-                collectFormPart(index, method.returnType(), serverSide, worklist,
-                        readBodies, readLists, readArrays);
+            boolean jsonPart = isJsonPart(method);
+            if (method.hasAnnotation(REST_FORM)) {
+                if (method.parametersCount() == 1) {
+                    collectFormPart(index, method.parameterType(0),
+                            serverSide && jsonPart, worklist,
+                            readBodies, readLists, readArrays);
+                } else if (method.parametersCount() == 0
+                        && method.returnType().kind() != Type.Kind.VOID) {
+                    collectFormPart(index, method.returnType(),
+                            serverSide && jsonPart, worklist,
+                            readBodies, readLists, readArrays);
+                }
+            } else if (method.hasAnnotation(BEAN_PARAM)) {
+                if (method.parametersCount() == 1) {
+                    collectBeanParamParts(index, method.parameterType(0), serverSide,
+                            worklist, readBodies, readLists, readArrays, seenBeans);
+                } else if (method.parametersCount() == 0) {
+                    collectBeanParamParts(index, method.returnType(), serverSide,
+                            worklist, readBodies, readLists, readArrays, seenBeans);
+                }
             }
             for (MethodParameterInfo param : method.parameters()) {
                 if (param.annotation(REST_FORM) != null) {
-                    collectFormPart(index, param.type(), serverSide, worklist,
+                    collectFormPart(index, param.type(),
+                            serverSide && isJsonPart(param), worklist,
                             readBodies, readLists, readArrays);
                 } else if (param.annotation(BEAN_PARAM) != null) {
                     collectBeanParamParts(index, param.type(), serverSide, worklist,
@@ -241,6 +278,41 @@ public final class RestModelDiscovery {
                 }
             }
         }
+        DotName superName = bean.superName();
+        if (superName != null && !JAVA_OBJECT.equals(superName)) {
+            ClassInfo superBean = index.getClassByName(superName);
+            if (superBean != null) {
+                collectBeanParamMembers(index, superBean, serverSide, worklist,
+                        readBodies, readLists, readArrays, seenBeans);
+            }
+        }
+    }
+
+    private static boolean isJsonPart(FieldInfo field) {
+        return isJsonPart(field.annotation(PART_TYPE));
+    }
+
+    private static boolean isJsonPart(MethodInfo method) {
+        return isJsonPart(method.annotation(PART_TYPE));
+    }
+
+    private static boolean isJsonPart(MethodParameterInfo param) {
+        return isJsonPart(param.annotation(PART_TYPE));
+    }
+
+    /**
+     * A multipart part without {@code @PartType} is assumed JSON; an
+     * explicit non-JSON media type means jjq neither reads nor claims it.
+     */
+    private static boolean isJsonPart(AnnotationInstance partType) {
+        if (partType == null) {
+            return true;
+        }
+        AnnotationValue value = partType.value();
+        if (value == null || value.kind() != AnnotationValue.Kind.STRING) {
+            return true;
+        }
+        return isJsonMediaType(value.asString());
     }
 
     private static void collectFormPart(IndexView index, Type type, boolean readTarget,
@@ -412,7 +484,15 @@ public final class RestModelDiscovery {
      * external JAR without an index dependency): superclass, interfaces,
      * fields, constructor/method signatures, record components, and sealed
      * permits. The class is loaded without initialization; linkage errors
-     * leave whatever was discoverable before the failure.
+     * on one member leave the rest of the walk intact.
+     *
+     * <p>Members are filtered like the Jandex walk: static creator
+     * factories contribute their parameters, other static methods are
+     * skipped, and instance methods contribute a 0-arg return type, a
+     * 1-arg parameter type, or the value parameter of an any-setter.
+     * Generic signatures may reference optional dependencies that are not
+     * on the deployment classpath; those failures are contained per
+     * member.</p>
      */
     private static void expandExternalClass(DotName name, ClassLoader loader, Queue<DotName> worklist) {
         if (loader == null) {
@@ -433,50 +513,124 @@ public final class RestModelDiscovery {
             }
             for (java.lang.reflect.Field field : type.getDeclaredFields()) {
                 if (!Modifier.isStatic(field.getModifiers())) {
-                    collectReflectType(field.getGenericType(), worklist);
+                    collectReflectTypeQuietly(field::getGenericType, worklist);
                 }
             }
             for (java.lang.reflect.Constructor<?> constructor : type.getDeclaredConstructors()) {
-                for (java.lang.reflect.Type paramType : constructor.getGenericParameterTypes()) {
-                    collectReflectType(paramType, worklist);
-                }
+                collectReflectTypesQuietly(constructor::getGenericParameterTypes, worklist);
             }
             for (java.lang.reflect.Method method : type.getDeclaredMethods()) {
                 if (method.isSynthetic() || method.isBridge()
-                        || Modifier.isStatic(method.getModifiers())) {
+                        || method.getName().equals("<clinit>")) {
                     continue;
                 }
-                collectReflectType(method.getGenericReturnType(), worklist);
-                for (java.lang.reflect.Type paramType : method.getGenericParameterTypes()) {
-                    collectReflectType(paramType, worklist);
+                if (hasReflectAnnotation(method, JSON_CREATOR)
+                        || hasReflectAnnotation(method, JQ_CREATOR)) {
+                    collectReflectTypesQuietly(method::getGenericParameterTypes, worklist);
+                    continue;
+                }
+                if (Modifier.isStatic(method.getModifiers())) {
+                    continue;
+                }
+                int paramCount = method.getParameterCount();
+                if (paramCount == 0 && method.getReturnType() != void.class) {
+                    collectReflectTypeQuietly(method::getGenericReturnType, worklist);
+                } else if (paramCount == 1) {
+                    collectReflectTypeQuietly(
+                            () -> method.getGenericParameterTypes()[0], worklist);
+                } else if (paramCount == 2
+                        && (hasReflectAnnotation(method, JSON_ANY_SETTER)
+                                || hasReflectAnnotation(method, JQ_ANY_SETTER))) {
+                    collectReflectTypeQuietly(
+                            () -> method.getGenericParameterTypes()[1], worklist);
                 }
             }
             if (type.isRecord()) {
                 for (java.lang.reflect.RecordComponent component : type.getRecordComponents()) {
-                    collectReflectType(component.getGenericType(), worklist);
+                    collectReflectTypeQuietly(component::getGenericType, worklist);
                 }
             }
             if (type.isSealed()) {
-                for (Class<?> permitted : type.getPermittedSubclasses()) {
-                    collectReflectClass(permitted, worklist);
-                }
+                collectReflectClassesQuietly(type::getPermittedSubclasses, worklist);
             }
             collectReflectSubtypeAnnotations(type, worklist);
-        } catch (LinkageError | SecurityException e) {
+        } catch (LinkageError | SecurityException
+                | java.lang.TypeNotPresentException
+                | java.lang.reflect.MalformedParameterizedTypeException e) {
             // Keep the partial closure discovered before the failure.
         }
     }
 
+    private static void collectReflectTypeQuietly(
+            java.util.function.Supplier<java.lang.reflect.Type> supplier,
+            Queue<DotName> worklist) {
+        try {
+            collectReflectType(supplier.get(), worklist);
+        } catch (java.lang.TypeNotPresentException
+                | java.lang.reflect.MalformedParameterizedTypeException
+                | LinkageError | SecurityException e) {
+            // A missing optional dependency must not abort the walk.
+        }
+    }
+
+    private static void collectReflectTypesQuietly(
+            java.util.function.Supplier<java.lang.reflect.Type[]> supplier,
+            Queue<DotName> worklist) {
+        for (java.lang.reflect.Type paramType : supplierQuietly(supplier)) {
+            collectReflectTypeQuietly(() -> paramType, worklist);
+        }
+    }
+
+    private static void collectReflectClassesQuietly(
+            java.util.function.Supplier<Class<?>[]> supplier, Queue<DotName> worklist) {
+        try {
+            for (Class<?> permitted : supplier.get()) {
+                collectReflectClass(permitted, worklist);
+            }
+        } catch (java.lang.TypeNotPresentException
+                | java.lang.reflect.MalformedParameterizedTypeException
+                | LinkageError | SecurityException e) {
+            // A missing optional dependency must not abort the walk.
+        }
+    }
+
+    private static java.lang.reflect.Type[] supplierQuietly(
+            java.util.function.Supplier<java.lang.reflect.Type[]> supplier) {
+        try {
+            return supplier.get();
+        } catch (java.lang.TypeNotPresentException
+                | java.lang.reflect.MalformedParameterizedTypeException
+                | LinkageError | SecurityException e) {
+            return new java.lang.reflect.Type[0];
+        }
+    }
+
+    private static boolean hasReflectAnnotation(java.lang.reflect.Method method, DotName name) {
+        try {
+            for (java.lang.annotation.Annotation annotation : method.getDeclaredAnnotations()) {
+                if (annotation.annotationType().getName().equals(name.toString())) {
+                    return true;
+                }
+            }
+        } catch (RuntimeException | LinkageError e) {
+            // An annotation type from a missing optional dependency must
+            // not abort the walk for this member.
+            return false;
+        }
+        return false;
+    }
+
     /**
      * Read subtype declarations reflectively for an unindexed class:
-     * Jackson {@code @JsonSubTypes} and jjq {@code @JqType.mappings}.
-     * Annotation classes are compared by name so Jackson remains an
-     * optional dependency of the deployment module.
+     * Jackson {@code @JsonSubTypes}, jjq {@code @JqType.mappings}, and
+     * {@code @JqKeys} rules/default. Annotation classes are compared by
+     * name so Jackson remains an optional dependency of the deployment
+     * module.
      */
     private static void collectReflectSubtypeAnnotations(Class<?> type, Queue<DotName> worklist) {
         for (java.lang.annotation.Annotation annotation : type.getDeclaredAnnotations()) {
-            String annotationName = annotation.annotationType().getName();
             try {
+                String annotationName = annotation.annotationType().getName();
                 if (annotationName.equals(JSON_SUB_TYPES.toString())) {
                     java.lang.reflect.Method value =
                             annotation.annotationType().getMethod("value");
@@ -492,6 +646,20 @@ public final class RestModelDiscovery {
                         java.lang.reflect.Method subtype =
                                 entry.getClass().getMethod("type");
                         collectReflectClass((Class<?>) subtype.invoke(entry), worklist);
+                    }
+                } else if (annotationName.equals(JQ_KEYS.toString())) {
+                    java.lang.reflect.Method value =
+                            annotation.annotationType().getMethod("value");
+                    for (Object entry : (Object[]) value.invoke(annotation)) {
+                        java.lang.reflect.Method subtype =
+                                entry.getClass().getMethod("type");
+                        collectReflectClass((Class<?>) subtype.invoke(entry), worklist);
+                    }
+                    java.lang.reflect.Method defaultSubtype =
+                            annotation.annotationType().getMethod("defaultSubtype");
+                    Class<?> def = (Class<?>) defaultSubtype.invoke(annotation);
+                    if (def != java.lang.Void.class) {
+                        collectReflectClass(def, worklist);
                     }
                 }
             } catch (ReflectiveOperationException | RuntimeException e) {
@@ -635,11 +803,15 @@ public final class RestModelDiscovery {
             return true;
         }
         for (String media : ann.value().asStringArray()) {
-            String lower = media.toLowerCase(Locale.ROOT);
-            if (lower.contains("json") || lower.equals("*/*") || lower.equals("application/*")) {
+            if (isJsonMediaType(media)) {
                 return true;
             }
         }
         return false;
+    }
+
+    private static boolean isJsonMediaType(String media) {
+        String lower = media.toLowerCase(Locale.ROOT);
+        return lower.contains("json") || lower.equals("*/*") || lower.equals("application/*");
     }
 }
