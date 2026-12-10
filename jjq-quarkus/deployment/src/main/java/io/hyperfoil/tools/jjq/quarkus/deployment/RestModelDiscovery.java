@@ -3,6 +3,7 @@ package io.hyperfoil.tools.jjq.quarkus.deployment;
 import java.lang.reflect.Modifier;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
@@ -48,6 +49,9 @@ public final class RestModelDiscovery {
 
     private static final DotName JAX_CONSUMES = DotName.createSimple("jakarta.ws.rs.Consumes");
     private static final DotName JAX_PRODUCES = DotName.createSimple("jakarta.ws.rs.Produces");
+    private static final DotName REST_FORM =
+            DotName.createSimple("org.jboss.resteasy.reactive.RestForm");
+    private static final DotName BEAN_PARAM = DotName.createSimple("jakarta.ws.rs.BeanParam");
     private static final DotName REGISTER_REST_CLIENT =
             DotName.createSimple("org.eclipse.microprofile.rest.client.inject.RegisterRestClient");
     private static final DotName JAVA_LIST = DotName.createSimple(java.util.List.class.getName());
@@ -107,6 +111,10 @@ public final class RestModelDiscovery {
     private RestModelDiscovery() {}
 
     static Result discover(IndexView index) {
+        return discover(index, Thread.currentThread().getContextClassLoader());
+    }
+
+    static Result discover(IndexView index, ClassLoader loader) {
         Set<String> readBodies = new LinkedHashSet<>();
         Set<String> readLists = new LinkedHashSet<>();
         Set<String> readArrays = new LinkedHashSet<>();
@@ -118,8 +126,15 @@ public final class RestModelDiscovery {
                 if (ann.target().kind() != AnnotationTarget.Kind.METHOD) continue;
                 MethodInfo method = ann.target().asMethod();
                 ClassInfo owner = method.declaringClass();
-                boolean isClient = owner.isInterface()
-                        || owner.declaredAnnotation(REGISTER_REST_CLIENT) != null;
+                boolean isClient = isRestClient(index, owner);
+
+                // Multipart JSON parts are not the method's entity, so they
+                // are invisible to the JSON media-type branch below. Collect
+                // them independently: @RestForm parameters (and @RestForm
+                // fields inside @BeanParam beans) still use the mapper. On a
+                // client they are outbound, so only servers get read targets.
+                collectMultipartParts(index, method, !isClient, worklist,
+                        readBodies, readLists, readArrays);
 
                 if (acceptsBody && isJsonMedia(method, owner, JAX_CONSUMES)) {
                     List<Type> entities = new ArrayList<>();
@@ -149,8 +164,92 @@ public final class RestModelDiscovery {
             }
         }
 
-        Set<String> allModels = expandTransitiveClosure(index, worklist);
+        Set<String> allModels = expandTransitiveClosure(index, worklist, loader);
         return new Result(readBodies, readLists, readArrays, allModels);
+    }
+
+    /**
+     * A REST client is an interface annotated with {@code @RegisterRestClient}
+     * or an interface with no indexed implementation (programmatic clients
+     * built through {@code RestClientBuilder} do not need the annotation).
+     * A JAX-RS resource interface is implemented by a concrete resource
+     * class and must keep server-direction body discovery (issue #287).
+     */
+    static boolean isRestClient(IndexView index, ClassInfo owner) {
+        if (owner.declaredAnnotation(REGISTER_REST_CLIENT) != null) {
+            return true;
+        }
+        if (!owner.isInterface()) {
+            return false;
+        }
+        return index.getAllKnownImplementors(owner.name()).isEmpty();
+    }
+
+    private static void collectMultipartParts(IndexView index, MethodInfo method,
+            boolean serverSide, Queue<DotName> worklist, Set<String> readBodies,
+            Set<String> readLists, Set<String> readArrays) {
+        for (MethodParameterInfo param : method.parameters()) {
+            if (param.annotation(REST_FORM) != null) {
+                collectFormPart(index, param.type(), serverSide, worklist,
+                        readBodies, readLists, readArrays);
+            } else if (param.annotation(BEAN_PARAM) != null) {
+                collectBeanParamParts(index, param.type(), serverSide, worklist,
+                        readBodies, readLists, readArrays, new LinkedHashSet<>());
+            }
+        }
+    }
+
+    private static void collectBeanParamParts(IndexView index, Type beanType,
+            boolean serverSide, Queue<DotName> worklist, Set<String> readBodies,
+            Set<String> readLists, Set<String> readArrays, Set<DotName> seenBeans) {
+        if (beanType == null || beanType.kind() != Type.Kind.CLASS) {
+            return;
+        }
+        DotName beanName = beanType.asClassType().name();
+        if (!seenBeans.add(beanName)) {
+            return;
+        }
+        ClassInfo bean = index.getClassByName(beanName);
+        if (bean == null) {
+            collectReferencedClasses(beanType, worklist);
+            return;
+        }
+        for (FieldInfo field : bean.fields()) {
+            if (field.hasAnnotation(REST_FORM)) {
+                collectFormPart(index, field.type(), serverSide, worklist,
+                        readBodies, readLists, readArrays);
+            } else if (field.hasAnnotation(BEAN_PARAM)) {
+                collectBeanParamParts(index, field.type(), serverSide, worklist,
+                        readBodies, readLists, readArrays, seenBeans);
+            }
+        }
+        for (MethodInfo method : bean.methods()) {
+            if (method.isSynthetic() || method.isBridge()) {
+                continue;
+            }
+            if (method.hasAnnotation(REST_FORM) && method.parametersCount() == 0) {
+                collectFormPart(index, method.returnType(), serverSide, worklist,
+                        readBodies, readLists, readArrays);
+            }
+            for (MethodParameterInfo param : method.parameters()) {
+                if (param.annotation(REST_FORM) != null) {
+                    collectFormPart(index, param.type(), serverSide, worklist,
+                            readBodies, readLists, readArrays);
+                } else if (param.annotation(BEAN_PARAM) != null) {
+                    collectBeanParamParts(index, param.type(), serverSide, worklist,
+                            readBodies, readLists, readArrays, seenBeans);
+                }
+            }
+        }
+    }
+
+    private static void collectFormPart(IndexView index, Type type, boolean readTarget,
+            Queue<DotName> worklist, Set<String> readBodies, Set<String> readLists,
+            Set<String> readArrays) {
+        collectReferencedClasses(type, worklist);
+        if (readTarget) {
+            recordReadTarget(index, type, readBodies, readLists, readArrays);
+        }
     }
 
     /**
@@ -221,7 +320,32 @@ public final class RestModelDiscovery {
                 && !Modifier.isAbstract(info.flags());
     }
 
-    private static Set<String> expandTransitiveClosure(IndexView index, Queue<DotName> worklist) {
+    /**
+     * Expand the transitive reflection closure for the supplied roots
+     * (mapped types, polymorphic families, builder/converter classes).
+     * Unindexed roots and nested types are resolved through the deployment
+     * classloader so classes from external JARs do not stop traversal
+     * (issue #287).
+     */
+    static Set<String> expand(IndexView index, Collection<DotName> roots, ClassLoader loader) {
+        Queue<DotName> worklist = new ArrayDeque<>(roots);
+        return expandTransitiveClosure(index, worklist, loader);
+    }
+
+    /**
+     * Expand the closure for roots supplied as Jandex types, used by the
+     * Hibernate {@code @JdbcTypeCode(SqlTypes.JSON)} field scan.
+     */
+    static Set<String> expandTypes(IndexView index, Collection<Type> roots, ClassLoader loader) {
+        Queue<DotName> worklist = new ArrayDeque<>();
+        for (Type root : roots) {
+            collectReferencedClasses(root, worklist);
+        }
+        return expandTransitiveClosure(index, worklist, loader);
+    }
+
+    private static Set<String> expandTransitiveClosure(IndexView index, Queue<DotName> worklist,
+            ClassLoader loader) {
         Set<DotName> visited = new LinkedHashSet<>();
         Set<String> models = new LinkedHashSet<>();
         while (!worklist.isEmpty()) {
@@ -232,6 +356,7 @@ public final class RestModelDiscovery {
             models.add(name.toString());
             ClassInfo info = index.getClassByName(name);
             if (info == null) {
+                expandExternalClass(name, loader, worklist);
                 continue;
             }
             DotName superName = info.superName();
@@ -280,6 +405,140 @@ public final class RestModelDiscovery {
             collectSubtypeAnnotations(info, worklist);
         }
         return models;
+    }
+
+    /**
+     * Best-effort reflection walk for a class missing from the index (an
+     * external JAR without an index dependency): superclass, interfaces,
+     * fields, constructor/method signatures, record components, and sealed
+     * permits. The class is loaded without initialization; linkage errors
+     * leave whatever was discoverable before the failure.
+     */
+    private static void expandExternalClass(DotName name, ClassLoader loader, Queue<DotName> worklist) {
+        if (loader == null) {
+            return;
+        }
+        Class<?> type;
+        try {
+            type = Class.forName(name.toString(), false, loader);
+        } catch (ClassNotFoundException | LinkageError | SecurityException e) {
+            return;
+        }
+        try {
+            if (type.getSuperclass() != null) {
+                collectReflectClass(type.getSuperclass(), worklist);
+            }
+            for (Class<?> iface : type.getInterfaces()) {
+                collectReflectClass(iface, worklist);
+            }
+            for (java.lang.reflect.Field field : type.getDeclaredFields()) {
+                if (!Modifier.isStatic(field.getModifiers())) {
+                    collectReflectType(field.getGenericType(), worklist);
+                }
+            }
+            for (java.lang.reflect.Constructor<?> constructor : type.getDeclaredConstructors()) {
+                for (java.lang.reflect.Type paramType : constructor.getGenericParameterTypes()) {
+                    collectReflectType(paramType, worklist);
+                }
+            }
+            for (java.lang.reflect.Method method : type.getDeclaredMethods()) {
+                if (method.isSynthetic() || method.isBridge()
+                        || Modifier.isStatic(method.getModifiers())) {
+                    continue;
+                }
+                collectReflectType(method.getGenericReturnType(), worklist);
+                for (java.lang.reflect.Type paramType : method.getGenericParameterTypes()) {
+                    collectReflectType(paramType, worklist);
+                }
+            }
+            if (type.isRecord()) {
+                for (java.lang.reflect.RecordComponent component : type.getRecordComponents()) {
+                    collectReflectType(component.getGenericType(), worklist);
+                }
+            }
+            if (type.isSealed()) {
+                for (Class<?> permitted : type.getPermittedSubclasses()) {
+                    collectReflectClass(permitted, worklist);
+                }
+            }
+            collectReflectSubtypeAnnotations(type, worklist);
+        } catch (LinkageError | SecurityException e) {
+            // Keep the partial closure discovered before the failure.
+        }
+    }
+
+    /**
+     * Read subtype declarations reflectively for an unindexed class:
+     * Jackson {@code @JsonSubTypes} and jjq {@code @JqType.mappings}.
+     * Annotation classes are compared by name so Jackson remains an
+     * optional dependency of the deployment module.
+     */
+    private static void collectReflectSubtypeAnnotations(Class<?> type, Queue<DotName> worklist) {
+        for (java.lang.annotation.Annotation annotation : type.getDeclaredAnnotations()) {
+            String annotationName = annotation.annotationType().getName();
+            try {
+                if (annotationName.equals(JSON_SUB_TYPES.toString())) {
+                    java.lang.reflect.Method value =
+                            annotation.annotationType().getMethod("value");
+                    for (Object entry : (Object[]) value.invoke(annotation)) {
+                        java.lang.reflect.Method subtype =
+                                entry.getClass().getMethod("value");
+                        collectReflectClass((Class<?>) subtype.invoke(entry), worklist);
+                    }
+                } else if (annotationName.equals(JQ_TYPE.toString())) {
+                    java.lang.reflect.Method mappings =
+                            annotation.annotationType().getMethod("mappings");
+                    for (Object entry : (Object[]) mappings.invoke(annotation)) {
+                        java.lang.reflect.Method subtype =
+                                entry.getClass().getMethod("type");
+                        collectReflectClass((Class<?>) subtype.invoke(entry), worklist);
+                    }
+                }
+            } catch (ReflectiveOperationException | RuntimeException e) {
+                // An unsupported annotation shape must not fail the walk.
+            }
+        }
+    }
+
+    private static void collectReflectClass(Class<?> type, Queue<DotName> out) {
+        if (type == null) {
+            return;
+        }
+        if (type.isArray()) {
+            collectReflectClass(type.getComponentType(), out);
+            return;
+        }
+        if (type.isPrimitive() || type == void.class) {
+            return;
+        }
+        String name = type.getName();
+        if (!isExcludedName(name)) {
+            out.add(DotName.createSimple(name));
+        }
+    }
+
+    private static void collectReflectType(java.lang.reflect.Type type, Queue<DotName> out) {
+        if (type instanceof Class<?> clazz) {
+            collectReflectClass(clazz, out);
+        } else if (type instanceof java.lang.reflect.ParameterizedType parameterized) {
+            collectReflectType(parameterized.getRawType(), out);
+            for (java.lang.reflect.Type arg : parameterized.getActualTypeArguments()) {
+                collectReflectType(arg, out);
+            }
+        } else if (type instanceof java.lang.reflect.GenericArrayType array) {
+            collectReflectType(array.getGenericComponentType(), out);
+        } else if (type instanceof java.lang.reflect.WildcardType wildcard) {
+            for (java.lang.reflect.Type bound : wildcard.getUpperBounds()) {
+                collectReflectType(bound, out);
+            }
+            for (java.lang.reflect.Type bound : wildcard.getLowerBounds()) {
+                collectReflectType(bound, out);
+            }
+        } else if (type instanceof java.lang.reflect.TypeVariable<?> variable) {
+            for (java.lang.reflect.Type bound : variable.getBounds()) {
+                collectReflectType(bound, out);
+            }
+        }
     }
 
     private static void collectSubtypeAnnotations(ClassInfo info, Queue<DotName> worklist) {

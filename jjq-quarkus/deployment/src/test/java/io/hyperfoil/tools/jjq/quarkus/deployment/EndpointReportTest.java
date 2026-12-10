@@ -80,6 +80,13 @@ class EndpointReportTest {
         }
     }
 
+    @Path("/remote")
+    interface RemoteReportClient {
+        @GET
+        @Produces("application/json")
+        ReportHero get();
+    }
+
     private static EndpointReport.Entry find(List<EndpointReport.Entry> entries,
             String method, String path, EndpointReport.Direction direction) {
         return entries.stream()
@@ -88,6 +95,13 @@ class EndpointReportTest {
                 .findFirst()
                 .orElseThrow(() -> new AssertionError(
                         "missing entry " + method + " " + path + " " + direction + " in " + entries));
+    }
+
+    @Test
+    void clientInterfacesAreNotReportedAsServerEndpoints() throws Exception {
+        var entries = EndpointReport.endpointReportEntries(
+                Index.of(ReportResource.class, RemoteReportClient.class, ReportHero.class), false);
+        assertTrue(entries.stream().noneMatch(e -> e.path().equals("/remote")));
     }
 
     @Test

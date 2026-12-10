@@ -62,6 +62,33 @@ The default is auto-safe:
   adapters. Set `quarkus.jjq.rest-replacement=true` to opt in anyway.
 - An explicit `true` or `false` always wins.
 
+## Native-image reflection
+
+Quarkus augmentation registers model metadata for native images without
+manual `@RegisterForReflection`:
+
+- `@JqMapped` types and the transitive closure reached from their members
+  (fields, superclasses, creator and builder signatures).
+- REST-replacement models discovered from server and client endpoints,
+  including multipart `@RestForm` parts and nested `@BeanParam` beans.
+- `@JqBuilder` builders, `@JqConverter` converters, and Jackson
+  `@JsonDeserialize(builder = ...)` builders.
+- Polymorphic family bases and their sealed or annotated subtypes.
+- Hibernate `@JdbcTypeCode(SqlTypes.JSON / JSON_ARRAY)` field types.
+- Enums that fall back to reflection-based handling.
+
+Classes from external, unindexed JARs are resolved through the deployment
+classloader, so their superclasses, nested DTOs, record components, and
+annotated subtypes are still traversed.
+
+Two shapes cannot be inferred statically: DTOs passed to
+`Response.ok(dto)` (or any dynamically built `Response` entity) and bodies
+produced inside an `ExceptionMapper`. Register those with
+`@RegisterForReflection` when they cross a REST boundary in a native
+image. Client media types follow the MicroProfile REST Client spec:
+`@Consumes` describes the outbound request body and `@Produces` the
+inbound response.
+
 ## Direct readers (default on)
 
 With `quarkus.jjq.direct-readers` enabled (the default), augmentation
