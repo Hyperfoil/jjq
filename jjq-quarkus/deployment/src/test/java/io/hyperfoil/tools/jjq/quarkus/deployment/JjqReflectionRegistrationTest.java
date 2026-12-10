@@ -10,6 +10,7 @@ import org.hibernate.type.SqlTypes;
 import org.jboss.jandex.Index;
 import org.junit.jupiter.api.Test;
 
+import io.hyperfoil.tools.jjq.mapper.JqAdapter;
 import io.hyperfoil.tools.jjq.mapper.JqBuilder;
 import io.hyperfoil.tools.jjq.mapper.JqConverter;
 import io.hyperfoil.tools.jjq.mapper.JqMapped;
@@ -66,6 +67,24 @@ class JjqReflectionRegistrationTest {
         String value;
     }
 
+    public static class Adapted {
+        public static Adapted fromWire(String wire) {
+            return new Adapted();
+        }
+
+        public String toWire() {
+            return "wire";
+        }
+    }
+
+    record AdaptedHolder(@JqAdapter(from = "fromWire", to = "toWire") Adapted adapted) {
+    }
+
+    static class AdaptedFieldHolder {
+        @JqAdapter(from = "fromWire", to = "toWire")
+        Adapted adapted;
+    }
+
     @Entity
     static class JsonEntity {
         @Id
@@ -95,6 +114,14 @@ class JjqReflectionRegistrationTest {
 
         assertTrue(itemFor(items, Built.Builder.class).isMethods());
         assertTrue(itemFor(items, UpperConverter.class).isMethods());
+    }
+
+    @Test
+    void adapterTargetTypesAreRegistered() throws Exception {
+        List<ReflectiveClassBuildItem> items = register(List.of(),
+                AdaptedHolder.class, AdaptedFieldHolder.class, Adapted.class);
+
+        assertTrue(itemFor(items, Adapted.class).isMethods());
     }
 
     @Test

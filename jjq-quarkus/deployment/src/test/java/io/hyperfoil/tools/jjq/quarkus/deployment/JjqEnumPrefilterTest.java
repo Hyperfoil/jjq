@@ -1,8 +1,11 @@
 package io.hyperfoil.tools.jjq.quarkus.deployment;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Set;
 
 import org.jboss.jandex.DotName;
@@ -15,6 +18,11 @@ import com.fasterxml.jackson.annotation.JsonValue;
 
 import io.hyperfoil.tools.jjq.mapper.JqEnum;
 import io.hyperfoil.tools.jjq.mapper.JqName;
+import io.quarkus.arc.deployment.GeneratedBeanBuildItem;
+import io.quarkus.bootstrap.model.ApplicationModel;
+import io.quarkus.deployment.builditem.CombinedIndexBuildItem;
+import io.quarkus.deployment.builditem.nativeimage.ReflectiveClassBuildItem;
+import io.quarkus.deployment.pkg.builditem.CurateOutcomeBuildItem;
 
 /**
  * Pins for the Jandex pre-filter ahead of {@code Class.forName} in
@@ -89,5 +97,51 @@ class JjqEnumPrefilterTest {
                         Set.of(DotName.createSimple("com.fasterxml.jackson.annotation.JsonProperty"))),
                 "parameter-level @JsonProperty alone");
         assertTrue(carries(ParamAnnotated.class), "method @JsonCreator plus parameter @JsonProperty");
+    }
+
+    /**
+     * Without any bridge module, discovery must still reach the native
+     * {@code @JqEnum}/{@code @JqName} handlers: neither fixture has a
+     * creator, so no compiled binding can be expressed and each falls back
+     * to reflective registration instead of being skipped entirely.
+     */
+    @Test
+    void discoversNativeEnumsWithoutBridges() throws Exception {
+        var index = Index.of(Lenient.class, WireNamed.class, Plain.class);
+        List<JjqEnumBindingBuildItem> enumBindings = new ArrayList<>();
+        List<GeneratedBeanBuildItem> generatedBeans = new ArrayList<>();
+        List<ReflectiveClassBuildItem> reflective = new ArrayList<>();
+
+        new JjqProcessor().discoverEnumBindings(
+                new CombinedIndexBuildItem(index, index),
+                new CurateOutcomeBuildItem(noDependencies()),
+                enumBindings::add,
+                generatedBeans::add,
+                reflective::add);
+
+        assertTrue(enumBindings.isEmpty(), "no creator: no compiled binding");
+        assertTrue(generatedBeans.isEmpty());
+        assertEquals(2, reflective.size(), "both native enums fall back to reflection");
+        assertTrue(reflects(reflective, Lenient.class));
+        assertTrue(reflects(reflective, WireNamed.class));
+        assertFalse(reflects(reflective, Plain.class), "unannotated enums are never registered");
+    }
+
+    private static boolean reflects(List<ReflectiveClassBuildItem> items, Class<?> type) {
+        return items.stream().anyMatch(item -> item.getClassNames().contains(type.getName()));
+    }
+
+    /** Application model with no dependencies, so no bridge modules are selected. */
+    private static ApplicationModel noDependencies() {
+        return (ApplicationModel) java.lang.reflect.Proxy.newProxyInstance(
+                JjqEnumPrefilterTest.class.getClassLoader(),
+                new Class<?>[] { ApplicationModel.class },
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "getDependencies" -> List.of();
+                    case "toString" -> "no-dependencies";
+                    case "hashCode" -> System.identityHashCode(proxy);
+                    case "equals" -> proxy == args[0];
+                    default -> null;
+                });
     }
 }

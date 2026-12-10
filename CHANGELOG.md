@@ -5,11 +5,13 @@
 - `jjq-quarkus`: fix REST model discovery, native-image reflection, and the
   polymorphic codegen cap (issue #287). JAX-RS resource interfaces with a
   concrete implementation are now classified as server resources, so their
-  request bodies stay read targets instead of generating response readers,
-  and they no longer appear in the server endpoint report. Client media
+  request bodies stay read targets instead of generating response readers.
+  REST client interfaces are likewise excluded from the server endpoint
+  report. Client media
   directions follow the MicroProfile REST Client spec (`@Consumes` is the
   outbound body, `@Produces` the inbound response). Native-image reflection
-  now covers `@JqMapped` fields, `@JqBuilder`/`@JqConverter` and Jackson
+  now covers `@JqMapped` fields, `@JqBuilder`/`@JqConverter` classes,
+  `@JqAdapter` target types, and Jackson
   builder classes, multipart `@RestForm`/`@BeanParam` parts, polymorphic
   family bases and subtypes, Hibernate
   `@JdbcTypeCode(SqlTypes.JSON / JSON_ARRAY)` fields, reflective enum

@@ -71,8 +71,8 @@ manual `@RegisterForReflection`:
   (fields, superclasses, creator and builder signatures).
 - REST-replacement models discovered from server and client endpoints,
   including multipart `@RestForm` parts and nested `@BeanParam` beans.
-- `@JqBuilder` builders, `@JqConverter` converters, and Jackson
-  `@JsonDeserialize(builder = ...)` builders.
+- `@JqBuilder` builders, `@JqConverter` converters, `@JqAdapter` target
+  types, and Jackson `@JsonDeserialize(builder = ...)` builders.
 - Polymorphic family bases and their sealed or annotated subtypes.
 - Hibernate `@JdbcTypeCode(SqlTypes.JSON / JSON_ARRAY)` field types.
 - Enums that fall back to reflection-based handling.

@@ -217,6 +217,7 @@ public class JjqProcessor {
     private static final DotName JQ_ENUM = DotName.createSimple("io.hyperfoil.tools.jjq.mapper.JqEnum");
     private static final DotName JQ_BUILDER = DotName.createSimple("io.hyperfoil.tools.jjq.mapper.JqBuilder");
     private static final DotName JQ_CONVERTER = DotName.createSimple("io.hyperfoil.tools.jjq.mapper.JqConverter");
+    private static final DotName JQ_ADAPTER = DotName.createSimple("io.hyperfoil.tools.jjq.mapper.JqAdapter");
     private static final DotName JSON_DESERIALIZE =
             DotName.createSimple("com.fasterxml.jackson.databind.annotation.JsonDeserialize");
     private static final DotName TOOLS_JSON_DESERIALIZE =
@@ -2536,6 +2537,17 @@ public class JjqProcessor {
             }
         }
 
+        // @JqAdapter names its policy methods instead of a converter class:
+        // the methods live on the annotated element's declared type, which
+        // ClassMapping invokes reflectively when no generated mapping is
+        // present, so that target type needs the same registration.
+        for (AnnotationInstance annotation : index.getAnnotations(JQ_ADAPTER)) {
+            Type target = adapterTargetType(annotation.target());
+            if (target != null) {
+                collectRootType(target, roots);
+            }
+        }
+
         models.addAll(RestModelDiscovery.expand(index, roots, loader));
 
         for (String modelClass : models) {
@@ -2572,6 +2584,38 @@ public class JjqProcessor {
             }
             default -> null;
         };
+    }
+
+    /**
+     * Declared type carrying a {@code @JqAdapter} element: a field, a record
+     * component, or (for the accessor propagation) a zero-arg method's
+     * return type.
+     */
+    private static Type adapterTargetType(AnnotationTarget target) {
+        return switch (target.kind()) {
+            case FIELD -> target.asField().type();
+            case RECORD_COMPONENT -> target.asRecordComponent().type();
+            case METHOD -> {
+                MethodInfo method = target.asMethod();
+                yield method.parametersCount() == 0
+                        && method.returnType().kind() != Type.Kind.VOID ? method.returnType() : null;
+            }
+            default -> null;
+        };
+    }
+
+    private static void collectRootType(Type type, java.util.Set<DotName> roots) {
+        if (type == null) {
+            return;
+        }
+        switch (type.kind()) {
+            case CLASS -> roots.add(type.asClassType().name());
+            case PARAMETERIZED_TYPE -> roots.add(type.asParameterizedType().name());
+            case ARRAY -> collectRootType(type.asArrayType().componentType(), roots);
+            default -> {
+                // Primitive adapters are rejected at mapping build time.
+            }
+        }
     }
 
     private static DotName reflectedAnnotationClass(AnnotationInstance annotation,
