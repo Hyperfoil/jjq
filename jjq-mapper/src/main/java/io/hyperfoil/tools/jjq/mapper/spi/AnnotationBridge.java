@@ -326,6 +326,22 @@ public interface AnnotationBridge {
     }
 
     /**
+     * The envelope name for root wrapping/unwrapping on this class (issue
+     * #291): Jackson's {@code @JsonRootName}. Consulted only when the
+     * mapper is configured with {@code wrapRootValue}/{@code
+     * unwrapRootValue}; the simple class name is the fallback.
+     *
+     * <p>The default implementation returns {@code null} (no declared
+     * root name).</p>
+     *
+     * @param type the class to inspect
+     * @return the root name, or null
+     */
+    default String resolveRootName(Class<?> type) {
+        return null;
+    }
+
+    /**
      * The reference-name for a {@code @JsonBackReference}-annotated
      * element (issue #291): the back direction of a bidirectional
      * parent-child graph. When present during deserialization, the field

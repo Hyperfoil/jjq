@@ -91,6 +91,10 @@ public final class JqMapper {
     private record LastHit(Class<?> type, Mapping<?> mapping) {}
     private final List<AnnotationBridge> bridges;
     private final boolean failOnUnknownProperties;
+    /** WRAP_ROOT_VALUE: envelope every document writer output (issue #291). */
+    private final boolean wrapRootValue;
+    /** UNWRAP_ROOT_VALUE: require and strip the envelope on document readers. */
+    private final boolean unwrapRootValue;
     // Type-keyed global converters (issue #288): consulted before every
     // built-in kind and structural strategy on both binding directions.
     // Immutable after build; the has-converters flag below keeps the hot
@@ -130,23 +134,26 @@ public final class JqMapper {
             new ConcurrentHashMap<>();
 
     private JqMapper(List<AnnotationBridge> bridges) {
-        this(bridges, false, java.util.Map.of(), java.util.Map.of());
+        this(bridges, false, false, false, java.util.Map.of(), java.util.Map.of());
     }
 
     private JqMapper(List<AnnotationBridge> bridges, boolean failOnUnknownProperties) {
-        this(bridges, failOnUnknownProperties, java.util.Map.of(), java.util.Map.of());
+        this(bridges, failOnUnknownProperties, false, false, java.util.Map.of(), java.util.Map.of());
     }
 
     private JqMapper(List<AnnotationBridge> bridges, boolean failOnUnknownProperties,
             java.util.Map<Class<?>, ValueConverter<?>> registeredConverters) {
-        this(bridges, failOnUnknownProperties, registeredConverters, java.util.Map.of());
+        this(bridges, failOnUnknownProperties, false, false, registeredConverters, java.util.Map.of());
     }
 
     private JqMapper(List<AnnotationBridge> bridges, boolean failOnUnknownProperties,
+            boolean wrapRootValue, boolean unwrapRootValue,
             java.util.Map<Class<?>, ValueConverter<?>> registeredConverters,
             java.util.Map<Class<?>, Class<?>> mixins) {
         this.bridges = bridges;
         this.failOnUnknownProperties = failOnUnknownProperties;
+        this.wrapRootValue = wrapRootValue;
+        this.unwrapRootValue = unwrapRootValue;
         this.registeredConverters = registeredConverters;
         this.hasRegisteredConverters = !registeredConverters.isEmpty();
         this.mixins = mixins;
@@ -311,6 +318,8 @@ public final class JqMapper {
                 new java.util.LinkedHashMap<>();
         private final java.util.Map<Class<?>, Class<?>> mixins = new java.util.LinkedHashMap<>();
         private boolean failOnUnknownProperties;
+        private boolean wrapRootValue;
+        private boolean unwrapRootValue;
 
         private Builder() {}
 
@@ -534,6 +543,40 @@ public final class JqMapper {
         }
 
         /**
+         * Wrap every serialized document under its root name (Jackson
+         * {@code WRAP_ROOT_VALUE} parity): {@code {"<rootName>": <value>}}.
+         * The name comes from {@code @JqRootName} / bridge
+         * {@code @JsonRootName}, falling back to the runtime class's simple
+         * name. Applies to {@code toJson}/{@code toJsonBytes}; JSON
+         * {@code null} stays bare. The tree conversion
+         * ({@code toJqValue}) stays structural — it doubles as the nested
+         * value dispatch.
+         *
+         * @param wrap true to envelope serialized documents
+         * @return this builder for chaining
+         */
+        public Builder wrapRootValue(boolean wrap) {
+            this.wrapRootValue = wrap;
+            return this;
+        }
+
+        /**
+         * Require and strip a root envelope on every deserialized document
+         * (Jackson {@code UNWRAP_ROOT_VALUE} parity): the document must be
+         * {@code {"<rootName>": <value>}} with exactly one property, and
+         * the name must match (annotation or simple class name). Applies to
+         * {@code fromJson}/{@code fromJsonStrict}; the tree API
+         * ({@code fromJqValue}) stays structural.
+         *
+         * @param unwrap true to require and strip the root envelope
+         * @return this builder for chaining
+         */
+        public Builder unwrapRootValue(boolean unwrap) {
+            this.unwrapRootValue = unwrap;
+            return this;
+        }
+
+        /**
          * Build the mapper with all registered mappings and bridges.
          * Types not pre-registered will still fall back to {@code Class.forName()}
          * discovery and reflection-based mapping.
@@ -542,6 +585,7 @@ public final class JqMapper {
          */
         public JqMapper build() {
             JqMapper mapper = new JqMapper(List.copyOf(bridges), failOnUnknownProperties,
+                    wrapRootValue, unwrapRootValue,
                     java.util.Map.copyOf(registeredConverters), java.util.Map.copyOf(mixins));
             for (var m : mappings) {
                 mapper.cache.put(m.type(),
@@ -775,6 +819,10 @@ public final class JqMapper {
      */
     @SuppressWarnings({"unchecked", "rawtypes"})
     public <T> T fromJsonStrict(byte[] json, Type type) {
+        if (unwrapRootValue) {
+            if (json.length == 0) return null;
+            return fromUnwrapped(JqValues.parseStrict(json), type);
+        }
         if (type instanceof Class<?> raw && raw.isArray()) {
             Class<?> element = raw.getComponentType();
             if (json.length > 0 && !element.isPrimitive()) {
@@ -921,6 +969,7 @@ public final class JqMapper {
      */
     public <T> T fromJsonStrict(byte[] json, Class<T> type) {
         if (json.length == 0) return null;
+        if (unwrapRootValue) return fromUnwrapped(JqValues.parseStrict(json), type);
         // Explicit registration consults first and needs no mapping
         // resolution on a hit: registered readers may cover targets
         // getMapping cannot serve (classes without a no-arg constructor,
@@ -1037,6 +1086,10 @@ public final class JqMapper {
     public <T> T fromJsonStrict(byte[] json, int offset, int length, Class<T> type) {
         java.util.Objects.checkFromIndexSize(offset, length, json.length);
         if (length == 0) return null;
+        if (unwrapRootValue) {
+            return fromUnwrapped(JqValues.parseStrict(json, offset, length,
+                    ParseOptions.defaults()), type);
+        }
         // Wire scalars (issue #289): same bypass as the whole-array route,
         // but only AFTER the bounds and empty-slice contracts above.
         if (TypeConverter.WIRE_SCALAR_KINDS.contains(TypeConverter.resolveKind(type, type))) {
@@ -1093,6 +1146,10 @@ public final class JqMapper {
     public <T> T fromJsonStrict(byte[] json, int offset, int length, Type type) {
         java.util.Objects.checkFromIndexSize(offset, length, json.length);
         if (length == 0) return null;
+        if (unwrapRootValue) {
+            return fromUnwrapped(JqValues.parseStrict(json, offset, length,
+                    ParseOptions.defaults()), type);
+        }
         if (type instanceof Class<?> raw && raw.isArray()) {
             Class<?> element = raw.getComponentType();
             if (!element.isPrimitive()) {
@@ -1245,6 +1302,7 @@ public final class JqMapper {
      */
     public <T> T fromJson(byte[] json, Class<T> type) {
         if (json != null && json.length > 0) {
+            if (unwrapRootValue) return fromUnwrapped(JqValues.parse(json), type);
             // Wire scalars (issue #289): no mapping or reader resolution.
             // fromJqValue routes through TypeConverter.convert with the
             // kind-specific wire form (Base64 byte[], ISO Date, raw-value
@@ -1534,6 +1592,7 @@ public final class JqMapper {
     @SuppressWarnings({"unchecked", "rawtypes"})
     public <T> T fromJson(byte[] json, Type type) {
         if (json != null && json.length > 0) {
+            if (unwrapRootValue) return fromUnwrapped(JqValues.parse(json), type);
             if (type instanceof Class<?> cls) {
                 if (cls.isArray()) {
                     Class<?> element = cls.getComponentType();
@@ -1669,12 +1728,17 @@ public final class JqMapper {
     public String toJson(Object value) {
         if (value == null) return "null";
         IdentityScope scope = IdentityScope.enterOwned();
-        if (scope == null) return toJsonInner(value);
-        try {
-            return toJsonInner(value);
-        } finally {
-            scope.close();
+        String json;
+        if (scope == null) {
+            json = toJsonInner(value);
+        } else {
+            try {
+                json = toJsonInner(value);
+            } finally {
+                scope.close();
+            }
         }
+        return wrapRootValue ? wrapRoot(value.getClass(), json) : json;
     }
 
     /** Scope-owned body of {@link #toJson(Object)}. */
@@ -2310,13 +2374,81 @@ public final class JqMapper {
     public byte[] toJsonBytes(Object value) {
         if (value == null) return new byte[]{'n', 'u', 'l', 'l'};
         BytOutput out = JqValues.acquireByteBuffer();
+        byte[] body;
         try {
             appendJsonBytes(value, out);
+            body = JqValues.releaseByteBuffer(out);
         } catch (Throwable t) {
             JqValues.discardByteBuffer(out);
             throw t;
         }
-        return JqValues.releaseByteBuffer(out);
+        return wrapRootValue ? wrapRootBytes(value.getClass(), body) : body;
+    }
+
+    /**
+     * The envelope name for a class: native {@code @JqRootName} first,
+     * then bridges, then the simple class name (Jackson parity).
+     */
+    private String rootNameFor(Class<?> type) {
+        JqRootName nativeName = type.getAnnotation(JqRootName.class);
+        if (nativeName != null && !nativeName.value().isEmpty()) return nativeName.value();
+        for (AnnotationBridge bridge : bridges) {
+            String name = bridge.resolveRootName(type);
+            if (name != null && !name.isEmpty()) return name;
+        }
+        String simple = type.getSimpleName();
+        return simple.isEmpty() ? type.getName() : simple;
+    }
+
+    /** WRAP_ROOT_VALUE under the runtime type's root name (String writer). */
+    private String wrapRoot(Class<?> runtimeType, String json) {
+        StringBuilder sb = new StringBuilder(json.length() + 16);
+        sb.append('{');
+        JqValues.appendJsonString(sb, rootNameFor(runtimeType));
+        sb.append(':').append(json).append('}');
+        return sb.toString();
+    }
+
+    /** WRAP_ROOT_VALUE under the runtime type's root name (byte writer). */
+    private byte[] wrapRootBytes(Class<?> runtimeType, byte[] body) {
+        BytOutput out = JqValues.acquireByteBuffer();
+        try {
+            out.writeByte('{');
+            out.writeJsonString(rootNameFor(runtimeType));
+            out.writeByte(':');
+            out.writeBytes(body);
+            out.writeByte('}');
+            return JqValues.releaseByteBuffer(out);
+        } catch (Throwable t) {
+            JqValues.discardByteBuffer(out);
+            throw t;
+        }
+    }
+
+    /**
+     * UNWRAP_ROOT_VALUE: validate the single-property envelope against the
+     * target's root name and bind the inner value. JSON null stays null;
+     * anything but a single-property object fails (Jackson parity).
+     */
+    @SuppressWarnings("unchecked")
+    private <T> T fromUnwrapped(JqValue document, Type type) {
+        if (document == null || document instanceof JqNull) return null;
+        Class<?> raw = TypeConverter.rawClass(type);
+        if (!(document instanceof io.hyperfoil.tools.jjq.value.JqObject envelope)
+                || envelope.size() != 1) {
+            throw new JqMapperException("Root unwrapping expects a single-property JSON"
+                    + " object for " + raw.getSimpleName() + ", got "
+                    + (document instanceof io.hyperfoil.tools.jjq.value.JqObject obj
+                            ? obj.size() + " properties"
+                            : document.type().name().toLowerCase(java.util.Locale.ROOT)));
+        }
+        String actual = envelope.keyAt(0);
+        String expected = rootNameFor(raw);
+        if (!expected.equals(actual)) {
+            throw new JqMapperException("Root name '" + actual + "' does not match expected ('"
+                    + expected + "') for " + raw.getSimpleName());
+        }
+        return (T) fromJqValue(envelope.valueAt(0), type);
     }
 
     /**
