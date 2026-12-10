@@ -97,6 +97,10 @@ public final class JqMapper {
     // conversion paths at one field read when no converter is registered.
     private final java.util.Map<Class<?>, ValueConverter<?>> registeredConverters;
     private final boolean hasRegisteredConverters;
+    // Mix-in sources by target class (issue #288): metadata for classes
+    // whose source you cannot annotate. Immutable after build.
+    private final java.util.Map<Class<?>, Class<?>> mixins;
+    private final boolean hasMixIns;
     // Resolved @JsonValue/@JsonCreator handlers per enum class (empty = none present).
     private final ConcurrentHashMap<Class<?>, Optional<TypeConverter.EnumHandlers>> enumHandlers =
             new ConcurrentHashMap<>();
@@ -126,19 +130,27 @@ public final class JqMapper {
             new ConcurrentHashMap<>();
 
     private JqMapper(List<AnnotationBridge> bridges) {
-        this(bridges, false, java.util.Map.of());
+        this(bridges, false, java.util.Map.of(), java.util.Map.of());
     }
 
     private JqMapper(List<AnnotationBridge> bridges, boolean failOnUnknownProperties) {
-        this(bridges, failOnUnknownProperties, java.util.Map.of());
+        this(bridges, failOnUnknownProperties, java.util.Map.of(), java.util.Map.of());
     }
 
     private JqMapper(List<AnnotationBridge> bridges, boolean failOnUnknownProperties,
             java.util.Map<Class<?>, ValueConverter<?>> registeredConverters) {
+        this(bridges, failOnUnknownProperties, registeredConverters, java.util.Map.of());
+    }
+
+    private JqMapper(List<AnnotationBridge> bridges, boolean failOnUnknownProperties,
+            java.util.Map<Class<?>, ValueConverter<?>> registeredConverters,
+            java.util.Map<Class<?>, Class<?>> mixins) {
         this.bridges = bridges;
         this.failOnUnknownProperties = failOnUnknownProperties;
         this.registeredConverters = registeredConverters;
         this.hasRegisteredConverters = !registeredConverters.isEmpty();
+        this.mixins = mixins;
+        this.hasMixIns = !mixins.isEmpty();
     }
 
     /**
@@ -171,6 +183,22 @@ public final class JqMapper {
      */
     ValueConverter<?> registeredConverter(Class<?> type) {
         return registeredConverters.get(type);
+    }
+
+    /**
+     * The registered mix-in source for {@code type}, or null. Exact-class
+     * keying; the mix-in supplies metadata the target lacks (issue #288).
+     *
+     * @param type the target class
+     * @return the mix-in class, or null
+     */
+    Class<?> mixInFor(Class<?> type) {
+        return mixins.get(type);
+    }
+
+    /** Whether any {@code Builder.addMixIn} entries are active. */
+    boolean hasMixIns() {
+        return hasMixIns;
     }
 
     /**
@@ -281,6 +309,7 @@ public final class JqMapper {
         private final java.util.Map<Class<?>, KeyPolyConfig> keyFamilies = new java.util.LinkedHashMap<>();
         private final java.util.Map<Class<?>, ValueConverter<?>> registeredConverters =
                 new java.util.LinkedHashMap<>();
+        private final java.util.Map<Class<?>, Class<?>> mixins = new java.util.LinkedHashMap<>();
         private boolean failOnUnknownProperties;
 
         private Builder() {}
@@ -315,6 +344,55 @@ public final class JqMapper {
             registeredConverters.put(
                     java.util.Objects.requireNonNull(type, "type"),
                     java.util.Objects.requireNonNull(converter, "converter"));
+            return this;
+        }
+
+        /**
+         * Attach a mix-in to {@code target} (issue #288): metadata for a
+         * class whose source you cannot annotate — third-party types,
+         * shared value objects. Resolution is target-first: the target's
+         * own annotations always win; the mix-in supplies what the target
+         * lacks, like Jackson's primary/secondary introspection.
+         *
+         * <p>Supported metadata: per-member (fields and record components)
+         * — {@code @JqName}, {@code @JqIgnore}, {@code @JqField},
+         * {@code @JqAccess}, {@code @JqInclude}, {@code @JqConverter},
+         * {@code @JqRequired}, {@code @JqAlias} and the Jackson-bridge
+         * equivalents ({@code @JsonProperty}, {@code @JsonIgnore},
+         * {@code @JsonInclude}, {@code @JsonAlias}, {@code @JsonFormat},
+         * access and required) placed on the mix-in's same-named fields or
+         * conventional accessors; class-level — naming, inclusion and
+         * {@code @JsonIgnoreProperties}; polymorphism — bridge
+         * {@code @JsonTypeInfo}/{@code @JsonSubTypes} on the mix-in
+         * configures the target family (native sealed families read the
+         * real type's permits, so they cannot ride a mix-in; full
+         * subtype-serialization membership for mixed-in families is a
+         * follow-up — {@link #registerPoly} covers it today). Creator,
+         * identity, ordering and any-accessor metadata is not mixed in.</p>
+         *
+         * @param target      the class to attach the mix-in to
+         * @param mixinSource the class carrying the metadata
+         * @return this builder for chaining
+         */
+        public Builder addMixIn(Class<?> target, Class<?> mixinSource) {
+            mixins.put(
+                    java.util.Objects.requireNonNull(target, "target"),
+                    java.util.Objects.requireNonNull(mixinSource, "mixinSource"));
+            return this;
+        }
+
+        /**
+         * Register a reusable bundle of customizations (issue #288): the
+         * module applies its registrations to this builder — converters,
+         * mix-ins, poly families, enum bindings, direct readers. Modules
+         * apply in registration order; later registrations follow the
+         * builder's own precedence rules.
+         *
+         * @param module the module to apply
+         * @return this builder for chaining
+         */
+        public Builder registerModule(JqModule module) {
+            java.util.Objects.requireNonNull(module, "module").configure(this);
             return this;
         }
 
@@ -464,7 +542,7 @@ public final class JqMapper {
          */
         public JqMapper build() {
             JqMapper mapper = new JqMapper(List.copyOf(bridges), failOnUnknownProperties,
-                    java.util.Map.copyOf(registeredConverters));
+                    java.util.Map.copyOf(registeredConverters), java.util.Map.copyOf(mixins));
             for (var m : mappings) {
                 mapper.cache.put(m.type(),
                         new LastHit(m.type(), wrapId(wrapPoly(m, mapper.bridges), mapper.bridges)));
@@ -2323,12 +2401,22 @@ public final class JqMapper {
         if (registered != null) {
             return new ConverterMapping<>(type, registered);
         }
+        Class<?> mixin = mixInFor(type);
         // Polymorphic families dispatch before anything else: a @JqType (or
         // bridge-declared) base and a @JqKeys base never bind directly.
         // Both annotations on one type fail fast (resolved inside).
         KeyPolyConfig keys = KeyPolyMapping.resolveKeyConfig(type);
         if (keys != null) return new KeyPolyMapping<>(type, keys);
         PolyConfig poly = PolyMapping.resolvePolyConfig(type, bridges);
+        if (poly == null && mixin != null) {
+            // Mix-in-declared family (issue #288): bridge annotations on the
+            // mix-in (@JsonTypeInfo/@JsonSubTypes with concrete subtype
+            // rows) configure the target family. Native @JqType/@JqKeys
+            // families read the real type's sealed permits — they cannot
+            // ride a mix-in (registerPoly covers programmatic families and
+            // full subtype-serialization membership).
+            poly = PolyMapping.resolveBridgePolyConfig(mixin, bridges);
+        }
         if (poly != null) return new PolyMapping<>(type, poly);
         PolySerInfo serInfo = PolyMapping.resolvePolyMember(type, bridges);
         IdInfo idInfo = IdInfo.resolve(type, bridges);
@@ -2355,8 +2443,8 @@ public final class JqMapper {
             return mapping;
         }
         // Fall back to reflection-based mapping
-        if (type.isRecord()) return ClassMapping.forRecord(type, bridges, serInfo);
-        return ClassMapping.forClass(type, bridges, serInfo);
+        if (type.isRecord()) return ClassMapping.forRecord(type, mixin, bridges, serInfo);
+        return ClassMapping.forClass(type, mixin, bridges, serInfo);
     }
 
     /**

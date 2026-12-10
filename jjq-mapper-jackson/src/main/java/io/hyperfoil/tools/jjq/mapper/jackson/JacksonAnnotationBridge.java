@@ -324,6 +324,20 @@ public class JacksonAnnotationBridge implements AnnotationBridge {
      * annotations from any of field/getter/setter — field wins.
      */
     private static java.util.List<AnnotatedElement> selfThenAccessors(AnnotatedElement element) {
+        // Mix-ins (issue #288): flatten the property element list — the
+        // target's stack first, then each mix-in member's own stack — so
+        // mixed-in annotations resolve with the same field-then-accessor
+        // scan as target-side placements, target's own metadata winning by
+        // order.
+        if (element instanceof io.hyperfoil.tools.jjq.mapper.MixedProperty mix) {
+            var flattened = new java.util.ArrayList<AnnotatedElement>(8);
+            for (AnnotatedElement raw : mix.propertyElements()) {
+                for (AnnotatedElement stacked : selfThenAccessors(raw)) {
+                    if (!flattened.contains(stacked)) flattened.add(stacked);
+                }
+            }
+            return flattened;
+        }
         var all = new java.util.ArrayList<AnnotatedElement>(4);
         all.add(resolveToField(element));
         Class<?> declaring = getDeclaringClass(element);

@@ -90,8 +90,23 @@ public final class PolyMapping<T> implements Mapping<T> {
     public static PolyConfig resolvePolyConfig(Class<?> base, List<AnnotationBridge> bridges) {
         PolyConfig nativeConfig = nativePolyConfig(base);
         if (nativeConfig != null) return nativeConfig;
+        return resolveBridgePolyConfig(base, bridges);
+    }
+
+    /**
+     * Family configuration from bridge annotations only, used for
+     * mix-in-declared families (issue #288): the mix-in class carries the
+     * annotation pair while the target (or its hierarchy) supplies the
+     * subtype classes. Native sealed families are out — they validate
+     * against the real type's permits.
+     *
+     * @param declared the class carrying the annotations (the mix-in)
+     * @param bridges  the mapper bridges
+     * @return the configuration, or null when the class declares no bridge family
+     */
+    public static PolyConfig resolveBridgePolyConfig(Class<?> declared, List<AnnotationBridge> bridges) {
         for (AnnotationBridge bridge : bridges) {
-            PolyConfig config = bridge.resolvePolymorphism(base);
+            PolyConfig config = bridge.resolvePolymorphism(declared);
             if (config != null) return config;
         }
         return null;

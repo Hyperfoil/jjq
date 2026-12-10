@@ -254,7 +254,7 @@ final class ClassMapping<T> implements Mapping<T> {
      * @throws JqMapperException if the class is not a record or introspection fails
      */
     @SuppressWarnings("unchecked")
-    static <T> ClassMapping<T> forRecord(Class<T> type, List<AnnotationBridge> bridges, PolySerInfo polySer) {        if (!type.isRecord()) {
+    static <T> ClassMapping<T> forRecord(Class<T> type, Class<?> mixin, List<AnnotationBridge> bridges, PolySerInfo polySer) {        if (!type.isRecord()) {
             throw new JqMapperException("Only record types are supported: " + type.getName());
         }
 
@@ -273,17 +273,30 @@ final class ClassMapping<T> implements Mapping<T> {
             throw new JqMapperException("Cannot create private lookup for " + type.getName(), e);
         }
 
-        // Resolve class-level annotations: jjq-native first, then bridges
+        // Resolve class-level annotations: jjq-native first, then bridges,
+        // falling back to the mix-in class (issue #288) — the target's own
+        // metadata wins, the mix-in supplements what the target lacks.
         JqInclude.Include classInclusion = resolveClassInclusion(type);
+        if (classInclusion == JqInclude.Include.ALWAYS && mixin != null) {
+            classInclusion = resolveClassInclusion(mixin);
+        }
         JqNaming.Strategy namingStrategy = resolveNamingStrategy(type);
-        // Bridges can override class-level settings
+        if (namingStrategy == JqNaming.Strategy.IDENTITY && mixin != null) {
+            namingStrategy = resolveNamingStrategy(mixin);
+        }
         for (AnnotationBridge bridge : bridges) {
             if (classInclusion == JqInclude.Include.ALWAYS) {
                 JqInclude.Include bridgeInclusion = bridge.resolveInclusion(type);
+                if (bridgeInclusion == null && mixin != null) {
+                    bridgeInclusion = bridge.resolveInclusion(mixin);
+                }
                 if (bridgeInclusion != null) classInclusion = bridgeInclusion;
             }
             if (namingStrategy == JqNaming.Strategy.IDENTITY) {
                 JqNaming.Strategy bridgeNaming = bridge.resolveNaming(type);
+                if (bridgeNaming == null && mixin != null) {
+                    bridgeNaming = bridge.resolveNaming(mixin);
+                }
                 if (bridgeNaming != null) namingStrategy = bridgeNaming;
             }
         }
@@ -292,8 +305,8 @@ final class ClassMapping<T> implements Mapping<T> {
         // suppressed entirely (issue #88.1, Jackson parity)
         Method[] anyMethods = resolveAnyMethods(type, bridges);
         Method anyGetter = anyMethods[1];
-        Set<String> classIgnored = resolveClassIgnoredProperties(type, bridges);
-        List<ClassLevelIgnore> classLevelIgnores = resolveClassLevelIgnores(type, bridges);
+        Set<String> classIgnored = mixedClassIgnored(type, mixin, bridges);
+        List<ClassLevelIgnore> classLevelIgnores = resolveClassLevelIgnores(type, mixin, bridges);
 
         // Required wire names in declaration order (absent keys fail binding).
         Set<String> required = new java.util.LinkedHashSet<>();
@@ -304,12 +317,17 @@ final class ClassMapping<T> implements Mapping<T> {
             Class<?> fieldType = rc.getType();
             Type genericType = rc.getGenericType();
             ctorParamTypes[i] = fieldType;
+            // Mix-in metadata (issue #288): annotation reads scan the target
+            // member first, then the same-named mix-in members; structural
+            // reflection (components, accessors) stays on the raw member.
+            java.lang.reflect.AnnotatedElement meta =
+                    MixedElement.of(rc, mixInMembersFor(mixin, name));
 
             // Check for @JqIgnore, then bridge isIgnored
-            boolean ignored = rc.isAnnotationPresent(JqIgnore.class);
+            boolean ignored = meta.isAnnotationPresent(JqIgnore.class);
             if (!ignored) {
                 for (AnnotationBridge bridge : bridges) {
-                    if (bridge.isIgnored(rc)) { ignored = true; break; }
+                    if (bridge.isIgnored(meta)) { ignored = true; break; }
                 }
             }
             // Class-level ignore sets resolved on the MAPPED type (issue
@@ -342,13 +360,13 @@ final class ClassMapping<T> implements Mapping<T> {
             // 4. Default: use naming-transformed name
             String directFieldName;
             JqProgram program;
-            JqField jqFieldAnnotation = rc.getAnnotation(JqField.class);
-            JqName jqNameAnnotation = rc.getAnnotation(JqName.class);
+            JqField jqFieldAnnotation = meta.getAnnotation(JqField.class);
+            JqName jqNameAnnotation = meta.getAnnotation(JqName.class);
             if (!ignored && jqFieldAnnotation != null && hasWireName(jqNameAnnotation)) {
                 throw new JqMapperException("@JqName and @JqField conflict on '" + name
                         + "' of " + type.getName() + ": rename the key or query it, not both");
             }
-            String[] aliases = !ignored ? resolveAliases(rc, bridges) : null;
+            String[] aliases = !ignored ? resolveAliases(meta, bridges) : null;
             if (aliases != null && jqFieldAnnotation != null) {
                 throw new JqMapperException("@JqAlias and @JqField conflict on '" + name
                         + "' of " + type.getName() + ": programs do not read keys");
@@ -364,7 +382,7 @@ final class ClassMapping<T> implements Mapping<T> {
                 program = null;
             } else if (!ignored) {
                 // Check bridges for field name override
-                String bridgeName = resolveBridgeFieldName(rc, bridges);
+                String bridgeName = resolveBridgeFieldName(meta, bridges);
                 if (bridgeName != null) {
                     jsonName = bridgeName;
                 }
@@ -380,11 +398,11 @@ final class ClassMapping<T> implements Mapping<T> {
             if (directFieldName != null) directFieldName = jsonName;
 
             // Resolve field-level @JqInclude, then bridge inclusion
-            JqInclude fieldInclude = rc.getAnnotation(JqInclude.class);
+            JqInclude fieldInclude = meta.getAnnotation(JqInclude.class);
             JqInclude.Include inclusion = fieldInclude != null ? fieldInclude.value() : classInclusion;
             if (fieldInclude == null) {
                 for (AnnotationBridge bridge : bridges) {
-                    JqInclude.Include bridgeInclusion = bridge.resolveInclusion(rc);
+                    JqInclude.Include bridgeInclusion = bridge.resolveInclusion(meta);
                     if (bridgeInclusion != null) { inclusion = bridgeInclusion; break; }
                 }
             }
@@ -400,31 +418,31 @@ final class ClassMapping<T> implements Mapping<T> {
             // Required markers collect here; program combinations are
             // validated after creator resolution (a property creator makes
             // component combos moot, delegating makes required moot).
-            if (!ignored && TypeConverter.isRequired(rc, bridges)) {
+            if (!ignored && TypeConverter.isRequired(meta, bridges)) {
                 required.add(jsonName);
             }
 
             // Resolve @JqAdapter (backs the same custom-converter slot) or @JqConverter
-            ValueConverter<?> converter = resolveAdapter(rc, fieldType, type, name);
-            if (converter == null) converter = resolveConverter(rc.getAnnotation(JqConverter.class));
+            ValueConverter<?> converter = resolveAdapter(meta, fieldType, type, name);
+            if (converter == null) converter = resolveConverter(meta.getAnnotation(JqConverter.class));
 
             // Directional exclusion: native @JqAccess first, then bridges
             // (e.g. Jackson WRITE_ONLY/READ_ONLY). Native wins (issue #113).
-            JqAccess jqAccess = rc.getAnnotation(JqAccess.class);
+            JqAccess jqAccess = meta.getAnnotation(JqAccess.class);
             boolean skipSer = classSkipSer
                     || (jqAccess != null && jqAccess.value() == JqAccess.Access.WRITE_ONLY);
             boolean skipDeser = classSkipDeser
                     || (jqAccess != null && jqAccess.value() == JqAccess.Access.READ_ONLY);
             for (AnnotationBridge bridge : bridges) {
-                if (!skipSer && bridge.skipOnSerialize(rc)) skipSer = true;
-                if (!skipDeser && bridge.skipOnDeserialize(rc)) skipDeser = true;
+                if (!skipSer && bridge.skipOnSerialize(meta)) skipSer = true;
+                if (!skipDeser && bridge.skipOnDeserialize(meta)) skipDeser = true;
             }
 
             fields[i] = new FieldMapping(name, jsonName, directFieldName, program, fieldType, genericType,
                     getter, null, i, ignored, inclusion, converter, skipSer, skipDeser, aliases,
-                    ignored ? null : resolveFormatter(fieldType, rc,
+                    ignored ? null : resolveFormatter(fieldType, meta,
                             "'" + name + "' of " + type.getName(), bridges),
-                    ignored ? false : resolveShape(fieldType, rc,
+                    ignored ? false : resolveShape(fieldType, meta,
                             "'" + name + "' of " + type.getName(), bridges));
         }
 
@@ -548,7 +566,7 @@ final class ClassMapping<T> implements Mapping<T> {
      * @throws JqMapperException if the class has no no-arg constructor or introspection fails
      */
     @SuppressWarnings("unchecked")
-    static <T> ClassMapping<T> forClass(Class<T> type, List<AnnotationBridge> bridges, PolySerInfo polySer) {
+    static <T> ClassMapping<T> forClass(Class<T> type, Class<?> mixin, List<AnnotationBridge> bridges, PolySerInfo polySer) {
         Map<Class<?>, MethodHandles.Lookup> lookups = new HashMap<>();
         java.util.function.Function<Class<?>, MethodHandles.Lookup> lookupFor = c ->
                 lookups.computeIfAbsent(c, k -> {
@@ -575,16 +593,30 @@ final class ClassMapping<T> implements Mapping<T> {
             throw new JqMapperException("Cannot access no-arg constructor of " + type.getName(), e);
         }
 
-        // Resolve class-level annotations: jjq-native first, then bridges
+        // Resolve class-level annotations: jjq-native first, then bridges,
+        // falling back to the mix-in class (issue #288) — the target's own
+        // metadata wins, the mix-in supplements what the target lacks.
         JqInclude.Include classInclusion = resolveClassInclusion(type);
+        if (classInclusion == JqInclude.Include.ALWAYS && mixin != null) {
+            classInclusion = resolveClassInclusion(mixin);
+        }
         JqNaming.Strategy namingStrategy = resolveNamingStrategy(type);
+        if (namingStrategy == JqNaming.Strategy.IDENTITY && mixin != null) {
+            namingStrategy = resolveNamingStrategy(mixin);
+        }
         for (AnnotationBridge bridge : bridges) {
             if (classInclusion == JqInclude.Include.ALWAYS) {
                 JqInclude.Include bridgeInclusion = bridge.resolveInclusion(type);
+                if (bridgeInclusion == null && mixin != null) {
+                    bridgeInclusion = bridge.resolveInclusion(mixin);
+                }
                 if (bridgeInclusion != null) classInclusion = bridgeInclusion;
             }
             if (namingStrategy == JqNaming.Strategy.IDENTITY) {
                 JqNaming.Strategy bridgeNaming = bridge.resolveNaming(type);
+                if (bridgeNaming == null && mixin != null) {
+                    bridgeNaming = bridge.resolveNaming(mixin);
+                }
                 if (bridgeNaming != null) namingStrategy = bridgeNaming;
             }
         }
@@ -593,8 +625,8 @@ final class ClassMapping<T> implements Mapping<T> {
         // suppressed entirely (issue #88.1, Jackson parity)
         Method[] anyMethods = resolveAnyMethods(type, bridges);
         Method anyGetter = anyMethods[1];
-        Set<String> classIgnored = resolveClassIgnoredProperties(type, bridges);
-        List<ClassLevelIgnore> classLevelIgnores = resolveClassLevelIgnores(type, bridges);
+        Set<String> classIgnored = mixedClassIgnored(type, mixin, bridges);
+        List<ClassLevelIgnore> classLevelIgnores = resolveClassLevelIgnores(type, mixin, bridges);
 
         // Getter visibility per class: native @JqVisibility NONE suppresses
         // unconditionally; bridges still apply under native ANY (issue #114)
@@ -624,15 +656,20 @@ final class ClassMapping<T> implements Mapping<T> {
             String name = field.getName();
             Class<?> fieldType = field.getType();
             Type genericType = field.getGenericType();
+            // Mix-in metadata (issue #288): annotation reads scan the target
+            // member first, then the same-named mix-in members; structural
+            // reflection (handles, modifiers) stays on the raw member.
+            java.lang.reflect.AnnotatedElement meta =
+                    MixedElement.of(field, mixInMembersFor(mixin, name));
 
             // Apply naming strategy
             String jsonName = namingStrategy.transform(name);
 
             // Check annotations: jjq-native first, then bridges
-            boolean ignored = field.isAnnotationPresent(JqIgnore.class);
+            boolean ignored = meta.isAnnotationPresent(JqIgnore.class);
             if (!ignored) {
                 for (AnnotationBridge bridge : bridges) {
-                    if (bridge.isIgnored(field)) { ignored = true; break; }
+                    if (bridge.isIgnored(meta)) { ignored = true; break; }
                 }
             }
             // Class-level ignore sets resolved on the MAPPED type (issue
@@ -661,13 +698,13 @@ final class ClassMapping<T> implements Mapping<T> {
             }
             String directFieldName;
             JqProgram program;
-            JqField jqFieldAnnotation = field.getAnnotation(JqField.class);
-            JqName jqNameAnnotation = field.getAnnotation(JqName.class);
+            JqField jqFieldAnnotation = meta.getAnnotation(JqField.class);
+            JqName jqNameAnnotation = meta.getAnnotation(JqName.class);
             if (!ignored && jqFieldAnnotation != null && hasWireName(jqNameAnnotation)) {
                 throw new JqMapperException("@JqName and @JqField conflict on '" + name
                         + "' of " + type.getName() + ": rename the key or query it, not both");
             }
-            String[] aliases = !ignored ? resolveAliases(field, bridges) : null;
+            String[] aliases = !ignored ? resolveAliases(meta, bridges) : null;
             if (aliases != null && jqFieldAnnotation != null) {
                 throw new JqMapperException("@JqAlias and @JqField conflict on '" + name
                         + "' of " + type.getName() + ": programs do not read keys");
@@ -683,7 +720,7 @@ final class ClassMapping<T> implements Mapping<T> {
                 program = null;
             } else if (!ignored) {
                 // Check bridges for field name override
-                String bridgeName = resolveBridgeFieldName(field, bridges);
+                String bridgeName = resolveBridgeFieldName(meta, bridges);
                 if (bridgeName != null) {
                     jsonName = bridgeName;
                 }
@@ -753,40 +790,40 @@ final class ClassMapping<T> implements Mapping<T> {
             }
 
             // Resolve field-level @JqInclude, then bridge inclusion
-            JqInclude fieldInclude = field.getAnnotation(JqInclude.class);
+            JqInclude fieldInclude = meta.getAnnotation(JqInclude.class);
             JqInclude.Include inclusion = fieldInclude != null ? fieldInclude.value() : classInclusion;
             if (fieldInclude == null) {
                 for (AnnotationBridge bridge : bridges) {
-                    JqInclude.Include bridgeInclusion = bridge.resolveInclusion(field);
+                    JqInclude.Include bridgeInclusion = bridge.resolveInclusion(meta);
                     if (bridgeInclusion != null) { inclusion = bridgeInclusion; break; }
                 }
             }
 
             // Resolve @JqAdapter (backs the same custom-converter slot) or @JqConverter
-            ValueConverter<?> converter = resolveAdapter(field, fieldType, type, name);
-            if (converter == null) converter = resolveConverter(field.getAnnotation(JqConverter.class));
+            ValueConverter<?> converter = resolveAdapter(meta, fieldType, type, name);
+            if (converter == null) converter = resolveConverter(meta.getAnnotation(JqConverter.class));
 
             // Directional exclusion: native @JqAccess first, then bridges.
             // Native wins (issue #113).
-            JqAccess fieldAccess = field.getAnnotation(JqAccess.class);
+            JqAccess fieldAccess = meta.getAnnotation(JqAccess.class);
             boolean skipSer = classSkipSer
                     || (fieldAccess != null && fieldAccess.value() == JqAccess.Access.WRITE_ONLY);
             boolean skipDeser = classSkipDeser
                     || (fieldAccess != null && fieldAccess.value() == JqAccess.Access.READ_ONLY);
             for (AnnotationBridge bridge : bridges) {
-                if (!skipSer && bridge.skipOnSerialize(field)) skipSer = true;
-                if (!skipDeser && bridge.skipOnDeserialize(field)) skipDeser = true;
+                if (!skipSer && bridge.skipOnSerialize(meta)) skipSer = true;
+                if (!skipDeser && bridge.skipOnDeserialize(meta)) skipDeser = true;
             }
 
             fieldMappings.add(new FieldMapping(name, jsonName, directFieldName, program,
                     fieldType, genericType, getter, setter, -1, ignored, inclusion, converter, skipSer, skipDeser, aliases,
-                    ignored ? null : resolveFormatter(fieldType, field,
+                    ignored ? null : resolveFormatter(fieldType, meta,
                             "'" + name + "' of " + type.getName(), bridges),
-                    ignored ? false : resolveShape(fieldType, field,
+                    ignored ? false : resolveShape(fieldType, meta,
                             "'" + name + "' of " + type.getName(), bridges)));
             // Required markers collect here; program combinations are
             // validated after creator resolution below (mirrors forRecord).
-            if (!ignored && TypeConverter.isRequired(field, bridges)) {
+            if (!ignored && TypeConverter.isRequired(meta, bridges)) {
                 required.add(jsonName);
             }
         }
@@ -1188,17 +1225,78 @@ final class ClassMapping<T> implements Mapping<T> {
      */
     private record ClassLevelIgnore(Set<String> deser, Set<String> ser) {}
 
-    private static List<ClassLevelIgnore> resolveClassLevelIgnores(Class<?> type,
+    private static List<ClassLevelIgnore> resolveClassLevelIgnores(Class<?> type, Class<?> mixin,
             List<AnnotationBridge> bridges) {
         List<ClassLevelIgnore> perBridge = new ArrayList<>(bridges.size());
         for (AnnotationBridge bridge : bridges) {
             Set<String> deser = bridge.resolveIgnoredProperties(type);
             Set<String> ser = bridge.resolveIgnoredOnSerialize(type);
+            if (mixin != null) {
+                // Mix-in (issue #288): same-bridge vote with the mixed-in
+                // annotations unioned in — the whole hierarchy annotates one
+                // vote, preserving the both-direction intersection.
+                deser = unionIgnores(deser, bridge.resolveIgnoredProperties(mixin));
+                ser = unionIgnores(ser, bridge.resolveIgnoredOnSerialize(mixin));
+            }
             if ((deser == null || deser.isEmpty()) && (ser == null || ser.isEmpty())) continue;
             perBridge.add(new ClassLevelIgnore(
                     deser == null ? Set.of() : deser, ser == null ? Set.of() : ser));
         }
         return perBridge;
+    }
+
+    /** Null-tolerant set union for mixed-in ignore sets. */
+    private static Set<String> unionIgnores(Set<String> primary, Set<String> secondary) {
+        if (secondary == null || secondary.isEmpty()) return primary;
+        if (primary == null || primary.isEmpty()) return secondary;
+        var out = new java.util.LinkedHashSet<>(primary);
+        out.addAll(secondary);
+        return java.util.Collections.unmodifiableSet(out);
+    }
+
+    /** Class-ignored union across target and mix-in (issue #288). */
+    private static Set<String> mixedClassIgnored(Class<?> type, Class<?> mixin,
+            List<AnnotationBridge> bridges) {
+        Set<String> target = resolveClassIgnoredProperties(type, bridges);
+        if (mixin == null) return target;
+        Set<String> mixedIn = resolveClassIgnoredProperties(mixin, bridges);
+        if (mixedIn.isEmpty() || target.containsAll(mixedIn)) return target;
+        var out = new java.util.LinkedHashSet<>(target);
+        out.addAll(mixedIn);
+        return java.util.Collections.unmodifiableSet(out);
+    }
+
+    /**
+     * Same-named mix-in members (issue #288): the mix-in's field and
+     * conventional accessors, subclass-first, that may carry metadata for
+     * the target property. Null when no mix-in is registered.
+     */
+    static List<java.lang.reflect.AnnotatedElement> mixInMembersFor(Class<?> mixin, String name) {
+        if (mixin == null) return null;
+        String cap = Character.toUpperCase(name.charAt(0)) + name.substring(1);
+        List<java.lang.reflect.AnnotatedElement> out = new ArrayList<>();
+        var seen = new java.util.HashSet<java.lang.reflect.AnnotatedElement>();
+        for (Class<?> level = mixin; level != null && level != Object.class; level = level.getSuperclass()) {
+            try {
+                Field f = level.getDeclaredField(name);
+                if (seen.add(f)) out.add(f);
+            } catch (NoSuchFieldException e) {
+                // no field at this level
+            }
+        }
+        String getter = "get" + cap;
+        String isGetter = "is" + cap;
+        String setter = "set" + cap;
+        for (Class<?> level = mixin; level != null && level != Object.class; level = level.getSuperclass()) {
+            for (Method m : level.getDeclaredMethods()) {
+                if (java.lang.reflect.Modifier.isStatic(m.getModifiers())) continue;
+                String mn = m.getName();
+                boolean shape = (m.getParameterCount() == 0 && (mn.equals(getter) || mn.equals(isGetter)))
+                        || (m.getParameterCount() == 1 && mn.equals(setter));
+                if (shape && seen.add(m)) out.add(m);
+            }
+        }
+        return out;
     }
 
     private static Set<String> resolveClassIgnoredProperties(Class<?> type, List<AnnotationBridge> bridges) {
