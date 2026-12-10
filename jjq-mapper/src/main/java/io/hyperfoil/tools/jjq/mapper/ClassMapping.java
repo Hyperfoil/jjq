@@ -74,6 +74,14 @@ final class ClassMapping<T> implements Mapping<T> {
     // Object identity (null for standalone binding): dedup plus reference
     // resolution on deser, id emission on ser. One predictable branch.
     private final IdInfo idInfo;
+    /**
+     * @JsonValue accessor for non-enum POJOs/records (issue #290): when
+     * present, the ENTIRE type serializes as the one value instead of the
+     * structural object. Mirrors Jackson's {@code @JsonValue} — ser-only;
+     * deserialization keeps the structural path (Jackson needs @JsonCreator
+     * for reverse unwrapping).
+     */
+    private final MethodHandle valueAccessor;
     // The bound id field for pre-registration (null when the id property
     // is not a bound field — tree-based fallback then applies).
     private final FieldMapping idField;
@@ -126,7 +134,8 @@ final class ClassMapping<T> implements Mapping<T> {
                          AnyHandlers anyHandlers, PolySerInfo polySer,
                          CreatorSpec creator, FieldMapping[] deserFields, BuilderSpec builder,
                          Set<String> required, IdInfo idInfo, Set<String> classIgnored,
-                         List<AnnotationBridge> bridges, boolean mixinIgnoresUnknown) {
+                         List<AnnotationBridge> bridges, boolean mixinIgnoresUnknown,
+                         MethodHandle valueAccessor) {
         this.ignoresUnknown = mixinIgnoresUnknown
                 || (bridges != null && bridges.stream().anyMatch(b -> b.ignoresUnknownProperties(type)));
         this.type = type;
@@ -143,6 +152,7 @@ final class ClassMapping<T> implements Mapping<T> {
         this.required = required;
         this.idField = idFieldFor(idInfo, fields);
         this.idInfo = idInfo;
+        this.valueAccessor = valueAccessor;
         this.directSerializeEligible = computeDirectSerializeEligible();
         if (directSerializeEligible) {
             java.util.List<FieldMapping> ser = new ArrayList<>(fields.length);
@@ -560,7 +570,8 @@ final class ClassMapping<T> implements Mapping<T> {
                 canUseFastPath ? nameMap : null, canUseFastPath,
                 resolveAnyHandlers(type, fields, anyMethods[0], anyMethods[1], classIgnored, lookup), polySer,
                 creator, deser, null, required, IdInfo.resolve(type, bridges), classIgnored, bridges,
-                mixin != null && bridges.stream().anyMatch(b -> b.ignoresUnknownProperties(mixin)));
+                mixin != null && bridges.stream().anyMatch(b -> b.ignoresUnknownProperties(mixin)),
+                resolveValueAccessor(type, bridges, lookup));
     }
 
     /**
@@ -946,7 +957,8 @@ final class ClassMapping<T> implements Mapping<T> {
                 canUseFastPath ? nameMap : null, canUseFastPath,
                 resolveAnyHandlers(type, fields, anyMethods[0], anyMethods[1], classIgnored, lookup), polySer,
                 creator, deser, builder, required, IdInfo.resolve(type, bridges), classIgnored, bridges,
-                mixin != null && bridges.stream().anyMatch(b -> b.ignoresUnknownProperties(mixin)));
+                mixin != null && bridges.stream().anyMatch(b -> b.ignoresUnknownProperties(mixin)),
+                resolveValueAccessor(type, bridges, lookup));
     }
 
     /** Find a getter method for a field: getFieldName() or isFieldName() for booleans. Returns the Method (unreflect at site). */
@@ -1254,6 +1266,38 @@ final class ClassMapping<T> implements Mapping<T> {
      */
     private record ClassLevelIgnore(Set<String> deser, Set<String> ser) {}
 
+    /**
+     * Resolve the @JsonValue accessor for a POJO/record type (issue #290):
+     * the first bridge providing one wins. Returns a MethodHandle for
+     * 0-arg invocation on instances, or null for structural serialization.
+     */
+    private static MethodHandle resolveValueAccessor(Class<?> type,
+            List<AnnotationBridge> bridges, MethodHandles.Lookup lookup) {
+        for (AnnotationBridge bridge : bridges) {
+            Method accessor = bridge.resolveJsonValueAccessor(type);
+            if (accessor == null) continue;
+            try {
+                accessor.setAccessible(true);
+                return lookup.unreflect(accessor);
+            } catch (IllegalAccessException e) {
+                throw new JqMapperException(
+                        "Cannot access @JsonValue accessor " + accessor.getName()
+                        + " on " + type.getName(), e);
+            }
+        }
+        return null;
+    }
+
+
+    /** Invoke the @JsonValue accessor or throw. Shared by all ser routes. */
+    private Object valueOf(T instance) {
+        try {
+            return valueAccessor.invoke(instance);
+        } catch (Throwable t) {
+            throw new JqMapperException(
+                    "@JsonValue accessor failed on " + type.getName(), t);
+        }
+    }
     private static List<ClassLevelIgnore> resolveClassLevelIgnores(Class<?> type, Class<?> mixin,
             List<AnnotationBridge> bridges) {
         List<ClassLevelIgnore> perBridge = new ArrayList<>(bridges.size());
@@ -1662,6 +1706,9 @@ final class ClassMapping<T> implements Mapping<T> {
      */
     @Override
     public JqValue toJqValue(T instance, JqMapper mapper) {
+        if (valueAccessor != null) {
+            return TypeConverter.toJqValue(valueOf(instance), mapper);
+        }
         if (idInfo == null) return toJqValueTree(instance, mapper);
         JqValue ref = IdBindings.lookupSer(instance, idInfo);
         if (ref != null) return ref;
@@ -1822,6 +1869,10 @@ final class ClassMapping<T> implements Mapping<T> {
 
     @Override
     public void appendJsonBytes(T instance, BytOutput out, JqMapper mapper) {
+        if (valueAccessor != null) {
+            TypeConverter.toJqValue(valueOf(instance), mapper).appendToBytes(out);
+            return;
+        }
         if (!directSerializeEligible) {
             toJqValue(instance, mapper).appendToBytes(out);
             return;
@@ -1853,6 +1904,10 @@ final class ClassMapping<T> implements Mapping<T> {
 
     @Override
     public void appendJson(T instance, StringBuilder sb, JqMapper mapper) {
+        if (valueAccessor != null) {
+            TypeConverter.toJqValue(valueOf(instance), mapper).appendTo(sb);
+            return;
+        }
         if (!directSerializeEligible) {
             toJqValue(instance, mapper).appendTo(sb);
             return;

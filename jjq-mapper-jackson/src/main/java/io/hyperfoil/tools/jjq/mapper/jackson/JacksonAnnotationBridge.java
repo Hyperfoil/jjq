@@ -570,11 +570,60 @@ public class JacksonAnnotationBridge implements AnnotationBridge {
 
     @Override
     public java.lang.reflect.Method resolveJsonValueAccessor(Class<?> type) {
+        // Issue #290: @JsonValue can sit on public methods (existing),
+        // non-public methods (declared, walking the hierarchy), record
+        // accessor methods (public, seen via getMethods), or FIELDS — Jackson
+        // reads the field when no accessor method exists, so a field annotation
+        // with a conventional getter resolves through the getter.
+        //
+        // Public methods first (most common, covers record accessors).
         for (java.lang.reflect.Method m : type.getMethods()) {
             JsonValue ann = m.getAnnotation(JsonValue.class);
             if (ann != null && ann.value() && m.getParameterCount() == 0
                     && !java.lang.reflect.Modifier.isStatic(m.getModifiers())) {
                 return m;
+            }
+        }
+        // Non-public methods: declared methods on each class level.
+        for (Class<?> level = type; level != null && level != Object.class;
+                level = level.getSuperclass()) {
+            for (java.lang.reflect.Method m : level.getDeclaredMethods()) {
+                JsonValue ann = m.getAnnotation(JsonValue.class);
+                if (ann != null && ann.value() && m.getParameterCount() == 0
+                        && !java.lang.reflect.Modifier.isStatic(m.getModifiers())) {
+                    return m;
+                }
+            }
+        }
+        // Field-level @JsonValue: find the conventional getter (Jackson
+        // reads the field directly, but the SPI contract returns a Method;
+        // fields without getter convention get picked up by the ClassMapping
+        // value handle below).
+        for (Class<?> level = type; level != null && level != Object.class;
+                level = level.getSuperclass()) {
+            for (java.lang.reflect.Field f : level.getDeclaredFields()) {
+                JsonValue ann = f.getAnnotation(JsonValue.class);
+                if (ann == null || !ann.value()
+                        || java.lang.reflect.Modifier.isStatic(f.getModifiers())) continue;
+                String cap = Character.toUpperCase(f.getName().charAt(0)) + f.getName().substring(1);
+                try {
+                    java.lang.reflect.Method getter = level.getMethod("get" + cap);
+                    if (getter.getParameterCount() == 0
+                            && !java.lang.reflect.Modifier.isStatic(getter.getModifiers())) {
+                        return getter;
+                    }
+                } catch (NoSuchMethodException e) {
+                    // No conventional getter — try isX for booleans.
+                    Class<?> ft = f.getType();
+                    if (ft == boolean.class || ft == Boolean.class) {
+                        try {
+                            java.lang.reflect.Method getter = level.getMethod("is" + cap);
+                            if (getter.getParameterCount() == 0) return getter;
+                        } catch (NoSuchMethodException ignored) {
+                            // Neither getX nor isX.
+                        }
+                    }
+                }
             }
         }
         return null;

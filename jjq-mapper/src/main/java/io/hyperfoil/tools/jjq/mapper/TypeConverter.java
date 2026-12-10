@@ -501,6 +501,36 @@ public final class TypeConverter {
                     yield invokeCreator(handlers.get(), value, targetType, mapper);
                 }
                 if (value instanceof JqString s) {
+                    // Wire names first (issue #95.1), then @JsonValue
+                    // accessor reverse lookup (issue #290), then constant
+                    // names.
+                    if (handlers.isPresent()) {
+                        for (var entry : handlers.get().wireNames().entrySet()) {
+                            if (entry.getValue().equals(s.stringValue())) {
+                                yield Enum.valueOf((Class<? extends Enum>) targetType, entry.getKey());
+                            }
+                        }
+                    }
+                    // @JsonValue accessor reverse lookup: invoke the accessor
+                    // on each constant and compare — completely separate from
+                    // the @JsonProperty wireNames above (which drive the ser
+                    // fallback), so @JsonValue + @JsonCreator co-own deser
+                    // without polluting the wireNames map the Quarkus enum
+                    // binding emitter iterates.
+                    if (handlers.isPresent() && handlers.get().valueAccessor() != null
+                            && handlers.get().creator() == null) {
+                        for (Object constant : targetType.getEnumConstants()) {
+                            try {
+                                Object result = handlers.get().valueAccessor().invoke(constant);
+                                if (result != null && String.valueOf(result).equals(s.stringValue())) {
+                                    yield (Enum<?>) constant;
+                                }
+                            } catch (java.lang.reflect.InvocationTargetException
+                                    | IllegalAccessException ignored) {
+                                // Skip this constant on accessor failure.
+                            }
+                        }
+                    }
                     EnumLeniency leniency =
                             handlers.isPresent() ? handlers.get().leniency() : null;
                     if (leniency != null) {
@@ -518,15 +548,45 @@ public final class TypeConverter {
                             }
                         }
                     }
-                    // Wire names first (issue #95.1), then constant names.
+                    yield Enum.valueOf((Class<? extends Enum>) targetType, s.stringValue());
+                }
+                // Number input also participates in wire-name reverse
+                // lookup (issue #290): a @JsonValue int getCode() accessor
+                // stores wire name "200", and JSON 200 must find it the
+                // same as "200" would.
+                if (value instanceof JqNumber) {
+                    String numberText = value.sourceText() != null
+                            ? value.sourceText()
+                            : value.toJsonString();
                     if (handlers.isPresent()) {
                         for (var entry : handlers.get().wireNames().entrySet()) {
-                            if (entry.getValue().equals(s.stringValue())) {
+                            if (entry.getValue().equals(numberText)) {
                                 yield Enum.valueOf((Class<? extends Enum>) targetType, entry.getKey());
                             }
                         }
                     }
-                    yield Enum.valueOf((Class<? extends Enum>) targetType, s.stringValue());
+                    // @JsonValue accessor reverse lookup (issue #290): a
+                    // {@code @JsonValue int getCode()} produces 200 on wire;
+                    // JSON 200 must find the same constant 200 would.
+                    if (handlers.isPresent() && handlers.get().valueAccessor() != null
+                            && handlers.get().creator() == null) {
+                        for (Object constant : targetType.getEnumConstants()) {
+                            try {
+                                Object result = handlers.get().valueAccessor().invoke(constant);
+                                if (result != null
+                                        && String.valueOf(result).equals(numberText)) {
+                                    yield (Enum<?>) constant;
+                                }
+                            } catch (java.lang.reflect.InvocationTargetException
+                                    | IllegalAccessException ignored) {
+                                // Skip on accessor failure.
+                            }
+                        }
+                    }
+                    // @JsonCreator with a numeric arg accepts it directly.
+                    if (handlers.isPresent() && handlers.get().creator() != null) {
+                        yield invokeCreator(handlers.get(), value, targetType, mapper);
+                    }
                 }
                 if (value.isContainer()) throw mismatch(JqValue.Type.STRING, targetType.getSimpleName(), value);
                 yield null;
@@ -2414,13 +2474,16 @@ public final class TypeConverter {
                 wireNames.put(name, jqName.value());
                 continue;
             }
+            boolean bridged = false;
             for (io.hyperfoil.tools.jjq.mapper.spi.AnnotationBridge bridge : bridges) {
                 String wire = bridge.resolveFieldName(field);
                 if (wire != null && !wire.isEmpty()) {
                     wireNames.put(name, wire);
+                    bridged = true;
                     break;
                 }
             }
+
         }
         return wireNames;
     }
