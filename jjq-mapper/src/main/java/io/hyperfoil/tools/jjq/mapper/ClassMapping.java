@@ -1551,7 +1551,9 @@ final class ClassMapping<T> implements Mapping<T> {
 
     private void appendFieldJsonBytes(BytOutput out, JqMapper mapper, FieldMapping field, Object value) {
         if (field.hasCustomConverter() || (field.hasFormatter() && value != null)
-                || field.isStringShaped() || field.conversionKind() == TypeConverter.Kind.ENUM) {
+                || field.isStringShaped() || field.conversionKind() == TypeConverter.Kind.ENUM
+                || (mapper.hasRegisteredConverters()
+                        && mapper.registeredConverter(field.type()) != null)) {
             // Converter / formatter / shaped / enum wire machinery: the tree
             // path's per-value dispatch is the single source of truth.
             field.toJqValue(value, mapper).appendToBytes(out);
@@ -1617,7 +1619,9 @@ final class ClassMapping<T> implements Mapping<T> {
 
     private void appendFieldJson(StringBuilder sb, JqMapper mapper, FieldMapping field, Object value) {
         if (field.hasCustomConverter() || (field.hasFormatter() && value != null)
-                || field.isStringShaped() || field.conversionKind() == TypeConverter.Kind.ENUM) {
+                || field.isStringShaped() || field.conversionKind() == TypeConverter.Kind.ENUM
+                || (mapper.hasRegisteredConverters()
+                        && mapper.registeredConverter(field.type()) != null)) {
             field.toJqValue(value, mapper).appendTo(sb);
             return;
         }

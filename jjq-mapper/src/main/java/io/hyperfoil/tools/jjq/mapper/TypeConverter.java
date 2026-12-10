@@ -196,6 +196,18 @@ public final class TypeConverter {
      */
     @SuppressWarnings({"unchecked", "rawtypes"})
     public static Object convert(JqValue value, Kind kind, Class<?> targetType, Type genericType, JqMapper mapper) {
+        // Mapper-registered converters (issue #288) intercept before every
+        // built-in kind: field values, collection elements and map keys
+        // resolve through the registry with their declared target type.
+        // Nulls normalize to JqNull — the converter owns its null contract
+        // (same as field-level @JqConverter).
+        if (mapper != null && mapper.hasRegisteredConverters()) {
+            ValueConverter<?> registered = mapper.registeredConverter(targetType);
+            if (registered != null) {
+                return ((ValueConverter) registered).fromJqValue(
+                        value == null ? JqNull.NULL : value);
+            }
+        }
         return switch (kind) {
             case OPTIONAL -> {
                 if (value == null || value instanceof JqNull) yield Optional.empty();
@@ -702,6 +714,18 @@ public final class TypeConverter {
      */
     @SuppressWarnings("unchecked")
     public static Object toJava(JqValue value, Class<?> targetType, Type genericType, JqMapper mapper) {
+        // Mapper-registered converters (issue #288) win before kind
+        // resolution: registration overrides built-in coercion, mirroring
+        // Jackson module semantics. Structural entry points that call
+        // toJava directly (generic and scalar bean binds) honor the
+        // registry here rather than binding the POJO shape.
+        if (mapper != null && mapper.hasRegisteredConverters()) {
+            ValueConverter<?> registered = mapper.registeredConverter(targetType);
+            if (registered != null) {
+                return ((ValueConverter) registered).fromJqValue(
+                        value == null ? JqNull.NULL : value);
+            }
+        }
         Kind kind = resolveKind(targetType, genericType);
         if (kind != Kind.DEFAULT) {
             return convert(value, kind, targetType, genericType, mapper);
@@ -1553,6 +1577,16 @@ public final class TypeConverter {
      * and every other key type renders via its string form.
      */
     public static String mapWireKey(Object key, JqMapper mapper) {
+        // Registered converters also own map-key rendering (issue #288):
+        // the key's wire form is the converter's JqValue rendered as a
+        // string, like the enum path below.
+        if (mapper != null && mapper.hasRegisteredConverters()) {
+            ValueConverter<?> registered = mapper.registeredConverter(key.getClass());
+            if (registered != null) {
+                JqValue wire = ((ValueConverter) registered).toJqValue(key);
+                return wire instanceof JqString s ? s.stringValue() : wire.toJsonString();
+            }
+        }
         if (key instanceof Enum<?> constant) {
             JqValue wire = toJqValue(constant, mapper);
             return wire instanceof JqString s ? s.stringValue() : wire.toJsonString();
@@ -1572,6 +1606,16 @@ public final class TypeConverter {
     public static JqValue toJqValue(Object value, JqMapper mapper) {
         if (value == null) return JqNull.NULL;
         if (value instanceof JqValue jv) return jv;
+        // Registered converters (issue #288) render by the value's runtime
+        // class before built-ins, so registration can replace even the
+        // default scalar handling of a type. Field/element conversions and
+        // map-key rendering all pass through this dispatch.
+        if (mapper != null && mapper.hasRegisteredConverters()) {
+            ValueConverter<?> registered = mapper.registeredConverter(value.getClass());
+            if (registered != null) {
+                return ((ValueConverter) registered).toJqValue(value);
+            }
+        }
         if (value instanceof String s) return JqString.of(s);
         // BigInteger before Number: the generic Number path narrows via
         // longValue() and would silently truncate huge magnitudes.

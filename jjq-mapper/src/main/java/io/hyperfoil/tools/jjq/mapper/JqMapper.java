@@ -91,6 +91,12 @@ public final class JqMapper {
     private record LastHit(Class<?> type, Mapping<?> mapping) {}
     private final List<AnnotationBridge> bridges;
     private final boolean failOnUnknownProperties;
+    // Type-keyed global converters (issue #288): consulted before every
+    // built-in kind and structural strategy on both binding directions.
+    // Immutable after build; the has-converters flag below keeps the hot
+    // conversion paths at one field read when no converter is registered.
+    private final java.util.Map<Class<?>, ValueConverter<?>> registeredConverters;
+    private final boolean hasRegisteredConverters;
     // Resolved @JsonValue/@JsonCreator handlers per enum class (empty = none present).
     private final ConcurrentHashMap<Class<?>, Optional<TypeConverter.EnumHandlers>> enumHandlers =
             new ConcurrentHashMap<>();
@@ -120,12 +126,19 @@ public final class JqMapper {
             new ConcurrentHashMap<>();
 
     private JqMapper(List<AnnotationBridge> bridges) {
-        this(bridges, false);
+        this(bridges, false, java.util.Map.of());
     }
 
     private JqMapper(List<AnnotationBridge> bridges, boolean failOnUnknownProperties) {
+        this(bridges, failOnUnknownProperties, java.util.Map.of());
+    }
+
+    private JqMapper(List<AnnotationBridge> bridges, boolean failOnUnknownProperties,
+            java.util.Map<Class<?>, ValueConverter<?>> registeredConverters) {
         this.bridges = bridges;
         this.failOnUnknownProperties = failOnUnknownProperties;
+        this.registeredConverters = registeredConverters;
+        this.hasRegisteredConverters = !registeredConverters.isEmpty();
     }
 
     /**
@@ -141,6 +154,23 @@ public final class JqMapper {
      */
     public boolean isFailOnUnknownProperties() {
         return failOnUnknownProperties;
+    }
+
+    /** Whether any {@code Builder.registerConverter} entries are active (hot-path guard). */
+    boolean hasRegisteredConverters() {
+        return hasRegisteredConverters;
+    }
+
+    /**
+     * The mapper-registered converter for {@code type}, or null when the
+     * type keeps built-in handling. Exact-class keying (no assignability
+     * walk, Jackson parity): registration is a deliberate per-type act.
+     *
+     * @param type the target type
+     * @return the registered converter, or null
+     */
+    ValueConverter<?> registeredConverter(Class<?> type) {
+        return registeredConverters.get(type);
     }
 
     /**
@@ -249,9 +279,44 @@ public final class JqMapper {
         private record ArrayReaderEntry(Class<?> elementType, DirectReader<?> reader) {}
         private final java.util.Map<Class<?>, PolyConfig> polyFamilies = new java.util.LinkedHashMap<>();
         private final java.util.Map<Class<?>, KeyPolyConfig> keyFamilies = new java.util.LinkedHashMap<>();
+        private final java.util.Map<Class<?>, ValueConverter<?>> registeredConverters =
+                new java.util.LinkedHashMap<>();
         private boolean failOnUnknownProperties;
 
         private Builder() {}
+
+        /**
+         * Register a global converter for {@code type} (issue #288): one
+         * bidirectional codec for types you do not own, or shared value
+         * objects, without per-field annotations.
+         *
+         * <p>Consulted on every binding path — field values on records and
+         * POJOs, collection elements, {@code Optional} inners, map keys and
+         * whole-type binds — before built-in kinds and structural binding,
+         * on reflection and generated mappings alike (generated mappings
+         * delegate nested values through the mapper). Precedence:
+         * field-level {@code @JqConverter}/{@code @JqAdapter} win for the
+         * annotated property; registration replaces built-in handling (a
+         * custom converter for e.g. {@code YearMonth} overrides the default
+         * ISO wire form). Map keys of type {@code T} render through the
+         * same converter on serialization and parse from their wire form
+         * on deserialization. Keying is exact-class; re-registration
+         * replaces the previous converter. A mapping registered explicitly
+         * via {@link #register} for the same type keeps its fast path —
+         * annotate the type you own with {@code @JqConverter} per field
+         * instead of registering globally.</p>
+         *
+         * @param type      the target type this converter handles
+         * @param converter the bidirectional converter
+         * @param <T>       the target type
+         * @return this builder for chaining
+         */
+        public <T> Builder registerConverter(Class<T> type, ValueConverter<T> converter) {
+            registeredConverters.put(
+                    java.util.Objects.requireNonNull(type, "type"),
+                    java.util.Objects.requireNonNull(converter, "converter"));
+            return this;
+        }
 
         /**
          * Register a compile-time generated mapping.
@@ -398,7 +463,8 @@ public final class JqMapper {
          * @return a new thread-safe JqMapper
          */
         public JqMapper build() {
-            JqMapper mapper = new JqMapper(List.copyOf(bridges), failOnUnknownProperties);
+            JqMapper mapper = new JqMapper(List.copyOf(bridges), failOnUnknownProperties,
+                    java.util.Map.copyOf(registeredConverters));
             for (var m : mappings) {
                 mapper.cache.put(m.type(),
                         new LastHit(m.type(), wrapId(wrapPoly(m, mapper.bridges), mapper.bridges)));
@@ -524,6 +590,10 @@ public final class JqMapper {
      */
     @SuppressWarnings("unchecked")
     public <T> DirectReader<T> directReaderFor(Class<T> type) {
+        // Registry gate (issue #288): a registered-converter type must not
+        // bind through a raw-bytes reader on any path — the strict routes
+        // fall back to the tree, which resolves ConverterMapping.
+        if (hasRegisteredConverters && registeredConverters.containsKey(type)) return null;
         return (DirectReader<T>) directReaders.get(type);
     }
 
@@ -2241,6 +2311,18 @@ public final class JqMapper {
         // Arrays have no no-arg constructor: neither reflection field mapping
         // nor generated mappings apply (privateLookupIn rejects array classes).
         if (type.isArray()) return new ArrayMapping<>(type);
+        // Mapper-registered converters (issue #288) take priority over every
+        // structural strategy — polymorphic, generated, or reflective — for
+        // types the application registered explicitly. Field-level and
+        // collection-element conversions consult the registry inside
+        // TypeConverter; this branch covers the whole-type entry points
+        // (fromJson/fromJqValue/toJqValue/appendJson dispatch through
+        // getMapping, so they all resolve here once, cached in the mapping
+        // cache like any other mapping).
+        ValueConverter<?> registered = registeredConverters.get(type);
+        if (registered != null) {
+            return new ConverterMapping<>(type, registered);
+        }
         // Polymorphic families dispatch before anything else: a @JqType (or
         // bridge-declared) base and a @JqKeys base never bind directly.
         // Both annotations on one type fail fast (resolved inside).
