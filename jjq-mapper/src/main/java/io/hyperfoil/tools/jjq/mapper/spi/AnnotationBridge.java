@@ -261,6 +261,23 @@ public interface AnnotationBridge {
     }
 
     /**
+     * Whether fields of ANY visibility are auto-detected as properties for
+     * the class (Jackson's {@code @JsonAutoDetect(fieldVisibility = ...)}
+     * equivalent). When false, only public fields or explicitly annotated
+     * fields (bare {@code @JsonProperty}, {@code @JqField}, bridge renames)
+     * pass the visibility gate for non-public accessorless fields.
+     *
+     * <p>The default implementation returns {@code false} (Jackson default:
+     * only public fields are auto-detected).</p>
+     *
+     * @param type the class to inspect
+     * @return {@code true} to opt non-public fields into detection
+     */
+    default boolean includeFields(Class<?> type) {
+        return false;
+    }
+
+    /**
      * Resolve a {@code @JsonCreator}-equivalent factory (static method or
      * constructor) for the type. Single-argument executables delegate
      * scalars; multi-argument executables bind properties by parameter

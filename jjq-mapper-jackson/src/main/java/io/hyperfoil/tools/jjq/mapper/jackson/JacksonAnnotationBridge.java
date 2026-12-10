@@ -63,9 +63,18 @@ public class JacksonAnnotationBridge implements AnnotationBridge {
         // annotations from any of field/getter/setter — field wins).
         for (AnnotatedElement candidate : selfThenAccessors(element)) {
             JsonProperty prop = candidate.getAnnotation(JsonProperty.class);
-            if (prop != null && !prop.value().isEmpty()
+            if (prop == null) continue;
+            if (!prop.value().isEmpty()
                     && !JsonProperty.USE_DEFAULT_NAME.equals(prop.value())) {
                 return prop.value();
+            }
+            // Bare @JsonProperty (USE_DEFAULT_NAME or empty) on the field or
+            // accessors: the property is explicitly detected under its
+            // default name (issue #290) — returning the field name opts it
+            // into the #95.2 visibility gate for private without accessors.
+            String fieldName = getFieldName(element);
+            if (fieldName != null && candidate instanceof Field) {
+                return fieldName;
             }
         }
         return null;
@@ -297,6 +306,17 @@ public class JacksonAnnotationBridge implements AnnotationBridge {
         JsonAutoDetect autoDetect = type.getAnnotation(JsonAutoDetect.class);
         return autoDetect == null
                 || autoDetect.isGetterVisibility() != JsonAutoDetect.Visibility.NONE;
+    }
+
+    @Override
+    public boolean includeFields(Class<?> type) {
+        // Jackson default is PUBLIC_ONLY for fields; only ANY and
+        // NON_PRIVATE opt non-public fields into detection (issue #290).
+        JsonAutoDetect autoDetect = type.getAnnotation(JsonAutoDetect.class);
+        if (autoDetect == null) return false;
+        JsonAutoDetect.Visibility field = autoDetect.fieldVisibility();
+        return field == JsonAutoDetect.Visibility.ANY
+                || field == JsonAutoDetect.Visibility.NON_PRIVATE;
     }
 
     /**
