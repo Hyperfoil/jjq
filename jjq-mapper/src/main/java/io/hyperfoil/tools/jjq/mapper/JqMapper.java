@@ -1035,12 +1035,13 @@ public final class JqMapper {
      * @throws JqMapperException on binding failures (paths included)
      */
     public <T> T fromJsonStrict(byte[] json, int offset, int length, Class<T> type) {
-        // Wire scalars (issue #289): same bypass as the whole-array route.
+        java.util.Objects.checkFromIndexSize(offset, length, json.length);
+        if (length == 0) return null;
+        // Wire scalars (issue #289): same bypass as the whole-array route,
+        // but only AFTER the bounds and empty-slice contracts above.
         if (TypeConverter.WIRE_SCALAR_KINDS.contains(TypeConverter.resolveKind(type, type))) {
             return fromJqValue(JqValues.parseStrict(copySlice(json, offset, length)), type);
         }
-        java.util.Objects.checkFromIndexSize(offset, length, json.length);
-        if (length == 0) return null;
         // Mirror the whole-array route: registered reader first, then the
         // generated reader from an upfront mapping resolution.
         DirectReader<T> reader = directReaderFor(type);

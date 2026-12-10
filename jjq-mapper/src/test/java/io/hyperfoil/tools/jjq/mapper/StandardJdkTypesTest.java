@@ -36,6 +36,7 @@ import java.util.regex.Pattern;
 
 import org.junit.jupiter.api.Test;
 
+import io.hyperfoil.tools.jjq.mapper.ShapeMismatchException;
 import io.hyperfoil.tools.jjq.mapper.TypeConverter.Kind;
 
 /**
@@ -298,6 +299,126 @@ class StandardJdkTypesTest {
         // Serialization round-trips the epoch-millis key.
         String json = mapper.toJson(out);
         assertTrue(json.contains("\"0\""), json);
+    }
+
+    // ---- Round-1 review regression tests (#289 review fix - 06ec00ee pins) ----
+
+    @Test
+    void strictBase64ThrowsOnGarbage() {
+        JqMapper mapper = JqMapper.create();
+        // getMimeDecoder() silently ignored these; getDecoder() throws.
+        assertThrows(ShapeMismatchException.class,
+                () -> mapper.fromJson("\"!!!\"", byte[].class));
+        assertThrows(ShapeMismatchException.class,
+                () -> mapper.fromJson("\"QUJD???\"", byte[].class));
+        // Legitimate line-broken MIME still accepted.
+        assertArrayEquals(new byte[]{'A'}, mapper.fromJson(
+                "\"QQ==\\r\\n\"", byte[].class));
+    }
+
+    @Test
+    void charArrayRejectsNonString() {
+        JqMapper mapper = JqMapper.create();
+        // JqTypeError used to leak from stringValue() on numbers.
+        assertThrows(ShapeMismatchException.class,
+                () -> mapper.fromJson("123", char[].class));
+        assertThrows(ShapeMismatchException.class,
+                () -> mapper.fromJson("[1,2,3]", char[].class));
+    }
+
+    @Test
+    void stringValueRejectsNonString() {
+        JqMapper mapper = JqMapper.create();
+        assertThrows(ShapeMismatchException.class,
+                () -> mapper.fromJson("42", Pattern.class));
+        assertThrows(ShapeMismatchException.class,
+                () -> mapper.fromJson("true", Locale.class));
+    }
+
+    @Test
+    void invalidTemporalStringsThrowJqMapperException() {
+        JqMapper mapper = JqMapper.create();
+        assertThrows(JqMapperException.class,
+                () -> mapper.fromJson("\"abcd\"", java.util.Date.class));
+        assertThrows(JqMapperException.class,
+                () -> mapper.fromJson("\"not-a-date\"", java.sql.Date.class));
+        assertThrows(JqMapperException.class,
+                () -> mapper.fromJson("\"xx:yy:zz\"", java.sql.Time.class));
+        assertThrows(JqMapperException.class,
+                () -> mapper.fromJson("\"garbage\"", Calendar.class));
+    }
+
+    @Test
+    void bitSetRejectsNegativeIndices() {
+        JqMapper mapper = JqMapper.create();
+        assertThrows(JqMapperException.class,
+                () -> mapper.fromJson("[-1,5]", BitSet.class));
+        assertThrows(JqMapperException.class,
+                () -> mapper.fromJson("[2,-3]", BitSet.class));
+    }
+
+    @Test
+    void fromJsonStrictSliceAndFromDocumentHandleWireScalars() {
+        JqMapper mapper = JqMapper.create();
+        byte[] json = "1234567890123".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        java.util.Date sliced = mapper.fromJsonStrict(json, 3, json.length - 3,
+                java.util.Date.class);
+        assertEquals(4567890123L, sliced.getTime());
+        // Bounds contract intact (issue #289 review fix 1).
+        assertThrows(IndexOutOfBoundsException.class,
+                () -> mapper.fromJsonStrict(json, 0, json.length + 1, java.util.Date.class));
+        // Empty slice: null, not OptionalInt.empty().
+        assertNull(mapper.fromJsonStrict(new byte[0], 0, 0, OptionalInt.class));
+        assertNull(mapper.fromJsonStrict(new byte[0], 0, 0, java.util.Date.class));
+        // fromDocument routes wire scalars correctly.
+        var doc = io.hyperfoil.tools.jjq.value.JqValues.parseDocument(json);
+        java.util.Date dated = mapper.fromDocument(doc, java.util.Date.class);
+        assertEquals(1234567890123L, dated.getTime());
+    }
+
+    @Test
+    void classForNameRoundTripsPrimitives() {
+        JqMapper mapper = JqMapper.create();
+        assertEquals(int.class, mapper.fromJson("\"int\"", Class.class));
+        assertEquals(boolean.class, mapper.fromJson("\"boolean\"", Class.class));
+        assertEquals(byte.class, mapper.fromJson("\"byte\"", Class.class));
+        assertEquals(long.class, mapper.fromJson("\"long\"", Class.class));
+        assertEquals(void.class, mapper.fromJson("\"void\"", Class.class));
+        assertEquals(String.class, mapper.fromJson("\"java.lang.String\"", Class.class));
+    }
+
+    @Test
+    void timeZoneAndByteBufferMapKeysSerializeByWireForm() {
+        JqMapper mapper = JqMapper.create();
+        // TimeZone.getTimeZone returns sun.util.calendar.ZoneInfo — a
+        // runtime subclass that exact == resolveKind misses (factor 2).
+        record WithTz(java.util.Map<java.util.TimeZone, String> zones) {}
+        WithTz out = mapper.fromJson(
+                "{\"zones\":{\"UTC\":\"prime\"}}", WithTz.class);
+        assertEquals("prime", out.zones().get(TimeZone.getTimeZone("UTC")));
+        String json = mapper.toJson(out);
+        assertTrue(json.contains("\"UTC\":\"prime\""), json);
+    }
+
+    @Test
+    void byteBufferMapKeyUsesBase64WireForm() {
+        JqMapper mapper = JqMapper.create();
+        record WithBuf(java.util.Map<java.nio.ByteBuffer, String> bufs) {}
+        WithBuf out = mapper.fromJson(
+                "{\"bufs\":{\"AQID\":\"digest\"}}", WithBuf.class);
+        String json = mapper.toJson(out);
+        assertTrue(json.contains("\"AQID\":\"digest\""), json);
+    }
+
+    @Test
+    void mockInetSocketAddressAndInetAddressAsMapKey() {
+        JqMapper mapper = JqMapper.create();
+        record WithAddr(java.util.Map<java.net.InetAddress, String> hosts) {}
+        WithAddr out = mapper.fromJson(
+                "{\"hosts\":{\"127.0.0.1\":\"loopback\"}}", WithAddr.class);
+        String json = mapper.toJson(out);
+        assertTrue(json.contains("\"127.0.0.1\":\"loopback\""),
+                "wire form: " + json);
     }
 
     @Test

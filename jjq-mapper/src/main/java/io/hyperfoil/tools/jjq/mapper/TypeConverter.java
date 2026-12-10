@@ -1962,11 +1962,18 @@ public final class TypeConverter {
             JqValue wire = toJqValue(constant, mapper);
             return wire instanceof JqString s ? s.stringValue() : wire.toJsonString();
         }
+        if (key == null) return "null";
         // Wire-scalar keys (issue #289 review): date millis, Base64 bytes,
         // locale tags, and the other string-coded types render through
         // TypeConverter's wire form so map keys round-trip.
-        if (key != null && WIRE_SCALAR_KINDS.contains(
-                resolveKind(key.getClass(), key.getClass()))) {
+        // Runtime subclasses (ZoneInfo, HeapByteBuffer, non-Gregorian
+        // Calendar) don't hit the exact == resolveKind checks, so the
+        // mapped base types route through toJqValue via instanceof —
+        // after the WIRE_SCALAR_KINDS check for exact classes.
+        if (WIRE_SCALAR_KINDS.contains(resolveKind(key.getClass(), key.getClass()))
+                || key instanceof java.util.TimeZone
+                || key instanceof java.nio.ByteBuffer
+                || key instanceof java.util.Calendar) {
             JqValue wire = toJqValue(key, mapper);
             return wire instanceof JqString s ? s.stringValue() : wire.toJsonString();
         }
