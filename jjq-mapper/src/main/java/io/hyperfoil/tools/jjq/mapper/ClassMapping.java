@@ -82,6 +82,14 @@ final class ClassMapping<T> implements Mapping<T> {
      * for reverse unwrapping).
      */
     private final MethodHandle valueAccessor;
+    /**
+     * Fields marked as back-references (Jackson @JsonBackReference, issue
+     * #291): never serialized, never deserialized from JSON; after
+     * construction, set to the nearest enclosing parent via
+     * BackReferenceContext. Empty for types without the annotation and
+     * for records (immutable: back-refs require a setter).
+     */
+    private final FieldMapping[] backRefFields;
     // The bound id field for pre-registration (null when the id property
     // is not a bound field — tree-based fallback then applies).
     private final FieldMapping idField;
@@ -135,7 +143,7 @@ final class ClassMapping<T> implements Mapping<T> {
                          CreatorSpec creator, FieldMapping[] deserFields, BuilderSpec builder,
                          Set<String> required, IdInfo idInfo, Set<String> classIgnored,
                          List<AnnotationBridge> bridges, boolean mixinIgnoresUnknown,
-                         MethodHandle valueAccessor) {
+                         MethodHandle valueAccessor, FieldMapping[] backRefFields) {
         this.ignoresUnknown = mixinIgnoresUnknown
                 || (bridges != null && bridges.stream().anyMatch(b -> b.ignoresUnknownProperties(type)));
         this.type = type;
@@ -153,6 +161,7 @@ final class ClassMapping<T> implements Mapping<T> {
         this.idField = idFieldFor(idInfo, fields);
         this.idInfo = idInfo;
         this.valueAccessor = valueAccessor;
+        this.backRefFields = backRefFields;
         this.directSerializeEligible = computeDirectSerializeEligible();
         if (directSerializeEligible) {
             java.util.List<FieldMapping> ser = new ArrayList<>(fields.length);
@@ -571,7 +580,8 @@ final class ClassMapping<T> implements Mapping<T> {
                 resolveAnyHandlers(type, fields, anyMethods[0], anyMethods[1], classIgnored, lookup), polySer,
                 creator, deser, null, required, IdInfo.resolve(type, bridges), classIgnored, bridges,
                 mixin != null && bridges.stream().anyMatch(b -> b.ignoresUnknownProperties(mixin)),
-                resolveValueAccessor(type, bridges, lookup));
+                resolveValueAccessor(type, bridges, lookup),
+                new FieldMapping[0]); // records: immutable, no back-refs
     }
 
     /**
@@ -977,7 +987,8 @@ final class ClassMapping<T> implements Mapping<T> {
                 resolveAnyHandlers(type, fields, anyMethods[0], anyMethods[1], classIgnored, lookup), polySer,
                 creator, deser, builder, required, IdInfo.resolve(type, bridges), classIgnored, bridges,
                 mixin != null && bridges.stream().anyMatch(b -> b.ignoresUnknownProperties(mixin)),
-                resolveValueAccessor(type, bridges, lookup));
+                resolveValueAccessor(type, bridges, lookup),
+                resolveBackRefFields(type, fields, bridges));
     }
 
     /** Find a getter method for a field: getFieldName() or isFieldName() for booleans. Returns the Method (unreflect at site). */
@@ -1290,6 +1301,24 @@ final class ClassMapping<T> implements Mapping<T> {
      * the first bridge providing one wins. Returns a MethodHandle for
      * 0-arg invocation on instances, or null for structural serialization.
      */
+    /**
+     * Resolve fields carrying @JsonBackReference (issue #291): both-direction
+     * skip (ser + deser) with a setter on the declaring type. The bridge's
+     * skipOnSerialize/skipOnDeserialize already excluded them from the wire;
+     * the setter makes the back-ref linkable during construction.
+     */
+    private static FieldMapping[] resolveBackRefFields(Class<?> type, FieldMapping[] fields,
+            List<AnnotationBridge> bridges) {
+        java.util.List<FieldMapping> backRefs = null;
+        for (FieldMapping field : fields) {
+            if (field.skipSerialize() && field.skipDeserialize() && field.hasSetter()) {
+                if (backRefs == null) backRefs = new ArrayList<>();
+                backRefs.add(field);
+            }
+        }
+        return backRefs != null ? backRefs.toArray(new FieldMapping[0]) : new FieldMapping[0];
+    }
+
     private static MethodHandle resolveValueAccessor(Class<?> type,
             List<AnnotationBridge> bridges, MethodHandles.Lookup lookup) {
         for (AnnotationBridge bridge : bridges) {
@@ -1699,11 +1728,25 @@ final class ClassMapping<T> implements Mapping<T> {
                 IdBindings.registerDeser(value, idInfo, instance);
             }
         }
-        for (FieldMapping field : fields) {
-            if (field.isIgnored() || field.skipDeserialize() || !field.hasSetter()) continue;
-            // Creator-bound properties are already set (JSON parity: the
-            // creator owns them, setters bind the rest).
-            if (creatorCovered != null && creatorCovered.contains(field.jsonName())) continue;
+        // Back-reference linking (issue #291): assign the nearest
+        // enclosing parent to fields whose @JsonBackReference suppressed
+        // both wire directions. Push this instance so nested children
+        // can link back to it.
+        if (backRefFields.length > 0) {
+            Object parent = BackReferenceContext.peek();
+            if (parent != null) {
+                for (FieldMapping backRef : backRefFields) {
+                    backRef.writeValueRaw(instance, parent);
+                }
+            }
+        }
+        BackReferenceContext.push(instance);
+        try {
+            for (FieldMapping field : fields) {
+                if (field.isIgnored() || field.skipDeserialize() || !field.hasSetter()) continue;
+                // Creator-bound properties are already set (JSON parity: the
+                // creator owns them, setters bind the rest).
+                if (creatorCovered != null && creatorCovered.contains(field.jsonName())) continue;
             // Absent keys leave field initializers / constructor defaults in place
             // (Jackson-compatible). Only direct field lookups can prove absence;
             // @JqField program expressions keep write-always semantics.
@@ -1720,6 +1763,9 @@ final class ClassMapping<T> implements Mapping<T> {
             field.writeValue(instance, converted);
         }
         applyAnySetter(instance, value, mapper);
+        } finally {
+            BackReferenceContext.pop();
+        }
         return instance;
     }
 

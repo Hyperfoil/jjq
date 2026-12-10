@@ -305,6 +305,15 @@ public class JacksonAnnotationBridge implements AnnotationBridge {
                 && getIgnoredPropertiesInfo(declaringClass).serNames().contains(fieldName)) {
             return true;
         }
+        // @JsonBackReference suppresses serialization (issue #291): the
+        // back-pointer in a bidirectional parent-child graph never appears
+        // on the wire (infinite recursion guard). Deserialization sets it
+        // from the enclosing instance via BackReferenceContext, not JSON.
+        for (AnnotatedElement candidate : selfThenAccessors(element)) {
+            com.fasterxml.jackson.annotation.JsonBackReference backRef =
+                    candidate.getAnnotation(com.fasterxml.jackson.annotation.JsonBackReference.class);
+            if (backRef != null) return true;
+        }
         // @JsonIgnore on the getter suppresses serialization only (Jackson split semantics)
         return hasAccessorIgnore(element, true);
     }
@@ -321,6 +330,14 @@ public class JacksonAnnotationBridge implements AnnotationBridge {
         if (fieldName != null && declaringClass != null
                 && getIgnoredPropertiesInfo(declaringClass).deserNames().contains(fieldName)) {
             return true;
+        }
+        // @JsonBackReference suppresses JSON-based deserialization (issue
+        // #291): the value comes from the enclosing instance via
+        // BackReferenceContext, not from the wire.
+        for (AnnotatedElement candidate : selfThenAccessors(element)) {
+            com.fasterxml.jackson.annotation.JsonBackReference backRef =
+                    candidate.getAnnotation(com.fasterxml.jackson.annotation.JsonBackReference.class);
+            if (backRef != null) return true;
         }
         // @JsonIgnore on the setter suppresses deserialization only (Jackson split semantics)
         return hasAccessorIgnore(element, false);

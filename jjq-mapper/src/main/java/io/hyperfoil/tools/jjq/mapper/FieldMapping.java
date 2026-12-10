@@ -190,6 +190,11 @@ final class FieldMapping {
     }
 
     /** Write a field value on a POJO instance (via setter or direct field access). */
+    /** Write a value directly through the setter (back-ref linking, #291). */
+    void writeValueRaw(Object instance, Object value) {
+        writeValue(instance, value);
+    }
+
     void writeValue(Object instance, Object value) {
         if (setter == null) throw new JqMapperException("No setter for field '" + name + "'");
         try {
