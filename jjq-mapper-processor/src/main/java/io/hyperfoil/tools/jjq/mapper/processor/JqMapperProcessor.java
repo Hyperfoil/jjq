@@ -403,16 +403,38 @@ public class JqMapperProcessor extends AbstractProcessor {
         // Shared CONV_ field names per converter class (issue #116)
         var convFields = new java.util.LinkedHashMap<String, String>();
         var usedConvNames = new java.util.HashSet<String>();
-        // Collect method names for getter/setter resolution (+ Elements for
-        // annotation reads) across the whole inheritance chain (issue #286):
-        // inherited fields' conventional accessors live on the superclass.
-        var methods = new java.util.HashSet<String>();
-        var methodElements = new java.util.HashMap<String, Element>();
+        // Conventional accessor elements across the whole inheritance chain
+        // (issue #286 review), split by SHAPE so wrong-arity overloads can
+        // never shadow the real accessor (getFoo(int) declared before
+        // getFoo() used to win putIfAbsent and hide its annotations).
+        // Binding-strategy decisions use the CALLABLE maps — non-static,
+        // right arity, accessible from the mapped class's package where the
+        // mapping is generated — so a private or cross-package-protected
+        // "accessor" no longer produces generated calls that cannot compile.
+        // The annotation universe is public-only, mirroring the runtime
+        // bridge's Class.getMethod-based accessorsFirst scan. Subclass-first
+        // collection keeps the most derived override.
+        var callableGetters = new java.util.HashMap<String, javax.lang.model.element.ExecutableElement>();
+        var callableSetters = new java.util.HashMap<String, javax.lang.model.element.ExecutableElement>();
+        var publicGetters = new java.util.HashMap<String, javax.lang.model.element.ExecutableElement>();
+        var publicSetters = new java.util.HashMap<String, javax.lang.model.element.ExecutableElement>();
+        String mappedPackage = enclosingPackageName(classType);
         for (TypeElement level = classType; level != null; level = superclassOf(level)) {
+            boolean sameLevelPackage = enclosingPackageName(level).equals(mappedPackage);
             for (Element enclosed : level.getEnclosedElements()) {
-                if (enclosed.getKind() == ElementKind.METHOD) {
-                    methods.add(enclosed.getSimpleName().toString());
-                    methodElements.putIfAbsent(enclosed.getSimpleName().toString(), enclosed);
+                if (enclosed.getKind() != ElementKind.METHOD) continue;
+                javax.lang.model.element.ExecutableElement m =
+                        (javax.lang.model.element.ExecutableElement) enclosed;
+                if (m.getModifiers().contains(Modifier.STATIC)) continue;
+                boolean pub = m.getModifiers().contains(Modifier.PUBLIC);
+                boolean callable = pub
+                        || (sameLevelPackage && !m.getModifiers().contains(Modifier.PRIVATE));
+                if (m.getParameters().isEmpty()) {
+                    if (callable) callableGetters.putIfAbsent(m.getSimpleName().toString(), m);
+                    if (pub) publicGetters.putIfAbsent(m.getSimpleName().toString(), m);
+                } else if (m.getParameters().size() == 1) {
+                    if (callable) callableSetters.putIfAbsent(m.getSimpleName().toString(), m);
+                    if (pub) publicSetters.putIfAbsent(m.getSimpleName().toString(), m);
                 }
             }
         }
@@ -450,6 +472,38 @@ public class JqMapperProcessor extends AbstractProcessor {
             boolean classSkipDeser = !ignored
                     && pojoClassIgnored.deserIgnored().contains(name);
 
+            // Visibility flags once (hoisted: the rename merge and the
+            // reflection-handle decision run before the strategy block).
+            boolean isPublic = field.getModifiers().contains(Modifier.PUBLIC);
+            boolean isFinal = field.getModifiers().contains(Modifier.FINAL);
+            boolean isPrivate = field.getModifiers().contains(Modifier.PRIVATE);
+            boolean inherited = field.getEnclosingElement() != classType;
+            // Reflection-handle binding for everything the generated mapping
+            // cannot touch directly (issue #286 review): private fields, and
+            // non-public fields declared outside the mapped class's package —
+            // the mapping is not a subclass of the declaring type, so a
+            // cross-package protected/package-private superclass field needs
+            // the handle exactly like runtime reflection does.
+            boolean reflectionHandle = isPrivate
+                    || (!isPublic && !enclosingPackageName((TypeElement) field.getEnclosingElement())
+                            .equals(mappedPackage));
+            String capitalized = Character.toUpperCase(name.charAt(0)) + name.substring(1);
+            // Annotation-bearing accessors for this property (issue #286
+            // review): resolved by shape, INDEPENDENT of binding strategy —
+            // public 0-arg getter (isX only for boolean/Boolean), then the
+            // public 1-arg setter: the runtime bridge's accessorsFirst
+            // universe, which reads annotations regardless of field
+            // visibility. Public fields, final fields, and visibility-
+            // suppressed getters all still contribute annotations here.
+            javax.lang.model.element.ExecutableElement annGetter =
+                    publicGetters.get("get" + capitalized);
+            if (annGetter == null
+                    && (typeName.equals("boolean") || typeName.equals("java.lang.Boolean"))) {
+                annGetter = publicGetters.get("is" + capitalized);
+            }
+            javax.lang.model.element.ExecutableElement annSetter =
+                    publicSetters.get("set" + capitalized);
+
             // Apply naming strategy
             String jsonName = namingStrategy.transform(name);
             JqField jqField = field.getAnnotation(JqField.class);
@@ -463,6 +517,12 @@ public class JqMapperProcessor extends AbstractProcessor {
                         field);
                 return null;
             }
+            // Bridge rename over the property, runtime selfThenAccessors
+            // order (field, getter, setter) — hoisted because the #95.2
+            // parity gate below and the jsonName logic both read it.
+            String bridgedRename = bridgeRename(field);
+            if (bridgedRename == null && annGetter != null) bridgedRename = bridgeRename(annGetter);
+            if (bridgedRename == null && annSetter != null) bridgedRename = bridgeRename(annSetter);
             String jqExpr;
             if (jqField != null) {
                 jqExpr = jqField.value();
@@ -478,40 +538,41 @@ public class JqMapperProcessor extends AbstractProcessor {
                 // bridge renames apply only without one
                 if (jqName != null) {
                     jsonName = jqName;
-                } else {
-                    // Accessor-placed bridge annotations (issue #286): the
-                    // runtime bridge reads field-then-getter-then-setter; the
-                    // processor now merges identically. The probes here are
-                    // the conventional accessors (public fields with no
-                    // methods find none); the access-strategy resolution
-                    // below re-derives its own getter/setter names.
-                    String cap = Character.toUpperCase(name.charAt(0)) + name.substring(1);
-                    Element getterEl = methodElements.get("get" + cap);
-                    if (getterEl == null) getterEl = methodElements.get("is" + cap);
-                    Element setterEl = methodElements.get("set" + cap);
-                    String renamed = bridgeWithAccessors(field, getterEl, setterEl,
-                            JqMapperProcessor::bridgeRename);
-                    if (renamed != null) jsonName = renamed;
+                } else if (bridgedRename != null) {
+                    jsonName = bridgedRename;
                 }
                 jqExpr = fieldProgram(jsonName);
             }
 
-            // Determine access strategy
-            boolean isPublic = field.getModifiers().contains(Modifier.PUBLIC);
-            boolean isFinal = field.getModifiers().contains(Modifier.FINAL);
-            boolean isPrivate = field.getModifiers().contains(Modifier.PRIVATE);
-            String capitalized = Character.toUpperCase(name.charAt(0)) + name.substring(1);
+            // Jackson parity (runtime #95.2 mirror, issue #286 review): a
+            // non-public field with neither a public getter nor a public
+            // setter (the runtime resolves accessors via Class.getMethod,
+            // public-only) and no explicit opt-in (@JqField, or a bridge
+            // rename on the field or an accessor) is not a property —
+            // ClassMapping.forClass skips it silently, so binding or
+            // serializing it through a reflection handle would diverge from
+            // reflection (and previously crashed mapping init with
+            // NoSuchFieldException or failed to compile). Inherited private
+            // and cross-package protected fields stay bindable exactly when
+            // the runtime binds them: public accessors, or the opt-in, plus
+            // the F_ handle walk for reads/writes.
+            if (!isPublic && annGetter == null && annSetter == null
+                    && jqField == null && bridgedRename == null) {
+                continue;
+            }
+
+            // Determine access strategy (visibility flags hoisted above)
 
             // Getter: public field, getX(), isX() for boolean.
             // AutoDetect NONE suppresses getX/isX binding (issue #89) -> setAccessible fallback
             String getterName;
             if (isPublic) {
                 getterName = null; // direct field access
-            } else if (!noGetters[0] && methods.contains("get" + capitalized)) {
+            } else if (!noGetters[0] && callableGetters.containsKey("get" + capitalized)) {
                 getterName = "get" + capitalized;
             } else if (!noGetters[1]
                        && (typeName.equals("boolean") || typeName.equals("java.lang.Boolean"))
-                       && methods.contains("is" + capitalized)) {
+                       && callableGetters.containsKey("is" + capitalized)) {
                 getterName = "is" + capitalized;
             } else {
                 getterName = null; // will use setAccessible at runtime
@@ -521,7 +582,7 @@ public class JqMapperProcessor extends AbstractProcessor {
             String setterName;
             if (isPublic && !isFinal) {
                 setterName = null; // direct field access
-            } else if (methods.contains("set" + capitalized) && !isFinal) {
+            } else if (callableSetters.containsKey("set" + capitalized) && !isFinal) {
                 setterName = "set" + capitalized;
             } else {
                 setterName = null; // will use setAccessible at runtime, or read-only
@@ -529,18 +590,17 @@ public class JqMapperProcessor extends AbstractProcessor {
 
             // Resolve field-level @JqInclude (overrides class-level), else the
             // bridged @JsonInclude default (mirrors the reflection path).
-            // The bridge checks the field first, then the getter — generated
-            // models (openapi-generator style) carry @JsonInclude on getters.
+            // The bridge checks the field first, then the getter, then the
+            // setter (selfThenAccessors) — generated models (openapi-
+            // generator style) carry @JsonInclude on getters.
             JqInclude fieldInclude = field.getAnnotation(JqInclude.class);
             String inclusion;
             if (fieldInclude != null) {
                 inclusion = fieldInclude.value().name();
             } else {
                 String bridged = bridgeInclusion(field);
-                if (bridged == null && getterName != null) {
-                    Element getter = methodElements.get(getterName);
-                    if (getter != null) bridged = bridgeInclusion(getter);
-                }
+                if (bridged == null && annGetter != null) bridged = bridgeInclusion(annGetter);
+                if (bridged == null && annSetter != null) bridged = bridgeInclusion(annSetter);
                 inclusion = bridged != null ? bridged : classInclusion;
             }
 
@@ -559,22 +619,17 @@ public class JqMapperProcessor extends AbstractProcessor {
             String fieldAccess = nativeAccess(field);
             if (fieldAccess == null) {
                 fieldAccess = resolveJacksonAccess(field, classType);
-                if (fieldAccess == null && getterName == null && setterName == null) {
-                    // No conventional accessors resolved for this property -
-                    // nothing to merge (issue #286).
-                } else if (fieldAccess == null) {
-                    Element getterEl = getterName != null ? methodElements.get(getterName) : null;
-                    Element setterEl = setterName != null ? methodElements.get(setterName) : null;
-                    fieldAccess = bridgeWithAccessors(field, getterEl, setterEl,
+                if (fieldAccess == null) {
+                    fieldAccess = bridgeWithAccessors(field, annGetter, annSetter,
                             JqMapperProcessor::accessFromMirrors);
                 }
             }
             boolean skipSer = classSkipSer
                     || "WRITE_ONLY".equals(fieldAccess)
-                    || hasJacksonJsonIgnore(methodElements.get(getterName));
+                    || hasJacksonJsonIgnore(annGetter);
             boolean skipDeser = classSkipDeser
                     || "READ_ONLY".equals(fieldAccess)
-                    || hasJacksonJsonIgnore(methodElements.get(setterName));
+                    || hasJacksonJsonIgnore(annSetter);
             AdapterInfo adapter = resolveAdapterInfo(field, field.asType(), mappingPackage);
             if (adapter == null && field.getAnnotation(JqAdapter.class) != null) return null;
             String converterField = converterClass != null && !ignored
@@ -582,16 +637,12 @@ public class JqMapperProcessor extends AbstractProcessor {
                     : null;
             if (!ignored && (field.getAnnotation(JqRequired.class) != null
                     || bridgeRequired(field, null)
-                    || Boolean.TRUE.equals(bridgeWithAccessors(field,
-                            getterName != null ? methodElements.get(getterName) : null,
-                            setterName != null ? methodElements.get(setterName) : null,
+                    || Boolean.TRUE.equals(bridgeWithAccessors(field, annGetter, annSetter,
                             JqMapperProcessor::bridgeRequiredMirror)))) {
                 propertyRequired.add(jsonName);
             }
             java.util.List<String> propAliases = new ArrayList<>(resolveElementAliases(field));
-            java.util.List<String> accessorPlaced = accessorAliases(
-                    getterName != null ? methodElements.get(getterName) : null,
-                    setterName != null ? methodElements.get(setterName) : null);
+            java.util.List<String> accessorPlaced = accessorAliases(annGetter, annSetter);
             for (String accessorAlias : accessorPlaced) {
                 if (!propAliases.contains(accessorAlias)) propAliases.add(accessorAlias);
             }
@@ -614,12 +665,17 @@ public class JqMapperProcessor extends AbstractProcessor {
             // the runtime resolveFormat (empty-pattern markers are skipped,
             // not final).
             if (propFormat == null) {
-                for (Element fmtSource : new Element[] {
-                        getterName != null ? methodElements.get(getterName) : null,
-                        setterName != null ? methodElements.get(setterName) : null}) {
+                for (Element fmtSource : new Element[] { annGetter, annSetter }) {
                     if (fmtSource == null) continue;
                     propFormat = resolveFormatSpec(fmtSource, null, typeName,
                             "'" + name + "' of " + classType.getQualifiedName());
+                    if (propFormat == null && hasPatternMarker(fmtSource)
+                            && !isNumberTypeName(typeName) && !isBooleanTypeName(typeName)) {
+                        // Invalid accessor pattern is fatal like the field's
+                        // (issue #286 review): resolveFormatSpec logged the
+                        // error; bail instead of emitting unformatted.
+                        return null;
+                    }
                     if (propFormat != null) break;
                 }
             }
@@ -627,9 +683,7 @@ public class JqMapperProcessor extends AbstractProcessor {
             // format marker wins regardless of shape, mirroring the runtime
             // resolveShape order field-then-getter-then-setter.
             if (!propStringShape && !hasFormatMarker(field)) {
-                for (Element shapeSource : new Element[] {
-                        getterName != null ? methodElements.get(getterName) : null,
-                        setterName != null ? methodElements.get(setterName) : null}) {
+                for (Element shapeSource : new Element[] { annGetter, annSetter }) {
                     if (shapeSource == null || !hasFormatMarker(shapeSource)) continue;
                     Boolean mergedShape = resolveShapeFlag(shapeSource, null, typeName,
                             field.asType(), "'" + name + "' of " + classType.getQualifiedName());
@@ -641,8 +695,8 @@ public class JqMapperProcessor extends AbstractProcessor {
             properties.add(new PropertyInfo(name, serName, typeName, jqExpr, ignored, jqField != null,
                     getterName, setterName, isPublic, inclusion, converterClass,
                     isRecordType(field.asType()), isMappedNestedType(field.asType()),
-                    skipSer, skipDeser, isPrivate, isFinal, adapter, converterField, propAliases,
-                    propFormat, propStringShape));
+                    skipSer, skipDeser, reflectionHandle, isFinal, adapter, converterField,
+                    propAliases, propFormat, propStringShape, inherited));
         }
 
         // Generate the mapping class
@@ -806,7 +860,12 @@ public class JqMapperProcessor extends AbstractProcessor {
             if (m.getAnnotationType().toString().equals("com.fasterxml.jackson.annotation.JsonProperty")) {
                 for (var entry : m.getElementValues().entrySet()) {
                     if (entry.getKey().getSimpleName().contentEquals("access")) {
-                        return entry.getValue().getValue().toString();
+                        // Explicit AUTO is not a verdict (issue #286 review):
+                        // the runtime resolveAccess skips AUTO and keeps
+                        // reading accessors; returning null lets the
+                        // accessor merge continue.
+                        String value = entry.getValue().getValue().toString();
+                        return "AUTO".equals(value) ? null : value;
                     }
                 }
             }
@@ -901,7 +960,6 @@ public class JqMapperProcessor extends AbstractProcessor {
      * forwarding and strict unknown-key checks, issue #258).
      */
     private ClassIgnored resolveJacksonIgnoredProperties(TypeElement type) {
-        java.util.Set<String> both = null;
         java.util.Set<String> deser = null;
         java.util.Set<String> ser = null;
         var seen = new java.util.HashSet<String>();
@@ -940,10 +998,11 @@ public class JqMapperProcessor extends AbstractProcessor {
                 }
                 if (names != null && !names.isEmpty()) {
                     // Directional resolution (issue #286): allowSetters waives
-                    // the deser direction, allowGetters the ser direction —
-                    // a name stays in both only when neither waives it. This
-                    // mirrors the runtime bridge exactly instead of dropping
-                    // names from both and leaving the field bound both ways.
+                    // the deser direction, allowGetters the ser direction.
+                    // Both-direction admission is computed after the walk as
+                    // deser ∩ ser, so a name waived into each side by
+                    // DIFFERENT annotations on the hierarchy still drops —
+                    // per-annotation cohort checks miss that combination.
                     if (!allowSetters) {
                         if (deser == null) deser = new java.util.LinkedHashSet<>();
                         deser.addAll(names);
@@ -951,10 +1010,6 @@ public class JqMapperProcessor extends AbstractProcessor {
                     if (!allowGetters) {
                         if (ser == null) ser = new java.util.LinkedHashSet<>();
                         ser.addAll(names);
-                    }
-                    if (!allowGetters && !allowSetters) {
-                        if (both == null) both = new java.util.LinkedHashSet<>();
-                        both.addAll(names);
                     }
                 }
             }
@@ -964,9 +1019,15 @@ public class JqMapperProcessor extends AbstractProcessor {
                 if (element instanceof TypeElement ite) queue.addLast(ite);
             }
         }
-        if (both == null && deser == null && ser == null) return ClassIgnored.NONE;
+        if (deser == null && ser == null) return ClassIgnored.NONE;
+        // Intersection admission (issue #286 review): the runtime's per-bridge
+        // ClassLevelIgnore vote reads its own deser/ser pair — a name in both
+        // sets is a full drop.
+        java.util.Set<String> both = deser != null && ser != null
+                ? new java.util.LinkedHashSet<>(deser) : java.util.Set.of();
+        if (deser != null && ser != null) both.retainAll(ser);
         return new ClassIgnored(
-                both != null ? both : java.util.Set.of(),
+                both,
                 deser != null ? deser : java.util.Set.of(),
                 ser != null ? ser : java.util.Set.of());
     }
@@ -1638,6 +1699,16 @@ public class JqMapperProcessor extends AbstractProcessor {
         return false;
     }
 
+    /** Package-qualified name of the package declaring {@code type}. */
+    private static String enclosingPackageName(TypeElement type) {
+        Element current = type.getEnclosingElement();
+        while (current != null && current.getKind() != ElementKind.PACKAGE) {
+            current = current.getEnclosingElement();
+        }
+        return current instanceof javax.lang.model.element.PackageElement pkg
+                ? pkg.getQualifiedName().toString() : "";
+    }
+
     /**
      * True when the element carries a pattern-bearing format marker (bail
      * check): a native pattern, or a bridged pattern member. Shape-only and
@@ -1944,7 +2015,16 @@ public class JqMapperProcessor extends AbstractProcessor {
                         Object value = entry.getValue().getValue();
                         if (value instanceof javax.lang.model.type.DeclaredType dt
                                 && dt.asElement() instanceof TypeElement builderType) {
-                            builderName = builderType.getQualifiedName().toString();
+                            String candidate = builderType.getQualifiedName().toString();
+                            // Explicit builder=Void is the none-sentinel, not
+                            // a builder class (issue #286 review): resolve as
+                            // unconfigured so codegen proceeds normally
+                            // instead of erroring on "Builder java.lang.Void
+                            // needs a no-arg constructor", matching the
+                            // runtime bridge's Void check.
+                            if (!candidate.equals("java.lang.Void")) {
+                                builderName = candidate;
+                            }
                         }
                     }
                 }
@@ -2300,14 +2380,22 @@ public class JqMapperProcessor extends AbstractProcessor {
                          String converterField, java.util.List<String> aliases,
                          io.hyperfoil.tools.jjq.mapper.JqFormat.Spec format, boolean stringShape) {}
 
-    /** Metadata for a single POJO field. */
+    /**
+     * Metadata for a single POJO field. {@code privateField} means "binds
+     * through a cached reflection handle": private fields, and non-public
+     * fields declared outside the mapped class's package (issue #286
+     * review) — the same F_ handle machinery as runtime reflection.
+     * {@code inheritedField} marks superclass-declared fields, whose F_
+     * lookup must walk the chain (plain getDeclaredField misses them).
+     */
     record PropertyInfo(String name, String jsonName, String typeName, String jqExpr, boolean ignored, boolean hasJqField,
                         String getterName, String setterName, boolean isPublicField, String inclusion,
                         String converterClass, boolean nestedRecord, boolean nestedMapped,
                         boolean skipSerialize, boolean skipDeserialize,
                         boolean privateField, boolean finalField, AdapterInfo adapter,
                         String converterField, java.util.List<String> aliases,
-                        io.hyperfoil.tools.jjq.mapper.JqFormat.Spec format, boolean stringShape) {}
+                        io.hyperfoil.tools.jjq.mapper.JqFormat.Spec format, boolean stringShape,
+                        boolean inheritedField) {}
 
     /**
      * Shared {@code CONV_} field name per converter class, first-seen order

@@ -119,6 +119,26 @@ public abstract non-sealed class GeneratedMapping<T> implements Mapping<T> {
     }
 
     /**
+     * Field lookup that walks the superclass chain from {@code start}
+     * (inherited fields, issue #286): plain {@code getDeclaredField} on the
+     * mapped class only searches that class and misses superclass fields.
+     * Generated mappings use this to initialize F_ handles of
+     * superclass-declared private and cross-package fields.
+     */
+    protected static java.lang.reflect.Field findDeclaredField(Class<?> start, String name)
+            throws NoSuchFieldException {
+        for (Class<?> level = start; level != null; level = level.getSuperclass()) {
+            try {
+                return level.getDeclaredField(name);
+            } catch (NoSuchFieldException e) {
+                // keep walking up
+            }
+        }
+        throw new NoSuchFieldException(
+                "No field '" + name + "' declared on " + start.getName() + " or superclasses");
+    }
+
+    /**
      * Require a scalar (non-container) value for scalar conversion. Returns the
      * value unchanged for nulls and scalars (downstream {@code asX} accessors
      * keep their lenient defaults); throws a shape-mismatch error for arrays

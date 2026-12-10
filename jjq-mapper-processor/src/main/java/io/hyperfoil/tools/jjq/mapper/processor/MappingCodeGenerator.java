@@ -2059,7 +2059,7 @@ final class MappingCodeGenerator {
         return new JqMapperProcessor.PropertyInfo(
                 "_anyValue", "_anyValue", valueTypeName, null, false, false,
                 null, null, false, "ALWAYS", null, false, false,
-                false, false, false, false, null, null, java.util.List.of(), null, false);
+                false, false, false, false, null, null, java.util.List.of(), null, false, false);
     }
 
     /** Return the Java default value literal for a type name. */
@@ -2465,9 +2465,17 @@ final class MappingCodeGenerator {
             sb.append("        try {\n");
             for (var prop : fallbackProps) {
                 String handle = "F_" + prop.name().toUpperCase();
-                sb.append("            ").append(handle).append(" = ")
-                  .append(classSimpleName).append(".class.getDeclaredField(\"")
-                  .append(prop.name()).append("\");\n");
+                sb.append("            ").append(handle).append(" = ");
+                // Inherited fields live on a superclass (issue #286 review):
+                // plain getDeclaredField searches only the mapped class and
+                // would crash the mapping at class init — walk the chain.
+                if (prop.inheritedField()) {
+                    sb.append("findDeclaredField(").append(classSimpleName)
+                      .append(".class, \"").append(prop.name()).append("\");\n");
+                } else {
+                    sb.append(classSimpleName).append(".class.getDeclaredField(\"")
+                      .append(prop.name()).append("\");\n");
+                }
                 sb.append("            ").append(handle).append(".setAccessible(true);\n");
             }
             sb.append("        } catch (NoSuchFieldException _e) {\n");
@@ -3340,7 +3348,7 @@ final class MappingCodeGenerator {
         return new JqMapperProcessor.PropertyInfo(
                 p.name(), p.jsonName(), p.typeName(), null, false, false,
                 null, null, false, "ALWAYS", p.converterClass(), false, false,
-                false, false, false, false, null, p.converterField(), java.util.List.of(), null, false);
+                false, false, false, false, null, p.converterField(), java.util.List.of(), null, false, false);
     }
 
     /**

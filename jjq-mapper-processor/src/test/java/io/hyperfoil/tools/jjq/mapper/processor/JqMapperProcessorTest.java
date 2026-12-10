@@ -2738,17 +2738,25 @@ class JqMapperProcessorTest {
     }
 
     @Test
-    void generatedMapping_privateFieldWithoutSetterBindsBothWays() throws Exception {
-        // No getter and no setter: the runtime reads/writes via setAccessible;
-        // generated code must use the same field fallback on both directions.
+    void generatedMapping_privateFieldWithoutAccessorsDropsLikeJackson() throws Exception {
+        // Runtime #95.2 Jackson parity (issue #286 review): a non-public
+        // field with neither a public getter nor a public setter and no
+        // explicit opt-in (no @JqField, no bridge rename) is not a property
+        // on either face — ClassMapping.forClass skips it and the parity
+        // gate mirrors that; binding it through a reflection handle would
+        // diverge from reflection. The opt-in below keeps the handle path
+        // covered: a bridge rename makes the field bind both directions.
         String source = """
                 package test;
 
+                import com.fasterxml.jackson.annotation.JsonProperty;
                 import io.hyperfoil.tools.jjq.mapper.JqMapped;
 
                 @JqMapped
                 public class NoAccessors {
                     private String secret = "default";
+                    @JsonProperty("opted")
+                    private String opted = "default";
 
                     public NoAccessors() {}
                 }
@@ -2759,12 +2767,19 @@ class JqMapperProcessorTest {
 
         var secretField = pojoClass.getDeclaredField("secret");
         secretField.setAccessible(true);
-        JqValue json = JqValues.parse("{\"secret\":\"s3cr3t\"}");
-        Object p = mapper.fromJqValue(json, pojoClass);
-        assertEquals("s3cr3t", secretField.get(p));
+        var optedField = pojoClass.getDeclaredField("opted");
+        optedField.setAccessible(true);
+        Object p = mapper.fromJqValue(
+                JqValues.parse("{\"secret\":\"s3cr3t\",\"opted\":\"picked\"}"), pojoClass);
+        // No accessors and no opt-in: dropped, never bound.
+        assertEquals("default", secretField.get(p));
+        // The bridge rename opts the field in: bound both ways via the
+        // reflection handle, like the runtime's setAccessible fallback.
+        assertEquals("picked", optedField.get(p));
 
         String out = mapper.toJqValue(p).toJsonString();
-        assertTrue(out.contains("\"secret\":\"s3cr3t\""), out);
+        assertFalse(out.contains("\"secret\""), out);
+        assertTrue(out.contains("\"opted\":\"picked\""), out);
     }
 
     @Test
@@ -3305,7 +3320,9 @@ class JqMapperProcessorTest {
         assertEquals("n", pojoClass.getField("name").get(p));
         assertNull(pojoClass.getField("hidden").get(p));
         assertEquals(Map.of("k", "v"), pojoClass.getMethod("extrasMap").invoke(p));
-        assertEquals("{\"name\":\"n\",\"extras\":{\"k\":\"v\"}}", mapper.toJson(p));
+        // extras: package-private, final, accessorless — not a property on
+        // either face (#95.2 parity, issue #286 review).
+        assertEquals("{\"name\":\"n\"}", mapper.toJson(p));
     }
 
     @Test
@@ -3527,10 +3544,13 @@ class JqMapperProcessorTest {
         assertEquals("init", anyPojoClass.getField("hidden").get(p));
         assertEquals("keep", anyPojoClass.getMethod("getSecret").invoke(p));
         assertEquals(Map.of("k", "v"), anyPojoClass.getMethod("extrasMap").invoke(p));
-        assertEquals("{\"name\":\"n\",\"extras\":{\"k\":\"v\"}}", mapper.toJson(p));
-        assertEquals("{\"name\":\"n\",\"extras\":{\"k\":\"v\"}}", new String(mapper.toJsonBytes(p),
+        // The package-private final extras field has no accessors and no
+        // opt-in: runtime #95.2 parity (issue #286 review) drops it from
+        // serialization too — only the any-setter map keeps the data.
+        assertEquals("{\"name\":\"n\"}", mapper.toJson(p));
+        assertEquals("{\"name\":\"n\"}", new String(mapper.toJsonBytes(p),
                 java.nio.charset.StandardCharsets.UTF_8));
-        assertEquals("{\"name\":\"n\",\"extras\":{\"k\":\"v\"}}", mapper.toJqValue(p).toJsonString());
+        assertEquals("{\"name\":\"n\"}", mapper.toJqValue(p).toJsonString());
 
         // DirectReader + strict mode on POJO without any-setter
         Object direct = mapper.fromJson("{\"name\":\"n\",\"hidden\":\"x\"}", strictPojoClass);
@@ -4871,12 +4891,14 @@ class JqMapperProcessorTest {
         var privField = pojoClass.getDeclaredField("priv");
         privField.setAccessible(true);
 
+        // priv: private, accessorless, not opted in — runtime #95.2 parity
+        // (issue #286 review) drops it on both faces, so it never binds.
         JqValue orderedJson = JqValues.parse("{\"a\":\"x\",\"b\":2,\"c\":true,\"priv\":\"s\"}");
         Object ordered = mapper.fromJqValue(orderedJson, pojoClass);
         assertEquals("x", pojoClass.getField("a").get(ordered));
         assertEquals(2, pojoClass.getField("b").get(ordered));
         assertEquals(true, pojoClass.getField("c").get(ordered));
-        assertEquals("s", privField.get(ordered));
+        assertNull(privField.get(ordered));
 
         // Out-of-order takes the fallback with the same result
         Object shuffled = mapper.fromJqValue(
@@ -4884,12 +4906,12 @@ class JqMapperProcessorTest {
         assertEquals("x", pojoClass.getField("a").get(shuffled));
         assertEquals(2, pojoClass.getField("b").get(shuffled));
         assertEquals(true, pojoClass.getField("c").get(shuffled));
-        assertEquals("s", privField.get(shuffled));
+        assertNull(privField.get(shuffled));
 
         // Extra keys are ignored with the same result
         Object extra = mapper.fromJqValue(
                 JqValues.parse("{\"a\":\"x\",\"b\":2,\"c\":true,\"priv\":\"s\",\"z\":9}"), pojoClass);
-        assertEquals("s", privField.get(extra));
+        assertNull(privField.get(extra));
 
         // Absent keys keep initializers; explicit nulls still write
         Object missing = mapper.fromJqValue(JqValues.parse("{\"a\":\"x\"}"), pojoClass);
