@@ -128,6 +128,9 @@ final class EndpointReport {
                 if (ann.target().kind() != AnnotationTarget.Kind.METHOD) continue;
                 MethodInfo method = ann.target().asMethod();
                 ClassInfo resource = method.declaringClass();
+                if (RestModelDiscovery.isRestClient(index, resource)) {
+                    continue;
+                }
                 String path = joinPath(pathOf(resource), pathOf(method));
                 String verb = httpMethod.withoutPackagePrefix();
                 classifyRequest(index, entries, verb, path, method, restReplacement);

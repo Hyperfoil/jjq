@@ -11,6 +11,7 @@ import java.util.concurrent.CompletableFuture;
 
 import org.eclipse.microprofile.rest.client.inject.RegisterRestClient;
 import org.jboss.jandex.Index;
+import org.jboss.resteasy.reactive.RestForm;
 import org.junit.jupiter.api.Test;
 
 import com.fasterxml.jackson.annotation.JsonAnySetter;
@@ -20,6 +21,7 @@ import com.fasterxml.jackson.annotation.JsonTypeInfo;
 import io.hyperfoil.tools.jjq.value.JqValue;
 import io.vertx.core.json.JsonArray;
 import io.vertx.core.json.JsonObject;
+import jakarta.ws.rs.BeanParam;
 import jakarta.ws.rs.Consumes;
 import jakarta.ws.rs.GET;
 import jakarta.ws.rs.POST;
@@ -40,6 +42,8 @@ class RestModelDiscoveryTest {
     public record ListItem(String name) {}
     public record ArrayItem(long value) {}
     public record ClientBody(String label) {}
+    public record ClientRequest(String payload) {}
+    public record ClientPart(String value) {}
     public record ClientListItem(String key) {}
     public record ClientArrayItem(int rank) {}
     public record AnyValue(String detail) {}
@@ -154,6 +158,99 @@ class RestModelDiscoveryTest {
         @Path("/arr")
         @Produces("application/json")
         ClientArrayItem[] getArray();
+
+        @POST
+        @Path("/send")
+        @Consumes("application/json")
+        @Produces("text/plain")
+        String send(ClientRequest request);
+
+        @POST
+        @Path("/upload")
+        @Consumes("multipart/form-data")
+        String upload(@RestForm ClientPart part);
+    }
+
+    /** Programmatic MP client: no {@code @RegisterRestClient} required. */
+    @Path("/programmatic")
+    interface ProgrammaticClient {
+        @GET
+        @Produces("application/json")
+        ClientBody get();
+    }
+
+    public record ServerResponse(String id) {}
+
+    /** JAX-RS server resource declared as an implemented interface. */
+    interface ServerApi {
+        @POST
+        @Consumes("application/json")
+        ServerResponse create(ServerBody body);
+    }
+
+    @Path("/server-api")
+    static class ServerApiImpl implements ServerApi {
+        @Override
+        public ServerResponse create(ServerBody body) {
+            return null;
+        }
+    }
+
+    public record MultipartPart(String value) {}
+
+    public static class MultipartForm {
+        @RestForm
+        public MultipartPart part;
+    }
+
+    @Path("/multipart")
+    static class MultipartResource {
+        @POST
+        @Consumes("multipart/form-data")
+        public String upload(@RestForm MultipartPart part) {
+            return "ok";
+        }
+
+        @POST
+        @Path("/bean")
+        @Consumes("multipart/form-data")
+        public String uploadBean(@BeanParam MultipartForm form) {
+            return "ok";
+        }
+    }
+
+    public static class ExternalRoot {
+        public ExternalNested nested;
+    }
+
+    public static class ExternalNested {
+        public String value;
+    }
+
+    @JsonTypeInfo(use = JsonTypeInfo.Id.NAME, property = "kind")
+    @JsonSubTypes(@JsonSubTypes.Type(value = ExternalPolySub.class, name = "sub"))
+    public static class ExternalPoly {
+    }
+
+    public static class ExternalPolySub extends ExternalPoly {
+        public String value;
+    }
+
+    static class ExternalPolyResource {
+        @POST
+        @Consumes("application/json")
+        public String create(ExternalPoly body) {
+            return "ok";
+        }
+    }
+
+    @Path("/external")
+    static class ExternalResource {
+        @POST
+        @Consumes("application/json")
+        public String create(ExternalRoot root) {
+            return "ok";
+        }
     }
 
     @Test
@@ -162,6 +259,7 @@ class RestModelDiscoveryTest {
                 ServerResource.class, RemoteClient.class,
                 ServerBody.class, NestedModel.class, ListItem.class, ArrayItem.class,
                 ClientBody.class, ClientListItem.class, ClientArrayItem.class,
+                ClientRequest.class, ClientPart.class,
                 AnyPojo.class, AnyValue.class,
                 PolyBase.class, SubA.class, SubB.class);
 
@@ -174,6 +272,14 @@ class RestModelDiscoveryTest {
         assertTrue(res.readBodyTypes().contains(ClientBody.class.getName()));
         assertTrue(res.readBodyTypes().contains(ClientListItem.class.getName()));
         assertTrue(res.readBodyTypes().contains(ClientArrayItem.class.getName()));
+        // MP REST Client direction follows the spec: @Consumes describes the
+        // outbound body, so a client request type is never a read target even
+        // though it belongs to the model closure.
+        assertFalse(res.readBodyTypes().contains(ClientRequest.class.getName()));
+        assertTrue(res.allModelTypes().contains(ClientRequest.class.getName()));
+        // Likewise a client multipart part is outbound only.
+        assertFalse(res.readBodyTypes().contains(ClientPart.class.getName()));
+        assertTrue(res.allModelTypes().contains(ClientPart.class.getName()));
 
         assertTrue(res.readListElementTypes().contains(ListItem.class.getName()));
         assertTrue(res.readListElementTypes().contains(ClientListItem.class.getName()));
@@ -201,6 +307,53 @@ class RestModelDiscoveryTest {
         assertFalse(res.allModelTypes().contains(InputStream.class.getName()));
         assertFalse(res.allModelTypes().contains(JqValue.class.getName()));
         assertFalse(res.allModelTypes().contains(Response.class.getName()));
+    }
+
+    @Test
+    void distinguishesServerResourceInterfacesFromClients() throws Exception {
+        var index = Index.of(ServerApi.class, ServerApiImpl.class,
+                ServerBody.class, ServerResponse.class,
+                ProgrammaticClient.class, ClientBody.class);
+
+        RestModelDiscovery.Result res = RestModelDiscovery.discover(index);
+
+        // An implemented interface is a server resource: its parameter is a
+        // request body and its return type is not a DirectReader target.
+        assertTrue(res.readBodyTypes().contains(ServerBody.class.getName()));
+        assertFalse(res.readBodyTypes().contains(ServerResponse.class.getName()));
+        // A programmatic client needs no @RegisterRestClient; its response
+        // type is still a DirectReader target.
+        assertTrue(res.readBodyTypes().contains(ClientBody.class.getName()));
+    }
+
+    @Test
+    void discoversMultipartRestFormAndBeanParamParts() throws Exception {
+        var index = Index.of(MultipartResource.class, MultipartForm.class, MultipartPart.class);
+
+        RestModelDiscovery.Result res = RestModelDiscovery.discover(index);
+
+        assertTrue(res.allModelTypes().contains(MultipartPart.class.getName()));
+        assertTrue(res.readBodyTypes().contains(MultipartPart.class.getName()));
+    }
+
+    @Test
+    void expandsUnindexedExternalClassHierarchyThroughClassLoader() throws Exception {
+        var index = Index.of(ExternalResource.class);
+
+        RestModelDiscovery.Result res = RestModelDiscovery.discover(index);
+
+        assertTrue(res.allModelTypes().contains(ExternalRoot.class.getName()));
+        assertTrue(res.allModelTypes().contains(ExternalNested.class.getName()));
+    }
+
+    @Test
+    void expandsUnindexedExternalSubtypeAnnotations() throws Exception {
+        var index = Index.of(ExternalPolyResource.class);
+
+        RestModelDiscovery.Result res = RestModelDiscovery.discover(index);
+
+        assertTrue(res.allModelTypes().contains(ExternalPoly.class.getName()));
+        assertTrue(res.allModelTypes().contains(ExternalPolySub.class.getName()));
     }
 
     @Test

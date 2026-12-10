@@ -2,6 +2,26 @@
 
 ## [Unreleased] - 0.2.4
 
+- `jjq-quarkus`: fix REST model discovery, native-image reflection, and the
+  polymorphic codegen cap (issue #287). JAX-RS resource interfaces with a
+  concrete implementation are now classified as server resources, so their
+  request bodies stay read targets instead of generating response readers,
+  and they no longer appear in the server endpoint report. Client media
+  directions follow the MicroProfile REST Client spec (`@Consumes` is the
+  outbound body, `@Produces` the inbound response). Native-image reflection
+  now covers `@JqMapped` fields, `@JqBuilder`/`@JqConverter` and Jackson
+  builder classes, multipart `@RestForm`/`@BeanParam` parts, polymorphic
+  family bases and subtypes, Hibernate
+  `@JdbcTypeCode(SqlTypes.JSON / JSON_ARRAY)` fields, reflective enum
+  fallbacks, and external unindexed JAR hierarchies via a deployment
+  classloader fallback. Enum discovery no longer stops when no bridge
+  module is present, so native `@JqEnum`/`@JqName` enums also get compiled
+  bindings (or reflection registration when the binding cannot be
+  expressed). Polymorphic families and key-presence rules with
+  more than ten entries no longer fail augmentation: `Map.ofEntries` and
+  varargs `List.of` replace the fixed-arity overloads. DTOs behind
+  dynamically built `Response` entities and `ExceptionMapper` bodies remain
+  explicitly registration-only (documented in `jjq-quarkus/README.md`).
 - `jjq-quarkus`: `quarkus.jjq.rest-replacement` now defaults on when jjq
   is the sole JSON REST engine, making plain, Jackson-annotated, and
   JSON-B-annotated models work across server and client without

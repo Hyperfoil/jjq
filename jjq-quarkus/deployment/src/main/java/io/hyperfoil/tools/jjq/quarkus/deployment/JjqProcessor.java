@@ -19,8 +19,11 @@ import java.util.Set;
 
 import org.jboss.jandex.AnnotationInstance;
 import org.jboss.jandex.AnnotationTarget;
+import org.jboss.jandex.AnnotationValue;
 import org.jboss.jandex.DotName;
 import org.jboss.jandex.IndexView;
+import org.jboss.jandex.MethodInfo;
+import org.jboss.jandex.Type;
 import org.jboss.logging.Logger;
 
 import io.hyperfoil.tools.jjq.jakarta.JqBadRequestException;
@@ -212,6 +215,17 @@ public class JjqProcessor {
     private static final DotName JQ_NAME = DotName.createSimple("io.hyperfoil.tools.jjq.mapper.JqName");
     private static final DotName JQ_KEYS = DotName.createSimple("io.hyperfoil.tools.jjq.mapper.JqKeys");
     private static final DotName JQ_ENUM = DotName.createSimple("io.hyperfoil.tools.jjq.mapper.JqEnum");
+    private static final DotName JQ_BUILDER = DotName.createSimple("io.hyperfoil.tools.jjq.mapper.JqBuilder");
+    private static final DotName JQ_CONVERTER = DotName.createSimple("io.hyperfoil.tools.jjq.mapper.JqConverter");
+    private static final DotName JSON_DESERIALIZE =
+            DotName.createSimple("com.fasterxml.jackson.databind.annotation.JsonDeserialize");
+    private static final DotName TOOLS_JSON_DESERIALIZE =
+            DotName.createSimple("tools.jackson.databind.annotation.JsonDeserialize");
+    private static final DotName JDBC_TYPE_CODE =
+            DotName.createSimple("org.hibernate.annotations.JdbcTypeCode");
+    private static final DotName VOID = DotName.createSimple("java.lang.Void");
+    private static final int SQL_JSON = 3001;
+    private static final int SQL_JSON_ARRAY = 3018;
     private static final DotName JSON_TYPE_INFO =
             DotName.createSimple("com.fasterxml.jackson.annotation.JsonTypeInfo");
     private static final DotName SINGLETON = DotName.createSimple(Singleton.class.getName());
@@ -730,11 +744,9 @@ public class JjqProcessor {
     @BuildStep
     void discoverEnumBindings(CombinedIndexBuildItem combinedIndex, CurateOutcomeBuildItem curateOutcome,
             BuildProducer<JjqEnumBindingBuildItem> enumBindings,
-            BuildProducer<GeneratedBeanBuildItem> generatedBeans) {
+            BuildProducer<GeneratedBeanBuildItem> generatedBeans,
+            BuildProducer<ReflectiveClassBuildItem> reflective) {
         List<String> selectedBridges = bridgeClassNames(curateOutcome.getApplicationModel().getDependencies());
-        if (selectedBridges.isEmpty()) {
-            return;
-        }
         ClassLoader cl = Thread.currentThread().getContextClassLoader();
         List<AnnotationBridge> bridges = new ArrayList<>();
         for (String name : selectedBridges) {
@@ -797,16 +809,26 @@ public class JjqProcessor {
             } catch (JqMapperException e) {
                 // Malformed bridge metadata: keep the reflective timing
                 // (failure at first use) instead of failing the build.
+                registerReflectiveEnum(reflective, enumName,
+                        "jjq: enum handler metadata could not be resolved");
                 continue;
             }
             try {
                 generateEnumBinding(output, enumType, handlers);
             } catch (IllegalArgumentException e) {
                 LOG.warnf("jjq: %s, type will use reflection-based enum handling", e.getMessage());
+                registerReflectiveEnum(reflective, enumName,
+                        "jjq: enum uses the reflection-based fallback");
                 continue;
             }
             enumBindings.produce(new JjqEnumBindingBuildItem(enumName, enumBindingClassNameFor(enumName)));
         }
+    }
+
+    private static void registerReflectiveEnum(BuildProducer<ReflectiveClassBuildItem> reflective,
+            String enumName, String reason) {
+        reflective.produce(ReflectiveClassBuildItem.builder(enumName)
+                .methods().constructors().fields().reason(reason).build());
     }
 
     /**
@@ -2466,16 +2488,63 @@ public class JjqProcessor {
 
     @BuildStep
     void registerForReflection(JjqRestReplacementBuildItem restReplacement,
+            CombinedIndexBuildItem combinedIndex,
             List<JjqMappedTypeBuildItem> mappedTypes,
+            List<JjqPolyFamilyBuildItem> polyFamilies,
             List<JjqRestModelsBuildItem> restModelItems,
             BuildProducer<ReflectiveClassBuildItem> reflective) {
-        Set<String> registered = new LinkedHashSet<>();
+        IndexView index = combinedIndex.getIndex();
+        ClassLoader loader = Thread.currentThread().getContextClassLoader();
+        Set<String> models = new LinkedHashSet<>();
+        if (restReplacement.enabled()) {
+            models.addAll(JjqRestModelsBuildItem.single(restModelItems).allModelTypes());
+        }
+
+        Set<DotName> roots = new LinkedHashSet<>();
         for (JjqMappedTypeBuildItem type : mappedTypes) {
-            registered.add(type.getClassName());
-            reflective.produce(ReflectiveClassBuildItem.builder(type.getClassName())
-                    .methods().constructors()
-                    .reason("jjq: @JqMapped record components accessed by generated mappings")
+            roots.add(DotName.createSimple(type.getClassName()));
+        }
+        for (JjqPolyFamilyBuildItem family : polyFamilies) {
+            roots.add(DotName.createSimple(family.getClassName()));
+        }
+
+        // Hibernate stores these fields as JSON through the jjq FormatMapper;
+        // the runtime reflection fallback needs the field and nested model
+        // metadata in native images, independent of REST replacement mode.
+        List<Type> hibernateJsonFields = new ArrayList<>();
+        for (AnnotationInstance annotation : index.getAnnotations(JDBC_TYPE_CODE)) {
+            if (isJsonJdbcType(annotation)) {
+                Type type = jdbcTypeTarget(annotation.target());
+                if (type != null) {
+                    hibernateJsonFields.add(type);
+                }
+            }
+        }
+        models.addAll(RestModelDiscovery.expandTypes(index, hibernateJsonFields, loader));
+
+        // Builder and converter classes are referenced only from
+        // annotations, so the model closure never reaches them. Register
+        // them for the reflection fallback used when a generated mapping is
+        // absent or the enum/creator path is not directly expressible.
+        for (DotName annotationName : List.of(JQ_BUILDER, JQ_CONVERTER,
+                JSON_DESERIALIZE, TOOLS_JSON_DESERIALIZE)) {
+            for (AnnotationInstance annotation : index.getAnnotations(annotationName)) {
+                DotName target = reflectedAnnotationClass(annotation, annotationName);
+                if (target != null && !VOID.equals(target)) {
+                    roots.add(target);
+                }
+            }
+        }
+
+        models.addAll(RestModelDiscovery.expand(index, roots, loader));
+
+        for (String modelClass : models) {
+            reflective.produce(ReflectiveClassBuildItem.builder(modelClass)
+                    .methods().constructors().fields()
+                    .reason("jjq: native-image reflection for model types")
                     .build());
+        }
+        for (JjqMappedTypeBuildItem type : mappedTypes) {
             // Weak: the processor may not have run for this type (documented
             // reflection fallback) — a missing class must not fail the build.
             reflective.produce(ReflectiveClassBuildItem.builder(type.getMappingClassName())
@@ -2483,18 +2552,40 @@ public class JjqProcessor {
                     .reason("jjq: generated mapping fallback loading (JqMapper.loadGenerated)")
                     .build());
         }
-        if (restReplacement.enabled()) {
-            RestModelDiscovery.Result discovered =
-                    JjqRestModelsBuildItem.single(restModelItems);
-            for (String modelClass : discovered.allModelTypes()) {
-                if (registered.add(modelClass)) {
-                    reflective.produce(ReflectiveClassBuildItem.builder(modelClass)
-                            .methods().constructors().fields()
-                            .reason("jjq: REST model discovered under quarkus.jjq.rest-replacement")
-                            .build());
-                }
-            }
+    }
+
+    private static boolean isJsonJdbcType(AnnotationInstance annotation) {
+        AnnotationValue value = annotation.value();
+        if (value == null || value.kind() != AnnotationValue.Kind.INTEGER) {
+            return false;
         }
+        int code = value.asInt();
+        return code == SQL_JSON || code == SQL_JSON_ARRAY;
+    }
+
+    private static Type jdbcTypeTarget(AnnotationTarget target) {
+        return switch (target.kind()) {
+            case FIELD -> target.asField().type();
+            case METHOD -> {
+                MethodInfo method = target.asMethod();
+                yield method.returnType().kind() == Type.Kind.VOID ? null : method.returnType();
+            }
+            default -> null;
+        };
+    }
+
+    private static DotName reflectedAnnotationClass(AnnotationInstance annotation,
+            DotName annotationName) {
+        AnnotationValue value;
+        if (annotationName.equals(JSON_DESERIALIZE) || annotationName.equals(TOOLS_JSON_DESERIALIZE)) {
+            value = annotation.value("builder");
+        } else {
+            value = annotation.value();
+        }
+        if (value == null || value.kind() != AnnotationValue.Kind.CLASS) {
+            return null;
+        }
+        return value.asClass().name();
     }
 
     /**
@@ -2982,23 +3073,37 @@ public class JjqProcessor {
     }
 
     /**
-     * Fixed-arity {@code Map.of}/{@code List.of} call: every argument erases
-     * to {@code Object}, so the overload resolves by arity. Larger
-     * collections need chunked fallbacks the producer avoids.
+     * Emit a {@code Map.ofEntries(Map.entry(...), ...)} call. Unlike the
+     * fixed-arity {@code Map.of} overloads this has no ten-entry ceiling
+     * (issue #287).
      */
-    private static Expr emitOfCall(BlockCreator bc, Class<?> owner, String what, List<Expr> args, int max) {
-        if (args.size() > max) {
-            throw new IllegalStateException("jjq: " + what + " has " + args.size()
-                    + " entries, producer codegen supports up to " + max);
+    private static Expr emitMapOf(BlockCreator bc, List<Expr> keyValuePairs) {
+        List<Expr> entries = new ArrayList<>();
+        for (int i = 0; i < keyValuePairs.size(); i += 2) {
+            entries.add(bc.invokeStatic(MethodDesc.of(java.util.Map.class, "entry",
+                    java.util.Map.Entry.class, Object.class, Object.class),
+                    keyValuePairs.get(i), keyValuePairs.get(i + 1)));
         }
-        Class<?>[] params = args.stream().map(a -> Object.class).toArray(Class[]::new);
-        return bc.invokeStatic(MethodDesc.of(owner, "of", owner, params), args);
+        Expr array = bc.newArray(java.util.Map.Entry.class, entries);
+        return bc.invokeStatic(MethodDesc.of(java.util.Map.class, "ofEntries",
+                java.util.Map.class, java.util.Map.Entry[].class), array);
     }
 
     /**
-     * Emit a {@code new PolyConfig(property, Map.of(...), existing)} expression.
-     * Wire entries ride as string and class literals: direct linkage, no
-     * reflective lookup, and the subtype classes stay reachable in native.
+     * Emit a varargs {@code List.of(E...)} call, which also has no
+     * ten-element ceiling (issue #287).
+     */
+    private static Expr emitListOf(BlockCreator bc, List<Expr> elements) {
+        Expr array = bc.newArray(Object.class, elements);
+        return bc.invokeStatic(MethodDesc.of(java.util.List.class, "of",
+                java.util.List.class, Object[].class), array);
+    }
+
+    /**
+     * Emit a {@code new PolyConfig(property, Map.ofEntries(...), existing)}
+     * expression. Wire entries ride as string and class literals: direct
+     * linkage, no reflective lookup, and the subtype classes stay reachable
+     * in native.
      */
     private static Expr emitPolyConfig(BlockCreator bc, PolyConfig config) {
         List<Expr> mapArgs = new ArrayList<>();
@@ -3006,8 +3111,7 @@ public class JjqProcessor {
             mapArgs.add(Const.of(entry.getKey()));
             mapArgs.add(Const.of(entry.getValue()));
         }
-        Expr map = emitOfCall(bc, java.util.Map.class,
-                "family '" + config.property() + "' wire values", mapArgs, 20);
+        Expr map = emitMapOf(bc, mapArgs);
         return bc.new_(PolyConfig.class,
                 List.of(Const.of(config.property()), map, Const.of(config.existingProperty())));
     }
@@ -3022,7 +3126,7 @@ public class JjqProcessor {
             ruleExprs.add(bc.new_(KeyPolyConfig.KeyRule.class,
                     List.of(Const.of(rule.key()), Const.of(rule.subtype()))));
         }
-        Expr list = emitOfCall(bc, java.util.List.class, "key-presence family rules", ruleExprs, 10);
+        Expr list = emitListOf(bc, ruleExprs);
         Expr def = config.defaultSubtype() == null
                 ? Const.ofNull(Class.class)
                 : Const.of(config.defaultSubtype());
