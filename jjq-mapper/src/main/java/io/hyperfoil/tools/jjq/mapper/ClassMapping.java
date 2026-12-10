@@ -226,6 +226,7 @@ final class ClassMapping<T> implements Mapping<T> {
         boolean pojoPath = spreadConstructor == null;
         boolean directReadEligible = (anyHandlers == null || anyHandlers.setter() == null)
                 && idInfo == null && builder == null && polySer == null
+                && backRefFields.length == 0 && !hasManagedRefs
                 && (pojoPath
                         ? creator == null && constructor != null
                         : creator == null || !creator.delegating());
@@ -837,10 +838,19 @@ final class ClassMapping<T> implements Mapping<T> {
             for (AnnotationBridge bridge : bridges) {
                 if (bridge.isExplicitProperty(meta)) { explicitlyAnnotated = true; break; }
             }
+            // @JsonBackReference opts the field past the gate (issue #291
+            // review, finding 4): a private back-ref without public accessors
+            // is a detectable, linkable property.
+            boolean backRefExplicit = false;
+            for (AnnotationBridge bridge : bridges) {
+                if (bridge.resolveBackReferenceName(meta) != null) {
+                    backRefExplicit = true; break;
+                }
+            }
             if (!isPublic && !fieldAutoDetected && getter == null && setter == null
                     && jqFieldAnnotation == null
                     && resolveBridgeFieldName(meta, bridges) == null
-                    && !explicitlyAnnotated) {
+                    && !explicitlyAnnotated && !backRefExplicit) {
                 continue;
             }
             if (getter == null) {
@@ -1314,14 +1324,31 @@ final class ClassMapping<T> implements Mapping<T> {
      */
     private static FieldMapping[] resolveBackRefFields(Class<?> type, FieldMapping[] fields,
             List<AnnotationBridge> bridges) {
-        java.util.List<FieldMapping> backRefs = null;
+        // Explicit bridge detection (issue #291 review, finding 1): consult
+        // resolveBackReferenceName — NOT skip flags (skipSerialize +
+        // skipDeserialize also fire for @JsonIgnore, which must NOT trigger
+        // parent linking).
+        boolean any = false;
         for (FieldMapping field : fields) {
-            if (field.skipSerialize() && field.skipDeserialize() && field.hasSetter()) {
-                if (backRefs == null) backRefs = new ArrayList<>();
-                backRefs.add(field);
+            if (any) break;
+            for (AnnotationBridge bridge : bridges) {
+                if (bridge.resolveBackReferenceName(fieldElement(field, type)) != null) {
+                    any = true; break;
+                }
             }
         }
-        return backRefs != null ? backRefs.toArray(new FieldMapping[0]) : new FieldMapping[0];
+        if (!any) return new FieldMapping[0];
+        java.util.List<FieldMapping> backRefs = new ArrayList<>();
+        for (FieldMapping field : fields) {
+            if (!field.hasSetter()) continue;
+            for (AnnotationBridge bridge : bridges) {
+                if (bridge.resolveBackReferenceName(fieldElement(field, type)) != null) {
+                    backRefs.add(field);
+                    break;
+                }
+            }
+        }
+        return backRefs.toArray(new FieldMapping[0]);
     }
 
     /** The AnnotatedElement for a FieldMapping (its backing Field). */
@@ -1763,12 +1790,10 @@ final class ClassMapping<T> implements Mapping<T> {
         // can link back to it.
         // Back-ref linking: type-checked assignment only (#291 review).
         if (backRefFields.length > 0) {
-            Object parent = BackReferenceContext.peek();
-            if (parent != null) {
-                for (FieldMapping backRef : backRefFields) {
-                    if (backRef.type().isInstance(parent)) {
-                        backRef.writeValue(instance, parent);
-                    }
+            for (FieldMapping backRef : backRefFields) {
+                Object parent = BackReferenceContext.findCompatible(backRef.type());
+                if (parent != null) {
+                    backRef.writeValue(instance, parent);
                 }
             }
         }
