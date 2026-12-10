@@ -90,6 +90,8 @@ final class ClassMapping<T> implements Mapping<T> {
      * for records (immutable: back-refs require a setter).
      */
     private final FieldMapping[] backRefFields;
+    /** True when any field carries @JsonManagedReference: conditional push. */
+    private final boolean hasManagedRefs;
     // The bound id field for pre-registration (null when the id property
     // is not a bound field — tree-based fallback then applies).
     private final FieldMapping idField;
@@ -143,7 +145,8 @@ final class ClassMapping<T> implements Mapping<T> {
                          CreatorSpec creator, FieldMapping[] deserFields, BuilderSpec builder,
                          Set<String> required, IdInfo idInfo, Set<String> classIgnored,
                          List<AnnotationBridge> bridges, boolean mixinIgnoresUnknown,
-                         MethodHandle valueAccessor, FieldMapping[] backRefFields) {
+                         MethodHandle valueAccessor, FieldMapping[] backRefFields,
+                         boolean hasManagedRefs) {
         this.ignoresUnknown = mixinIgnoresUnknown
                 || (bridges != null && bridges.stream().anyMatch(b -> b.ignoresUnknownProperties(type)));
         this.type = type;
@@ -162,6 +165,7 @@ final class ClassMapping<T> implements Mapping<T> {
         this.idInfo = idInfo;
         this.valueAccessor = valueAccessor;
         this.backRefFields = backRefFields;
+        this.hasManagedRefs = hasManagedRefs;
         this.directSerializeEligible = computeDirectSerializeEligible();
         if (directSerializeEligible) {
             java.util.List<FieldMapping> ser = new ArrayList<>(fields.length);
@@ -581,7 +585,7 @@ final class ClassMapping<T> implements Mapping<T> {
                 creator, deser, null, required, IdInfo.resolve(type, bridges), classIgnored, bridges,
                 mixin != null && bridges.stream().anyMatch(b -> b.ignoresUnknownProperties(mixin)),
                 resolveValueAccessor(type, bridges, lookup),
-                new FieldMapping[0]); // records: immutable, no back-refs
+                new FieldMapping[0], false); // records: immutable, no back-refs
     }
 
     /**
@@ -988,7 +992,8 @@ final class ClassMapping<T> implements Mapping<T> {
                 creator, deser, builder, required, IdInfo.resolve(type, bridges), classIgnored, bridges,
                 mixin != null && bridges.stream().anyMatch(b -> b.ignoresUnknownProperties(mixin)),
                 resolveValueAccessor(type, bridges, lookup),
-                resolveBackRefFields(type, fields, bridges));
+                resolveBackRefFields(type, fields, bridges),
+                resolveHasManagedRefs(type, fields, bridges));
     }
 
     /** Find a getter method for a field: getFieldName() or isFieldName() for booleans. Returns the Method (unreflect at site). */
@@ -1317,6 +1322,30 @@ final class ClassMapping<T> implements Mapping<T> {
             }
         }
         return backRefs != null ? backRefs.toArray(new FieldMapping[0]) : new FieldMapping[0];
+    }
+
+    /** The AnnotatedElement for a FieldMapping (its backing Field). */
+    private static AnnotatedElement fieldElement(FieldMapping field, Class<?> declaring) {
+        for (Class<?> level = declaring; level != null && level != Object.class;
+                level = level.getSuperclass()) {
+            try {
+                return level.getDeclaredField(field.name());
+            } catch (NoSuchFieldException ignored) { }
+        }
+        return declaring;
+    }
+
+    /** True when any field carries @JsonManagedReference (issue #291). */
+    private static boolean resolveHasManagedRefs(Class<?> type, FieldMapping[] fields,
+            List<AnnotationBridge> bridges) {
+        for (FieldMapping field : fields) {
+            for (AnnotationBridge bridge : bridges) {
+                if (bridge.resolveManagedReferenceName(fieldElement(field, type)) != null) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     private static MethodHandle resolveValueAccessor(Class<?> type,
@@ -1732,15 +1761,20 @@ final class ClassMapping<T> implements Mapping<T> {
         // enclosing parent to fields whose @JsonBackReference suppressed
         // both wire directions. Push this instance so nested children
         // can link back to it.
+        // Back-ref linking: type-checked assignment only (#291 review).
         if (backRefFields.length > 0) {
             Object parent = BackReferenceContext.peek();
             if (parent != null) {
                 for (FieldMapping backRef : backRefFields) {
-                    backRef.writeValueRaw(instance, parent);
+                    if (backRef.type().isInstance(parent)) {
+                        backRef.writeValue(instance, parent);
+                    }
                 }
             }
         }
-        BackReferenceContext.push(instance);
+        // Conditional push: only types with @JsonManagedReference fields
+        // pay the ThreadLocal cost (review finding 5).
+        if (hasManagedRefs) BackReferenceContext.push(instance);
         try {
             for (FieldMapping field : fields) {
                 if (field.isIgnored() || field.skipDeserialize() || !field.hasSetter()) continue;
@@ -1764,7 +1798,7 @@ final class ClassMapping<T> implements Mapping<T> {
         }
         applyAnySetter(instance, value, mapper);
         } finally {
-            BackReferenceContext.pop();
+            if (hasManagedRefs) BackReferenceContext.pop();
         }
         return instance;
     }

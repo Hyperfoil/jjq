@@ -31,6 +31,7 @@ final class BackReferenceContext {
     static void pop() {
         var stack = STACK.get();
         if (!stack.isEmpty()) stack.pop();
+        if (stack.isEmpty()) STACK.remove();  // avoid thread-local leaks
     }
 
     /** The nearest enclosing parent, or null for top-level deserialization. */

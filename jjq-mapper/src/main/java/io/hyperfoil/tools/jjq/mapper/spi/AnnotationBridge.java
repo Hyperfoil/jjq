@@ -293,6 +293,40 @@ public interface AnnotationBridge {
     }
 
     /**
+     * The reference-name for a {@code @JsonManagedReference}-annotated
+     * element (issue #291): the forward direction of a bidirectional
+     * parent-child graph. When present, the enclosing parent pushes itself
+     * for the duration of this field's deserialization so nested children
+     * can auto-link.
+     *
+     * <p>The default implementation returns {@code null} (not a managed
+     * reference).</p>
+     *
+     * @param element the field or accessor carrying the annotation
+     * @return the reference name (default "defaultReference"), or null
+     */
+    default String resolveManagedReferenceName(AnnotatedElement element) {
+        return null;
+    }
+
+    /**
+     * The reference-name for a {@code @JsonBackReference}-annotated
+     * element (issue #291): the back direction of a bidirectional
+     * parent-child graph. When present during deserialization, the field
+     * receives the nearest enclosing parent of a compatible type and
+     * reference name — never a value from JSON (the wire skips it).
+     *
+     * <p>The default implementation returns {@code null} (not a back
+     * reference).</p>
+     *
+     * @param element the field or accessor carrying the annotation
+     * @return the reference name (default "defaultReference"), or null
+     */
+    default String resolveBackReferenceName(AnnotatedElement element) {
+        return null;
+    }
+
+    /**
      * Resolve a {@code @JsonCreator}-equivalent factory (static method or
      * constructor) for the type. Single-argument executables delegate
      * scalars; multi-argument executables bind properties by parameter

@@ -89,6 +89,30 @@ public class JacksonAnnotationBridge implements AnnotationBridge {
     }
 
     @Override
+    public String resolveManagedReferenceName(AnnotatedElement element) {
+        for (AnnotatedElement candidate : selfThenAccessors(element)) {
+            com.fasterxml.jackson.annotation.JsonManagedReference ref =
+                    candidate.getAnnotation(com.fasterxml.jackson.annotation.JsonManagedReference.class);
+            if (ref != null) {
+                return ref.value().isEmpty() ? "defaultReference" : ref.value();
+            }
+        }
+        return null;
+    }
+
+    @Override
+    public String resolveBackReferenceName(AnnotatedElement element) {
+        for (AnnotatedElement candidate : selfThenAccessors(element)) {
+            com.fasterxml.jackson.annotation.JsonBackReference ref =
+                    candidate.getAnnotation(com.fasterxml.jackson.annotation.JsonBackReference.class);
+            if (ref != null) {
+                return ref.value().isEmpty() ? "defaultReference" : ref.value();
+            }
+        }
+        return null;
+    }
+
+    @Override
     public boolean isIgnored(AnnotatedElement element) {
         // Field-level @JsonIgnore (both directions, issue #288 review): a
         // mixed-in view may carry it on the TARGET's field/record backing
@@ -891,7 +915,9 @@ public class JacksonAnnotationBridge implements AnnotationBridge {
                 "com.fasterxml.jackson.annotation.JsonAnyGetter",
                 "com.fasterxml.jackson.annotation.JsonAnySetter",
                 "com.fasterxml.jackson.annotation.JsonAutoDetect",
+                "com.fasterxml.jackson.annotation.JsonBackReference",
                 "com.fasterxml.jackson.annotation.JsonCreator",
+                "com.fasterxml.jackson.annotation.JsonManagedReference",
                 "com.fasterxml.jackson.annotation.JsonFormat",
                 "com.fasterxml.jackson.annotation.JsonIdentityInfo",
                 "com.fasterxml.jackson.annotation.JsonIgnore",
