@@ -205,9 +205,13 @@ final class ClassMapping<T> implements Mapping<T> {
                 && (pojoPath
                         ? creator == null && constructor != null
                         : creator == null || !creator.delegating());
+        // The bridges param carries the type-level unknown-key opt-out
+        // into the direct-read plan (issue #285 review).
+        boolean typeSkipsUnknown = bridges != null && bridges.stream()
+                .anyMatch(b -> b.ignoresUnknownProperties(type));
         this.directRead = directReadEligible
                 ? ReflectionDirectRead.create(type, deserFields, pojoPath,
-                        spreadConstructor, constructor, required,
+                        spreadConstructor, constructor, required, typeSkipsUnknown,
                         creator != null ? creator.label() : null)
                 : null;
     }
@@ -290,6 +294,7 @@ final class ClassMapping<T> implements Mapping<T> {
         Method[] anyMethods = resolveAnyMethods(type, bridges);
         Method anyGetter = anyMethods[1];
         Set<String> classIgnored = resolveClassIgnoredProperties(type, bridges);
+        List<ClassLevelIgnore> classLevelIgnores = resolveClassLevelIgnores(type, bridges);
 
         // Required wire names in declaration order (absent keys fail binding).
         Set<String> required = new java.util.LinkedHashSet<>();
@@ -307,6 +312,23 @@ final class ClassMapping<T> implements Mapping<T> {
                 for (AnnotationBridge bridge : bridges) {
                     if (bridge.isIgnored(rc)) { ignored = true; break; }
                 }
+            }
+            // Class-level ignore sets resolved on the MAPPED type (issue
+            // #285 review): a name ignored in BOTH directions of one
+            // bridge is fully excluded; a one-direction residual rides the
+            // skip hooks below. Keyed on `type`, so subclass annotations
+            // cover superclass-declared components/fields.
+            boolean classSkipSer = false;
+            boolean classSkipDeser = false;
+            for (ClassLevelIgnore classLevel : classLevelIgnores) {
+                boolean deserIgnored = classLevel.deser().contains(name);
+                boolean serIgnored = classLevel.ser().contains(name);
+                if (deserIgnored && serIgnored) {
+                    ignored = true;
+                    break;
+                }
+                if (serIgnored && !deserIgnored) classSkipSer = true;
+                if (deserIgnored && !serIgnored) classSkipDeser = true;
             }
             // Any-getter-backed components are suppressed entirely (issue #88.1)
             if (!ignored && isAnyGetterBacked(name, rc.getAccessor(), anyGetter)) ignored = true;
@@ -390,8 +412,10 @@ final class ClassMapping<T> implements Mapping<T> {
             // Directional exclusion: native @JqAccess first, then bridges
             // (e.g. Jackson WRITE_ONLY/READ_ONLY). Native wins (issue #113).
             JqAccess jqAccess = rc.getAnnotation(JqAccess.class);
-            boolean skipSer = jqAccess != null && jqAccess.value() == JqAccess.Access.WRITE_ONLY;
-            boolean skipDeser = jqAccess != null && jqAccess.value() == JqAccess.Access.READ_ONLY;
+            boolean skipSer = classSkipSer
+                    || (jqAccess != null && jqAccess.value() == JqAccess.Access.WRITE_ONLY);
+            boolean skipDeser = classSkipDeser
+                    || (jqAccess != null && jqAccess.value() == JqAccess.Access.READ_ONLY);
             for (AnnotationBridge bridge : bridges) {
                 if (!skipSer && bridge.skipOnSerialize(rc)) skipSer = true;
                 if (!skipDeser && bridge.skipOnDeserialize(rc)) skipDeser = true;
@@ -571,6 +595,7 @@ final class ClassMapping<T> implements Mapping<T> {
         Method[] anyMethods = resolveAnyMethods(type, bridges);
         Method anyGetter = anyMethods[1];
         Set<String> classIgnored = resolveClassIgnoredProperties(type, bridges);
+        List<ClassLevelIgnore> classLevelIgnores = resolveClassLevelIgnores(type, bridges);
 
         // Getter visibility per class: native @JqVisibility NONE suppresses
         // unconditionally; bridges still apply under native ANY (issue #114)
@@ -611,13 +636,23 @@ final class ClassMapping<T> implements Mapping<T> {
                     if (bridge.isIgnored(field)) { ignored = true; break; }
                 }
             }
-            // classIgnored (the bridge's class-level ignore set) no longer
-            // force-drops fields: the Jackson bridge's isIgnored already
-            // applies the class-level verdict with directionality (issue
-            // #285 — a listed name waived by allowGetters/allowSetters in
-            // one direction must not vanish), and the directional residuals
-            // ride the skipOnSerialize/skipOnDeserialize hooks. classIgnored
-            // keeps serving known-key and any-setter suppression below.
+            // Class-level ignore sets resolved on the MAPPED type (issue
+            // #285 review — the per-element hooks cannot see subclass
+            // annotations for superclass-declared fields): a name ignored
+            // in BOTH directions of one bridge is fully excluded; a
+            // one-direction residual rides the skip hooks below.
+            boolean classSkipSer = false;
+            boolean classSkipDeser = false;
+            for (ClassLevelIgnore classLevel : classLevelIgnores) {
+                boolean deserIgnored = classLevel.deser().contains(name);
+                boolean serIgnored = classLevel.ser().contains(name);
+                if (deserIgnored && serIgnored) {
+                    ignored = true;
+                    break;
+                }
+                if (serIgnored && !deserIgnored) classSkipSer = true;
+                if (deserIgnored && !serIgnored) classSkipDeser = true;
+            }
             // Any-getter-backed properties are suppressed entirely (issue #88.1).
             // Public fields use direct access (no getter method): the implied
             // property-name rule covers them; method getters match by identity.
@@ -735,10 +770,10 @@ final class ClassMapping<T> implements Mapping<T> {
             // Directional exclusion: native @JqAccess first, then bridges.
             // Native wins (issue #113).
             JqAccess fieldAccess = field.getAnnotation(JqAccess.class);
-            boolean skipSer = fieldAccess != null
-                    && fieldAccess.value() == JqAccess.Access.WRITE_ONLY;
-            boolean skipDeser = fieldAccess != null
-                    && fieldAccess.value() == JqAccess.Access.READ_ONLY;
+            boolean skipSer = classSkipSer
+                    || (fieldAccess != null && fieldAccess.value() == JqAccess.Access.WRITE_ONLY);
+            boolean skipDeser = classSkipDeser
+                    || (fieldAccess != null && fieldAccess.value() == JqAccess.Access.READ_ONLY);
             for (AnnotationBridge bridge : bridges) {
                 if (!skipSer && bridge.skipOnSerialize(field)) skipSer = true;
                 if (!skipDeser && bridge.skipOnDeserialize(field)) skipDeser = true;
@@ -1144,6 +1179,27 @@ final class ClassMapping<T> implements Mapping<T> {
         }
         if (stripped == null || stripped.isEmpty()) return null;
         return Character.toLowerCase(stripped.charAt(0)) + stripped.substring(1);
+    }
+
+    /**
+     * Class-level ignore sets resolved on the MAPPED type per bridge
+     * (issue #285 review): the deser set (also used for known-key and
+     * any-setter suppression) and the ser set, kept per bridge so the
+     * both-direction admission test reads one bridge's own pair.
+     */
+    private record ClassLevelIgnore(Set<String> deser, Set<String> ser) {}
+
+    private static List<ClassLevelIgnore> resolveClassLevelIgnores(Class<?> type,
+            List<AnnotationBridge> bridges) {
+        List<ClassLevelIgnore> perBridge = new ArrayList<>(bridges.size());
+        for (AnnotationBridge bridge : bridges) {
+            Set<String> deser = bridge.resolveIgnoredProperties(type);
+            Set<String> ser = bridge.resolveIgnoredOnSerialize(type);
+            if ((deser == null || deser.isEmpty()) && (ser == null || ser.isEmpty())) continue;
+            perBridge.add(new ClassLevelIgnore(
+                    deser == null ? Set.of() : deser, ser == null ? Set.of() : ser));
+        }
+        return perBridge;
     }
 
     private static Set<String> resolveClassIgnoredProperties(Class<?> type, List<AnnotationBridge> bridges) {

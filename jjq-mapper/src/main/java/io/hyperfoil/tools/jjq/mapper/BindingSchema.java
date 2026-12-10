@@ -701,8 +701,14 @@ public final class BindingSchema {
             }
         }
 
+        // A type-level unknown opt-out (issue #285 review — Jackson
+        // @JsonIgnoreProperties(ignoreUnknown = true)) downgrades strict to
+        // ignore for this schema's consumers too, not just the tree path.
+        boolean typeIgnoresUnknown = mapper.bridges().stream()
+                .anyMatch(b -> b.ignoresUnknownProperties(raw));
         UnknownPolicy unknown = mapping.hasAnySetter() ? UnknownPolicy.FORWARD_TO_ANY_SETTER
-                : mapper.isFailOnUnknownProperties() ? UnknownPolicy.FAIL_ON_UNKNOWN
+                : mapper.isFailOnUnknownProperties() && !typeIgnoresUnknown
+                        ? UnknownPolicy.FAIL_ON_UNKNOWN
                 : UnknownPolicy.IGNORE_UNKNOWN;
         return new BindingSchema(raw, type, bridges, fields, required, known,
                 construction, unknown, reasons, enumWires);

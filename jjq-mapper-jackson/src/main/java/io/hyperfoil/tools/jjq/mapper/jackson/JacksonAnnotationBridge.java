@@ -54,7 +54,7 @@ public class JacksonAnnotationBridge implements AnnotationBridge {
     /** Last class's ignored property names from @JsonIgnoreProperties, published as one tuple. */
     private volatile IgnoredProperties ignoredProperties;
 
-    private record IgnoredProperties(Class<?> type, Set<String> names, Set<String> deserNames,
+    private record IgnoredProperties(Class<?> type, Set<String> deserNames,
             Set<String> serNames, boolean ignoreUnknown) {}
 
     @Override
@@ -79,11 +79,12 @@ public class JacksonAnnotationBridge implements AnnotationBridge {
         JsonIgnore ignore = effective.getAnnotation(JsonIgnore.class);
         if (ignore != null && ignore.value()) return true;
 
-        // Check @JsonIgnoreProperties at the declaring class level: a
-        // listed property is fully excluded only while ignore applies in
-        // BOTH directions (issue #285) — allowGetters or allowSetters
-        // re-admits the field for its cleared direction, and the mapper's
-        // directional skip hooks carry the residual.
+        // Class-level @JsonIgnoreProperties at the DECLARING class: the
+        // element context cannot see the MAPPED (subclass) type, so this
+        // half answers same-class verdicts (the explicit-FIELDS contract);
+        // the mapper's type-keyed resolveIgnoredProperties /
+        // resolveIgnoredOnSerialize layer (issue #285 review) adds the
+        // subclass-annotation coverage this cannot see.
         String fieldName = getFieldName(element);
         if (fieldName != null) {
             Class<?> declaringClass = getDeclaringClass(element);
@@ -238,9 +239,10 @@ public class JacksonAnnotationBridge implements AnnotationBridge {
     @Override
     public boolean skipOnSerialize(AnnotatedElement element) {
         if (resolveAccess(element) == JsonProperty.Access.WRITE_ONLY) return true;
-        // @JsonIgnoreProperties(allowGetters = false, ...) keeps the listed
-        // names ignored on serialization (issue #285); allowGetters clears
-        // the whole class-level ignore for this direction.
+        // @JsonIgnoreProperties at the declaring class, ser direction
+        // (allowGetters waives; issue #285): same-class verdicts here, and
+        // the mapper's type-keyed layer covers subclass annotations on
+        // inherited fields.
         String fieldName = getFieldName(element);
         Class<?> declaringClass = getDeclaringClass(element);
         if (fieldName != null && declaringClass != null
@@ -254,8 +256,10 @@ public class JacksonAnnotationBridge implements AnnotationBridge {
     @Override
     public boolean skipOnDeserialize(AnnotatedElement element) {
         if (resolveAccess(element) == JsonProperty.Access.READ_ONLY) return true;
-        // The deser counterpart of the serNames check above
-        // (issue #285): allowSetters clears the class-level ignore.
+        // @JsonIgnoreProperties at the declaring class, deser direction
+        // (allowSetters waives; issue #285): same-class verdicts here, and
+        // the mapper's type-keyed layer covers subclass annotations on
+        // inherited fields.
         String fieldName = getFieldName(element);
         Class<?> declaringClass = getDeclaringClass(element);
         if (fieldName != null && declaringClass != null
@@ -546,26 +550,17 @@ public class JacksonAnnotationBridge implements AnnotationBridge {
         // (properties); explicit PROPERTIES the same; explicit DELEGATING
         // needs exactly one argument. Property-based creators bind via
         // @JsonProperty/@JqName parameter names (CreatorSpec).
-        // Declared methods across the hierarchy (issue #285): package-
-        // private and private static factories are legal creators, exactly
-        // like the getDeclaredConstructors() pass below them.
-        for (Class<?> c = type; c != null && c != Object.class; c = c.getSuperclass()) {
-            for (java.lang.reflect.Method m : c.getDeclaredMethods()) {
-                JsonCreator ann = m.getAnnotation(JsonCreator.class);
-                if (ann == null || !java.lang.reflect.Modifier.isStatic(m.getModifiers())) continue;
-                if (ann.mode() == JsonCreator.Mode.PROPERTIES && m.getParameterCount() >= 1) return m;
-                if (ann.mode() == JsonCreator.Mode.DELEGATING && m.getParameterCount() == 1) return m;
-                if (ann.mode() == JsonCreator.Mode.DEFAULT && m.getParameterCount() >= 1) return m;
-            }
-            for (Class<?> iface : c.getInterfaces()) {
-                for (java.lang.reflect.Method m : iface.getMethods()) {
-                    JsonCreator ann = m.getAnnotation(JsonCreator.class);
-                    if (ann == null || !java.lang.reflect.Modifier.isStatic(m.getModifiers())) continue;
-                    if (ann.mode() == JsonCreator.Mode.PROPERTIES && m.getParameterCount() >= 1) return m;
-                    if (ann.mode() == JsonCreator.Mode.DELEGATING && m.getParameterCount() == 1) return m;
-                    if (ann.mode() == JsonCreator.Mode.DEFAULT && m.getParameterCount() >= 1) return m;
-                }
-            }
+        // Declared methods of the type ONLY (issue #285 review): creators
+        // are not inherited in Jackson — a superclass factory must not
+        // bind subclasses (its declaring-class lookup fails anyway) — but
+        // package-private and private static factories on the type itself
+        // are legal, exactly like the getDeclaredConstructors() pass below.
+        for (java.lang.reflect.Method m : type.getDeclaredMethods()) {
+            JsonCreator ann = m.getAnnotation(JsonCreator.class);
+            if (ann == null || !java.lang.reflect.Modifier.isStatic(m.getModifiers())) continue;
+            if (ann.mode() == JsonCreator.Mode.PROPERTIES && m.getParameterCount() >= 1) return m;
+            if (ann.mode() == JsonCreator.Mode.DELEGATING && m.getParameterCount() == 1) return m;
+            if (ann.mode() == JsonCreator.Mode.DEFAULT && m.getParameterCount() >= 1) return m;
         }
         for (java.lang.reflect.Constructor<?> c : type.getDeclaredConstructors()) {
             JsonCreator ann = c.getAnnotation(JsonCreator.class);
@@ -582,8 +577,14 @@ public class JacksonAnnotationBridge implements AnnotationBridge {
         return getIgnoredPropertiesInfo(type).deserNames();
     }
 
-    private Set<String> getIgnoredProperties(Class<?> type) {
-        return getIgnoredPropertiesInfo(type).names();
+    /**
+     * The ser-direction set resolved on the MAPPED type (issue #285
+     * review): {@code allowGetters} waives the listed names, exactly as
+     * {@code allowSetters} waives the deser set.
+     */
+    @Override
+    public Set<String> resolveIgnoredOnSerialize(Class<?> type) {
+        return getIgnoredPropertiesInfo(type).serNames();
     }
 
     private IgnoredProperties getIgnoredPropertiesInfo(Class<?> type) {
@@ -612,7 +613,7 @@ public class JacksonAnnotationBridge implements AnnotationBridge {
                 serSet = Set.of();
                 ignoreUnknown = props != null && props.ignoreUnknown();
             }
-            IgnoredProperties result = new IgnoredProperties(type, allSet, deserSet, serSet, ignoreUnknown);
+            IgnoredProperties result = new IgnoredProperties(type, deserSet, serSet, ignoreUnknown);
             ignoredProperties = result;
             return result;
         }
@@ -653,7 +654,9 @@ public class JacksonAnnotationBridge implements AnnotationBridge {
                 : (deser.size() == allSet.size() ? allSet : Set.copyOf(deser));
         Set<String> serSet = (ser == null) ? Set.of()
                 : (ser.size() == allSet.size() ? allSet : Set.copyOf(ser));
-        IgnoredProperties result = new IgnoredProperties(type, allSet, deserSet, serSet, ignoreUnknown);
+        // allSet only feeds the directional sets above; the scoped record
+        // keeps the type, the two directional sets, and ignoreUnknown.
+        IgnoredProperties result = new IgnoredProperties(type, deserSet, serSet, ignoreUnknown);
         ignoredProperties = result;
         return result;
     }

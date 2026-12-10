@@ -79,6 +79,8 @@ final class ReflectionDirectRead {
     }
 
     private final Class<?> type;
+    /** Type-level unknown-key opt-out (issue #285 review). */
+    private final boolean skipUnknownForThisType;
     private final Slot[] slots;
     private final byte[][] keys;
     private final int[] hashes;
@@ -100,7 +102,8 @@ final class ReflectionDirectRead {
     private ReflectionDirectRead(Class<?> type, Slot[] slots, byte[][] keys, int[] hashes,
                                  int[] tableSlots, int[] requiredSlots,
                                  MethodHandle spreader, MethodHandle noArgConstructor,
-                                 String creatorLabel) {
+                                 boolean skipUnknownForThisType, String creatorLabel) {
+        this.skipUnknownForThisType = skipUnknownForThisType;
         this.type = type;
         this.slots = slots;
         this.keys = keys;
@@ -127,7 +130,8 @@ final class ReflectionDirectRead {
      */
     static ReflectionDirectRead create(Class<?> type, FieldMapping[] deser, boolean pojo,
                                        MethodHandle spreader, MethodHandle noArg,
-                                       Set<String> required, String creatorLabel) {
+                                       Set<String> required, boolean skipUnknown,
+                                       String creatorLabel) {
         List<Slot> slotList = new ArrayList<>(deser.length);
         for (FieldMapping field : deser) {
             if (pojo) {
@@ -185,7 +189,7 @@ final class ReflectionDirectRead {
         }
         int[] tableSlots = n > KEY_TABLE_ABOVE_KEYS ? JqValues.buildKeySlots(keys, hashes) : null;
         return new ReflectionDirectRead(type, slots, keys, hashes, tableSlots, requiredSlots,
-                spreader, noArg, creatorLabel);
+                spreader, noArg, skipUnknown, creatorLabel);
     }
 
     /**
@@ -294,7 +298,12 @@ final class ReflectionDirectRead {
                     : c.fieldIndexHashed(keys, hashes);
             if (k < 0) {
                 if (k == JqValues.JqCursor.UNKNOWN_FIELD
-                        && !mapper.isFailOnUnknownProperties()
+                        && (!mapper.isFailOnUnknownProperties()
+                            // Type-level opt-out (issue #285 review): Jackson
+                            // @JsonIgnoreProperties(ignoreUnknown = true)
+                            // skips unknowns in place here too, instead of
+                            // falling back to the tree path on every document.
+                            || skipUnknownForThisType)
                         && c.skipUnknownField()) {
                     continue;
                 }

@@ -11,6 +11,9 @@ import java.util.List;
  * fast) or the first bridge identity declaration; absent means standalone
  * binding.
  *
+ * @param type     the mapped class owning this identity — id-scope entries
+ *                 key on it, so two identity types sharing an id value in
+ *                 one document never collide (issue #285)
  * @param property the id property name
  */
 record IdInfo(Class<?> type, String property) {

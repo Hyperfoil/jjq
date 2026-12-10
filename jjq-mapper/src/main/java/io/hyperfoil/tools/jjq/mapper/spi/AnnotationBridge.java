@@ -64,6 +64,23 @@ public interface AnnotationBridge {
     }
 
     /**
+     * Serialization-direction counterpart of
+     * {@link #resolveIgnoredProperties(Class)} (issue #285 review): the
+     * class-level names ignored on serialization. Resolved on the MAPPED
+     * type (the subclass), never on the field's declaring class, so
+     * subclass annotations cover inherited fields.
+     *
+     * <p>The default returns the deser set — bridges without directional
+     * class-level annotations ignore symmetrically.</p>
+     *
+     * @param type the class being mapped
+     * @return the serialization-ignored property names
+     */
+    default java.util.Set<String> resolveIgnoredOnSerialize(Class<?> type) {
+        return resolveIgnoredProperties(type);
+    }
+
+    /**
      * Whether the type opts out of strict unknown-key rejection (issue
      * #285 — Jackson {@code @JsonIgnoreProperties(ignoreUnknown = true)}):
      * unknown input keys are skipped for this type even when the mapper

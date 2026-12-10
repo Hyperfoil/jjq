@@ -7,7 +7,6 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import com.fasterxml.jackson.annotation.JsonCreator;
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import com.fasterxml.jackson.annotation.JsonProperty;
-import com.fasterxml.jackson.annotation.JsonProperty.Access;
 import tools.jackson.databind.annotation.JsonDeserialize;
 
 import io.hyperfoil.tools.jjq.mapper.JqMapper;
@@ -126,22 +125,42 @@ class JacksonAnnotationBridgeBugTest {
     // 3. @JsonCreator mode + non-public static factories
     // ------------------------------------------------------------------
 
-    /** PROPERTIES with one explicitly named parameter: binds the property. */
-    public static class ModeProperties {
+    /**
+     * PROPERTIES on a 1-component record's canonical constructor with NO
+     * @JsonProperty — the discriminating shape (issue #285 review): records
+     * always carry parameter names, so pre-fix the single-unnamed-parameter
+     * inference classified this DELEGATING and failed the object shape gate;
+     * the explicit mode now binds the property.
+     */
+    public record ModePropertiesRecord(
+            @JsonCreator(mode = JsonCreator.Mode.PROPERTIES) String name) { }
+
+    @Test
+    void explicitPropertiesModeBeatsTheDelegatingInference() {
+        ModePropertiesRecord bound = strict().fromJson("{\"name\":\"direct\"}", ModePropertiesRecord.class);
+        assertEquals("direct", bound.name);
+    }
+
+    /**
+     * PROPERTIES on a 1-arg POJO constructor without @JsonProperty and
+     * without -parameters: no parameter name is derivable, so an explicit
+     * properties mode fails with a naming error — never silently binding
+     * the whole document as a delegating argument.
+     */
+    public static class UnnamedProperties {
         public final String name;
 
         @JsonCreator(mode = JsonCreator.Mode.PROPERTIES)
-        ModeProperties(@JsonProperty("name") String name) {
+        UnnamedProperties(String name) {
             this.name = name;
         }
     }
 
     @Test
-    void explicitPropertiesModeBeatsTheDelegatingInference() {
-        // Before the fix: one named parameter inferred DELEGATING, binding
-        // the whole document {"name":"direct"} as the argument's string.
-        ModeProperties bound = strict().fromJson("{\"name\":\"direct\"}", ModeProperties.class);
-        assertEquals("direct", bound.name);
+    void unnamedPropertiesModeFailsOnTheMissingName() {
+        assertThrows(Exception.class,
+                () -> strict().fromJson("{\"name\":\"x\"}", UnnamedProperties.class),
+                "no parameter name without -parameters or @JsonProperty");
     }
 
     /** DELEGATING with an explicitly named parameter: binds the whole document. */
@@ -215,6 +234,76 @@ class JacksonAnnotationBridgeBugTest {
                 Order.class);
         assertEquals("1", order.id);
         assertEquals("ann", order.buyer.name);
+    }
+
+    // ------------------------------------------------------------------
+    // Review: subclass annotations & creator inheritance
+    // ------------------------------------------------------------------
+
+    /** The subclass annotation must ignore the superclass-declared secret. */
+    public static class IgnoreBase {
+        public String secret;
+        public String name;
+    }
+
+    @JsonIgnoreProperties("secret")
+    public static class IgnoreSub extends IgnoreBase { }
+
+    @Test
+    void subclassAnnotationIgnoresInheritedSuperclassFields() {
+        JqMapper mapper = JqMapper.builder().bridge(new JacksonAnnotationBridge()).build();
+        IgnoreSub bound = mapper.fromJson("{\"secret\":\"s\",\"name\":\"n\"}", IgnoreSub.class);
+        assertEquals(null, bound.secret, "subclass @JsonIgnoreProperties covers the inherited field");
+        assertEquals("n", bound.name);
+        assertEquals("{\"name\":\"n\"}", mapper.toJson(bound));
+    }
+
+    /** Directional subclass annotation on an inherited field. */
+    @JsonIgnoreProperties(value = "secret", allowSetters = true)
+    public static class AllowSettersSub extends IgnoreBase { }
+
+    @Test
+    void subclassAllowSettersRebindsTheInheritedField() {
+        JqMapper mapper = JqMapper.builder().bridge(new JacksonAnnotationBridge()).build();
+        AllowSettersSub bound = mapper.fromJson("{\"secret\":\"s\",\"name\":\"n\"}", AllowSettersSub.class);
+        assertEquals("s", bound.secret, "subclass allowSetters re-admits the inherited field");
+        assertEquals("n", bound.name);
+        assertEquals("{\"name\":\"n\"}", mapper.toJson(bound),
+                "serialization keeps ignoring the listed name");
+    }
+
+    /** The superclass factory must not bind the subclass. */
+    public static class FactoryParent {
+        public final int v;
+
+        protected FactoryParent(int v) {
+            this.v = v;
+        }
+
+        @JsonCreator
+        static FactoryParent of(int v) {
+            return new FactoryParent(v);
+        }
+    }
+
+    public static class FactoryChild extends FactoryParent {
+        public final String tag = "t";
+
+        public FactoryChild() {
+            super(0);
+        }
+    }
+
+    @Test
+    void superclassFactoriesDoNotBindSubclasses() {
+        JqMapper mapper = JqMapper.builder().bridge(new JacksonAnnotationBridge()).build();
+        // The parent's own factory still binds the parent...
+        FactoryParent parent = mapper.fromJson("5", FactoryParent.class);
+        assertEquals(5, parent.v);
+        // ... and the child binds through its no-arg constructor instead of
+        // stealing Parent.of (which must return Child).
+        FactoryChild child = mapper.fromJson("{}", FactoryChild.class);
+        assertEquals("t", child.tag);
     }
 
     /** Same-type identity still works: repeats resolve to the first bind. */
