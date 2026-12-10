@@ -962,15 +962,20 @@ final class MappingCodeGenerator {
                 } else if (typeName.contains("<")) {
                     sb.append("mapper.fromJqValue(").append(apply).append(", ")
                       .append(typeRef(typeName, typeRefs)).append(")");
-                } else if (typeName.contains(".") && !typeName.equals("JqValue")
+                } else if (typeName.contains(".")
+                        && !typeName.equals("JqValue")
+                        && !typeName.equals("java.lang.Object")
+                        && !typeName.equals("Object")
                         && !typeName.startsWith("io.hyperfoil.tools.jjq.value.Jq")) {
-                    // Both non-java types AND java.* types (Date, Path,
+                    // Both non-java types AND java.* value types (Date, Path,
                     // OptionalInt, byte[], ... issue #289) delegate to the
-                    // mapper: TypeConverter owns their wire forms, and
-                    // toJavaObject() would silently produce the wrong type.
+                    // mapper. java.lang.Object stays on toJavaObject():
+                    // fromJqValue(Object.class) would try to build a
+                    // ClassMapping for a module-closure-fatal type.
                     sb.append("mapper.fromJqValue(").append(apply).append(", ").append(typeName).append(".class)");
                 } else {
-                    // Bare unqualified names (rare) and JqValue pass-through.
+                    // Bare unqualified names (rare), java.lang.Object, and
+                    // JqValue pass through as plain Java objects.
                     sb.append(apply).append(".toJavaObject()");
                 }
             }

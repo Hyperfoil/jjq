@@ -726,6 +726,11 @@ public final class JqMapper {
      */
     @SuppressWarnings("unchecked")
     <T> DirectReader<T> resolveDirectReader(Class<T> type) {
+        // Wire scalars (issue #289): no direct-reader attempt; getMapping
+        // below would fail privateLookupIn for dates, optionals, etc.
+        if (TypeConverter.WIRE_SCALAR_KINDS.contains(TypeConverter.resolveKind(type, type))) {
+            return null;
+        }
         // Gated lookup (issue #288 review): go through directReaderFor so
         // registered converters and mix-ins keep winning over explicit
         // reader registrations.
@@ -1030,6 +1035,10 @@ public final class JqMapper {
      * @throws JqMapperException on binding failures (paths included)
      */
     public <T> T fromJsonStrict(byte[] json, int offset, int length, Class<T> type) {
+        // Wire scalars (issue #289): same bypass as the whole-array route.
+        if (TypeConverter.WIRE_SCALAR_KINDS.contains(TypeConverter.resolveKind(type, type))) {
+            return fromJqValue(JqValues.parseStrict(copySlice(json, offset, length)), type);
+        }
         java.util.Objects.checkFromIndexSize(offset, length, json.length);
         if (length == 0) return null;
         // Mirror the whole-array route: registered reader first, then the
@@ -1316,6 +1325,10 @@ public final class JqMapper {
      */
     public <T> T fromDocument(JqDocument doc, Class<T> type) {
         if (doc == null || doc.type() == JqValue.Type.NULL) return null;
+        // Wire scalars (issue #289): no mapping resolution.
+        if (TypeConverter.WIRE_SCALAR_KINDS.contains(TypeConverter.resolveKind(type, type))) {
+            return fromJqValue(doc.toJqValue(), type);
+        }
         if (!failOnUnknownProperties && !type.isPrimitive() && !type.isArray()
                 && !type.isInterface() && !type.isEnum()
                 && getMapping(type) instanceof GeneratedMapping<T> gen

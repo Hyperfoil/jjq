@@ -149,7 +149,11 @@ final class DirectReaderCodeGenerator {
             case "java.time.OffsetDateTime" -> new TypeSpec(Kind.OFFSET_DATE_TIME, "java.time.OffsetDateTime", null);
             case "java.time.ZonedDateTime" -> new TypeSpec(Kind.ZONED_DATE_TIME, "java.time.ZonedDateTime", null);
             case "java.time.Duration" -> new TypeSpec(Kind.DURATION, "java.time.Duration", null);
-            case "int[]", "long[]", "double[]", "float[]", "boolean[]", "short[]", "byte[]", "char[]" ->
+            // byte[]/char[] excluded (issue #289 review): their wire form
+            // changed from JSON number arrays to Base64/JSON strings; the
+            // inline readByteArray/readCharArray decoders are now wrong.
+            // They keep tree-path eligibility in BindingSchema.
+            case "int[]", "long[]", "double[]", "float[]", "boolean[]", "short[]" ->
                     allowContainer ? new TypeSpec(Kind.PRIMITIVE_ARRAY, typeName, null) : null;
             default -> {
                 if (allowContainer && typeName.startsWith("java.util.Optional<") && typeName.endsWith(">")) {
@@ -544,8 +548,6 @@ final class DirectReaderCodeGenerator {
                     case "float[]" -> "readFloatArray";
                     case "boolean[]" -> "readBooleanArray";
                     case "short[]" -> "readShortArray";
-                    case "byte[]" -> "readByteArray";
-                    case "char[]" -> "readCharArray";
                     default -> throw new IllegalStateException("Unexpected primitive array: " + spec.javaType());
                 };
                 sb.append(ind).append(targetVar).append(" = io.hyperfoil.tools.jjq.mapper.DirectReader.")

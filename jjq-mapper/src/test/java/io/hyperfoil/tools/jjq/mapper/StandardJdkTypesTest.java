@@ -190,6 +190,8 @@ class StandardJdkTypesTest {
         bits.set(5);
         bits.set(9);
         assertEquals("[2,5,9]", TypeConverter.toJqValue(bits, mapper).toJsonString());
+        BitSet restored = mapper.fromJson("[2,5,9]", BitSet.class);
+        assertEquals(bits, restored);
     }
 
     @Test
@@ -241,6 +243,11 @@ class StandardJdkTypesTest {
         assertEquals("\"abcd\"", TypeConverter.toJqValue(new StringBuffer("abcd"), mapper).toJsonString());
         // CharSequence (declared type: String on wire)
         assertEquals("\"cs\"", TypeConverter.toJqValue((CharSequence) "cs", mapper).toJsonString());
+        // Deser into StringBuilder and StringBuffer
+        StringBuilder sb = mapper.fromJson("\"hello\"", StringBuilder.class);
+        assertEquals("hello", sb.toString());
+        StringBuffer sbuf = mapper.fromJson("\"world\"", StringBuffer.class);
+        assertEquals("world", sbuf.toString());
     }
 
     @Test
@@ -252,7 +259,7 @@ class StandardJdkTypesTest {
         assertEquals("127.0.0.1", bound.getHostAddress());
         assertInstanceOf(java.net.Inet4Address.class, mapper.fromJson("\"192.168.1.1\"", java.net.Inet4Address.class));
         // InetSocketAddress
-        InetSocketAddress socket = new InetSocketAddress("example.com", 8080);
+        InetSocketAddress socket = InetSocketAddress.createUnresolved("example.com", 8080);
         String encoded = TypeConverter.toJqValue(socket, mapper).toJsonString();
         assertTrue(encoded.contains(":8080"), encoded);
         InetSocketAddress restored = mapper.fromJson(
@@ -288,6 +295,9 @@ class StandardJdkTypesTest {
         // Date as map key: epoch-millis wire key on both directions.
         Dated out = mapper.fromJson("{\"tags\":{\"0\":\"origin\"}}", Dated.class);
         assertEquals("origin", out.tags().get(new java.util.Date(0)));
+        // Serialization round-trips the epoch-millis key.
+        String json = mapper.toJson(out);
+        assertTrue(json.contains("\"0\""), json);
     }
 
     @Test
@@ -349,7 +359,7 @@ class StandardJdkTypesTest {
         assertEquals(Locale.US, restored.locale());
         assertEquals("\\w+", restored.regex().pattern());
         assertEquals(0, original.tempDir().compareTo(restored.tempDir()));
-        assertEquals(bitsetOf(0, 4), original.permissions());
+        assertEquals(bitsetOf(0, 4), restored.permissions());
     }
 
     private static BitSet bitsetOf(int... bits) {

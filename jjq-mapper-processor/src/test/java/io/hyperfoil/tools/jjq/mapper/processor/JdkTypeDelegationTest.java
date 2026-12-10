@@ -84,7 +84,6 @@ class JdkTypeDelegationTest {
             java.util.Date created = (java.util.Date) record.getMethod("created").invoke(bound);
             assertEquals(epoch, created.getTime());
             assertEquals(OptionalInt.of(2), record.getMethod("version").invoke(bound));
-            java.util.Base64.Decoder dec = java.util.Base64.getDecoder();
             assertTrue(java.util.Arrays.equals(new byte[]{1, 2, 3},
                     (byte[]) record.getMethod("digest").invoke(bound)));
             AtomicInteger hits = (AtomicInteger) record.getMethod("hits").invoke(bound);
