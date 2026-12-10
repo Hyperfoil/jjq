@@ -472,6 +472,10 @@ final class ClassMapping<T> implements Mapping<T> {
             ValueConverter<?> converter = resolveAdapter(meta, fieldType, type, name);
             if (converter == null) converter = resolveConverter(meta.getAnnotation(JqConverter.class));
 
+            // Raw-value serialization (issue #291): String/CharSequence
+            // content is already JSON and emits verbatim.
+            boolean rawValue = !ignored && resolveRawValue(meta, bridges);
+
             // Directional exclusion: native @JqAccess first, then bridges
             // (e.g. Jackson WRITE_ONLY/READ_ONLY). Native wins (issue #113).
             JqAccess jqAccess = meta.getAnnotation(JqAccess.class);
@@ -489,7 +493,8 @@ final class ClassMapping<T> implements Mapping<T> {
                     ignored ? null : resolveFormatter(fieldType, meta,
                             "'" + name + "' of " + type.getName(), bridges),
                     ignored ? false : resolveShape(fieldType, meta,
-                            "'" + name + "' of " + type.getName(), bridges));
+                            "'" + name + "' of " + type.getName(), bridges),
+                    rawValue);
         }
 
         // Find and cache the canonical constructor + pre-cached spreader
@@ -852,6 +857,10 @@ final class ClassMapping<T> implements Mapping<T> {
             for (AnnotationBridge bridge : bridges) {
                 if (bridge.isExplicitProperty(meta)) { explicitlyAnnotated = true; break; }
             }
+            // Raw-value serialization (issue #291): an explicit marker like
+            // bare @JsonProperty, so it also opts an accessorless private
+            // field past the gate.
+            boolean rawValue = resolveRawValue(meta, bridges);
             // @JsonBackReference/@JsonManagedReference opt the field past
             // the gate (issue #291 review): a private reference field without
             // public accessors is a detectable, linkable property. Resolved
@@ -866,7 +875,7 @@ final class ClassMapping<T> implements Mapping<T> {
             if (!isPublic && !fieldAutoDetected && getter == null && setter == null
                     && jqFieldAnnotation == null
                     && resolveBridgeFieldName(meta, bridges) == null
-                    && !explicitlyAnnotated
+                    && !explicitlyAnnotated && !rawValue
                     && backRefName == null && managedRefName == null) {
                 continue;
             }
@@ -919,7 +928,8 @@ final class ClassMapping<T> implements Mapping<T> {
                     ignored ? null : resolveFormatter(fieldType, meta,
                             "'" + name + "' of " + type.getName(), bridges),
                     ignored ? false : resolveShape(fieldType, meta,
-                            "'" + name + "' of " + type.getName(), bridges));
+                            "'" + name + "' of " + type.getName(), bridges),
+                    rawValue);
             fieldMappings.add(fm);
             // Back-refs link after construction; a final (setterless) field
             // cannot receive the parent, so it stays an ordinary skipped field.
@@ -1030,6 +1040,15 @@ final class ClassMapping<T> implements Mapping<T> {
                 backRefs != null ? backRefs.toArray(new FieldMapping[0])
                         : new FieldMapping[0],
                 managedRefSeen);
+    }
+
+    /** Raw-value marker: native {@code @JqRawValue} first, then bridges. */
+    private static boolean resolveRawValue(AnnotatedElement meta, List<AnnotationBridge> bridges) {
+        if (meta.isAnnotationPresent(JqRawValue.class)) return true;
+        for (AnnotationBridge bridge : bridges) {
+            if (bridge.isRawValue(meta)) return true;
+        }
+        return false;
     }
 
     /** Find a getter method for a field: getFieldName() or isFieldName() for booleans. Returns the Method (unreflect at site). */
@@ -1866,6 +1885,13 @@ final class ClassMapping<T> implements Mapping<T> {
     }
 
     private void appendFieldJsonBytes(BytOutput out, JqMapper mapper, FieldMapping field, Object value) {
+        if (field.isRawValue() && (value == null || value instanceof CharSequence)) {
+            // Raw JSON fragment (issue #291): verbatim bytes, no quoting.
+            // Empty content writes nothing after the key (Jackson parity).
+            if (value == null) out.writeNull();
+            else out.writeUTF8(value.toString());
+            return;
+        }
         if (field.hasCustomConverter() || (field.hasFormatter() && value != null)
                 || field.isStringShaped() || field.conversionKind() == TypeConverter.Kind.ENUM
                 || (mapper.hasRegisteredConverters()
@@ -1934,6 +1960,12 @@ final class ClassMapping<T> implements Mapping<T> {
     }
 
     private void appendFieldJson(StringBuilder sb, JqMapper mapper, FieldMapping field, Object value) {
+        if (field.isRawValue() && (value == null || value instanceof CharSequence)) {
+            // Raw JSON fragment (issue #291): verbatim characters, no quoting.
+            if (value == null) sb.append("null");
+            else sb.append(value);
+            return;
+        }
         if (field.hasCustomConverter() || (field.hasFormatter() && value != null)
                 || field.isStringShaped() || field.conversionKind() == TypeConverter.Kind.ENUM
                 || (mapper.hasRegisteredConverters()

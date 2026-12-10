@@ -89,6 +89,16 @@ public class JacksonAnnotationBridge implements AnnotationBridge {
     }
 
     @Override
+    public boolean isRawValue(AnnotatedElement element) {
+        for (AnnotatedElement candidate : selfThenAccessors(element)) {
+            if (candidate.getAnnotation(com.fasterxml.jackson.annotation.JsonRawValue.class) != null) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    @Override
     public String resolveManagedReferenceName(AnnotatedElement element) {
         for (AnnotatedElement candidate : selfThenAccessors(element)) {
             com.fasterxml.jackson.annotation.JsonManagedReference ref =
@@ -924,6 +934,7 @@ public class JacksonAnnotationBridge implements AnnotationBridge {
                 "com.fasterxml.jackson.annotation.JsonIgnoreProperties",
                 "com.fasterxml.jackson.annotation.JsonInclude",
                 "com.fasterxml.jackson.annotation.JsonProperty",
+                "com.fasterxml.jackson.annotation.JsonRawValue",
                 "com.fasterxml.jackson.annotation.JsonPropertyOrder",
                 "com.fasterxml.jackson.annotation.JsonSubTypes",
                 "com.fasterxml.jackson.annotation.JsonTypeInfo",

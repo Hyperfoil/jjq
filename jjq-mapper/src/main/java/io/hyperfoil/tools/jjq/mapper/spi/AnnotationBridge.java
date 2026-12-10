@@ -293,6 +293,21 @@ public interface AnnotationBridge {
     }
 
     /**
+     * Whether the element is marked for raw-value serialization (issue
+     * #291): a {@code String}/{@code CharSequence} property whose content
+     * is already JSON and must be written verbatim, without quoting or
+     * escaping. Serialization only — deserialization binds normally.
+     *
+     * <p>The default implementation returns {@code false}.</p>
+     *
+     * @param element the annotated element (field, accessor or component)
+     * @return {@code true} to emit the string content as raw JSON
+     */
+    default boolean isRawValue(AnnotatedElement element) {
+        return false;
+    }
+
+    /**
      * The reference-name for a {@code @JsonManagedReference}-annotated
      * element (issue #291): the forward direction of a bidirectional
      * parent-child graph. When present, an instance of the enclosing type

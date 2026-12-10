@@ -47,12 +47,13 @@ final class FieldMapping {
     private final java.time.format.DateTimeFormatter formatter; // custom string format (from @JqFormat), null if none
     private final boolean stringShaped; // quote numbers/booleans on ser (from @JqFormat shape, validated at creation)
     private final String[] aliases; // alternative accepted keys on deser (null when none)
+    private final boolean rawValue; // emit CharSequence content verbatim as JSON (ser only)
 
     /** Constructor for record components (positional constructor, no setter). */
     FieldMapping(String name, String directFieldName, JqProgram program,
                  Class<?> type, Type genericType,
                  MethodHandle getter, int constructorIndex, boolean ignored) {
-        this(name, name, directFieldName, program, type, genericType, getter, null, constructorIndex, ignored, JqInclude.Include.ALWAYS, null, false, false, null, null, false);
+        this(name, name, directFieldName, program, type, genericType, getter, null, constructorIndex, ignored, JqInclude.Include.ALWAYS, null, false, false, null, null, false, false);
     }
 
     /** Full constructor with all options. */
@@ -61,7 +62,8 @@ final class FieldMapping {
                  MethodHandle getter, MethodHandle setter, int constructorIndex,
                  boolean ignored, JqInclude.Include inclusion, ValueConverter<?> customConverter,
                  boolean skipSerialize, boolean skipDeserialize, String[] aliases,
-                 java.time.format.DateTimeFormatter formatter, boolean stringShaped) {
+                 java.time.format.DateTimeFormatter formatter, boolean stringShaped,
+                 boolean rawValue) {
         this.name = name;
         this.jsonName = jsonName.intern();
         this.directFieldName = directFieldName != null ? directFieldName.intern() : null;
@@ -83,6 +85,7 @@ final class FieldMapping {
             for (int i = 0; i < aliases.length; i++) aliases[i] = aliases[i].intern();
         }
         this.aliases = aliases;
+        this.rawValue = rawValue;
         this.conversionKind = ignored ? TypeConverter.Kind.DEFAULT
                                      : TypeConverter.resolveKind(type, genericType);
         this.generic = !ignored && carriesTypeVariable(genericType);
@@ -229,6 +232,11 @@ final class FieldMapping {
     /** Convert a Java value to JqValue for serialization, using custom converter if present. */
     @SuppressWarnings({"unchecked", "rawtypes"})
     JqValue toJqValue(Object value, JqMapper mapper) {
+        if (rawValue && value instanceof CharSequence raw) {
+            // Tree conversion parses the fragment (the tree cannot hold raw
+            // text); the JSON writers emit the original text verbatim.
+            return JqValues.parse(raw.toString());
+        }
         if (customConverter != null) {
             return ((ValueConverter) customConverter).toJqValue(value);
         }
@@ -243,6 +251,8 @@ final class FieldMapping {
 
     boolean hasCustomConverter() { return customConverter != null; }
     boolean hasSetter() { return setter != null; }
+    /** True when CharSequence content serializes verbatim as raw JSON. */
+    boolean isRawValue() { return rawValue; }
     boolean skipSerialize() { return skipSerialize; }
     boolean skipDeserialize() { return skipDeserialize; }
     /** Alternative accepted keys on deserialization (null when none). */

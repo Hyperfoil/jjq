@@ -169,6 +169,17 @@ public class JqMapperProcessor extends AbstractProcessor {
                         element);
                 continue;
             }
+            String reflectionOnly = reflectionOnlyFeature(typeElement);
+            if (reflectionOnly != null) {
+                // Correctness before speed: a generated mapping that ignores
+                // these markers would change the wire form. The reflection
+                // ClassMapping path honors them.
+                processingEnv.getMessager().printMessage(Diagnostic.Kind.NOTE,
+                        "@JqMapped type " + typeElement.getQualifiedName() + " uses "
+                                + reflectionOnly + " — staying on the reflection path",
+                        element);
+                continue;
+            }
             String mappingClassName;
             if (element.getKind() == ElementKind.RECORD) {
                 mappingClassName = processRecord(typeElement);
@@ -2698,6 +2709,29 @@ public class JqMapperProcessor extends AbstractProcessor {
             rows.add(new String[] {constant, wireName});
         }
         return rows.isEmpty() ? null : rows;
+    }
+
+    /**
+     * Feature markers the generated mappings do not model yet (issue #291):
+     * returns a human-readable reason when the type must stay on the
+     * reflection path, or null. {@code @JsonRawValue}/{@code @JqRawValue}
+     * change one property's wire form; a generated serializer that ignored
+     * them would quote the pre-serialized fragment.
+     */
+    private static String reflectionOnlyFeature(TypeElement type) {
+        for (javax.lang.model.element.Element enclosed : type.getEnclosedElements()) {
+            if (enclosed.getKind() != ElementKind.FIELD
+                    && enclosed.getKind() != ElementKind.METHOD
+                    && enclosed.getKind() != ElementKind.RECORD_COMPONENT) continue;
+            for (javax.lang.model.element.AnnotationMirror mirror : enclosed.getAnnotationMirrors()) {
+                String fqn = mirror.getAnnotationType().toString();
+                if (fqn.equals("com.fasterxml.jackson.annotation.JsonRawValue")
+                        || fqn.equals("io.hyperfoil.tools.jjq.mapper.JqRawValue")) {
+                    return "@JsonRawValue/@JqRawValue";
+                }
+            }
+        }
+        return null;
     }
 
     /** No annotation outside {@code @JqName} and {@code java.lang} markers. */
