@@ -351,6 +351,7 @@ public class JacksonAnnotationBridge implements AnnotationBridge {
         switch (autoDetect.fieldVisibility()) {
             case ANY -> { return true; }
             case NON_PRIVATE -> { return !java.lang.reflect.Modifier.isPrivate(modifiers); }
+            case PROTECTED_AND_PUBLIC -> { return java.lang.reflect.Modifier.isProtected(modifiers); }
             default -> { return false; }
         }
     }
@@ -651,10 +652,12 @@ public class JacksonAnnotationBridge implements AnnotationBridge {
                 }
             }
         }
-        // Field-level @JsonValue: find the conventional getter (Jackson
-        // reads the field directly, but the SPI contract returns a Method;
-        // fields without getter convention get picked up by the ClassMapping
-        // value handle below).
+        // Field-level @JsonValue: find a conventional getter on the MAPPED
+        // TYPE (issue #290 review, finding 2): type.getMethod searches the
+        // full hierarchy, so a subclass getter for an inherited @JsonValue
+        // field resolves. Getterless field-level @JsonValue is deferred
+        // (the SPI contract returns Method, not Field; Jackson reads the
+        // field directly — a future resolveJsonValueField SPI can cover it).
         for (Class<?> level = type; level != null && level != Object.class;
                 level = level.getSuperclass()) {
             for (java.lang.reflect.Field f : level.getDeclaredFields()) {
@@ -663,21 +666,24 @@ public class JacksonAnnotationBridge implements AnnotationBridge {
                         || java.lang.reflect.Modifier.isStatic(f.getModifiers())) continue;
                 String cap = Character.toUpperCase(f.getName().charAt(0)) + f.getName().substring(1);
                 try {
-                    java.lang.reflect.Method getter = level.getMethod("get" + cap);
+                    java.lang.reflect.Method getter = type.getMethod("get" + cap);
                     if (getter.getParameterCount() == 0
                             && !java.lang.reflect.Modifier.isStatic(getter.getModifiers())) {
                         return getter;
                     }
                 } catch (NoSuchMethodException e) {
-                    // No conventional getter — try isX for booleans.
-                    Class<?> ft = f.getType();
-                    if (ft == boolean.class || ft == Boolean.class) {
-                        try {
-                            java.lang.reflect.Method getter = level.getMethod("is" + cap);
-                            if (getter.getParameterCount() == 0) return getter;
-                        } catch (NoSuchMethodException ignored) {
-                            // Neither getX nor isX.
+                    // No conventional getter on the mapped type.
+                }
+                Class<?> ft = f.getType();
+                if (ft == boolean.class || ft == Boolean.class) {
+                    try {
+                        java.lang.reflect.Method isGetter = type.getMethod("is" + cap);
+                        if (isGetter.getParameterCount() == 0
+                                && !java.lang.reflect.Modifier.isStatic(isGetter.getModifiers())) {
+                            return isGetter;
                         }
+                    } catch (NoSuchMethodException ignored) {
+                        // Neither getX nor isX.
                     }
                 }
             }

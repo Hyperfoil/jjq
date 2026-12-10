@@ -145,6 +145,33 @@ class JsonValueTest {
         assertEquals(HttpCode.NOT_FOUND, mapper.fromJson("404", HttpCode.class));
     }
 
+    // ---- self-returning @JsonValue accessor (identity wrapper) ----
+
+    public static class IdentityWrapper {
+        private String inner;
+
+        public IdentityWrapper() {}
+        public IdentityWrapper(String inner) { this.inner = inner; }
+
+        @JsonValue
+        public IdentityWrapper self() { return this; }
+
+        // Jackson treats a self-returning @JsonValue as a no-op (the type
+        // serializes structurally). The guard must fall through cleanly,
+        // not StackOverflow or NPE.
+        public String getInner() { return inner; }
+        public void setInner(String inner) { this.inner = inner; }
+    }
+
+    @Test
+    void selfReturningJsonValueFallsThroughStructurally() {
+        IdentityWrapper w = new IdentityWrapper();
+        w.setInner("value");
+        String json = mapper.toJson(w);
+        assertEquals(quoted("inner") + ":" + quoted("value"),
+                json.replace("{", "").replace("}", ""));
+    }
+
     // ---- unwrap inside collections ----
 
     @Test

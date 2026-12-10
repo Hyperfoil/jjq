@@ -1318,13 +1318,7 @@ final class ClassMapping<T> implements Mapping<T> {
     /** Invoke the @JsonValue accessor or throw. Shared by all ser routes. */
     private Object valueOf(T instance) {
         try {
-            Object value = valueAccessor.invoke(instance);
-            // Self-returning accessor (StackOverflowError guard, issue #290
-            // review, finding 5 — mirrors TypeConverter.enumWireValue).
-            if (value == instance) {
-                return TypeConverter.toJqValue(value, null);
-            }
-            return value;
+            return valueAccessor.invoke(instance);
         } catch (Throwable t) {
             throw new JqMapperException(
                     "@JsonValue accessor failed on " + type.getName(), t);
@@ -1739,7 +1733,11 @@ final class ClassMapping<T> implements Mapping<T> {
     @Override
     public JqValue toJqValue(T instance, JqMapper mapper) {
         if (valueAccessor != null) {
-            return TypeConverter.toJqValue(valueOf(instance), mapper);
+            Object value = valueOf(instance);
+            if (value != instance) {
+                return TypeConverter.toJqValue(value, mapper);
+            }
+            // Self-returning accessor: fall through to structural serialization.
         }
         if (idInfo == null) return toJqValueTree(instance, mapper);
         JqValue ref = IdBindings.lookupSer(instance, idInfo);
@@ -1902,8 +1900,12 @@ final class ClassMapping<T> implements Mapping<T> {
     @Override
     public void appendJsonBytes(T instance, BytOutput out, JqMapper mapper) {
         if (valueAccessor != null) {
-            TypeConverter.toJqValue(valueOf(instance), mapper).appendToBytes(out);
-            return;
+            Object value = valueOf(instance);
+            if (value != instance) {
+                TypeConverter.toJqValue(value, mapper).appendToBytes(out);
+                return;
+            }
+            // Self-returning: fall through to structural serialization.
         }
         if (!directSerializeEligible) {
             toJqValue(instance, mapper).appendToBytes(out);
@@ -1937,8 +1939,12 @@ final class ClassMapping<T> implements Mapping<T> {
     @Override
     public void appendJson(T instance, StringBuilder sb, JqMapper mapper) {
         if (valueAccessor != null) {
-            TypeConverter.toJqValue(valueOf(instance), mapper).appendTo(sb);
-            return;
+            Object value = valueOf(instance);
+            if (value != instance) {
+                TypeConverter.toJqValue(value, mapper).appendTo(sb);
+                return;
+            }
+            // Self-returning: fall through to structural serialization.
         }
         if (!directSerializeEligible) {
             toJqValue(instance, mapper).appendTo(sb);
