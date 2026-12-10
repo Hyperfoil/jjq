@@ -96,6 +96,20 @@ public class JacksonAnnotationBridge implements AnnotationBridge {
     }
 
     @Override
+    public io.hyperfoil.tools.jjq.mapper.spi.UnwrappedSpec resolveUnwrapped(
+            AnnotatedElement element) {
+        for (AnnotatedElement candidate : selfThenAccessors(element)) {
+            com.fasterxml.jackson.annotation.JsonUnwrapped ann =
+                    candidate.getAnnotation(com.fasterxml.jackson.annotation.JsonUnwrapped.class);
+            if (ann != null && ann.enabled()) {
+                return new io.hyperfoil.tools.jjq.mapper.spi.UnwrappedSpec(
+                        ann.prefix(), ann.suffix());
+            }
+        }
+        return null;
+    }
+
+    @Override
     public boolean isRawValue(AnnotatedElement element) {
         for (AnnotatedElement candidate : selfThenAccessors(element)) {
             if (candidate.getAnnotation(com.fasterxml.jackson.annotation.JsonRawValue.class) != null) {
@@ -947,6 +961,7 @@ public class JacksonAnnotationBridge implements AnnotationBridge {
                 "com.fasterxml.jackson.annotation.JsonSubTypes",
                 "com.fasterxml.jackson.annotation.JsonTypeInfo",
                 "com.fasterxml.jackson.annotation.JsonTypeName",
+                "com.fasterxml.jackson.annotation.JsonUnwrapped",
                 "com.fasterxml.jackson.annotation.JsonValue",
                 "com.fasterxml.jackson.databind.annotation.JsonDeserialize",
                 "com.fasterxml.jackson.databind.annotation.JsonNaming",

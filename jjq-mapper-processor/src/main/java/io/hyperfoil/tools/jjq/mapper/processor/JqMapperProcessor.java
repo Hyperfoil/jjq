@@ -2729,6 +2729,10 @@ public class JqMapperProcessor extends AbstractProcessor {
                         || fqn.equals("io.hyperfoil.tools.jjq.mapper.JqRawValue")) {
                     return "@JsonRawValue/@JqRawValue";
                 }
+                if (fqn.equals("com.fasterxml.jackson.annotation.JsonUnwrapped")
+                        || fqn.equals("io.hyperfoil.tools.jjq.mapper.JqUnwrapped")) {
+                    return "@JsonUnwrapped/@JqUnwrapped";
+                }
             }
         }
         return null;

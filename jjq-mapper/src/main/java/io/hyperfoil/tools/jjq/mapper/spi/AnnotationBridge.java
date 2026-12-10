@@ -342,6 +342,22 @@ public interface AnnotationBridge {
     }
 
     /**
+     * The flattening configuration for a {@code @JsonUnwrapped}-annotated
+     * element (issue #291): the property's JSON object members are written
+     * into the enclosing object with the affixes applied, and gathered back
+     * on deserialization.
+     *
+     * <p>The default implementation returns {@code null} (not unwrapped).</p>
+     *
+     * @param element the field, record component, accessor or parameter
+     * @return the prefix/suffix configuration, or null
+     */
+    default io.hyperfoil.tools.jjq.mapper.spi.UnwrappedSpec resolveUnwrapped(
+            AnnotatedElement element) {
+        return null;
+    }
+
+    /**
      * The reference-name for a {@code @JsonBackReference}-annotated
      * element (issue #291): the back direction of a bidirectional
      * parent-child graph. When present during deserialization, the field

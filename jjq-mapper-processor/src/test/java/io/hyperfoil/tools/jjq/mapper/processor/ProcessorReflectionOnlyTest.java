@@ -72,6 +72,53 @@ class ProcessorReflectionOnlyTest {
     }
 
     @Test
+    void nativeUnwrappedStaysOnReflectionPath() throws Exception {
+        URLClassLoader loader = compile("fixture.UnwrappedFixture", """
+                package fixture;
+                import io.hyperfoil.tools.jjq.mapper.JqMapped;
+                import io.hyperfoil.tools.jjq.mapper.JqUnwrapped;
+                @JqMapped
+                public record UnwrappedFixture(String name, @JqUnwrapped Inner inner) {
+                    public record Inner(String city) {}
+                }
+                """);
+        assertThrows(ClassNotFoundException.class,
+                () -> Class.forName("fixture.UnwrappedFixture_JqMapping", false, loader),
+                "generated mapping must not be produced for @JqUnwrapped");
+        Class<?> innerType = loader.loadClass("fixture.UnwrappedFixture$Inner");
+        Object inner = innerType.getDeclaredConstructor(String.class).newInstance("Prague");
+        Class<?> type = loader.loadClass("fixture.UnwrappedFixture");
+        Object instance = type.getDeclaredConstructor(String.class, innerType)
+                .newInstance("n", inner);
+        assertEquals("{\"name\":\"n\",\"city\":\"Prague\"}",
+                JqMapper.builder().build().toJson(instance));
+    }
+
+    @Test
+    void jacksonUnwrappedStaysOnReflectionPath() throws Exception {
+        URLClassLoader loader = compile("fixture.JacksonUnwrappedFixture", """
+                package fixture;
+                import io.hyperfoil.tools.jjq.mapper.JqMapped;
+                import com.fasterxml.jackson.annotation.JsonUnwrapped;
+                @JqMapped
+                public record JacksonUnwrappedFixture(
+                        String name, @JsonUnwrapped Inner inner) {
+                    public record Inner(String city) {}
+                }
+                """);
+        assertThrows(ClassNotFoundException.class,
+                () -> Class.forName("fixture.JacksonUnwrappedFixture_JqMapping", false, loader),
+                "generated mapping must not be produced for @JsonUnwrapped");
+        Class<?> innerType = loader.loadClass("fixture.JacksonUnwrappedFixture$Inner");
+        Object inner = innerType.getDeclaredConstructor(String.class).newInstance("Prague");
+        Class<?> type = loader.loadClass("fixture.JacksonUnwrappedFixture");
+        Object instance = type.getDeclaredConstructor(String.class, innerType)
+                .newInstance("n", inner);
+        JqMapper mapper = JqMapper.builder().bridge(new JacksonAnnotationBridge()).build();
+        assertEquals("{\"name\":\"n\",\"city\":\"Prague\"}", mapper.toJson(instance));
+    }
+
+    @Test
     void jacksonRawValueStaysOnReflectionPath() throws Exception {
         URLClassLoader loader = compile("fixture.JacksonRawFixture", """
                 package fixture;

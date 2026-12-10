@@ -48,12 +48,13 @@ final class FieldMapping {
     private final boolean stringShaped; // quote numbers/booleans on ser (from @JqFormat shape, validated at creation)
     private final String[] aliases; // alternative accepted keys on deser (null when none)
     private final boolean rawValue; // emit CharSequence content verbatim as JSON (ser only)
+    private final io.hyperfoil.tools.jjq.mapper.spi.UnwrappedSpec unwrapped; // flatten config (#291)
 
     /** Constructor for record components (positional constructor, no setter). */
     FieldMapping(String name, String directFieldName, JqProgram program,
                  Class<?> type, Type genericType,
                  MethodHandle getter, int constructorIndex, boolean ignored) {
-        this(name, name, directFieldName, program, type, genericType, getter, null, constructorIndex, ignored, JqInclude.Include.ALWAYS, null, false, false, null, null, false, false);
+        this(name, name, directFieldName, program, type, genericType, getter, null, constructorIndex, ignored, JqInclude.Include.ALWAYS, null, false, false, null, null, false, false, null);
     }
 
     /** Full constructor with all options. */
@@ -63,7 +64,8 @@ final class FieldMapping {
                  boolean ignored, JqInclude.Include inclusion, ValueConverter<?> customConverter,
                  boolean skipSerialize, boolean skipDeserialize, String[] aliases,
                  java.time.format.DateTimeFormatter formatter, boolean stringShaped,
-                 boolean rawValue) {
+                 boolean rawValue,
+                 io.hyperfoil.tools.jjq.mapper.spi.UnwrappedSpec unwrapped) {
         this.name = name;
         this.jsonName = jsonName.intern();
         this.directFieldName = directFieldName != null ? directFieldName.intern() : null;
@@ -86,6 +88,7 @@ final class FieldMapping {
         }
         this.aliases = aliases;
         this.rawValue = rawValue;
+        this.unwrapped = unwrapped;
         this.conversionKind = ignored ? TypeConverter.Kind.DEFAULT
                                      : TypeConverter.resolveKind(type, genericType);
         this.generic = !ignored && carriesTypeVariable(genericType);
@@ -253,6 +256,8 @@ final class FieldMapping {
     boolean hasSetter() { return setter != null; }
     /** True when CharSequence content serializes verbatim as raw JSON. */
     boolean isRawValue() { return rawValue; }
+    /** Flattening configuration ({@code @JqUnwrapped}), or null. */
+    io.hyperfoil.tools.jjq.mapper.spi.UnwrappedSpec unwrapped() { return unwrapped; }
     boolean skipSerialize() { return skipSerialize; }
     boolean skipDeserialize() { return skipDeserialize; }
     /** Alternative accepted keys on deserialization (null when none). */

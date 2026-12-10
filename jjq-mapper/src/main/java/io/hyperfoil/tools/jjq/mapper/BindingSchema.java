@@ -508,6 +508,11 @@ public final class BindingSchema {
         if (mapping.hasAnySetter()) {
             reasons.add("any-setter forwards unknown keys");
         }
+        if (mapping.hasUnwrappedFields()) {
+            // Generated direct readers cannot gather affixed keys into the
+            // nested object (issue #291).
+            reasons.add("unwrapped property flattens into the enclosing object");
+        }
         if (mapping.hasReferenceLinks()) {
             // Generated direct readers bypass BackReferenceContext, so
             // back-pointers would stay null (issue #291 review).

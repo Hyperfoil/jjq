@@ -92,6 +92,14 @@ final class ClassMapping<T> implements Mapping<T> {
     private final FieldMapping[] backRefFields;
     /** True when any field carries @JsonManagedReference: conditional push. */
     private final boolean hasManagedRefs;
+    /** Fields that flatten into the enclosing object (@JqUnwrapped, #291). */
+    private final FieldMapping[] unwrappedFields;
+    /**
+     * Enclosing property names (wire names + aliases, ignored included):
+     * keys reserved to enclosing properties, never claimed by an unwrapped
+     * field (Jackson gives known properties priority).
+     */
+    private final Set<String> unwrappedReserved;
     // The bound id field for pre-registration (null when the id property
     // is not a bound field — tree-based fallback then applies).
     private final FieldMapping idField;
@@ -154,7 +162,8 @@ final class ClassMapping<T> implements Mapping<T> {
         this.constructor = constructor;
         this.spreadConstructor = spreadConstructor;
         this.nameToIndex = nameToIndex;
-        this.useForEachFastPath = useForEachFastPath;
+        // Positional fast path cannot gather affixed unwrapped keys.
+        this.useForEachFastPath = useForEachFastPath && !hasUnwrappedDeser(deserFields);
         this.anyHandlers = anyHandlers;
         this.polySer = polySer;
         this.creator = creator;
@@ -217,6 +226,31 @@ final class ClassMapping<T> implements Mapping<T> {
         }
         known.addAll(classIgnored);
         this.knownKeys = known;
+        // Unwrapped gathering (issue #291): the properties whose members
+        // join the enclosing object, and the enclosing names that keep
+        // priority over affix claims. An unwrapped property has no key of
+        // its own, so its declaration name is not a recognized document
+        // property (Jackson parity).
+        java.util.List<FieldMapping> unwrapped = null;
+        for (FieldMapping field : deserFields) {
+            if (field.unwrapped() != null && !field.isIgnored() && !field.skipDeserialize()) {
+                if (unwrapped == null) unwrapped = new ArrayList<>();
+                unwrapped.add(field);
+            }
+        }
+        this.unwrappedFields = unwrapped != null
+                ? unwrapped.toArray(new FieldMapping[0]) : new FieldMapping[0];
+        if (unwrappedFields.length == 0) {
+            this.unwrappedReserved = null;
+        } else {
+            for (FieldMapping field : unwrappedFields) {
+                known.remove(field.jsonName());
+                if (field.aliases() != null) {
+                    for (String alias : field.aliases()) known.remove(alias);
+                }
+            }
+            this.unwrappedReserved = new HashSet<>(known);
+        }
         // Direct-read plan (#230): POJOs construct through the no-arg
         // constructor (creators and builders bind in phases the plan cannot
         // express); records and property creators bind positionally through
@@ -227,6 +261,7 @@ final class ClassMapping<T> implements Mapping<T> {
         boolean directReadEligible = (anyHandlers == null || anyHandlers.setter() == null)
                 && idInfo == null && builder == null && polySer == null
                 && backRefFields.length == 0 && !hasManagedRefs
+                && unwrappedFields.length == 0
                 && (pojoPath
                         ? creator == null && constructor != null
                         : creator == null || !creator.delegating());
@@ -280,6 +315,13 @@ final class ClassMapping<T> implements Mapping<T> {
      * on the reflective tree path.
      */
     boolean hasReferenceLinks() { return backRefFields.length > 0 || hasManagedRefs; }
+
+    /**
+     * True when this mapping flattens an unwrapped property (issue #291):
+     * generated direct readers/writers cannot gather or emit affixed keys,
+     * so the type stays on the tree path.
+     */
+    boolean hasUnwrappedFields() { return unwrappedFields.length > 0; }
 
     /**
      * Create a ClassMapping by introspecting a record class.
@@ -475,6 +517,10 @@ final class ClassMapping<T> implements Mapping<T> {
             // Raw-value serialization (issue #291): String/CharSequence
             // content is already JSON and emits verbatim.
             boolean rawValue = !ignored && resolveRawValue(meta, bridges);
+            // Unwrapped flattening (issue #291): the property's members join
+            // the enclosing object with the configured affixes.
+            io.hyperfoil.tools.jjq.mapper.spi.UnwrappedSpec unwrapped =
+                    !ignored ? resolveUnwrapped(meta, bridges) : null;
 
             // Directional exclusion: native @JqAccess first, then bridges
             // (e.g. Jackson WRITE_ONLY/READ_ONLY). Native wins (issue #113).
@@ -494,7 +540,7 @@ final class ClassMapping<T> implements Mapping<T> {
                             "'" + name + "' of " + type.getName(), bridges),
                     ignored ? false : resolveShape(fieldType, meta,
                             "'" + name + "' of " + type.getName(), bridges),
-                    rawValue);
+                    rawValue, unwrapped);
         }
 
         // Find and cache the canonical constructor + pre-cached spreader
@@ -861,6 +907,10 @@ final class ClassMapping<T> implements Mapping<T> {
             // bare @JsonProperty, so it also opts an accessorless private
             // field past the gate.
             boolean rawValue = resolveRawValue(meta, bridges);
+            // Unwrapped flattening (issue #291): the property's members join
+            // the enclosing object with the configured affixes.
+            io.hyperfoil.tools.jjq.mapper.spi.UnwrappedSpec unwrapped =
+                    resolveUnwrapped(meta, bridges);
             // @JsonBackReference/@JsonManagedReference opt the field past
             // the gate (issue #291 review): a private reference field without
             // public accessors is a detectable, linkable property. Resolved
@@ -929,7 +979,7 @@ final class ClassMapping<T> implements Mapping<T> {
                             "'" + name + "' of " + type.getName(), bridges),
                     ignored ? false : resolveShape(fieldType, meta,
                             "'" + name + "' of " + type.getName(), bridges),
-                    rawValue);
+                    rawValue, unwrapped);
             fieldMappings.add(fm);
             // Back-refs link after construction; a final (setterless) field
             // cannot receive the parent, so it stays an ordinary skipped field.
@@ -1040,6 +1090,44 @@ final class ClassMapping<T> implements Mapping<T> {
                 backRefs != null ? backRefs.toArray(new FieldMapping[0])
                         : new FieldMapping[0],
                 managedRefSeen);
+    }
+
+    /** True when a serialized property flattens into the enclosing object. */
+    private static boolean hasUnwrappedSer(FieldMapping[] fields) {
+        for (FieldMapping field : fields) {
+            if (field.unwrapped() != null && !field.isIgnored() && !field.skipSerialize()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** True when a deserialized property flattens into the enclosing object. */
+    private static boolean hasUnwrappedDeser(FieldMapping[] fields) {
+        for (FieldMapping field : fields) {
+            if (field.unwrapped() != null && !field.isIgnored() && !field.skipDeserialize()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Unwrapped flattening: native {@code @JqUnwrapped} first, then bridges. */
+    private static io.hyperfoil.tools.jjq.mapper.spi.UnwrappedSpec resolveUnwrapped(
+            AnnotatedElement meta, List<AnnotationBridge> bridges) {
+        JqUnwrapped nativeUnwrapped = meta.getAnnotation(JqUnwrapped.class);
+        if (nativeUnwrapped != null) {
+            return nativeUnwrapped.enabled()
+                    ? new io.hyperfoil.tools.jjq.mapper.spi.UnwrappedSpec(
+                            nativeUnwrapped.prefix(), nativeUnwrapped.suffix())
+                    : null;
+        }
+        for (AnnotationBridge bridge : bridges) {
+            io.hyperfoil.tools.jjq.mapper.spi.UnwrappedSpec spec =
+                    bridge.resolveUnwrapped(meta);
+            if (spec != null) return spec;
+        }
+        return null;
     }
 
     /** Raw-value marker: native {@code @JqRawValue} first, then bridges. */
@@ -1154,6 +1242,14 @@ final class ClassMapping<T> implements Mapping<T> {
         if (value != null && !(value instanceof JqNull) && !(value instanceof JqObject) && allDirectFields()) {
             throw TypeConverter.mismatch(JqValue.Type.OBJECT, "object for " + type.getSimpleName(), value);
         }
+        // Unwrapped gathering (issue #291): claim affixed keys before the
+        // strict scan and per-field extraction.
+        java.util.Map<FieldMapping, JqObject> unwrappedValues = null;
+        Set<String> claimedKeys = null;
+        if (unwrappedFields.length > 0 && value instanceof JqObject unwrappedSource) {
+            claimedKeys = new HashSet<>();
+            unwrappedValues = extractUnwrapped(unwrappedSource, claimedKeys);
+        }
 
         // Record path: positional constructor (or property creator).
         // Fast path: single-pass iteration over the object's entries.
@@ -1162,7 +1258,7 @@ final class ClassMapping<T> implements Mapping<T> {
             if (args != null) {
                 TypeConverter.checkRequired(obj, required, type.getSimpleName());
                 T created = invokeCreatorOrConstruct(args);
-                applyAnySetter(created, obj, mapper);
+                applyAnySetter(created, obj, mapper, null);
                 return created;
             }
             // Fall through to per-field extraction if names didn't match
@@ -1174,7 +1270,7 @@ final class ClassMapping<T> implements Mapping<T> {
         if (mapper.isFailOnUnknownProperties() && !ignoresUnknown
                 && value instanceof JqObject strictObj
                 && (anyHandlers == null || anyHandlers.setter() == null)) {
-            failOnUnknown(strictObj);
+            failOnUnknown(strictObj, claimedKeys);
         }
         // Required properties fail before extraction (no partial work).
         TypeConverter.checkRequired(value, required, type.getSimpleName());
@@ -1184,14 +1280,16 @@ final class ClassMapping<T> implements Mapping<T> {
         for (int i = 0; i < deserFields.length; i++) {
             FieldMapping field = deserFields[i];
             try {
-                JqValue extracted = field.extract(value);
+                JqValue extracted = field.unwrapped() != null
+                        ? (unwrappedValues == null ? emptyObject() : unwrappedValues.get(field))
+                        : field.extract(value);
                 args[field.constructorIndex()] = field.convert(extracted, mapper);
             } catch (JqMapperException e) {
                 throw e.prependPath(field.jsonName());
             }
         }
         T created = invokeCreatorOrConstruct(args);
-        applyAnySetter(created, value, mapper);
+        applyAnySetter(created, value, mapper, claimedKeys);
         return created;
     }
 
@@ -1265,9 +1363,10 @@ final class ClassMapping<T> implements Mapping<T> {
      * Ignored properties never fail (Jackson parity); any-setter classes
      * never reach here (their unknowns are forwarded, not failed).
      */
-    private void failOnUnknown(JqObject obj) {
+    private void failOnUnknown(JqObject obj, Set<String> claimedKeys) {
         for (int i = 0; i < obj.size(); i++) {
             String key = obj.keyAt(i);
+            if (claimedKeys != null && claimedKeys.contains(key)) continue;
             if (!knownKeys.contains(key)) {
                 throw new JqMapperException("Unrecognized field \"" + key + "\" for "
                         + type.getSimpleName()).prependPath(key);
@@ -1595,7 +1694,8 @@ final class ClassMapping<T> implements Mapping<T> {
 
     /** Forward unknown input keys to the any-setter. No-op without one (zero-cost gate). */
     @SuppressWarnings("unchecked")
-    private void applyAnySetter(T instance, JqValue value, JqMapper mapper) {
+    private void applyAnySetter(T instance, JqValue value, JqMapper mapper,
+            Set<String> skipKeys) {
         if (anyHandlers == null || anyHandlers.setter() == null || !(value instanceof JqObject obj)) return;
         // Generic any-setter value types resolve active bindings (issue
         // #283 reviews): a T-typed setter on a generic POJO binds the
@@ -1612,6 +1712,7 @@ final class ClassMapping<T> implements Mapping<T> {
                 : anyHandlers.setterValueKind();
         for (int i = 0; i < obj.size(); i++) {
             String key = obj.keyAt(i);
+            if (skipKeys != null && skipKeys.contains(key)) continue;
             if (anyHandlers.knownNames().contains(key)) continue;
             JqValue v = obj.valueAt(i);
             Object converted;
@@ -1656,6 +1757,63 @@ final class ClassMapping<T> implements Mapping<T> {
     }
 
     /**
+     * Gather keys claimed by @JqUnwrapped fields (issue #291): for each key
+     * that is not an enclosing property, the first unwrapped field whose
+     * affixes match takes it with the affixes stripped. Every unwrapped
+     * field gets an entry — an empty object when nothing matched — so
+     * deserialization always constructs the nested value (Jackson parity).
+     */
+    private java.util.Map<FieldMapping, JqObject> extractUnwrapped(JqObject source,
+            Set<String> claimed) {
+        var builders = new java.util.LinkedHashMap<FieldMapping, JqObject.Builder>();
+        for (FieldMapping field : unwrappedFields) {
+            builders.put(field, JqObject.builder());
+        }
+        for (int i = 0; i < source.size(); i++) {
+            String key = source.keyAt(i);
+            if (unwrappedReserved.contains(key)) continue;
+            for (var entry : builders.entrySet()) {
+                var spec = entry.getKey().unwrapped();
+                int from = spec.prefix().length();
+                int to = key.length() - spec.suffix().length();
+                if (to >= from && key.startsWith(spec.prefix()) && key.endsWith(spec.suffix())) {
+                    entry.getValue().putUnchecked(key.substring(from, to), source.valueAt(i));
+                    claimed.add(key);
+                    break;
+                }
+            }
+        }
+        var out = new java.util.LinkedHashMap<FieldMapping, JqObject>();
+        for (var entry : builders.entrySet()) out.put(entry.getKey(), entry.getValue().build());
+        return out;
+    }
+
+    /** Empty object for unwrapped properties with no matching document keys. */
+    private static JqObject emptyObject() {
+        return JqObject.builder().build();
+    }
+
+    /**
+     * Flatten one @JqUnwrapped property into the enclosing object: each
+     * member key gains the configured prefix/suffix. Null writes nothing; a
+     * property that does not render as an object is a mapping error.
+     */
+    private void appendUnwrapped(JqObject.Builder builder, FieldMapping field, Object value,
+            JqMapper mapper) {
+        if (value == null) return;
+        JqValue nested = TypeConverter.toJqValue(value, mapper);
+        if (nested instanceof JqNull) return;
+        if (!(nested instanceof JqObject object)) {
+            throw new JqMapperException("@JqUnwrapped field '" + field.name() + "' of "
+                    + type.getName() + " must serialize to a JSON object, got "
+                    + nested.type().name().toLowerCase(java.util.Locale.ROOT));
+        }
+        var spec = field.unwrapped();
+        object.forEach((key, entry) ->
+                builder.putUnchecked(spec.prefix() + key + spec.suffix(), entry));
+    }
+
+    /**
      * Builder deserialization: instantiate the builder, invoke one binder
      * per bound property (absent keys keep builder defaults, explicit nulls
      * still write — same leniency as the setter path), then the terminal
@@ -1664,6 +1822,12 @@ final class ClassMapping<T> implements Mapping<T> {
      */
     @SuppressWarnings("unchecked")
     private T fromJqValueBuilder(JqValue value, JqMapper mapper) {
+        java.util.Map<FieldMapping, JqObject> unwrappedValues = null;
+        Set<String> claimedKeys = null;
+        if (unwrappedFields.length > 0 && value instanceof JqObject unwrappedSource) {
+            claimedKeys = new HashSet<>();
+            unwrappedValues = extractUnwrapped(unwrappedSource, claimedKeys);
+        }
         Object current;
         try {
             // Uniform shape: factories and constructors both answer Object
@@ -1678,8 +1842,11 @@ final class ClassMapping<T> implements Mapping<T> {
             if (builder.binders()[i] == null) continue;
             // Absent keys leave builder defaults in place (same leniency as
             // the setter path); @JqField programs keep write-always semantics.
-            if (value != null && !field.usesProgram() && !field.isPresent(value)) continue;
-            JqValue extracted = field.extract(value);
+            if (field.unwrapped() == null
+                    && value != null && !field.usesProgram() && !field.isPresent(value)) continue;
+            JqValue extracted = field.unwrapped() != null
+                    ? (unwrappedValues == null ? emptyObject() : unwrappedValues.get(field))
+                    : field.extract(value);
             Object converted;
             try {
                 converted = field.convert(extracted, mapper);
@@ -1702,7 +1869,7 @@ final class ClassMapping<T> implements Mapping<T> {
         }
         try {
             T instance = (T) builder.build().invoke(current);
-            applyAnySetter(instance, value, mapper);
+            applyAnySetter(instance, value, mapper, claimedKeys);
             return instance;
         } catch (JqMapperException e) {
             throw e;
@@ -1734,12 +1901,20 @@ final class ClassMapping<T> implements Mapping<T> {
         if (value != null && !(value instanceof JqNull) && !(value instanceof JqObject) && allDirectFields()) {
             throw TypeConverter.mismatch(JqValue.Type.OBJECT, "object for " + type.getSimpleName(), value);
         }
+        // Unwrapped gathering (issue #291): claim affixed keys before the
+        // strict scan, creator binding and per-field extraction.
+        java.util.Map<FieldMapping, JqObject> unwrappedValues = null;
+        Set<String> claimedKeys = null;
+        if (unwrappedFields.length > 0 && value instanceof JqObject unwrappedSource) {
+            claimedKeys = new HashSet<>();
+            unwrappedValues = extractUnwrapped(unwrappedSource, claimedKeys);
+        }
         // Opt-in strict: unknown keys fail before binding (any-setter classes
         // forward them instead — checked inside).
         if (mapper.isFailOnUnknownProperties() && !ignoresUnknown
                 && value instanceof JqObject strictObj
                 && (anyHandlers == null || anyHandlers.setter() == null)) {
-            failOnUnknown(strictObj);
+            failOnUnknown(strictObj, claimedKeys);
         }
         // Required properties fail before construction (no partial work).
         TypeConverter.checkRequired(value, required, type.getSimpleName());
@@ -1754,7 +1929,9 @@ final class ClassMapping<T> implements Mapping<T> {
             for (int i = 0; i < creator.params().length; i++) {
                 FieldMapping param = creator.params()[i];
                 try {
-                    JqValue extracted = param.extract(value);
+                    JqValue extracted = param.unwrapped() != null
+                            ? (unwrappedValues == null ? emptyObject() : unwrappedValues.get(param))
+                            : param.extract(value);
                     args[param.constructorIndex()] = param.convert(extracted, mapper);
                 } catch (JqMapperException e) {
                     throw e.prependPath(param.jsonName());
@@ -1802,9 +1979,13 @@ final class ClassMapping<T> implements Mapping<T> {
             // (Jackson-compatible). Only direct field lookups can prove absence;
             // @JqField program expressions keep write-always semantics.
             // Explicit nulls are still written. Absent means missing under every
-            // accepted key (primary and aliases).
-            if (value != null && !field.usesProgram() && !field.isPresent(value)) continue;
-            JqValue extracted = field.extract(value);
+            // accepted key (primary and aliases). Unwrapped properties are
+            // always bound (the nested object exists even with no keys).
+            if (field.unwrapped() == null
+                    && value != null && !field.usesProgram() && !field.isPresent(value)) continue;
+            JqValue extracted = field.unwrapped() != null
+                    ? (unwrappedValues == null ? emptyObject() : unwrappedValues.get(field))
+                    : field.extract(value);
             Object converted;
             try {
                 converted = field.convert(extracted, mapper);
@@ -1813,7 +1994,7 @@ final class ClassMapping<T> implements Mapping<T> {
             }
             field.writeValue(instance, converted);
         }
-        applyAnySetter(instance, value, mapper);
+        applyAnySetter(instance, value, mapper, claimedKeys);
         } finally {
             if (hasManagedRefs) BackReferenceContext.pop();
         }
@@ -1860,6 +2041,10 @@ final class ClassMapping<T> implements Mapping<T> {
             if (field.isIgnored() || field.skipSerialize()) continue;
             Object value = field.readValue(instance);
             if (!field.shouldInclude(value)) continue;
+            if (field.unwrapped() != null) {
+                appendUnwrapped(builder, field, value, mapper);
+                continue;
+            }
             // putUnchecked: mapper jsonNames are unique per class by construction
             builder.putUnchecked(field.jsonName(), field.toJqValue(value, mapper));
         }
@@ -1881,7 +2066,8 @@ final class ClassMapping<T> implements Mapping<T> {
         // Identity and polymorphism need scope/discriminator machinery; any-getter
         // entries append after mapped fields and win collisions — tree path only.
         return idInfo == null && polySer == null
-                && (anyHandlers == null || anyHandlers.getter() == null);
+                && (anyHandlers == null || anyHandlers.getter() == null)
+                && !hasUnwrappedSer(fields);
     }
 
     private void appendFieldJsonBytes(BytOutput out, JqMapper mapper, FieldMapping field, Object value) {

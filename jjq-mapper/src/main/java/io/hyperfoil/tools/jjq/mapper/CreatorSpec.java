@@ -185,8 +185,19 @@ record CreatorSpec(MethodHandle spreader, FieldMapping[] params, boolean delegat
             }
         }
         String jsonName = name.intern();
+        io.hyperfoil.tools.jjq.mapper.spi.UnwrappedSpec unwrapped = null;
+        JqUnwrapped nativeUnwrapped = parameter.getAnnotation(JqUnwrapped.class);
+        if (nativeUnwrapped != null && nativeUnwrapped.enabled()) {
+            unwrapped = new io.hyperfoil.tools.jjq.mapper.spi.UnwrappedSpec(
+                    nativeUnwrapped.prefix(), nativeUnwrapped.suffix());
+        } else {
+            for (AnnotationBridge bridge : bridges) {
+                unwrapped = bridge.resolveUnwrapped(parameter);
+                if (unwrapped != null) break;
+            }
+        }
         return new FieldMapping(name, jsonName, jsonName, null, paramType, genericType,
-                null, null, index, false, JqInclude.Include.ALWAYS, converter, false, false, null, null, false, false);
+                null, null, index, false, JqInclude.Include.ALWAYS, converter, false, false, null, null, false, false, unwrapped);
     }
 
     /**
