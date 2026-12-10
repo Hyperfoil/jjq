@@ -508,6 +508,12 @@ public final class BindingSchema {
         if (mapping.hasAnySetter()) {
             reasons.add("any-setter forwards unknown keys");
         }
+        if (mapping.hasReferenceLinks()) {
+            // Generated direct readers bypass BackReferenceContext, so
+            // back-pointers would stay null (issue #291 review).
+            reasons.add("reference-linked property graph "
+                    + "(@JsonManagedReference/@JsonBackReference)");
+        }
 
         Construction construction;
         if (mapping.builder() != null) {

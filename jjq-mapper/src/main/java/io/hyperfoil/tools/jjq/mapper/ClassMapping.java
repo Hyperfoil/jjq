@@ -274,6 +274,14 @@ final class ClassMapping<T> implements Mapping<T> {
     boolean hasAnySetter() { return anyHandlers != null && anyHandlers.setter() != null; }
 
     /**
+     * True when this mapping participates in @JsonManagedReference /
+     * @JsonBackReference linking (issue #291): generated direct readers
+     * never push/pop the back-reference context, so such types must stay
+     * on the reflective tree path.
+     */
+    boolean hasReferenceLinks() { return backRefFields.length > 0 || hasManagedRefs; }
+
+    /**
      * Create a ClassMapping by introspecting a record class.
      *
      * @throws JqMapperException if the class is not a record or introspection fails
@@ -701,6 +709,12 @@ final class ClassMapping<T> implements Mapping<T> {
         var seenFieldNames = new java.util.HashSet<String>();
         // Required wire names in declaration order (absent keys fail binding).
         Set<String> required = new java.util.LinkedHashSet<>();
+        // Reference links (@JsonManagedReference/@JsonBackReference, issue
+        // #291 review): resolved per-field on `meta` inside the loop —
+        // mix-in aware, and both private managed- and back-ref fields are
+        // opted past the #95.2 gate. No post-hoc re-scan of raw Fields.
+        java.util.List<FieldMapping> backRefs = null;
+        boolean managedRefSeen = false;
         for (Class<?> level = type; level != null && level != Object.class; level = level.getSuperclass()) {
         for (Field field : level.getDeclaredFields()) {
             int mods = field.getModifiers();
@@ -838,19 +852,22 @@ final class ClassMapping<T> implements Mapping<T> {
             for (AnnotationBridge bridge : bridges) {
                 if (bridge.isExplicitProperty(meta)) { explicitlyAnnotated = true; break; }
             }
-            // @JsonBackReference opts the field past the gate (issue #291
-            // review, finding 4): a private back-ref without public accessors
-            // is a detectable, linkable property.
-            boolean backRefExplicit = false;
+            // @JsonBackReference/@JsonManagedReference opt the field past
+            // the gate (issue #291 review): a private reference field without
+            // public accessors is a detectable, linkable property. Resolved
+            // once on `meta` so mix-ins participate.
+            String backRefName = null;
+            String managedRefName = null;
             for (AnnotationBridge bridge : bridges) {
-                if (bridge.resolveBackReferenceName(meta) != null) {
-                    backRefExplicit = true; break;
-                }
+                if (backRefName == null) backRefName = bridge.resolveBackReferenceName(meta);
+                if (managedRefName == null) managedRefName = bridge.resolveManagedReferenceName(meta);
+                if (backRefName != null && managedRefName != null) break;
             }
             if (!isPublic && !fieldAutoDetected && getter == null && setter == null
                     && jqFieldAnnotation == null
                     && resolveBridgeFieldName(meta, bridges) == null
-                    && !explicitlyAnnotated && !backRefExplicit) {
+                    && !explicitlyAnnotated
+                    && backRefName == null && managedRefName == null) {
                 continue;
             }
             if (getter == null) {
@@ -897,12 +914,20 @@ final class ClassMapping<T> implements Mapping<T> {
                 if (!skipDeser && bridge.skipOnDeserialize(meta)) skipDeser = true;
             }
 
-            fieldMappings.add(new FieldMapping(name, jsonName, directFieldName, program,
+            FieldMapping fm = new FieldMapping(name, jsonName, directFieldName, program,
                     fieldType, genericType, getter, setter, -1, ignored, inclusion, converter, skipSer, skipDeser, aliases,
                     ignored ? null : resolveFormatter(fieldType, meta,
                             "'" + name + "' of " + type.getName(), bridges),
                     ignored ? false : resolveShape(fieldType, meta,
-                            "'" + name + "' of " + type.getName(), bridges)));
+                            "'" + name + "' of " + type.getName(), bridges));
+            fieldMappings.add(fm);
+            // Back-refs link after construction; a final (setterless) field
+            // cannot receive the parent, so it stays an ordinary skipped field.
+            if (backRefName != null && !ignored && fm.hasSetter()) {
+                if (backRefs == null) backRefs = new ArrayList<>();
+                backRefs.add(fm);
+            }
+            if (managedRefName != null && !ignored) managedRefSeen = true;
             // Required markers collect here; program combinations are
             // validated after creator resolution below (mirrors forRecord).
             if (!ignored && TypeConverter.isRequired(meta, bridges)) {
@@ -1002,8 +1027,9 @@ final class ClassMapping<T> implements Mapping<T> {
                 creator, deser, builder, required, IdInfo.resolve(type, bridges), classIgnored, bridges,
                 mixin != null && bridges.stream().anyMatch(b -> b.ignoresUnknownProperties(mixin)),
                 resolveValueAccessor(type, bridges, lookup),
-                resolveBackRefFields(type, fields, bridges),
-                resolveHasManagedRefs(type, fields, bridges));
+                backRefs != null ? backRefs.toArray(new FieldMapping[0])
+                        : new FieldMapping[0],
+                managedRefSeen);
     }
 
     /** Find a getter method for a field: getFieldName() or isFieldName() for booleans. Returns the Method (unreflect at site). */
@@ -1322,59 +1348,6 @@ final class ClassMapping<T> implements Mapping<T> {
      * skipOnSerialize/skipOnDeserialize already excluded them from the wire;
      * the setter makes the back-ref linkable during construction.
      */
-    private static FieldMapping[] resolveBackRefFields(Class<?> type, FieldMapping[] fields,
-            List<AnnotationBridge> bridges) {
-        // Explicit bridge detection (issue #291 review, finding 1): consult
-        // resolveBackReferenceName — NOT skip flags (skipSerialize +
-        // skipDeserialize also fire for @JsonIgnore, which must NOT trigger
-        // parent linking).
-        boolean any = false;
-        for (FieldMapping field : fields) {
-            if (any) break;
-            for (AnnotationBridge bridge : bridges) {
-                if (bridge.resolveBackReferenceName(fieldElement(field, type)) != null) {
-                    any = true; break;
-                }
-            }
-        }
-        if (!any) return new FieldMapping[0];
-        java.util.List<FieldMapping> backRefs = new ArrayList<>();
-        for (FieldMapping field : fields) {
-            if (!field.hasSetter()) continue;
-            for (AnnotationBridge bridge : bridges) {
-                if (bridge.resolveBackReferenceName(fieldElement(field, type)) != null) {
-                    backRefs.add(field);
-                    break;
-                }
-            }
-        }
-        return backRefs.toArray(new FieldMapping[0]);
-    }
-
-    /** The AnnotatedElement for a FieldMapping (its backing Field). */
-    private static AnnotatedElement fieldElement(FieldMapping field, Class<?> declaring) {
-        for (Class<?> level = declaring; level != null && level != Object.class;
-                level = level.getSuperclass()) {
-            try {
-                return level.getDeclaredField(field.name());
-            } catch (NoSuchFieldException ignored) { }
-        }
-        return declaring;
-    }
-
-    /** True when any field carries @JsonManagedReference (issue #291). */
-    private static boolean resolveHasManagedRefs(Class<?> type, FieldMapping[] fields,
-            List<AnnotationBridge> bridges) {
-        for (FieldMapping field : fields) {
-            for (AnnotationBridge bridge : bridges) {
-                if (bridge.resolveManagedReferenceName(fieldElement(field, type)) != null) {
-                    return true;
-                }
-            }
-        }
-        return false;
-    }
-
     private static MethodHandle resolveValueAccessor(Class<?> type,
             List<AnnotationBridge> bridges, MethodHandles.Lookup lookup) {
         for (AnnotationBridge bridge : bridges) {

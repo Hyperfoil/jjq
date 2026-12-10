@@ -295,9 +295,10 @@ public interface AnnotationBridge {
     /**
      * The reference-name for a {@code @JsonManagedReference}-annotated
      * element (issue #291): the forward direction of a bidirectional
-     * parent-child graph. When present, the enclosing parent pushes itself
-     * for the duration of this field's deserialization so nested children
-     * can auto-link.
+     * parent-child graph. When present, an instance of the enclosing type
+     * pushes itself onto the back-reference context while its properties
+     * are bound, so nested children can auto-link. Name-based per-field
+     * matching is not applied yet — the lookup is by compatible type.
      *
      * <p>The default implementation returns {@code null} (not a managed
      * reference).</p>
@@ -313,8 +314,9 @@ public interface AnnotationBridge {
      * The reference-name for a {@code @JsonBackReference}-annotated
      * element (issue #291): the back direction of a bidirectional
      * parent-child graph. When present during deserialization, the field
-     * receives the nearest enclosing parent of a compatible type and
-     * reference name — never a value from JSON (the wire skips it).
+     * receives the nearest enclosing parent of a compatible type — never
+     * a value from JSON (the wire skips it). The reference name is
+     * advisory until name-based matching lands.
      *
      * <p>The default implementation returns {@code null} (not a back
      * reference).</p>
