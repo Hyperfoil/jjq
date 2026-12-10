@@ -1,11 +1,12 @@
-package io.hyperfoil.tools.jjq.mapper;
+package io.hyperfoil.tools.jjq.mapper.spi;
 
 import java.lang.reflect.AnnotatedElement;
 import java.util.List;
 
 /**
  * A property view combining a target member with its mix-in counterparts
- * (issue #288). Bridges flatten {@link #propertyElements()} into their
+ * (issue #288), the bridge-facing contract for mix-in resolution.
+ * Bridges flatten {@link #propertyElements()} into their
  * annotation scans: the target member first, then the mix-in members, so
  * the target's own metadata always wins and the mix-in supplies what the
  * target lacks — Jackson's primary/secondary introspection semantics.

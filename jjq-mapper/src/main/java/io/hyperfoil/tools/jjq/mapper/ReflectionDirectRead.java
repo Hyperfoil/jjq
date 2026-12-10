@@ -371,6 +371,14 @@ final class ReflectionDirectRead {
 
     /** Decode one value (object field, array element or map value) per the slot's plan. */
     private static Object decodeValue(JqValues.JqCursor c, Slot s, JqMapper mapper, int depth) {
+        // Registry gate (issue #288 review): a mapper-registered converter
+        // owns the target type's wire form on EVERY path. The plans below
+        // decode built-in kinds inline (temporal, UUID, numbers, strings,
+        // null) and would otherwise bypass the converter whenever the
+        // input happens to match the built-in wire shape.
+        if (mapper.hasRegisteredConverters() && mapper.registeredConverter(s.raw) != null) {
+            throw FALLBACK;
+        }
         JqValues.JqCursor.ValueKind pk = c.peekValue();
         if (pk == JqValues.JqCursor.ValueKind.NULL) {
             if (!c.readNull()) throw FALLBACK;

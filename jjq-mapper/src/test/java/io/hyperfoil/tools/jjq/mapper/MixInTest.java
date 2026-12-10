@@ -157,6 +157,38 @@ class MixInTest {
                 + "\"leaveAlone\":\"l\"}", plain.toJson(p));
     }
 
+
+    // ---- #288 review: member-walk completeness and determinism ----
+
+    public static class ClosedTarget {
+        private String stash;
+
+        public ClosedTarget() {}
+    }
+
+    public static abstract class ClosedMixin {
+        @JqField(".\"stash-key\"")
+        private String stash;
+    }
+
+    @Test
+    void mixinJqFieldOptsInAccessorlessPrivateField() {
+        JqMapper mapper = JqMapper.builder()
+                .addMixIn(ClosedTarget.class, ClosedMixin.class)
+                .build();
+        ClosedTarget t = mapper.fromJson("{\"stash-key\":\"s\"}", ClosedTarget.class);
+        try {
+            var f = ClosedTarget.class.getDeclaredField("stash");
+            f.setAccessible(true);
+            assertEquals("s", f.get(t));
+        } catch (ReflectiveOperationException e) {
+            throw new AssertionError(e);
+        }
+        // @JqField programs extract on deserialization; serialization
+        // keeps the plain bean name by design.
+        assertEquals("{\"stash\":\"s\"}", mapper.toJson(t));
+    }
+
     // ---- JqModule bundling (issue #288) ----
 
     static final class Quarter {

@@ -1,12 +1,16 @@
 package io.hyperfoil.tools.jjq.mapper;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import java.lang.reflect.Type;
 import java.nio.charset.StandardCharsets;
+import java.time.LocalDate;
 import java.time.YearMonth;
 import java.util.List;
+import io.hyperfoil.tools.jjq.mapper.TypeToken;
 import java.util.Map;
 import java.util.Optional;
 
@@ -193,6 +197,134 @@ class ConverterRegistrationTest {
         assertEquals(new Money("EUR", 1), n.total());
     }
 
+
+    record LdHost(String id, LocalDate stamp) {}
+
+    @Test
+    void registryOverridesDirectReadPlanKinds() {
+        // LocalDate decodes inline in the reflection direct-read plan:
+        // the registry gate in decodeValue must route it through the
+        // converter, including null values (which previously bypassed).
+        JqMapper mapper = JqMapper.builder().registerConverter(LocalDate.class,
+                new ValueConverter<LocalDate>() {
+                    @Override
+                    public LocalDate fromJqValue(JqValue v) {
+                        if (v == null || v instanceof JqNull) return null;
+                        return LocalDate.parse(v.stringValue().substring(2));
+                    }
+
+                    @Override
+                    public JqValue toJqValue(LocalDate date) {
+                        return date == null ? JqNull.NULL : JqString.of("d." + date);
+                    }
+                }).build();
+        LdHost h = mapper.fromJson(
+                "{\"id\":\"x\",\"stamp\":\"d.2026-03-05\"}", LdHost.class);
+        assertEquals(LocalDate.of(2026, 3, 5), h.stamp());
+        assertEquals("{\"id\":\"x\",\"stamp\":\"d.2026-03-05\"}", mapper.toJson(h));
+        // Explicit null: the converter owns the null semantics too.
+        LdHost n = mapper.fromJson("{\"id\":\"x\",\"stamp\":null}", LdHost.class);
+        assertNull(n.stamp());
+    }
+
+    public static class LdPojo {
+        private LocalDate stamp;
+
+        public LdPojo() {}
+
+        public LocalDate getStamp() { return stamp; }
+        public void setStamp(LocalDate stamp) { this.stamp = stamp; }
+    }
+
+    @Test
+    void registryOwnsBuiltinWireFormsOnDirectPlans() {
+        // The reflection direct-read plans decode LocalDate inline: without
+        // the registry gate, input matching the BUILT-IN wire form silently
+        // bypasses the registered converter (which owns the type's wire
+        // form). The "d."-prefixed converter must therefore reject a plain
+        // ISO document even on the raw route.
+        JqMapper mapper = JqMapper.builder().registerConverter(LocalDate.class,
+                new ValueConverter<LocalDate>() {
+                    @Override
+                    public LocalDate fromJqValue(JqValue v) {
+                        if (v == null || v instanceof JqNull) return null;
+                        if (!v.stringValue().startsWith("d.")) {
+                            throw new JqMapperException("expected d. prefix, got: " + v.stringValue());
+                        }
+                        return LocalDate.parse(v.stringValue().substring(2));
+                    }
+
+                    @Override
+                    public JqValue toJqValue(LocalDate date) {
+                        return date == null ? JqNull.NULL : JqString.of("d." + date);
+                    }
+                }).build();
+        assertThrows(JqMapperException.class, () -> mapper.fromJson(
+                "{\"stamp\":\"2026-03-05\"}".getBytes(StandardCharsets.UTF_8), LdPojo.class));
+        // The converter's own wire form still binds everywhere.
+        LdPojo ok = mapper.fromJson(
+                "{\"stamp\":\"d.2026-03-05\"}".getBytes(StandardCharsets.UTF_8), LdPojo.class);
+        assertEquals(LocalDate.of(2026, 3, 5), ok.getStamp());
+    }
+
+    static final class ExplodingListReader implements DirectReader<List<Money>> {
+        @Override
+        public Class<List<Money>> type() {
+            return (Class<List<Money>>) (Class<?>) List.class;
+        }
+
+        @Override
+        public List<Money> read(byte[] json, JqMapper mapper) {
+            throw new AssertionError("list reader must not run for registered-converter elements");
+        }
+
+        @Override
+        public List<Money> read(byte[] json, int offset, int length, JqMapper mapper) {
+            throw new AssertionError("list reader must not run for registered-converter elements");
+        }
+
+        @Override
+        public Object readAt(io.hyperfoil.tools.jjq.value.JqValues.JqCursor c, JqMapper m) {
+            throw new AssertionError("list reader must not run for registered-converter elements");
+        }
+    }
+
+    static final class ExplodingArrayReader implements DirectReader<Money[]> {
+        @Override
+        public Class<Money[]> type() {
+            return Money[].class;
+        }
+
+        @Override
+        public Money[] read(byte[] json, JqMapper mapper) {
+            throw new AssertionError("array reader must not run for registered-converter elements");
+        }
+
+        @Override
+        public Money[] read(byte[] json, int offset, int length, JqMapper mapper) {
+            throw new AssertionError("array reader must not run for registered-converter elements");
+        }
+
+        @Override
+        public Object readAt(io.hyperfoil.tools.jjq.value.JqValues.JqCursor c, JqMapper m) {
+            throw new AssertionError("array reader must not run for registered-converter elements");
+        }
+    }
+
+    @Test
+    void listAndArrayReaderRoutesGateOnRegistry() {
+        JqMapper mapper = JqMapper.builder()
+                .registerConverter(Money.class, new MoneyConverter())
+                .registerDirectListReader(Money.class, new ExplodingListReader())
+                .registerDirectArrayReader(Money.class, new ExplodingArrayReader())
+                .build();
+        List<Money> list = mapper.fromJsonStrict(
+                "[\"EUR:5\"]".getBytes(StandardCharsets.UTF_8), new TypeToken<List<Money>>() { }.getType());
+        assertEquals(List.of(new Money("EUR", 5)), list);
+        Money[] array = mapper.fromJsonStrict(
+                "[\"EUR:6\"]".getBytes(StandardCharsets.UTF_8), Money[].class);
+        assertArrayEquals(new Money[] { new Money("EUR", 6) }, array);
+    }
     /** A reader that must never be consulted: registration gates it out. */
     static final class ExplodingReader implements DirectReader<Money> {
         @Override

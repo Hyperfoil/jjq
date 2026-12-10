@@ -73,11 +73,26 @@ public class JacksonAnnotationBridge implements AnnotationBridge {
 
     @Override
     public boolean isIgnored(AnnotatedElement element) {
-        AnnotatedElement effective = resolveToField(element);
-
-        // Check @JsonIgnore on the field itself
-        JsonIgnore ignore = effective.getAnnotation(JsonIgnore.class);
-        if (ignore != null && ignore.value()) return true;
+        // Field-level @JsonIgnore (both directions, issue #288 review): a
+        // mixed-in view may carry it on the TARGET's field/record backing
+        // field or the MIX-IN's field — but never on an accessor:
+        // accessor-placed @JsonIgnore splits ser/deser through
+        // skipOnSerialize/skipOnDeserialize below.
+        if (element instanceof io.hyperfoil.tools.jjq.mapper.spi.MixedProperty mix) {
+            for (AnnotatedElement raw : mix.propertyElements()) {
+                AnnotatedElement effective = resolveToField(raw);
+                // Field-shaped carriers only (Jackson semantics): accessor-
+                // placed @JsonIgnore rides the ser/deser split instead —
+                // resolving raw METHODS here would suppress both directions.
+                if (!(effective instanceof Field)) continue;
+                JsonIgnore ignore = effective.getAnnotation(JsonIgnore.class);
+                if (ignore != null && ignore.value()) return true;
+            }
+        } else {
+            AnnotatedElement effective = resolveToField(element);
+            JsonIgnore ignore = effective.getAnnotation(JsonIgnore.class);
+            if (ignore != null && ignore.value()) return true;
+        }
 
         // Class-level @JsonIgnoreProperties at the DECLARING class: the
         // element context cannot see the MAPPED (subclass) type, so this
@@ -289,6 +304,28 @@ public class JacksonAnnotationBridge implements AnnotationBridge {
      * an explicit {@code @JsonIgnore}. Field-level handling is unchanged.
      */
     private static boolean hasAccessorIgnore(AnnotatedElement element, boolean getter) {
+        // Mixed-in views scan each member's own accessor universe (issue
+        // #288 review): the TARGET's getter/setter split first (this is
+        // the regression guard — it must keep working when a mix-in
+        // touches the same property), then the mix-in's fields and raw
+        // accessor methods, so a mix-in getter's @JsonIgnore suppresses
+        // serialization ONLY and a setter's deserialization only.
+        if (element instanceof io.hyperfoil.tools.jjq.mapper.spi.MixedProperty mix) {
+            for (AnnotatedElement raw : mix.propertyElements()) {
+                if (hasAccessorIgnore(raw, getter)) return true;
+            }
+            return false;
+        }
+        if (element instanceof java.lang.reflect.Method m) {
+            // Interface-style mix-in accessor: the method itself carries
+            // @JsonIgnore; classify by shape (any 0-arg member reads, any
+            // 1-arg set-prefixed member writes — record-component-style
+            // accessors count as getters).
+            JsonIgnore ignore = m.getAnnotation(JsonIgnore.class);
+            if (ignore == null || !ignore.value()) return false;
+            if (getter) return m.getParameterCount() == 0;
+            return m.getParameterCount() == 1 && m.getName().startsWith("set");
+        }
         Class<?> declaring = getDeclaringClass(element);
         String fieldName = getFieldName(element);
         if (declaring == null || fieldName == null) return false;
@@ -329,7 +366,7 @@ public class JacksonAnnotationBridge implements AnnotationBridge {
         // mixed-in annotations resolve with the same field-then-accessor
         // scan as target-side placements, target's own metadata winning by
         // order.
-        if (element instanceof io.hyperfoil.tools.jjq.mapper.MixedProperty mix) {
+        if (element instanceof io.hyperfoil.tools.jjq.mapper.spi.MixedProperty mix) {
             var flattened = new java.util.ArrayList<AnnotatedElement>(8);
             for (AnnotatedElement raw : mix.propertyElements()) {
                 for (AnnotatedElement stacked : selfThenAccessors(raw)) {
@@ -680,6 +717,12 @@ public class JacksonAnnotationBridge implements AnnotationBridge {
      * land on the underlying field. Resolve the element to the field for annotation reading.
      */
     private static AnnotatedElement resolveToField(AnnotatedElement element) {
+        // Mixed-in views resolve through the TARGET member (issue #288
+        // review): record components keep their backing-field fallback —
+        // resolveToField(mixedElement) must not skip it.
+        if (element instanceof io.hyperfoil.tools.jjq.mapper.spi.MixedProperty mix) {
+            return resolveToField(mix.propertyElements().get(0));
+        }
         if (element instanceof RecordComponent rc) {
             try {
                 return rc.getDeclaringRecord().getDeclaredField(rc.getName());
@@ -691,6 +734,9 @@ public class JacksonAnnotationBridge implements AnnotationBridge {
     }
 
     private static String getFieldName(AnnotatedElement element) {
+        if (element instanceof io.hyperfoil.tools.jjq.mapper.spi.MixedProperty mix) {
+            return getFieldName(mix.propertyElements().get(0));
+        }
         if (element instanceof RecordComponent rc) return rc.getName();
         if (element instanceof Field f) return f.getName();
         return null;
@@ -738,6 +784,13 @@ public class JacksonAnnotationBridge implements AnnotationBridge {
     }
 
     private static Class<?> getDeclaringClass(AnnotatedElement element) {
+        // Mixed-in views answer with the TARGET's declaring class (issue
+        // #288 review): the @JsonIgnoreProperties scan reads the target
+        // hierarchy, and the accessor scan below reads the target's own
+        // getters/setters — unchanged by mix-ins.
+        if (element instanceof io.hyperfoil.tools.jjq.mapper.spi.MixedProperty mix) {
+            return getDeclaringClass(mix.propertyElements().get(0));
+        }
         if (element instanceof RecordComponent rc) return rc.getDeclaringRecord();
         if (element instanceof Field f) return f.getDeclaringClass();
         return null;

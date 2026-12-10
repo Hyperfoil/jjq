@@ -16,7 +16,8 @@ import java.util.List;
  *
  * @see MixedProperty
  */
-public final class MixedElement implements AnnotatedElement, MixedProperty {
+final class MixedElement implements AnnotatedElement,
+        io.hyperfoil.tools.jjq.mapper.spi.MixedProperty {
 
     private final List<AnnotatedElement> elements;
 
@@ -33,7 +34,7 @@ public final class MixedElement implements AnnotatedElement, MixedProperty {
      * @param mixin  the mix-in members, null or empty when absent
      * @return the union element, or the bare target
      */
-    public static AnnotatedElement of(AnnotatedElement target, List<AnnotatedElement> mixin) {
+    static AnnotatedElement of(AnnotatedElement target, List<AnnotatedElement> mixin) {
         if (mixin == null || mixin.isEmpty()) return target;
         var all = new java.util.ArrayList<AnnotatedElement>(1 + mixin.size());
         all.add(target);

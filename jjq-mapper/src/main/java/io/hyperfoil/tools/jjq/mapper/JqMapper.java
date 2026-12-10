@@ -668,11 +668,22 @@ public final class JqMapper {
      */
     @SuppressWarnings("unchecked")
     public <T> DirectReader<T> directReaderFor(Class<T> type) {
-        // Registry gate (issue #288): a registered-converter type must not
-        // bind through a raw-bytes reader on any path — the strict routes
-        // fall back to the tree, which resolves ConverterMapping.
-        if (hasRegisteredConverters && registeredConverters.containsKey(type)) return null;
+        // Registry/mix-in gate (issues #288): registered-converter and
+        // mixed-in types must not bind through a raw-bytes reader on any
+        // path — the strict routes fall back to the tree, which resolves
+        // ConverterMapping or the mix-in-aware ClassMapping.
+        if (gatedType(type)) return null;
         return (DirectReader<T>) directReaders.get(type);
+    }
+
+    /**
+     * Whether a type must bypass raw direct readers: a registered
+     * converter owns its wire form on every path, and a mix-in's metadata
+     * is invisible to bakes-time readers (issue #288 review).
+     */
+    private boolean gatedType(Class<?> type) {
+        return (hasRegisteredConverters && registeredConverters.containsKey(type))
+                || (hasMixIns && mixins.containsKey(type));
     }
 
     /**
@@ -686,6 +697,7 @@ public final class JqMapper {
      */
     @SuppressWarnings("unchecked")
     public <E> DirectReader<List<E>> directListReaderFor(Class<E> elementType) {
+        if (gatedType(elementType)) return null;
         return (DirectReader<List<E>>) directListReaders.get(elementType);
     }
 
@@ -700,6 +712,7 @@ public final class JqMapper {
      */
     @SuppressWarnings("unchecked")
     public <E> DirectReader<E[]> directArrayReaderFor(Class<E> elementType) {
+        if (gatedType(elementType)) return null;
         return (DirectReader<E[]>) directArrayReaders.get(elementType);
     }
 
@@ -713,7 +726,10 @@ public final class JqMapper {
      */
     @SuppressWarnings("unchecked")
     <T> DirectReader<T> resolveDirectReader(Class<T> type) {
-        DirectReader<T> registered = (DirectReader<T>) directReaders.get(type);
+        // Gated lookup (issue #288 review): go through directReaderFor so
+        // registered converters and mix-ins keep winning over explicit
+        // reader registrations.
+        DirectReader<T> registered = directReaderFor(type);
         if (registered != null) return registered;
         if (type.isPrimitive() || type.isArray() || type.isInterface() || type.isEnum()
                 || type == String.class || type == Object.class) {
@@ -2433,7 +2449,13 @@ public final class JqMapper {
         // reflection path does — the wrapper registers after the delegate
         // returns, so generated POJOs support DAGs only. Records are immutable
         // (no true cycles possible), so they keep the generated fast path.
-        GeneratedMapping<T> generated = (idInfo != null && !type.isRecord()) ? null : loadGenerated(type);
+        // Mix-ins take priority over by-declaration generated mappings
+        // (issue #288 review): a mapping discovered by naming convention
+        // has no knowledge of the mix-in and would silently diverge from
+        // the registered intent. Explicit Builder.register entries keep
+        // their priority — deliberate registrations win over mix-ins.
+        GeneratedMapping<T> generated = (idInfo != null && !type.isRecord() || mixin != null)
+                ? null : loadGenerated(type);
         if (generated != null) {
             Mapping<T> mapping = serInfo == null ? generated
                     : new PolyGeneratedWrapper<>(generated, serInfo);

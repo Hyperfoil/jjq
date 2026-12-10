@@ -2,6 +2,7 @@ package io.hyperfoil.tools.jjq.mapper.jackson;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import org.junit.jupiter.api.Test;
@@ -140,6 +141,261 @@ class JacksonMixInTest {
         assertNull(mapper.fromJson("{\"mixin-title\":\"m\"}", PartialTarget.class).getTitle());
     }
 
+
+
+    // ---- member-walk completeness and determinism (#288 review) ----
+
+    public interface ParentIfaceMixin {
+        @JsonProperty("iface-renamed")
+        String getBaseThing();
+    }
+
+    public interface ChildIfaceMixin extends ParentIfaceMixin {
+    }
+
+    public static class IfaceTarget {
+        public String baseThing;
+
+        public IfaceTarget() {}
+    }
+
+    @Test
+    void superInterfaceMixinMetadataResolves() {
+        JqMapper mapper = JqMapper.builder()
+                .bridge(new JacksonAnnotationBridge())
+                .addMixIn(IfaceTarget.class, ChildIfaceMixin.class)
+                .build();
+        IfaceTarget t = mapper.fromJson("{\"iface-renamed\":\"v\"}", IfaceTarget.class);
+        assertEquals("v", t.baseThing);
+        assertEquals("{\"iface-renamed\":\"v\"}", mapper.toJson(t));
+    }
+
+    public interface AccessorStyleMixin {
+        @JsonProperty("accessor-renamed")
+        String accountName();
+    }
+
+    public static class AccessorTarget {
+        public String accountName;
+
+        public AccessorTarget() {}
+    }
+
+    @Test
+    void recordStyleMixinAccessorResolves() {
+        JqMapper mapper = JqMapper.builder()
+                .bridge(new JacksonAnnotationBridge())
+                .addMixIn(AccessorTarget.class, AccessorStyleMixin.class)
+                .build();
+        AccessorTarget t = mapper.fromJson(
+                "{\"accessor-renamed\":\"v\"}", AccessorTarget.class);
+        assertEquals("v", t.accountName);
+        assertEquals("{\"accessor-renamed\":\"v\"}", mapper.toJson(t));
+    }
+
+    public static abstract class OrderMixin {
+        @JsonProperty("from-setter")
+        public void setRain(String v) { }
+
+        @JsonProperty("from-getter")
+        public String getRain() { return null; }
+    }
+
+    public static class OrderTarget {
+        public String rain;
+
+        public OrderTarget() {}
+    }
+
+    @Test
+    void mixinGetterMetadataBeatsSetter() {
+        // Deterministic member order: reads precede writes regardless of
+        // getDeclaredMethods order, so a getter rename wins over a setter
+        // rename for the same property.
+        JqMapper mapper = JqMapper.builder()
+                .bridge(new JacksonAnnotationBridge())
+                .addMixIn(OrderTarget.class, OrderMixin.class)
+                .build();
+        OrderTarget t = mapper.fromJson("{\"from-getter\":\"r\"}", OrderTarget.class);
+        assertEquals("r", t.rain);
+        assertEquals("{\"from-getter\":\"r\"}", mapper.toJson(t));
+    }
+    // ---- @JsonIgnore survives and splits under mix-ins (#288 review) ----
+
+    public static class GetterIgnoreTarget {
+        private String secret;
+        private String note;
+
+        public GetterIgnoreTarget() {}
+
+        @JsonIgnore
+        public String getSecret() { return secret; }
+        public void setSecret(String secret) { this.secret = secret; }
+        public String getNote() { return note; }
+        public void setNote(String note) { this.note = note; }
+    }
+
+    public static abstract class GetterIgnoreMixin {
+        @JsonProperty("sec")
+        private String secret;
+    }
+
+    @Test
+    void targetGetterIgnoreSurvivesMixinTouch() {
+        JqMapper mapper = JqMapper.builder()
+                .bridge(new JacksonAnnotationBridge())
+                .addMixIn(GetterIgnoreTarget.class, GetterIgnoreMixin.class)
+                .build();
+        GetterIgnoreTarget t = mapper.fromJson(
+                "{\"sec\":\"s\",\"note\":\"n\"}", GetterIgnoreTarget.class);
+        assertEquals("s", t.getSecret());
+        assertEquals("n", t.getNote());
+        // The target's own getter @JsonIgnore still suppresses ser.
+        assertEquals("{\"note\":\"n\"}", mapper.toJson(t));
+    }
+
+    public record SecretRecord(@JsonIgnore String secret, String note) {}
+
+    public static abstract class SecretRecordMixin {
+        @JsonProperty("sec")
+        private String secret;
+    }
+
+    @Test
+    void targetRecordComponentIgnoreSurvivesMixinTouch() {
+        JqMapper mapper = JqMapper.builder()
+                .bridge(new JacksonAnnotationBridge())
+                .addMixIn(SecretRecord.class, SecretRecordMixin.class)
+                .build();
+        SecretRecord r = mapper.fromJson(
+                "{\"sec\":\"s\",\"note\":\"n\"}", SecretRecord.class);
+        // Target-first: the component's own @JsonIgnore wins over the
+        // mix-in rename opt-in — never bound.
+        assertNull(r.secret());
+        assertEquals("n", r.note());
+        assertEquals("{\"note\":\"n\"}", mapper.toJson(r));
+    }
+
+    public static class SplitTarget {
+        private String password;
+        private String note;
+
+        public SplitTarget() {}
+
+        public String getPassword() { return password; }
+        public void setPassword(String password) { this.password = password; }
+        public String getNote() { return note; }
+        public void setNote(String note) { this.note = note; }
+    }
+
+    public interface SplitMixin {
+        @JsonIgnore
+        String getPassword();
+    }
+
+    @Test
+    void mixinGetterIgnoreSuppressesSerOnly() {
+        JqMapper mapper = JqMapper.builder()
+                .bridge(new JacksonAnnotationBridge())
+                .addMixIn(SplitTarget.class, SplitMixin.class)
+                .build();
+        SplitTarget t = mapper.fromJson(
+                "{\"password\":\"p\",\"note\":\"n\"}", SplitTarget.class);
+        // Interface-style mix-in getter @JsonIgnore: ser-only. The setter
+        // direction still binds.
+        assertEquals("p", t.getPassword());
+        assertEquals("{\"note\":\"n\"}", mapper.toJson(t));
+    }
+
+    // ---- ignoreUnknown through a mix-in (#288 review) ----
+
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    public static abstract class LenientMixin {
+    }
+
+    @Test
+    void ignoreUnknownThroughMixinInStrictMode() {
+        JqMapper mapper = JqMapper.builder()
+                .bridge(new JacksonAnnotationBridge())
+                .addMixIn(ExternalUser.class, LenientMixin.class)
+                .failOnUnknownProperties(true)
+                .build();
+        ExternalUser u = mapper.fromJson(
+                "{\"displayName\":\"ann\",\"zzz\":1}", ExternalUser.class);
+        assertEquals("ann", u.getDisplayName());
+        // The strict schema route honors the mixed-in opt-out too.
+        ExternalUser s = mapper.fromJsonStrict(
+                "{\"displayName\":\"ann\",\"zzz\":1}"
+                        .getBytes(java.nio.charset.StandardCharsets.UTF_8), ExternalUser.class);
+        assertEquals("ann", s.getDisplayName());
+        // Without the mix-in the same strict mapper fails on zzz.
+        JqMapper strict = JqMapper.builder()
+                .bridge(new JacksonAnnotationBridge())
+                .failOnUnknownProperties(true)
+                .build();
+        assertThrows(Exception.class, () -> strict.fromJson(
+                "{\"displayName\":\"ann\",\"zzz\":1}", ExternalUser.class));
+    }
+
+    // ---- a mix-in @JsonProperty opts in an accessorless private (#288 review) ----
+
+    public static class ClosedTarget {
+        private String stash;
+
+        public ClosedTarget() {}
+    }
+
+    public static abstract class ClosedMixin {
+        @JsonProperty("stash-name")
+        private String stash;
+    }
+
+    @Test
+    void mixinBridgeRenameOptsInAccessorlessPrivateField() {
+        JqMapper mapper = JqMapper.builder()
+                .bridge(new JacksonAnnotationBridge())
+                .addMixIn(ClosedTarget.class, ClosedMixin.class)
+                .build();
+        ClosedTarget t = mapper.fromJson("{\"stash-name\":\"s\"}", ClosedTarget.class);
+        try {
+            var f = ClosedTarget.class.getDeclaredField("stash");
+            f.setAccessible(true);
+            assertEquals("s", f.get(t));
+        } catch (ReflectiveOperationException e) {
+            throw new AssertionError(e);
+        }
+        assertEquals("{\"stash-name\":\"s\"}", mapper.toJson(t));
+    }
+
+    // ---- target bridge annotations beat mix-in native ones (#288 review order) ----
+
+    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_DEFAULT)
+    public static class BridgeIncludeTarget {
+        public String a;
+        public int zero;
+
+        public BridgeIncludeTarget() {}
+    }
+
+    @io.hyperfoil.tools.jjq.mapper.JqInclude(io.hyperfoil.tools.jjq.mapper.JqInclude.Include.NON_NULL)
+    public static abstract class NonNullMixin {
+    }
+
+    @Test
+    void targetBridgeIncludeBeatsMixinNativeInclude() {
+        JqMapper mapper = JqMapper.builder()
+                .bridge(new JacksonAnnotationBridge())
+                .addMixIn(BridgeIncludeTarget.class, NonNullMixin.class)
+                .build();
+        BridgeIncludeTarget t = mapper.fromJson("{\"a\":\"x\"}", BridgeIncludeTarget.class);
+        assertEquals("x", t.a);
+        // The target's own bridge @JsonInclude(NON_DEFAULT) wins over the
+        // mix-in's native @JqInclude(NON_NULL): resolution goes target
+        // (native then bridge) IN FULL before the mix-in, so zero stays
+        // omitted. The old interleave let the mix-in native win and
+        // emitted the zero.
+        assertEquals("{\"a\":\"x\"}", mapper.toJson(t));
+    }
     @Test
     void polymorphicFamilyDeclaredOnMixin() {
         JqMapper mapper = JqMapper.builder()

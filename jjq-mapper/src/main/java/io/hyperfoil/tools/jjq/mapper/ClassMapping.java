@@ -126,8 +126,9 @@ final class ClassMapping<T> implements Mapping<T> {
                          AnyHandlers anyHandlers, PolySerInfo polySer,
                          CreatorSpec creator, FieldMapping[] deserFields, BuilderSpec builder,
                          Set<String> required, IdInfo idInfo, Set<String> classIgnored,
-                         List<AnnotationBridge> bridges) {
-        this.ignoresUnknown = bridges != null && bridges.stream().anyMatch(b -> b.ignoresUnknownProperties(type));
+                         List<AnnotationBridge> bridges, boolean mixinIgnoresUnknown) {
+        this.ignoresUnknown = mixinIgnoresUnknown
+                || (bridges != null && bridges.stream().anyMatch(b -> b.ignoresUnknownProperties(type)));
         this.type = type;
         this.fields = fields;
         this.constructor = constructor;
@@ -273,31 +274,44 @@ final class ClassMapping<T> implements Mapping<T> {
             throw new JqMapperException("Cannot create private lookup for " + type.getName(), e);
         }
 
-        // Resolve class-level annotations: jjq-native first, then bridges,
-        // falling back to the mix-in class (issue #288) — the target's own
-        // metadata wins, the mix-in supplements what the target lacks.
+        // Resolve class-level annotations (issue #288 review order): the
+        // target's own metadata first — native, then bridge — in full,
+        // then the mix-in's, native then bridge, so a mix-in's native
+        // annotation can never beat the target's own bridge annotation.
         JqInclude.Include classInclusion = resolveClassInclusion(type);
-        if (classInclusion == JqInclude.Include.ALWAYS && mixin != null) {
-            classInclusion = resolveClassInclusion(mixin);
-        }
         JqNaming.Strategy namingStrategy = resolveNamingStrategy(type);
-        if (namingStrategy == JqNaming.Strategy.IDENTITY && mixin != null) {
-            namingStrategy = resolveNamingStrategy(mixin);
-        }
         for (AnnotationBridge bridge : bridges) {
             if (classInclusion == JqInclude.Include.ALWAYS) {
                 JqInclude.Include bridgeInclusion = bridge.resolveInclusion(type);
-                if (bridgeInclusion == null && mixin != null) {
-                    bridgeInclusion = bridge.resolveInclusion(mixin);
-                }
                 if (bridgeInclusion != null) classInclusion = bridgeInclusion;
             }
             if (namingStrategy == JqNaming.Strategy.IDENTITY) {
                 JqNaming.Strategy bridgeNaming = bridge.resolveNaming(type);
-                if (bridgeNaming == null && mixin != null) {
-                    bridgeNaming = bridge.resolveNaming(mixin);
-                }
                 if (bridgeNaming != null) namingStrategy = bridgeNaming;
+            }
+        }
+        if (mixin != null) {
+            if (classInclusion == JqInclude.Include.ALWAYS) {
+                JqInclude mixinInclude = mixin.getAnnotation(JqInclude.class);
+                if (mixinInclude != null) {
+                    classInclusion = mixinInclude.value();
+                } else {
+                    for (AnnotationBridge bridge : bridges) {
+                        JqInclude.Include bridgeInclusion = bridge.resolveInclusion(mixin);
+                        if (bridgeInclusion != null) { classInclusion = bridgeInclusion; break; }
+                    }
+                }
+            }
+            if (namingStrategy == JqNaming.Strategy.IDENTITY) {
+                JqNaming mixinNaming = mixin.getAnnotation(JqNaming.class);
+                if (mixinNaming != null) {
+                    namingStrategy = mixinNaming.value();
+                } else {
+                    for (AnnotationBridge bridge : bridges) {
+                        JqNaming.Strategy bridgeNaming = bridge.resolveNaming(mixin);
+                        if (bridgeNaming != null) { namingStrategy = bridgeNaming; break; }
+                    }
+                }
             }
         }
 
@@ -321,7 +335,7 @@ final class ClassMapping<T> implements Mapping<T> {
             // member first, then the same-named mix-in members; structural
             // reflection (components, accessors) stays on the raw member.
             java.lang.reflect.AnnotatedElement meta =
-                    MixedElement.of(rc, mixInMembersFor(mixin, name));
+                    MixedElement.of(rc, mixInMembersFor(mixin, name, fieldType));
 
             // Check for @JqIgnore, then bridge isIgnored
             boolean ignored = meta.isAnnotationPresent(JqIgnore.class);
@@ -545,7 +559,8 @@ final class ClassMapping<T> implements Mapping<T> {
         return new ClassMapping<>(type, fields, ctor, useSpread,
                 canUseFastPath ? nameMap : null, canUseFastPath,
                 resolveAnyHandlers(type, fields, anyMethods[0], anyMethods[1], classIgnored, lookup), polySer,
-                creator, deser, null, required, IdInfo.resolve(type, bridges), classIgnored, bridges);
+                creator, deser, null, required, IdInfo.resolve(type, bridges), classIgnored, bridges,
+                mixin != null && bridges.stream().anyMatch(b -> b.ignoresUnknownProperties(mixin)));
     }
 
     /**
@@ -593,31 +608,44 @@ final class ClassMapping<T> implements Mapping<T> {
             throw new JqMapperException("Cannot access no-arg constructor of " + type.getName(), e);
         }
 
-        // Resolve class-level annotations: jjq-native first, then bridges,
-        // falling back to the mix-in class (issue #288) — the target's own
-        // metadata wins, the mix-in supplements what the target lacks.
+        // Resolve class-level annotations (issue #288 review order): the
+        // target's own metadata first — native, then bridge — in full,
+        // then the mix-in's, native then bridge, so a mix-in's native
+        // annotation can never beat the target's own bridge annotation.
         JqInclude.Include classInclusion = resolveClassInclusion(type);
-        if (classInclusion == JqInclude.Include.ALWAYS && mixin != null) {
-            classInclusion = resolveClassInclusion(mixin);
-        }
         JqNaming.Strategy namingStrategy = resolveNamingStrategy(type);
-        if (namingStrategy == JqNaming.Strategy.IDENTITY && mixin != null) {
-            namingStrategy = resolveNamingStrategy(mixin);
-        }
         for (AnnotationBridge bridge : bridges) {
             if (classInclusion == JqInclude.Include.ALWAYS) {
                 JqInclude.Include bridgeInclusion = bridge.resolveInclusion(type);
-                if (bridgeInclusion == null && mixin != null) {
-                    bridgeInclusion = bridge.resolveInclusion(mixin);
-                }
                 if (bridgeInclusion != null) classInclusion = bridgeInclusion;
             }
             if (namingStrategy == JqNaming.Strategy.IDENTITY) {
                 JqNaming.Strategy bridgeNaming = bridge.resolveNaming(type);
-                if (bridgeNaming == null && mixin != null) {
-                    bridgeNaming = bridge.resolveNaming(mixin);
-                }
                 if (bridgeNaming != null) namingStrategy = bridgeNaming;
+            }
+        }
+        if (mixin != null) {
+            if (classInclusion == JqInclude.Include.ALWAYS) {
+                JqInclude mixinInclude = mixin.getAnnotation(JqInclude.class);
+                if (mixinInclude != null) {
+                    classInclusion = mixinInclude.value();
+                } else {
+                    for (AnnotationBridge bridge : bridges) {
+                        JqInclude.Include bridgeInclusion = bridge.resolveInclusion(mixin);
+                        if (bridgeInclusion != null) { classInclusion = bridgeInclusion; break; }
+                    }
+                }
+            }
+            if (namingStrategy == JqNaming.Strategy.IDENTITY) {
+                JqNaming mixinNaming = mixin.getAnnotation(JqNaming.class);
+                if (mixinNaming != null) {
+                    namingStrategy = mixinNaming.value();
+                } else {
+                    for (AnnotationBridge bridge : bridges) {
+                        JqNaming.Strategy bridgeNaming = bridge.resolveNaming(mixin);
+                        if (bridgeNaming != null) { namingStrategy = bridgeNaming; break; }
+                    }
+                }
             }
         }
 
@@ -660,7 +688,7 @@ final class ClassMapping<T> implements Mapping<T> {
             // member first, then the same-named mix-in members; structural
             // reflection (handles, modifiers) stays on the raw member.
             java.lang.reflect.AnnotatedElement meta =
-                    MixedElement.of(field, mixInMembersFor(mixin, name));
+                    MixedElement.of(field, mixInMembersFor(mixin, name, fieldType));
 
             // Apply naming strategy
             String jsonName = namingStrategy.transform(name);
@@ -768,7 +796,7 @@ final class ClassMapping<T> implements Mapping<T> {
             // opts the field in). Setter-backed fields stay bound (explicit
             // field-visibility configs rely on them).
             if (!isPublic && getter == null && setter == null && jqFieldAnnotation == null
-                    && resolveBridgeFieldName(field, bridges) == null) {
+                    && resolveBridgeFieldName(meta, bridges) == null) {
                 continue;
             }
             if (getter == null) {
@@ -917,7 +945,8 @@ final class ClassMapping<T> implements Mapping<T> {
         return new ClassMapping<>(type, fields, ctor, null,
                 canUseFastPath ? nameMap : null, canUseFastPath,
                 resolveAnyHandlers(type, fields, anyMethods[0], anyMethods[1], classIgnored, lookup), polySer,
-                creator, deser, builder, required, IdInfo.resolve(type, bridges), classIgnored, bridges);
+                creator, deser, builder, required, IdInfo.resolve(type, bridges), classIgnored, bridges,
+                mixin != null && bridges.stream().anyMatch(b -> b.ignoresUnknownProperties(mixin)));
     }
 
     /** Find a getter method for a field: getFieldName() or isFieldName() for booleans. Returns the Method (unreflect at site). */
@@ -1267,16 +1296,37 @@ final class ClassMapping<T> implements Mapping<T> {
     }
 
     /**
-     * Same-named mix-in members (issue #288): the mix-in's field and
-     * conventional accessors, subclass-first, that may carry metadata for
-     * the target property. Null when no mix-in is registered.
+     * Same-named mix-in members (issue #288, review-hardened): the mix-in's
+     * field and conventional accessors that may carry metadata for the
+     * target property, walking superclass chains AND interface closures
+     * (interface mix-ins extend interface mix-ins; class mix-ins implement
+     * them), accepting record-component-style accessors (a 0-arg method
+     * named like the property), with {@code isX} restricted to
+     * boolean/Boolean properties. Deterministic order: fields first, then
+     * 0-arg reads, then setters — never the JVM's arbitrary
+     * getDeclaredMethods order. Null when no mix-in is registered.
      */
-    static List<java.lang.reflect.AnnotatedElement> mixInMembersFor(Class<?> mixin, String name) {
+    static List<java.lang.reflect.AnnotatedElement> mixInMembersFor(Class<?> mixin, String name,
+            Class<?> fieldType) {
         if (mixin == null) return null;
         String cap = Character.toUpperCase(name.charAt(0)) + name.substring(1);
+        // Every mix-in-adjacent class: superclass chain plus interface
+        // closure, breadth-first from the declared mix-in.
+        var levels = new java.util.LinkedHashSet<Class<?>>();
+        for (Class<?> c = mixin; c != null && c != Object.class; c = c.getSuperclass()) {
+            levels.add(c);
+        }
+        var interfaceQueue = new java.util.ArrayDeque<Class<?>>();
+        java.util.Collections.addAll(interfaceQueue, mixin.getInterfaces());
+        while (!interfaceQueue.isEmpty()) {
+            Class<?> iface = interfaceQueue.poll();
+            if (!levels.add(iface)) continue;
+            java.util.Collections.addAll(interfaceQueue, iface.getInterfaces());
+        }
         List<java.lang.reflect.AnnotatedElement> out = new ArrayList<>();
         var seen = new java.util.HashSet<java.lang.reflect.AnnotatedElement>();
-        for (Class<?> level = mixin; level != null && level != Object.class; level = level.getSuperclass()) {
+        // Fields first: the highest-precedence mix-in carriers.
+        for (Class<?> level : levels) {
             try {
                 Field f = level.getDeclaredField(name);
                 if (seen.add(f)) out.add(f);
@@ -1287,13 +1337,26 @@ final class ClassMapping<T> implements Mapping<T> {
         String getter = "get" + cap;
         String isGetter = "is" + cap;
         String setter = "set" + cap;
-        for (Class<?> level = mixin; level != null && level != Object.class; level = level.getSuperclass()) {
+        boolean booleanish = fieldType == boolean.class || fieldType == Boolean.class;
+        // Then 0-arg reads — including record-component-style name().
+        for (Class<?> level : levels) {
             for (Method m : level.getDeclaredMethods()) {
                 if (java.lang.reflect.Modifier.isStatic(m.getModifiers())) continue;
+                if (m.getParameterCount() != 0) continue;
                 String mn = m.getName();
-                boolean shape = (m.getParameterCount() == 0 && (mn.equals(getter) || mn.equals(isGetter)))
-                        || (m.getParameterCount() == 1 && mn.equals(setter));
-                if (shape && seen.add(m)) out.add(m);
+                if (mn.equals(getter) || mn.equals(name)
+                        || (booleanish && mn.equals(isGetter))) {
+                    if (seen.add(m)) out.add(m);
+                }
+            }
+        }
+        // Then setters, deterministically after reads.
+        for (Class<?> level : levels) {
+            for (Method m : level.getDeclaredMethods()) {
+                if (java.lang.reflect.Modifier.isStatic(m.getModifiers())) continue;
+                if (m.getParameterCount() == 1 && m.getName().equals(setter)) {
+                    if (seen.add(m)) out.add(m);
+                }
             }
         }
         return out;
