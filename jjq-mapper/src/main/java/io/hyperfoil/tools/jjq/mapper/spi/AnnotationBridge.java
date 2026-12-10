@@ -278,6 +278,37 @@ public interface AnnotationBridge {
     }
 
     /**
+     * Whether a NON-PUBLIC field with the given modifiers is auto-detected
+     * for the class, per-field (issue #290). {@code NON_PRIVATE} reads
+     * package-private and protected but not private; {@code ANY} reads all.
+     *
+     * <p>The default implementation returns {@code false}.</p>
+     *
+     * @param type the class declaring the field visibility effective at
+     * @param modifiers the field's {@link java.lang.reflect.Modifier} bits
+     * @return {@code true} to detect the field
+     */
+    default boolean includeField(Class<?> type, int modifiers) {
+        return false;
+    }
+
+    /**
+     * Whether the element carries an explicit property annotation (bare
+     * {@code @JsonProperty} without a name override, or equivalent).
+     * Consulted at the #95.2 visibility gate for non-public accessorless
+     * fields: an explicit annotation opts the field into detection without
+     * changing its wire name.
+     *
+     * <p>The default implementation returns {@code false}.</p>
+     *
+     * @param element the annotated element (field or record component)
+     * @return {@code true} when explicitly annotated as a property
+     */
+    default boolean isExplicitProperty(AnnotatedElement element) {
+        return false;
+    }
+
+    /**
      * Resolve a {@code @JsonCreator}-equivalent factory (static method or
      * constructor) for the type. Single-argument executables delegate
      * scalars; multi-argument executables bind properties by parameter

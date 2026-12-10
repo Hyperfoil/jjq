@@ -731,7 +731,12 @@ public final class BindingSchema {
         java.util.Optional<TypeConverter.EnumHandlers> handlers = mapper.enumHandlers(enumType);
         if (handlers.isEmpty()) return true;
         TypeConverter.EnumHandlers h = handlers.get();
-        if (h.creator() != null || h.leniency() != null) return false;
+        // @JsonValue accessor (issue #290 review): the reverse
+        // lookup invokes the accessor per constant — Quarkus direct readers
+        // cannot express that without reflection, so @JsonValue enums keep
+        // the tree path.
+        if (h.creator() != null || h.leniency() != null
+                || h.valueAccessor() != null) return false;
         java.util.Map<String, String> wireNames = h.wireNames();
         if (wireNames != null && !wireNames.isEmpty()) {
             wires.put(enumType, wireNames);

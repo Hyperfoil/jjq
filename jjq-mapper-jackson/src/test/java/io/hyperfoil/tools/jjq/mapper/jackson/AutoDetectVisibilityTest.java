@@ -103,7 +103,7 @@ class AutoDetectVisibilityTest {
     @Test
     void nonPrivateDetectsPackageAndProtected() {
         NonPrivate t = mapper.fromJson(
-                "{\"packaged\":\"p\",\"guarded\":\"g\"}", NonPrivate.class);
+                "{\"packaged\":\"p\",\"guarded\":\"g\",\"hidden\":\"h\"}", NonPrivate.class);
         assertEquals("p", t.packaged);
         assertEquals("g", t.guarded);
         try {
@@ -116,6 +116,8 @@ class AutoDetectVisibilityTest {
         String json = mapper.toJson(t);
         assertTrue(json.contains("\"packaged\":\"p\""), json);
         assertTrue(json.contains("\"guarded\":\"g\""), json);
+        // Private field must STAY dropped under NON_PRIVATE (review finding 2).
+        assertTrue(!json.contains("hidden"), json);
     }
 
     // ---- getterVisibility = NONE suppresses getters, falls to fields ----
@@ -137,6 +139,29 @@ class AutoDetectVisibilityTest {
         // Getter suppression doesn't REMOVE the property: the field still binds
         // (Jackson parity: NONE suppresses auto-detection of the method, but
         // explicit fields are detected via fieldVisibility).
+    }
+
+    // ---- bare @JsonProperty does NOT clobber naming strategy ----
+
+    @io.hyperfoil.tools.jjq.mapper.JqNaming(io.hyperfoil.tools.jjq.mapper.JqNaming.Strategy.SNAKE_CASE)
+    public static class NamedWithBare {
+        @JsonProperty(required = true)
+        private String firstName;
+
+        public NamedWithBare() {}
+
+        public String getFirstName() { return firstName; }
+    }
+
+    @Test
+    void bareJsonPropertyKeepsNamingStrategy() {
+        // The naming strategy transforms firstName -> first_name;
+        // bare @JsonProperty opts the private field in without resetting
+        // the name back to the raw Java field name (review finding 1).
+        NamedWithBare t = mapper.fromJson(
+                "{\"first_name\":\"ann\"}", NamedWithBare.class);
+        assertEquals("ann", t.getFirstName());
+        assertEquals("{\"first_name\":\"ann\"}", mapper.toJson(t));
     }
 
     // ---- bare @JsonProperty on a record with no other annotations ----

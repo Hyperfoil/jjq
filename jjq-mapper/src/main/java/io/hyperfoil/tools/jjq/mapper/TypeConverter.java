@@ -583,10 +583,6 @@ public final class TypeConverter {
                             }
                         }
                     }
-                    // @JsonCreator with a numeric arg accepts it directly.
-                    if (handlers.isPresent() && handlers.get().creator() != null) {
-                        yield invokeCreator(handlers.get(), value, targetType, mapper);
-                    }
                 }
                 if (value.isContainer()) throw mismatch(JqValue.Type.STRING, targetType.getSimpleName(), value);
                 yield null;
@@ -2474,12 +2470,10 @@ public final class TypeConverter {
                 wireNames.put(name, jqName.value());
                 continue;
             }
-            boolean bridged = false;
             for (io.hyperfoil.tools.jjq.mapper.spi.AnnotationBridge bridge : bridges) {
                 String wire = bridge.resolveFieldName(field);
                 if (wire != null && !wire.isEmpty()) {
                     wireNames.put(name, wire);
-                    bridged = true;
                     break;
                 }
             }

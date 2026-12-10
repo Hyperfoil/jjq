@@ -59,8 +59,11 @@ public class JacksonAnnotationBridge implements AnnotationBridge {
 
     @Override
     public String resolveFieldName(AnnotatedElement element) {
-        // Field first, then conventional accessors (Jackson reads
-        // annotations from any of field/getter/setter — field wins).
+        // Explicit renames only (issue #290 review): resolveFieldName stays
+        // strictly for wire-name overrides, so naming strategies keep their
+        // transform and accessor-placed renames are never shadowed by
+        // bare @JsonProperty on the field. The bare-annotation opt-in for
+        // the #95.2 gate is isExplicitProperty below.
         for (AnnotatedElement candidate : selfThenAccessors(element)) {
             JsonProperty prop = candidate.getAnnotation(JsonProperty.class);
             if (prop == null) continue;
@@ -68,16 +71,21 @@ public class JacksonAnnotationBridge implements AnnotationBridge {
                     && !JsonProperty.USE_DEFAULT_NAME.equals(prop.value())) {
                 return prop.value();
             }
-            // Bare @JsonProperty (USE_DEFAULT_NAME or empty) on the field or
-            // accessors: the property is explicitly detected under its
-            // default name (issue #290) — returning the field name opts it
-            // into the #95.2 visibility gate for private without accessors.
-            String fieldName = getFieldName(element);
-            if (fieldName != null && candidate instanceof Field) {
-                return fieldName;
-            }
         }
         return null;
+    }
+
+    @Override
+    public boolean isExplicitProperty(AnnotatedElement element) {
+        // Bare @JsonProperty (issue #290 review, finding 1): presence on
+        // the field or accessors (any value, including USE_DEFAULT_NAME)
+        // means the property is explicitly detected, without changing
+        // its wire name. Consulted at the #95.2 gate for non-public
+        // accessorless fields.
+        for (AnnotatedElement candidate : selfThenAccessors(element)) {
+            if (candidate.getAnnotation(JsonProperty.class) != null) return true;
+        }
+        return false;
     }
 
     @Override
@@ -139,8 +147,11 @@ public class JacksonAnnotationBridge implements AnnotationBridge {
     @Override
     public JqOrder.Spec resolveOrder(Class<?> type) {
         // @JsonPropertyOrder lives in databind: match by simple name and
-        // read members reflectively (covers Jackson 2 and 3).
-        for (java.lang.annotation.Annotation ann : type.getAnnotations()) {
+        // read members reflectively (covers Jackson 2 and 3). Inherited from
+        // superclasses (issue #290 review, finding 3).
+        for (Class<?> level = type; level != null && level != Object.class;
+                level = level.getSuperclass()) {
+        for (java.lang.annotation.Annotation ann : level.getAnnotations()) {
             if (!ann.annotationType().getSimpleName().equals("JsonPropertyOrder")) continue;
             java.util.List<String> explicit = new java.util.ArrayList<>();
             boolean alphabetic = false;
@@ -156,6 +167,7 @@ public class JacksonAnnotationBridge implements AnnotationBridge {
                         "Cannot read @JsonPropertyOrder on " + type.getName(), e);
             }
             return new JqOrder.Spec(explicit, alphabetic);
+        }
         }
         return null;
     }
@@ -329,12 +341,18 @@ public class JacksonAnnotationBridge implements AnnotationBridge {
     }
 
     @Override
-    public boolean includeFields(Class<?> type) {
+    public boolean includeField(Class<?> type, int modifiers) {
+        // Per-field visibility check (issue #290 review, finding 2):
+        // NON_PRIVATE reads package-private and protected but NOT private;
+        // PUBLIC_ONLY (the default) excludes everything non-public;
+        // NONE excludes ALL fields; ANY includes private.
         JsonAutoDetect autoDetect = inheritedAnnotation(type, JsonAutoDetect.class);
         if (autoDetect == null) return false;
-        JsonAutoDetect.Visibility field = autoDetect.fieldVisibility();
-        return field == JsonAutoDetect.Visibility.ANY
-                || field == JsonAutoDetect.Visibility.NON_PRIVATE;
+        switch (autoDetect.fieldVisibility()) {
+            case ANY -> { return true; }
+            case NON_PRIVATE -> { return !java.lang.reflect.Modifier.isPrivate(modifiers); }
+            default -> { return false; }
+        }
     }
 
     /**

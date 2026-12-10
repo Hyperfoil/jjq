@@ -809,13 +809,24 @@ final class ClassMapping<T> implements Mapping<T> {
             // field-visibility configs rely on them). The @JsonAutoDetect
             // fieldVisibility = ANY/NON_PRIVATE gate (issue #290)
             // opts all fields into detection regardless of accessors.
-            boolean fieldsAlwaysDetected = false;
+            // Per-field visibility check (issue #290 review, finding 2):
+            // the bridge receives the field's modifiers so NON_PRIVATE
+            // correctly rejects private while accepting package/protected.
+            boolean fieldAutoDetected = false;
             for (AnnotationBridge bridge : bridges) {
-                if (bridge.includeFields(type)) { fieldsAlwaysDetected = true; break; }
+                if (bridge.includeField(type, mods)) { fieldAutoDetected = true; break; }
             }
-            if (!isPublic && !fieldsAlwaysDetected && getter == null && setter == null
+            // Explicit property annotation (bare @JsonProperty) without a
+            // rename (issue #290 review, finding 1): opts the field in
+            // without changing the wire name.
+            boolean explicitlyAnnotated = false;
+            for (AnnotationBridge bridge : bridges) {
+                if (bridge.isExplicitProperty(meta)) { explicitlyAnnotated = true; break; }
+            }
+            if (!isPublic && !fieldAutoDetected && getter == null && setter == null
                     && jqFieldAnnotation == null
-                    && resolveBridgeFieldName(meta, bridges) == null) {
+                    && resolveBridgeFieldName(meta, bridges) == null
+                    && !explicitlyAnnotated) {
                 continue;
             }
             if (getter == null) {
@@ -1286,7 +1297,14 @@ final class ClassMapping<T> implements Mapping<T> {
             if (accessor == null) continue;
             try {
                 accessor.setAccessible(true);
-                return lookup.unreflect(accessor);
+                // Declaring-class lookup (issue #290 review, finding 5):
+                // inherited private @JsonValue methods need private
+                // access in the declaring class, not the subclass.
+                MethodHandles.Lookup effective = accessor.getDeclaringClass() == type
+                        ? lookup
+                        : MethodHandles.privateLookupIn(
+                                accessor.getDeclaringClass(), MethodHandles.lookup());
+                return effective.unreflect(accessor);
             } catch (IllegalAccessException e) {
                 throw new JqMapperException(
                         "Cannot access @JsonValue accessor " + accessor.getName()
@@ -1300,7 +1318,13 @@ final class ClassMapping<T> implements Mapping<T> {
     /** Invoke the @JsonValue accessor or throw. Shared by all ser routes. */
     private Object valueOf(T instance) {
         try {
-            return valueAccessor.invoke(instance);
+            Object value = valueAccessor.invoke(instance);
+            // Self-returning accessor (StackOverflowError guard, issue #290
+            // review, finding 5 — mirrors TypeConverter.enumWireValue).
+            if (value == instance) {
+                return TypeConverter.toJqValue(value, null);
+            }
+            return value;
         } catch (Throwable t) {
             throw new JqMapperException(
                     "@JsonValue accessor failed on " + type.getName(), t);
@@ -1995,7 +2019,7 @@ final class ClassMapping<T> implements Mapping<T> {
     private static FieldMapping[] orderFields(Class<?> type, FieldMapping[] fields,
                                               List<AnnotationBridge> bridges) {
         JqOrder.Spec spec = null;
-        JqOrder nativeAnn = type.getAnnotation(JqOrder.class);
+        JqOrder nativeAnn = inheritedAnnotation(type, JqOrder.class);
         if (nativeAnn != null) {
             spec = new JqOrder.Spec(List.of(nativeAnn.value()), nativeAnn.alphabetic());
         } else {
