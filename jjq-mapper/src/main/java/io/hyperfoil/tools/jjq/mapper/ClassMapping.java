@@ -205,13 +205,12 @@ final class ClassMapping<T> implements Mapping<T> {
                 && (pojoPath
                         ? creator == null && constructor != null
                         : creator == null || !creator.delegating());
-        // The bridges param carries the type-level unknown-key opt-out
-        // into the direct-read plan (issue #285 review).
-        boolean typeSkipsUnknown = bridges != null && bridges.stream()
-                .anyMatch(b -> b.ignoresUnknownProperties(type));
+        // ignoresUnknown (computed above from the same bridges) doubles as
+        // the direct-read plan's unknown-key opt-out (round-2 review: no
+        // recomputation).
         this.directRead = directReadEligible
                 ? ReflectionDirectRead.create(type, deserFields, pojoPath,
-                        spreadConstructor, constructor, required, typeSkipsUnknown,
+                        spreadConstructor, constructor, required, ignoresUnknown,
                         creator != null ? creator.label() : null)
                 : null;
     }

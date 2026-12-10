@@ -7,7 +7,6 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import com.fasterxml.jackson.annotation.JsonCreator;
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import com.fasterxml.jackson.annotation.JsonProperty;
-import tools.jackson.databind.annotation.JsonDeserialize;
 
 import io.hyperfoil.tools.jjq.mapper.JqMapper;
 import io.hyperfoil.tools.jjq.mapper.JqId;
@@ -79,6 +78,9 @@ class JacksonAnnotationBridgeBugTest {
         JqMapper strict = strict();
         LenientDto lenient = strict.fromJson("{\"name\":\"x\",\"extra\":1}", LenientDto.class);
         assertEquals("x", lenient.name);
+        // The schema consumers see the downgrade too (round-2 review).
+        assertEquals(io.hyperfoil.tools.jjq.mapper.BindingSchema.UnknownPolicy.IGNORE_UNKNOWN,
+                strict.bindingSchemaFor(LenientDto.class).unknownPolicy());
         // Without the annotation the same document fails (control).
         assertThrows(JqMapperException.class,
                 () -> strict.fromJson("{\"name\":\"x\",\"extra\":1}", StrictDto.class));
@@ -132,11 +134,19 @@ class JacksonAnnotationBridgeBugTest {
      * inference classified this DELEGATING and failed the object shape gate;
      * the explicit mode now binds the property.
      */
-    public record ModePropertiesRecord(
-            @JsonCreator(mode = JsonCreator.Mode.PROPERTIES) String name) { }
+    public record ModePropertiesRecord(String name) {
+        // On the compact constructor — @JsonCreator targets METHOD/CONSTRUCTOR,
+        // so a component annotation lands on the instance accessor instead
+        // (round-2 review) and never reaches resolveJsonCreator.
+        @JsonCreator(mode = JsonCreator.Mode.PROPERTIES)
+        public ModePropertiesRecord {}
+    }
 
     @Test
     void explicitPropertiesModeBeatsTheDelegatingInference() {
+        // Records carry parameter names, so the single unnamed parameter
+        // made the pre-fix inference classify this DELEGATING and reject
+        // the object document; the explicit mode binds the property.
         ModePropertiesRecord bound = strict().fromJson("{\"name\":\"direct\"}", ModePropertiesRecord.class);
         assertEquals("direct", bound.name);
     }
@@ -158,9 +168,12 @@ class JacksonAnnotationBridgeBugTest {
 
     @Test
     void unnamedPropertiesModeFailsOnTheMissingName() {
-        assertThrows(Exception.class,
-                () -> strict().fromJson("{\"name\":\"x\"}", UnnamedProperties.class),
-                "no parameter name without -parameters or @JsonProperty");
+        // A scalar document pre-fix silently bound via the DELEGATING
+        // inference (round-2 review: an object throws on both sides); the
+        // explicit PROPERTIES mode must fail on the underivable name.
+        JqMapperException e = assertThrows(JqMapperException.class,
+                () -> strict().fromJson("\"x\"", UnnamedProperties.class));
+        assertTrue(e.getMessage().contains("needs an explicit name"), e.getMessage());
     }
 
     /** DELEGATING with an explicitly named parameter: binds the whole document. */
