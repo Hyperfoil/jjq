@@ -861,11 +861,16 @@ final class MappingCodeGenerator {
                     generateScalarConversion(sb, innerType, apply, typeRefs);
                     sb.append(")");
                 }
-                // Enum
-                else if (typeName.contains(".") && !typeName.startsWith("java.")) {
-                    // Assume it's a record or enum — delegate to mapper.
-                    // A parameterized type cannot form a .class literal:
-                    // capture it with a TypeToken instead (issue #101).
+                // Enum, POJO, or JDK value type (issue #289: Date, Path,
+                // ...). Object stays out: fromJqValue(Object.class) would
+                // try to build a ClassMapping for a module-closure-fatal
+                // type; toJavaObject below is correct for it.
+                else if (typeName.contains(".")
+                        && !typeName.equals("java.lang.Object")
+                        && !typeName.equals("Object")) {
+                    // Delegate to the mapper. A parameterized type cannot
+                    // form a .class literal: capture it with a TypeToken
+                    // instead (issue #101).
                     sb.append("mapper.fromJqValue(").append(apply).append(", ").append(typeLiteral(typeName, typeRefs)).append(")");
                 }
                 // Plain Object fields hold any shape: convert to plain Java
@@ -957,11 +962,15 @@ final class MappingCodeGenerator {
                 } else if (typeName.contains("<")) {
                     sb.append("mapper.fromJqValue(").append(apply).append(", ")
                       .append(typeRef(typeName, typeRefs)).append(")");
-                } else if (typeName.contains(".") && !typeName.startsWith("java.")
-                        && !typeName.equals("JqValue")
+                } else if (typeName.contains(".") && !typeName.equals("JqValue")
                         && !typeName.startsWith("io.hyperfoil.tools.jjq.value.Jq")) {
+                    // Both non-java types AND java.* types (Date, Path,
+                    // OptionalInt, byte[], ... issue #289) delegate to the
+                    // mapper: TypeConverter owns their wire forms, and
+                    // toJavaObject() would silently produce the wrong type.
                     sb.append("mapper.fromJqValue(").append(apply).append(", ").append(typeName).append(".class)");
                 } else {
+                    // Bare unqualified names (rare) and JqValue pass-through.
                     sb.append(apply).append(".toJavaObject()");
                 }
             }

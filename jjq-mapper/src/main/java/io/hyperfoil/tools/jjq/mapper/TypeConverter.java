@@ -93,13 +93,60 @@ public final class TypeConverter {
         ENUM,
         /** Target is a record or {@code @JqMapped} POJO. */
         RECORD,
-        /** Target is a {@link io.hyperfoil.tools.jjq.value.JqValue} subtype. */
+        /** Target is {@link io.hyperfoil.tools.jjq.value.JqValue} subtype. */
         JQ_VALUE,
+        /** Target is {@code byte[]}: Base64 string (legacy number arrays accepted on deserialization). */
+        BYTE_ARRAY,
+        /** Target is {@code char[]}: JSON string (Jackson parity). */
+        CHAR_ARRAY,
+        /** Target is {@link java.util.Date} or {@link java.sql.Timestamp}: epoch millis, or ISO string on input. */
+        UTIL_DATE,
+        /** Target is {@link java.sql.Date}: {@code yyyy-MM-dd} string, or epoch millis on input. */
+        SQL_DATE,
+        /** Target is {@link java.sql.Time}: {@code HH:mm:ss} string, or epoch millis on input. */
+        SQL_TIME,
+        /** Target is {@link java.util.Calendar} subclass: epoch millis, or ISO string on input. */
+        CALENDAR,
+        /** Target is {@link java.util.OptionalInt} (jackson-datatype-jdk8 wire form: absent -> null). */
+        OPT_INT,
+        /** Target is {@link java.util.OptionalLong}. */
+        OPT_LONG,
+        /** Target is {@link java.util.OptionalDouble}. */
+        OPT_DOUBLE,
+        /** Target is {@link java.util.concurrent.atomic.AtomicBoolean}: the current boolean value. */
+        ATOMIC_BOOLEAN,
+        /** Target is {@link java.util.concurrent.atomic.AtomicInteger}: the current int value. */
+        ATOMIC_INT,
+        /** Target is {@link java.util.concurrent.atomic.AtomicLong}: the current long value. */
+        ATOMIC_LONG,
+        /** Target is {@link java.util.concurrent.atomic.AtomicReference} (the referenced value, generic-aware). */
+        ATOMIC_REFERENCE,
+        /** Target is {@link java.nio.ByteBuffer}: Base64 string of the remaining bytes. */
+        BYTE_BUFFER,
+        /** Target is {@link java.util.BitSet}: JSON array of set bit indices. */
+        BIT_SET,
+        /** Target is one of the string-coded JDK value types: Path, File, Locale, Currency, TimeZone, InetAddress(+4/6), InetSocketAddress, Pattern, Class, CharSequence, StringBuilder, StringBuffer. */
+        STRING_VALUE,
         /** Fallback for unrecognized types. */
         DEFAULT
     }
 
     private TypeConverter() {}
+
+    /**
+     * Kinds whose wire forms TypeConverter owns structurally (issue #289):
+     * they have no meaningful field or element mapping, so
+     * {@code fromJqValue} routes them through {@link #convert} directly
+     * like enums, rather than building a ClassMapping or ArrayMapping.
+     * byte[] and char[] in particular must not reach ArrayMapping — their
+     * wire forms are a Base64 string and a JSON string, not arrays.
+     */
+    static final java.util.Set<Kind> WIRE_SCALAR_KINDS = java.util.EnumSet.of(
+            Kind.BYTE_ARRAY, Kind.CHAR_ARRAY,
+            Kind.UTIL_DATE, Kind.SQL_DATE, Kind.SQL_TIME, Kind.CALENDAR,
+            Kind.OPT_INT, Kind.OPT_LONG, Kind.OPT_DOUBLE,
+            Kind.ATOMIC_BOOLEAN, Kind.ATOMIC_INT, Kind.ATOMIC_LONG, Kind.ATOMIC_REFERENCE,
+            Kind.BYTE_BUFFER, Kind.BIT_SET, Kind.STRING_VALUE);
 
     /**
      * Resolve the conversion kind for a target type at introspection time.
@@ -112,6 +159,10 @@ public final class TypeConverter {
      */
     public static Kind resolveKind(Class<?> targetType, Type genericType) {
         if (targetType == Optional.class) return Kind.OPTIONAL;
+        // byte[]/char[] have their own wire forms (issue #289): Base64 string
+        // and JSON string respectively, BEFORE the generic array kind.
+        if (targetType == byte[].class) return Kind.BYTE_ARRAY;
+        if (targetType == char[].class) return Kind.CHAR_ARRAY;
         if (targetType.isArray()) return Kind.ARRAY;
         if (JqValue.class.isAssignableFrom(targetType)) return Kind.JQ_VALUE;
         if (targetType == String.class) return Kind.STRING;
@@ -139,9 +190,40 @@ public final class TypeConverter {
         if (targetType == java.time.OffsetTime.class) return Kind.OFFSET_TIME;
         if (targetType == java.time.ZoneId.class) return Kind.ZONE_ID;
         if (targetType == java.time.ZoneOffset.class) return Kind.ZONE_OFFSET;
-        if (targetType == java.util.UUID.class) return Kind.UUID;
+        if (targetType == UUID.class) return Kind.UUID;
         if (targetType == java.net.URI.class) return Kind.URI;
         if (targetType == java.net.URL.class) return Kind.URL;
+        // Standard JDK types (issue #289): legacy date/time, primitive
+        // optionals, atomics and string-coded value types mirror
+        // jackson-databind + jdk8/jsr310 module wire forms.
+        if (targetType == java.util.Date.class || targetType == java.sql.Timestamp.class) {
+            return Kind.UTIL_DATE;
+        }
+        if (targetType == java.sql.Date.class) return Kind.SQL_DATE;
+        if (targetType == java.sql.Time.class) return Kind.SQL_TIME;
+        if (java.util.Calendar.class.isAssignableFrom(targetType)) return Kind.CALENDAR;
+        if (targetType == java.util.OptionalInt.class) return Kind.OPT_INT;
+        if (targetType == java.util.OptionalLong.class) return Kind.OPT_LONG;
+        if (targetType == java.util.OptionalDouble.class) return Kind.OPT_DOUBLE;
+        if (targetType == java.util.concurrent.atomic.AtomicBoolean.class) return Kind.ATOMIC_BOOLEAN;
+        if (targetType == java.util.concurrent.atomic.AtomicInteger.class) return Kind.ATOMIC_INT;
+        if (targetType == java.util.concurrent.atomic.AtomicLong.class) return Kind.ATOMIC_LONG;
+        if (java.util.concurrent.atomic.AtomicReference.class.isAssignableFrom(targetType)) {
+            return Kind.ATOMIC_REFERENCE;
+        }
+        if (java.nio.ByteBuffer.class.isAssignableFrom(targetType)) return Kind.BYTE_BUFFER;
+        if (targetType == java.util.BitSet.class) return Kind.BIT_SET;
+        if (java.net.InetAddress.class.isAssignableFrom(targetType)) return Kind.STRING_VALUE;
+        if (targetType == java.net.InetSocketAddress.class) return Kind.STRING_VALUE;
+        if (targetType == java.nio.file.Path.class) return Kind.STRING_VALUE;
+        if (targetType == java.io.File.class) return Kind.STRING_VALUE;
+        if (targetType == java.util.Locale.class) return Kind.STRING_VALUE;
+        if (targetType == java.util.Currency.class) return Kind.STRING_VALUE;
+        if (java.util.TimeZone.class.isAssignableFrom(targetType)) return Kind.STRING_VALUE;
+        if (targetType == java.util.regex.Pattern.class) return Kind.STRING_VALUE;
+        if (targetType == Class.class) return Kind.STRING_VALUE;
+        if (targetType == StringBuilder.class || targetType == StringBuffer.class) return Kind.STRING_VALUE;
+        if (CharSequence.class.isAssignableFrom(targetType)) return Kind.STRING_VALUE;
         if (targetType == List.class || targetType == ArrayList.class
                 || targetType == java.util.Collection.class || targetType == Iterable.class
                 || List.class.isAssignableFrom(targetType)
@@ -451,8 +533,231 @@ public final class TypeConverter {
                 if (value == null || value instanceof JqNull) yield null;
                 yield bindRecord(value, targetType, genericType, mapper);
             }
+            case BYTE_ARRAY -> {
+                if (value == null || value instanceof JqNull) yield null;
+                if (value instanceof JqString s) {
+                    // Jackson default: MIME alphabet without line breaks; the
+                    // MIME decoder also accepts line-broken/padded input.
+                    try {
+                        yield java.util.Base64.getMimeDecoder().decode(s.stringValue());
+                    } catch (IllegalArgumentException e) {
+                        throw mismatch(JqValue.Type.STRING, "byte[] (Base64)", value);
+                    }
+                }
+                if (value instanceof JqArray arr) {
+                    // Legacy wire form (pre-#289): JSON number array. Kept as
+                    // accepted input so old producers keep working.
+                    byte[] out = new byte[arr.size()];
+                    for (int i = 0; i < out.length; i++) {
+                        out[i] = (byte) coerceInt(arr.get(i));
+                    }
+                    yield out;
+                }
+                throw mismatch(JqValue.Type.STRING, "byte[] (Base64)", value);
+            }
+            case CHAR_ARRAY -> {
+                if (value == null || value instanceof JqNull) yield null;
+                if (value.isContainer()) throw mismatch(JqValue.Type.STRING, "char[]", value);
+                yield value.stringValue().toCharArray();
+            }
+            case UTIL_DATE -> {
+                if (value == null || value instanceof JqNull) yield null;
+                if (value instanceof JqNumber n) {
+                    long millis = coerceLong(n, targetType.getSimpleName());
+                    yield targetType == java.sql.Timestamp.class && !targetType.equals(java.util.Date.class)
+                            ? new java.sql.Timestamp(millis)
+                            : new java.util.Date(millis);
+                }
+                if (value instanceof JqString s && !value.isContainer()) {
+                    String text = s.stringValue();
+                    // Numeric strings (map keys) parse as epoch millis.
+                    if (!text.isEmpty() && (text.charAt(0) >= '0' && text.charAt(0) <= '9'
+                            || text.charAt(0) == '-')) {
+                        try {
+                            long millis = Long.parseLong(text);
+                            yield targetType == java.sql.Timestamp.class
+                                    && !targetType.equals(java.util.Date.class)
+                                    ? new java.sql.Timestamp(millis)
+                                    : new java.util.Date(millis);
+                        } catch (NumberFormatException e) {
+                            // fall through to Instant parse
+                        }
+                    }
+                    long millis = java.time.Instant.parse(text).toEpochMilli();
+                    yield targetType == java.sql.Timestamp.class
+                            && !targetType.equals(java.util.Date.class)
+                            ? new java.sql.Timestamp(millis)
+                            : new java.util.Date(millis);
+                }
+                throw mismatch(JqValue.Type.NUMBER, targetType.getSimpleName(), value);
+            }
+            case SQL_DATE -> {
+                if (value == null || value instanceof JqNull) yield null;
+                if (value instanceof JqNumber n) {
+                    yield new java.sql.Date(coerceLong(n, "java.sql.Date"));
+                }
+                if (value instanceof JqString s) {
+                    yield java.sql.Date.valueOf(s.stringValue());
+                }
+                throw mismatch(JqValue.Type.STRING, "java.sql.Date (yyyy-MM-dd)", value);
+            }
+            case SQL_TIME -> {
+                if (value == null || value instanceof JqNull) yield null;
+                if (value instanceof JqNumber n) {
+                    yield new java.sql.Time(coerceLong(n, "java.sql.Time"));
+                }
+                if (value instanceof JqString s) {
+                    yield java.sql.Time.valueOf(s.stringValue());
+                }
+                throw mismatch(JqValue.Type.STRING, "java.sql.Time (HH:mm:ss)", value);
+            }
+            case CALENDAR -> {
+                if (value == null || value instanceof JqNull) yield null;
+                java.util.Calendar calendar = targetType == java.util.GregorianCalendar.class
+                        ? new java.util.GregorianCalendar()
+                        : java.util.Calendar.getInstance();
+                if (value instanceof JqNumber n) {
+                    calendar.setTimeInMillis(coerceLong(n, targetType.getSimpleName()));
+                    yield calendar;
+                }
+                if (value instanceof JqString s) {
+                    calendar.setTimeInMillis(
+                            java.time.Instant.parse(s.stringValue()).toEpochMilli());
+                    yield calendar;
+                }
+                throw mismatch(JqValue.Type.NUMBER, targetType.getSimpleName(), value);
+            }
+            case OPT_INT -> {
+                if (value == null || value instanceof JqNull) yield java.util.OptionalInt.empty();
+                yield java.util.OptionalInt.of(coerceInt(value));
+            }
+            case OPT_LONG -> {
+                if (value == null || value instanceof JqNull) yield java.util.OptionalLong.empty();
+                yield java.util.OptionalLong.of(coerceLong(value, "long"));
+            }
+            case OPT_DOUBLE -> {
+                if (value == null || value instanceof JqNull) yield java.util.OptionalDouble.empty();
+                yield java.util.OptionalDouble.of(coerceDouble(value, "double"));
+            }
+            case ATOMIC_BOOLEAN -> {
+                if (value == null || value instanceof JqNull) yield null;
+                yield new java.util.concurrent.atomic.AtomicBoolean(coerceBoolean(value));
+            }
+            case ATOMIC_INT -> {
+                if (value == null || value instanceof JqNull) yield null;
+                yield new java.util.concurrent.atomic.AtomicInteger(coerceInt(value));
+            }
+            case ATOMIC_LONG -> {
+                if (value == null || value instanceof JqNull) yield null;
+                yield new java.util.concurrent.atomic.AtomicLong(coerceLong(value, "long"));
+            }
+            case ATOMIC_REFERENCE -> {
+                if (value == null || value instanceof JqNull) yield null;
+                Type inner = extractTypeArgument(genericType, 0);
+                Class<?> elementClass = extractTypeArgument(genericType, 0) instanceof Class<?> c
+                        ? c : rawClass(inner);
+                yield new java.util.concurrent.atomic.AtomicReference<>(
+                        convert(value, resolveKind(elementClass, inner), elementClass, inner, mapper));
+            }
+            case BYTE_BUFFER -> {
+                if (value == null || value instanceof JqNull) yield null;
+                if (value instanceof JqString s) {
+                    try {
+                        yield java.nio.ByteBuffer.wrap(
+                                java.util.Base64.getMimeDecoder().decode(s.stringValue()));
+                    } catch (IllegalArgumentException e) {
+                        throw mismatch(JqValue.Type.STRING, "ByteBuffer (Base64)", value);
+                    }
+                }
+                throw mismatch(JqValue.Type.STRING, "ByteBuffer (Base64)", value);
+            }
+            case BIT_SET -> {
+                if (value == null || value instanceof JqNull) yield null;
+                if (value instanceof JqArray arr) {
+                    java.util.BitSet out = new java.util.BitSet();
+                    for (int i = 0; i < arr.size(); i++) {
+                        out.set(coerceInt(arr.get(i)));
+                    }
+                    yield out;
+                }
+                throw mismatch(JqValue.Type.ARRAY, "BitSet [set-bit indices]", value);
+            }
+            case STRING_VALUE -> {
+                if (value == null || value instanceof JqNull) yield null;
+                if (value.isContainer()) throw mismatch(JqValue.Type.STRING, targetType.getName(), value);
+                yield fromStringWire(value.stringValue(), targetType);
+            }
             case DEFAULT -> toJava(value, targetType, genericType, mapper);
         };
+    }
+
+    /**
+     * Deserialization for the string-coded JDK value types (issue #289):
+     * single JSON string in a type-specific text form, mirroring the
+     * matching jackson-databind deserializers.
+     */
+    private static Object fromStringWire(String s, Class<?> targetType) {
+        try {
+            if (targetType == java.nio.file.Path.class) return java.nio.file.Paths.get(s);
+            if (targetType == java.io.File.class) return new java.io.File(s);
+            if (targetType == java.util.Locale.class) return parseLocale(s);
+            if (targetType == java.util.Currency.class) return java.util.Currency.getInstance(s);
+            if (java.util.TimeZone.class.isAssignableFrom(targetType)) return java.util.TimeZone.getTimeZone(s);
+            if (targetType == java.net.InetSocketAddress.class) return parseInetSocketAddress(s);
+            if (targetType == java.util.regex.Pattern.class) return java.util.regex.Pattern.compile(s);
+            if (targetType == Class.class) return Class.forName(s, true,
+                    Thread.currentThread().getContextClassLoader());
+            if (targetType == StringBuilder.class) return new StringBuilder(s);
+            if (targetType == StringBuffer.class) return new StringBuffer(s);
+            if (CharSequence.class.isAssignableFrom(targetType)) return s;
+            if (java.net.InetAddress.class.isAssignableFrom(targetType)) {
+                java.net.InetAddress address = java.net.InetAddress.getByName(s);
+                if (targetType == java.net.Inet4Address.class && !(address instanceof java.net.Inet4Address)) {
+                    throw new IllegalArgumentException("Not an IPv4 address: " + s);
+                }
+                if (targetType == java.net.Inet6Address.class && !(address instanceof java.net.Inet6Address)) {
+                    throw new IllegalArgumentException("Not an IPv6 address: " + s);
+                }
+                return address;
+            }
+        } catch (JqMapperException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new JqMapperException(
+                    "Cannot decode '" + s + "' into " + targetType.getName() + ": " + e, e);
+        }
+        throw new JqMapperException("Unsupported string-coded type: " + targetType.getName());
+    }
+
+    /** Locale from BCP-47 tag or legacy {@code en_US([_variant])} form. */
+    private static java.util.Locale parseLocale(String s) {
+        if (s.indexOf('_') >= 0) {
+            String[] parts = s.split("_", -1);
+            return parts.length == 1
+                    ? new java.util.Locale(parts[0])
+                    : parts.length == 2
+                            ? new java.util.Locale(parts[0], parts[1])
+                            : new java.util.Locale(parts[0], parts[1], parts[2]);
+        }
+        return java.util.Locale.forLanguageTag(s);
+    }
+
+    /** {@code host:port} (numeric IPv6 uses [brackets], mirroring Jackson). */
+    private static java.net.InetSocketAddress parseInetSocketAddress(String s) {
+        if (s.charAt(0) == '[') {
+            int close = s.indexOf(']');
+            if (close < 0 || close + 1 >= s.length() || s.charAt(close + 1) != ':') {
+                throw new IllegalArgumentException("Malformed InetSocketAddress: " + s);
+            }
+            return new java.net.InetSocketAddress(
+                    s.substring(1, close), Integer.parseInt(s.substring(close + 2)));
+        }
+        int colon = s.lastIndexOf(':');
+        if (colon <= 0 || colon == s.length() - 1) {
+            throw new IllegalArgumentException("Malformed InetSocketAddress: " + s);
+        }
+        return new java.net.InetSocketAddress(
+                s.substring(0, colon), Integer.parseInt(s.substring(colon + 1)));
     }
 
     /**
@@ -1638,8 +1943,75 @@ public final class TypeConverter {
         if (value instanceof java.time.OffsetTime ot) return JqString.of(ot.toString());
         if (value instanceof java.time.ZoneOffset zo) return JqString.of(zo.toString());
         if (value instanceof java.time.ZoneId z) return JqString.of(z.toString());
+        if (value instanceof java.util.concurrent.atomic.AtomicLong atomic) {
+            return JqNumber.of(atomic.get());
+        }
+        if (value instanceof java.util.concurrent.atomic.AtomicReference<?> atomic) {
+            return atomic.get() == null ? JqNull.NULL : toJqValue(atomic.get(), mapper);
+        }
+        if (value instanceof java.nio.ByteBuffer buffer) {
+            java.nio.ByteBuffer duplicate = buffer.duplicate();
+            byte[] remaining = new byte[duplicate.remaining()];
+            duplicate.get(remaining);
+            return JqString.of(java.util.Base64.getEncoder().encodeToString(remaining));
+        }
+        if (value instanceof java.util.BitSet bits) {
+            JqValue[] indices = new JqValue[bits.cardinality()];
+            int out = 0;
+            for (int i = bits.nextSetBit(0); i >= 0; i = bits.nextSetBit(i + 1)) {
+                indices[out++] = JqNumber.of(i);
+            }
+            return JqArray.ofTrusted(indices);
+        }
+        if (value instanceof java.nio.file.Path path) return JqString.of(path.toString());
+        if (value instanceof java.io.File file) return JqString.of(file.getPath());
+        if (value instanceof java.util.Locale locale) return JqString.of(locale.toString());
+        if (value instanceof java.util.Currency currency) return JqString.of(currency.getCurrencyCode());
+        if (value instanceof java.util.TimeZone tz) return JqString.of(tz.getID());
+        if (value instanceof java.net.InetAddress address) {
+            return JqString.of(address.getHostAddress());
+        }
+        if (value instanceof java.net.InetSocketAddress socket) {
+            String host = socket.getHostString();
+            if (host.indexOf(':') >= 0) host = "[" + host + "]";
+            return JqString.of(host + ":" + socket.getPort());
+        }
+        if (value instanceof java.util.regex.Pattern pattern) return JqString.of(pattern.toString());
+        if (value instanceof Class<?> clazz) return JqString.of(clazz.getName());
+        if (value instanceof CharSequence cs) return JqString.of(cs.toString());
         if (value instanceof java.net.URL url) return JqString.of(url.toString());
         if (value instanceof java.net.URI uri) return JqString.of(uri.toString());
+        // Standard JDK types (issue #289), mirroring jackson-databind +
+        // jdk8/jsr310 module wire forms.
+        if (value instanceof byte[] bytes) {
+            return JqString.of(java.util.Base64.getEncoder().encodeToString(bytes));
+        }
+        if (value instanceof char[] chars) {
+            return JqString.of(String.valueOf(chars));
+        }
+        if (value instanceof java.util.Date date) {
+            if (value instanceof java.sql.Date sql) return JqString.of(sql.toString());
+            if (value instanceof java.sql.Time time) return JqString.of(time.toString());
+            return JqNumber.of(date.getTime());
+        }
+        if (value instanceof java.util.Calendar calendar) {
+            return JqNumber.of(calendar.getTimeInMillis());
+        }
+        if (value instanceof java.util.OptionalInt opt) {
+            return opt.isPresent() ? JqNumber.of(opt.getAsInt()) : JqNull.NULL;
+        }
+        if (value instanceof java.util.OptionalLong opt) {
+            return opt.isPresent() ? JqNumber.of(opt.getAsLong()) : JqNull.NULL;
+        }
+        if (value instanceof java.util.OptionalDouble opt) {
+            return opt.isPresent() ? JqNumber.of(opt.getAsDouble()) : JqNull.NULL;
+        }
+        if (value instanceof java.util.concurrent.atomic.AtomicBoolean atomic) {
+            return JqBoolean.of(atomic.get());
+        }
+        if (value instanceof java.util.concurrent.atomic.AtomicInteger atomic) {
+            return JqNumber.of(atomic.get());
+        }
         if (value instanceof Optional<?> opt) {
             return opt.map(v -> toJqValue(v, mapper)).orElse(JqNull.NULL);
         }

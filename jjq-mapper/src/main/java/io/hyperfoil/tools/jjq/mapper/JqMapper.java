@@ -920,6 +920,11 @@ public final class JqMapper {
         // resolution on a hit: registered readers may cover targets
         // getMapping cannot serve (classes without a no-arg constructor,
         // Native Image types without reflection metadata).
+        // Wire scalars (issue #289): TypeConverter owns the wire form; parse
+        // + convert directly, no mapping or reader resolution.
+        if (TypeConverter.WIRE_SCALAR_KINDS.contains(TypeConverter.resolveKind(type, type))) {
+            return fromJqValue(JqValues.parseStrict(json), type);
+        }
         DirectReader<T> reader = directReaderFor(type);
         Mapping<T> mapping = null;
         if (reader == null) {
@@ -1180,6 +1185,17 @@ public final class JqMapper {
         // arguments, and a raw superchain enter would clobber them with
         // unresolved variables. Bindings for a different bean (an outer
         // generic context, e.g. inside a custom converter) do not block it.
+        // Wire scalars (issue #289): byte[], char[], legacy dates, primitive
+        // optionals, atomics, ByteBuffer, BitSet, and the string-coded value
+        // types have no meaningful field mapping — TypeConverter owns their
+        // wire forms. byte[] must especially not reach ArrayMapping (its wire
+        // form is a Base64 string, not a JSON array).
+        TypeConverter.Kind scalarKind = TypeConverter.resolveKind(type, type);
+        if (TypeConverter.WIRE_SCALAR_KINDS.contains(scalarKind)) {
+            @SuppressWarnings("unchecked")
+            T result = (T) TypeConverter.convert(value, scalarKind, type, type, this);
+            return result;
+        }
         if (TypeBindings.isActiveFor(type) || !TypeBindings.hasGenericSuperchain(type)) {
             return getMapping(type).fromJqValue(value, this);
         }
@@ -1219,6 +1235,14 @@ public final class JqMapper {
      */
     public <T> T fromJson(byte[] json, Class<T> type) {
         if (json != null && json.length > 0) {
+            // Wire scalars (issue #289): no mapping or reader resolution.
+            // fromJqValue routes through TypeConverter.convert with the
+            // kind-specific wire form (Base64 byte[], ISO Date, raw-value
+            // OptionalInt, ...).
+            TypeConverter.Kind scalarKind = TypeConverter.resolveKind(type, type);
+            if (TypeConverter.WIRE_SCALAR_KINDS.contains(scalarKind)) {
+                return fromJqValue(JqValues.parse(json), type);
+            }
             // Explicit registration first, no mapping resolution on a hit
             // (see fromJsonStrict); one resolution otherwise serves the
             // generated reader, the reflection direct-read plan (#230) and

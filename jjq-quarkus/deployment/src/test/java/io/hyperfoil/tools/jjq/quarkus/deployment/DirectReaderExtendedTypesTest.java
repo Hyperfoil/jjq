@@ -59,8 +59,6 @@ class DirectReaderExtendedTypesTest {
             float[] ratios,
             boolean[] mask,
             short[] shorts,
-            byte[] bytes,
-            char[] chars,
             Map<String, String> labels,
             Map<String, Tag> tags,
             Optional<BigDecimal> discount,
@@ -94,8 +92,6 @@ class DirectReaderExtendedTypesTest {
                   "ratios": [1.5, 2.5],
                   "mask": [true, false, null],
                   "shorts": [10, -20],
-                  "bytes": [1, 127, -128],
-                  "chars": ["a", "", "z"],
                   "labels": {"env": "prod", "empty": null},
                   "tags": {"t1": {"k": "cpu", "weight": 7}, "t2": null},
                   "discount": 100,
@@ -128,8 +124,6 @@ class DirectReaderExtendedTypesTest {
         assertArrayEquals(tree.ratios(), direct.ratios());
         assertArrayEquals(tree.mask(), direct.mask());
         assertArrayEquals(tree.shorts(), direct.shorts());
-        assertArrayEquals(tree.bytes(), direct.bytes());
-        assertArrayEquals(tree.chars(), direct.chars());
         assertEquals(tree.labels(), direct.labels());
         assertEquals(List.copyOf(tree.labels().keySet()), List.copyOf(direct.labels().keySet()));
         assertEquals(tree.tags(), direct.tags());

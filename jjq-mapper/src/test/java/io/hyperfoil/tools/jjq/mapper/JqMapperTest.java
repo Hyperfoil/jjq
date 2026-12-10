@@ -2590,12 +2590,14 @@ class JqMapperTest {
     }
 
     @Test
-    void toJqValue_jdkTypesStillStringified() {
-        // JDK types keep the lenient toString fallback on the nested path (no behavior change)
+    void toJqValue_jdkTypesNowEpochMillis() {
+        // java.util.Date serializes as epoch millis (issue #289,
+        // jackson-databind parity), not toString().
         record WithDate(String name, java.util.Date when) {}
         WithDate original = new WithDate("t", new java.util.Date(0));
         JqValue out = mapper.toJqValue(original);
-        assertTrue(out.getField("when").isString(), out.getField("when").getClass().getSimpleName());
+        assertTrue(out.getField("when").isNumber(), out.getField("when").getClass().getSimpleName());
+        assertEquals(0L, out.getField("when").toJavaObject());
     }
 
     // ---- Convenience methods ----
