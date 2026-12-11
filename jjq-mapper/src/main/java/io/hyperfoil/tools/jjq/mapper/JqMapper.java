@@ -814,7 +814,8 @@ public final class JqMapper {
                     readUnknownEnumValuesAsNull, acceptSingleValueAsArray,
                     failOnNullForPrimitives, orderMapEntriesByKeys,
                     java.util.Map.copyOf(registeredConverters), java.util.Map.copyOf(mixins));
-            if (!acceptCaseInsensitiveProperties && !failOnNullForPrimitives) {
+            if (!acceptCaseInsensitiveProperties && !failOnNullForPrimitives
+                    && !orderMapEntriesByKeys) {
                 for (var m : mappings) {
                     mapper.cache.put(m.type(), new LastHit(m.type(),
                             wrapId(wrapPoly(m, mapper.bridges), mapper.bridges)));
@@ -2200,7 +2201,14 @@ public final class JqMapper {
         boolean first = true;
         Class<?> valueClass = null;
         Mapping<Object> mapping = null;
-        for (var entry : map.entrySet()) {
+        java.util.List<java.util.Map.Entry<?, ?>> sorted = null;
+        if (orderMapEntriesByKeys) {
+            sorted = new java.util.ArrayList<>(map.entrySet());
+            sorted.sort(java.util.Comparator.comparing(
+                    e -> TypeConverter.mapWireKey(e.getKey(), this)));
+        }
+        for (var entry : sorted != null
+                ? sorted : map.entrySet()) {
             if (!first) out.writeByte(',');
             first = false;
             JqValues.appendJsonString(out, TypeConverter.mapWireKey(entry.getKey(), this));
@@ -2442,7 +2450,14 @@ public final class JqMapper {
         boolean first = true;
         Class<?> valueClass = null;
         Mapping<Object> mapping = null;
-        for (var entry : map.entrySet()) {
+        java.util.List<java.util.Map.Entry<?, ?>> sorted = null;
+        if (orderMapEntriesByKeys) {
+            sorted = new java.util.ArrayList<>(map.entrySet());
+            sorted.sort(java.util.Comparator.comparing(
+                    e -> TypeConverter.mapWireKey(e.getKey(), this)));
+        }
+        for (var entry : sorted != null
+                ? sorted : map.entrySet()) {
             if (!first) out.append(',');
             first = false;
             out.appendJsonString(TypeConverter.mapWireKey(entry.getKey(), this));
@@ -3299,7 +3314,8 @@ public final class JqMapper {
     @SuppressWarnings("unchecked")
     /** Binding flags that generated mappings cannot express (#294). */
     private boolean generatedMappingsAllowed() {
-        return !acceptCaseInsensitiveProperties && !failOnNullForPrimitives;
+        return !acceptCaseInsensitiveProperties && !failOnNullForPrimitives
+                && !orderMapEntriesByKeys;
     }
 
     private <T> GeneratedMapping<T> loadGenerated(Class<T> type) {

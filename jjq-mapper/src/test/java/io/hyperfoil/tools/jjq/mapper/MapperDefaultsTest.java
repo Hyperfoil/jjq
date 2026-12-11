@@ -87,6 +87,20 @@ class MapperDefaultsTest {
     }
 
     @Test
+    void orderMapEntriesByKeysDirectWriters() throws Exception {
+        java.util.Map<String, Integer> map = new java.util.LinkedHashMap<>();
+        map.put("b", 2);
+        map.put("a", 1);
+        JqMapper sorted = JqMapper.builder().orderMapEntriesByKeys(true).build();
+        assertEquals("{\"a\":1,\"b\":2}", new String(
+                sorted.toJsonBytes(map), java.nio.charset.StandardCharsets.UTF_8));
+        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+        sorted.writeJson(map, out);
+        assertEquals("{\"a\":1,\"b\":2}",
+                out.toString(java.nio.charset.StandardCharsets.UTF_8));
+    }
+
+    @Test
     void unknownEnumValuesAsNull() {
         JqMapper mapper = JqMapper.builder()
                 .readUnknownEnumValuesAsNull(true).build();
