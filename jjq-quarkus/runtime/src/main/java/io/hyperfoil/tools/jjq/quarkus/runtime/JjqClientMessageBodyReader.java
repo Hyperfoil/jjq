@@ -115,7 +115,7 @@ public class JjqClientMessageBodyReader implements MessageBodyReader<Object> {
             if (bytes.length == 0) {
                 return null;
             }
-            JqValue value = JqValues.parseStrict(bytes);
+            JqValue value = JqValues.parseStrict(bytes, mapper.strictParseOptions());
             if (value instanceof JqNull) {
                 return null;
             }

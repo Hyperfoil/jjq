@@ -151,7 +151,7 @@ public class JqMappedMessageBodyReader implements MessageBodyReader<Object> {
             }
             final JqValue value;
             try {
-                value = JqValues.parseStrict(bytes);
+                value = JqValues.parseStrict(bytes, mapper.strictParseOptions());
             } catch (IllegalArgumentException e) {
                 throw JqBadRequestException.of("Invalid JSON request body", e);
             }
@@ -206,7 +206,7 @@ public class JqMappedMessageBodyReader implements MessageBodyReader<Object> {
             byte[] slice = java.util.Arrays.copyOfRange(bytes, offset, offset + length);
             final JqValue value;
             try {
-                value = JqValues.parseStrict(slice);
+                value = JqValues.parseStrict(slice, mapper.strictParseOptions());
             } catch (IllegalArgumentException e) {
                 throw JqBadRequestException.of("Invalid JSON request body", e);
             }

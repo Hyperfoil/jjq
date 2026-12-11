@@ -99,6 +99,8 @@ public final class JqMapper {
     private final boolean prettyPrint;
     /** Strict-read parse options (null means {@link ParseOptions#defaults()}). */
     private final ParseOptions parseOptions;
+    /** True when no custom strict options are configured (fast paths allowed). */
+    private final boolean hasDefaultParseOptions;
     // Type-keyed global converters (issue #288): consulted before every
     // built-in kind and structural strategy on both binding directions.
     // Immutable after build; the has-converters flag below keeps the hot
@@ -163,6 +165,8 @@ public final class JqMapper {
         this.unwrapRootValue = unwrapRootValue;
         this.prettyPrint = prettyPrint;
         this.parseOptions = parseOptions;
+        this.hasDefaultParseOptions =
+                parseOptions == null || parseOptions.equals(ParseOptions.defaults());
         this.registeredConverters = registeredConverters;
         this.hasRegisteredConverters = !registeredConverters.isEmpty();
         this.mixins = mixins;
@@ -789,6 +793,7 @@ public final class JqMapper {
      */
     @SuppressWarnings("unchecked")
     public <T> DirectReader<T> directReaderFor(Class<T> type) {
+        if (!hasDefaultParseOptions) return null;
         // Registry/mix-in gate (issues #288): registered-converter and
         // mixed-in types must not bind through a raw-bytes reader on any
         // path — the strict routes fall back to the tree, which resolves
@@ -847,6 +852,7 @@ public final class JqMapper {
      */
     @SuppressWarnings("unchecked")
     <T> DirectReader<T> resolveDirectReader(Class<T> type) {
+        if (!hasDefaultParseOptions) return null;
         // Wire scalars (issue #289): no direct-reader attempt; getMapping
         // below would fail privateLookupIn for dates, optionals, etc.
         if (TypeConverter.WIRE_SCALAR_KINDS.contains(TypeConverter.resolveKind(type, type))) {
@@ -1066,7 +1072,8 @@ public final class JqMapper {
             // their no-constructor shape).
             mapping = type.isPrimitive() || type.isArray() || type.isInterface()
                     || type.isEnum() ? null : getMapping(type);
-            if (mapping instanceof GeneratedMapping<T> gen) {
+            if (hasDefaultParseOptions
+                    && mapping instanceof GeneratedMapping<T> gen) {
                 reader = gen.directReader();
             }
         }
@@ -1106,7 +1113,8 @@ public final class JqMapper {
         // Reflection direct read (issue #230): canonical documents decode
         // through the cursor without the JqValue tree; anything else falls
         // back to the routes below, which reproduce today's behavior.
-        if (mapping instanceof ClassMapping<T> cm && cm.supportsDirectRead()) {
+        if (hasDefaultParseOptions
+                && mapping instanceof ClassMapping<T> cm && cm.supportsDirectRead()) {
             try {
                 return cm.readDirect(json, this);
             } catch (DirectReadFallbackException e) {
@@ -1123,7 +1131,7 @@ public final class JqMapper {
         if (!failOnUnknownProperties
                 && mapping instanceof GeneratedMapping<T> gen
                 && gen.supportsDocumentRead()) {
-            JqDocument doc = JqValues.parseDocumentStrict(json);
+            JqDocument doc = JqValues.parseDocumentStrict(json, strictParseOptions());
             if (doc.type() == JqValue.Type.NULL) return null;
             T mapped = gen.fromDocument(doc, this);
             if (mapped != null) return mapped;
@@ -1170,7 +1178,7 @@ public final class JqMapper {
         // Wire scalars (issue #289): same bypass as the whole-array route,
         // but only AFTER the bounds and empty-slice contracts above.
         if (TypeConverter.WIRE_SCALAR_KINDS.contains(TypeConverter.resolveKind(type, type))) {
-            return fromJqValue(JqValues.parseStrict(copySlice(json, offset, length)), type);
+            return fromJqValue(JqValues.parseStrict(copySlice(json, offset, length), strictParseOptions()), type);
         }
         // Mirror the whole-array route: registered reader first, then the
         // generated reader from an upfront mapping resolution.
@@ -1179,7 +1187,8 @@ public final class JqMapper {
         if (reader == null) {
             mapping = type.isPrimitive() || type.isArray() || type.isInterface()
                     || type.isEnum() ? null : getMapping(type);
-            if (mapping instanceof GeneratedMapping<T> gen) {
+            if (hasDefaultParseOptions
+                    && mapping instanceof GeneratedMapping<T> gen) {
                 reader = gen.directReader();
             }
         }
@@ -1301,7 +1310,7 @@ public final class JqMapper {
         // whole-array Type route's final parse-and-bind without retrying
         // any reader.
         byte[] slice = copySlice(json, offset, length);
-        JqValue value = JqValues.parseStrict(slice);
+        JqValue value = JqValues.parseStrict(slice, strictParseOptions());
         if (value instanceof JqNull) return null;
         return fromJqValue(value, type);
     }
@@ -1422,7 +1431,8 @@ public final class JqMapper {
             }
             // Reflection direct read (issue #230): same fallback contract —
             // non-canonical input re-runs the lenient route below.
-            if (mapping instanceof ClassMapping<T> cm && cm.supportsDirectRead()) {
+            if (hasDefaultParseOptions
+                && mapping instanceof ClassMapping<T> cm && cm.supportsDirectRead()) {
                 try {
                     return cm.readDirect(json, this);
                 } catch (DirectReadFallbackException e) {
@@ -1490,7 +1500,7 @@ public final class JqMapper {
      * with {@link ParseOptions#defaults()}. Closing the returned stream closes {@code in}.
      */
     public <T> java.util.stream.Stream<T> streamFromJsonStrict(java.io.InputStream in, Class<T> type) {
-        return streamFromJsonStrict(in, type, ParseOptions.defaults());
+        return streamFromJsonStrict(in, type, strictParseOptions());
     }
 
     /**
@@ -1517,7 +1527,7 @@ public final class JqMapper {
      * with {@link ParseOptions#defaults()}. Closing the returned stream closes {@code in}.
      */
     public <T> java.util.stream.Stream<T> streamArrayFromJsonStrict(java.io.InputStream in, Class<T> type) {
-        return streamArrayFromJsonStrict(in, type, ParseOptions.defaults());
+        return streamArrayFromJsonStrict(in, type, strictParseOptions());
     }
 
     /**
@@ -1533,10 +1543,9 @@ public final class JqMapper {
     private <T> java.util.stream.Stream<T> streamMapped(JsonStreamReader reader, Class<T> type,
                                                         ParseOptions strictOptions) {
         java.util.Objects.requireNonNull(type, "type");
-        boolean defaultStrict = strictOptions != null && strictOptions.equals(ParseOptions.defaults());
-        // Root envelopes are per record: generated readers cannot strip
-        // them, so unwrapping forces the document route (issue #291).
-        DirectReader<T> direct = !unwrapRootValue && (strictOptions == null || defaultStrict)
+        // Readers decode bytes without parse options and cannot strip root
+        // envelopes: only lenient, non-unwrapping streams use them.
+        DirectReader<T> direct = !unwrapRootValue && strictOptions == null
                 ? resolveDirectReader(type) : null;
         java.util.Iterator<T> it = new java.util.Iterator<>() {
             private boolean hasBuffered;
@@ -1575,9 +1584,8 @@ public final class JqMapper {
                     }
                     if (strictOptions == null) {
                         buffered = fromJson(raw, type);
-                    } else if (defaultStrict) {
-                        buffered = fromJsonStrict(raw, type);
                     } else {
+                        // Caller-supplied options win over the mapper's.
                         JqValue v = JqValues.parseStrict(raw, strictOptions);
                         buffered = (v instanceof JqNull) ? null : fromJqValueDocument(v, type);
                     }
@@ -2597,6 +2605,7 @@ public final class JqMapper {
     }
 
     private static byte[] readAll(java.io.InputStream in) {
+        java.util.Objects.requireNonNull(in, "in");
         try {
             return in.readAllBytes();
         } catch (java.io.IOException e) {
@@ -2605,6 +2614,7 @@ public final class JqMapper {
     }
 
     private static String readAll(java.io.Reader reader) {
+        java.util.Objects.requireNonNull(reader, "reader");
         try {
             var out = new StringBuilder(256);
             char[] buf = new char[4096];
@@ -2645,7 +2655,7 @@ public final class JqMapper {
     @SuppressWarnings("unchecked")
     public <T> T convertValue(Object fromValue, Class<T> type) {
         if (fromValue == null) return null;
-        return fromJqValueInner(toJqValueInner(fromValue), (Type) type);
+        return fromJqValue(toJqValue(fromValue), type);
     }
 
     /**
@@ -2659,7 +2669,7 @@ public final class JqMapper {
     @SuppressWarnings("unchecked")
     public <T> T convertValue(Object fromValue, Type type) {
         if (fromValue == null) return null;
-        return (T) fromJqValueInner(toJqValueInner(fromValue), type);
+        return fromJqValue(toJqValue(fromValue), type);
     }
 
     /**
