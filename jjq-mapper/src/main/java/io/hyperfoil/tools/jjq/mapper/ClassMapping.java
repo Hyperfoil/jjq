@@ -2321,6 +2321,10 @@ final class ClassMapping<T> implements Mapping<T> {
             throw TypeConverter.mismatch(JqValue.Type.OBJECT,
                     "object for " + type.getSimpleName(), value);
         }
+        if (mapper.isAcceptCaseInsensitiveProperties()) {
+            obj = renameCaseInsensitive(obj);
+            value = obj;
+        }
         if (idInfo != null) {
             // Register the existing instance before binding so nested
             // references resolve even when the PATCH omits the id.

@@ -502,6 +502,11 @@ public final class TypeConverter {
                 Object result = java.lang.reflect.Array.newInstance(component, n);
                 for (int i = 0; i < n; i++) {
                     try {
+                        if (mapper.isFailOnNullForPrimitives() && component.isPrimitive()
+                                && arr.get(i) instanceof JqNull) {
+                            throw new JqMapperException(
+                                    "Cannot bind null to primitive array element");
+                        }
                         java.lang.reflect.Array.set(result, i,
                                 convert(arr.get(i), innerKind, component, componentType, mapper));
                     } catch (JqMapperException e) {

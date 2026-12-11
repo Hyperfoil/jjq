@@ -353,6 +353,7 @@ public final class JqMapper {
      */
     @SuppressWarnings("unchecked")
     <E extends Enum<E>> EnumBinding<E> compiledEnumBinding(Class<E> type) {
+        if (acceptCaseInsensitiveEnums || readUnknownEnumValuesAsNull) return null;
         return (EnumBinding<E>) compiledEnums.get(type);
     }
 
@@ -1530,7 +1531,7 @@ public final class JqMapper {
             if (reader == null) {
                 mapping = type.isPrimitive() || type.isArray() || type.isInterface()
                         || type.isEnum() ? null : getMapping(type);
-                if (mapping instanceof GeneratedMapping<T> gen) {
+                if (fastPathsAllowed && mapping instanceof GeneratedMapping<T> gen) {
                     reader = gen.directReader();
                 }
             }
@@ -1569,7 +1570,7 @@ public final class JqMapper {
                     // Fall through to lenient parse + bind.
                 }
             }
-            if (!failOnUnknownProperties
+            if (fastPathsAllowed && !failOnUnknownProperties
                     && mapping instanceof GeneratedMapping<T> gen
                     && gen.supportsDocumentRead()) {
                 T mapped = gen.fromJsonBytes(json, this);
@@ -1600,7 +1601,8 @@ public final class JqMapper {
         if (TypeConverter.WIRE_SCALAR_KINDS.contains(TypeConverter.resolveKind(type, type))) {
             return fromJqValue(doc.toJqValue(), type);
         }
-        if (!failOnUnknownProperties && !type.isPrimitive() && !type.isArray()
+        if (fastPathsAllowed && !failOnUnknownProperties
+                && !type.isPrimitive() && !type.isArray()
                 && !type.isInterface() && !type.isEnum()
                 && getMapping(type) instanceof GeneratedMapping<T> gen
                 && gen.supportsDocumentRead()) {
