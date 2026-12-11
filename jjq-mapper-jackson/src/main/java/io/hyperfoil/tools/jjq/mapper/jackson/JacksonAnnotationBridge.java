@@ -604,7 +604,8 @@ public class JacksonAnnotationBridge implements AnnotationBridge {
             return null;
         }
         String property = info.property();
-        if (property == null || property.isEmpty()) property = "type";
+        // Jackson defaults the discriminator to "@type" (issue #293).
+        if (property == null || property.isEmpty()) property = "@type";
         com.fasterxml.jackson.annotation.JsonSubTypes subs =
                 type.getAnnotation(com.fasterxml.jackson.annotation.JsonSubTypes.class);
         if (subs == null || subs.value().length == 0) return null;
@@ -620,6 +621,17 @@ public class JacksonAnnotationBridge implements AnnotationBridge {
             if (wireToSub.putIfAbsent(wire, sub.value()) != null) {
                 throw new io.hyperfoil.tools.jjq.mapper.JqMapperException("@JsonSubTypes on "
                         + type.getName() + ": duplicate type name '" + wire + "'");
+            }
+            // @JsonSubTypes.Type(names = {...}) aliases (issue #293): every
+            // alias binds the same subtype.
+            for (String alias : sub.names()) {
+                if (alias == null || alias.isEmpty()) continue;
+                Class<?> previous = wireToSub.putIfAbsent(alias, sub.value());
+                if (previous != null && previous != sub.value()) {
+                    throw new io.hyperfoil.tools.jjq.mapper.JqMapperException(
+                            "@JsonSubTypes on " + type.getName()
+                                    + ": duplicate type name '" + alias + "'");
+                }
             }
         }
         return new io.hyperfoil.tools.jjq.mapper.PolyConfig(property, wireToSub, existingProperty);

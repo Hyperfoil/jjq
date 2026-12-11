@@ -32,6 +32,14 @@ public final class PolyMapping<T> implements Mapping<T> {
     private final boolean existingProperty;
 
     PolyMapping(Class<T> base, PolyConfig config) {
+        // A base listed as its own subtype would recurse through
+        // mapper.fromJqValue(base) forever (issue #293). Bind such models
+        // structurally instead by removing the self entry.
+        if (config.subtypes().containsValue(base)) {
+            throw new JqMapperException("Polymorphic family " + base.getName()
+                    + " lists itself as a subtype: remove it from @JsonSubTypes"
+                    + " (the discriminator would re-enter the same family)");
+        }
         this.base = base;
         this.discriminator = config.property();
         this.subtypes = config.subtypes();

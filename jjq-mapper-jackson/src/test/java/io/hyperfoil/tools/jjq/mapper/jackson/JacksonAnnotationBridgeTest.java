@@ -1288,6 +1288,66 @@ class JacksonAnnotationBridgeTest {
 
     record EnumHolder(RejectingEnum e) {}
 
+    // ---- @JsonTypeInfo: default "@type", names aliases, self-subtype guard (#293) ----
+
+    @com.fasterxml.jackson.annotation.JsonTypeInfo(
+            use = com.fasterxml.jackson.annotation.JsonTypeInfo.Id.NAME,
+            include = com.fasterxml.jackson.annotation.JsonTypeInfo.As.PROPERTY)
+    @com.fasterxml.jackson.annotation.JsonSubTypes({
+            @com.fasterxml.jackson.annotation.JsonSubTypes.Type(
+                    value = DefaultPropCircle.class, name = "c")
+    })
+    interface DefaultPropShape {}
+
+    record DefaultPropCircle(double radius) implements DefaultPropShape {}
+
+    @com.fasterxml.jackson.annotation.JsonTypeInfo(
+            use = com.fasterxml.jackson.annotation.JsonTypeInfo.Id.NAME,
+            include = com.fasterxml.jackson.annotation.JsonTypeInfo.As.PROPERTY,
+            property = "kind")
+    @com.fasterxml.jackson.annotation.JsonSubTypes({
+            @com.fasterxml.jackson.annotation.JsonSubTypes.Type(
+                    value = AliasedCity.class, names = {"town", "municipality"})
+    })
+    interface AliasedPlace {}
+
+    record AliasedCity(String name) implements AliasedPlace {}
+
+    @com.fasterxml.jackson.annotation.JsonTypeInfo(
+            use = com.fasterxml.jackson.annotation.JsonTypeInfo.Id.NAME,
+            include = com.fasterxml.jackson.annotation.JsonTypeInfo.As.PROPERTY,
+            property = "type")
+    @com.fasterxml.jackson.annotation.JsonSubTypes({
+            @com.fasterxml.jackson.annotation.JsonSubTypes.Type(
+                    value = SelfShape.class, name = "self")
+    })
+    interface SelfShape {}
+
+    @Test
+    void jsonTypeInfo_defaultsDiscriminatorToAtType() {
+        DefaultPropShape s = mapper.fromJqValue(
+                JqValues.parse("{\"@type\":\"c\",\"radius\":1.5}"), DefaultPropShape.class);
+        assertEquals(new DefaultPropCircle(1.5), s);
+        assertTrue(mapper.toJqValue(s).toJsonString().contains("\"@type\":\"c\""));
+    }
+
+    @Test
+    void jsonTypeInfo_namesAliasesBind() {
+        for (String alias : new String[] {"town", "municipality"}) {
+            AliasedPlace place = mapper.fromJqValue(
+                    JqValues.parse("{\"kind\":\"" + alias + "\",\"name\":\"Oslo\"}"),
+                    AliasedPlace.class);
+            assertEquals(new AliasedCity("Oslo"), place);
+        }
+    }
+
+    @Test
+    void selfSubtypeFailsFastWithoutRecursion() {
+        JqMapperException e = assertThrows(JqMapperException.class, () -> mapper.fromJqValue(
+                JqValues.parse("{\"type\":\"self\"}"), SelfShape.class));
+        assertTrue(e.getMessage().contains("lists itself"), e.getMessage());
+    }
+
     @Test
     void enumCreatorInDirectReadRecordNotRetried() {
         // Reflection direct read must propagate throwing enum @JsonCreator
