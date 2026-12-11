@@ -2324,8 +2324,19 @@ public final class TypeConverter {
         }
         if (value instanceof Map<?, ?> map) {
             var builder = JqObject.builder(map.size());
-            for (var entry : map.entrySet()) {
-                builder.put(mapWireKey(entry.getKey(), mapper), toJqValue(entry.getValue(), mapper));
+            if (mapper.isOrderMapEntriesByKeys()) {
+                var entries = new java.util.ArrayList<Map.Entry<?, ?>>(map.entrySet());
+                entries.sort((a, b) -> mapWireKey(a.getKey(), mapper)
+                        .compareTo(mapWireKey(b.getKey(), mapper)));
+                for (var entry : entries) {
+                    builder.put(mapWireKey(entry.getKey(), mapper),
+                            toJqValue(entry.getValue(), mapper));
+                }
+            } else {
+                for (var entry : map.entrySet()) {
+                    builder.put(mapWireKey(entry.getKey(), mapper),
+                            toJqValue(entry.getValue(), mapper));
+                }
             }
             return builder.build();
         }

@@ -112,6 +112,7 @@ public final class JqMapper {
     private final boolean readUnknownEnumValuesAsNull;
     private final boolean acceptSingleValueAsArray;
     private final boolean failOnNullForPrimitives;
+    private final boolean orderMapEntriesByKeys;
     // Type-keyed global converters (issue #288): consulted before every
     // built-in kind and structural strategy on both binding directions.
     // Immutable after build; the has-converters flag below keeps the hot
@@ -152,20 +153,20 @@ public final class JqMapper {
 
     private JqMapper(List<AnnotationBridge> bridges) {
         this(bridges, false, false, false, false, null,
-                false, false, false, false, false,
+                false, false, false, false, false, false,
                 java.util.Map.of(), java.util.Map.of());
     }
 
     private JqMapper(List<AnnotationBridge> bridges, boolean failOnUnknownProperties) {
         this(bridges, failOnUnknownProperties, false, false, false, null,
-                false, false, false, false, false,
+                false, false, false, false, false, false,
                 java.util.Map.of(), java.util.Map.of());
     }
 
     private JqMapper(List<AnnotationBridge> bridges, boolean failOnUnknownProperties,
             java.util.Map<Class<?>, ValueConverter<?>> registeredConverters) {
         this(bridges, failOnUnknownProperties, false, false, false, null,
-                false, false, false, false, false,
+                false, false, false, false, false, false,
                 registeredConverters, java.util.Map.of());
     }
 
@@ -177,6 +178,7 @@ public final class JqMapper {
             boolean readUnknownEnumValuesAsNull,
             boolean acceptSingleValueAsArray,
             boolean failOnNullForPrimitives,
+            boolean orderMapEntriesByKeys,
             java.util.Map<Class<?>, ValueConverter<?>> registeredConverters,
             java.util.Map<Class<?>, Class<?>> mixins) {
         this.bridges = bridges;
@@ -192,6 +194,7 @@ public final class JqMapper {
         this.readUnknownEnumValuesAsNull = readUnknownEnumValuesAsNull;
         this.acceptSingleValueAsArray = acceptSingleValueAsArray;
         this.failOnNullForPrimitives = failOnNullForPrimitives;
+        this.orderMapEntriesByKeys = orderMapEntriesByKeys;
         this.fastPathsAllowed = hasDefaultParseOptions
                 && !acceptCaseInsensitiveProperties && !acceptCaseInsensitiveEnums
                 && !readUnknownEnumValuesAsNull && !acceptSingleValueAsArray
@@ -279,6 +282,11 @@ public final class JqMapper {
     /** Explicit null for a primitive target fails (issue #294). */
     public boolean isFailOnNullForPrimitives() {
         return failOnNullForPrimitives;
+    }
+
+    /** Map entries serialize sorted by wire key (issue #294). */
+    public boolean isOrderMapEntriesByKeys() {
+        return orderMapEntriesByKeys;
     }
 
     /** Whether any {@code Builder.registerConverter} entries are active (hot-path guard). */
@@ -434,6 +442,7 @@ public final class JqMapper {
         private boolean readUnknownEnumValuesAsNull;
         private boolean acceptSingleValueAsArray;
         private boolean failOnNullForPrimitives;
+        private boolean orderMapEntriesByKeys;
 
         private Builder() {}
 
@@ -780,6 +789,18 @@ public final class JqMapper {
         }
 
         /**
+         * Serialize Map entries sorted by their wire key (Jackson
+         * ORDER_MAP_ENTRIES_BY_KEYS, #294).
+         *
+         * @param order true to sort map entries
+         * @return this builder for chaining
+         */
+        public Builder orderMapEntriesByKeys(boolean order) {
+            this.orderMapEntriesByKeys = order;
+            return this;
+        }
+
+        /**
          * Build the mapper with all registered mappings and bridges.
          * Types not pre-registered will still fall back to {@code Class.forName()}
          * discovery and reflection-based mapping.
@@ -791,7 +812,7 @@ public final class JqMapper {
                     wrapRootValue, unwrapRootValue, prettyPrint, parseOptions,
                     acceptCaseInsensitiveProperties, acceptCaseInsensitiveEnums,
                     readUnknownEnumValuesAsNull, acceptSingleValueAsArray,
-                    failOnNullForPrimitives,
+                    failOnNullForPrimitives, orderMapEntriesByKeys,
                     java.util.Map.copyOf(registeredConverters), java.util.Map.copyOf(mixins));
             if (!acceptCaseInsensitiveProperties && !failOnNullForPrimitives) {
                 for (var m : mappings) {

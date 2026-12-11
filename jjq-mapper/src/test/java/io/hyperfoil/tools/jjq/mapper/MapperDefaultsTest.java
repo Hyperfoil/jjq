@@ -77,6 +77,16 @@ class MapperDefaultsTest {
     }
 
     @Test
+    void orderMapEntriesByKeys() {
+        java.util.Map<String, Integer> map = new java.util.LinkedHashMap<>();
+        map.put("b", 2);
+        map.put("a", 1);
+        assertEquals("{\"b\":2,\"a\":1}", strict.toJson(map));
+        JqMapper sorted = JqMapper.builder().orderMapEntriesByKeys(true).build();
+        assertEquals("{\"a\":1,\"b\":2}", sorted.toJson(map));
+    }
+
+    @Test
     void unknownEnumValuesAsNull() {
         JqMapper mapper = JqMapper.builder()
                 .readUnknownEnumValuesAsNull(true).build();
