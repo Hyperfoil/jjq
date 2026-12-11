@@ -2798,8 +2798,15 @@ public final class JqMapper {
      */
     @SuppressWarnings("unchecked")
     private <T> T fromUnwrapped(JqValue document, Type type) {
-        if (document == null || document instanceof JqNull) return null;
         Class<?> raw = TypeConverter.rawClass(type);
+        JqValue inner = unwrapEnvelope(document, raw);
+        if (inner == null || inner instanceof JqNull) return null;
+        return (T) fromJqValue(inner, type);
+    }
+
+    /** Validate and strip a WRAP_ROOT_VALUE envelope (null-safe). */
+    private JqValue unwrapEnvelope(JqValue document, Class<?> raw) {
+        if (document == null || document instanceof JqNull) return document;
         if (!(document instanceof io.hyperfoil.tools.jjq.value.JqObject envelope)
                 || envelope.size() != 1) {
             throw new JqMapperException("Root unwrapping expects a single-property JSON"
@@ -2814,7 +2821,91 @@ public final class JqMapper {
             throw new JqMapperException("Root name '" + actual + "' does not match expected ('"
                     + expected + "') for " + raw.getSimpleName());
         }
-        return (T) fromJqValue(envelope.valueAt(0), type);
+        return envelope.valueAt(0);
+    }
+
+    /** Reflection mapping cache for updateValue (concrete mutable POJOs). */
+    private final java.util.concurrent.ConcurrentHashMap<Class<?>, ClassMapping<?>> updateMappings =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
+    /**
+     * Merge JSON fields into an existing mutable POJO (issue #294): keys
+     * present in the document overwrite, absent keys keep their current
+     * values (HTTP PATCH). Lenient parse; JSON null returns null.
+     *
+     * @param target the instance to update (must be non-null)
+     * @param json   the incoming JSON document
+     * @param <T>    the target type
+     * @return the updated instance
+     */
+    public <T> T updateValue(T target, byte[] json) {
+        return updateJqValue(target, JqValues.parse(json));
+    }
+
+    /**
+     * String variant of {@link #updateValue(Object, byte[])}.
+     *
+     * @param target the instance to update
+     * @param json   the incoming JSON text
+     * @param <T>    the target type
+     * @return the updated instance
+     */
+    public <T> T updateValue(T target, String json) {
+        return updateValue(target, json.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+    }
+
+    /**
+     * Strict variant of {@link #updateValue(Object, byte[])}: honors
+     * {@code Builder.parseOptions} and {@code unwrapRootValue}.
+     *
+     * @param target the instance to update
+     * @param json   the incoming JSON document
+     * @param <T>    the target type
+     * @return the updated instance
+     */
+    public <T> T updateValueStrict(T target, byte[] json) {
+        return updateJqValue(target, JqValues.parseStrict(json, strictParseOptions()));
+    }
+
+    /**
+     * String variant of {@link #updateValueStrict(Object, byte[])}.
+     *
+     * @param target the instance to update
+     * @param json   the incoming JSON text
+     * @param <T>    the target type
+     * @return the updated instance
+     */
+    public <T> T updateValueStrict(T target, String json) {
+        return updateValueStrict(target, json.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+    }
+
+    /**
+     * Merge an already-parsed JSON value into an existing mutable POJO.
+     * Records, builders, creators and converter-owned types cannot be
+     * updated in place and fail fast; the root envelope is honored when
+     * {@code unwrapRootValue} is enabled.
+     *
+     * @param target the instance to update (must be non-null)
+     * @param value  the parsed document
+     * @param <T>    the target type
+     * @return the updated instance, or null for JSON null
+     */
+    @SuppressWarnings("unchecked")
+    public <T> T updateJqValue(T target, JqValue value) {
+        if (target == null) {
+            throw new JqMapperException("updateValue needs a non-null target instance");
+        }
+        Class<T> type = (Class<T>) target.getClass();
+        if (registeredConverter(type) != null) {
+            throw new JqMapperException("updateValue on " + type.getName()
+                    + " is not supported: a registered converter owns the wire form");
+        }
+        if (unwrapRootValue) value = unwrapEnvelope(value, type);
+        JqValue inner = value;
+        ClassMapping<T> mapping = (ClassMapping<T>) updateMappings.computeIfAbsent(type,
+                t -> ClassMapping.forClass((Class) t, mixInFor((Class) t), bridges,
+                        PolyMapping.resolvePolyMember((Class) t, bridges)));
+        return mapping.updateFromJqValue(target, inner, this);
     }
 
     /**

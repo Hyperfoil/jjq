@@ -2248,6 +2248,67 @@ final class ClassMapping<T> implements Mapping<T> {
     }
 
     /**
+     * Merge a JSON object into an existing POJO instance (issue #294):
+     * fields present in the document are bound, absent ones keep their
+     * current values. Required markers are ignored (PATCH semantics);
+     * unknown keys follow the mapper's strict/any-setter policy and
+     * unwrapped properties are only touched when a matching key exists.
+     * Records, builders and creators cannot write an existing instance
+     * and fail fast.
+     */
+    @SuppressWarnings("unchecked")
+    T updateFromJqValue(T instance, JqValue value, JqMapper mapper) {
+        if (value == null || value instanceof JqNull) return null;
+        if (!(value instanceof JqObject obj)) {
+            throw TypeConverter.mismatch(JqValue.Type.OBJECT,
+                    "object for " + type.getSimpleName(), value);
+        }
+        if (type.isRecord() || builder != null || creator != null) {
+            throw new JqMapperException("updateValue on " + type.getName()
+                    + " is not supported: the type constructs through "
+                    + (type.isRecord() ? "its canonical record constructor"
+                            : builder != null ? "a builder" : "a creator"));
+        }
+        java.util.Map<FieldMapping, JqObject> unwrappedValues = null;
+        Set<String> claimedKeys = null;
+        if (unwrappedFields.length > 0) {
+            claimedKeys = new HashSet<>();
+            unwrappedValues = extractUnwrapped(obj, claimedKeys, mapper);
+        }
+        if (mapper.isFailOnUnknownProperties() && !ignoresUnknown
+                && (anyHandlers == null || anyHandlers.setter() == null)) {
+            failOnUnknown(obj, claimedKeys);
+        }
+        if (hasManagedRefs) BackReferenceContext.push(instance);
+        try {
+            for (FieldMapping field : fields) {
+                if (field.isIgnored() || field.skipDeserialize() || !field.hasSetter()) continue;
+                JqValue extracted;
+                if (field.unwrapped() != null) {
+                    JqObject gathered = unwrappedValues == null ? null : unwrappedValues.get(field);
+                    // PATCH: no matching key keeps the existing nested value.
+                    if (gathered == null || gathered.size() == 0) continue;
+                    extracted = gathered;
+                } else {
+                    if (!field.usesProgram() && !field.isPresent(value)) continue;
+                    extracted = field.extract(value);
+                }
+                Object converted;
+                try {
+                    converted = field.convert(extracted, mapper);
+                } catch (JqMapperException e) {
+                    throw e.prependPath(field.jsonName());
+                }
+                field.writeValue(instance, converted);
+            }
+            applyAnySetter(instance, value, mapper, claimedKeys);
+        } finally {
+            if (hasManagedRefs) BackReferenceContext.pop();
+        }
+        return instance;
+    }
+
+    /**
      * Serialize a Java object instance to a JqValue.
      */
     /**
