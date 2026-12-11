@@ -2258,16 +2258,33 @@ final class ClassMapping<T> implements Mapping<T> {
      */
     @SuppressWarnings("unchecked")
     T updateFromJqValue(T instance, JqValue value, JqMapper mapper) {
-        if (value == null || value instanceof JqNull) return null;
-        if (!(value instanceof JqObject obj)) {
-            throw TypeConverter.mismatch(JqValue.Type.OBJECT,
-                    "object for " + type.getSimpleName(), value);
-        }
+        // Unsupported construction strategies fail fast before any document
+        // inspection, so null PATCH documents behave consistently.
         if (type.isRecord() || builder != null || creator != null) {
             throw new JqMapperException("updateValue on " + type.getName()
                     + " is not supported: the type constructs through "
                     + (type.isRecord() ? "its canonical record constructor"
                             : builder != null ? "a builder" : "a creator"));
+        }
+        if (value == null || value instanceof JqNull) return null;
+        if (!(value instanceof JqObject obj)) {
+            throw TypeConverter.mismatch(JqValue.Type.OBJECT,
+                    "object for " + type.getSimpleName(), value);
+        }
+        if (idInfo != null) {
+            // Register the existing instance before binding so nested
+            // references resolve even when the PATCH omits the id.
+            IdBindings.registerDeser(value, idInfo, instance);
+            if (idField != null) {
+                Object javaId = idField.readValue(instance);
+                if (javaId != null) {
+                    JqValue idValue = idField.toJqValue(javaId, mapper);
+                    if (IdBindings.isScalarId(idValue)) {
+                        idInfo.registerDeser(idValue, instance, IdentityScope.current());
+                        idInfo.registerSer(instance, idValue, IdentityScope.current());
+                    }
+                }
+            }
         }
         java.util.Map<FieldMapping, JqObject> unwrappedValues = null;
         Set<String> claimedKeys = null;

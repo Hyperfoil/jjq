@@ -2896,16 +2896,62 @@ public final class JqMapper {
             throw new JqMapperException("updateValue needs a non-null target instance");
         }
         Class<T> type = (Class<T>) target.getClass();
+        if (type.isRecord()) {
+            throw new JqMapperException("updateValue on " + type.getName()
+                    + " is not supported: the type constructs through its"
+                    + " canonical record constructor");
+        }
+        if (type.isArray() || type.isEnum() || type.isPrimitive()
+                || !TypeConverter.routesThroughMapping(type)) {
+            throw new JqMapperException("updateValue on " + type.getName()
+                    + " is not supported: only mutable POJOs can be updated");
+        }
         if (registeredConverter(type) != null) {
             throw new JqMapperException("updateValue on " + type.getName()
                     + " is not supported: a registered converter owns the wire form");
         }
         if (unwrapRootValue) value = unwrapEnvelope(value, type);
         JqValue inner = value;
-        ClassMapping<T> mapping = (ClassMapping<T>) updateMappings.computeIfAbsent(type,
-                t -> ClassMapping.forClass((Class) t, mixInFor((Class) t), bridges,
-                        PolyMapping.resolvePolyMember((Class) t, bridges)));
-        return mapping.updateFromJqValue(target, inner, this);
+        IdentityScope scope = IdentityScope.enterOwned();
+        if (scope == null) return updateBound(target, type, inner);
+        try {
+            return updateBound(target, type, inner);
+        } finally {
+            scope.close();
+        }
+    }
+
+    /** TypeBindings-aware wrapper around {@link #updateBound}. */
+    private <T> T updateBound(T target, Class<T> type, JqValue value) {
+        if (!TypeBindings.isActiveFor(type) && TypeBindings.hasGenericSuperchain(type)) {
+            TypeBindings token = TypeBindings.enterFor(type, type);
+            try {
+                return updateBoundTyped(target, type, value);
+            } finally {
+                TypeBindings.leave(token);
+            }
+        }
+        return updateBoundTyped(target, type, value);
+    }
+
+    /** Resolve the mapping and merge (identity scope + bindings active). */
+    @SuppressWarnings("unchecked")
+    private <T> T updateBoundTyped(T target, Class<T> type, JqValue value) {
+        ClassMapping<T> mapping;
+        Mapping<T> existing;
+        try {
+            existing = (Mapping<T>) getMapping(type);
+        } catch (JqMapperException e) {
+            existing = null;
+        }
+        if (existing instanceof ClassMapping<T> cm) {
+            mapping = cm;
+        } else {
+            mapping = (ClassMapping<T>) updateMappings.computeIfAbsent(type,
+                    t -> ClassMapping.forClass((Class) t, mixInFor((Class) t), bridges,
+                            PolyMapping.resolvePolyMember((Class) t, bridges)));
+        }
+        return mapping.updateFromJqValue(target, value, this);
     }
 
     /**

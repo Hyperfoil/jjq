@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -84,10 +85,57 @@ class UpdateValueTest {
 
     @Test
     void recordsAndCreatorsFailFast() {
-        assertThrows(JqMapperException.class,
+        JqMapperException record = assertThrows(JqMapperException.class,
                 () -> mapper.updateValue(new RecordTarget("a"), "{\"name\":\"b\"}"));
-        assertThrows(JqMapperException.class,
+        assertTrue(record.getMessage().contains("canonical record constructor"),
+                record.getMessage());
+        JqMapperException creator = assertThrows(JqMapperException.class,
                 () -> mapper.updateValue(new CreatorTarget("a"), "{\"name\":\"b\"}"));
+        assertTrue(creator.getMessage().contains("a creator"), creator.getMessage());
+        // Unsupported targets reject null documents consistently.
+        assertThrows(JqMapperException.class,
+                () -> mapper.updateValue(new CreatorTarget("a"), "null"));
+    }
+
+    @Test
+    void nonPojoTargetsFailFastCleanly() {
+        for (Object target : new Object[] {"text", java.util.List.of(1),
+                java.util.Map.of("a", 1), java.util.concurrent.atomic.AtomicInteger.class,
+                new int[] {1}}) {
+            JqMapperException e = assertThrows(JqMapperException.class,
+                    () -> mapper.updateValue(target, "{}"));
+            assertTrue(e.getMessage().contains("only mutable POJOs")
+                            || e.getMessage().contains("not supported"),
+                    e.getMessage());
+        }
+    }
+
+    public static class Base<T> {
+        public T payload;
+    }
+
+    public record Order(String id) {}
+
+    public static class OrderPage extends Base<Order> {}
+
+    @Test
+    void genericSuperclassBindingsResolve() {
+        OrderPage page = new OrderPage();
+        mapper.updateValue(page, "{\"payload\":{\"id\":\"o1\"}}");
+        assertEquals(new Order("o1"), page.payload);
+    }
+
+    @JqRootName("customer")
+    public static class RootedCustomer extends Customer {}
+
+    @Test
+    void unwrapRootValueIsHonored() {
+        JqMapper wrapped = JqMapper.builder().unwrapRootValue(true).build();
+        RootedCustomer customer = new RootedCustomer();
+        wrapped.updateValueStrict(customer, "{\"customer\":{\"count\":7}}");
+        assertEquals(7, customer.count);
+        assertThrows(JqMapperException.class,
+                () -> wrapped.updateValueStrict(new RootedCustomer(), "{\"count\":7}"));
     }
 
     @Test
