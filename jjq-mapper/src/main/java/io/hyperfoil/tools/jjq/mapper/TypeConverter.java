@@ -403,8 +403,12 @@ public final class TypeConverter {
                 Class<?> elementClass = rawClass(elementType);
                 if (!(value instanceof JqArray) && mapper.isAcceptSingleValueAsArray()) {
                     java.util.Collection<Object> single = newListFor(targetType, 1);
-                    single.add(convert(value, resolveKind(elementClass, elementType),
-                            elementClass, elementType, mapper));
+                    try {
+                        single.add(convert(value, resolveKind(elementClass, elementType),
+                                elementClass, elementType, mapper));
+                    } catch (JqMapperException e) {
+                        throw e.prependPath(0);
+                    }
                     yield single;
                 }
                 if (!(value instanceof JqArray arr)) {
@@ -427,8 +431,12 @@ public final class TypeConverter {
                 if (value == null || value instanceof JqNull) yield null;
                 if (!(value instanceof JqArray) && mapper.isAcceptSingleValueAsArray()) {
                     java.util.Set<Object> single = newSetFor(targetType, elementClass, 1);
-                    single.add(convert(value, resolveKind(elementClass, elementType),
-                            elementClass, elementType, mapper));
+                    try {
+                        single.add(convert(value, resolveKind(elementClass, elementType),
+                                elementClass, elementType, mapper));
+                    } catch (JqMapperException e) {
+                        throw e.prependPath(0);
+                    }
                     yield single;
                 }
                 if (!(value instanceof JqArray arr)) {
@@ -486,9 +494,13 @@ public final class TypeConverter {
                         ? gat.getGenericComponentType() : component;
                 if (!(value instanceof JqArray) && mapper.isAcceptSingleValueAsArray()) {
                     Object single = java.lang.reflect.Array.newInstance(component, 1);
-                    java.lang.reflect.Array.set(single, 0,
-                            convert(value, resolveKind(component, componentType),
-                                    component, componentType, mapper));
+                    try {
+                        java.lang.reflect.Array.set(single, 0,
+                                convert(value, resolveKind(component, componentType),
+                                        component, componentType, mapper));
+                    } catch (JqMapperException e) {
+                        throw e.prependPath(0);
+                    }
                     yield single;
                 }
                 if (!(value instanceof JqArray arr)) {
