@@ -39,6 +39,13 @@ class RootEnvelopeMessageBodyTest {
     }
 
     @Test
+    void writerPrettyPrintsEnabledDocuments() {
+        JqMapper mapper = JqMapper.builder().prettyPrint(true).build();
+        String json = serialize(mapper, new User("Bob"));
+        assertEquals("{\n  \"name\" : \"Bob\"\n}", json);
+    }
+
+    @Test
     void genericReaderBranchUnwraps() {
         JqMapper mapper = JqMapper.builder().unwrapRootValue(true).build();
         Object bound = JqMappedMessageBodyReader.decodeBytes(mapper, User.class, User.class, 0,

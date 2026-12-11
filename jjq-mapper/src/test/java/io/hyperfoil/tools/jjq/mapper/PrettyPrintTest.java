@@ -60,6 +60,18 @@ class PrettyPrintTest {
     }
 
     @Test
+    void writeJsonIndents() throws Exception {
+        java.io.StringWriter out = new java.io.StringWriter();
+        pretty.writeJson(new Point("Bob", 1), out);
+        assertEquals(EXPECTED, out.toString());
+    }
+
+    @Test
+    void toPrettyJsonOnPrettyMapperFormatsOnce() {
+        assertEquals(EXPECTED, pretty.toPrettyJson(new Point("Bob", 1)));
+    }
+
+    @Test
     void treeConversionIsUnaffected() {
         assertEquals("{\"name\":\"Bob\",\"x\":1}", pretty.toJqValue(new Point("Bob", 1))
                 .toJsonString());

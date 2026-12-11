@@ -1780,19 +1780,20 @@ public final class JqMapper {
     @SuppressWarnings("unchecked")
     public String toJson(Object value) {
         if (value == null) return "null";
-        IdentityScope scope = IdentityScope.enterOwned();
-        String json;
-        if (scope == null) {
-            json = toJsonInner(value);
-        } else {
-            try {
-                json = toJsonInner(value);
-            } finally {
-                scope.close();
-            }
-        }
+        String json = toCompactJson(value);
         if (wrapRootValue) json = wrapRoot(value.getClass(), json);
         return prettyPrint ? prettyJson(json) : json;
+    }
+
+    /** Compact document without the root envelope or pretty formatting. */
+    private String toCompactJson(Object value) {
+        IdentityScope scope = IdentityScope.enterOwned();
+        if (scope == null) return toJsonInner(value);
+        try {
+            return toJsonInner(value);
+        } finally {
+            scope.close();
+        }
     }
 
     /**
@@ -2381,6 +2382,12 @@ public final class JqMapper {
     }
 
     private void writeJsonInner(Object value, java.io.Writer writer) throws java.io.IOException {
+        if (prettyPrint) {
+            // Reuse the document writer so the envelope and formatting match
+            // toJson/toJsonBytes (issue #294 review).
+            writer.write(toJson(value));
+            return;
+        }
         try (CharOutput out = CharOutput.acquire()) {
             if (wrapRootValue && value != null) {
                 out.append('{');
@@ -2457,7 +2464,11 @@ public final class JqMapper {
             io.hyperfoil.tools.jjq.value.PrettyPrintOptions options) {
         java.util.Objects.requireNonNull(options, "options");
         if (value == null) return "null";
-        return JqValues.toPrettyJsonString(JqValues.parse(toJson(value)), options);
+        // Format the compact document once (never the already-pretty
+        // mapper output) and keep the root envelope when configured.
+        String compact = toCompactJson(value);
+        if (wrapRootValue) compact = wrapRoot(value.getClass(), compact);
+        return JqValues.toPrettyJsonString(JqValues.parse(compact), options);
     }
 
     /**

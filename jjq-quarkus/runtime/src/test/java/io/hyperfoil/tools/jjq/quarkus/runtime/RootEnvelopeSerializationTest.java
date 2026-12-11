@@ -45,6 +45,23 @@ class RootEnvelopeSerializationTest {
     }
 
     @Test
+    void prettyPrintReachesBothWriterModes() {
+        for (boolean restReplacement : new boolean[] {false, true}) {
+            Object value = new User("Bob");
+            JqMapper mapper = JqMapper.builder().prettyPrint(true).build();
+            io.hyperfoil.tools.jjq.value.BytOutput out =
+                    JqValues.acquireByteBuffer();
+            try {
+                JjqRestReplacement.serializeBody(mapper, value, User.class, out, restReplacement);
+                assertEquals("{\n  \"name\" : \"Bob\"\n}",
+                        new String(out.rawBytes(), 0, out.size(), StandardCharsets.UTF_8));
+            } finally {
+                JqValues.discardByteBuffer(out);
+            }
+        }
+    }
+
+    @Test
     void bothWriterModesWrap() {
         assertEquals("{\"user\":{\"name\":\"Bob\"}}", serialize(new User("Bob"), false));
         assertEquals("{\"user\":{\"name\":\"Bob\"}}", serialize(new User("Bob"), true));

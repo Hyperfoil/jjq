@@ -137,7 +137,7 @@ public class JqValueFormatMapper implements FormatMapper {
      * dispatch removes the whole round trip.
      */
     private String serializeMapped(Object value) {
-        if (mapper.isWrapRootValue()) {
+        if (mapper.isWrapRootValue() || mapper.isPrettyPrint()) {
             // Root envelopes are document-level (review nit): collection and
             // map columns must match the directly-mappable path's toJson.
             return mapper.toJson(value);

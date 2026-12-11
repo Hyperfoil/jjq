@@ -134,7 +134,7 @@ public class JqMappedMessageBodyWriter implements MessageBodyWriter<Object> {
      * @param out    the target buffer
      */
     public static void serializeBody(JqMapper mapper, Object value, Class<?> type, BytOutput out) {
-        if (mapper.isWrapRootValue()) {
+        if (mapper.isWrapRootValue() || mapper.isPrettyPrint()) {
             // Root envelope is a document concern: the per-shape append
             // entry points below stay structural (review finding 7).
             out.writeBytes(mapper.toJsonBytes(value));
