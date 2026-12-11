@@ -97,6 +97,8 @@ public final class JqMapper {
     private final boolean unwrapRootValue;
     /** INDENT_OUTPUT: document writers emit Jackson-style pretty JSON. */
     private final boolean prettyPrint;
+    /** Strict-read parse options (null means {@link ParseOptions#defaults()}). */
+    private final ParseOptions parseOptions;
     // Type-keyed global converters (issue #288): consulted before every
     // built-in kind and structural strategy on both binding directions.
     // Immutable after build; the has-converters flag below keeps the hot
@@ -136,22 +138,23 @@ public final class JqMapper {
             new ConcurrentHashMap<>();
 
     private JqMapper(List<AnnotationBridge> bridges) {
-        this(bridges, false, false, false, false, java.util.Map.of(), java.util.Map.of());
+        this(bridges, false, false, false, false, null, java.util.Map.of(), java.util.Map.of());
     }
 
     private JqMapper(List<AnnotationBridge> bridges, boolean failOnUnknownProperties) {
-        this(bridges, failOnUnknownProperties, false, false, false,
+        this(bridges, failOnUnknownProperties, false, false, false, null,
                 java.util.Map.of(), java.util.Map.of());
     }
 
     private JqMapper(List<AnnotationBridge> bridges, boolean failOnUnknownProperties,
             java.util.Map<Class<?>, ValueConverter<?>> registeredConverters) {
-        this(bridges, failOnUnknownProperties, false, false, false,
+        this(bridges, failOnUnknownProperties, false, false, false, null,
                 registeredConverters, java.util.Map.of());
     }
 
     private JqMapper(List<AnnotationBridge> bridges, boolean failOnUnknownProperties,
             boolean wrapRootValue, boolean unwrapRootValue, boolean prettyPrint,
+            ParseOptions parseOptions,
             java.util.Map<Class<?>, ValueConverter<?>> registeredConverters,
             java.util.Map<Class<?>, Class<?>> mixins) {
         this.bridges = bridges;
@@ -159,6 +162,7 @@ public final class JqMapper {
         this.wrapRootValue = wrapRootValue;
         this.unwrapRootValue = unwrapRootValue;
         this.prettyPrint = prettyPrint;
+        this.parseOptions = parseOptions;
         this.registeredConverters = registeredConverters;
         this.hasRegisteredConverters = !registeredConverters.isEmpty();
         this.mixins = mixins;
@@ -208,6 +212,15 @@ public final class JqMapper {
      */
     public boolean isPrettyPrint() {
         return prettyPrint;
+    }
+
+    /**
+     * Strict-read parse options (never null; defaults when unconfigured).
+     *
+     * @return the effective strict parse options
+     */
+    public ParseOptions strictParseOptions() {
+        return parseOptions != null ? parseOptions : ParseOptions.defaults();
     }
 
     /** Whether any {@code Builder.registerConverter} entries are active (hot-path guard). */
@@ -356,6 +369,7 @@ public final class JqMapper {
         private boolean wrapRootValue;
         private boolean unwrapRootValue;
         private boolean prettyPrint;
+        private ParseOptions parseOptions;
 
         private Builder() {}
 
@@ -626,6 +640,20 @@ public final class JqMapper {
         }
 
         /**
+         * Parse options for every strict-read entry point (issue #294):
+         * depth/BOM/NUL/duplicate/lone-surrogate policies. {@code null}
+         * keeps {@link ParseOptions#defaults()}. Jackson's duplicate-key
+         * leniency is {@code defaults().withDuplicatePolicy(KEEP_LAST)}.
+         *
+         * @param options the strict-read options, or null for defaults
+         * @return this builder for chaining
+         */
+        public Builder parseOptions(ParseOptions options) {
+            this.parseOptions = options;
+            return this;
+        }
+
+        /**
          * Build the mapper with all registered mappings and bridges.
          * Types not pre-registered will still fall back to {@code Class.forName()}
          * discovery and reflection-based mapping.
@@ -634,7 +662,7 @@ public final class JqMapper {
          */
         public JqMapper build() {
             JqMapper mapper = new JqMapper(List.copyOf(bridges), failOnUnknownProperties,
-                    wrapRootValue, unwrapRootValue, prettyPrint,
+                    wrapRootValue, unwrapRootValue, prettyPrint, parseOptions,
                     java.util.Map.copyOf(registeredConverters), java.util.Map.copyOf(mixins));
             for (var m : mappings) {
                 mapper.cache.put(m.type(),
@@ -870,7 +898,7 @@ public final class JqMapper {
     public <T> T fromJsonStrict(byte[] json, Type type) {
         if (unwrapRootValue) {
             if (json.length == 0) return null;
-            return fromUnwrapped(JqValues.parseStrict(json), type);
+            return fromUnwrapped(JqValues.parseStrict(json, strictParseOptions()), type);
         }
         if (type instanceof Class<?> raw && raw.isArray()) {
             Class<?> element = raw.getComponentType();
@@ -936,7 +964,7 @@ public final class JqMapper {
             }
         }
         if (json.length == 0) return null;
-        JqValue value = JqValues.parseStrict(json);
+        JqValue value = JqValues.parseStrict(json, strictParseOptions());
         if (value instanceof JqNull) return null;
         return fromJqValue(value, type);
     }
@@ -952,7 +980,7 @@ public final class JqMapper {
     private <E> List<E> completePartialList(byte[] json, Class<E> elementType,
                                             DirectReadFallbackException fallback,
                                             boolean strict) {
-        JqValue value = strict ? JqValues.parseStrict(json) : JqValues.parse(json);
+        JqValue value = strict ? JqValues.parseStrict(json, strictParseOptions()) : JqValues.parse(json);
         if (value instanceof JqNull) return null;
         if (!(value instanceof io.hyperfoil.tools.jjq.value.JqArray arr)) {
             throw TypeConverter.mismatch(JqValue.Type.ARRAY,
@@ -1018,7 +1046,7 @@ public final class JqMapper {
      */
     public <T> T fromJsonStrict(byte[] json, Class<T> type) {
         if (json.length == 0) return null;
-        if (unwrapRootValue) return fromUnwrapped(JqValues.parseStrict(json), type);
+        if (unwrapRootValue) return fromUnwrapped(JqValues.parseStrict(json, strictParseOptions()), type);
         // Explicit registration consults first and needs no mapping
         // resolution on a hit: registered readers may cover targets
         // getMapping cannot serve (classes without a no-arg constructor,
@@ -1026,7 +1054,7 @@ public final class JqMapper {
         // Wire scalars (issue #289): TypeConverter owns the wire form; parse
         // + convert directly, no mapping or reader resolution.
         if (TypeConverter.WIRE_SCALAR_KINDS.contains(TypeConverter.resolveKind(type, type))) {
-            return fromJqValue(JqValues.parseStrict(json), type);
+            return fromJqValue(JqValues.parseStrict(json, strictParseOptions()), type);
         }
         DirectReader<T> reader = directReaderFor(type);
         Mapping<T> mapping = null;
@@ -1047,7 +1075,7 @@ public final class JqMapper {
                 return reader.read(json, this);
             } catch (DirectReadFallbackException e) {
                 if (e.partialElementFailure() != null) {
-                    JqValues.parseStrict(json);
+                    JqValues.parseStrict(json, strictParseOptions());
                     throw e.partialElementFailure();
                 }
                 // Fall through to the generic route: it reproduces today's
@@ -1083,7 +1111,7 @@ public final class JqMapper {
                 return cm.readDirect(json, this);
             } catch (DirectReadFallbackException e) {
                 if (e.partialElementFailure() != null) {
-                    JqValues.parseStrict(json);
+                    JqValues.parseStrict(json, strictParseOptions());
                     throw e.partialElementFailure();
                 }
                 // Fall through to the generic route below.
@@ -1101,7 +1129,7 @@ public final class JqMapper {
             if (mapped != null) return mapped;
             return fromJqValue(doc.toJqValue(), type);
         }
-        JqValue value = JqValues.parseStrict(json);
+        JqValue value = JqValues.parseStrict(json, strictParseOptions());
         if (value instanceof JqNull) return null;
         return fromJqValue(value, type);
     }
@@ -1137,7 +1165,7 @@ public final class JqMapper {
         if (length == 0) return null;
         if (unwrapRootValue) {
             return fromUnwrapped(JqValues.parseStrict(json, offset, length,
-                    ParseOptions.defaults()), type);
+                    strictParseOptions()), type);
         }
         // Wire scalars (issue #289): same bypass as the whole-array route,
         // but only AFTER the bounds and empty-slice contracts above.
@@ -1164,7 +1192,7 @@ public final class JqMapper {
                 return reader.read(json, offset, length, this);
             } catch (DirectReadFallbackException e) {
                 if (e.partialElementFailure() != null) {
-                    JqValues.parseStrict(json, offset, length, ParseOptions.defaults());
+                    JqValues.parseStrict(json, offset, length, strictParseOptions());
                     throw e.partialElementFailure();
                 }
                 // Fall through to the post-reader routes below — no reader
@@ -1197,7 +1225,7 @@ public final class JqMapper {
         if (length == 0) return null;
         if (unwrapRootValue) {
             return fromUnwrapped(JqValues.parseStrict(json, offset, length,
-                    ParseOptions.defaults()), type);
+                    strictParseOptions()), type);
         }
         if (type instanceof Class<?> raw && raw.isArray()) {
             Class<?> element = raw.getComponentType();
@@ -2440,6 +2468,198 @@ public final class JqMapper {
             if (usesBufferedJsonWriter(mapping)) mapping.appendJson(value, out, this);
             else LegacyJsonOutput.append(mapping, value, out, this);
         }
+    }
+
+    /**
+     * Strictly deserialize a JSON string (issue #294): routes through the
+     * byte path so strict parse options, direct readers and root
+     * unwrapping all apply.
+     *
+     * @param json the JSON text
+     * @param type the target class
+     * @param <T>  the target type
+     * @return the bound value
+     */
+    public <T> T fromJsonStrict(String json, Class<T> type) {
+        return fromJsonStrict(json.getBytes(java.nio.charset.StandardCharsets.UTF_8), type);
+    }
+
+    /**
+     * Strictly deserialize a JSON string with a generic target.
+     *
+     * @param json the JSON text
+     * @param type the target type
+     * @param <T>  the target type
+     * @return the bound value
+     */
+    public <T> T fromJsonStrict(String json, Type type) {
+        return fromJsonStrict(json.getBytes(java.nio.charset.StandardCharsets.UTF_8), type);
+    }
+
+    /**
+     * Lenient InputStream read (issue #294). The stream is fully consumed
+     * but never closed.
+     *
+     * @param in   the JSON source
+     * @param type the target class
+     * @param <T>  the target type
+     * @return the bound value
+     */
+    public <T> T fromJson(java.io.InputStream in, Class<T> type) {
+        return fromJson(readAll(in), type);
+    }
+
+    /**
+     * Lenient InputStream read with a generic target.
+     *
+     * @param in   the JSON source
+     * @param type the target type
+     * @param <T>  the target type
+     * @return the bound value
+     */
+    public <T> T fromJson(java.io.InputStream in, Type type) {
+        return fromJson(readAll(in), type);
+    }
+
+    /**
+     * Strict InputStream read (issue #294). The stream is fully consumed
+     * but never closed.
+     *
+     * @param in   the JSON source
+     * @param type the target class
+     * @param <T>  the target type
+     * @return the bound value
+     */
+    public <T> T fromJsonStrict(java.io.InputStream in, Class<T> type) {
+        return fromJsonStrict(readAll(in), type);
+    }
+
+    /**
+     * Strict InputStream read with a generic target.
+     *
+     * @param in   the JSON source
+     * @param type the target type
+     * @param <T>  the target type
+     * @return the bound value
+     */
+    public <T> T fromJsonStrict(java.io.InputStream in, Type type) {
+        return fromJsonStrict(readAll(in), type);
+    }
+
+    /**
+     * Lenient Reader read (issue #294). The reader is fully consumed but
+     * never closed.
+     *
+     * @param reader the JSON source
+     * @param type   the target class
+     * @param <T>    the target type
+     * @return the bound value
+     */
+    public <T> T fromJson(java.io.Reader reader, Class<T> type) {
+        return fromJson(readAll(reader), type);
+    }
+
+    /**
+     * Lenient Reader read with a generic target.
+     *
+     * @param reader the JSON source
+     * @param type   the target type
+     * @param <T>    the target type
+     * @return the bound value
+     */
+    public <T> T fromJson(java.io.Reader reader, Type type) {
+        return fromJson(readAll(reader), type);
+    }
+
+    /**
+     * Strict Reader read (issue #294). The reader is fully consumed but
+     * never closed.
+     *
+     * @param reader the JSON source
+     * @param type   the target class
+     * @param <T>    the target type
+     * @return the bound value
+     */
+    public <T> T fromJsonStrict(java.io.Reader reader, Class<T> type) {
+        return fromJsonStrict(readAll(reader), type);
+    }
+
+    /**
+     * Strict Reader read with a generic target.
+     *
+     * @param reader the JSON source
+     * @param type   the target type
+     * @param <T>    the target type
+     * @return the bound value
+     */
+    public <T> T fromJsonStrict(java.io.Reader reader, Type type) {
+        return fromJsonStrict(readAll(reader), type);
+    }
+
+    private static byte[] readAll(java.io.InputStream in) {
+        try {
+            return in.readAllBytes();
+        } catch (java.io.IOException e) {
+            throw new JqMapperException("Cannot read JSON input stream", e);
+        }
+    }
+
+    private static String readAll(java.io.Reader reader) {
+        try {
+            var out = new StringBuilder(256);
+            char[] buf = new char[4096];
+            int n;
+            while ((n = reader.read(buf)) >= 0) out.append(buf, 0, n);
+            return out.toString();
+        } catch (java.io.IOException e) {
+            throw new JqMapperException("Cannot read JSON reader", e);
+        }
+    }
+
+    /**
+     * Serialize a value to a JSON OutputStream (issue #294): UTF-8
+     * document bytes honoring wrapRootValue/prettyPrint. The stream is
+     * flushed but never closed.
+     *
+     * @param value the value to serialize
+     * @param out   the destination stream
+     * @throws java.io.IOException if writing fails
+     */
+    public void writeJson(Object value, java.io.OutputStream out) throws java.io.IOException {
+        java.util.Objects.requireNonNull(out, "out");
+        out.write(toJsonBytes(value));
+        out.flush();
+    }
+
+    /**
+     * Convert a value between Java types through the mapper (issue #294):
+     * {@code convertValue(bean, Record.class)} binds the bean's JSON form
+     * to the target. Honors custom converters and bridge metadata on both
+     * sides; the tree is structural (no root envelope).
+     *
+     * @param fromValue the source value (may be null)
+     * @param type      the target class
+     * @param <T>       the target type
+     * @return the converted value, or null
+     */
+    @SuppressWarnings("unchecked")
+    public <T> T convertValue(Object fromValue, Class<T> type) {
+        if (fromValue == null) return null;
+        return fromJqValueInner(toJqValueInner(fromValue), (Type) type);
+    }
+
+    /**
+     * Convert a value between Java types with a generic target.
+     *
+     * @param fromValue the source value (may be null)
+     * @param type      the target type
+     * @param <T>       the target type
+     * @return the converted value, or null
+     */
+    @SuppressWarnings("unchecked")
+    public <T> T convertValue(Object fromValue, Type type) {
+        if (fromValue == null) return null;
+        return (T) fromJqValueInner(toJqValueInner(fromValue), type);
     }
 
     /**
