@@ -267,7 +267,6 @@ final class ClassMapping<T> implements Mapping<T> {
         this.unwrappedSelfNames = selfNames;
         if (unwrappedFields.length == 0) {
             this.unwrappedReserved = null;
-            this.enclosingSerKeys = null;
         } else {
             for (FieldMapping field : unwrappedFields) {
                 known.remove(field.jsonName());
@@ -276,6 +275,12 @@ final class ClassMapping<T> implements Mapping<T> {
                 }
             }
             this.unwrappedReserved = new HashSet<>(known);
+        }
+        // Serialization collision safety is independent of the deser gather
+        // set: a READ_ONLY unwrapped field flattens but never gathers, so
+        // enclosingSerKeys must exist whenever any unwrapped SER field does
+        // (review finding 1).
+        if (hasUnwrappedSer(fields)) {
             Set<String> enclosing = new HashSet<>();
             for (FieldMapping field : fields) {
                 if (!field.isIgnored() && !field.skipSerialize() && field.unwrapped() == null) {
@@ -283,6 +288,8 @@ final class ClassMapping<T> implements Mapping<T> {
                 }
             }
             this.enclosingSerKeys = enclosing;
+        } else {
+            this.enclosingSerKeys = null;
         }
         // Direct-read plan (#230): POJOs construct through the no-arg
         // constructor (creators and builders bind in phases the plan cannot
@@ -1847,15 +1854,31 @@ final class ClassMapping<T> implements Mapping<T> {
             this.nested = nested;
         }
 
+        static UnwrappedTarget open(io.hyperfoil.tools.jjq.mapper.spi.UnwrappedSpec spec) {
+            return new UnwrappedTarget(spec, null, NONE);
+        }
+
         boolean open() { return known == null; }
 
-        /** True when the (already stripped) key belongs to this target. */
-        boolean accepts(String key) {
-            if (known == null) return true;
-            if (known.contains(key)) return true;
+        /**
+         * True when a CLOSED target (this one or a nested one) declares the
+         * key. Open targets answer false here, so a nested Map never steals
+         * a key a later closed sibling owns (review finding 2a).
+         */
+        boolean acceptsClosed(String key) {
+            if (known != null && known.contains(key)) return true;
             for (UnwrappedTarget target : nested) {
                 if (!matches(key, target.spec)) continue;
-                if (target.accepts(strip(key, target.spec))) return true;
+                if (target.acceptsClosed(strip(key, target.spec))) return true;
+            }
+            return false;
+        }
+
+        /** True when this target or one of its nested targets is open for the key. */
+        boolean acceptsOpen(String key) {
+            for (UnwrappedTarget target : nested) {
+                if (!matches(key, target.spec)) continue;
+                if (target.open() || target.acceptsOpen(strip(key, target.spec))) return true;
             }
             return false;
         }
@@ -1892,28 +1915,39 @@ final class ClassMapping<T> implements Mapping<T> {
     private static UnwrappedTarget unwrappedTargetFor(FieldMapping field, JqMapper mapper,
             Set<Class<?>> visiting) {
         var spec = field.unwrapped();
+        if (field.isGeneric() || field.hasCustomConverter()) {
+            // Bounded type variables resolve per active binding, and field
+            // converters own the whole wire shape: keys are not
+            // introspectable (review finding 2c).
+            return UnwrappedTarget.open(spec);
+        }
         Class<?> raw = TypeConverter.rawClass(field.genericType());
         if (raw == Object.class || Map.class.isAssignableFrom(raw)
                 || io.hyperfoil.tools.jjq.value.JqValue.class.isAssignableFrom(raw)) {
-            return new UnwrappedTarget(spec, null, UnwrappedTarget.NONE);
+            return UnwrappedTarget.open(spec);
         }
         if (!visiting.add(raw)) {
             // Unwrapped cycle: open so keys are never silently dropped.
-            return new UnwrappedTarget(spec, null, UnwrappedTarget.NONE);
+            return UnwrappedTarget.open(spec);
         }
         try {
             Mapping<?> mapping;
             try {
                 mapping = mapper.getMapping(raw);
             } catch (JqMapperException e) {
-                return new UnwrappedTarget(spec, Set.of(), UnwrappedTarget.NONE);
+                // No structural mapping (or invalid configuration): the
+                // converter/creator owns the shape — open.
+                return UnwrappedTarget.open(spec);
+            }
+            if (mapper.registeredConverter(raw) != null) {
+                return UnwrappedTarget.open(spec);
             }
             if (mapping instanceof ClassMapping<?> cm) {
-                if (cm.hasAnySetter()) return new UnwrappedTarget(spec, null, UnwrappedTarget.NONE);
+                if (cm.hasAnySetter()) return UnwrappedTarget.open(spec);
                 for (FieldMapping f : cm.fields) {
                     if (!f.isIgnored() && f.usesProgram()) {
                         // @JqField programs read arbitrary keys: open.
-                        return new UnwrappedTarget(spec, null, UnwrappedTarget.NONE);
+                        return UnwrappedTarget.open(spec);
                     }
                 }
                 UnwrappedTarget[] nested = UnwrappedTarget.NONE;
@@ -1929,7 +1963,14 @@ final class ClassMapping<T> implements Mapping<T> {
                 Set<String> known = gen.knownWireNames();
                 return new UnwrappedTarget(spec, known, UnwrappedTarget.NONE);
             }
-            // Converters, polymorphism, collections: keys are not introspectable.
+            if (mapping instanceof PolyMapping<?> || mapping instanceof KeyPolyMapping<?>
+                    || mapping instanceof ConverterMapping<?>) {
+                // Polymorphic/converter wire forms accept arbitrary member
+                // sets (review finding 2b).
+                return UnwrappedTarget.open(spec);
+            }
+            // Arrays/primitives can never flatten; claim nothing so sibling
+            // unwrapped properties keep their keys.
             return new UnwrappedTarget(spec, Set.of(), UnwrappedTarget.NONE);
         } finally {
             visiting.remove(raw);
@@ -1956,20 +1997,23 @@ final class ClassMapping<T> implements Mapping<T> {
             String key = source.keyAt(i);
             if (unwrappedReserved.contains(key)) continue;
             int match = -1;
-            // Closed targets first: a key one nested type declares must not
-            // be stolen by an open earlier sibling.
+            // Closed targets first: a key a declared nested property owns is
+            // never stolen by an open sibling, even a deeply nested one
+            // (review finding 2a).
             for (int t = 0; t < targets.length; t++) {
                 UnwrappedTarget target = targets[t];
-                if (!UnwrappedTarget.matches(key, target.spec)) continue;
-                if (!target.open()
-                        && target.accepts(UnwrappedTarget.strip(key, target.spec))) {
+                if (UnwrappedTarget.matches(key, target.spec)
+                        && target.acceptsClosed(UnwrappedTarget.strip(key, target.spec))) {
                     match = t;
                     break;
                 }
             }
             if (match < 0) {
                 for (int t = 0; t < targets.length; t++) {
-                    if (targets[t].open() && UnwrappedTarget.matches(key, targets[t].spec)) {
+                    UnwrappedTarget target = targets[t];
+                    if (UnwrappedTarget.matches(key, target.spec)
+                            && (target.open()
+                                    || target.acceptsOpen(UnwrappedTarget.strip(key, target.spec)))) {
                         match = t;
                         break;
                     }

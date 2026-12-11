@@ -245,6 +245,35 @@ class UnwrappedTest {
             String name,
             @JqAccess(JqAccess.Access.READ_ONLY) @JqUnwrapped Address address) {}
 
+    public record WithMapInner(String tag, @JqUnwrapped Map<String, Object> extras) {}
+
+    public record Outer(String id, @JqUnwrapped WithMapInner meta,
+            @JqUnwrapped Audit audit) {}
+
+    public record ReadOnlyFirst(
+            @JqAccess(JqAccess.Access.READ_ONLY) @JqUnwrapped Address address, String city) {}
+
+    public record ReadOnlyLast(
+            String city, @JqAccess(JqAccess.Access.READ_ONLY) @JqUnwrapped Address address) {}
+
+    public record Wrapped(String city) {}
+
+    public static class WrappedConverter implements ValueConverter<Wrapped> {
+        @Override
+        public io.hyperfoil.tools.jjq.value.JqValue toJqValue(Wrapped value) {
+            return io.hyperfoil.tools.jjq.value.JqObject.builder(1)
+                    .put("city", value.city()).build();
+        }
+
+        @Override
+        public Wrapped fromJqValue(io.hyperfoil.tools.jjq.value.JqValue value) {
+            return new Wrapped(value.getField("city").asString(null));
+        }
+    }
+
+    public record ConvertedUnwrapped(String id, @JqUnwrapped Wrapped wrapped,
+            @JqUnwrapped Audit audit) {}
+
     public static class FieldOnlyCreator {
         public final String name;
         @JqUnwrapped
@@ -283,6 +312,46 @@ class UnwrappedTest {
         assertEquals("14", value.address().geo().lon());
         assertEquals("a", value.audit().createdBy());
         assertEquals("b", value.audit().updatedBy());
+    }
+
+    @Test
+    void nestedOpenTargetDoesNotStealClosedSiblingKeys() {
+        // meta has a closed name ("tag") plus an open nested Map; audit is
+        // closed. "createdBy" belongs to audit, "other" is the Map leftover.
+        Outer value = mapper.fromJson(
+                "{\"id\":\"o\",\"tag\":\"t\",\"createdBy\":\"a\",\"updatedBy\":\"b\","
+                        + "\"other\":1}",
+                Outer.class);
+        assertEquals("t", value.meta().tag());
+        assertEquals("a", value.audit().createdBy());
+        assertEquals("b", value.audit().updatedBy());
+        assertEquals(1L, ((Number) value.meta().extras().get("other")).longValue());
+        assertTrue(!value.meta().extras().containsKey("createdBy"),
+                value.meta().extras().toString());
+    }
+
+    @Test
+    void converterBackedUnwrappedTargetIsOpen() {
+        JqMapper withConverter = JqMapper.builder()
+                .registerConverter(Wrapped.class, new WrappedConverter())
+                .build();
+        ConvertedUnwrapped value = withConverter.fromJson(
+                "{\"id\":\"i\",\"city\":\"Prague\",\"createdBy\":\"a\"}",
+                ConvertedUnwrapped.class);
+        assertEquals("Prague", value.wrapped().city());
+        assertEquals("a", value.audit().createdBy());
+        assertEquals("{\"id\":\"i\",\"city\":\"Prague\",\"createdBy\":\"a\","
+                + "\"updatedBy\":null}", withConverter.toJson(value));
+    }
+
+    @Test
+    void readOnlyUnwrappedOnlyFieldStillGuardsCollisions() {
+        // The unwrapped property flattens but never gathers: serialization
+        // must still drop the colliding flattened key (review finding 1).
+        ReadOnlyFirst first = new ReadOnlyFirst(new Address("Prague", "11000"), "X");
+        assertEquals("{\"zip\":\"11000\",\"city\":\"X\"}", mapper.toJson(first));
+        ReadOnlyLast last = new ReadOnlyLast("X", new Address("Prague", "11000"));
+        assertEquals("{\"city\":\"X\",\"zip\":\"11000\"}", mapper.toJson(last));
     }
 
     @Test

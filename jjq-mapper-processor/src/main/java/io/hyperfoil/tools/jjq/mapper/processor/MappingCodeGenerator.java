@@ -186,7 +186,13 @@ final class MappingCodeGenerator {
         if (anyInfo.hasSetter()) {
             generateAnyKnownSet(sb, mergeUnique(knownJsonNamesRecord(deser), ignoredProperties));
         } else if (!hasDelegating) {
-            generateStrictKnownSet(sb, mergeUnique(knownJsonNamesRecord(deser), ignoredProperties));
+            // @JqField programs read arbitrary keys; leave knownWireNames()
+            // unset (open) so enclosing unwrapped claiming matches the
+            // reflection path (review nit).
+            boolean exposeKnown = deser.stream()
+                    .noneMatch(c -> !c.ignored() && c.hasJqField());
+            generateStrictKnownSet(sb, mergeUnique(knownJsonNamesRecord(deser), ignoredProperties),
+                    exposeKnown);
         }
         sb.append("\n");
 
@@ -1955,7 +1961,13 @@ final class MappingCodeGenerator {
      * only for mappings without an any-setter (setters forward unknowns
      * instead of failing).
      */
-    private static void generateStrictKnownSet(StringBuilder sb, java.util.List<String> knownNames) {
+    /** True when no non-ignored field uses a @JqField program (keys provable). */
+    private static boolean exposeKnownPojo(java.util.List<JqMapperProcessor.PropertyInfo> properties) {
+        return properties.stream().noneMatch(p -> !p.ignored() && p.hasJqField());
+    }
+
+    private static void generateStrictKnownSet(StringBuilder sb, java.util.List<String> knownNames,
+            boolean exposeKnown) {
         sb.append("    private static final java.util.Set<String> _STRICT_KNOWN = java.util.Set.of(");
         for (int i = 0; i < knownNames.size(); i++) {
             if (i > 0) sb.append(", ");
@@ -1964,11 +1976,13 @@ final class MappingCodeGenerator {
         sb.append(");\n");
         // Enclosing @JqUnwrapped key claiming (issue #291 review): the
         // mapping declares which wire names it binds. Any-setter mappings
-        // keep the base null (open) — every key is accepted.
-        sb.append("\n    @Override\n")
-          .append("    public java.util.Set<String> knownWireNames() {\n")
-          .append("        return _STRICT_KNOWN;\n")
-          .append("    }\n");
+        // and mappings with @JqField programs keep the base null (open).
+        if (exposeKnown) {
+            sb.append("\n    @Override\n")
+              .append("    public java.util.Set<String> knownWireNames() {\n")
+              .append("        return _STRICT_KNOWN;\n")
+              .append("    }\n");
+        }
     }
 
     /**
@@ -2514,9 +2528,11 @@ final class MappingCodeGenerator {
             // Creator wires bind too (a creator-only name must not fail).
             var strictNames = new java.util.ArrayList<>(knownJsonNamesPojo(properties));
             for (var p : creator.params()) strictNames.add(p.jsonName());
-            generateStrictKnownSet(sb, mergeUnique(strictNames, ignoredProperties));
+            generateStrictKnownSet(sb, mergeUnique(strictNames, ignoredProperties),
+                    exposeKnownPojo(properties));
         } else if (creator == null) {
-            generateStrictKnownSet(sb, mergeUnique(knownJsonNamesPojo(properties), ignoredProperties));
+            generateStrictKnownSet(sb, mergeUnique(knownJsonNamesPojo(properties), ignoredProperties),
+                    exposeKnownPojo(properties));
         }
         // (Delegating creators mismatch objects before any scan — no set.)
         sb.append("\n");

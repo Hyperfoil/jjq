@@ -32,6 +32,19 @@ class RootEnvelopeSerializationTest {
     }
 
     @Test
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    void clientReaderUnwraps() throws Exception {
+        JqMapper mapper = JqMapper.builder().unwrapRootValue(true).build();
+        JjqClientMessageBodyReader reader = new JjqClientMessageBodyReader(mapper);
+        Object bound = reader.readFrom((Class) User.class, User.class,
+                new java.lang.annotation.Annotation[0],
+                jakarta.ws.rs.core.MediaType.APPLICATION_JSON_TYPE, null,
+                new java.io.ByteArrayInputStream(
+                        "{\"user\":{\"name\":\"Bob\"}}".getBytes(StandardCharsets.UTF_8)));
+        assertEquals("Bob", ((User) bound).name());
+    }
+
+    @Test
     void bothWriterModesWrap() {
         assertEquals("{\"user\":{\"name\":\"Bob\"}}", serialize(new User("Bob"), false));
         assertEquals("{\"user\":{\"name\":\"Bob\"}}", serialize(new User("Bob"), true));

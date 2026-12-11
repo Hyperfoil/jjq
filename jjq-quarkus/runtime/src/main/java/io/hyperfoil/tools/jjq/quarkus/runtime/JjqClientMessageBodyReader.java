@@ -119,7 +119,9 @@ public class JjqClientMessageBodyReader implements MessageBodyReader<Object> {
             if (value instanceof JqNull) {
                 return null;
             }
-            return mapper.fromJqValue(value, effectiveType);
+            // Document-level bind honors UNWRAP_ROOT_VALUE (review
+            // finding 3), matching the server/portable readers.
+            return mapper.fromJqValueDocument(value, effectiveType);
         } catch (IllegalArgumentException e) {
             throw new ProcessingException("Invalid JSON response body", e);
         } catch (JqMapperException e) {
