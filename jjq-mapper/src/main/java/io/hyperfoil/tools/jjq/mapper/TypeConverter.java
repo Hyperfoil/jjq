@@ -399,11 +399,17 @@ public final class TypeConverter {
             }
             case LIST -> {
                 if (value == null || value instanceof JqNull) yield null;
+                Type elementType = extractTypeArgument(genericType, 0);
+                Class<?> elementClass = rawClass(elementType);
+                if (!(value instanceof JqArray) && mapper.isAcceptSingleValueAsArray()) {
+                    java.util.Collection<Object> single = newListFor(targetType, 1);
+                    single.add(convert(value, resolveKind(elementClass, elementType),
+                            elementClass, elementType, mapper));
+                    yield single;
+                }
                 if (!(value instanceof JqArray arr)) {
                     throw mismatch(JqValue.Type.ARRAY, "array for " + listTarget(targetType, genericType), value);
                 }
-                Type elementType = extractTypeArgument(genericType, 0);
-                Class<?> elementClass = rawClass(elementType);
                 Kind innerKind = resolveKind(elementClass, elementType);
                 java.util.Collection<Object> out = newListFor(targetType, arr.size());
                 for (int i = 0; i < arr.size(); i++) {
@@ -419,6 +425,12 @@ public final class TypeConverter {
                 Type elementType = extractTypeArgument(genericType, 0);
                 Class<?> elementClass = rawClass(elementType);
                 if (value == null || value instanceof JqNull) yield null;
+                if (!(value instanceof JqArray) && mapper.isAcceptSingleValueAsArray()) {
+                    java.util.Set<Object> single = newSetFor(targetType, elementClass, 1);
+                    single.add(convert(value, resolveKind(elementClass, elementType),
+                            elementClass, elementType, mapper));
+                    yield single;
+                }
                 if (!(value instanceof JqArray arr)) {
                     throw mismatch(JqValue.Type.ARRAY, "array for " + setTarget(targetType, genericType), value);
                 }
@@ -469,10 +481,17 @@ public final class TypeConverter {
                 // Null arrays stay null (Jackson default); missing keys bind
                 // null through the record/POJO leniency around this call.
                 if (value == null || value instanceof JqNull) yield null;
+                Class<?> component = targetType.getComponentType();
+                if (!(value instanceof JqArray) && mapper.isAcceptSingleValueAsArray()) {
+                    Object single = java.lang.reflect.Array.newInstance(component, 1);
+                    java.lang.reflect.Array.set(single, 0,
+                            convert(value, resolveKind(component, component),
+                                    component, component, mapper));
+                    yield single;
+                }
                 if (!(value instanceof JqArray arr)) {
                     throw mismatch(JqValue.Type.ARRAY, "array for " + targetType.getSimpleName(), value);
                 }
-                Class<?> component = targetType.getComponentType();
                 // Generic array components keep their type arguments (issue
                 // #283): Page<Order>[] elements bind T=Order instead of
                 // erasing through the raw component class.
@@ -553,12 +572,30 @@ public final class TypeConverter {
                     try {
                         yield Enum.valueOf((Class<? extends Enum>) targetType, s.stringValue());
                     } catch (IllegalArgumentException e) {
+                        if (mapper.isAcceptCaseInsensitiveEnums()) {
+                            for (Object constant : targetType.getEnumConstants()) {
+                                if (((Enum<?>) constant).name()
+                                        .equalsIgnoreCase(s.stringValue())) {
+                                    yield (Enum<?>) constant;
+                                }
+                            }
+                            if (handlers.isPresent()) {
+                                for (var entry : handlers.get().wireNames().entrySet()) {
+                                    if (entry.getValue().equalsIgnoreCase(s.stringValue())) {
+                                        yield Enum.valueOf(
+                                                (Class<? extends Enum>) targetType,
+                                                entry.getKey());
+                                    }
+                                }
+                            }
+                        }
                         if (defaultConstant != null) {
                             // @JsonEnumDefaultValue fallback for unknown
                             // string values (issue #292).
                             yield Enum.valueOf((Class<? extends Enum>) targetType,
                                     defaultConstant);
                         }
+                        if (mapper.isReadUnknownEnumValuesAsNull()) yield null;
                         throw unknownEnum(targetType, s.stringValue());
                     }
                 }

@@ -110,6 +110,8 @@ final class ClassMapping<T> implements Mapping<T> {
     private final Set<String> unwrappedSelfNames;
     /** Lazily resolved key-claim structure for the unwrapped properties. */
     private volatile UnwrappedTarget[] unwrappedTargets;
+    /** Lazily built lowercase wire-name to canonical-name map (#294). */
+    private volatile Map<String, String> caseInsensitiveNames;
     // The bound id field for pre-registration (null when the id property
     // is not a bound field — tree-based fallback then applies).
     private final FieldMapping idField;
@@ -1284,12 +1286,48 @@ final class ClassMapping<T> implements Mapping<T> {
      * identity skip straight to the plain path (one predictable branch).
      */
     public T fromJqValue(JqValue value, JqMapper mapper) {
+        if (mapper.isAcceptCaseInsensitiveProperties() && value instanceof JqObject obj) {
+            value = renameCaseInsensitive(obj);
+        }
         if (idInfo == null) return fromJqValuePlain(value, mapper);
         Object known = IdBindings.lookupDeser(value, idInfo, type.getSimpleName());
         if (known != null) return (T) known;
         T bound = fromJqValuePlain(value, mapper);
         IdBindings.registerDeser(value, idInfo, bound);
         return bound;
+    }
+
+    /** Lowercase wire-name/alias map for case-insensitive property matching. */
+    private Map<String, String> caseInsensitiveNames() {
+        Map<String, String> names = caseInsensitiveNames;
+        if (names != null) return names;
+        Map<String, String> built = new HashMap<>();
+        for (FieldMapping field : fields) {
+            if (field.usesProgram()) continue;
+            built.putIfAbsent(
+                    field.jsonName().toLowerCase(java.util.Locale.ROOT), field.jsonName());
+            if (field.aliases() != null) {
+                for (String alias : field.aliases()) {
+                    built.putIfAbsent(
+                            alias.toLowerCase(java.util.Locale.ROOT), field.jsonName());
+                }
+            }
+        }
+        caseInsensitiveNames = built;
+        return built;
+    }
+
+    /** Rewrite incoming keys to their canonical wire names (#294). */
+    private JqObject renameCaseInsensitive(JqObject obj) {
+        Map<String, String> names = caseInsensitiveNames();
+        JqObject.Builder builder = JqObject.builder(obj.size());
+        for (int i = 0; i < obj.size(); i++) {
+            String key = obj.keyAt(i);
+            String canonical = names.get(key.toLowerCase(java.util.Locale.ROOT));
+            // put (not putUnchecked): distinct spellings may collapse.
+            builder.put(canonical != null ? canonical : key, obj.valueAt(i));
+        }
+        return builder.build();
     }
 
     private T fromJqValuePlain(JqValue value, JqMapper mapper) {
@@ -1333,7 +1371,8 @@ final class ClassMapping<T> implements Mapping<T> {
 
         // Record path: positional constructor (or property creator).
         // Fast path: single-pass iteration over the object's entries.
-        if (useForEachFastPath && value instanceof JqObject obj && obj.size() == deserFields.length) {
+        if (useForEachFastPath && !mapper.isFailOnNullForPrimitives()
+                && value instanceof JqObject obj && obj.size() == deserFields.length) {
             Object[] args = forEachExtract(obj, mapper, deserFields);
             if (args != null) {
                 TypeConverter.checkRequired(obj, required, type.getSimpleName());
@@ -1360,7 +1399,7 @@ final class ClassMapping<T> implements Mapping<T> {
         for (int i = 0; i < deserFields.length; i++) {
             FieldMapping field = deserFields[i];
             try {
-                JqValue extracted = extractField(field, value, unwrappedValues);
+                JqValue extracted = extractField(field, value, unwrappedValues, mapper);
                 args[field.constructorIndex()] = field.convert(extracted, mapper);
             } catch (JqMapperException e) {
                 throw e.prependPath(field.jsonName());
@@ -2032,11 +2071,22 @@ final class ClassMapping<T> implements Mapping<T> {
 
     /** Extraction for one field: gathered object for unwrapped, normal lookup otherwise. */
     private static JqValue extractField(FieldMapping field, JqValue value,
-            java.util.Map<FieldMapping, JqObject> unwrappedValues) {
+            java.util.Map<FieldMapping, JqObject> unwrappedValues, JqMapper mapper) {
+        JqValue extracted;
         if (field.unwrapped() != null && !field.isIgnored() && !field.skipDeserialize()) {
-            return unwrappedValues == null ? emptyObject() : unwrappedValues.get(field);
+            extracted = unwrappedValues == null ? emptyObject() : unwrappedValues.get(field);
+        } else {
+            extracted = field.extract(value);
         }
-        return field.extract(value);
+        if (mapper.isFailOnNullForPrimitives() && field.type().isPrimitive()
+                && (extracted == null || extracted instanceof JqNull)
+                && (field.usesProgram() || field.isPresent(value))) {
+            // Explicit null only: absent keys still bind the primitive
+            // default (Jackson FAIL_ON_NULL_FOR_PRIMITIVES).
+            throw new JqMapperException("Cannot bind null to primitive field '"
+                    + field.jsonName() + "'");
+        }
+        return extracted;
     }
 
     /** Empty object for unwrapped properties with no matching document keys. */
@@ -2096,7 +2146,7 @@ final class ClassMapping<T> implements Mapping<T> {
             // the setter path); @JqField programs keep write-always semantics.
             if (field.unwrapped() == null
                     && value != null && !field.usesProgram() && !field.isPresent(value)) continue;
-            JqValue extracted = extractField(field, value, unwrappedValues);
+            JqValue extracted = extractField(field, value, unwrappedValues, mapper);
             Object converted;
             try {
                 converted = field.convert(extracted, mapper);
@@ -2179,7 +2229,7 @@ final class ClassMapping<T> implements Mapping<T> {
             for (int i = 0; i < creator.params().length; i++) {
                 FieldMapping param = creator.params()[i];
                 try {
-                    JqValue extracted = extractField(param, value, unwrappedValues);
+                    JqValue extracted = extractField(param, value, unwrappedValues, mapper);
                     args[param.constructorIndex()] = param.convert(extracted, mapper);
                 } catch (JqMapperException e) {
                     throw e.prependPath(param.jsonName());
@@ -2231,7 +2281,7 @@ final class ClassMapping<T> implements Mapping<T> {
             // always bound (the nested object exists even with no keys).
             if (field.unwrapped() == null
                     && value != null && !field.usesProgram() && !field.isPresent(value)) continue;
-            JqValue extracted = extractField(field, value, unwrappedValues);
+            JqValue extracted = extractField(field, value, unwrappedValues, mapper);
             Object converted;
             try {
                 converted = field.convert(extracted, mapper);
@@ -2308,7 +2358,7 @@ final class ClassMapping<T> implements Mapping<T> {
                     extracted = gathered;
                 } else {
                     if (!field.usesProgram() && !field.isPresent(value)) continue;
-                    extracted = field.extract(value);
+                    extracted = extractField(field, value, null, mapper);
                 }
                 Object converted;
                 try {

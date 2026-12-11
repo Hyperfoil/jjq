@@ -101,6 +101,17 @@ public final class JqMapper {
     private final ParseOptions parseOptions;
     /** True when no custom strict options are configured (fast paths allowed). */
     private final boolean hasDefaultParseOptions;
+    /**
+     * True when direct readers, JqDocument and generated fast paths may run:
+     * default strict options and no mapper-wide binding override that those
+     * paths cannot express (issue #294).
+     */
+    private final boolean fastPathsAllowed;
+    private final boolean acceptCaseInsensitiveProperties;
+    private final boolean acceptCaseInsensitiveEnums;
+    private final boolean readUnknownEnumValuesAsNull;
+    private final boolean acceptSingleValueAsArray;
+    private final boolean failOnNullForPrimitives;
     // Type-keyed global converters (issue #288): consulted before every
     // built-in kind and structural strategy on both binding directions.
     // Immutable after build; the has-converters flag below keeps the hot
@@ -140,23 +151,32 @@ public final class JqMapper {
             new ConcurrentHashMap<>();
 
     private JqMapper(List<AnnotationBridge> bridges) {
-        this(bridges, false, false, false, false, null, java.util.Map.of(), java.util.Map.of());
+        this(bridges, false, false, false, false, null,
+                false, false, false, false, false,
+                java.util.Map.of(), java.util.Map.of());
     }
 
     private JqMapper(List<AnnotationBridge> bridges, boolean failOnUnknownProperties) {
         this(bridges, failOnUnknownProperties, false, false, false, null,
+                false, false, false, false, false,
                 java.util.Map.of(), java.util.Map.of());
     }
 
     private JqMapper(List<AnnotationBridge> bridges, boolean failOnUnknownProperties,
             java.util.Map<Class<?>, ValueConverter<?>> registeredConverters) {
         this(bridges, failOnUnknownProperties, false, false, false, null,
+                false, false, false, false, false,
                 registeredConverters, java.util.Map.of());
     }
 
     private JqMapper(List<AnnotationBridge> bridges, boolean failOnUnknownProperties,
             boolean wrapRootValue, boolean unwrapRootValue, boolean prettyPrint,
             ParseOptions parseOptions,
+            boolean acceptCaseInsensitiveProperties,
+            boolean acceptCaseInsensitiveEnums,
+            boolean readUnknownEnumValuesAsNull,
+            boolean acceptSingleValueAsArray,
+            boolean failOnNullForPrimitives,
             java.util.Map<Class<?>, ValueConverter<?>> registeredConverters,
             java.util.Map<Class<?>, Class<?>> mixins) {
         this.bridges = bridges;
@@ -167,6 +187,15 @@ public final class JqMapper {
         this.parseOptions = parseOptions;
         this.hasDefaultParseOptions =
                 parseOptions == null || parseOptions.equals(ParseOptions.defaults());
+        this.acceptCaseInsensitiveProperties = acceptCaseInsensitiveProperties;
+        this.acceptCaseInsensitiveEnums = acceptCaseInsensitiveEnums;
+        this.readUnknownEnumValuesAsNull = readUnknownEnumValuesAsNull;
+        this.acceptSingleValueAsArray = acceptSingleValueAsArray;
+        this.failOnNullForPrimitives = failOnNullForPrimitives;
+        this.fastPathsAllowed = hasDefaultParseOptions
+                && !acceptCaseInsensitiveProperties && !acceptCaseInsensitiveEnums
+                && !readUnknownEnumValuesAsNull && !acceptSingleValueAsArray
+                && !failOnNullForPrimitives;
         this.registeredConverters = registeredConverters;
         this.hasRegisteredConverters = !registeredConverters.isEmpty();
         this.mixins = mixins;
@@ -225,6 +254,31 @@ public final class JqMapper {
      */
     public ParseOptions strictParseOptions() {
         return parseOptions != null ? parseOptions : ParseOptions.defaults();
+    }
+
+    /** Case-insensitive property-name matching (issue #294). */
+    public boolean isAcceptCaseInsensitiveProperties() {
+        return acceptCaseInsensitiveProperties;
+    }
+
+    /** Case-insensitive enum wire matching (issue #294). */
+    public boolean isAcceptCaseInsensitiveEnums() {
+        return acceptCaseInsensitiveEnums;
+    }
+
+    /** Unknown enum wire values bind null (issue #294). */
+    public boolean isReadUnknownEnumValuesAsNull() {
+        return readUnknownEnumValuesAsNull;
+    }
+
+    /** Single values bind as one-element List/Set/array (issue #294). */
+    public boolean isAcceptSingleValueAsArray() {
+        return acceptSingleValueAsArray;
+    }
+
+    /** Explicit null for a primitive target fails (issue #294). */
+    public boolean isFailOnNullForPrimitives() {
+        return failOnNullForPrimitives;
     }
 
     /** Whether any {@code Builder.registerConverter} entries are active (hot-path guard). */
@@ -374,6 +428,11 @@ public final class JqMapper {
         private boolean unwrapRootValue;
         private boolean prettyPrint;
         private ParseOptions parseOptions;
+        private boolean acceptCaseInsensitiveProperties;
+        private boolean acceptCaseInsensitiveEnums;
+        private boolean readUnknownEnumValuesAsNull;
+        private boolean acceptSingleValueAsArray;
+        private boolean failOnNullForPrimitives;
 
         private Builder() {}
 
@@ -658,6 +717,68 @@ public final class JqMapper {
         }
 
         /**
+         * Match JSON property names case-insensitively against mapped wire
+         * names/aliases (Jackson ACCEPT_CASE_INSENSITIVE_PROPERTIES, #294).
+         *
+         * @param accept true to accept any case
+         * @return this builder for chaining
+         */
+        public Builder acceptCaseInsensitiveProperties(boolean accept) {
+            this.acceptCaseInsensitiveProperties = accept;
+            return this;
+        }
+
+        /**
+         * Match enum wire values case-insensitively (Jackson
+         * ACCEPT_CASE_INSENSITIVE_ENUMS, #294).
+         *
+         * @param accept true to accept any case
+         * @return this builder for chaining
+         */
+        public Builder acceptCaseInsensitiveEnums(boolean accept) {
+            this.acceptCaseInsensitiveEnums = accept;
+            return this;
+        }
+
+        /**
+         * Bind unknown enum wire values as null instead of failing (Jackson
+         * READ_UNKNOWN_ENUM_VALUES_AS_NULL, #294). Native @JqEnum policies
+         * and @JsonEnumDefaultValue keep priority.
+         *
+         * @param asNull true to bind null for unknown values
+         * @return this builder for chaining
+         */
+        public Builder readUnknownEnumValuesAsNull(boolean asNull) {
+            this.readUnknownEnumValuesAsNull = asNull;
+            return this;
+        }
+
+        /**
+         * Accept a single scalar/object where a List/Set/array is declared
+         * (Jackson ACCEPT_SINGLE_VALUE_AS_ARRAY, #294).
+         *
+         * @param accept true to wrap single values
+         * @return this builder for chaining
+         */
+        public Builder acceptSingleValueAsArray(boolean accept) {
+            this.acceptSingleValueAsArray = accept;
+            return this;
+        }
+
+        /**
+         * Reject explicit JSON null for primitive targets (Jackson
+         * FAIL_ON_NULL_FOR_PRIMITIVES, #294). Absent keys still bind the
+         * primitive default.
+         *
+         * @param fail true to fail on explicit null
+         * @return this builder for chaining
+         */
+        public Builder failOnNullForPrimitives(boolean fail) {
+            this.failOnNullForPrimitives = fail;
+            return this;
+        }
+
+        /**
          * Build the mapper with all registered mappings and bridges.
          * Types not pre-registered will still fall back to {@code Class.forName()}
          * discovery and reflection-based mapping.
@@ -667,6 +788,9 @@ public final class JqMapper {
         public JqMapper build() {
             JqMapper mapper = new JqMapper(List.copyOf(bridges), failOnUnknownProperties,
                     wrapRootValue, unwrapRootValue, prettyPrint, parseOptions,
+                    acceptCaseInsensitiveProperties, acceptCaseInsensitiveEnums,
+                    readUnknownEnumValuesAsNull, acceptSingleValueAsArray,
+                    failOnNullForPrimitives,
                     java.util.Map.copyOf(registeredConverters), java.util.Map.copyOf(mixins));
             for (var m : mappings) {
                 mapper.cache.put(m.type(),
@@ -793,7 +917,7 @@ public final class JqMapper {
      */
     @SuppressWarnings("unchecked")
     public <T> DirectReader<T> directReaderFor(Class<T> type) {
-        if (!hasDefaultParseOptions) return null;
+        if (!fastPathsAllowed) return null;
         // Registry/mix-in gate (issues #288): registered-converter and
         // mixed-in types must not bind through a raw-bytes reader on any
         // path — the strict routes fall back to the tree, which resolves
@@ -823,7 +947,7 @@ public final class JqMapper {
      */
     @SuppressWarnings("unchecked")
     public <E> DirectReader<List<E>> directListReaderFor(Class<E> elementType) {
-        if (!hasDefaultParseOptions || gatedType(elementType)) return null;
+        if (!fastPathsAllowed || gatedType(elementType)) return null;
         return (DirectReader<List<E>>) directListReaders.get(elementType);
     }
 
@@ -838,7 +962,7 @@ public final class JqMapper {
      */
     @SuppressWarnings("unchecked")
     public <E> DirectReader<E[]> directArrayReaderFor(Class<E> elementType) {
-        if (!hasDefaultParseOptions || gatedType(elementType)) return null;
+        if (!fastPathsAllowed || gatedType(elementType)) return null;
         return (DirectReader<E[]>) directArrayReaders.get(elementType);
     }
 
@@ -852,7 +976,7 @@ public final class JqMapper {
      */
     @SuppressWarnings("unchecked")
     <T> DirectReader<T> resolveDirectReader(Class<T> type) {
-        if (!hasDefaultParseOptions) return null;
+        if (!fastPathsAllowed) return null;
         // Wire scalars (issue #289): no direct-reader attempt; getMapping
         // below would fail privateLookupIn for dates, optionals, etc.
         if (TypeConverter.WIRE_SCALAR_KINDS.contains(TypeConverter.resolveKind(type, type))) {
@@ -1072,7 +1196,7 @@ public final class JqMapper {
             // their no-constructor shape).
             mapping = type.isPrimitive() || type.isArray() || type.isInterface()
                     || type.isEnum() ? null : getMapping(type);
-            if (hasDefaultParseOptions
+            if (fastPathsAllowed
                     && mapping instanceof GeneratedMapping<T> gen) {
                 reader = gen.directReader();
             }
@@ -1113,7 +1237,7 @@ public final class JqMapper {
         // Reflection direct read (issue #230): canonical documents decode
         // through the cursor without the JqValue tree; anything else falls
         // back to the routes below, which reproduce today's behavior.
-        if (hasDefaultParseOptions
+        if (fastPathsAllowed
                 && mapping instanceof ClassMapping<T> cm && cm.supportsDirectRead()) {
             try {
                 return cm.readDirect(json, this);
@@ -1128,7 +1252,7 @@ public final class JqMapper {
         // Sparse @JqField projection records: parse strictly into a zero-ref
         // JqDocument tape (SIMD-accelerated with jjq-vector) and extract fields
         // directly off the tape instead of building a full JqValue tree.
-        if (!failOnUnknownProperties
+        if (fastPathsAllowed && !failOnUnknownProperties
                 && mapping instanceof GeneratedMapping<T> gen
                 && gen.supportsDocumentRead()) {
             JqDocument doc = JqValues.parseDocumentStrict(json, strictParseOptions());
@@ -1187,7 +1311,7 @@ public final class JqMapper {
         if (reader == null) {
             mapping = type.isPrimitive() || type.isArray() || type.isInterface()
                     || type.isEnum() ? null : getMapping(type);
-            if (hasDefaultParseOptions
+            if (fastPathsAllowed
                     && mapping instanceof GeneratedMapping<T> gen) {
                 reader = gen.directReader();
             }
@@ -1431,7 +1555,7 @@ public final class JqMapper {
             }
             // Reflection direct read (issue #230): same fallback contract —
             // non-canonical input re-runs the lenient route below.
-            if (hasDefaultParseOptions
+            if (fastPathsAllowed
                 && mapping instanceof ClassMapping<T> cm && cm.supportsDirectRead()) {
                 try {
                     return cm.readDirect(json, this);
