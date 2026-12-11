@@ -95,6 +95,8 @@ public final class JqMapper {
     private final boolean wrapRootValue;
     /** UNWRAP_ROOT_VALUE: require and strip the envelope on document readers. */
     private final boolean unwrapRootValue;
+    /** INDENT_OUTPUT: document writers emit Jackson-style pretty JSON. */
+    private final boolean prettyPrint;
     // Type-keyed global converters (issue #288): consulted before every
     // built-in kind and structural strategy on both binding directions.
     // Immutable after build; the has-converters flag below keeps the hot
@@ -134,26 +136,29 @@ public final class JqMapper {
             new ConcurrentHashMap<>();
 
     private JqMapper(List<AnnotationBridge> bridges) {
-        this(bridges, false, false, false, java.util.Map.of(), java.util.Map.of());
+        this(bridges, false, false, false, false, java.util.Map.of(), java.util.Map.of());
     }
 
     private JqMapper(List<AnnotationBridge> bridges, boolean failOnUnknownProperties) {
-        this(bridges, failOnUnknownProperties, false, false, java.util.Map.of(), java.util.Map.of());
+        this(bridges, failOnUnknownProperties, false, false, false,
+                java.util.Map.of(), java.util.Map.of());
     }
 
     private JqMapper(List<AnnotationBridge> bridges, boolean failOnUnknownProperties,
             java.util.Map<Class<?>, ValueConverter<?>> registeredConverters) {
-        this(bridges, failOnUnknownProperties, false, false, registeredConverters, java.util.Map.of());
+        this(bridges, failOnUnknownProperties, false, false, false,
+                registeredConverters, java.util.Map.of());
     }
 
     private JqMapper(List<AnnotationBridge> bridges, boolean failOnUnknownProperties,
-            boolean wrapRootValue, boolean unwrapRootValue,
+            boolean wrapRootValue, boolean unwrapRootValue, boolean prettyPrint,
             java.util.Map<Class<?>, ValueConverter<?>> registeredConverters,
             java.util.Map<Class<?>, Class<?>> mixins) {
         this.bridges = bridges;
         this.failOnUnknownProperties = failOnUnknownProperties;
         this.wrapRootValue = wrapRootValue;
         this.unwrapRootValue = unwrapRootValue;
+        this.prettyPrint = prettyPrint;
         this.registeredConverters = registeredConverters;
         this.hasRegisteredConverters = !registeredConverters.isEmpty();
         this.mixins = mixins;
@@ -193,6 +198,16 @@ public final class JqMapper {
      */
     public boolean isUnwrapRootValue() {
         return unwrapRootValue;
+    }
+
+    /**
+     * Whether document writers indent their output (Jackson
+     * {@code INDENT_OUTPUT}, issue #294).
+     *
+     * @return true when Jackson-style pretty printing is enabled
+     */
+    public boolean isPrettyPrint() {
+        return prettyPrint;
     }
 
     /** Whether any {@code Builder.registerConverter} entries are active (hot-path guard). */
@@ -340,6 +355,7 @@ public final class JqMapper {
         private boolean failOnUnknownProperties;
         private boolean wrapRootValue;
         private boolean unwrapRootValue;
+        private boolean prettyPrint;
 
         private Builder() {}
 
@@ -597,6 +613,19 @@ public final class JqMapper {
         }
 
         /**
+         * Indent every serialized document with Jackson
+         * {@code INDENT_OUTPUT} spacing (issue #294): two-space nesting,
+         * {@code "key" : value} separators, flow arrays.
+         *
+         * @param pretty true to pretty-print document writers
+         * @return this builder for chaining
+         */
+        public Builder prettyPrint(boolean pretty) {
+            this.prettyPrint = pretty;
+            return this;
+        }
+
+        /**
          * Build the mapper with all registered mappings and bridges.
          * Types not pre-registered will still fall back to {@code Class.forName()}
          * discovery and reflection-based mapping.
@@ -605,7 +634,7 @@ public final class JqMapper {
          */
         public JqMapper build() {
             JqMapper mapper = new JqMapper(List.copyOf(bridges), failOnUnknownProperties,
-                    wrapRootValue, unwrapRootValue,
+                    wrapRootValue, unwrapRootValue, prettyPrint,
                     java.util.Map.copyOf(registeredConverters), java.util.Map.copyOf(mixins));
             for (var m : mappings) {
                 mapper.cache.put(m.type(),
@@ -1762,7 +1791,18 @@ public final class JqMapper {
                 scope.close();
             }
         }
-        return wrapRootValue ? wrapRoot(value.getClass(), json) : json;
+        if (wrapRootValue) json = wrapRoot(value.getClass(), json);
+        return prettyPrint ? prettyJson(json) : json;
+    }
+
+    /**
+     * Pretty-print a serialized document with Jackson-style spacing. The
+     * compact output is re-parsed so the same JqValue formatting rules
+     * apply (keys are already unique by construction).
+     */
+    private static String prettyJson(String compact) {
+        return JqValues.toPrettyJsonString(JqValues.parse(compact),
+                io.hyperfoil.tools.jjq.value.PrettyPrintOptions.JACKSON);
     }
 
     /** Scope-owned body of {@link #toJson(Object)}. */
@@ -2396,6 +2436,31 @@ public final class JqMapper {
     }
 
     /**
+     * Serialize a value to Jackson-style pretty-printed JSON, independent
+     * of the mapper's {@code prettyPrint} switch (issue #294).
+     *
+     * @param value the value to serialize
+     * @return the indented JSON document
+     */
+    public String toPrettyJson(Object value) {
+        return toPrettyJson(value, io.hyperfoil.tools.jjq.value.PrettyPrintOptions.JACKSON);
+    }
+
+    /**
+     * Serialize a value with the given pretty-print options.
+     *
+     * @param value   the value to serialize
+     * @param options the formatting options
+     * @return the formatted JSON document
+     */
+    public String toPrettyJson(Object value,
+            io.hyperfoil.tools.jjq.value.PrettyPrintOptions options) {
+        java.util.Objects.requireNonNull(options, "options");
+        if (value == null) return "null";
+        return JqValues.toPrettyJsonString(JqValues.parse(toJson(value)), options);
+    }
+
+    /**
      * Serialize a Java record to a UTF-8 JSON byte array.
      * Uses direct-to-bytes serialization when a generated mapping provides
      * {@code appendJsonBytes}, bypassing intermediate JqValue tree construction.
@@ -2405,6 +2470,7 @@ public final class JqMapper {
      */
     public byte[] toJsonBytes(Object value) {
         if (value == null) return new byte[]{'n', 'u', 'l', 'l'};
+        if (prettyPrint) return toJson(value).getBytes(java.nio.charset.StandardCharsets.UTF_8);
         BytOutput out = JqValues.acquireByteBuffer();
         try {
             if (wrapRootValue) {
