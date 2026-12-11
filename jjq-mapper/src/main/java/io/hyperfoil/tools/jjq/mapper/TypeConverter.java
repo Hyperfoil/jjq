@@ -482,11 +482,13 @@ public final class TypeConverter {
                 // null through the record/POJO leniency around this call.
                 if (value == null || value instanceof JqNull) yield null;
                 Class<?> component = targetType.getComponentType();
+                Type componentType = genericType instanceof java.lang.reflect.GenericArrayType gat
+                        ? gat.getGenericComponentType() : component;
                 if (!(value instanceof JqArray) && mapper.isAcceptSingleValueAsArray()) {
                     Object single = java.lang.reflect.Array.newInstance(component, 1);
                     java.lang.reflect.Array.set(single, 0,
-                            convert(value, resolveKind(component, component),
-                                    component, component, mapper));
+                            convert(value, resolveKind(component, componentType),
+                                    component, componentType, mapper));
                     yield single;
                 }
                 if (!(value instanceof JqArray arr)) {
@@ -495,8 +497,6 @@ public final class TypeConverter {
                 // Generic array components keep their type arguments (issue
                 // #283): Page<Order>[] elements bind T=Order instead of
                 // erasing through the raw component class.
-                Type componentType = genericType instanceof java.lang.reflect.GenericArrayType gat
-                        ? gat.getGenericComponentType() : component;
                 Kind innerKind = resolveKind(component, componentType);
                 int n = arr.size();
                 Object result = java.lang.reflect.Array.newInstance(component, n);
@@ -565,6 +565,11 @@ public final class TypeConverter {
                         if (constant != null) {
                             yield Enum.valueOf((Class<? extends Enum>) targetType, constant);
                         }
+                        if (mapper.isAcceptCaseInsensitiveEnums()) {
+                            Enum<?> hit = caseInsensitiveEnum(targetType, handlers,
+                                    s.stringValue());
+                            if (hit != null) yield hit;
+                        }
                         if (leniency.onUnknown() == JqEnum.OnUnknown.NULL) {
                             // Exact constant-name fallback before giving up
                             try {
@@ -578,21 +583,9 @@ public final class TypeConverter {
                         yield Enum.valueOf((Class<? extends Enum>) targetType, s.stringValue());
                     } catch (IllegalArgumentException e) {
                         if (mapper.isAcceptCaseInsensitiveEnums()) {
-                            for (Object constant : targetType.getEnumConstants()) {
-                                if (((Enum<?>) constant).name()
-                                        .equalsIgnoreCase(s.stringValue())) {
-                                    yield (Enum<?>) constant;
-                                }
-                            }
-                            if (handlers.isPresent()) {
-                                for (var entry : handlers.get().wireNames().entrySet()) {
-                                    if (entry.getValue().equalsIgnoreCase(s.stringValue())) {
-                                        yield Enum.valueOf(
-                                                (Class<? extends Enum>) targetType,
-                                                entry.getKey());
-                                    }
-                                }
-                            }
+                            Enum<?> hit = caseInsensitiveEnum(targetType, handlers,
+                                    s.stringValue());
+                            if (hit != null) yield hit;
                         }
                         if (defaultConstant != null) {
                             // @JsonEnumDefaultValue fallback for unknown
@@ -649,6 +642,9 @@ public final class TypeConverter {
                             if (defaultConstant != null) {
                                 yield Enum.valueOf((Class<? extends Enum>) targetType,
                                         defaultConstant);
+                            }
+                            if (mapper.isReadUnknownEnumValuesAsNull()) {
+                                yield null;
                             }
                             throw unknownEnum(targetType, numberText);
                         }
@@ -1297,6 +1293,37 @@ public final class TypeConverter {
         return type == int.class || type == long.class || type == short.class
                 || type == byte.class || type == double.class || type == float.class
                 || Number.class.isAssignableFrom(type);
+    }
+
+    /** Case-insensitive enum lookup: wire names, @JsonValue, then names. */
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    private static Enum<?> caseInsensitiveEnum(Class<?> targetType,
+            java.util.Optional<EnumHandlers> handlers, String text) {
+        if (handlers.isPresent()) {
+            for (var entry : handlers.get().wireNames().entrySet()) {
+                if (entry.getValue().equalsIgnoreCase(text)) {
+                    return Enum.valueOf((Class<? extends Enum>) targetType, entry.getKey());
+                }
+            }
+            java.lang.reflect.Method accessor = handlers.get().valueAccessor();
+            if (accessor != null) {
+                for (Object constant : targetType.getEnumConstants()) {
+                    try {
+                        Object result = accessor.invoke(constant);
+                        if (result != null && String.valueOf(result).equalsIgnoreCase(text)) {
+                            return (Enum<?>) constant;
+                        }
+                    } catch (java.lang.reflect.InvocationTargetException
+                            | IllegalAccessException ignored) {
+                        // Skip this constant on accessor failure.
+                    }
+                }
+            }
+        }
+        for (Object constant : targetType.getEnumConstants()) {
+            if (((Enum<?>) constant).name().equalsIgnoreCase(text)) return (Enum<?>) constant;
+        }
+        return null;
     }
 
     /** Unknown enum wire value with an actionable message (issue #292). */

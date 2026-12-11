@@ -1302,16 +1302,14 @@ final class ClassMapping<T> implements Mapping<T> {
         Map<String, String> names = caseInsensitiveNames;
         if (names != null) return names;
         Map<String, String> built = new HashMap<>();
-        for (FieldMapping field : fields) {
-            if (field.usesProgram()) continue;
-            built.putIfAbsent(
-                    field.jsonName().toLowerCase(java.util.Locale.ROOT), field.jsonName());
-            if (field.aliases() != null) {
-                for (String alias : field.aliases()) {
-                    built.putIfAbsent(
-                            alias.toLowerCase(java.util.Locale.ROOT), field.jsonName());
-                }
-            }
+        // Known keys cover deser fields, aliases, creator params, ignored
+        // names and exclude program/unwrapped names (#294 review).
+        for (String name : knownKeys) {
+            built.putIfAbsent(name.toLowerCase(java.util.Locale.ROOT), name);
+        }
+        if (idInfo != null) {
+            built.putIfAbsent(idInfo.property().toLowerCase(java.util.Locale.ROOT),
+                    idInfo.property());
         }
         caseInsensitiveNames = built;
         return built;
@@ -2146,9 +2144,9 @@ final class ClassMapping<T> implements Mapping<T> {
             // the setter path); @JqField programs keep write-always semantics.
             if (field.unwrapped() == null
                     && value != null && !field.usesProgram() && !field.isPresent(value)) continue;
-            JqValue extracted = extractField(field, value, unwrappedValues, mapper);
             Object converted;
             try {
+                JqValue extracted = extractField(field, value, unwrappedValues, mapper);
                 converted = field.convert(extracted, mapper);
             } catch (JqMapperException e) {
                 throw e.prependPath(field.jsonName());
@@ -2281,9 +2279,9 @@ final class ClassMapping<T> implements Mapping<T> {
             // always bound (the nested object exists even with no keys).
             if (field.unwrapped() == null
                     && value != null && !field.usesProgram() && !field.isPresent(value)) continue;
-            JqValue extracted = extractField(field, value, unwrappedValues, mapper);
             Object converted;
             try {
+                JqValue extracted = extractField(field, value, unwrappedValues, mapper);
                 converted = field.convert(extracted, mapper);
             } catch (JqMapperException e) {
                 throw e.prependPath(field.jsonName());

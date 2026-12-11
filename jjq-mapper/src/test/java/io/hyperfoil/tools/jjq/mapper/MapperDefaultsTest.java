@@ -46,6 +46,36 @@ class MapperDefaultsTest {
                 io.hyperfoil.tools.jjq.value.JqValues.parse("\"active\""), Status.class));
     }
 
+    @JqEnum(onUnknown = JqEnum.OnUnknown.NULL)
+    public enum LenientEnum { ACTIVE }
+
+    @Test
+    void caseInsensitiveEnumBeatsLenientNull() {
+        JqMapper mapper = JqMapper.builder().acceptCaseInsensitiveEnums(true).build();
+        assertEquals(LenientEnum.ACTIVE, mapper.fromJqValue(
+                io.hyperfoil.tools.jjq.value.JqValues.parse("\"active\""), LenientEnum.class));
+    }
+
+    @Test
+    void primitiveArrayElementNull() {
+        JqMapper mapper = JqMapper.builder().failOnNullForPrimitives(true).build();
+        assertThrows(JqMapperException.class, () -> mapper.fromJson("[null]", int[].class));
+    }
+
+    public static class CasePojo {
+        public int count = 1;
+
+        public CasePojo() {}
+    }
+
+    @Test
+    void caseInsensitiveUpdateValue() {
+        JqMapper mapper = JqMapper.builder().acceptCaseInsensitiveProperties(true).build();
+        CasePojo pojo = new CasePojo();
+        mapper.updateValue(pojo, "{\"COUNT\":5}");
+        assertEquals(5, pojo.count);
+    }
+
     @Test
     void unknownEnumValuesAsNull() {
         JqMapper mapper = JqMapper.builder()

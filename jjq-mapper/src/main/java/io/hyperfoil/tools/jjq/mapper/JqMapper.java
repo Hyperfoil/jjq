@@ -793,9 +793,11 @@ public final class JqMapper {
                     readUnknownEnumValuesAsNull, acceptSingleValueAsArray,
                     failOnNullForPrimitives,
                     java.util.Map.copyOf(registeredConverters), java.util.Map.copyOf(mixins));
-            for (var m : mappings) {
-                mapper.cache.put(m.type(),
-                        new LastHit(m.type(), wrapId(wrapPoly(m, mapper.bridges), mapper.bridges)));
+            if (!acceptCaseInsensitiveProperties && !failOnNullForPrimitives) {
+                for (var m : mappings) {
+                    mapper.cache.put(m.type(), new LastHit(m.type(),
+                            wrapId(wrapPoly(m, mapper.bridges), mapper.bridges)));
+                }
             }
             for (var b : enumBindings) {
                 mapper.compiledEnums.put(b.type(), b);
@@ -3253,7 +3255,8 @@ public final class JqMapper {
         // has no knowledge of the mix-in and would silently diverge from
         // the registered intent. Explicit Builder.register entries keep
         // their priority — deliberate registrations win over mix-ins.
-        GeneratedMapping<T> generated = (idInfo != null && !type.isRecord() || mixin != null)
+        GeneratedMapping<T> generated = (idInfo != null && !type.isRecord() || mixin != null
+                || !generatedMappingsAllowed())
                 ? null : loadGenerated(type);
         if (generated != null) {
             Mapping<T> mapping = serInfo == null ? generated
@@ -3273,6 +3276,11 @@ public final class JqMapper {
      * Returns null if no generated class exists (processor not used or not on classpath).
      */
     @SuppressWarnings("unchecked")
+    /** Binding flags that generated mappings cannot express (#294). */
+    private boolean generatedMappingsAllowed() {
+        return !acceptCaseInsensitiveProperties && !failOnNullForPrimitives;
+    }
+
     private <T> GeneratedMapping<T> loadGenerated(Class<T> type) {
         // For nested classes, Class.getName() uses '$' (e.g., "pkg.Outer$Inner")
         // but the generated class uses '_' (e.g., "pkg.Outer_Inner_JqMapping")
