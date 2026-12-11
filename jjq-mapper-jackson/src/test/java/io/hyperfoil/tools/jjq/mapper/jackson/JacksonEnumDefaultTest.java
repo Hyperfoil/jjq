@@ -1,6 +1,7 @@
 package io.hyperfoil.tools.jjq.mapper.jackson;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -45,6 +46,35 @@ class JacksonEnumDefaultTest {
         @JsonEnumDefaultValue SECOND
     }
 
+    enum Coded {
+        LOW(1), HIGH(2), @JsonEnumDefaultValue UNKNOWN(0);
+
+        private final int code;
+
+        Coded(int code) { this.code = code; }
+
+        @com.fasterxml.jackson.annotation.JsonValue
+        public int code() { return code; }
+    }
+
+    @JqEnum(onUnknown = JqEnum.OnUnknown.NULL)
+    enum CodedLenient {
+        A(1);
+
+        private final int code;
+
+        CodedLenient(int code) { this.code = code; }
+
+        @com.fasterxml.jackson.annotation.JsonValue
+        public int code() { return code; }
+    }
+
+    enum Plain { A, B }
+
+    record StatusHolder(Status status) {}
+
+    record PlainHolder(Plain plain) {}
+
     @Test
     void unknownStringBindsDefaultConstant() {
         assertEquals(Status.UNKNOWN,
@@ -81,6 +111,34 @@ class JacksonEnumDefaultTest {
     void booleanIsShapeMismatch() {
         assertThrows(ShapeMismatchException.class,
                 () -> mapper.fromJqValue(JqValues.parse("true"), Status.class));
+    }
+
+    @Test
+    void knownNumericCodeBinds() {
+        assertEquals(Coded.HIGH, mapper.fromJqValue(JqValues.parse("2"), Coded.class));
+        assertEquals(Coded.UNKNOWN, mapper.fromJqValue(JqValues.parse("0"), Coded.class));
+    }
+
+    @Test
+    void unknownNumericCodeBindsDefault() {
+        // Numeric @JsonValue enum: unknown code is a value mismatch, not a
+        // shape mismatch (review finding 2).
+        assertEquals(Coded.UNKNOWN, mapper.fromJqValue(JqValues.parse("418"), Coded.class));
+    }
+
+    @Test
+    void numericUnknownWithNativeNullPolicy() {
+        assertNull(mapper.fromJqValue(JqValues.parse("9"), CodedLenient.class));
+    }
+
+    @Test
+    void bindingSchemaDisqualifiesDefaultConstantEnums() {
+        // Quarkus direct readers cannot express the fallback (review
+        // finding 1): the holder stays on the tree path, while a plain enum
+        // holder keeps its eligibility.
+        assertTrue(mapper.bindingSchemaFor(PlainHolder.class).eligibleForDirectReader(),
+                mapper.bindingSchemaFor(PlainHolder.class).ineligibilityReasons().toString());
+        assertFalse(mapper.bindingSchemaFor(StatusHolder.class).eligibleForDirectReader());
     }
 
     @Test

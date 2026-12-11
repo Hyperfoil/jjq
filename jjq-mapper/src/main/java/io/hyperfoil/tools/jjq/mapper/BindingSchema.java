@@ -747,7 +747,8 @@ public final class BindingSchema {
         // cannot express that without reflection, so @JsonValue enums keep
         // the tree path.
         if (h.creator() != null || h.leniency() != null
-                || h.valueAccessor() != null) return false;
+                || h.valueAccessor() != null
+                || h.defaultConstant() != null) return false;
         java.util.Map<String, String> wireNames = h.wireNames();
         if (wireNames != null && !wireNames.isEmpty()) {
             wires.put(enumType, wireNames);

@@ -594,6 +594,22 @@ public final class TypeConverter {
                                 // Skip on accessor failure.
                             }
                         }
+                        // No constant matched. A numeric @JsonValue enum owns
+                        // a numeric wire shape, so this is an unknown VALUE,
+                        // not a shape mismatch (issue #292 review): apply the
+                        // enum's unknown policy.
+                        if (isNumeric(handlers.get().valueAccessor().getReturnType())) {
+                            EnumLeniency numericLeniency = handlers.get().leniency();
+                            if (numericLeniency != null
+                                    && numericLeniency.onUnknown() == JqEnum.OnUnknown.NULL) {
+                                yield null;
+                            }
+                            if (defaultConstant != null) {
+                                yield Enum.valueOf((Class<? extends Enum>) targetType,
+                                        defaultConstant);
+                            }
+                            throw unknownEnum(targetType, numberText);
+                        }
                     }
                 }
                 // Numbers/booleans/containers that matched no wire name,
@@ -1234,10 +1250,19 @@ public final class TypeConverter {
      * Build a shape-mismatch error: what was found vs what was expected.
      * The failure path is prepended while unwinding through nested structures.
      */
+    /** Numeric primitive/wrapper return type (numeric @JsonValue accessor). */
+    private static boolean isNumeric(Class<?> type) {
+        return type == int.class || type == long.class || type == short.class
+                || type == byte.class || type == double.class || type == float.class
+                || Number.class.isAssignableFrom(type);
+    }
+
     /** Unknown enum wire value with an actionable message (issue #292). */
     private static JqMapperException unknownEnum(Class<?> enumType, String wireValue) {
         java.util.StringJoiner known = new java.util.StringJoiner(", ");
-        for (Object constant : enumType.getEnumConstants()) known.add(String.valueOf(constant));
+        for (Object constant : enumType.getEnumConstants()) {
+            known.add(((Enum<?>) constant).name());
+        }
         return new JqMapperException("Cannot bind '" + wireValue + "' to enum "
                 + enumType.getName() + " (known constants: " + known + ")");
     }
@@ -2348,6 +2373,9 @@ public final class TypeConverter {
      * @param creatorArgType  generic creator parameter type (null when no creator)
      * @param wireNames     constant name to wire name from per-constant renames
      *                      (e.g. Jackson {@code @JsonProperty}; empty when none)
+     * @param leniency      native {@code @JqEnum} policy (null when absent)
+     * @param defaultConstant constant name bound for unknown wire values
+     *                      (Jackson {@code @JsonEnumDefaultValue}; null when absent)
      */
     public record EnumHandlers(Method valueAccessor, Executable creator,
                         Class<?> creatorArgClass, Type creatorArgType,
