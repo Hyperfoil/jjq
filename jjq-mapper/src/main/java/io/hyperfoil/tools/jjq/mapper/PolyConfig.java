@@ -34,7 +34,10 @@ public record PolyConfig(String property, Map<String, Class<?>> subtypes, boolea
                 throw new JqMapperException("Polymorphism needs non-empty wire values and subtype classes");
             }
         }
-        subtypes = Map.copyOf(subtypes);
+        // Declaration order is load-bearing: the first wire name per
+        // subtype is its serialization discriminator (issue #293 review).
+        subtypes = java.util.Collections.unmodifiableMap(
+                new java.util.LinkedHashMap<>(subtypes));
     }
 
     /**
@@ -45,5 +48,36 @@ public record PolyConfig(String property, Map<String, Class<?>> subtypes, boolea
      */
     public PolyConfig(String property, Map<String, Class<?>> subtypes) {
         this(property, subtypes, false);
+    }
+
+    /**
+     * Ordered construction for build-time emitters (issue #293 review):
+     * wire names and subtype classes align by index, and the first wire
+     * name per subtype is its serialization discriminator.
+     *
+     * @param property         the discriminator property
+     * @param wireNames        wire names in declaration order
+     * @param subtypeClasses   parallel subtype classes
+     * @param existingProperty whether the discriminator is a real field
+     * @return the configuration
+     */
+    public static PolyConfig ofOrdered(String property, String[] wireNames,
+            Class<?>[] subtypeClasses, boolean existingProperty) {
+        java.util.Objects.requireNonNull(wireNames, "wireNames");
+        java.util.Objects.requireNonNull(subtypeClasses, "subtypeClasses");
+        if (wireNames.length != subtypeClasses.length) {
+            throw new IllegalArgumentException("wireNames and subtypeClasses must align");
+        }
+        var map = new java.util.LinkedHashMap<String, Class<?>>();
+        for (int i = 0; i < wireNames.length; i++) {
+            Class<?> previous = map.putIfAbsent(
+                    java.util.Objects.requireNonNull(wireNames[i], "wireName"),
+                    java.util.Objects.requireNonNull(subtypeClasses[i], "subtype"));
+            if (previous != null && previous != subtypeClasses[i]) {
+                throw new JqMapperException(
+                        "Duplicate polymorphic wire name '" + wireNames[i] + "'");
+            }
+        }
+        return new PolyConfig(property, map, existingProperty);
     }
 }

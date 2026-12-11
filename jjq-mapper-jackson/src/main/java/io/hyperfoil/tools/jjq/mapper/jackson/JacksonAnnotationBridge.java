@@ -611,26 +611,27 @@ public class JacksonAnnotationBridge implements AnnotationBridge {
         if (subs == null || subs.value().length == 0) return null;
         var wireToSub = new java.util.LinkedHashMap<String, Class<?>>();
         for (var sub : subs.value()) {
-            String wire = sub.name();
-            if (wire == null || wire.isEmpty()) {
-                com.fasterxml.jackson.annotation.JsonTypeName typeName =
-                        sub.value().getAnnotation(com.fasterxml.jackson.annotation.JsonTypeName.class);
-                wire = (typeName != null && !typeName.value().isEmpty())
-                        ? typeName.value() : sub.value().getSimpleName();
+            // Primary wire name first (serialization discriminator), then
+            // aliases. `name` wins over @JsonTypeName; names-only subtypes
+            // use their first alias as primary and never synthesize the
+            // simple class name (issue #293 review).
+            var wires = new java.util.ArrayList<String>(1 + sub.names().length);
+            if (sub.name() != null && !sub.name().isEmpty()) wires.add(sub.name());
+            com.fasterxml.jackson.annotation.JsonTypeName typeName =
+                    sub.value().getAnnotation(com.fasterxml.jackson.annotation.JsonTypeName.class);
+            if (wires.isEmpty() && typeName != null && !typeName.value().isEmpty()) {
+                wires.add(typeName.value());
             }
-            if (wireToSub.putIfAbsent(wire, sub.value()) != null) {
-                throw new io.hyperfoil.tools.jjq.mapper.JqMapperException("@JsonSubTypes on "
-                        + type.getName() + ": duplicate type name '" + wire + "'");
-            }
-            // @JsonSubTypes.Type(names = {...}) aliases (issue #293): every
-            // alias binds the same subtype.
             for (String alias : sub.names()) {
-                if (alias == null || alias.isEmpty()) continue;
-                Class<?> previous = wireToSub.putIfAbsent(alias, sub.value());
+                if (alias != null && !alias.isEmpty()) wires.add(alias);
+            }
+            if (wires.isEmpty()) wires.add(sub.value().getSimpleName());
+            for (String wire : wires) {
+                Class<?> previous = wireToSub.putIfAbsent(wire, sub.value());
                 if (previous != null && previous != sub.value()) {
                     throw new io.hyperfoil.tools.jjq.mapper.JqMapperException(
                             "@JsonSubTypes on " + type.getName()
-                                    + ": duplicate type name '" + alias + "'");
+                                    + ": duplicate type name '" + wire + "'");
                 }
             }
         }

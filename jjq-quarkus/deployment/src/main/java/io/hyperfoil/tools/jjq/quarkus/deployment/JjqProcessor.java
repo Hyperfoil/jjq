@@ -3150,14 +3150,21 @@ public class JjqProcessor {
      * in native.
      */
     private static Expr emitPolyConfig(BlockCreator bc, PolyConfig config) {
-        List<Expr> mapArgs = new ArrayList<>();
+        // Ordered construction (issue #293 review): parallel arrays keep the
+        // declaration order, so the first wire name per subtype is the
+        // serialization discriminator.
+        List<Expr> wires = new ArrayList<>();
+        List<Expr> types = new ArrayList<>();
         for (var entry : config.subtypes().entrySet()) {
-            mapArgs.add(Const.of(entry.getKey()));
-            mapArgs.add(Const.of(entry.getValue()));
+            wires.add(Const.of(entry.getKey()));
+            types.add(Const.of(entry.getValue()));
         }
-        Expr map = emitMapOf(bc, mapArgs);
-        return bc.new_(PolyConfig.class,
-                List.of(Const.of(config.property()), map, Const.of(config.existingProperty())));
+        return bc.invokeStatic(MethodDesc.of(PolyConfig.class, "ofOrdered",
+                PolyConfig.class, String.class, String[].class, Class[].class, boolean.class),
+                Const.of(config.property()),
+                bc.newArray(String.class, wires),
+                bc.newArray(Class.class, types),
+                Const.of(config.existingProperty()));
     }
 
     /**

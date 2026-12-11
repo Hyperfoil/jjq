@@ -1316,6 +1316,18 @@ class JacksonAnnotationBridgeTest {
     @com.fasterxml.jackson.annotation.JsonTypeInfo(
             use = com.fasterxml.jackson.annotation.JsonTypeInfo.Id.NAME,
             include = com.fasterxml.jackson.annotation.JsonTypeInfo.As.PROPERTY,
+            property = "kind")
+    @com.fasterxml.jackson.annotation.JsonSubTypes({
+            @com.fasterxml.jackson.annotation.JsonSubTypes.Type(
+                    value = PrimaryCity.class, name = "city", names = {"town"})
+    })
+    interface PrimaryPlace {}
+
+    record PrimaryCity(String name) implements PrimaryPlace {}
+
+    @com.fasterxml.jackson.annotation.JsonTypeInfo(
+            use = com.fasterxml.jackson.annotation.JsonTypeInfo.Id.NAME,
+            include = com.fasterxml.jackson.annotation.JsonTypeInfo.As.PROPERTY,
             property = "type")
     @com.fasterxml.jackson.annotation.JsonSubTypes({
             @com.fasterxml.jackson.annotation.JsonSubTypes.Type(
@@ -1339,6 +1351,22 @@ class JacksonAnnotationBridgeTest {
                     AliasedPlace.class);
             assertEquals(new AliasedCity("Oslo"), place);
         }
+        // Names-only: the first alias is the deterministic serialization
+        // primary; the simple class name is not a wire name (review).
+        String out = mapper.toJqValue(new AliasedCity("Oslo")).toJsonString();
+        assertTrue(out.contains("\"kind\":\"town\""), out);
+        assertThrows(JqMapperException.class, () -> mapper.fromJqValue(
+                JqValues.parse("{\"kind\":\"AliasedCity\",\"name\":\"Oslo\"}"),
+                AliasedPlace.class));
+    }
+
+    @Test
+    void jsonTypeInfo_explicitNameBeatsNamesAlias() {
+        String out = mapper.toJqValue(new PrimaryCity("Oslo")).toJsonString();
+        assertTrue(out.contains("\"kind\":\"city\""), out);
+        // Both the explicit name and the alias bind.
+        assertEquals(new PrimaryCity("Oslo"), mapper.fromJqValue(
+                JqValues.parse("{\"kind\":\"town\",\"name\":\"Oslo\"}"), PrimaryPlace.class));
     }
 
     @Test
