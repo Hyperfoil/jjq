@@ -31,21 +31,30 @@ class ProcessorReflectionOnlyTest {
     Path dir;
 
     private URLClassLoader compile(String className, String source) throws Exception {
+        return compile(new String[] { className }, new String[] { source });
+    }
+
+    private URLClassLoader compile(String[] classNames, String[] sources) throws Exception {
         Path out = Files.createTempDirectory(dir, "jjq-reflect-");
         JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
-        var unit = new javax.tools.SimpleJavaFileObject(
-                java.net.URI.create("string:///" + className.replace('.', '/') + ".java"),
-                JavaFileObject.Kind.SOURCE) {
-            @Override
-            public CharSequence getCharContent(boolean ignoreEncodingErrors) {
-                return source;
-            }
-        };
+        var units = new java.util.ArrayList<JavaFileObject>();
+        for (int i = 0; i < classNames.length; i++) {
+            String className = classNames[i];
+            String source = sources[i];
+            units.add(new javax.tools.SimpleJavaFileObject(
+                    java.net.URI.create("string:///" + className.replace('.', '/') + ".java"),
+                    JavaFileObject.Kind.SOURCE) {
+                @Override
+                public CharSequence getCharContent(boolean ignoreEncodingErrors) {
+                    return source;
+                }
+            });
+        }
         var diagnostics = new javax.tools.DiagnosticCollector<JavaFileObject>();
         var task = compiler.getTask(null, null, diagnostics,
                 java.util.List.of("-d", out.toString(),
                         "-classpath", System.getProperty("java.class.path")),
-                null, java.util.List.of(unit));
+                null, units);
         task.setProcessors(java.util.List.of(new JqMapperProcessor()));
         assertTrue(task.call(), diagnostics.getDiagnostics().toString());
         return new URLClassLoader(new java.net.URL[] { out.toUri().toURL() },
@@ -116,6 +125,77 @@ class ProcessorReflectionOnlyTest {
                 .newInstance("n", inner);
         JqMapper mapper = JqMapper.builder().bridge(new JacksonAnnotationBridge()).build();
         assertEquals("{\"name\":\"n\",\"city\":\"Prague\"}", mapper.toJson(instance));
+    }
+
+    @Test
+    void inheritedRawValueStaysOnReflectionPath() throws Exception {
+        URLClassLoader loader = compile(
+                new String[] { "fixture.RawBase", "fixture.RawChild" },
+                new String[] {
+                        """
+                        package fixture;
+                        public class RawBase {
+                            @io.hyperfoil.tools.jjq.mapper.JqRawValue
+                            public String payload;
+                        }
+                        """,
+                        """
+                        package fixture;
+                        @io.hyperfoil.tools.jjq.mapper.JqMapped
+                        public class RawChild extends fixture.RawBase {
+                            public String name;
+                        }
+                        """ });
+        assertThrows(ClassNotFoundException.class,
+                () -> Class.forName("fixture.RawChild_JqMapping", false, loader),
+                "superclass markers must disqualify generation");
+    }
+
+    @Test
+    void creatorParameterUnwrappedStaysOnReflectionPath() throws Exception {
+        URLClassLoader loader = compile("fixture.ParamFixture", """
+                package fixture;
+                import io.hyperfoil.tools.jjq.mapper.*;
+                @JqMapped
+                public class ParamFixture {
+                    public final String name;
+                    public final Inner inner;
+
+                    @JqCreator
+                    public ParamFixture(@JqName("name") String name,
+                            @JqName("inner") @JqUnwrapped Inner inner) {
+                        this.name = name;
+                        this.inner = inner;
+                    }
+
+                    public static class Inner {
+                        public String city;
+                        public Inner() {}
+                    }
+                }
+                """);
+        assertThrows(ClassNotFoundException.class,
+                () -> Class.forName("fixture.ParamFixture_JqMapping", false, loader),
+                "creator-parameter markers must disqualify generation");
+    }
+
+    @Test
+    void managedReferenceStaysOnReflectionPath() throws Exception {
+        URLClassLoader loader = compile("fixture.RefFixture", """
+                package fixture;
+                import io.hyperfoil.tools.jjq.mapper.JqMapped;
+                import com.fasterxml.jackson.annotation.JsonBackReference;
+                @JqMapped
+                public class RefFixture {
+                    public String name;
+                    @JsonBackReference
+                    public RefFixture parent;
+                    public RefFixture() {}
+                }
+                """);
+        assertThrows(ClassNotFoundException.class,
+                () -> Class.forName("fixture.RefFixture_JqMapping", false, loader),
+                "reference markers must disqualify generation");
     }
 
     @Test

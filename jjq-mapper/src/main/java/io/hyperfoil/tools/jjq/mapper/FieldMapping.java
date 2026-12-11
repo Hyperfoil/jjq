@@ -258,6 +258,13 @@ final class FieldMapping {
     boolean isRawValue() { return rawValue; }
     /** Flattening configuration ({@code @JqUnwrapped}), or null. */
     io.hyperfoil.tools.jjq.mapper.spi.UnwrappedSpec unwrapped() { return unwrapped; }
+
+    /** Copy carrying the given flattening configuration (creator metadata merge). */
+    FieldMapping withUnwrapped(io.hyperfoil.tools.jjq.mapper.spi.UnwrappedSpec spec) {
+        return new FieldMapping(name, jsonName, directFieldName, program, type, genericType,
+                getter, setter, constructorIndex, ignored, inclusion, customConverter,
+                skipSerialize, skipDeserialize, aliases, formatter, stringShaped, rawValue, spec);
+    }
     boolean skipSerialize() { return skipSerialize; }
     boolean skipDeserialize() { return skipDeserialize; }
     /** Alternative accepted keys on deserialization (null when none). */

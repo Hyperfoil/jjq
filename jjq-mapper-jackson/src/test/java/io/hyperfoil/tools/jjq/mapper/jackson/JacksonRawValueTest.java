@@ -64,6 +64,20 @@ class JacksonRawValueTest {
         assertEquals("{\"payload\":true,\"name\":\"n\"}", mapper.toJson(bean));
     }
 
+    public static class FalseOverride {
+        @JsonRawValue(false)
+        public String payload = "[1]";
+        public String name = "n";
+
+        public FalseOverride() {}
+    }
+
+    @Test
+    void explicitFalseIsNotRaw() {
+        assertEquals("{\"payload\":\"[1]\",\"name\":\"n\"}",
+                mapper.toJson(new FalseOverride()));
+    }
+
     @Test
     void nullStaysNull() {
         assertEquals("{\"payload\":null,\"name\":\"e\"}", mapper.toJson(new RawRecord(null, "e")));

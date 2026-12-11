@@ -2719,20 +2719,41 @@ public class JqMapperProcessor extends AbstractProcessor {
      * them would quote the pre-serialized fragment.
      */
     private static String reflectionOnlyFeature(TypeElement type) {
-        for (javax.lang.model.element.Element enclosed : type.getEnclosedElements()) {
-            if (enclosed.getKind() != ElementKind.FIELD
-                    && enclosed.getKind() != ElementKind.METHOD
-                    && enclosed.getKind() != ElementKind.RECORD_COMPONENT) continue;
-            for (javax.lang.model.element.AnnotationMirror mirror : enclosed.getAnnotationMirrors()) {
-                String fqn = mirror.getAnnotationType().toString();
-                if (fqn.equals("com.fasterxml.jackson.annotation.JsonRawValue")
-                        || fqn.equals("io.hyperfoil.tools.jjq.mapper.JqRawValue")) {
-                    return "@JsonRawValue/@JqRawValue";
+        // The generated mapping sees only this type's own annotations, so
+        // markers on the superclass chain or on creator/factory parameters
+        // must disqualify generation too (review finding 6). Reference
+        // linking is included: the generator models neither direction.
+        for (TypeElement level = type; level != null; level = superclassOf(level)) {
+            for (javax.lang.model.element.Element enclosed : level.getEnclosedElements()) {
+                String reason = reflectionOnlyMarker(enclosed);
+                if (reason != null) return reason;
+                if (enclosed instanceof javax.lang.model.element.ExecutableElement executable) {
+                    for (javax.lang.model.element.VariableElement param
+                            : executable.getParameters()) {
+                        reason = reflectionOnlyMarker(param);
+                        if (reason != null) return reason;
+                    }
                 }
-                if (fqn.equals("com.fasterxml.jackson.annotation.JsonUnwrapped")
-                        || fqn.equals("io.hyperfoil.tools.jjq.mapper.JqUnwrapped")) {
-                    return "@JsonUnwrapped/@JqUnwrapped";
-                }
+            }
+        }
+        return null;
+    }
+
+    /** Marker on one element that the code generator does not model. */
+    private static String reflectionOnlyMarker(javax.lang.model.element.Element element) {
+        for (javax.lang.model.element.AnnotationMirror mirror : element.getAnnotationMirrors()) {
+            String fqn = mirror.getAnnotationType().toString();
+            if (fqn.equals("com.fasterxml.jackson.annotation.JsonRawValue")
+                    || fqn.equals("io.hyperfoil.tools.jjq.mapper.JqRawValue")) {
+                return "@JsonRawValue/@JqRawValue";
+            }
+            if (fqn.equals("com.fasterxml.jackson.annotation.JsonUnwrapped")
+                    || fqn.equals("io.hyperfoil.tools.jjq.mapper.JqUnwrapped")) {
+                return "@JsonUnwrapped/@JqUnwrapped";
+            }
+            if (fqn.equals("com.fasterxml.jackson.annotation.JsonManagedReference")
+                    || fqn.equals("com.fasterxml.jackson.annotation.JsonBackReference")) {
+                return "@JsonManagedReference/@JsonBackReference";
             }
         }
         return null;

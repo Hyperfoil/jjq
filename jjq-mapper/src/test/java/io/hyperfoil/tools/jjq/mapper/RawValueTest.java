@@ -25,6 +25,7 @@ class RawValueTest {
         @JqRawValue
         public String payload;
         public String name;
+        @JqRawValue
         public int count;
 
         public RawBean() {}
@@ -78,7 +79,7 @@ class RawValueTest {
     }
 
     @Test
-    void nonStringValueIsUnaffected() {
+    void rawMarkerOnNonStringValueIsUnaffected() {
         // Jackson parity: the annotation only changes CharSequence content;
         // a numeric property keeps its normal wire form.
         RawBean bean = new RawBean();

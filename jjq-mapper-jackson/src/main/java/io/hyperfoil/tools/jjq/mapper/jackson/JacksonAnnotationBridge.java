@@ -90,9 +90,13 @@ public class JacksonAnnotationBridge implements AnnotationBridge {
 
     @Override
     public String resolveRootName(Class<?> type) {
-        com.fasterxml.jackson.annotation.JsonRootName ann =
-                type.getAnnotation(com.fasterxml.jackson.annotation.JsonRootName.class);
-        return ann == null ? null : ann.value();
+        for (Class<?> level = type; level != null && level != Object.class;
+                level = level.getSuperclass()) {
+            com.fasterxml.jackson.annotation.JsonRootName ann =
+                    level.getAnnotation(com.fasterxml.jackson.annotation.JsonRootName.class);
+            if (ann != null) return ann.value();
+        }
+        return null;
     }
 
     @Override
@@ -101,9 +105,13 @@ public class JacksonAnnotationBridge implements AnnotationBridge {
         for (AnnotatedElement candidate : selfThenAccessors(element)) {
             com.fasterxml.jackson.annotation.JsonUnwrapped ann =
                     candidate.getAnnotation(com.fasterxml.jackson.annotation.JsonUnwrapped.class);
-            if (ann != null && ann.enabled()) {
-                return new io.hyperfoil.tools.jjq.mapper.spi.UnwrappedSpec(
-                        ann.prefix(), ann.suffix());
+            if (ann != null) {
+                // First annotation wins: an explicit enabled=false on the
+                // target must override a mix-in/accessor marker.
+                return ann.enabled()
+                        ? new io.hyperfoil.tools.jjq.mapper.spi.UnwrappedSpec(
+                                ann.prefix(), ann.suffix())
+                        : null;
             }
         }
         return null;
@@ -112,9 +120,9 @@ public class JacksonAnnotationBridge implements AnnotationBridge {
     @Override
     public boolean isRawValue(AnnotatedElement element) {
         for (AnnotatedElement candidate : selfThenAccessors(element)) {
-            if (candidate.getAnnotation(com.fasterxml.jackson.annotation.JsonRawValue.class) != null) {
-                return true;
-            }
+            com.fasterxml.jackson.annotation.JsonRawValue ann =
+                    candidate.getAnnotation(com.fasterxml.jackson.annotation.JsonRawValue.class);
+            if (ann != null) return ann.value();
         }
         return false;
     }

@@ -169,10 +169,14 @@ class UnwrappedTest {
     @Test
     void anySetterDoesNotSeeClaimedKeys() {
         AnyBean bean = mapper.fromJson(
-                "{\"name\":\"n\",\"a_city\":\"Prague\",\"other\":1}", AnyBean.class);
+                "{\"name\":\"n\",\"a_city\":\"Prague\",\"a_bogus\":1,\"other\":2}",
+                AnyBean.class);
         assertEquals("Prague", bean.address.city());
         assertTrue(bean.extras.containsKey("other"), bean.extras.toString());
         assertTrue(!bean.extras.containsKey("a_city"), bean.extras.toString());
+        // Affix-matching but unknown to the nested type: forwarded, not
+        // swallowed (review finding 1).
+        assertTrue(bean.extras.containsKey("a_bogus"), bean.extras.toString());
     }
 
     @Test
@@ -194,6 +198,168 @@ class UnwrappedTest {
     }
 
     public record WithScalar(String name, @JqUnwrapped String value) {}
+
+    public record Audit(String createdBy, String updatedBy) {}
+
+    public record Order(String id, @JqUnwrapped Address address,
+            @JqUnwrapped Audit audit) {}
+
+    public record Left(String x) {}
+
+    public record Right(String x) {}
+
+    public record TwoUnwrapped(String id, @JqUnwrapped Left left, @JqUnwrapped Right right) {}
+
+    public record Geo(String lat, String lon) {}
+
+    public record AddressWithGeo(String city, @JqUnwrapped Geo geo) {}
+
+    public record NestedUnwrapped(String id, @JqUnwrapped AddressWithGeo address,
+            @JqUnwrapped Audit audit) {}
+
+    public static class AnyUnprefixed {
+        public String name;
+        @JqUnwrapped
+        public Address address;
+        public final Map<String, Object> extras = new LinkedHashMap<>();
+
+        public AnyUnprefixed() {}
+
+        @JqAnySetter
+        public void extra(String key, Object value) {
+            extras.put(key, value);
+        }
+    }
+
+    public static class PrivateUnwrapped {
+        public String name;
+        @JqUnwrapped
+        private Address address;
+
+        public PrivateUnwrapped() {}
+
+        Address address() { return address; }
+    }
+
+    public record ReadOnlyUnwrapped(
+            String name,
+            @JqAccess(JqAccess.Access.READ_ONLY) @JqUnwrapped Address address) {}
+
+    public static class FieldOnlyCreator {
+        public final String name;
+        @JqUnwrapped
+        public final Address address;
+
+        @JqCreator
+        public FieldOnlyCreator(@JqName("name") String name,
+                @JqName("address") Address address) {
+            this.name = name;
+            this.address = address;
+        }
+    }
+
+    @Test
+    void multipleUnprefixedUnwrappedFieldsRouteByNestedKeys() {
+        // The first unprefixed field must not steal its sibling's keys.
+        Order order = mapper.fromJson(
+                "{\"id\":\"o\",\"city\":\"Prague\",\"createdBy\":\"a\",\"updatedBy\":\"b\"}",
+                Order.class);
+        assertEquals("Prague", order.address().city());
+        assertEquals("a", order.audit().createdBy());
+        assertEquals("b", order.audit().updatedBy());
+        assertEquals("{\"id\":\"o\",\"city\":\"Prague\",\"zip\":null,"
+                + "\"createdBy\":\"a\",\"updatedBy\":\"b\"}", mapper.toJson(order));
+    }
+
+    @Test
+    void nestedUnwrappedKeysRouteRecursively() {
+        // Claiming descends through the nested type's own unwrapped fields.
+        NestedUnwrapped value = mapper.fromJson(
+                "{\"id\":\"o\",\"city\":\"Prague\",\"lat\":\"50\",\"lon\":\"14\","
+                        + "\"createdBy\":\"a\",\"updatedBy\":\"b\"}",
+                NestedUnwrapped.class);
+        assertEquals("Prague", value.address().city());
+        assertEquals("50", value.address().geo().lat());
+        assertEquals("14", value.address().geo().lon());
+        assertEquals("a", value.audit().createdBy());
+        assertEquals("b", value.audit().updatedBy());
+    }
+
+    @Test
+    void multipleUnprefixedUnwrappedFieldsStrict() {
+        JqMapper strict = JqMapper.builder().failOnUnknownProperties(true).build();
+        Order order = strict.fromJson(
+                "{\"id\":\"o\",\"city\":\"Prague\",\"createdBy\":\"a\",\"updatedBy\":\"b\"}",
+                Order.class);
+        assertEquals("Prague", order.address().city());
+        assertEquals("a", order.audit().createdBy());
+    }
+
+    @Test
+    void unprefixedUnwrappedForwardsUnclaimedKeysToAnySetter() {
+        AnyUnprefixed bean = mapper.fromJson(
+                "{\"name\":\"n\",\"city\":\"Prague\",\"other\":1}", AnyUnprefixed.class);
+        assertEquals("Prague", bean.address.city());
+        assertTrue(bean.extras.containsKey("other"), bean.extras.toString());
+        assertTrue(!bean.extras.containsKey("city"), bean.extras.toString());
+    }
+
+    @Test
+    void unwrappedDeclarationNameIsForwardedNotSwallowed() {
+        AnyUnprefixed bean = mapper.fromJson(
+                "{\"name\":\"n\",\"address\":{\"city\":\"Prague\"}}", AnyUnprefixed.class);
+        // The declaration name is not a document key: it is forwarded (the
+        // unwrapped value itself is always constructed, hence an empty one).
+        assertNotNull(bean.address);
+        assertTrue(bean.extras.containsKey("address"), bean.extras.toString());
+    }
+
+    @Test
+    void serializationCollisionKeepsEnclosingProperty() {
+        // No duplicate keys, no overwrite: the enclosing property wins.
+        String json = mapper.toJson(new Collision("X", new Address("Prague", "11000")));
+        assertEquals("{\"city\":\"X\",\"zip\":\"11000\"}", json);
+        assertEquals(json, mapper.toJqValue(new Collision("X", new Address("Prague", "11000")))
+                .toJsonString());
+    }
+
+    @Test
+    void twoUnwrappedFieldsWithSameKeyStayUnique() {
+        String json = mapper.toJson(new TwoUnwrapped("i",
+                new Left("a"), new Right("b")));
+        assertEquals("{\"id\":\"i\",\"x\":\"b\"}", json);
+    }
+
+    @Test
+    void privateAccessorlessUnwrappedSerializes() {
+        // #95.2 opt-in: the explicit unwrapped marker keeps the field.
+        PrivateUnwrapped bean = new PrivateUnwrapped();
+        bean.name = "n";
+        bean.address = new Address("Prague", "11000");
+        assertEquals("{\"name\":\"n\",\"city\":\"Prague\",\"zip\":\"11000\"}",
+                mapper.toJson(bean));
+    }
+
+    @Test
+    void readOnlyUnwrappedComponentStaysNull() {
+        ReadOnlyUnwrapped value = mapper.fromJson(
+                "{\"name\":\"n\",\"city\":\"Prague\"}", ReadOnlyUnwrapped.class);
+        assertEquals("n", value.name());
+        assertNull(value.address());
+    }
+
+    @Test
+    void creatorParameterInheritsFieldUnwrappedMarker() {
+        // Jackson style: the marker sits on the field; the creator parameter
+        // binds the gathered object.
+        FieldOnlyCreator bound = mapper.fromJson(
+                "{\"name\":\"n\",\"city\":\"Prague\"}", FieldOnlyCreator.class);
+        assertEquals("n", bound.name);
+        assertNotNull(bound.address);
+        assertEquals("Prague", bound.address.city());
+        assertEquals("{\"name\":\"n\",\"city\":\"Prague\",\"zip\":null}",
+                mapper.toJson(bound));
+    }
 
     @Test
     void bindingSchemaDisqualifiesUnwrapped() {

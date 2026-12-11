@@ -159,7 +159,9 @@ public class JqMappedMessageBodyReader implements MessageBodyReader<Object> {
                 return null;
             }
             try {
-                return mapper.fromJqValue(value, genericType);
+                // Document-level bind: honors UNWRAP_ROOT_VALUE, unlike the
+                // structural fromJqValue (review finding 7).
+                return mapper.fromJqValueDocument(value, genericType);
             } catch (JqMapperException e) {
                 throw JqBadRequestException.of("Cannot bind JSON request body", e);
             }
@@ -212,7 +214,9 @@ public class JqMappedMessageBodyReader implements MessageBodyReader<Object> {
                 return null;
             }
             try {
-                return mapper.fromJqValue(value, genericType);
+                // Document-level bind: honors UNWRAP_ROOT_VALUE, unlike the
+                // structural fromJqValue (review finding 7).
+                return mapper.fromJqValueDocument(value, genericType);
             } catch (JqMapperException e) {
                 throw JqBadRequestException.of("Cannot bind JSON request body", e);
             }

@@ -134,6 +134,12 @@ public class JqMappedMessageBodyWriter implements MessageBodyWriter<Object> {
      * @param out    the target buffer
      */
     public static void serializeBody(JqMapper mapper, Object value, Class<?> type, BytOutput out) {
+        if (mapper.isWrapRootValue()) {
+            // Root envelope is a document concern: the per-shape append
+            // entry points below stay structural (review finding 7).
+            out.writeBytes(mapper.toJsonBytes(value));
+            return;
+        }
         // Each mapper entry point below manages its own single IdentityScope
         // without allocating a capturing lambda or double-entering ThreadLocal.
         if (CollectionSupport.isDirectlyMappable(type)) {

@@ -1962,6 +1962,13 @@ final class MappingCodeGenerator {
             sb.append("JqValues.internFieldName(\"").append(escapeJava(knownNames.get(i))).append("\")");
         }
         sb.append(");\n");
+        // Enclosing @JqUnwrapped key claiming (issue #291 review): the
+        // mapping declares which wire names it binds. Any-setter mappings
+        // keep the base null (open) — every key is accepted.
+        sb.append("\n    @Override\n")
+          .append("    public java.util.Set<String> knownWireNames() {\n")
+          .append("        return _STRICT_KNOWN;\n")
+          .append("    }\n");
     }
 
     /**

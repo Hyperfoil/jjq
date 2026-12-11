@@ -175,6 +175,26 @@ public final class JqMapper {
         return failOnUnknownProperties;
     }
 
+    /**
+     * Whether document writers envelope their output under the root name
+     * (Jackson {@code WRAP_ROOT_VALUE}, issue #291).
+     *
+     * @return true when root wrapping is enabled
+     */
+    public boolean isWrapRootValue() {
+        return wrapRootValue;
+    }
+
+    /**
+     * Whether document readers require and strip the root envelope
+     * (Jackson {@code UNWRAP_ROOT_VALUE}, issue #291).
+     *
+     * @return true when root unwrapping is enabled
+     */
+    public boolean isUnwrapRootValue() {
+        return unwrapRootValue;
+    }
+
     /** Whether any {@code Builder.registerConverter} entries are active (hot-path guard). */
     boolean hasRegisteredConverters() {
         return hasRegisteredConverters;
@@ -1384,6 +1404,7 @@ public final class JqMapper {
      */
     public <T> T fromDocument(JqDocument doc, Class<T> type) {
         if (doc == null || doc.type() == JqValue.Type.NULL) return null;
+        if (unwrapRootValue) return fromUnwrapped(doc.toJqValue(), type);
         // Wire scalars (issue #289): no mapping resolution.
         if (TypeConverter.WIRE_SCALAR_KINDS.contains(TypeConverter.resolveKind(type, type))) {
             return fromJqValue(doc.toJqValue(), type);
@@ -1456,7 +1477,10 @@ public final class JqMapper {
                                                         ParseOptions strictOptions) {
         java.util.Objects.requireNonNull(type, "type");
         boolean defaultStrict = strictOptions != null && strictOptions.equals(ParseOptions.defaults());
-        DirectReader<T> direct = (strictOptions == null || defaultStrict) ? resolveDirectReader(type) : null;
+        // Root envelopes are per record: generated readers cannot strip
+        // them, so unwrapping forces the document route (issue #291).
+        DirectReader<T> direct = !unwrapRootValue && (strictOptions == null || defaultStrict)
+                ? resolveDirectReader(type) : null;
         java.util.Iterator<T> it = new java.util.Iterator<>() {
             private boolean hasBuffered;
             private T buffered;
@@ -1498,7 +1522,7 @@ public final class JqMapper {
                         buffered = fromJsonStrict(raw, type);
                     } else {
                         JqValue v = JqValues.parseStrict(raw, strictOptions);
-                        buffered = (v instanceof JqNull) ? null : fromJqValue(v, type);
+                        buffered = (v instanceof JqNull) ? null : fromJqValueDocument(v, type);
                     }
                     hasBuffered = true;
                     return true;
@@ -2318,7 +2342,15 @@ public final class JqMapper {
 
     private void writeJsonInner(Object value, java.io.Writer writer) throws java.io.IOException {
         try (CharOutput out = CharOutput.acquire()) {
-            appendJson(value, out);
+            if (wrapRootValue && value != null) {
+                out.append('{');
+                out.appendJsonString(rootNameFor(value.getClass()));
+                out.append(':');
+                appendJson(value, out);
+                out.append('}');
+            } else {
+                appendJson(value, out);
+            }
             out.writeTo(writer);
         }
     }
@@ -2374,15 +2406,22 @@ public final class JqMapper {
     public byte[] toJsonBytes(Object value) {
         if (value == null) return new byte[]{'n', 'u', 'l', 'l'};
         BytOutput out = JqValues.acquireByteBuffer();
-        byte[] body;
         try {
-            appendJsonBytes(value, out);
-            body = JqValues.releaseByteBuffer(out);
+            if (wrapRootValue) {
+                // Envelope and body in one buffer (no second copy).
+                out.writeByte('{');
+                out.writeJsonString(rootNameFor(value.getClass()));
+                out.writeByte(':');
+                appendJsonBytes(value, out);
+                out.writeByte('}');
+            } else {
+                appendJsonBytes(value, out);
+            }
+            return JqValues.releaseByteBuffer(out);
         } catch (Throwable t) {
             JqValues.discardByteBuffer(out);
             throw t;
         }
-        return wrapRootValue ? wrapRootBytes(value.getClass(), body) : body;
     }
 
     /**
@@ -2390,11 +2429,27 @@ public final class JqMapper {
      * then bridges, then the simple class name (Jackson parity).
      */
     private String rootNameFor(Class<?> type) {
-        JqRootName nativeName = type.getAnnotation(JqRootName.class);
-        if (nativeName != null && !nativeName.value().isEmpty()) return nativeName.value();
+        // Jackson resolves class annotations through the superclass chain
+        // (annotation introspection, not @Inherited) and mix-ins supply
+        // what the target lacks (issue #291 review).
+        for (Class<?> level = type; level != null && level != Object.class;
+                level = level.getSuperclass()) {
+            JqRootName nativeName = level.getAnnotation(JqRootName.class);
+            if (nativeName != null && !nativeName.value().isEmpty()) return nativeName.value();
+        }
         for (AnnotationBridge bridge : bridges) {
             String name = bridge.resolveRootName(type);
             if (name != null && !name.isEmpty()) return name;
+        }
+        // Mix-ins supply what the target lacks, native first then bridges.
+        Class<?> mixin = mixInFor(type);
+        if (mixin != null) {
+            JqRootName mixinNative = mixin.getAnnotation(JqRootName.class);
+            if (mixinNative != null && !mixinNative.value().isEmpty()) return mixinNative.value();
+            for (AnnotationBridge bridge : bridges) {
+                String name = bridge.resolveRootName(mixin);
+                if (name != null && !name.isEmpty()) return name;
+            }
         }
         String simple = type.getSimpleName();
         return simple.isEmpty() ? type.getName() : simple;
@@ -2409,20 +2464,21 @@ public final class JqMapper {
         return sb.toString();
     }
 
-    /** WRAP_ROOT_VALUE under the runtime type's root name (byte writer). */
-    private byte[] wrapRootBytes(Class<?> runtimeType, byte[] body) {
-        BytOutput out = JqValues.acquireByteBuffer();
-        try {
-            out.writeByte('{');
-            out.writeJsonString(rootNameFor(runtimeType));
-            out.writeByte(':');
-            out.writeBytes(body);
-            out.writeByte('}');
-            return JqValues.releaseByteBuffer(out);
-        } catch (Throwable t) {
-            JqValues.discardByteBuffer(out);
-            throw t;
-        }
+    /**
+     * Bind a whole parsed document, honoring {@code unwrapRootValue}.
+     * Integrations that parse to a {@code JqValue} themselves (Jakarta /
+     * Quarkus REST readers) call this instead of {@code fromJqValue} so the
+     * envelope is validated and stripped exactly like the direct readers.
+     *
+     * @param value the parsed document (may be null)
+     * @param type  the target type
+     * @param <T>   the target type
+     * @return the bound value, or null for JSON null
+     */
+    @SuppressWarnings("unchecked")
+    public <T> T fromJqValueDocument(JqValue value, Type type) {
+        if (!unwrapRootValue) return fromJqValue(value, type);
+        return fromUnwrapped(value, type);
     }
 
     /**

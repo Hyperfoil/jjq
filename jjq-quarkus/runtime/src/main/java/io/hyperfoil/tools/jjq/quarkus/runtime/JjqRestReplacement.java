@@ -124,6 +124,12 @@ final class JjqRestReplacement {
      */
     static void serializeBody(JqMapper mapper, Object value, Class<?> type,
             BytOutput out, boolean restReplacement) {
+        if (mapper.isWrapRootValue()) {
+            // Document envelope (review finding 7): both modes serialize the
+            // same wrapped document.
+            out.writeBytes(mapper.toJsonBytes(value));
+            return;
+        }
         if (!restReplacement) {
             JqMappedMessageBodyWriter.serializeBody(mapper, value, type, out);
             return;

@@ -79,6 +79,20 @@ public abstract non-sealed class GeneratedMapping<T> implements Mapping<T> {
     public abstract Class<T> type();
 
     /**
+     * Wire names this generated mapping binds on deserialization
+     * (including ignored ones), or {@code null} when the mapping accepts
+     * arbitrary keys (any-setter, delegating creator) or does not expose
+     * them. An enclosing {@code @JqUnwrapped} property consults this to
+     * decide which document keys belong to the nested type (issue #291
+     * review).
+     *
+     * @return the bound wire names, or null when open/unknown
+     */
+    public java.util.Set<String> knownWireNames() {
+        return null;
+    }
+
+    /**
      * Optional compile-time generated {@link DirectReader} for single-pass
      * zero-tree bytes-to-target deserialization. Returns {@code null} when
      * the type is not direct-reader eligible (for example, types with

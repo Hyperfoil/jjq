@@ -130,6 +130,32 @@ class JacksonUnwrappedTest {
         assertEquals("Prague", bound.address().city());
     }
 
+    public static class DisableTarget {
+        public String name;
+        @JsonUnwrapped(enabled = false)
+        public Address address;
+
+        public DisableTarget() {}
+    }
+
+    public static abstract class DisableMixin {
+        @JsonUnwrapped
+        private Address address;
+    }
+
+    @Test
+    void targetDisabledOverridesMixInMarker() {
+        JqMapper mixed = JqMapper.builder()
+                .bridge(new JacksonAnnotationBridge())
+                .addMixIn(DisableTarget.class, DisableMixin.class)
+                .build();
+        DisableTarget bean = new DisableTarget();
+        bean.name = "Bob";
+        bean.address = new Address("Prague", "11000");
+        assertEquals("{\"name\":\"Bob\",\"address\":{\"city\":\"Prague\",\"zip\":\"11000\"}}",
+                mixed.toJson(bean));
+    }
+
     @Test
     void mixInAnnotationFlattens() {
         JqMapper mixed = JqMapper.builder()

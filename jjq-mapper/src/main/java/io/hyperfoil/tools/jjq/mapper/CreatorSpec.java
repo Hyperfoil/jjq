@@ -187,9 +187,13 @@ record CreatorSpec(MethodHandle spreader, FieldMapping[] params, boolean delegat
         String jsonName = name.intern();
         io.hyperfoil.tools.jjq.mapper.spi.UnwrappedSpec unwrapped = null;
         JqUnwrapped nativeUnwrapped = parameter.getAnnotation(JqUnwrapped.class);
-        if (nativeUnwrapped != null && nativeUnwrapped.enabled()) {
-            unwrapped = new io.hyperfoil.tools.jjq.mapper.spi.UnwrappedSpec(
-                    nativeUnwrapped.prefix(), nativeUnwrapped.suffix());
+        if (nativeUnwrapped != null) {
+            // Native wins even when disabled: an explicit enabled=false must
+            // not fall through to a bridge marker (review finding 4).
+            unwrapped = nativeUnwrapped.enabled()
+                    ? new io.hyperfoil.tools.jjq.mapper.spi.UnwrappedSpec(
+                            nativeUnwrapped.prefix(), nativeUnwrapped.suffix())
+                    : null;
         } else {
             for (AnnotationBridge bridge : bridges) {
                 unwrapped = bridge.resolveUnwrapped(parameter);
