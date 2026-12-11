@@ -823,7 +823,7 @@ public final class JqMapper {
      */
     @SuppressWarnings("unchecked")
     public <E> DirectReader<List<E>> directListReaderFor(Class<E> elementType) {
-        if (gatedType(elementType)) return null;
+        if (!hasDefaultParseOptions || gatedType(elementType)) return null;
         return (DirectReader<List<E>>) directListReaders.get(elementType);
     }
 
@@ -838,7 +838,7 @@ public final class JqMapper {
      */
     @SuppressWarnings("unchecked")
     public <E> DirectReader<E[]> directArrayReaderFor(Class<E> elementType) {
-        if (gatedType(elementType)) return null;
+        if (!hasDefaultParseOptions || gatedType(elementType)) return null;
         return (DirectReader<E[]>) directArrayReaders.get(elementType);
     }
 
@@ -1544,8 +1544,11 @@ public final class JqMapper {
                                                         ParseOptions strictOptions) {
         java.util.Objects.requireNonNull(type, "type");
         // Readers decode bytes without parse options and cannot strip root
-        // envelopes: only lenient, non-unwrapping streams use them.
-        DirectReader<T> direct = !unwrapRootValue && strictOptions == null
+        // envelopes: only non-unwrapping streams with default options use
+        // them (resolveDirectReader still gates custom mapper options).
+        boolean defaultStreamOptions = strictOptions == null
+                || strictOptions.equals(ParseOptions.defaults());
+        DirectReader<T> direct = !unwrapRootValue && defaultStreamOptions
                 ? resolveDirectReader(type) : null;
         java.util.Iterator<T> it = new java.util.Iterator<>() {
             private boolean hasBuffered;

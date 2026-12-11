@@ -77,6 +77,38 @@ class IoApiTest {
                 () -> mapper.fromJsonStrict("{\"name\":\"Bob\",\"x\":1,\"x\":2}", Point.class));
     }
 
+    public record Inner(String s) {}
+    public record Outer(Inner inner) {}
+    public record Elem(String v) {}
+
+    @Test
+    void customParseOptionsGateDirectPaths() {
+        JqMapper strict = JqMapper.builder()
+                .parseOptions(ParseOptions.defaults().withMaxDepth(1))
+                .build();
+        // Direct-readable record: the reflection plan must not bypass the
+        // depth limit (issue #294 review).
+        assertThrows(IllegalArgumentException.class,
+                () -> strict.fromJsonStrict("{\"inner\":{\"s\":\"x\"}}", Outer.class));
+        assertEquals(new Outer(new Inner("x")),
+                mapper.fromJsonStrict("{\"inner\":{\"s\":\"x\"}}", Outer.class));
+
+        // Registered list readers are gated the same way.
+        DirectReader<Elem> reader = new DirectReader<>() {
+            @Override
+            public Class<Elem> type() { return Elem.class; }
+
+            @Override
+            public Elem read(byte[] json, JqMapper m) { return new Elem("x"); }
+        };
+        JqMapper registered = JqMapper.builder()
+                .parseOptions(ParseOptions.defaults().withMaxDepth(1))
+                .registerDirectListReader(Elem.class, reader)
+                .build();
+        assertThrows(IllegalArgumentException.class, () -> registered.fromJsonStrict(
+                "[{\"v\":\"x\"}]", new TypeRef<List<Elem>>() {}.type()));
+    }
+
     @Test
     void convertValueClassAndType() {
         Map<String, Object> source = Map.of("name", "Bob", "x", 1);
