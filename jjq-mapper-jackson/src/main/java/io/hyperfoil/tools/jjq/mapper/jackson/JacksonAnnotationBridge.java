@@ -9,6 +9,7 @@ import com.fasterxml.jackson.annotation.JsonFormat;
 import com.fasterxml.jackson.annotation.JsonIdentityInfo;
 import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
+import com.fasterxml.jackson.annotation.JsonEnumDefaultValue;
 import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import com.fasterxml.jackson.annotation.ObjectIdGenerators;
@@ -149,6 +150,23 @@ public class JacksonAnnotationBridge implements AnnotationBridge {
             }
         }
         return null;
+    }
+
+    @Override
+    public String resolveEnumDefaultConstant(Class<?> enumType) {
+        String found = null;
+        for (java.lang.reflect.Field field : enumType.getDeclaredFields()) {
+            if (!field.isEnumConstant()) continue;
+            if (field.getAnnotation(JsonEnumDefaultValue.class) == null) continue;
+            if (found != null) {
+                throw new io.hyperfoil.tools.jjq.mapper.JqMapperException(
+                        "@JsonEnumDefaultValue on " + enumType.getName()
+                                + " is ambiguous: both " + found + " and "
+                                + field.getName() + " are marked");
+            }
+            found = field.getName();
+        }
+        return found;
     }
 
     @Override
@@ -957,6 +975,7 @@ public class JacksonAnnotationBridge implements AnnotationBridge {
                 "com.fasterxml.jackson.annotation.JsonBackReference",
                 "com.fasterxml.jackson.annotation.JsonCreator",
                 "com.fasterxml.jackson.annotation.JsonManagedReference",
+                "com.fasterxml.jackson.annotation.JsonEnumDefaultValue",
                 "com.fasterxml.jackson.annotation.JsonFormat",
                 "com.fasterxml.jackson.annotation.JsonIdentityInfo",
                 "com.fasterxml.jackson.annotation.JsonIgnore",

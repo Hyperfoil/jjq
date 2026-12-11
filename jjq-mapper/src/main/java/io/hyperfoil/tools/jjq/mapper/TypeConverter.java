@@ -500,6 +500,8 @@ public final class TypeConverter {
                 if (handlers.isPresent() && handlers.get().creator() != null) {
                     yield invokeCreator(handlers.get(), value, targetType, mapper);
                 }
+                String defaultConstant = handlers.isPresent()
+                        ? handlers.get().defaultConstant() : null;
                 if (value instanceof JqString s) {
                     // Wire names first (issue #95.1), then @JsonValue
                     // accessor reverse lookup (issue #290), then constant
@@ -548,7 +550,17 @@ public final class TypeConverter {
                             }
                         }
                     }
-                    yield Enum.valueOf((Class<? extends Enum>) targetType, s.stringValue());
+                    try {
+                        yield Enum.valueOf((Class<? extends Enum>) targetType, s.stringValue());
+                    } catch (IllegalArgumentException e) {
+                        if (defaultConstant != null) {
+                            // @JsonEnumDefaultValue fallback for unknown
+                            // string values (issue #292).
+                            yield Enum.valueOf((Class<? extends Enum>) targetType,
+                                    defaultConstant);
+                        }
+                        throw unknownEnum(targetType, s.stringValue());
+                    }
                 }
                 // Number input also participates in wire-name reverse
                 // lookup (issue #290): a @JsonValue int getCode() accessor
@@ -584,8 +596,10 @@ public final class TypeConverter {
                         }
                     }
                 }
-                if (value.isContainer()) throw mismatch(JqValue.Type.STRING, targetType.getSimpleName(), value);
-                yield null;
+                // Numbers/booleans/containers that matched no wire name,
+                // @JsonValue accessor or creator are shape mismatches —
+                // silently binding null hid producer bugs (issue #292).
+                throw mismatch(JqValue.Type.STRING, targetType.getSimpleName(), value);
             }
             case RECORD -> {
                 if (value == null || value instanceof JqNull) yield null;
@@ -1220,6 +1234,14 @@ public final class TypeConverter {
      * Build a shape-mismatch error: what was found vs what was expected.
      * The failure path is prepended while unwinding through nested structures.
      */
+    /** Unknown enum wire value with an actionable message (issue #292). */
+    private static JqMapperException unknownEnum(Class<?> enumType, String wireValue) {
+        java.util.StringJoiner known = new java.util.StringJoiner(", ");
+        for (Object constant : enumType.getEnumConstants()) known.add(String.valueOf(constant));
+        return new JqMapperException("Cannot bind '" + wireValue + "' to enum "
+                + enumType.getName() + " (known constants: " + known + ")");
+    }
+
     static ShapeMismatchException mismatch(JqValue.Type expectedType, String expected, JqValue actual) {
         return new ShapeMismatchException(expectedType,
                 actual == null ? JqValue.Type.NULL : actual.type(),
@@ -2329,7 +2351,8 @@ public final class TypeConverter {
      */
     public record EnumHandlers(Method valueAccessor, Executable creator,
                         Class<?> creatorArgClass, Type creatorArgType,
-                        java.util.Map<String, String> wireNames, EnumLeniency leniency) {}
+                        java.util.Map<String, String> wireNames, EnumLeniency leniency,
+                        String defaultConstant) {}
 
     /**
      * Native {@code @JqEnum} leniency policy (null when the annotation is
@@ -2356,6 +2379,11 @@ public final class TypeConverter {
     public static java.util.Optional<EnumHandlers> resolveEnumHandlers(
             Class<?> type, List<io.hyperfoil.tools.jjq.mapper.spi.AnnotationBridge> bridges) {
         EnumLeniency leniency = resolveEnumLeniency(type, bridges);
+        String defaultConstant = null;
+        for (io.hyperfoil.tools.jjq.mapper.spi.AnnotationBridge bridge : bridges) {
+            defaultConstant = bridge.resolveEnumDefaultConstant(type);
+            if (defaultConstant != null) break;
+        }
         Method accessor = null;
         Executable creator = null;
         for (io.hyperfoil.tools.jjq.mapper.spi.AnnotationBridge bridge : bridges) {
@@ -2379,11 +2407,13 @@ public final class TypeConverter {
             }
             if (accessor != null && (creator != null || leniency != null)) break;
         }
-        if (accessor == null && creator == null && leniency == null) {
+        if (accessor == null && creator == null && leniency == null
+                && defaultConstant == null) {
             java.util.Map<String, String> wireOnly =
                     resolveEnumWireNames(type, bridges);
             if (wireOnly.isEmpty()) return java.util.Optional.empty();
-            return java.util.Optional.of(new EnumHandlers(null, null, null, null, wireOnly, null));
+            return java.util.Optional.of(
+                    new EnumHandlers(null, null, null, null, wireOnly, null, null));
         }
         Class<?> argClass = null;
         Type argType = null;
@@ -2392,7 +2422,7 @@ public final class TypeConverter {
             argClass = rawClass(argType);
         }
         return java.util.Optional.of(new EnumHandlers(accessor, creator, argClass, argType,
-                resolveEnumWireNames(type, bridges), leniency));
+                resolveEnumWireNames(type, bridges), leniency, defaultConstant));
     }
 
     /**

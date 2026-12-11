@@ -126,11 +126,13 @@ class DirectReaderOptionalTest {
                 readDirect(reader, "{}"));
         assertEquals(new OptionalComposite(Optional.empty(), Optional.empty()),
                 readDirect(reader, "{\"inner\":null,\"color\":null}"));
-        // Non-string enum value falls back; the tree binds empty (numbers
-        // coerce to null inside Optional.ofNullable).
+        // Non-string enum values are shape mismatches (issue #292): the
+        // reader falls back and the tree reports the failure.
         Outcome number = drive(reader, "{\"color\":5}");
         assertTrue(number.fellBack());
-        assertEquals(new OptionalComposite(Optional.empty(), Optional.empty()), number.value());
+        assertThrows(RuntimeException.class, () -> oracle.fromJqValue(
+                JqValues.parseStrict("{\"color\":5}".getBytes(StandardCharsets.UTF_8)),
+                OptionalComposite.class));
         // Unknown constant falls back for the tree's error.
         Outcome unknown = drive(reader, "{\"color\":\"PURPLE\"}");
         assertTrue(unknown.fellBack());

@@ -140,8 +140,8 @@ class DirectReaderWireEnumTest {
         RuntimeException e = assertThrows(RuntimeException.class, () -> oracle.fromJqValue(
                 JqValues.parseStrict(doc.getBytes(StandardCharsets.UTF_8)),
                 WireEnumCollections.class));
-        assertTrue(e.getMessage().contains("No enum constant"), e.getMessage());
-        assertTrue(e.getMessage().contains("zz"), e.getMessage());
+        assertTrue(e.getMessage().contains("Cannot bind 'zz'"), e.getMessage());
+        assertTrue(e.getMessage().contains("known constants"), e.getMessage());
     }
 
     /**

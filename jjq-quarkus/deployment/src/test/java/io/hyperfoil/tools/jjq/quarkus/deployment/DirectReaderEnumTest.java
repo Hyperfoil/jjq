@@ -97,19 +97,19 @@ class DirectReaderEnumTest {
     }
 
     @Test
-    void numberValuesFallBackAndTreeBindsNull() throws Throwable {
+    void nonStringValuesFallBackForTheTreeMismatch() throws Throwable {
         DirectReader<?> reader = DirectReaderGenerationTest.loadReader(WithEnums.class);
-        // The tree path's ENUM tail binds null for non-string scalars
-        // (only containers mismatch); the reader falls back so the tree
-        // reproduces exactly that.
-        String doc = "{\"name\":\"ann\",\"color\":5}";
-        Outcome outcome = drive(reader, doc);
-        assertTrue(outcome.fellBack(), doc);
-        assertEquals(new WithEnums("ann", null, null, null), outcome.value());
-        // Booleans share the null-binding tail.
-        Outcome bool = drive(reader, "{\"name\":\"ann\",\"color\":true}");
-        assertTrue(bool.fellBack());
-        assertEquals(new WithEnums("ann", null, null, null), bool.value());
+        // Non-string scalars are shape mismatches (issue #292): the reader
+        // falls back and the tree reports the failure.
+        for (String doc : new String[] {
+                "{\"name\":\"ann\",\"color\":5}",
+                "{\"name\":\"ann\",\"color\":true}",
+        }) {
+            Outcome outcome = drive(reader, doc);
+            assertTrue(outcome.fellBack(), doc);
+            assertThrows(RuntimeException.class, () -> oracle.fromJqValue(
+                    JqValues.parseStrict(doc.getBytes(StandardCharsets.UTF_8)), WithEnums.class));
+        }
     }
 
     @Test

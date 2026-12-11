@@ -110,7 +110,7 @@ class JjqEnumBindingTest {
                 (name, data) -> {
                 },
                 AUTH_TYPE,
-                new TypeConverter.EnumHandlers(null, null, null, null, Map.of(), null)));
+                new TypeConverter.EnumHandlers(null, null, null, null, Map.of(), null, null)));
     }
 
     @Test

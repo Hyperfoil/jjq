@@ -207,6 +207,22 @@ public interface AnnotationBridge {
     }
 
     /**
+     * The enum constant marked as the fallback for unknown wire values
+     * (issue #292): Jackson's {@code @JsonEnumDefaultValue}. Applied when a
+     * string does not match any wire name, constant name, or lenient
+     * normalization.
+     *
+     * <p>The default implementation returns {@code null} (no fallback —
+     * unknown values fail).</p>
+     *
+     * @param enumType the enum class
+     * @return the constant name, or null
+     */
+    default String resolveEnumDefaultConstant(Class<?> enumType) {
+        return null;
+    }
+
+    /**
      * Whether this element is excluded from serialization
      * (Jackson's {@code @JsonProperty(access = WRITE_ONLY)} equivalent).
      *
