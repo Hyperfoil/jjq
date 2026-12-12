@@ -3,6 +3,7 @@ package io.hyperfoil.tools.jjq.quarkus.runtime;
 import io.hyperfoil.tools.jjq.mapper.JqMapper;
 import io.hyperfoil.tools.jjq.value.JqValue;
 import io.hyperfoil.tools.jjq.value.JqValues;
+import io.hyperfoil.tools.jjq.value.PrettyPrintOptions;
 import jakarta.inject.Inject;
 import jakarta.inject.Singleton;
 import jakarta.ws.rs.Produces;
@@ -61,7 +62,7 @@ public class JjqValueClientMessageBodyWriter implements MessageBodyWriter<JqValu
             return;
         }
         if (mapper != null && mapper.isPrettyPrint()) {
-            entityStream.write(JqValues.toPrettyJsonString(value)
+            entityStream.write(JqValues.toPrettyJsonString(value, PrettyPrintOptions.JACKSON)
                     .getBytes(StandardCharsets.UTF_8));
             return;
         }

@@ -438,6 +438,13 @@ public class JjqProcessor {
             throw new IllegalStateException("jjq: ServiceLoader bridge " + className
                     + " does not implement AnnotationBridge");
         }
+        int modifiers = cls.getModifiers();
+        if (!Modifier.isPublic(modifiers) || Modifier.isAbstract(modifiers)
+                || cls.isInterface()) {
+            throw new IllegalStateException("jjq: ServiceLoader bridge " + className
+                    + " must be a public concrete class; the generated producer constructs"
+                    + " it directly.");
+        }
         try {
             cls.getConstructor();
         } catch (NoSuchMethodException e) {
@@ -457,9 +464,8 @@ public class JjqProcessor {
      * applications and the reflective path (which sees every bridge)
      * serves the types instead (issue #295).
      *
-     * @param index        the combined index
-     * @param dependencies the application model dependencies
-     * @param cl           the deployment classloader
+     * @param index the combined index
+     * @param cl    the deployment classloader
      * @return true when a custom bridge is present
      */
     static boolean customBridgePresent(IndexView index, ClassLoader cl) {

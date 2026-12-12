@@ -4,6 +4,7 @@ import io.hyperfoil.tools.jjq.mapper.JqMapper;
 import io.hyperfoil.tools.jjq.value.BytOutput;
 import io.hyperfoil.tools.jjq.value.JqValue;
 import io.hyperfoil.tools.jjq.value.JqValues;
+import io.hyperfoil.tools.jjq.value.PrettyPrintOptions;
 import jakarta.inject.Inject;
 import jakarta.inject.Singleton;
 import jakarta.ws.rs.Produces;
@@ -78,7 +79,7 @@ public class JjqValueServerMessageBodyWriter implements ServerMessageBodyWriter<
         BytOutput out = JqValues.acquireByteBufferFor(value.estimatedSizeInBytes());
         try {
             if (mapper != null && mapper.isPrettyPrint()) {
-                out.writeUTF8(JqValues.toPrettyJsonString(value));
+                out.writeUTF8(JqValues.toPrettyJsonString(value, PrettyPrintOptions.JACKSON));
             } else {
                 value.appendToBytes(out);
             }
@@ -98,7 +99,7 @@ public class JjqValueServerMessageBodyWriter implements ServerMessageBodyWriter<
             return;
         }
         if (mapper != null && mapper.isPrettyPrint()) {
-            entityStream.write(JqValues.toPrettyJsonString(value)
+            entityStream.write(JqValues.toPrettyJsonString(value, PrettyPrintOptions.JACKSON)
                     .getBytes(StandardCharsets.UTF_8));
             return;
         }

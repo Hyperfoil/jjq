@@ -114,6 +114,32 @@ class JjqProducerGenerationTest {
         }
     }
 
+    /** Package-private + abstract: has a public constructor but is not constructible. */
+    abstract static class InaccessibleBridge implements AnnotationBridge {
+        public InaccessibleBridge() {
+        }
+
+        @Override
+        public String resolveFieldName(AnnotatedElement element) {
+            return null;
+        }
+
+        @Override
+        public boolean isIgnored(AnnotatedElement element) {
+            return false;
+        }
+
+        @Override
+        public JqInclude.Include resolveInclusion(AnnotatedElement element) {
+            return null;
+        }
+
+        @Override
+        public JqNaming.Strategy resolveNaming(Class<?> type) {
+            return null;
+        }
+    }
+
     @Test
     void serviceLoaderBridgeNeedsPublicNoArgConstructor() {
         ClassLoader cl = getClass().getClassLoader();
@@ -121,6 +147,8 @@ class JjqProducerGenerationTest {
                 AliasBridge.class.getName(), cl));
         assertThrows(IllegalStateException.class, () -> JjqProcessor.validateServiceBridge(
                 NoNoArgBridge.class.getName(), cl));
+        assertThrows(IllegalStateException.class, () -> JjqProcessor.validateServiceBridge(
+                InaccessibleBridge.class.getName(), cl));
     }
 
     @Test

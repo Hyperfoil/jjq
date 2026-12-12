@@ -1,0 +1,36 @@
+package io.hyperfoil.tools.jjq.quarkus.deployment;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.RegisterExtension;
+
+import io.hyperfoil.tools.jjq.mapper.JqMapper;
+import io.hyperfoil.tools.jjq.quarkus.test.Alias;
+import io.hyperfoil.tools.jjq.quarkus.test.AliasBridge;
+import io.hyperfoil.tools.jjq.quarkus.test.AliasedBean;
+import io.quarkus.test.QuarkusExtensionTest;
+import jakarta.inject.Inject;
+
+/**
+ * A custom {@code AnnotationBridge} supplied only as a CDI bean (no
+ * {@code META-INF/services} file) is registered on the application mapper
+ * (issue #295).
+ */
+class JjqCdiBridgeTest {
+
+    @RegisterExtension
+    static final QuarkusExtensionTest UNIT_TEST = new QuarkusExtensionTest()
+            .withApplicationRoot(jar -> jar.addClasses(
+                    Alias.class, AliasBridge.class, AliasedBean.class));
+
+    @Inject
+    JqMapper mapper;
+
+    @Test
+    void cdiOnlyBridgeRenames() {
+        assertEquals(new AliasedBean("x"),
+                mapper.fromJson("{\"wire_name\":\"x\"}", AliasedBean.class));
+        assertEquals("{\"wire_name\":\"x\"}", mapper.toJson(new AliasedBean("x")));
+    }
+}
