@@ -119,6 +119,66 @@ class IoApiTest {
         assertNull(mapper.convertValue(null, Point.class));
     }
 
+    @Test
+    void streamGenericTypeOverloads() {
+        java.lang.reflect.Type listOfPoints = new TypeRef<List<Point>>() {}.type();
+        java.lang.reflect.Type mapOfInts = new TypeRef<Map<String, Integer>>() {}.type();
+
+        // NDJSON of List<Point> (lenient)
+        String ndjson = "[{\"name\":\"a\",\"x\":1}]\n[{\"name\":\"b\",\"x\":2}]\n";
+        boolean[] closed = {false};
+        ByteArrayInputStream in = new ByteArrayInputStream(ndjson.getBytes(StandardCharsets.UTF_8)) {
+            @Override
+            public void close() throws java.io.IOException {
+                closed[0] = true;
+                super.close();
+            }
+        };
+        List<List<Point>> streamed;
+        try (var s = mapper.<List<Point>>streamFromJson(in, listOfPoints)) {
+            streamed = s.toList();
+        }
+        assertTrue(closed[0]);
+        assertEquals(List.of(List.of(new Point("a", 1)), List.of(new Point("b", 2))), streamed);
+
+        // Strict NDJSON of Map<String, Integer> with custom ParseOptions (KEEP_LAST)
+        String strictNdjson = "{\"a\":1,\"a\":2}\n{\"b\":3}\n";
+        ParseOptions keepLast = ParseOptions.defaults()
+                .withDuplicatePolicy(ParseOptions.DuplicatePolicy.KEEP_LAST);
+        try (var s = mapper.<Map<String, Integer>>streamFromJsonStrict(
+                new ByteArrayInputStream(strictNdjson.getBytes(StandardCharsets.UTF_8)),
+                mapOfInts, keepLast)) {
+            assertEquals(List.of(Map.of("a", 2), Map.of("b", 3)), s.toList());
+        }
+        // Default strict rejects duplicates on generic Type streams.
+        assertThrows(IllegalArgumentException.class, () -> {
+            try (var s = mapper.<Map<String, Integer>>streamFromJsonStrict(
+                    new ByteArrayInputStream(strictNdjson.getBytes(StandardCharsets.UTF_8)),
+                    mapOfInts)) {
+                s.toList();
+            }
+        });
+
+        // Top-level JSON array of Map<String, Integer> (lenient & strict)
+        String arrJson = "[{\"a\":1},{\"b\":2}]";
+        try (var s = mapper.<Map<String, Integer>>streamArrayFromJson(
+                new ByteArrayInputStream(arrJson.getBytes(StandardCharsets.UTF_8)),
+                mapOfInts)) {
+            assertEquals(List.of(Map.of("a", 1), Map.of("b", 2)), s.toList());
+        }
+        try (var s = mapper.<Map<String, Integer>>streamArrayFromJsonStrict(
+                new ByteArrayInputStream(arrJson.getBytes(StandardCharsets.UTF_8)),
+                mapOfInts)) {
+            assertEquals(List.of(Map.of("a", 1), Map.of("b", 2)), s.toList());
+        }
+        // Raw Class passed as Type delegates to streamMapped cleanly.
+        try (var s = mapper.<Point>streamArrayFromJsonStrict(
+                new ByteArrayInputStream("[{\"name\":\"a\",\"x\":1}]".getBytes(StandardCharsets.UTF_8)),
+                (java.lang.reflect.Type) Point.class)) {
+            assertEquals(List.of(new Point("a", 1)), s.toList());
+        }
+    }
+
     /** Minimal TypeReference-alike. */
     private abstract static class TypeRef<T> {
         java.lang.reflect.Type type() {

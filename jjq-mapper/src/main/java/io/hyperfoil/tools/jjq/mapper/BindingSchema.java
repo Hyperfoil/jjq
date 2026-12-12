@@ -494,8 +494,10 @@ public final class BindingSchema {
         // configuration throws here, preserving existing failure behavior.
         PolySerInfo member = PolyMapping.resolvePolyMember(raw, mapper.bridges());
         ClassMapping<?> mapping = raw.isRecord()
-                ? ClassMapping.forRecord(raw, mapper.mixInFor(raw), mapper.bridges(), member)
-                : ClassMapping.forClass(raw, mapper.mixInFor(raw), mapper.bridges(), member);
+                ? ClassMapping.forRecord(raw, mapper.mixInFor(raw), mapper.bridges(), member,
+                        mapper.mappingDefaults())
+                : ClassMapping.forClass(raw, mapper.mixInFor(raw), mapper.bridges(), member,
+                        mapper.mappingDefaults());
 
         List<String> reasons = new ArrayList<>();
         if (member != null) {

@@ -113,6 +113,9 @@ public final class JqMapper {
     private final boolean acceptSingleValueAsArray;
     private final boolean failOnNullForPrimitives;
     private final boolean orderMapEntriesByKeys;
+    private final boolean writeDatesAsTimestamps;
+    private final boolean failOnEmptyBeans;
+    private final MappingDefaults mappingDefaults;
     // Type-keyed global converters (issue #288): consulted before every
     // built-in kind and structural strategy on both binding directions.
     // Immutable after build; the has-converters flag below keeps the hot
@@ -153,20 +156,23 @@ public final class JqMapper {
 
     private JqMapper(List<AnnotationBridge> bridges) {
         this(bridges, false, false, false, false, null,
-                false, false, false, false, false, false,
+                false, false, false, false, false, false, false, false,
+                MappingDefaults.DEFAULTS,
                 java.util.Map.of(), java.util.Map.of());
     }
 
     private JqMapper(List<AnnotationBridge> bridges, boolean failOnUnknownProperties) {
         this(bridges, failOnUnknownProperties, false, false, false, null,
-                false, false, false, false, false, false,
+                false, false, false, false, false, false, false, false,
+                MappingDefaults.DEFAULTS,
                 java.util.Map.of(), java.util.Map.of());
     }
 
     private JqMapper(List<AnnotationBridge> bridges, boolean failOnUnknownProperties,
             java.util.Map<Class<?>, ValueConverter<?>> registeredConverters) {
         this(bridges, failOnUnknownProperties, false, false, false, null,
-                false, false, false, false, false, false,
+                false, false, false, false, false, false, false, false,
+                MappingDefaults.DEFAULTS,
                 registeredConverters, java.util.Map.of());
     }
 
@@ -179,6 +185,9 @@ public final class JqMapper {
             boolean acceptSingleValueAsArray,
             boolean failOnNullForPrimitives,
             boolean orderMapEntriesByKeys,
+            boolean writeDatesAsTimestamps,
+            boolean failOnEmptyBeans,
+            MappingDefaults mappingDefaults,
             java.util.Map<Class<?>, ValueConverter<?>> registeredConverters,
             java.util.Map<Class<?>, Class<?>> mixins) {
         this.bridges = bridges;
@@ -195,10 +204,13 @@ public final class JqMapper {
         this.acceptSingleValueAsArray = acceptSingleValueAsArray;
         this.failOnNullForPrimitives = failOnNullForPrimitives;
         this.orderMapEntriesByKeys = orderMapEntriesByKeys;
+        this.writeDatesAsTimestamps = writeDatesAsTimestamps;
+        this.failOnEmptyBeans = failOnEmptyBeans;
+        this.mappingDefaults = mappingDefaults != null ? mappingDefaults : MappingDefaults.DEFAULTS;
         this.fastPathsAllowed = hasDefaultParseOptions
                 && !acceptCaseInsensitiveProperties && !acceptCaseInsensitiveEnums
                 && !readUnknownEnumValuesAsNull && !acceptSingleValueAsArray
-                && !failOnNullForPrimitives;
+                && !failOnNullForPrimitives && !this.mappingDefaults.hasOverrides();
         this.registeredConverters = registeredConverters;
         this.hasRegisteredConverters = !registeredConverters.isEmpty();
         this.mixins = mixins;
@@ -287,6 +299,49 @@ public final class JqMapper {
     /** Map entries serialize sorted by wire key (issue #294). */
     public boolean isOrderMapEntriesByKeys() {
         return orderMapEntriesByKeys;
+    }
+
+    /** Mapper-wide property naming strategy (issue #294). */
+    public JqNaming.Strategy namingStrategy() {
+        return mappingDefaults.namingStrategy() != null
+                ? mappingDefaults.namingStrategy() : JqNaming.Strategy.IDENTITY;
+    }
+
+    /** Mapper-wide serialization inclusion default (issue #294). */
+    public JqInclude.Include inclusion() {
+        return mappingDefaults.inclusion() != null
+                ? mappingDefaults.inclusion() : JqInclude.Include.ALWAYS;
+    }
+
+    /** Mapper-wide alphabetic property ordering default (issue #294). */
+    public boolean isSortPropertiesAlphabetically() {
+        return mappingDefaults.sortPropertiesAlphabetically();
+    }
+
+    /** Mapper-wide timezone default for {@code @JqFormat} / temporal binding (issue #294). */
+    public java.time.ZoneId defaultTimeZone() {
+        return mappingDefaults.defaultTimeZone() != null
+                ? mappingDefaults.defaultTimeZone() : java.time.ZoneOffset.UTC;
+    }
+
+    /** True when a non-null mapper-wide default timezone was configured. */
+    boolean hasCustomDefaultTimeZone() {
+        return mappingDefaults.defaultTimeZone() != null;
+    }
+
+    /** Temporal values serialize as numeric timestamps (issue #294). */
+    public boolean isWriteDatesAsTimestamps() {
+        return writeDatesAsTimestamps;
+    }
+
+    /** Serializing a bean with no visible properties fails (issue #294). */
+    public boolean isFailOnEmptyBeans() {
+        return failOnEmptyBeans;
+    }
+
+    /** Introspection defaults threaded into ClassMapping / BindingSchema. */
+    MappingDefaults mappingDefaults() {
+        return mappingDefaults;
     }
 
     /** Whether any {@code Builder.registerConverter} entries are active (hot-path guard). */
@@ -443,6 +498,12 @@ public final class JqMapper {
         private boolean acceptSingleValueAsArray;
         private boolean failOnNullForPrimitives;
         private boolean orderMapEntriesByKeys;
+        private JqNaming.Strategy namingStrategy;
+        private JqInclude.Include inclusion;
+        private boolean sortPropertiesAlphabetically;
+        private java.time.ZoneId defaultTimeZone;
+        private boolean writeDatesAsTimestamps;
+        private boolean failOnEmptyBeans;
 
         private Builder() {}
 
@@ -801,6 +862,90 @@ public final class JqMapper {
         }
 
         /**
+         * Global property naming strategy applied to types without an
+         * explicit {@code @JqNaming}, bridge, or mix-in naming declaration
+         * (Jackson {@code setPropertyNamingStrategy}, #294).
+         *
+         * @param strategy the naming strategy (null or IDENTITY resets to default)
+         * @return this builder for chaining
+         */
+        public Builder namingStrategy(JqNaming.Strategy strategy) {
+            this.namingStrategy = strategy == JqNaming.Strategy.IDENTITY ? null : strategy;
+            return this;
+        }
+
+        /**
+         * Global serialization inclusion policy applied to types/fields
+         * without an explicit {@code @JqInclude}, bridge, or mix-in inclusion
+         * declaration (Jackson {@code setSerializationInclusion}, #294).
+         *
+         * @param inclusion the inclusion policy (null or ALWAYS resets to default)
+         * @return this builder for chaining
+         */
+        public Builder inclusion(JqInclude.Include inclusion) {
+            this.inclusion = inclusion == JqInclude.Include.ALWAYS ? null : inclusion;
+            return this;
+        }
+
+        /**
+         * Sort serialized bean/record properties alphabetically by wire name
+         * unless an explicit {@code @JqOrder} / {@code @JsonPropertyOrder}
+         * opts out (Jackson {@code SORT_PROPERTIES_ALPHABETICALLY}, #294).
+         *
+         * @param sort true to sort properties alphabetically
+         * @return this builder for chaining
+         */
+        public Builder sortPropertiesAlphabetically(boolean sort) {
+            this.sortPropertiesAlphabetically = sort;
+            return this;
+        }
+
+        /**
+         * Default timezone for {@code @JqFormat} / {@code @JsonFormat}
+         * patterns that omit an explicit timezone, as well as epoch-based
+         * {@code OffsetDateTime} / {@code ZonedDateTime} / {@code Calendar}
+         * binding (Jackson {@code setTimeZone}, #294).
+         *
+         * @param zone the default zone (null resets to UTC)
+         * @return this builder for chaining
+         */
+        public Builder defaultTimeZone(java.time.ZoneId zone) {
+            this.defaultTimeZone = zone;
+            return this;
+        }
+
+        /**
+         * Serialize temporal values ({@code Instant}, {@code OffsetDateTime},
+         * {@code ZonedDateTime}, {@code LocalDate}, {@code LocalTime},
+         * {@code LocalDateTime}, {@code Year}, {@code YearMonth},
+         * {@code MonthDay}, {@code OffsetTime}, {@code java.sql.Date},
+         * {@code java.sql.Time}) as numeric timestamps / Jackson JSR-310
+         * numeric arrays instead of ISO-8601 strings (Jackson
+         * {@code WRITE_DATES_AS_TIMESTAMPS}, #294). Explicit {@code @JqFormat}
+         * patterns keep priority.
+         *
+         * @param asTimestamps true to emit numeric timestamps
+         * @return this builder for chaining
+         */
+        public Builder writeDatesAsTimestamps(boolean asTimestamps) {
+            this.writeDatesAsTimestamps = asTimestamps;
+            return this;
+        }
+
+        /**
+         * Fail serialization when a bean/record exposes no serializable
+         * properties, {@code @JqAnyGetter}, {@code @JsonValue}, or
+         * polymorphic discriminator (Jackson {@code FAIL_ON_EMPTY_BEANS}, #294).
+         *
+         * @param fail true to fail on empty beans
+         * @return this builder for chaining
+         */
+        public Builder failOnEmptyBeans(boolean fail) {
+            this.failOnEmptyBeans = fail;
+            return this;
+        }
+
+        /**
          * Build the mapper with all registered mappings and bridges.
          * Types not pre-registered will still fall back to {@code Class.forName()}
          * discovery and reflection-based mapping.
@@ -808,14 +953,19 @@ public final class JqMapper {
          * @return a new thread-safe JqMapper
          */
         public JqMapper build() {
+            MappingDefaults defaults = (namingStrategy == null && inclusion == null
+                    && !sortPropertiesAlphabetically && defaultTimeZone == null)
+                    ? MappingDefaults.DEFAULTS
+                    : new MappingDefaults(namingStrategy, inclusion,
+                            sortPropertiesAlphabetically, defaultTimeZone);
             JqMapper mapper = new JqMapper(List.copyOf(bridges), failOnUnknownProperties,
                     wrapRootValue, unwrapRootValue, prettyPrint, parseOptions,
                     acceptCaseInsensitiveProperties, acceptCaseInsensitiveEnums,
                     readUnknownEnumValuesAsNull, acceptSingleValueAsArray,
                     failOnNullForPrimitives, orderMapEntriesByKeys,
+                    writeDatesAsTimestamps, failOnEmptyBeans, defaults,
                     java.util.Map.copyOf(registeredConverters), java.util.Map.copyOf(mixins));
-            if (!acceptCaseInsensitiveProperties && !failOnNullForPrimitives
-                    && !orderMapEntriesByKeys) {
+            if (mapper.generatedMappingsAllowed()) {
                 for (var m : mappings) {
                     mapper.cache.put(m.type(), new LastHit(m.type(),
                             wrapId(wrapPoly(m, mapper.bridges), mapper.bridges)));
@@ -1690,6 +1840,114 @@ public final class JqMapper {
         return streamMapped(JqValues.streamArrayStrict(in, options), type, options);
     }
 
+    /**
+     * Generic {@link Type} variant of {@link #streamFromJson(java.io.InputStream, Class)}
+     * (issue #294). Closing the returned stream closes {@code in}.
+     */
+    public <T> java.util.stream.Stream<T> streamFromJson(java.io.InputStream in, Type type) {
+        return streamMappedType(JqValues.stream(in), type, null);
+    }
+
+    /**
+     * Strict generic {@link Type} variant of {@link #streamFromJson(java.io.InputStream, Type)}
+     * using {@link #strictParseOptions()}. Closing the returned stream closes {@code in}.
+     */
+    public <T> java.util.stream.Stream<T> streamFromJsonStrict(java.io.InputStream in, Type type) {
+        return streamFromJsonStrict(in, type, strictParseOptions());
+    }
+
+    /**
+     * Strict generic {@link Type} variant of {@link #streamFromJson(java.io.InputStream, Type)}
+     * with explicit {@link ParseOptions}. Closing the returned stream closes {@code in}.
+     */
+    public <T> java.util.stream.Stream<T> streamFromJsonStrict(java.io.InputStream in, Type type,
+                                                               ParseOptions options) {
+        java.util.Objects.requireNonNull(options, "options");
+        return streamMappedType(JqValues.streamStrict(in, options), type, options);
+    }
+
+    /**
+     * Generic {@link Type} variant of {@link #streamArrayFromJson(java.io.InputStream, Class)}
+     * (issue #294). Closing the returned stream closes {@code in}.
+     */
+    public <T> java.util.stream.Stream<T> streamArrayFromJson(java.io.InputStream in, Type type) {
+        return streamMappedType(JqValues.streamArray(in), type, null);
+    }
+
+    /**
+     * Strict generic {@link Type} variant of {@link #streamArrayFromJson(java.io.InputStream, Type)}
+     * using {@link #strictParseOptions()}. Closing the returned stream closes {@code in}.
+     */
+    public <T> java.util.stream.Stream<T> streamArrayFromJsonStrict(java.io.InputStream in, Type type) {
+        return streamArrayFromJsonStrict(in, type, strictParseOptions());
+    }
+
+    /**
+     * Strict generic {@link Type} variant of {@link #streamArrayFromJson(java.io.InputStream, Type)}
+     * with explicit {@link ParseOptions}. Closing the returned stream closes {@code in}.
+     */
+    public <T> java.util.stream.Stream<T> streamArrayFromJsonStrict(java.io.InputStream in, Type type,
+                                                                    ParseOptions options) {
+        java.util.Objects.requireNonNull(options, "options");
+        return streamMappedType(JqValues.streamArrayStrict(in, options), type, options);
+    }
+
+    @SuppressWarnings("unchecked")
+    private <T> java.util.stream.Stream<T> streamMappedType(JsonStreamReader reader, Type type,
+                                                            ParseOptions strictOptions) {
+        java.util.Objects.requireNonNull(type, "type");
+        if (type instanceof Class<?> cls) {
+            return streamMapped(reader, (Class<T>) cls, strictOptions);
+        }
+        java.util.Iterator<T> it = new java.util.Iterator<>() {
+            private boolean hasBuffered;
+            private T buffered;
+            private boolean done;
+
+            @Override
+            public boolean hasNext() {
+                if (done) return false;
+                if (hasBuffered) return true;
+                try {
+                    byte[] raw = reader.nextRawBytes();
+                    if (raw == null) {
+                        done = true;
+                        return false;
+                    }
+                    if (strictOptions == null) {
+                        buffered = fromJson(raw, type);
+                    } else {
+                        JqValue v = JqValues.parseStrict(raw, strictOptions);
+                        buffered = (v instanceof JqNull) ? null : fromJqValueDocument(v, type);
+                    }
+                    hasBuffered = true;
+                    return true;
+                } catch (java.io.IOException e) {
+                    done = true;
+                    throw new java.io.UncheckedIOException(e);
+                }
+            }
+
+            @Override
+            public T next() {
+                if (!hasNext()) throw new java.util.NoSuchElementException();
+                T val = buffered;
+                buffered = null;
+                hasBuffered = false;
+                return val;
+            }
+        };
+        return java.util.stream.StreamSupport.stream(
+                java.util.Spliterators.spliteratorUnknownSize(it, java.util.Spliterator.ORDERED), false)
+                .onClose(() -> {
+                    try {
+                        reader.close();
+                    } catch (java.io.IOException e) {
+                        throw new java.io.UncheckedIOException(e);
+                    }
+                });
+    }
+
     private <T> java.util.stream.Stream<T> streamMapped(JsonStreamReader reader, Class<T> type,
                                                         ParseOptions strictOptions) {
         java.util.Objects.requireNonNull(type, "type");
@@ -2201,14 +2459,45 @@ public final class JqMapper {
         boolean first = true;
         Class<?> valueClass = null;
         Mapping<Object> mapping = null;
-        java.util.List<java.util.Map.Entry<?, ?>> sorted = null;
         if (orderMapEntriesByKeys) {
-            sorted = new java.util.ArrayList<>(map.entrySet());
-            sorted.sort(java.util.Comparator.comparing(
-                    e -> TypeConverter.mapWireKey(e.getKey(), this)));
+            for (TypeConverter.WireEntry entry : TypeConverter.sortedMapEntries(map, this)) {
+                if (!first) out.writeByte(',');
+                first = false;
+                JqValues.appendJsonString(out, entry.key());
+                out.writeByte(':');
+                Object value = entry.value();
+                if (value instanceof JqValue jv) {
+                    JqValues.appendJqValue(out, jv);
+                    continue;
+                }
+                if (value == null) {
+                    out.writeNull();
+                    continue;
+                }
+                Class<?> cls = value.getClass();
+                if (cls.isEnum()) {
+                    TypeConverter.toJqValue(value, this).appendToBytes(out);
+                    continue;
+                }
+                if (cls.isArray()) {
+                    appendJsonBytesInner(value, out);
+                    continue;
+                }
+                if (cls != valueClass) {
+                    valueClass = cls;
+                    mapping = TypeConverter.routesThroughMapping(cls)
+                            ? (Mapping<Object>) getMapping(cls) : null;
+                }
+                if (mapping != null) {
+                    mapping.appendJsonBytes(value, out, this);
+                } else {
+                    TypeConverter.toJqValue(value, this).appendToBytes(out);
+                }
+            }
+            out.writeByte('}');
+            return;
         }
-        for (var entry : sorted != null
-                ? sorted : map.entrySet()) {
+        for (var entry : map.entrySet()) {
             if (!first) out.writeByte(',');
             first = false;
             JqValues.appendJsonString(out, TypeConverter.mapWireKey(entry.getKey(), this));
@@ -2450,14 +2739,45 @@ public final class JqMapper {
         boolean first = true;
         Class<?> valueClass = null;
         Mapping<Object> mapping = null;
-        java.util.List<java.util.Map.Entry<?, ?>> sorted = null;
         if (orderMapEntriesByKeys) {
-            sorted = new java.util.ArrayList<>(map.entrySet());
-            sorted.sort(java.util.Comparator.comparing(
-                    e -> TypeConverter.mapWireKey(e.getKey(), this)));
+            for (TypeConverter.WireEntry entry : TypeConverter.sortedMapEntries(map, this)) {
+                if (!first) out.append(',');
+                first = false;
+                out.appendJsonString(entry.key());
+                out.append(':');
+                Object value = entry.value();
+                if (value instanceof JqValue jv) {
+                    out.appendValue(jv);
+                    continue;
+                }
+                if (value == null) {
+                    out.append("null");
+                    continue;
+                }
+                Class<?> cls = value.getClass();
+                if (cls.isEnum()) {
+                    TypeConverter.toJqValue(value, this).appendTo(out);
+                    continue;
+                }
+                if (cls.isArray()) {
+                    appendJsonInner(value, out);
+                    continue;
+                }
+                if (cls != valueClass) {
+                    valueClass = cls;
+                    mapping = TypeConverter.routesThroughMapping(cls)
+                            ? (Mapping<Object>) getMapping(cls) : null;
+                }
+                if (mapping != null) {
+                    mapping.appendJson(value, out, this);
+                } else {
+                    TypeConverter.toJqValue(value, this).appendTo(out);
+                }
+            }
+            out.append('}');
+            return;
         }
-        for (var entry : sorted != null
-                ? sorted : map.entrySet()) {
+        for (var entry : map.entrySet()) {
             if (!first) out.append(',');
             first = false;
             out.appendJsonString(TypeConverter.mapWireKey(entry.getKey(), this));
@@ -3113,7 +3433,7 @@ public final class JqMapper {
         } else {
             mapping = (ClassMapping<T>) updateMappings.computeIfAbsent(type,
                     t -> ClassMapping.forClass((Class) t, mixInFor((Class) t), bridges,
-                            PolyMapping.resolvePolyMember((Class) t, bridges)));
+                            PolyMapping.resolvePolyMember((Class) t, bridges), mappingDefaults));
         }
         return mapping.updateFromJqValue(target, value, this);
     }
@@ -3303,8 +3623,17 @@ public final class JqMapper {
             return mapping;
         }
         // Fall back to reflection-based mapping
-        if (type.isRecord()) return ClassMapping.forRecord(type, mixin, bridges, serInfo);
-        return ClassMapping.forClass(type, mixin, bridges, serInfo);
+        if (type.isRecord()) {
+            return ClassMapping.forRecord(type, mixin, bridges, serInfo, mappingDefaults);
+        }
+        return ClassMapping.forClass(type, mixin, bridges, serInfo, mappingDefaults);
+    }
+
+    /** Binding/serialization flags that generated mappings cannot express (#294). */
+    private boolean generatedMappingsAllowed() {
+        return !acceptCaseInsensitiveProperties && !failOnNullForPrimitives
+                && !orderMapEntriesByKeys && !writeDatesAsTimestamps
+                && !failOnEmptyBeans && !mappingDefaults.hasOverrides();
     }
 
     /**
@@ -3312,12 +3641,6 @@ public final class JqMapper {
      * Returns null if no generated class exists (processor not used or not on classpath).
      */
     @SuppressWarnings("unchecked")
-    /** Binding flags that generated mappings cannot express (#294). */
-    private boolean generatedMappingsAllowed() {
-        return !acceptCaseInsensitiveProperties && !failOnNullForPrimitives
-                && !orderMapEntriesByKeys;
-    }
-
     private <T> GeneratedMapping<T> loadGenerated(Class<T> type) {
         // For nested classes, Class.getName() uses '$' (e.g., "pkg.Outer$Inner")
         // but the generated class uses '_' (e.g., "pkg.Outer_Inner_JqMapping")

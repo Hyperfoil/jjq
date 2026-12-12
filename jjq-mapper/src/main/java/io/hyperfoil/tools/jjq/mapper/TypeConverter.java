@@ -359,19 +359,19 @@ public final class TypeConverter {
                 yield coerceInstant(value);
             }
             case LOCAL_DATE -> {
-                yield coerceLocalDate(value);
+                yield coerceLocalDate(value, mapper != null && mapper.isWriteDatesAsTimestamps());
             }
             case LOCAL_TIME -> {
-                yield coerceLocalTime(value);
+                yield coerceLocalTime(value, mapper != null && mapper.isWriteDatesAsTimestamps());
             }
             case LOCAL_DATE_TIME -> {
-                yield coerceLocalDateTime(value);
+                yield coerceLocalDateTime(value, mapper != null && mapper.isWriteDatesAsTimestamps());
             }
             case OFFSET_DATE_TIME -> {
-                yield coerceOffsetDateTime(value);
+                yield coerceOffsetDateTime(value, mapper != null ? mapper.defaultTimeZone() : java.time.ZoneOffset.UTC);
             }
             case ZONED_DATE_TIME -> {
-                yield coerceZonedDateTime(value);
+                yield coerceZonedDateTime(value, mapper != null ? mapper.defaultTimeZone() : java.time.ZoneOffset.UTC);
             }
             case DURATION -> {
                 yield coerceDuration(value);
@@ -383,13 +383,13 @@ public final class TypeConverter {
                 yield coerceYear(value);
             }
             case YEAR_MONTH -> {
-                yield coerceYearMonth(value);
+                yield coerceYearMonth(value, mapper != null && mapper.isWriteDatesAsTimestamps());
             }
             case MONTH_DAY -> {
-                yield coerceMonthDay(value);
+                yield coerceMonthDay(value, mapper != null && mapper.isWriteDatesAsTimestamps());
             }
             case OFFSET_TIME -> {
-                yield coerceOffsetTime(value);
+                yield coerceOffsetTime(value, mapper != null && mapper.isWriteDatesAsTimestamps());
             }
             case ZONE_ID -> {
                 yield coerceZoneId(value);
@@ -577,16 +577,17 @@ public final class TypeConverter {
                         if (constant != null) {
                             yield Enum.valueOf((Class<? extends Enum>) targetType, constant);
                         }
-                        if (mapper.isAcceptCaseInsensitiveEnums()) {
-                            Enum<?> hit = caseInsensitiveEnum(targetType, handlers,
-                                    s.stringValue());
-                            if (hit != null) yield hit;
-                        }
                         if (leniency.onUnknown() == JqEnum.OnUnknown.NULL) {
-                            // Exact constant-name fallback before giving up
+                            // Exact constant-name fallback first, then mapper-wide
+                            // case-insensitive match before returning null.
                             try {
                                 yield Enum.valueOf((Class<? extends Enum>) targetType, s.stringValue());
                             } catch (IllegalArgumentException e) {
+                                if (mapper.isAcceptCaseInsensitiveEnums()) {
+                                    Enum<?> hit = caseInsensitiveEnum(targetType, handlers,
+                                            s.stringValue());
+                                    if (hit != null) yield hit;
+                                }
                                 yield null;
                             }
                         }
@@ -776,9 +777,18 @@ public final class TypeConverter {
             }
             case CALENDAR -> {
                 if (value == null || value instanceof JqNull) yield null;
-                java.util.Calendar calendar = targetType == java.util.GregorianCalendar.class
-                        ? new java.util.GregorianCalendar()
-                        : java.util.Calendar.getInstance();
+                java.util.TimeZone customTz = mapper != null && mapper.hasCustomDefaultTimeZone()
+                        ? java.util.TimeZone.getTimeZone(mapper.defaultTimeZone()) : null;
+                java.util.Calendar calendar;
+                if (customTz != null) {
+                    calendar = targetType == java.util.GregorianCalendar.class
+                            ? new java.util.GregorianCalendar(customTz)
+                            : java.util.Calendar.getInstance(customTz);
+                } else {
+                    calendar = targetType == java.util.GregorianCalendar.class
+                            ? new java.util.GregorianCalendar()
+                            : java.util.Calendar.getInstance();
+                }
                 if (value instanceof JqNumber n) {
                     calendar.setTimeInMillis(coerceLong(n, targetType.getSimpleName()));
                     yield calendar;
@@ -1056,12 +1066,23 @@ public final class TypeConverter {
      */
     public static java.time.format.DateTimeFormatter formatterFor(String pattern, String timezone,
                                                                   String locale) {
+        return formatterFor(pattern, timezone, locale, null);
+    }
+
+    /**
+     * Build a {@link java.time.format.DateTimeFormatter} with an optional
+     * mapper-wide default timezone (issue #294). An explicit annotation
+     * {@code timezone} always takes priority over {@code defaultZone}.
+     */
+    static java.time.format.DateTimeFormatter formatterFor(String pattern, String timezone,
+                                                           String locale,
+                                                           java.time.ZoneId defaultZone) {
         java.util.Locale effectiveLocale =
                 locale == null || locale.isEmpty() ? java.util.Locale.ROOT
                         : java.util.Locale.forLanguageTag(locale);
         java.time.ZoneId effectiveZone =
-                timezone == null || timezone.isEmpty() ? java.time.ZoneOffset.UTC
-                        : java.time.ZoneId.of(timezone);
+                timezone != null && !timezone.isEmpty() ? java.time.ZoneId.of(timezone)
+                        : (defaultZone != null ? defaultZone : java.time.ZoneOffset.UTC);
         return java.time.format.DateTimeFormatter.ofPattern(pattern, effectiveLocale)
                 .withZone(effectiveZone);
     }
@@ -1693,18 +1714,45 @@ public final class TypeConverter {
      * {@code longValueExact} — both surface as shape mismatches at callers.
      */
     private static java.time.Instant epochToInstant(BigDecimal decimal) {
-        long seconds = decimal.setScale(0, java.math.RoundingMode.DOWN).longValueExact();
+        long seconds = decimal.setScale(0, java.math.RoundingMode.FLOOR).longValueExact();
         int nanos = decimal.subtract(BigDecimal.valueOf(seconds)).movePointRight(9).intValueExact();
         return java.time.Instant.ofEpochSecond(seconds, nanos);
     }
 
+    /** Exact int extraction for Jackson JSR-310 timestamp array elements. */
+    private static int timestampInt(JqValue elem, String target, JqValue whole) {
+        if (elem instanceof JqNumber n && !n.isNaN() && !n.isInfinite()) {
+            try {
+                if (n.isLongBacked()) return Math.toIntExact(n.longValue());
+                return n.decimalValue().intValueExact();
+            } catch (ArithmeticException e) {
+                throw mismatch(JqValue.Type.NUMBER, target, whole);
+            }
+        }
+        throw mismatch(JqValue.Type.NUMBER, target, whole);
+    }
+
     /**
-     * {@code LocalDate} coercion from ISO strings ({@code 2026-10-14});
-     * numbers are meaningless for calendar types and mismatch; nulls stay
+     * {@code LocalDate} coercion from ISO strings ({@code 2026-10-14}) or
+     * Jackson JSR-310 timestamp arrays ({@code [2026, 10, 14]}); nulls stay
      * null. Shared by {@link #convert} and the generated-code helper.
      */
     static java.time.LocalDate coerceLocalDate(JqValue value) {
+        return coerceLocalDate(value, false);
+    }
+
+    static java.time.LocalDate coerceLocalDate(JqValue value, boolean allowTimestampArray) {
         if (value == null || value instanceof JqNull) return null;
+        if (allowTimestampArray && value instanceof JqArray arr && arr.size() == 3) {
+            try {
+                return java.time.LocalDate.of(
+                        timestampInt(arr.get(0), "LocalDate", value),
+                        timestampInt(arr.get(1), "LocalDate", value),
+                        timestampInt(arr.get(2), "LocalDate", value));
+            } catch (java.time.DateTimeException e) {
+                throw mismatch(JqValue.Type.ARRAY, "LocalDate", value);
+            }
+        }
         if (value.isContainer()) throw mismatch(JqValue.Type.STRING, "LocalDate", value);
         if (value instanceof JqString s) {
             try {
@@ -1717,11 +1765,28 @@ public final class TypeConverter {
     }
 
     /**
-     * {@code LocalTime} coercion from ISO strings; nulls stay null.
+     * {@code LocalTime} coercion from ISO strings or (under
+     * {@code writeDatesAsTimestamps}) Jackson JSR-310 timestamp arrays
+     * ({@code [h, m, (s), (ns)]}); nulls stay null.
      * Shared by {@link #convert} and the generated-code helper.
      */
     static java.time.LocalTime coerceLocalTime(JqValue value) {
+        return coerceLocalTime(value, false);
+    }
+
+    static java.time.LocalTime coerceLocalTime(JqValue value, boolean allowTimestampArray) {
         if (value == null || value instanceof JqNull) return null;
+        if (allowTimestampArray && value instanceof JqArray arr && arr.size() >= 2 && arr.size() <= 4) {
+            try {
+                int h = timestampInt(arr.get(0), "LocalTime", value);
+                int m = timestampInt(arr.get(1), "LocalTime", value);
+                int sec = arr.size() >= 3 ? timestampInt(arr.get(2), "LocalTime", value) : 0;
+                int nano = arr.size() == 4 ? timestampInt(arr.get(3), "LocalTime", value) : 0;
+                return java.time.LocalTime.of(h, m, sec, nano);
+            } catch (java.time.DateTimeException e) {
+                throw mismatch(JqValue.Type.ARRAY, "LocalTime", value);
+            }
+        }
         if (value.isContainer()) throw mismatch(JqValue.Type.STRING, "LocalTime", value);
         if (value instanceof JqString s) {
             try {
@@ -1734,11 +1799,31 @@ public final class TypeConverter {
     }
 
     /**
-     * {@code LocalDateTime} coercion from ISO strings; nulls stay null.
+     * {@code LocalDateTime} coercion from ISO strings or (under
+     * {@code writeDatesAsTimestamps}) Jackson JSR-310 timestamp arrays
+     * ({@code [y, mo, d, h, m, (s), (ns)]}); nulls stay null.
      * Shared by {@link #convert} and the generated-code helper.
      */
     static java.time.LocalDateTime coerceLocalDateTime(JqValue value) {
+        return coerceLocalDateTime(value, false);
+    }
+
+    static java.time.LocalDateTime coerceLocalDateTime(JqValue value, boolean allowTimestampArray) {
         if (value == null || value instanceof JqNull) return null;
+        if (allowTimestampArray && value instanceof JqArray arr && arr.size() >= 5 && arr.size() <= 7) {
+            try {
+                int y = timestampInt(arr.get(0), "LocalDateTime", value);
+                int mo = timestampInt(arr.get(1), "LocalDateTime", value);
+                int d = timestampInt(arr.get(2), "LocalDateTime", value);
+                int h = timestampInt(arr.get(3), "LocalDateTime", value);
+                int mi = timestampInt(arr.get(4), "LocalDateTime", value);
+                int sec = arr.size() >= 6 ? timestampInt(arr.get(5), "LocalDateTime", value) : 0;
+                int nano = arr.size() == 7 ? timestampInt(arr.get(6), "LocalDateTime", value) : 0;
+                return java.time.LocalDateTime.of(y, mo, d, h, mi, sec, nano);
+            } catch (java.time.DateTimeException e) {
+                throw mismatch(JqValue.Type.ARRAY, "LocalDateTime", value);
+            }
+        }
         if (value.isContainer()) throw mismatch(JqValue.Type.STRING, "LocalDateTime", value);
         if (value instanceof JqString s) {
             try {
@@ -1756,6 +1841,10 @@ public final class TypeConverter {
      * the generated-code helper.
      */
     static java.time.OffsetDateTime coerceOffsetDateTime(JqValue value) {
+        return coerceOffsetDateTime(value, java.time.ZoneOffset.UTC);
+    }
+
+    static java.time.OffsetDateTime coerceOffsetDateTime(JqValue value, java.time.ZoneId zone) {
         if (value == null || value instanceof JqNull) return null;
         if (value.isContainer()) throw mismatch(JqValue.Type.STRING, "OffsetDateTime", value);
         if (value instanceof JqString s) {
@@ -1767,12 +1856,13 @@ public final class TypeConverter {
         }
         if (value instanceof JqNumber n) {
             if (n.isNaN() || n.isInfinite()) throw mismatch(JqValue.Type.NUMBER, "OffsetDateTime", value);
+            java.time.ZoneId effective = zone != null ? zone : java.time.ZoneOffset.UTC;
             // Long-backed: seconds = v, nanos = 0 (see coerceInstant).
             if (n.isLongBacked()) {
-                return java.time.Instant.ofEpochSecond(n.longValue()).atOffset(java.time.ZoneOffset.UTC);
+                return java.time.Instant.ofEpochSecond(n.longValue()).atZone(effective).toOffsetDateTime();
             }
             try {
-                return epochToInstant(n.decimalValue()).atOffset(java.time.ZoneOffset.UTC);
+                return epochToInstant(n.decimalValue()).atZone(effective).toOffsetDateTime();
             } catch (ArithmeticException e) {
                 throw mismatch(JqValue.Type.NUMBER, "OffsetDateTime", value);
             }
@@ -1786,6 +1876,10 @@ public final class TypeConverter {
      * the generated-code helper.
      */
     static java.time.ZonedDateTime coerceZonedDateTime(JqValue value) {
+        return coerceZonedDateTime(value, java.time.ZoneOffset.UTC);
+    }
+
+    static java.time.ZonedDateTime coerceZonedDateTime(JqValue value, java.time.ZoneId zone) {
         if (value == null || value instanceof JqNull) return null;
         if (value.isContainer()) throw mismatch(JqValue.Type.STRING, "ZonedDateTime", value);
         if (value instanceof JqString s) {
@@ -1797,12 +1891,13 @@ public final class TypeConverter {
         }
         if (value instanceof JqNumber n) {
             if (n.isNaN() || n.isInfinite()) throw mismatch(JqValue.Type.NUMBER, "ZonedDateTime", value);
+            java.time.ZoneId effective = zone != null ? zone : java.time.ZoneOffset.UTC;
             // Long-backed: seconds = v, nanos = 0 (see coerceInstant).
             if (n.isLongBacked()) {
-                return java.time.Instant.ofEpochSecond(n.longValue()).atZone(java.time.ZoneOffset.UTC);
+                return java.time.Instant.ofEpochSecond(n.longValue()).atZone(effective);
             }
             try {
-                return epochToInstant(n.decimalValue()).atZone(java.time.ZoneOffset.UTC);
+                return epochToInstant(n.decimalValue()).atZone(effective);
             } catch (ArithmeticException e) {
                 throw mismatch(JqValue.Type.NUMBER, "ZonedDateTime", value);
             }
@@ -1902,7 +1997,20 @@ public final class TypeConverter {
      * null. Shared by {@link #convert} and the generated-code helper.
      */
     static java.time.YearMonth coerceYearMonth(JqValue value) {
+        return coerceYearMonth(value, false);
+    }
+
+    static java.time.YearMonth coerceYearMonth(JqValue value, boolean allowTimestampArray) {
         if (value == null || value instanceof JqNull) return null;
+        if (allowTimestampArray && value instanceof JqArray arr && arr.size() == 2) {
+            try {
+                return java.time.YearMonth.of(
+                        timestampInt(arr.get(0), "YearMonth", value),
+                        timestampInt(arr.get(1), "YearMonth", value));
+            } catch (java.time.DateTimeException e) {
+                throw mismatch(JqValue.Type.ARRAY, "YearMonth", value);
+            }
+        }
         if (value.isContainer()) throw mismatch(JqValue.Type.STRING, "YearMonth", value);
         if (value instanceof JqString s) {
             try {
@@ -1915,12 +2023,26 @@ public final class TypeConverter {
     }
 
     /**
-     * {@code MonthDay} coercion from ISO strings ({@code --10-14});
-     * numbers are meaningless for calendar types and mismatch; nulls stay
-     * null. Shared by {@link #convert} and the generated-code helper.
+     * {@code MonthDay} coercion from ISO strings ({@code --10-14}) or (under
+     * {@code writeDatesAsTimestamps}) Jackson timestamp arrays
+     * ({@code [10, 14]}); nulls stay null.
+     * Shared by {@link #convert} and the generated-code helper.
      */
     static java.time.MonthDay coerceMonthDay(JqValue value) {
+        return coerceMonthDay(value, false);
+    }
+
+    static java.time.MonthDay coerceMonthDay(JqValue value, boolean allowTimestampArray) {
         if (value == null || value instanceof JqNull) return null;
+        if (allowTimestampArray && value instanceof JqArray arr && arr.size() == 2) {
+            try {
+                return java.time.MonthDay.of(
+                        timestampInt(arr.get(0), "MonthDay", value),
+                        timestampInt(arr.get(1), "MonthDay", value));
+            } catch (java.time.DateTimeException e) {
+                throw mismatch(JqValue.Type.ARRAY, "MonthDay", value);
+            }
+        }
         if (value.isContainer()) throw mismatch(JqValue.Type.STRING, "MonthDay", value);
         if (value instanceof JqString s) {
             try {
@@ -1934,12 +2056,29 @@ public final class TypeConverter {
 
     /**
      * {@code OffsetTime} coercion from ISO strings
-     * ({@code 12:34:56+02:00}); numbers are meaningless for clock types
-     * and mismatch; nulls stay null. Shared by {@link #convert} and the
-     * generated-code helper.
+     * ({@code 12:34:56+02:00}) or (under {@code writeDatesAsTimestamps})
+     * Jackson timestamp arrays ({@code [h, m, (s), (ns), "+02:00"]}); nulls
+     * stay null. Shared by {@link #convert} and the generated-code helper.
      */
     static java.time.OffsetTime coerceOffsetTime(JqValue value) {
+        return coerceOffsetTime(value, false);
+    }
+
+    static java.time.OffsetTime coerceOffsetTime(JqValue value, boolean allowTimestampArray) {
         if (value == null || value instanceof JqNull) return null;
+        if (allowTimestampArray && value instanceof JqArray arr && arr.size() >= 3 && arr.size() <= 5
+                && arr.get(arr.size() - 1) instanceof JqString offStr) {
+            try {
+                int h = timestampInt(arr.get(0), "OffsetTime", value);
+                int m = timestampInt(arr.get(1), "OffsetTime", value);
+                int sec = arr.size() >= 4 ? timestampInt(arr.get(2), "OffsetTime", value) : 0;
+                int nano = arr.size() == 5 ? timestampInt(arr.get(3), "OffsetTime", value) : 0;
+                return java.time.OffsetTime.of(h, m, sec, nano,
+                        java.time.ZoneOffset.of(offStr.stringValue().trim()));
+            } catch (java.time.DateTimeException e) {
+                throw mismatch(JqValue.Type.ARRAY, "OffsetTime", value);
+            }
+        }
         if (value.isContainer()) throw mismatch(JqValue.Type.STRING, "OffsetTime", value);
         if (value instanceof JqString s) {
             try {
@@ -2164,6 +2303,86 @@ public final class TypeConverter {
         return String.valueOf(key);
     }
 
+    /** Pre-computed (wireKey, value) pair for ORDER_MAP_ENTRIES_BY_KEYS (#294). */
+    record WireEntry(String key, Object value) {}
+
+    /**
+     * Collect map entries with their wire key computed once per entry and
+     * sorted lexicographically by wire key (avoids O(N log N) redundant
+     * {@link #mapWireKey} calls during sorting).
+     */
+    static List<WireEntry> sortedMapEntries(Map<?, ?> map, JqMapper mapper) {
+        List<WireEntry> out = new ArrayList<>(map.size());
+        for (Map.Entry<?, ?> entry : map.entrySet()) {
+            out.add(new WireEntry(mapWireKey(entry.getKey(), mapper), entry.getValue()));
+        }
+        out.sort(java.util.Comparator.comparing(WireEntry::key));
+        return out;
+    }
+
+    /** Epoch seconds as integer long (nano == 0) or fractional BigDecimal (Jackson JSR-310). */
+    private static JqNumber epochSecondsNumber(long epochSecond, int nano) {
+        if (nano == 0) return JqNumber.of(epochSecond);
+        BigDecimal bd = BigDecimal.valueOf(epochSecond)
+                .add(BigDecimal.valueOf(nano, 9))
+                .stripTrailingZeros();
+        return JqNumber.of(bd);
+    }
+
+    /** LocalTime as Jackson JSR-310 numeric array: [h, m], [h, m, s], or [h, m, s, ns]. */
+    private static JqArray localTimeArray(java.time.LocalTime t) {
+        if (t.getNano() != 0) {
+            return JqArray.ofTrusted(new JqValue[]{
+                    JqNumber.of(t.getHour()), JqNumber.of(t.getMinute()),
+                    JqNumber.of(t.getSecond()), JqNumber.of(t.getNano())});
+        }
+        if (t.getSecond() != 0) {
+            return JqArray.ofTrusted(new JqValue[]{
+                    JqNumber.of(t.getHour()), JqNumber.of(t.getMinute()),
+                    JqNumber.of(t.getSecond())});
+        }
+        return JqArray.ofTrusted(new JqValue[]{
+                JqNumber.of(t.getHour()), JqNumber.of(t.getMinute())});
+    }
+
+    /** LocalDateTime as Jackson JSR-310 numeric array: [y, mo, d, h, m(, s(, ns))]. */
+    private static JqArray localDateTimeArray(java.time.LocalDateTime dt) {
+        if (dt.getNano() != 0) {
+            return JqArray.ofTrusted(new JqValue[]{
+                    JqNumber.of(dt.getYear()), JqNumber.of(dt.getMonthValue()),
+                    JqNumber.of(dt.getDayOfMonth()), JqNumber.of(dt.getHour()),
+                    JqNumber.of(dt.getMinute()), JqNumber.of(dt.getSecond()),
+                    JqNumber.of(dt.getNano())});
+        }
+        if (dt.getSecond() != 0) {
+            return JqArray.ofTrusted(new JqValue[]{
+                    JqNumber.of(dt.getYear()), JqNumber.of(dt.getMonthValue()),
+                    JqNumber.of(dt.getDayOfMonth()), JqNumber.of(dt.getHour()),
+                    JqNumber.of(dt.getMinute()), JqNumber.of(dt.getSecond())});
+        }
+        return JqArray.ofTrusted(new JqValue[]{
+                JqNumber.of(dt.getYear()), JqNumber.of(dt.getMonthValue()),
+                JqNumber.of(dt.getDayOfMonth()), JqNumber.of(dt.getHour()),
+                JqNumber.of(dt.getMinute())});
+    }
+
+    /** OffsetTime as Jackson JSR-310 array: [h, m(, s(, ns)), offset]. */
+    private static JqArray offsetTimeArray(java.time.OffsetTime ot) {
+        JqString off = JqString.of(ot.getOffset().toString());
+        if (ot.getNano() != 0) {
+            return JqArray.ofTrusted(new JqValue[]{
+                    JqNumber.of(ot.getHour()), JqNumber.of(ot.getMinute()),
+                    JqNumber.of(ot.getSecond()), JqNumber.of(ot.getNano()), off});
+        }
+        if (ot.getSecond() != 0) {
+            return JqArray.ofTrusted(new JqValue[]{
+                    JqNumber.of(ot.getHour()), JqNumber.of(ot.getMinute()),
+                    JqNumber.of(ot.getSecond()), off});
+        }
+        return JqArray.ofTrusted(new JqValue[]{
+                JqNumber.of(ot.getHour()), JqNumber.of(ot.getMinute()), off});
+    }
+
     /**
      * Convert a Java value to a JqValue (serialization direction).
      * Public so that generated mapping classes can call this for complex types
@@ -2202,18 +2421,48 @@ public final class TypeConverter {
         if (value instanceof Boolean b) return JqBoolean.of(b);
         if (value instanceof Character c) return JqString.of(String.valueOf(c));
         if (value instanceof java.util.UUID u) return JqString.of(u.toString());
-        if (value instanceof java.time.Instant i) return JqString.of(i.toString());
-        if (value instanceof java.time.LocalDate d) return JqString.of(d.toString());
-        if (value instanceof java.time.LocalTime t) return JqString.of(t.toString());
-        if (value instanceof java.time.LocalDateTime dt) return JqString.of(dt.toString());
-        if (value instanceof java.time.OffsetDateTime odt) return JqString.of(odt.toString());
-        if (value instanceof java.time.ZonedDateTime zdt) return JqString.of(zdt.toString());
+        boolean asTimestamps = mapper != null && mapper.isWriteDatesAsTimestamps();
+        if (value instanceof java.time.Instant i) {
+            return asTimestamps ? epochSecondsNumber(i.getEpochSecond(), i.getNano())
+                    : JqString.of(i.toString());
+        }
+        if (value instanceof java.time.LocalDate d) {
+            return asTimestamps ? JqArray.ofTrusted(new JqValue[]{
+                    JqNumber.of(d.getYear()), JqNumber.of(d.getMonthValue()), JqNumber.of(d.getDayOfMonth())})
+                    : JqString.of(d.toString());
+        }
+        if (value instanceof java.time.LocalTime t) {
+            return asTimestamps ? localTimeArray(t) : JqString.of(t.toString());
+        }
+        if (value instanceof java.time.LocalDateTime dt) {
+            return asTimestamps ? localDateTimeArray(dt) : JqString.of(dt.toString());
+        }
+        if (value instanceof java.time.OffsetDateTime odt) {
+            return asTimestamps ? epochSecondsNumber(odt.toEpochSecond(), odt.getNano())
+                    : JqString.of(odt.toString());
+        }
+        if (value instanceof java.time.ZonedDateTime zdt) {
+            return asTimestamps ? epochSecondsNumber(zdt.toEpochSecond(), zdt.getNano())
+                    : JqString.of(zdt.toString());
+        }
         if (value instanceof java.time.Duration dur) return JqString.of(dur.toString());
         if (value instanceof java.time.Period p) return JqString.of(p.toString());
-        if (value instanceof java.time.Year y) return JqString.of(y.toString());
-        if (value instanceof java.time.YearMonth ym) return JqString.of(ym.toString());
-        if (value instanceof java.time.MonthDay md) return JqString.of(md.toString());
-        if (value instanceof java.time.OffsetTime ot) return JqString.of(ot.toString());
+        if (value instanceof java.time.Year y) {
+            return asTimestamps ? JqNumber.of(y.getValue()) : JqString.of(y.toString());
+        }
+        if (value instanceof java.time.YearMonth ym) {
+            return asTimestamps ? JqArray.ofTrusted(new JqValue[]{
+                    JqNumber.of(ym.getYear()), JqNumber.of(ym.getMonthValue())})
+                    : JqString.of(ym.toString());
+        }
+        if (value instanceof java.time.MonthDay md) {
+            return asTimestamps ? JqArray.ofTrusted(new JqValue[]{
+                    JqNumber.of(md.getMonthValue()), JqNumber.of(md.getDayOfMonth())})
+                    : JqString.of(md.toString());
+        }
+        if (value instanceof java.time.OffsetTime ot) {
+            return asTimestamps ? offsetTimeArray(ot) : JqString.of(ot.toString());
+        }
         if (value instanceof java.time.ZoneOffset zo) return JqString.of(zo.toString());
         if (value instanceof java.time.ZoneId z) return JqString.of(z.toString());
         if (value instanceof java.util.concurrent.atomic.AtomicReference<?> atomic) {
@@ -2259,8 +2508,12 @@ public final class TypeConverter {
             return JqString.of(String.valueOf(chars));
         }
         if (value instanceof java.util.Date date) {
-            if (value instanceof java.sql.Date sql) return JqString.of(sql.toString());
-            if (value instanceof java.sql.Time time) return JqString.of(time.toString());
+            if (value instanceof java.sql.Date sql) {
+                return asTimestamps ? JqNumber.of(sql.getTime()) : JqString.of(sql.toString());
+            }
+            if (value instanceof java.sql.Time time) {
+                return asTimestamps ? JqNumber.of(time.getTime()) : JqString.of(time.toString());
+            }
             return JqNumber.of(date.getTime());
         }
         if (value instanceof java.util.Calendar calendar) {
@@ -2324,13 +2577,9 @@ public final class TypeConverter {
         }
         if (value instanceof Map<?, ?> map) {
             var builder = JqObject.builder(map.size());
-            if (mapper.isOrderMapEntriesByKeys()) {
-                var entries = new java.util.ArrayList<Map.Entry<?, ?>>(map.entrySet());
-                entries.sort((a, b) -> mapWireKey(a.getKey(), mapper)
-                        .compareTo(mapWireKey(b.getKey(), mapper)));
-                for (var entry : entries) {
-                    builder.put(mapWireKey(entry.getKey(), mapper),
-                            toJqValue(entry.getValue(), mapper));
+            if (mapper != null && mapper.isOrderMapEntriesByKeys()) {
+                for (WireEntry entry : sortedMapEntries(map, mapper)) {
+                    builder.put(entry.key(), toJqValue(entry.value(), mapper));
                 }
             } else {
                 for (var entry : map.entrySet()) {

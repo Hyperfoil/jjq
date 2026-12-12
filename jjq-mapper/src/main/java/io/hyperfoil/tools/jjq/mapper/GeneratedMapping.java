@@ -324,10 +324,16 @@ public abstract non-sealed class GeneratedMapping<T> implements Mapping<T> {
         if (extras instanceof JqObject jo) {
             jo.forEach(builder::put);
         } else if (extras instanceof java.util.Map<?, ?> map) {
-            for (java.util.Map.Entry<?, ?> entry : map.entrySet()) {
-                // toJqValue passes JqValue through and maps null to JqNull
-                builder.put(TypeConverter.mapWireKey(entry.getKey(), mapper),
-                        TypeConverter.toJqValue(entry.getValue(), mapper));
+            if (mapper.isOrderMapEntriesByKeys()) {
+                for (TypeConverter.WireEntry entry : TypeConverter.sortedMapEntries(map, mapper)) {
+                    builder.put(entry.key(), TypeConverter.toJqValue(entry.value(), mapper));
+                }
+            } else {
+                for (java.util.Map.Entry<?, ?> entry : map.entrySet()) {
+                    // toJqValue passes JqValue through and maps null to JqNull
+                    builder.put(TypeConverter.mapWireKey(entry.getKey(), mapper),
+                            TypeConverter.toJqValue(entry.getValue(), mapper));
+                }
             }
         }
     }

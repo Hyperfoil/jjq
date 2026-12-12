@@ -125,6 +125,8 @@ final class ClassMapping<T> implements Mapping<T> {
     /** Jackson @JsonIgnoreProperties(ignoreUnknown = true) per type
      *  (issue #285): strict mode never fails this type's unknown keys. */
     private final boolean ignoresUnknown;
+    /** True when the type has no serializable properties, any-getter, @JsonValue or discriminator (#294). */
+    private final boolean emptyBean;
     /** Serialized (non-ignored, non-skipSerialize) fields in emission order. */
     private final FieldMapping[] serFields;
     /** Pre-encoded {@code "key":} byte constants per serialized field, null when ineligible. */
@@ -187,6 +189,17 @@ final class ClassMapping<T> implements Mapping<T> {
         this.valueAccessor = valueAccessor;
         this.backRefFields = backRefFields;
         this.hasManagedRefs = hasManagedRefs;
+        boolean hasSer = valueAccessor != null || polySer != null
+                || (anyHandlers != null && anyHandlers.getter() != null);
+        if (!hasSer) {
+            for (FieldMapping field : fields) {
+                if (!field.isIgnored() && !field.skipSerialize()) {
+                    hasSer = true;
+                    break;
+                }
+            }
+        }
+        this.emptyBean = !hasSer;
         this.directSerializeEligible = computeDirectSerializeEligible();
         if (directSerializeEligible) {
             java.util.List<FieldMapping> ser = new ArrayList<>(fields.length);
@@ -370,10 +383,17 @@ final class ClassMapping<T> implements Mapping<T> {
      *
      * @throws JqMapperException if the class is not a record or introspection fails
      */
+    static <T> ClassMapping<T> forRecord(Class<T> type, Class<?> mixin, List<AnnotationBridge> bridges, PolySerInfo polySer) {
+        return forRecord(type, mixin, bridges, polySer, MappingDefaults.DEFAULTS);
+    }
+
     @SuppressWarnings("unchecked")
-    static <T> ClassMapping<T> forRecord(Class<T> type, Class<?> mixin, List<AnnotationBridge> bridges, PolySerInfo polySer) {        if (!type.isRecord()) {
+    static <T> ClassMapping<T> forRecord(Class<T> type, Class<?> mixin, List<AnnotationBridge> bridges,
+                                         PolySerInfo polySer, MappingDefaults defaults) {
+        if (!type.isRecord()) {
             throw new JqMapperException("Only record types are supported: " + type.getName());
         }
+        MappingDefaults effectiveDefaults = defaults != null ? defaults : MappingDefaults.DEFAULTS;
 
         RecordComponent[] components = type.getRecordComponents();
         if (components == null) {
@@ -394,42 +414,46 @@ final class ClassMapping<T> implements Mapping<T> {
         // target's own metadata first — native, then bridge — in full,
         // then the mix-in's, native then bridge, so a mix-in's native
         // annotation can never beat the target's own bridge annotation.
-        JqInclude.Include classInclusion = resolveClassInclusion(type);
-        JqNaming.Strategy namingStrategy = resolveNamingStrategy(type);
+        // Nullable resolution lets explicit @JqInclude(ALWAYS) /
+        // @JqNaming(IDENTITY) win over mapper-wide defaults (#294).
+        JqInclude.Include declaredInclusion = resolveDeclaredInclusion(type);
+        JqNaming.Strategy declaredNaming = resolveDeclaredNaming(type);
         for (AnnotationBridge bridge : bridges) {
-            if (classInclusion == JqInclude.Include.ALWAYS) {
+            if (declaredInclusion == null) {
                 JqInclude.Include bridgeInclusion = bridge.resolveInclusion(type);
-                if (bridgeInclusion != null) classInclusion = bridgeInclusion;
+                if (bridgeInclusion != null) declaredInclusion = bridgeInclusion;
             }
-            if (namingStrategy == JqNaming.Strategy.IDENTITY) {
+            if (declaredNaming == null) {
                 JqNaming.Strategy bridgeNaming = bridge.resolveNaming(type);
-                if (bridgeNaming != null) namingStrategy = bridgeNaming;
+                if (bridgeNaming != null) declaredNaming = bridgeNaming;
             }
         }
         if (mixin != null) {
-            if (classInclusion == JqInclude.Include.ALWAYS) {
+            if (declaredInclusion == null) {
                 JqInclude mixinInclude = mixin.getAnnotation(JqInclude.class);
                 if (mixinInclude != null) {
-                    classInclusion = mixinInclude.value();
+                    declaredInclusion = mixinInclude.value();
                 } else {
                     for (AnnotationBridge bridge : bridges) {
                         JqInclude.Include bridgeInclusion = bridge.resolveInclusion(mixin);
-                        if (bridgeInclusion != null) { classInclusion = bridgeInclusion; break; }
+                        if (bridgeInclusion != null) { declaredInclusion = bridgeInclusion; break; }
                     }
                 }
             }
-            if (namingStrategy == JqNaming.Strategy.IDENTITY) {
+            if (declaredNaming == null) {
                 JqNaming mixinNaming = mixin.getAnnotation(JqNaming.class);
                 if (mixinNaming != null) {
-                    namingStrategy = mixinNaming.value();
+                    declaredNaming = mixinNaming.value();
                 } else {
                     for (AnnotationBridge bridge : bridges) {
                         JqNaming.Strategy bridgeNaming = bridge.resolveNaming(mixin);
-                        if (bridgeNaming != null) { namingStrategy = bridgeNaming; break; }
+                        if (bridgeNaming != null) { declaredNaming = bridgeNaming; break; }
                     }
                 }
             }
         }
+        JqInclude.Include classInclusion = effectiveDefaults.effectiveInclusion(declaredInclusion);
+        JqNaming.Strategy namingStrategy = effectiveDefaults.effectiveNaming(declaredNaming);
 
         // Any-setter/getter methods first: any-getter-backed properties are
         // suppressed entirely (issue #88.1, Jackson parity)
@@ -579,7 +603,8 @@ final class ClassMapping<T> implements Mapping<T> {
             fields[i] = new FieldMapping(name, jsonName, directFieldName, program, fieldType, genericType,
                     getter, null, i, ignored, inclusion, converter, skipSer, skipDeser, aliases,
                     ignored ? null : resolveFormatter(fieldType, meta,
-                            "'" + name + "' of " + type.getName(), bridges),
+                            "'" + name + "' of " + type.getName(), bridges,
+                            effectiveDefaults.defaultTimeZone()),
                     ignored ? false : resolveShape(fieldType, meta,
                             "'" + name + "' of " + type.getName(), bridges),
                     rawValue, unwrapped);
@@ -604,7 +629,7 @@ final class ClassMapping<T> implements Mapping<T> {
         // Serialization order: explicit wires first (unknown names fail
         // fast), tail by declaration or alphabetically. Name-based binding
         // (including positional index maps below) derives from this order.
-        fields = orderFields(type, fields, bridges);
+        fields = orderFields(type, fields, bridges, effectiveDefaults.sortPropertiesAlphabetically());
         // Creator params inherit @JqUnwrapped markers placed on the record
         // components (Jackson style) before binding is derived (review).
         if (creator != null && !creator.delegating()) {
@@ -716,8 +741,14 @@ final class ClassMapping<T> implements Mapping<T> {
      *
      * @throws JqMapperException if the class has no no-arg constructor or introspection fails
      */
-    @SuppressWarnings("unchecked")
     static <T> ClassMapping<T> forClass(Class<T> type, Class<?> mixin, List<AnnotationBridge> bridges, PolySerInfo polySer) {
+        return forClass(type, mixin, bridges, polySer, MappingDefaults.DEFAULTS);
+    }
+
+    @SuppressWarnings("unchecked")
+    static <T> ClassMapping<T> forClass(Class<T> type, Class<?> mixin, List<AnnotationBridge> bridges,
+                                        PolySerInfo polySer, MappingDefaults defaults) {
+        MappingDefaults effectiveDefaults = defaults != null ? defaults : MappingDefaults.DEFAULTS;
         Map<Class<?>, MethodHandles.Lookup> lookups = new HashMap<>();
         java.util.function.Function<Class<?>, MethodHandles.Lookup> lookupFor = c ->
                 lookups.computeIfAbsent(c, k -> {
@@ -748,42 +779,46 @@ final class ClassMapping<T> implements Mapping<T> {
         // target's own metadata first — native, then bridge — in full,
         // then the mix-in's, native then bridge, so a mix-in's native
         // annotation can never beat the target's own bridge annotation.
-        JqInclude.Include classInclusion = resolveClassInclusion(type);
-        JqNaming.Strategy namingStrategy = resolveNamingStrategy(type);
+        // Nullable resolution lets explicit @JqInclude(ALWAYS) /
+        // @JqNaming(IDENTITY) win over mapper-wide defaults (#294).
+        JqInclude.Include declaredInclusion = resolveDeclaredInclusion(type);
+        JqNaming.Strategy declaredNaming = resolveDeclaredNaming(type);
         for (AnnotationBridge bridge : bridges) {
-            if (classInclusion == JqInclude.Include.ALWAYS) {
+            if (declaredInclusion == null) {
                 JqInclude.Include bridgeInclusion = bridge.resolveInclusion(type);
-                if (bridgeInclusion != null) classInclusion = bridgeInclusion;
+                if (bridgeInclusion != null) declaredInclusion = bridgeInclusion;
             }
-            if (namingStrategy == JqNaming.Strategy.IDENTITY) {
+            if (declaredNaming == null) {
                 JqNaming.Strategy bridgeNaming = bridge.resolveNaming(type);
-                if (bridgeNaming != null) namingStrategy = bridgeNaming;
+                if (bridgeNaming != null) declaredNaming = bridgeNaming;
             }
         }
         if (mixin != null) {
-            if (classInclusion == JqInclude.Include.ALWAYS) {
+            if (declaredInclusion == null) {
                 JqInclude mixinInclude = mixin.getAnnotation(JqInclude.class);
                 if (mixinInclude != null) {
-                    classInclusion = mixinInclude.value();
+                    declaredInclusion = mixinInclude.value();
                 } else {
                     for (AnnotationBridge bridge : bridges) {
                         JqInclude.Include bridgeInclusion = bridge.resolveInclusion(mixin);
-                        if (bridgeInclusion != null) { classInclusion = bridgeInclusion; break; }
+                        if (bridgeInclusion != null) { declaredInclusion = bridgeInclusion; break; }
                     }
                 }
             }
-            if (namingStrategy == JqNaming.Strategy.IDENTITY) {
+            if (declaredNaming == null) {
                 JqNaming mixinNaming = mixin.getAnnotation(JqNaming.class);
                 if (mixinNaming != null) {
-                    namingStrategy = mixinNaming.value();
+                    declaredNaming = mixinNaming.value();
                 } else {
                     for (AnnotationBridge bridge : bridges) {
                         JqNaming.Strategy bridgeNaming = bridge.resolveNaming(mixin);
-                        if (bridgeNaming != null) { namingStrategy = bridgeNaming; break; }
+                        if (bridgeNaming != null) { declaredNaming = bridgeNaming; break; }
                     }
                 }
             }
         }
+        JqInclude.Include classInclusion = effectiveDefaults.effectiveInclusion(declaredInclusion);
+        JqNaming.Strategy namingStrategy = effectiveDefaults.effectiveNaming(declaredNaming);
 
         // Any-setter/getter methods first: any-getter-backed properties are
         // suppressed entirely (issue #88.1, Jackson parity)
@@ -1027,7 +1062,8 @@ final class ClassMapping<T> implements Mapping<T> {
             FieldMapping fm = new FieldMapping(name, jsonName, directFieldName, program,
                     fieldType, genericType, getter, setter, -1, ignored, inclusion, converter, skipSer, skipDeser, aliases,
                     ignored ? null : resolveFormatter(fieldType, meta,
-                            "'" + name + "' of " + type.getName(), bridges),
+                            "'" + name + "' of " + type.getName(), bridges,
+                            effectiveDefaults.defaultTimeZone()),
                     ignored ? false : resolveShape(fieldType, meta,
                             "'" + name + "' of " + type.getName(), bridges),
                     rawValue, unwrapped);
@@ -1049,7 +1085,7 @@ final class ClassMapping<T> implements Mapping<T> {
 
         FieldMapping[] fields = fieldMappings.toArray(new FieldMapping[0]);
         // Serialization order (same rule as records; binding stays name-based).
-        fields = orderFields(type, fields, bridges);
+        fields = orderFields(type, fields, bridges, effectiveDefaults.sortPropertiesAlphabetically());
 
         // Builder binding takes over construction when configured (native
         // @JqBuilder or bridge pair); at most one construction strategy with
@@ -1862,10 +1898,16 @@ final class ClassMapping<T> implements Mapping<T> {
         if (extras instanceof JqObject jo) {
             jo.forEach(builder::put);
         } else if (extras instanceof Map<?, ?> map) {
-            for (Map.Entry<?, ?> entry : map.entrySet()) {
-                // toJqValue passes JqValue through and maps null to JqNull
-                builder.put(TypeConverter.mapWireKey(entry.getKey(), mapper),
-                        TypeConverter.toJqValue(entry.getValue(), mapper));
+            if (mapper.isOrderMapEntriesByKeys()) {
+                for (TypeConverter.WireEntry entry : TypeConverter.sortedMapEntries(map, mapper)) {
+                    builder.put(entry.key(), TypeConverter.toJqValue(entry.value(), mapper));
+                }
+            } else {
+                for (Map.Entry<?, ?> entry : map.entrySet()) {
+                    // toJqValue passes JqValue through and maps null to JqNull
+                    builder.put(TypeConverter.mapWireKey(entry.getKey(), mapper),
+                            TypeConverter.toJqValue(entry.getValue(), mapper));
+                }
             }
         }
     }
@@ -2352,18 +2394,18 @@ final class ClassMapping<T> implements Mapping<T> {
         try {
             for (FieldMapping field : fields) {
                 if (field.isIgnored() || field.skipDeserialize() || !field.hasSetter()) continue;
-                JqValue extracted;
-                if (field.unwrapped() != null) {
-                    JqObject gathered = unwrappedValues == null ? null : unwrappedValues.get(field);
-                    // PATCH: no matching key keeps the existing nested value.
-                    if (gathered == null || gathered.size() == 0) continue;
-                    extracted = gathered;
-                } else {
-                    if (!field.usesProgram() && !field.isPresent(value)) continue;
-                    extracted = extractField(field, value, null, mapper);
-                }
                 Object converted;
                 try {
+                    JqValue extracted;
+                    if (field.unwrapped() != null) {
+                        JqObject gathered = unwrappedValues == null ? null : unwrappedValues.get(field);
+                        // PATCH: no matching key keeps the existing nested value.
+                        if (gathered == null || gathered.size() == 0) continue;
+                        extracted = gathered;
+                    } else {
+                        if (!field.usesProgram() && !field.isPresent(value)) continue;
+                        extracted = extractField(field, value, null, mapper);
+                    }
                     converted = field.convert(extracted, mapper);
                 } catch (JqMapperException e) {
                     throw e.prependPath(field.jsonName());
@@ -2386,6 +2428,9 @@ final class ClassMapping<T> implements Mapping<T> {
      */
     @Override
     public JqValue toJqValue(T instance, JqMapper mapper) {
+        if (emptyBean && mapper.isFailOnEmptyBeans()) {
+            throw emptyBeanError();
+        }
         if (valueAccessor != null) {
             Object value = valueOf(instance);
             if (value != instance) {
@@ -2479,9 +2524,17 @@ final class ClassMapping<T> implements Mapping<T> {
                 if (value == null) out.writeNull();
                 else out.writeDouble(((Number) value).doubleValue());
             }
-            case UUID, INSTANT, LOCAL_DATE, LOCAL_TIME, LOCAL_DATE_TIME,
-                 OFFSET_DATE_TIME, ZONED_DATE_TIME, DURATION, PERIOD, YEAR,
-                 YEAR_MONTH, MONTH_DAY, OFFSET_TIME, ZONE_ID, ZONE_OFFSET,
+            case INSTANT, LOCAL_DATE, LOCAL_TIME, LOCAL_DATE_TIME,
+                 OFFSET_DATE_TIME, ZONED_DATE_TIME, YEAR, YEAR_MONTH,
+                 MONTH_DAY, OFFSET_TIME -> {
+                if (value == null) out.writeNull();
+                else if (mapper.isWriteDatesAsTimestamps()) {
+                    field.toJqValue(value, mapper).appendToBytes(out);
+                } else {
+                    JqValues.appendJsonString(out, value.toString());
+                }
+            }
+            case UUID, DURATION, PERIOD, ZONE_ID, ZONE_OFFSET,
                  URI, URL, CHAR -> {
                 if (value == null) out.writeNull();
                 else JqValues.appendJsonString(out, value.toString());
@@ -2550,9 +2603,17 @@ final class ClassMapping<T> implements Mapping<T> {
                 if (value == null) sb.append("null");
                 else JqValues.appendJsonDouble(sb, ((Number) value).doubleValue());
             }
-            case UUID, INSTANT, LOCAL_DATE, LOCAL_TIME, LOCAL_DATE_TIME,
-                 OFFSET_DATE_TIME, ZONED_DATE_TIME, DURATION, PERIOD, YEAR,
-                 YEAR_MONTH, MONTH_DAY, OFFSET_TIME, ZONE_ID, ZONE_OFFSET,
+            case INSTANT, LOCAL_DATE, LOCAL_TIME, LOCAL_DATE_TIME,
+                 OFFSET_DATE_TIME, ZONED_DATE_TIME, YEAR, YEAR_MONTH,
+                 MONTH_DAY, OFFSET_TIME -> {
+                if (value == null) sb.append("null");
+                else if (mapper.isWriteDatesAsTimestamps()) {
+                    field.toJqValue(value, mapper).appendTo(sb);
+                } else {
+                    JqValues.appendJsonString(sb, value.toString());
+                }
+            }
+            case UUID, DURATION, PERIOD, ZONE_ID, ZONE_OFFSET,
                  URI, URL, CHAR -> {
                 if (value == null) sb.append("null");
                 else JqValues.appendJsonString(sb, value.toString());
@@ -2571,6 +2632,9 @@ final class ClassMapping<T> implements Mapping<T> {
 
     @Override
     public void appendJsonBytes(T instance, BytOutput out, JqMapper mapper) {
+        if (emptyBean && mapper.isFailOnEmptyBeans()) {
+            throw emptyBeanError();
+        }
         if (valueAccessor != null) {
             Object value = valueOf(instance);
             if (value != instance) {
@@ -2610,6 +2674,9 @@ final class ClassMapping<T> implements Mapping<T> {
 
     @Override
     public void appendJson(T instance, StringBuilder sb, JqMapper mapper) {
+        if (emptyBean && mapper.isFailOnEmptyBeans()) {
+            throw emptyBeanError();
+        }
         if (valueAccessor != null) {
             Object value = valueOf(instance);
             if (value != instance) {
@@ -2688,6 +2755,11 @@ final class ClassMapping<T> implements Mapping<T> {
         }
     }
 
+    private JqMapperException emptyBeanError() {
+        return new JqMapperException("No serializable properties found for " + type.getName()
+                + " (disable failOnEmptyBeans to serialize as {})");
+    }
+
     /**
      * Order fields for serialization: explicit wire names first (in listed
      * order, unknown names fail fast), then the tail in declaration order
@@ -2695,7 +2767,8 @@ final class ClassMapping<T> implements Mapping<T> {
      * order is configured. Deserialization is unaffected (name-based).
      */
     private static FieldMapping[] orderFields(Class<?> type, FieldMapping[] fields,
-                                              List<AnnotationBridge> bridges) {
+                                              List<AnnotationBridge> bridges,
+                                              boolean defaultAlphabetic) {
         JqOrder.Spec spec = null;
         JqOrder nativeAnn = inheritedAnnotation(type, JqOrder.class);
         if (nativeAnn != null) {
@@ -2706,7 +2779,12 @@ final class ClassMapping<T> implements Mapping<T> {
                 if (spec != null) break;
             }
         }
-        if (spec == null) return fields;
+        if (spec == null) {
+            if (!defaultAlphabetic) return fields;
+            FieldMapping[] sorted = fields.clone();
+            java.util.Arrays.sort(sorted, (a, b) -> a.jsonName().compareTo(b.jsonName()));
+            return sorted;
+        }
         Set<String> known = new HashSet<>();
         for (FieldMapping field : fields) known.add(field.jsonName());
         for (String name : spec.explicit()) {
@@ -2719,15 +2797,20 @@ final class ClassMapping<T> implements Mapping<T> {
         for (int i = 0; i < spec.explicit().size(); i++) {
             rank.putIfAbsent(spec.explicit().get(i), i);
         }
+        // Explicit @JqOrder(alphabetic = false) with no explicit list opts out
+        // of mapper-wide sorting; an explicit list keeps its prefix order and
+        // sorts any unlisted tail when either the annotation or mapper asks.
+        boolean tailAlphabetic = spec.explicit().isEmpty()
+                ? spec.alphabetic()
+                : (spec.alphabetic() || defaultAlphabetic);
         FieldMapping[] sorted = fields.clone();
-        final JqOrder.Spec effective = spec;
         java.util.Arrays.sort(sorted, (a, b) -> {
             Integer ra = rank.get(a.jsonName());
             Integer rb = rank.get(b.jsonName());
             if (ra != null && rb != null) return Integer.compare(ra, rb);
             if (ra != null) return -1;
             if (rb != null) return 1;
-            if (effective.alphabetic()) return a.jsonName().compareTo(b.jsonName());
+            if (tailAlphabetic) return a.jsonName().compareTo(b.jsonName());
             return 0;
         });
         return sorted;
@@ -2743,7 +2826,7 @@ final class ClassMapping<T> implements Mapping<T> {
      */
     private static java.time.format.DateTimeFormatter resolveFormatter(
             Class<?> fieldType, AnnotatedElement element, String fieldDesc,
-            List<AnnotationBridge> bridges) {
+            List<AnnotationBridge> bridges, java.time.ZoneId defaultTimeZone) {
         String pattern = null;
         String timezone = "";
         String locale = "";
@@ -2783,7 +2866,7 @@ final class ClassMapping<T> implements Mapping<T> {
                     + " OffsetDateTime, ZonedDateTime)");
         }
         try {
-            return TypeConverter.formatterFor(pattern, timezone, locale);
+            return TypeConverter.formatterFor(pattern, timezone, locale, defaultTimeZone);
         } catch (IllegalArgumentException | java.time.DateTimeException e) {
             throw new JqMapperException("@JqFormat on '" + fieldDesc
                     + "': invalid pattern or zone (" + e.getMessage() + ")", e);
@@ -2908,16 +2991,16 @@ final class ClassMapping<T> implements Mapping<T> {
         return null;
     }
 
-    /** Resolve class-level @JqInclude, defaulting to ALWAYS. */
-    private static JqInclude.Include resolveClassInclusion(Class<?> type) {
+    /** Resolve explicit class-level @JqInclude, or null when unannotated. */
+    private static JqInclude.Include resolveDeclaredInclusion(Class<?> type) {
         JqInclude classInclude = inheritedAnnotation(type, JqInclude.class);
-        return classInclude != null ? classInclude.value() : JqInclude.Include.ALWAYS;
+        return classInclude != null ? classInclude.value() : null;
     }
 
-    /** Resolve class-level @JqNaming, defaulting to IDENTITY. */
-    private static JqNaming.Strategy resolveNamingStrategy(Class<?> type) {
+    /** Resolve explicit class-level @JqNaming, or null when unannotated. */
+    private static JqNaming.Strategy resolveDeclaredNaming(Class<?> type) {
         JqNaming naming = inheritedAnnotation(type, JqNaming.class);
-        return naming != null ? naming.value() : JqNaming.Strategy.IDENTITY;
+        return naming != null ? naming.value() : null;
     }
 
     /** Instantiate a ValueConverter from a @JqConverter annotation. Returns null if no annotation. */
