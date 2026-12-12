@@ -29,6 +29,14 @@ public class JjqValueClientMessageBodyReader implements MessageBodyReader<JqValu
     private final JqMapper mapper;
 
     /**
+     * Creates a standalone reader with the default strict parse options
+     * (unit tests).
+     */
+    public JjqValueClientMessageBodyReader() {
+        this.mapper = null;
+    }
+
+    /**
      * Creates the reader bound to the application mapper so strict parse
      * options ({@code quarkus.jjq.duplicate-key-policy}) apply to raw
      * {@link JqValue} response bodies too (issue #295).
@@ -56,7 +64,9 @@ public class JjqValueClientMessageBodyReader implements MessageBodyReader<JqValu
             return null;
         }
         try {
-            return JqValues.parseStrict(bytes, mapper.strictParseOptions());
+            return mapper != null
+                    ? JqValues.parseStrict(bytes, mapper.strictParseOptions())
+                    : JqValues.parseStrict(bytes);
         } catch (IllegalArgumentException e) {
             throw new ProcessingException("Invalid JSON response body", e);
         }

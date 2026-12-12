@@ -52,12 +52,10 @@ record ProducerOptions(
     }
 
     /**
-     * Whether any mapper-wide introspection default is non-default. Generated
-     * mappings and direct readers bake annotation semantics at build time, so
-     * they are skipped when these defaults are active (the runtime mapper
-     * performs the same gate).
+     * Copy with the generated-mappings/direct-reader flag changed.
      *
-     * @return true when naming, inclusion, or timezone defaults are overridden
+     * @param enabled whether compile-time bakes may be used
+     * @return a copy with the requested flag
      */
     ProducerOptions withGeneratedMappingsEnabled(boolean enabled) {
         return new ProducerOptions(failOnUnknownProperties, serializationInclusion,
@@ -66,6 +64,14 @@ record ProducerOptions(
                 failOnEmptyBeans, enabled, parseOptions);
     }
 
+    /**
+     * Whether any mapper-wide introspection default is non-default. Generated
+     * mappings and direct readers bake annotation semantics at build time, so
+     * they are skipped when these defaults are active (the runtime mapper
+     * performs the same gate).
+     *
+     * @return true when naming, inclusion, or timezone defaults are overridden
+     */
     boolean hasIntrospectionOverrides() {
         return serializationInclusion != JqInclude.Include.ALWAYS
                 || propertyNamingStrategy != JqNaming.Strategy.IDENTITY

@@ -6,14 +6,14 @@ import java.util.Set;
 import io.hyperfoil.tools.jjq.mapper.JqInclude;
 import io.hyperfoil.tools.jjq.mapper.JqNaming;
 import io.hyperfoil.tools.jjq.mapper.spi.AnnotationBridge;
-import jakarta.inject.Singleton;
+import jakarta.enterprise.context.ApplicationScoped;
 
 /**
  * CDI-registered bridge for {@link Alias} (issue #295): only the
  * application bean registry knows about it, never the build-time
  * annotation processor.
  */
-@Singleton
+@ApplicationScoped
 public class AliasBridge implements AnnotationBridge {
 
     @Override

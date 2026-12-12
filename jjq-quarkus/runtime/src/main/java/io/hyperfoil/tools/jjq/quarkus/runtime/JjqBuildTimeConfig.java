@@ -114,7 +114,9 @@ public interface JjqBuildTimeConfig {
      * What strict REST parsing does with duplicate object keys (Jackson's
      * default is last-wins). The default here stays {@code reject} to keep
      * the direct-reader fast paths enabled; {@code keep-last} matches
-     * Jackson and disables those fast paths for correctness (issue #295).
+     * Jackson. Any non-default policy ({@code keep-last} or
+     * {@code trust-unique}) disables those fast paths for correctness
+     * (issue #295).
      */
     @WithDefault("reject")
     ParseOptions.DuplicatePolicy duplicateKeyPolicy();

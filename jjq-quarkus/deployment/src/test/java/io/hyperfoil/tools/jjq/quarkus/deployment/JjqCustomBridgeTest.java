@@ -2,10 +2,12 @@ package io.hyperfoil.tools.jjq.quarkus.deployment;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
+import org.jboss.shrinkwrap.api.asset.StringAsset;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
 
 import io.hyperfoil.tools.jjq.mapper.JqMapper;
+import io.hyperfoil.tools.jjq.mapper.spi.AnnotationBridge;
 import io.hyperfoil.tools.jjq.quarkus.test.Alias;
 import io.hyperfoil.tools.jjq.quarkus.test.AliasBridge;
 import io.hyperfoil.tools.jjq.quarkus.test.AliasedBean;
@@ -23,9 +25,14 @@ class JjqCustomBridgeTest {
 
     @RegisterExtension
     static final QuarkusExtensionTest UNIT_TEST = new QuarkusExtensionTest()
-            .withApplicationRoot(jar -> jar.addClasses(
-                    Alias.class, AliasBridge.class, AliasedBean.class,
-                    AliasedMapped.class, AliasedMapped_JqMapping.class));
+            .withApplicationRoot(jar -> jar
+                    .addClasses(Alias.class, AliasBridge.class, AliasedBean.class,
+                            AliasedMapped.class, AliasedMapped_JqMapping.class)
+                    // The same bridge is also a ServiceLoader provider: the
+                    // @ApplicationScoped CDI proxy must unwrap to the class
+                    // name already baked by the producer (issue #295 review).
+                    .addAsResource(new StringAsset(AliasBridge.class.getName()),
+                            "META-INF/services/" + AnnotationBridge.class.getName()));
 
     @Inject
     JqMapper mapper;

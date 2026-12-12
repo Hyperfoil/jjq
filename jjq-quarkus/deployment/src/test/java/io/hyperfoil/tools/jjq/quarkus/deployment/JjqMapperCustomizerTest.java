@@ -10,9 +10,14 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
 
 import io.hyperfoil.tools.jjq.mapper.JqMapper;
+import io.hyperfoil.tools.jjq.quarkus.test.Alias;
+import io.hyperfoil.tools.jjq.quarkus.test.AliasedMapped;
+import io.hyperfoil.tools.jjq.quarkus.test.AliasedMapped_JqMapping;
+import io.hyperfoil.tools.jjq.quarkus.test.BridgeAddingCustomizer;
 import io.hyperfoil.tools.jjq.quarkus.test.HighPriorityCustomizer;
 import io.hyperfoil.tools.jjq.quarkus.test.LenientCustomizer;
 import io.hyperfoil.tools.jjq.quarkus.test.LowPriorityCustomizer;
+import io.hyperfoil.tools.jjq.quarkus.test.ManualAliasBridge;
 import io.hyperfoil.tools.jjq.quarkus.test.NamingPojo;
 import io.hyperfoil.tools.jjq.quarkus.test.OrderRecorder;
 import io.hyperfoil.tools.jjq.quarkus.test.PrettyCustomizer;
@@ -31,6 +36,8 @@ class JjqMapperCustomizerTest {
             .withApplicationRoot(jar -> jar.addClasses(OrderRecorder.class,
                     PrettyCustomizer.class, LenientCustomizer.class,
                     HighPriorityCustomizer.class, LowPriorityCustomizer.class,
+                    BridgeAddingCustomizer.class, ManualAliasBridge.class,
+                    Alias.class, AliasedMapped.class, AliasedMapped_JqMapping.class,
                     NamingPojo.class))
             .overrideConfigKey("quarkus.jjq.fail-on-unknown-properties", "true");
 
@@ -49,6 +56,18 @@ class JjqMapperCustomizerTest {
     @Test
     void customizersRunInDescendingPriorityOrder() {
         assertEquals(List.of("high", "low"), recorder.order());
+    }
+
+    @Test
+    void customizerAddedBridgeDisablesStaticBakes() {
+        // AliasedMapped_JqMapping bakes the Java field name, but the
+        // customizer registers a bridge after the producer ran; the mapper
+        // must fall back to reflection and honor @Alias.
+        assertEquals(new AliasedMapped("x"),
+                mapper.fromJson("{\"mapped_wire\":\"x\"}", AliasedMapped.class));
+        assertTrue(mapper.toJson(new AliasedMapped("x"))
+                .replace(" ", "").replace("\n", "")
+                .contains("\"mapped_wire\":\"x\""));
     }
 
     @Test

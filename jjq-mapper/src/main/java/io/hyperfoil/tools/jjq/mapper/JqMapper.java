@@ -718,6 +718,18 @@ public final class JqMapper {
         }
 
         /**
+         * The number of annotation bridges registered so far; native
+         * annotations are always consulted before bridges. Used by the
+         * Quarkus producer to detect customizers that add a bridge at runtime
+         * (issue #295).
+         *
+         * @return the registered bridge count
+         */
+        public int bridgeCount() {
+            return bridges.size();
+        }
+
+        /**
          * Fail deserialization on unrecognized JSON properties instead of
          * ignoring them (Jackson {@code FAIL_ON_UNKNOWN_PROPERTIES} parity).
          * Disabled by default. Any-setters still consume unknown keys when
@@ -1016,13 +1028,15 @@ public final class JqMapper {
                             "Duplicate direct array reader for " + e.elementType().getName());
                 }
             }
-            for (var family : polyFamilies.entrySet()) {
-                mapper.cache.put(family.getKey(),
-                        new LastHit(family.getKey(), new PolyMapping<>(family.getKey(), family.getValue())));
-            }
-            for (var family : keyFamilies.entrySet()) {
-                mapper.cache.put(family.getKey(),
-                        new LastHit(family.getKey(), new KeyPolyMapping<>(family.getKey(), family.getValue())));
+            if (generatedMappingsEnabled) {
+                for (var family : polyFamilies.entrySet()) {
+                    mapper.cache.put(family.getKey(), new LastHit(family.getKey(),
+                            new PolyMapping<>(family.getKey(), family.getValue())));
+                }
+                for (var family : keyFamilies.entrySet()) {
+                    mapper.cache.put(family.getKey(), new LastHit(family.getKey(),
+                            new KeyPolyMapping<>(family.getKey(), family.getValue())));
+                }
             }
             return mapper;
         }

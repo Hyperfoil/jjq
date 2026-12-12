@@ -17,7 +17,7 @@
   `accept-case-insensitive-enums`, `fail-on-null-for-primitives`,
   `fail-on-empty-beans`, and `duplicate-key-policy` (raw `JqValue` REST
   readers now honor the mapper's strict parse options instead of always
-  using the defaults).
+  using the defaults, and the raw `JqValue` writers honor `pretty-print`).
 - `jjq-quarkus`: fix REST model discovery, native-image reflection, and the
   polymorphic codegen cap (issue #287). JAX-RS resource interfaces with a
   concrete implementation are now classified as server resources, so their

@@ -1,9 +1,12 @@
 package io.hyperfoil.tools.jjq.quarkus.deployment;
 
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.lang.reflect.AnnotatedElement;
 import java.net.URL;
 import java.net.URLClassLoader;
 import java.nio.charset.StandardCharsets;
@@ -18,6 +21,8 @@ import java.util.Set;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import io.hyperfoil.tools.jjq.mapper.JqInclude;
+import io.hyperfoil.tools.jjq.mapper.JqNaming;
 import io.hyperfoil.tools.jjq.mapper.spi.AnnotationBridge;
 import io.hyperfoil.tools.jjq.quarkus.test.AliasBridge;
 import io.quarkus.maven.dependency.ResolvedDependency;
@@ -81,6 +86,41 @@ class JjqProducerGenerationTest {
                 "getPermittedSubclasses")) {
             assertFalse(pool.contains(banned), "emitted class must not reference " + banned);
         }
+    }
+
+    /** ServiceLoader-shaped bridge with a private constructor: not directly constructible. */
+    public static class NoNoArgBridge implements AnnotationBridge {
+        private NoNoArgBridge() {
+        }
+
+        @Override
+        public String resolveFieldName(AnnotatedElement element) {
+            return null;
+        }
+
+        @Override
+        public boolean isIgnored(AnnotatedElement element) {
+            return false;
+        }
+
+        @Override
+        public JqInclude.Include resolveInclusion(AnnotatedElement element) {
+            return null;
+        }
+
+        @Override
+        public JqNaming.Strategy resolveNaming(Class<?> type) {
+            return null;
+        }
+    }
+
+    @Test
+    void serviceLoaderBridgeNeedsPublicNoArgConstructor() {
+        ClassLoader cl = getClass().getClassLoader();
+        assertDoesNotThrow(() -> JjqProcessor.validateServiceBridge(
+                AliasBridge.class.getName(), cl));
+        assertThrows(IllegalStateException.class, () -> JjqProcessor.validateServiceBridge(
+                NoNoArgBridge.class.getName(), cl));
     }
 
     @Test

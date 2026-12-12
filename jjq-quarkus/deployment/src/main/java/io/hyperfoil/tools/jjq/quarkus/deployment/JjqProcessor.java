@@ -293,6 +293,19 @@ public class JjqProcessor {
     private static final DotName ANNOTATION_BRIDGE =
             DotName.createSimple(AnnotationBridge.class.getName());
 
+    /** Bean-defining annotations that make an indexed bridge an active bean. */
+    private static final Set<DotName> BEAN_SCOPES = Set.of(
+            DotName.createSimple("jakarta.inject.Singleton"),
+            DotName.createSimple("jakarta.enterprise.context.ApplicationScoped"),
+            DotName.createSimple("jakarta.enterprise.context.Dependent"),
+            DotName.createSimple("jakarta.enterprise.context.RequestScoped"),
+            DotName.createSimple("jakarta.enterprise.context.SessionScoped"),
+            DotName.createSimple("jakarta.enterprise.context.ConversationScoped"));
+    private static final DotName STEREOTYPE =
+            DotName.createSimple("jakarta.enterprise.inject.Stereotype");
+    private static final DotName PRODUCES =
+            DotName.createSimple("jakarta.enterprise.inject.Produces");
+
     /**
      * Whether the http-problem extension renders the application's errors:
      * when {@code quarkus-http-problem} is an application dependency, bind
@@ -393,8 +406,46 @@ public class JjqProcessor {
         // Built-in modules are registered only when they are application
         // dependencies: a ServiceLoader hit on the (deployment) classpath
         // does not imply the class is present at runtime.
-        names.addAll(discoverServiceLoaderBridges(cl, builtInBridgeClassNames()));
+        List<String> discovered = discoverServiceLoaderBridges(cl, builtInBridgeClassNames());
+        for (String name : discovered) {
+            // The producer emits direct `new` calls for these, so a provider
+            // method or non-public constructor would fail at runtime instead
+            // of at build time (issue #295 review).
+            validateServiceBridge(name, cl);
+        }
+        names.addAll(discovered);
         return names;
+    }
+
+    /**
+     * Validate that a ServiceLoader bridge can be constructed with the
+     * direct {@code new} call the generated producer emits.
+     *
+     * @param className the bridge class name
+     * @param cl        the deployment classloader
+     * @throws IllegalStateException when the bridge is missing, wrong-typed,
+     *                               or has no public no-arg constructor
+     */
+    static void validateServiceBridge(String className, ClassLoader cl) {
+        Class<?> cls;
+        try {
+            cls = Class.forName(className, false, cl);
+        } catch (ClassNotFoundException | LinkageError e) {
+            throw new IllegalStateException("jjq: cannot load ServiceLoader bridge "
+                    + className, e);
+        }
+        if (!AnnotationBridge.class.isAssignableFrom(cls)) {
+            throw new IllegalStateException("jjq: ServiceLoader bridge " + className
+                    + " does not implement AnnotationBridge");
+        }
+        try {
+            cls.getConstructor();
+        } catch (NoSuchMethodException e) {
+            throw new IllegalStateException("jjq: ServiceLoader bridge " + className
+                    + " has no public no-arg constructor; the generated producer constructs"
+                    + " service bridges directly. Add a public no-arg constructor, or register"
+                    + " the bridge as a CDI bean instead.", e);
+        }
     }
 
     /**
@@ -411,18 +462,76 @@ public class JjqProcessor {
      * @param cl           the deployment classloader
      * @return true when a custom bridge is present
      */
-    static boolean customBridgePresent(IndexView index,
-            Collection<ResolvedDependency> dependencies, ClassLoader cl) {
+    static boolean customBridgePresent(IndexView index, ClassLoader cl) {
         Set<String> builtIns = builtInBridgeClassNames();
         for (org.jboss.jandex.ClassInfo info : index.getAllKnownImplementors(ANNOTATION_BRIDGE)) {
             if (Modifier.isAbstract(info.flags()) || info.isInterface()) {
                 continue;
             }
-            if (!builtIns.contains(info.name().toString())) {
+            if (builtIns.contains(info.name().toString())) {
+                continue;
+            }
+            // A helper or profile-excluded implementor is not necessarily an
+            // active bridge; only CDI bean classes change runtime semantics.
+            if (isCdiBeanCandidate(info, index)) {
+                return true;
+            }
+        }
+        for (AnnotationInstance produces : index.getAnnotations(PRODUCES)) {
+            if (produces.target().kind() != AnnotationTarget.Kind.METHOD) {
+                continue;
+            }
+            Type returnType = produces.target().asMethod().returnType();
+            if (returnType.name().equals(ANNOTATION_BRIDGE)
+                    || implementsBridge(returnType.name(), index)) {
                 return true;
             }
         }
         return !discoverServiceLoaderBridges(cl, builtIns).isEmpty();
+    }
+
+    /** Whether a class carries a bean-defining scope or stereotype annotation. */
+    private static boolean isCdiBeanCandidate(org.jboss.jandex.ClassInfo info, IndexView index) {
+        for (DotName scope : BEAN_SCOPES) {
+            if (info.hasDeclaredAnnotation(scope)) {
+                return true;
+            }
+        }
+        for (AnnotationInstance annotation : info.annotations()) {
+            if (annotation.target().kind() != AnnotationTarget.Kind.CLASS) {
+                continue;
+            }
+            org.jboss.jandex.ClassInfo meta = index.getClassByName(annotation.name());
+            if (meta != null && meta.hasDeclaredAnnotation(STEREOTYPE)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Walk the indexed hierarchy of {@code start} looking for the bridge SPI. */
+    private static boolean implementsBridge(DotName start, IndexView index) {
+        java.util.ArrayDeque<DotName> todo = new java.util.ArrayDeque<>();
+        Set<DotName> seen = new LinkedHashSet<>();
+        todo.add(start);
+        while (!todo.isEmpty()) {
+            DotName name = todo.removeFirst();
+            if (!seen.add(name)) {
+                continue;
+            }
+            if (name.equals(ANNOTATION_BRIDGE)) {
+                return true;
+            }
+            org.jboss.jandex.ClassInfo info = index.getClassByName(name);
+            if (info == null) {
+                continue;
+            }
+            todo.addAll(info.interfaceNames());
+            if (info.superName() != null) {
+                todo.add(info.superName());
+            }
+        }
+        return false;
     }
 
     /**
@@ -838,14 +947,41 @@ public class JjqProcessor {
         return names;
     }
 
+    /**
+     * Test/legacy entry point assuming default (case-sensitive) enum binding.
+     */
+    void discoverEnumBindings(CombinedIndexBuildItem combinedIndex,
+            CurateOutcomeBuildItem curateOutcome,
+            BuildProducer<JjqEnumBindingBuildItem> enumBindings,
+            BuildProducer<GeneratedBeanBuildItem> generatedBeans,
+            BuildProducer<ReflectiveClassBuildItem> reflective) {
+        discoverEnumBindings(false, combinedIndex, curateOutcome, enumBindings,
+                generatedBeans, reflective);
+    }
+
     @BuildStep
-    void discoverEnumBindings(CombinedIndexBuildItem combinedIndex, CurateOutcomeBuildItem curateOutcome,
+    void discoverEnumBindings(JjqBuildTimeConfig config, CombinedIndexBuildItem combinedIndex,
+            CurateOutcomeBuildItem curateOutcome,
+            BuildProducer<JjqEnumBindingBuildItem> enumBindings,
+            BuildProducer<GeneratedBeanBuildItem> generatedBeans,
+            BuildProducer<ReflectiveClassBuildItem> reflective) {
+        discoverEnumBindings(config.acceptCaseInsensitiveEnums(), combinedIndex,
+                curateOutcome, enumBindings, generatedBeans, reflective);
+    }
+
+    private void discoverEnumBindings(boolean caseInsensitiveEnums,
+            CombinedIndexBuildItem combinedIndex, CurateOutcomeBuildItem curateOutcome,
             BuildProducer<JjqEnumBindingBuildItem> enumBindings,
             BuildProducer<GeneratedBeanBuildItem> generatedBeans,
             BuildProducer<ReflectiveClassBuildItem> reflective) {
         ClassLoader cl = Thread.currentThread().getContextClassLoader();
-        if (customBridgePresent(combinedIndex.getIndex(),
-                curateOutcome.getApplicationModel().getDependencies(), cl)) {
+        if (caseInsensitiveEnums) {
+            // Compiled enum bindings read exact wire names; the mapper would
+            // skip them when case-insensitive matching is enabled (#295 review).
+            LOG.debug("jjq: case-insensitive enums enabled, skipping generated enum bindings");
+            return;
+        }
+        if (customBridgePresent(combinedIndex.getIndex(), cl)) {
             // Custom bridges are invisible to this codegen: a baked enum wire
             // name could disagree with the bridge used at runtime, so the
             // reflective path (which sees every bridge) keeps ownership.
@@ -2792,8 +2928,7 @@ public class JjqProcessor {
             }
         }
         ProducerOptions options = mapperOptions(config);
-        boolean customBridges = customBridgePresent(combinedIndex.getIndex(),
-                curateOutcome.getApplicationModel().getDependencies(), cl);
+        boolean customBridges = customBridgePresent(combinedIndex.getIndex(), cl);
         if (customBridges) {
             options = options.withGeneratedMappingsEnabled(false);
             // A custom bridge can change wire names, inclusion or create
@@ -2856,8 +2991,15 @@ public class JjqProcessor {
         java.util.Set<String> reusedMappingDirectReaders = new java.util.LinkedHashSet<>();
         java.util.Map<String, Class<?>> reusedMappingListReaders = new java.util.LinkedHashMap<>();
         java.util.Map<String, Class<?>> reusedMappingArrayReaders = new java.util.LinkedHashMap<>();
-        boolean directReadersEnabled = config.directReaders() && !customBridges
-                && !options.hasIntrospectionOverrides();
+        // The runtime disables direct readers whenever these flags are set;
+        // generating them at build time would be dead bytecode (#295 review).
+        boolean fastPathsPossible = !customBridges
+                && !options.hasIntrospectionOverrides()
+                && !options.acceptCaseInsensitiveEnums()
+                && !options.failOnNullForPrimitives()
+                && options.parseOptions().duplicatePolicy()
+                        == ParseOptions.DuplicatePolicy.REJECT;
+        boolean directReadersEnabled = config.directReaders() && fastPathsPossible;
         List<String> directReaderClassNames = generateDirectReaders(directReadersEnabled,
                 restReplacement.enabled()
                         ? JjqRestModelsBuildItem.single(restModelItems) : null,

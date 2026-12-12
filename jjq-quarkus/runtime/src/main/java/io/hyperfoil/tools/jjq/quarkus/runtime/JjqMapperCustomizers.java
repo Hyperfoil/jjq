@@ -7,6 +7,7 @@ import java.util.Set;
 
 import io.hyperfoil.tools.jjq.mapper.JqMapper;
 import io.hyperfoil.tools.jjq.mapper.spi.AnnotationBridge;
+import io.quarkus.arc.ClientProxy;
 import jakarta.enterprise.inject.Instance;
 
 /**
@@ -37,8 +38,14 @@ public final class JjqMapperCustomizers {
         }
         // Natural ordering is descending priority (see compareTo).
         ordered.sort(null);
+        int bridgesBefore = builder.bridgeCount();
         for (JqMapperCustomizer customizer : ordered) {
             customizer.customize(builder);
+        }
+        if (builder.bridgeCount() > bridgesBefore) {
+            // A customizer added a bridge the code generator never saw; the
+            // static bakes would silently disagree with it (issue #295 review).
+            builder.generatedMappingsEnabled(false);
         }
     }
 
@@ -57,8 +64,12 @@ public final class JjqMapperCustomizers {
         Set<String> seen = new HashSet<>(alreadyRegistered);
         boolean custom = false;
         for (AnnotationBridge bridge : bridges) {
-            if (seen.add(bridge.getClass().getName())) {
-                builder.bridge(bridge);
+            // Normal-scoped beans arrive as ArC client proxies; compare and
+            // register the contextual instance so a ServiceLoader-discovered
+            // bridge is not applied twice (issue #295 review).
+            AnnotationBridge target = ClientProxy.unwrap(bridge);
+            if (seen.add(target.getClass().getName())) {
+                builder.bridge(target);
                 custom = true;
             }
         }

@@ -44,7 +44,7 @@ dependency order.
 | `quarkus.jjq.direct-readers` | `true` | Generate direct byte-to-record readers for eligible flat request records (see below) and consult them before the tree path. Set `false` to keep request handling exactly on the strict parse-plus-map path. |
 | `quarkus.jjq.rest-replacement` | auto: `true` when jjq is the only JSON REST engine, `false` when a JSON-B REST extension is present | Serve plain, Jackson-annotated, and JSON-B-annotated REST models (server and client) without `@JqMapped`. Set `true`/`false` to override. |
 | `quarkus.jjq.serialization-inclusion` | `always` | `always`, `non-null`, `non-empty`, or `non-default`: mapper-wide serialization inclusion for properties without an explicit annotation (Jackson `setSerializationInclusion`). |
-| `quarkus.jjq.property-naming-strategy` | `identity` | `identity`, `snake-case`, or `lower-camel-case`: mapper-wide property naming for types without an explicit annotation (Jackson `PropertyNamingStrategies`). |
+| `quarkus.jjq.property-naming-strategy` | `identity` | `identity`, `snake-case`, `lower-camel-case`, `upper-camel-case`, `upper-snake-case`, `lower-case`, `kebab-case`, or `lower-dot-case`: mapper-wide property naming for types without an explicit annotation (Jackson `PropertyNamingStrategies`). |
 | `quarkus.jjq.timezone` | unset (UTC) | Default zone for temporal binding without an explicit `@JqFormat` zone and for epoch-based `OffsetDateTime`/`ZonedDateTime` values. |
 | `quarkus.jjq.write-dates-as-timestamps` | `false` | Serialize temporals as numeric timestamps / Jackson JSR-310 arrays instead of ISO-8601 strings (Jackson `WRITE_DATES_AS_TIMESTAMPS`). |
 | `quarkus.jjq.pretty-print` | `false` | Indent serialized JSON documents (two spaces; no width knob). |

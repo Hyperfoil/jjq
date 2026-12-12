@@ -14,7 +14,7 @@ import jakarta.inject.Inject;
 
 /**
  * An application-provided {@code @Produces @Singleton JqMapper} replaces
- * the extension producer via {@code @DefaultBean} instead of causing an
+ * the extension producer via CDI 5 {@code @Reserve} instead of causing an
  * ambiguous-resolution failure (issue #295).
  */
 class JjqCustomMapperTest {

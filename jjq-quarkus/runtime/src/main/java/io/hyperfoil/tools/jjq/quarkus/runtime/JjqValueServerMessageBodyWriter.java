@@ -1,8 +1,10 @@
 package io.hyperfoil.tools.jjq.quarkus.runtime;
 
+import io.hyperfoil.tools.jjq.mapper.JqMapper;
 import io.hyperfoil.tools.jjq.value.BytOutput;
 import io.hyperfoil.tools.jjq.value.JqValue;
 import io.hyperfoil.tools.jjq.value.JqValues;
+import jakarta.inject.Inject;
 import jakarta.inject.Singleton;
 import jakarta.ws.rs.Produces;
 import jakarta.ws.rs.WebApplicationException;
@@ -14,6 +16,7 @@ import org.jboss.resteasy.reactive.server.spi.ServerRequestContext;
 
 import java.io.IOException;
 import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
 import java.lang.annotation.Annotation;
 import java.lang.reflect.Type;
 
@@ -28,8 +31,26 @@ import java.lang.reflect.Type;
 @Produces(MediaType.APPLICATION_JSON)
 public class JjqValueServerMessageBodyWriter implements ServerMessageBodyWriter<JqValue> {
 
-    /** Creates a new JjqValueServerMessageBodyWriter. */
-    public JjqValueServerMessageBodyWriter() {}
+    private final JqMapper mapper;
+
+    /**
+     * Creates a standalone writer with compact output (unit tests).
+     */
+    public JjqValueServerMessageBodyWriter() {
+        this.mapper = null;
+    }
+
+    /**
+     * Creates the writer bound to the application mapper so
+     * {@code quarkus.jjq.pretty-print} applies to raw {@link JqValue}
+     * responses too (issue #295).
+     *
+     * @param mapper the CDI-managed {@link JqMapper}
+     */
+    @Inject
+    public JjqValueServerMessageBodyWriter(JqMapper mapper) {
+        this.mapper = mapper;
+    }
 
     @Override
     public boolean isWriteable(Class<?> type, Type genericType,
@@ -56,7 +77,11 @@ public class JjqValueServerMessageBodyWriter implements ServerMessageBodyWriter<
         // and re-pay the full doubling chain on every large response).
         BytOutput out = JqValues.acquireByteBufferFor(value.estimatedSizeInBytes());
         try {
-            value.appendToBytes(out);
+            if (mapper != null && mapper.isPrettyPrint()) {
+                out.writeUTF8(JqValues.toPrettyJsonString(value));
+            } else {
+                value.appendToBytes(out);
+            }
         } catch (Throwable t) {
             JqValues.discardByteBuffer(out);
             throw t;
@@ -70,6 +95,11 @@ public class JjqValueServerMessageBodyWriter implements ServerMessageBodyWriter<
             MultivaluedMap<String, Object> httpHeaders, OutputStream entityStream)
             throws IOException, WebApplicationException {
         if (value == null) {
+            return;
+        }
+        if (mapper != null && mapper.isPrettyPrint()) {
+            entityStream.write(JqValues.toPrettyJsonString(value)
+                    .getBytes(StandardCharsets.UTF_8));
             return;
         }
         JqValues.serializeTo(value, entityStream);
