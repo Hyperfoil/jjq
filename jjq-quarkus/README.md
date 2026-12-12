@@ -103,6 +103,23 @@ generated mappings, compiled enum bindings, baked polymorphic tables and
 direct readers; the reflective mapper (which consults every bridge) serves
 those types. The wire format is unchanged, only the route.
 
+## HTTP parity notes
+
+- Endpoints without `@Produces` default to `application/json`, matching
+  `quarkus-rest-jackson`.
+- Providers claim `application/json` and `text/json`; Quarkus REST also
+  ungroups `+json` suffixes (`application/problem+json`,
+  `application/vnd.*+json`).
+- Non-UTF-8 `charset=` request bodies are transcoded before strict
+  parsing, and responses are encoded in the negotiated charset.
+- An empty or JSON-`null` body binds `Optional.empty()` for
+  `Optional<T>`/`OptionalInt`/`OptionalLong`/`OptionalDouble` targets; a
+  primitive target is rejected with `400 Bad Request` instead of an
+  unboxing `NullPointerException`.
+- With `rest-replacement=false`, `@RegisterRestClient` response types
+  (including `List<T>` and `Uni<T>`/`CompletionStage<T>` payloads) are
+  scanned for build-time direct-reader generation.
+
 ## REST replacement mode (default, auto-safe)
 
 When `quarkus.jjq.rest-replacement` resolves to `true`, jjq's server and

@@ -1,5 +1,6 @@
 package io.hyperfoil.tools.jjq.quarkus.runtime;
 
+import io.hyperfoil.tools.jjq.jakarta.CharsetSupport;
 import io.hyperfoil.tools.jjq.jakarta.JqBadRequestException;
 import io.hyperfoil.tools.jjq.jakarta.JqMappedMessageBodyReader;
 import io.hyperfoil.tools.jjq.mapper.JqMapper;
@@ -28,7 +29,7 @@ import java.lang.reflect.Type;
  * {@link JqBadRequestException}.
  */
 @Singleton
-@Consumes(MediaType.APPLICATION_JSON)
+@Consumes({MediaType.APPLICATION_JSON, "text/json"})
 public class JjqValueServerMessageBodyReader implements ServerMessageBodyReader<JqValue> {
 
     private final JqMapper mapper;
@@ -69,7 +70,8 @@ public class JjqValueServerMessageBodyReader implements ServerMessageBodyReader<
     public JqValue readFrom(Class<JqValue> type, Type genericType,
             MediaType mediaType, ServerRequestContext context)
             throws WebApplicationException, IOException {
-        return parseStrict(JjqVertxBuffers.readBodyBytes(context));
+        return parseStrict(JjqVertxBuffers.readBodyBytes(context),
+                context.getRequestHeaders().getMediaType());
     }
 
     @Override
@@ -77,12 +79,17 @@ public class JjqValueServerMessageBodyReader implements ServerMessageBodyReader<
             Annotation[] annotations, MediaType mediaType,
             MultivaluedMap<String, String> httpHeaders, InputStream entityStream)
             throws IOException, WebApplicationException {
-        return parseStrict(JqMappedMessageBodyReader.readAllBytes(entityStream));
+        return parseStrict(JqMappedMessageBodyReader.readAllBytes(entityStream), mediaType);
     }
 
-    private JqValue parseStrict(byte[] bytes) {
+    private JqValue parseStrict(byte[] bytes, MediaType mediaType) {
         if (bytes.length == 0) {
             return null;
+        }
+        try {
+            bytes = CharsetSupport.toUtf8(bytes, mediaType);
+        } catch (IllegalArgumentException e) {
+            throw JqBadRequestException.of("Invalid JSON request body", e);
         }
         try {
             return mapper != null

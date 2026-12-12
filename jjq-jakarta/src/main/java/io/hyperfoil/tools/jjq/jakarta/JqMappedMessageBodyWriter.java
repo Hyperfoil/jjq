@@ -57,7 +57,7 @@ import jakarta.inject.Inject;
  * @see JqMapped
  */
 @Provider
-@Produces(MediaType.APPLICATION_JSON)
+@Produces({MediaType.APPLICATION_JSON, "text/json"})
 public class JqMappedMessageBodyWriter implements MessageBodyWriter<Object> {
 
     private final JqMapper mapper;
@@ -103,6 +103,12 @@ public class JqMappedMessageBodyWriter implements MessageBodyWriter<Object> {
                          MultivaluedMap<String, Object> httpHeaders,
                          OutputStream entityStream) throws IOException, WebApplicationException {
         if (value == null) {
+            return;
+        }
+        if (!CharsetSupport.isUtf8(mediaType)) {
+            // Non-UTF-8 response charset: encode the document directly
+            // instead of streaming UTF-8 bytes (issue #296).
+            CharsetSupport.write(entityStream, mapper.toJson(value), mediaType);
             return;
         }
         BytOutput out = JqValues.acquireByteBuffer();

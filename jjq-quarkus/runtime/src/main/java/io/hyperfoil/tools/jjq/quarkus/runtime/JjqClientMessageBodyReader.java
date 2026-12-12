@@ -1,5 +1,6 @@
 package io.hyperfoil.tools.jjq.quarkus.runtime;
 
+import io.hyperfoil.tools.jjq.jakarta.CharsetSupport;
 import io.hyperfoil.tools.jjq.jakarta.JqMappedMessageBodyReader;
 import io.hyperfoil.tools.jjq.mapper.JqMapper;
 import io.hyperfoil.tools.jjq.mapper.JqMapperException;
@@ -32,7 +33,7 @@ import java.lang.reflect.Type;
  * {@link ProcessingException} rather than server-side HTTP 400 errors.</p>
  */
 @Singleton
-@Consumes(MediaType.APPLICATION_JSON)
+@Consumes({MediaType.APPLICATION_JSON, "text/json"})
 public class JjqClientMessageBodyReader implements MessageBodyReader<Object> {
 
     private final ClassValue<Integer> directMode = new ClassValue<>() {
@@ -102,26 +103,38 @@ public class JjqClientMessageBodyReader implements MessageBodyReader<Object> {
             Annotation[] annotations, MediaType mediaType,
             MultivaluedMap<String, String> httpHeaders, InputStream entityStream)
             throws IOException, WebApplicationException {
-        byte[] bytes = JqMappedMessageBodyReader.readAllBytes(entityStream);
+        byte[] bytes;
+        try {
+            bytes = CharsetSupport.toUtf8(
+                    JqMappedMessageBodyReader.readAllBytes(entityStream), mediaType);
+        } catch (IllegalArgumentException e) {
+            throw new ProcessingException("Invalid JSON response body", e);
+        }
         int mode = cachedMode(type, genericType);
         Type effectiveType = genericType != null ? genericType : type;
         try {
-            if (mode == JqMappedMessageBodyReader.MODE_DIRECT) {
-                return mapper.fromJsonStrict(bytes, type);
-            }
-            if (mode == JqMappedMessageBodyReader.MODE_COLLECTION) {
-                return mapper.fromJsonStrict(bytes, effectiveType);
-            }
+            Object result;
             if (bytes.length == 0) {
-                return null;
+                result = JqMappedMessageBodyReader.emptyBody(type);
+            } else if (mode == JqMappedMessageBodyReader.MODE_DIRECT) {
+                result = mapper.fromJsonStrict(bytes, type);
+            } else if (mode == JqMappedMessageBodyReader.MODE_COLLECTION) {
+                result = mapper.fromJsonStrict(bytes, effectiveType);
+            } else {
+                JqValue value = JqValues.parseStrict(bytes, mapper.strictParseOptions());
+                if (value instanceof JqNull) {
+                    result = JqMappedMessageBodyReader.nullBody(type);
+                } else {
+                    // Document-level bind honors UNWRAP_ROOT_VALUE (review
+                    // finding 3), matching the server/portable readers.
+                    result = mapper.fromJqValueDocument(value, effectiveType);
+                }
             }
-            JqValue value = JqValues.parseStrict(bytes, mapper.strictParseOptions());
-            if (value instanceof JqNull) {
-                return null;
+            if (result == null && type.isPrimitive()) {
+                throw new IllegalArgumentException("JSON body cannot bind to primitive "
+                        + type.getName() + "; use the boxed type or Optional");
             }
-            // Document-level bind honors UNWRAP_ROOT_VALUE (review
-            // finding 3), matching the server/portable readers.
-            return mapper.fromJqValueDocument(value, effectiveType);
+            return result;
         } catch (IllegalArgumentException e) {
             throw new ProcessingException("Invalid JSON response body", e);
         } catch (JqMapperException e) {

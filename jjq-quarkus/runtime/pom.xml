@@ -69,6 +69,14 @@
             <artifactId>quarkus-hibernate-orm</artifactId>
             <scope>provided</scope>
         </dependency>
+        <!-- Runtime counterpart of quarkus-rest-common-deployment: the
+             deployment module needs ServerDefaultProducesHandlerBuildItem
+             (issue #296), and Quarkus requires every deployment extension
+             dependency to have its runtime artifact present. -->
+        <dependency>
+            <groupId>io.quarkus</groupId>
+            <artifactId>quarkus-rest-common</artifactId>
+        </dependency>
         <dependency>
             <groupId>org.jboss.logging</groupId>
             <artifactId>jboss-logging</artifactId>

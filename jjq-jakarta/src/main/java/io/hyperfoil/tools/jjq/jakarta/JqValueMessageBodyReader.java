@@ -28,7 +28,7 @@ import java.lang.reflect.Type;
  * implementations (Quarkus RESTEasy, Jersey, etc.).</p>
  */
 @Provider
-@Consumes(MediaType.APPLICATION_JSON)
+@Consumes({MediaType.APPLICATION_JSON, "text/json"})
 public class JqValueMessageBodyReader implements MessageBodyReader<JqValue> {
 
     /** Creates a new JqValueMessageBodyReader. */
@@ -50,6 +50,11 @@ public class JqValueMessageBodyReader implements MessageBodyReader<JqValue> {
         byte[] bytes = IoSupport.readAll(entityStream);
         if (bytes.length == 0) {
             return null;
+        }
+        try {
+            bytes = CharsetSupport.toUtf8(bytes, mediaType);
+        } catch (IllegalArgumentException e) {
+            throw JqBadRequestException.of("Invalid JSON request body", e);
         }
         try {
             return JqValues.parseStrict(bytes);

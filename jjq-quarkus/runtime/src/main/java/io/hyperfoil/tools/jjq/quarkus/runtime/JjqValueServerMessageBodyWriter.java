@@ -1,5 +1,6 @@
 package io.hyperfoil.tools.jjq.quarkus.runtime;
 
+import io.hyperfoil.tools.jjq.jakarta.CharsetSupport;
 import io.hyperfoil.tools.jjq.mapper.JqMapper;
 import io.hyperfoil.tools.jjq.value.BytOutput;
 import io.hyperfoil.tools.jjq.value.JqValue;
@@ -17,7 +18,6 @@ import org.jboss.resteasy.reactive.server.spi.ServerRequestContext;
 
 import java.io.IOException;
 import java.io.OutputStream;
-import java.nio.charset.StandardCharsets;
 import java.lang.annotation.Annotation;
 import java.lang.reflect.Type;
 
@@ -29,7 +29,7 @@ import java.lang.reflect.Type;
  * {@code VertxOutputStream}, no chunked transfer framing).
  */
 @Singleton
-@Produces(MediaType.APPLICATION_JSON)
+@Produces({MediaType.APPLICATION_JSON, "text/json"})
 public class JjqValueServerMessageBodyWriter implements ServerMessageBodyWriter<JqValue> {
 
     private final JqMapper mapper;
@@ -78,7 +78,13 @@ public class JjqValueServerMessageBodyWriter implements ServerMessageBodyWriter<
         // and re-pay the full doubling chain on every large response).
         BytOutput out = JqValues.acquireByteBufferFor(value.estimatedSizeInBytes());
         try {
-            if (mapper != null && mapper.isPrettyPrint()) {
+            MediaType responseMediaType = context.getResponseMediaType();
+            if (!CharsetSupport.isUtf8(responseMediaType)) {
+                String json = mapper != null && mapper.isPrettyPrint()
+                        ? JqValues.toPrettyJsonString(value, PrettyPrintOptions.JACKSON)
+                        : JqValues.serialize(value);
+                out.writeBytes(json.getBytes(CharsetSupport.charset(responseMediaType)));
+            } else if (mapper != null && mapper.isPrettyPrint()) {
                 out.writeUTF8(JqValues.toPrettyJsonString(value, PrettyPrintOptions.JACKSON));
             } else {
                 value.appendToBytes(out);
@@ -99,8 +105,12 @@ public class JjqValueServerMessageBodyWriter implements ServerMessageBodyWriter<
             return;
         }
         if (mapper != null && mapper.isPrettyPrint()) {
-            entityStream.write(JqValues.toPrettyJsonString(value, PrettyPrintOptions.JACKSON)
-                    .getBytes(StandardCharsets.UTF_8));
+            CharsetSupport.write(entityStream,
+                    JqValues.toPrettyJsonString(value, PrettyPrintOptions.JACKSON), mediaType);
+            return;
+        }
+        if (!CharsetSupport.isUtf8(mediaType)) {
+            CharsetSupport.write(entityStream, JqValues.serialize(value), mediaType);
             return;
         }
         JqValues.serializeTo(value, entityStream);

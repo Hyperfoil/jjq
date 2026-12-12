@@ -797,4 +797,45 @@ class JqMappedMessageBodyTest {
                 == JqMappedMessageBodyReader.MODE_COLLECTION);
         assertFalse(JqMappedMessageBodyWriter.handlesType(PlainRecord.class, PlainRecord.class));
     }
+
+    @Test
+    void readFrom_iso88591Body() throws IOException {
+        byte[] bytes = "{\"name\":\"café\",\"age\":1,\"active\":true}"
+                .getBytes(StandardCharsets.ISO_8859_1);
+        @SuppressWarnings("unchecked")
+        Class<Object> target = (Class<Object>) (Class<?>) SimpleUser.class;
+        SimpleUser user = (SimpleUser) reader.readFrom(target,
+                SimpleUser.class, null,
+                new jakarta.ws.rs.core.MediaType("application", "json",
+                        java.util.Map.of("charset", "ISO-8859-1")),
+                null, new ByteArrayInputStream(bytes));
+        assertEquals("café", user.name());
+        assertEquals(1, user.age());
+    }
+
+    @Test
+    void writeTo_iso88591Body() throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        writer.writeTo(new SimpleUser("café", 1, true), SimpleUser.class,
+                SimpleUser.class, null,
+                new jakarta.ws.rs.core.MediaType("application", "json",
+                        java.util.Map.of("charset", "ISO-8859-1")),
+                null, out);
+        String json = out.toString(StandardCharsets.ISO_8859_1);
+        assertTrue(json.contains("\"café\""), json);
+    }
+
+    @Test
+    void readFrom_unsupportedCharsetIsBadRequest() {
+        @SuppressWarnings("unchecked")
+        Class<Object> target = (Class<Object>) (Class<?>) SimpleUser.class;
+        assertThrows(JqBadRequestException.class, () -> reader.readFrom(
+                target, SimpleUser.class, null,
+                new jakarta.ws.rs.core.MediaType("application", "json",
+                        java.util.Map.of("charset", "no-such-charset")),
+                null, new ByteArrayInputStream(
+                        "{\"name\":\"x\",\"age\":1,\"active\":true}"
+                                .getBytes(StandardCharsets.UTF_8))));
+    }
+
 }

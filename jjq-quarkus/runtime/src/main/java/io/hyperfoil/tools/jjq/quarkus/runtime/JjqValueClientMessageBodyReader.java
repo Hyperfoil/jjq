@@ -1,5 +1,6 @@
 package io.hyperfoil.tools.jjq.quarkus.runtime;
 
+import io.hyperfoil.tools.jjq.jakarta.CharsetSupport;
 import io.hyperfoil.tools.jjq.jakarta.JqMappedMessageBodyReader;
 import io.hyperfoil.tools.jjq.mapper.JqMapper;
 import io.hyperfoil.tools.jjq.value.JqValue;
@@ -23,7 +24,7 @@ import java.lang.reflect.Type;
  * response bodies (issue #266).
  */
 @Singleton
-@Consumes(MediaType.APPLICATION_JSON)
+@Consumes({MediaType.APPLICATION_JSON, "text/json"})
 public class JjqValueClientMessageBodyReader implements MessageBodyReader<JqValue> {
 
     private final JqMapper mapper;
@@ -62,6 +63,11 @@ public class JjqValueClientMessageBodyReader implements MessageBodyReader<JqValu
         byte[] bytes = JqMappedMessageBodyReader.readAllBytes(entityStream);
         if (bytes.length == 0) {
             return null;
+        }
+        try {
+            bytes = CharsetSupport.toUtf8(bytes, mediaType);
+        } catch (IllegalArgumentException e) {
+            throw new ProcessingException("Invalid JSON response body", e);
         }
         try {
             return mapper != null

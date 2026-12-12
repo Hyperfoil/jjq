@@ -1,6 +1,7 @@
 package io.hyperfoil.tools.jjq.quarkus.runtime;
 
 import io.hyperfoil.tools.jjq.mapper.JqMapper;
+import io.hyperfoil.tools.jjq.jakarta.CharsetSupport;
 import io.hyperfoil.tools.jjq.value.JqValue;
 import io.hyperfoil.tools.jjq.value.JqValues;
 import io.hyperfoil.tools.jjq.value.PrettyPrintOptions;
@@ -14,7 +15,6 @@ import jakarta.ws.rs.ext.MessageBodyWriter;
 
 import java.io.IOException;
 import java.io.OutputStream;
-import java.nio.charset.StandardCharsets;
 import java.lang.annotation.Annotation;
 import java.lang.reflect.Type;
 
@@ -23,7 +23,7 @@ import java.lang.reflect.Type;
  * request bodies (issue #266).
  */
 @Singleton
-@Produces(MediaType.APPLICATION_JSON)
+@Produces({MediaType.APPLICATION_JSON, "text/json"})
 public class JjqValueClientMessageBodyWriter implements MessageBodyWriter<JqValue> {
 
     private final JqMapper mapper;
@@ -62,8 +62,12 @@ public class JjqValueClientMessageBodyWriter implements MessageBodyWriter<JqValu
             return;
         }
         if (mapper != null && mapper.isPrettyPrint()) {
-            entityStream.write(JqValues.toPrettyJsonString(value, PrettyPrintOptions.JACKSON)
-                    .getBytes(StandardCharsets.UTF_8));
+            CharsetSupport.write(entityStream,
+                    JqValues.toPrettyJsonString(value, PrettyPrintOptions.JACKSON), mediaType);
+            return;
+        }
+        if (!CharsetSupport.isUtf8(mediaType)) {
+            CharsetSupport.write(entityStream, JqValues.serialize(value), mediaType);
             return;
         }
         JqValues.serializeTo(value, entityStream);

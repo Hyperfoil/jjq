@@ -19,6 +19,10 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.lang.annotation.Annotation;
 import java.lang.reflect.Type;
+import java.util.Optional;
+import java.util.OptionalDouble;
+import java.util.OptionalInt;
+import java.util.OptionalLong;
 
 import jakarta.inject.Inject;
 
@@ -36,7 +40,11 @@ import jakarta.inject.Inject;
  * parsed strictly: malformed JSON, invalid UTF-8, duplicate keys, and
  * trailing content are rejected with {@code 400 Bad Request}, as are
  * values that cannot bind to the target type. A JSON {@code null} body
- * binds to a {@code null} reference, mirroring Jackson. If a generated
+ * binds to a {@code null} reference, mirroring Jackson, except for
+ * {@code Optional}/{@code OptionalInt}/{@code OptionalLong}/
+ * {@code OptionalDouble} targets (empty) and primitives (rejected
+ * instead of unboxing {@code null}). Non-UTF-8 {@code charset=}
+ * parameters are transcoded before parsing (issue #296). If a generated
  * {@code _JqMapping} class exists (from {@code jjq-mapper-processor}),
  * the mapping executes in ~20 ns per 5-field record. Otherwise, the
  * reflection-based mapper is used (~37 ns). When a build-time generated
@@ -65,7 +73,7 @@ import jakarta.inject.Inject;
  * @see JqMapped
  */
 @Provider
-@Consumes(MediaType.APPLICATION_JSON)
+@Consumes({MediaType.APPLICATION_JSON, "text/json"})
 public class JqMappedMessageBodyReader implements MessageBodyReader<Object> {
 
     private final JqMapper mapper;
@@ -131,45 +139,93 @@ public class JqMappedMessageBodyReader implements MessageBodyReader<Object> {
     public static Object decodeBytes(JqMapper mapper, Class<?> type, Type genericType,
                                      int mode, byte[] bytes) {
         try {
-            if (mode == MODE_DIRECT) {
+            Object result;
+            if (bytes.length == 0) {
+                result = emptyBody(type);
+            } else if (mode == MODE_DIRECT) {
                 // Strict bytes-to-target dispatch: a registered direct
                 // reader decodes without a tree parse, otherwise this is
-                // exactly the strict parse-plus-map path below (empty and
-                // JSON-null bodies bind null, mirroring Jackson).
-                return mapper.fromJsonStrict(bytes, type);
-            }
-            if (mode == MODE_COLLECTION) {
+                // exactly the strict parse-plus-map path below.
+                result = mapper.fromJsonStrict(bytes, type);
+            } else if (mode == MODE_COLLECTION) {
                 // Homogeneous collections: List<E>/E[] targets with a
                 // registered direct reader decode element-by-element
                 // without a tree; every other shape (and every fallback)
-                // runs the strict parse-plus-bind route inside, with the
-                // same empty/JSON-null semantics.
-                return mapper.fromJsonStrict(bytes, genericType);
+                // runs the strict parse-plus-bind route inside.
+                result = mapper.fromJsonStrict(bytes, genericType);
+            } else {
+                JqValue value;
+                try {
+                    value = JqValues.parseStrict(bytes, mapper.strictParseOptions());
+                } catch (IllegalArgumentException e) {
+                    throw JqBadRequestException.of("Invalid JSON request body", e);
+                }
+                if (value instanceof JqNull) {
+                    result = nullBody(type);
+                } else {
+                    try {
+                        // Document-level bind: honors UNWRAP_ROOT_VALUE,
+                        // unlike the structural fromJqValue (review finding 7).
+                        result = mapper.fromJqValueDocument(value, genericType);
+                    } catch (JqMapperException e) {
+                        throw JqBadRequestException.of("Cannot bind JSON request body", e);
+                    }
+                }
             }
-            if (bytes.length == 0) {
-                return null;
+            if (result == null && type.isPrimitive()) {
+                throw new IllegalArgumentException("JSON body cannot bind to primitive "
+                        + type.getName() + "; use the boxed type or Optional");
             }
-            final JqValue value;
-            try {
-                value = JqValues.parseStrict(bytes, mapper.strictParseOptions());
-            } catch (IllegalArgumentException e) {
-                throw JqBadRequestException.of("Invalid JSON request body", e);
-            }
-            if (value instanceof JqNull) {
-                return null;
-            }
-            try {
-                // Document-level bind: honors UNWRAP_ROOT_VALUE, unlike the
-                // structural fromJqValue (review finding 7).
-                return mapper.fromJqValueDocument(value, genericType);
-            } catch (JqMapperException e) {
-                throw JqBadRequestException.of("Cannot bind JSON request body", e);
-            }
+            return result;
         } catch (IllegalArgumentException e) {
             throw JqBadRequestException.of("Invalid JSON request body", e);
         } catch (JqMapperException e) {
             throw JqBadRequestException.of("Cannot bind JSON request body", e);
         }
+    }
+
+    /**
+     * Value for an empty request body: empty optionals, null references,
+     * and a rejection for primitives (which would otherwise unbox null).
+     *
+     * @param type the declared request type
+     * @return the empty-body value
+     * @throws IllegalArgumentException for primitive targets
+     */
+    public static Object emptyBody(Class<?> type) {
+        return missingBody(type, "Empty request body");
+    }
+
+    /**
+     * Value for a JSON {@code null} body: empty optionals, null references,
+     * and a rejection for primitives.
+     *
+     * @param type the declared request type
+     * @return the null-body value
+     * @throws IllegalArgumentException for primitive targets
+     */
+    public static Object nullBody(Class<?> type) {
+        return missingBody(type, "JSON null");
+    }
+
+    private static Object missingBody(Class<?> type, String what) {
+        if (type == Optional.class) {
+            return Optional.empty();
+        }
+        if (type == OptionalInt.class) {
+            return OptionalInt.empty();
+        }
+        if (type == OptionalLong.class) {
+            return OptionalLong.empty();
+        }
+        if (type == OptionalDouble.class) {
+            return OptionalDouble.empty();
+        }
+        if (type.isPrimitive()) {
+            throw new IllegalArgumentException(what + " cannot bind to primitive "
+                    + type.getName() + "; use the boxed type or Optional");
+        }
+        return null;
     }
 
     /**
@@ -192,34 +248,40 @@ public class JqMappedMessageBodyReader implements MessageBodyReader<Object> {
     public static Object decodeBytes(JqMapper mapper, Class<?> type, Type genericType,
                                      int mode, byte[] bytes, int offset, int length) {
         try {
-            if (mode == MODE_DIRECT) {
+            Object result;
+            if (length == 0) {
+                result = emptyBody(type);
+            } else if (mode == MODE_DIRECT) {
                 // Zero-copy through generated readers when available; the
                 // slice overloads copy internally on every retaining route.
-                return mapper.fromJsonStrict(bytes, offset, length, type);
+                result = mapper.fromJsonStrict(bytes, offset, length, type);
+            } else if (mode == MODE_COLLECTION) {
+                result = mapper.fromJsonStrict(bytes, offset, length, genericType);
+            } else {
+                byte[] slice = java.util.Arrays.copyOfRange(bytes, offset, offset + length);
+                JqValue value;
+                try {
+                    value = JqValues.parseStrict(slice, mapper.strictParseOptions());
+                } catch (IllegalArgumentException e) {
+                    throw JqBadRequestException.of("Invalid JSON request body", e);
+                }
+                if (value instanceof JqNull) {
+                    result = nullBody(type);
+                } else {
+                    try {
+                        // Document-level bind: honors UNWRAP_ROOT_VALUE,
+                        // unlike the structural fromJqValue (review finding 7).
+                        result = mapper.fromJqValueDocument(value, genericType);
+                    } catch (JqMapperException e) {
+                        throw JqBadRequestException.of("Cannot bind JSON request body", e);
+                    }
+                }
             }
-            if (mode == MODE_COLLECTION) {
-                return mapper.fromJsonStrict(bytes, offset, length, genericType);
+            if (result == null && type.isPrimitive()) {
+                throw new IllegalArgumentException("JSON body cannot bind to primitive "
+                        + type.getName() + "; use the boxed type or Optional");
             }
-            if (length == 0) {
-                return null;
-            }
-            byte[] slice = java.util.Arrays.copyOfRange(bytes, offset, offset + length);
-            final JqValue value;
-            try {
-                value = JqValues.parseStrict(slice, mapper.strictParseOptions());
-            } catch (IllegalArgumentException e) {
-                throw JqBadRequestException.of("Invalid JSON request body", e);
-            }
-            if (value instanceof JqNull) {
-                return null;
-            }
-            try {
-                // Document-level bind: honors UNWRAP_ROOT_VALUE, unlike the
-                // structural fromJqValue (review finding 7).
-                return mapper.fromJqValueDocument(value, genericType);
-            } catch (JqMapperException e) {
-                throw JqBadRequestException.of("Cannot bind JSON request body", e);
-            }
+            return result;
         } catch (IllegalArgumentException e) {
             throw JqBadRequestException.of("Invalid JSON request body", e);
         } catch (JqMapperException e) {
@@ -233,6 +295,11 @@ public class JqMappedMessageBodyReader implements MessageBodyReader<Object> {
                             MultivaluedMap<String, String> httpHeaders,
                             InputStream entityStream) throws IOException, WebApplicationException {
         byte[] bytes = IoSupport.readAll(entityStream);
+        try {
+            bytes = CharsetSupport.toUtf8(bytes, mediaType);
+        } catch (IllegalArgumentException e) {
+            throw JqBadRequestException.of("Invalid JSON request body", e);
+        }
         return decodeBytes(mapper, type, genericType, dispatchMode(type, genericType), bytes);
     }
 }

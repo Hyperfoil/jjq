@@ -1,5 +1,6 @@
 package io.hyperfoil.tools.jjq.quarkus.runtime;
 
+import io.hyperfoil.tools.jjq.jakarta.CharsetSupport;
 import io.hyperfoil.tools.jjq.mapper.JqMapper;
 import io.hyperfoil.tools.jjq.value.BytOutput;
 import io.hyperfoil.tools.jjq.value.JqValues;
@@ -26,7 +27,7 @@ import java.lang.reflect.Type;
  * SPI types so client-only applications stay free of {@code quarkus-rest}.</p>
  */
 @Singleton
-@Produces(MediaType.APPLICATION_JSON)
+@Produces({MediaType.APPLICATION_JSON, "text/json"})
 public class JjqClientMessageBodyWriter implements MessageBodyWriter<Object> {
 
     private final ClassValue<Boolean> directWriteable = new ClassValue<>() {
@@ -94,6 +95,11 @@ public class JjqClientMessageBodyWriter implements MessageBodyWriter<Object> {
             MultivaluedMap<String, Object> httpHeaders, OutputStream entityStream)
             throws IOException, WebApplicationException {
         if (value == null) {
+            return;
+        }
+        if (!CharsetSupport.isUtf8(mediaType)) {
+            entityStream.write(mapper.toJson(value)
+                    .getBytes(CharsetSupport.charset(mediaType)));
             return;
         }
         BytOutput out = JqValues.acquireByteBuffer();

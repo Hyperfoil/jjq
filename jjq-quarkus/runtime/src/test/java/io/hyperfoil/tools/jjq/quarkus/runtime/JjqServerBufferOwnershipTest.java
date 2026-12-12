@@ -24,6 +24,7 @@ import org.junit.jupiter.api.function.Executable;
 import io.hyperfoil.tools.jjq.mapper.JqMapper;
 import io.hyperfoil.tools.jjq.value.BytOutput;
 import io.hyperfoil.tools.jjq.value.JqValues;
+import jakarta.ws.rs.core.MediaType;
 
 class JjqServerBufferOwnershipTest {
 
@@ -82,6 +83,9 @@ class JjqServerBufferOwnershipTest {
                 new Class<?>[] { ServerRequestContext.class }, (proxy, method, args) -> {
                     if (method.getName().equals(failingMethod)) {
                         throw new IllegalStateException(failingMethod);
+                    }
+                    if (method.getName().equals("getResponseMediaType")) {
+                        return MediaType.APPLICATION_JSON_TYPE;
                     }
                     return response;
                 });

@@ -1,6 +1,8 @@
 package io.hyperfoil.tools.jjq.jakarta;
 
 import io.hyperfoil.tools.jjq.value.*;
+import jakarta.ws.rs.core.MediaType;
+
 import org.junit.jupiter.api.Test;
 
 import java.io.ByteArrayOutputStream;
@@ -106,4 +108,17 @@ class JqValueMessageBodyWriterTest {
         writer.writeTo(value, JqValue.class, null, null, null, null, out);
         return out.toString(StandardCharsets.UTF_8);
     }
+
+    @Test
+    void writeTo_iso88591Body() throws IOException {
+        JqObject obj = JqObject.builder().put("greeting", "café").build();
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        writer.writeTo(obj, JqValue.class, null, null,
+                new MediaType("application", "json",
+                java.util.Map.of("charset", "ISO-8859-1")),
+                null, out);
+        assertTrue(out.toString(StandardCharsets.ISO_8859_1)
+                .contains("\"café\""));
+    }
+
 }

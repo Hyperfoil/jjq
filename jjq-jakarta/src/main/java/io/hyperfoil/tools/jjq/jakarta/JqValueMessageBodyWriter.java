@@ -24,7 +24,7 @@ import java.lang.reflect.Type;/**
  * implementations (Quarkus RESTEasy, Jersey, etc.).</p>
  */
 @Provider
-@Produces(MediaType.APPLICATION_JSON)
+@Produces({MediaType.APPLICATION_JSON, "text/json"})
 public class JqValueMessageBodyWriter implements MessageBodyWriter<JqValue> {
 
     /** Creates a new JqValueMessageBodyWriter. */
@@ -42,6 +42,10 @@ public class JqValueMessageBodyWriter implements MessageBodyWriter<JqValue> {
                          MultivaluedMap<String, Object> httpHeaders,
                          OutputStream entityStream) throws IOException, WebApplicationException {
         if (value == null) {
+            return;
+        }
+        if (!CharsetSupport.isUtf8(mediaType)) {
+            CharsetSupport.write(entityStream, JqValues.serialize(value), mediaType);
             return;
         }
         JqValues.serializeTo(value, entityStream);

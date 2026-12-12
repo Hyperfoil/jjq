@@ -1,5 +1,6 @@
 package io.hyperfoil.tools.jjq.quarkus.runtime;
 
+import io.hyperfoil.tools.jjq.jakarta.CharsetSupport;
 import io.hyperfoil.tools.jjq.jakarta.JqMappedMessageBodyReader;
 import io.hyperfoil.tools.jjq.mapper.JqMapper;
 import jakarta.inject.Inject;
@@ -37,7 +38,7 @@ import java.lang.reflect.Type;
  * competing reader.</p>
  */
 @Singleton
-@Consumes(MediaType.APPLICATION_JSON)
+@Consumes({MediaType.APPLICATION_JSON, "text/json"})
 public class JjqServerMessageBodyReader implements ServerMessageBodyReader<Object> {
 
     /** Zero-alloc dispatch-mode cache for non-parameterized types. */
@@ -119,6 +120,21 @@ public class JjqServerMessageBodyReader implements ServerMessageBodyReader<Objec
         // slice overloads copy internally on every retaining route.
         JjqVertxBuffers.BodySlice slice = JjqVertxBuffers.readBodySlice(context);
         Type effectiveType = genericType != null ? genericType : type;
+        MediaType requestMediaType = context.getRequestHeaders().getMediaType();
+        if (!CharsetSupport.isUtf8(requestMediaType)) {
+            // Non-UTF-8 request charset: transcode once, then take the
+            // normal whole-array path (issue #296).
+            byte[] utf8;
+            try {
+                utf8 = CharsetSupport.toUtf8(slice.data(), slice.offset(),
+                        slice.length(), requestMediaType);
+            } catch (IllegalArgumentException e) {
+                throw io.hyperfoil.tools.jjq.jakarta.JqBadRequestException
+                        .of("Invalid JSON request body", e);
+            }
+            return JqMappedMessageBodyReader.decodeBytes(
+                    mapper, type, effectiveType, cachedMode(type, genericType), utf8);
+        }
         if (slice.borrowed()) {
             return JqMappedMessageBodyReader.decodeBytes(
                     mapper, type, effectiveType, cachedMode(type, genericType),
@@ -136,6 +152,12 @@ public class JjqServerMessageBodyReader implements ServerMessageBodyReader<Objec
             MultivaluedMap<String, String> httpHeaders, InputStream entityStream)
             throws IOException, WebApplicationException {
         byte[] bytes = JqMappedMessageBodyReader.readAllBytes(entityStream);
+        try {
+            bytes = CharsetSupport.toUtf8(bytes, mediaType);
+        } catch (IllegalArgumentException e) {
+            throw io.hyperfoil.tools.jjq.jakarta.JqBadRequestException
+                    .of("Invalid JSON request body", e);
+        }
         Type effectiveType = genericType != null ? genericType : type;
         return JqMappedMessageBodyReader.decodeBytes(
                 mapper, type, effectiveType, cachedMode(type, genericType), bytes);

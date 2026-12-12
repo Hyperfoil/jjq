@@ -1,5 +1,6 @@
 package io.hyperfoil.tools.jjq.quarkus.runtime;
 
+import io.hyperfoil.tools.jjq.jakarta.CharsetSupport;
 import io.hyperfoil.tools.jjq.jakarta.JqMappedMessageBodyWriter;
 import io.hyperfoil.tools.jjq.mapper.JqMapper;
 import io.hyperfoil.tools.jjq.value.BytOutput;
@@ -46,7 +47,7 @@ import java.lang.reflect.Type;
  * scanning register it as a second, competing writer.</p>
  */
 @Singleton
-@Produces(MediaType.APPLICATION_JSON)
+@Produces({MediaType.APPLICATION_JSON, "text/json"})
 public class JjqServerMessageBodyWriter implements ServerMessageBodyWriter<Object> {
 
     /** Fast zero-alloc writeability cache for non-parameterized types. */
@@ -130,7 +131,13 @@ public class JjqServerMessageBodyWriter implements ServerMessageBodyWriter<Objec
         }
         BytOutput out = JqValues.acquireByteBuffer();
         try {
-            JjqRestReplacement.serializeBody(mapper, value, value.getClass(), out, restReplacement);
+            MediaType responseMediaType = context.getResponseMediaType();
+            if (!CharsetSupport.isUtf8(responseMediaType)) {
+                out.writeBytes(mapper.toJson(value)
+                        .getBytes(CharsetSupport.charset(responseMediaType)));
+            } else {
+                JjqRestReplacement.serializeBody(mapper, value, value.getClass(), out, restReplacement);
+            }
         } catch (Throwable t) {
             JqValues.discardByteBuffer(out);
             throw t;
@@ -146,6 +153,11 @@ public class JjqServerMessageBodyWriter implements ServerMessageBodyWriter<Objec
         // Writer-interceptor path (gzip and friends): stream through the
         // same buffer and dispatch as the portable writer did.
         if (value == null) {
+            return;
+        }
+        if (!CharsetSupport.isUtf8(mediaType)) {
+            entityStream.write(mapper.toJson(value)
+                    .getBytes(CharsetSupport.charset(mediaType)));
             return;
         }
         BytOutput out = JqValues.acquireByteBuffer();

@@ -30,6 +30,13 @@
             <groupId>io.quarkus</groupId>
             <artifactId>quarkus-rest-spi-deployment</artifactId>
         </dependency>
+        <!-- ServerDefaultProducesHandlerBuildItem.json(): endpoints without
+             @Produces default to application/json, matching quarkus-rest-jackson
+             (issue #296). -->
+        <dependency>
+            <groupId>io.quarkus</groupId>
+            <artifactId>quarkus-rest-common-deployment</artifactId>
+        </dependency>
         <dependency>
             <groupId>io.quarkus.gizmo</groupId>
             <artifactId>gizmo2</artifactId>

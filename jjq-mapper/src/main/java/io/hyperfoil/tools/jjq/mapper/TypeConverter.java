@@ -157,6 +157,32 @@ public final class TypeConverter {
      * @param genericType the generic type (may carry type arguments)
      * @return the resolved conversion kind
      */
+    /**
+     * Value for a missing (empty or JSON {@code null}) document: empty
+     * optionals, null references. Used by the strict byte overloads so a
+     * top-level {@code Optional<T>} target binds {@link Optional#empty()}
+     * instead of null (issue #296).
+     *
+     * @param type the target type
+     * @return the missing-document value
+     */
+    static Object missingValue(Type type) {
+        Class<?> raw = rawClass(type);
+        if (raw == Optional.class) {
+            return Optional.empty();
+        }
+        if (raw == java.util.OptionalInt.class) {
+            return java.util.OptionalInt.empty();
+        }
+        if (raw == java.util.OptionalLong.class) {
+            return java.util.OptionalLong.empty();
+        }
+        if (raw == java.util.OptionalDouble.class) {
+            return java.util.OptionalDouble.empty();
+        }
+        return null;
+    }
+
     public static Kind resolveKind(Class<?> targetType, Type genericType) {
         if (targetType == Optional.class) return Kind.OPTIONAL;
         // byte[]/char[] have their own wire forms (issue #289): Base64 string

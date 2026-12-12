@@ -3,6 +3,7 @@ package io.hyperfoil.tools.jjq.quarkus.runtime;
 import io.hyperfoil.tools.jjq.value.BytOutput;
 import io.hyperfoil.tools.jjq.value.JqValue;
 import io.hyperfoil.tools.jjq.value.JqValues;
+import jakarta.ws.rs.core.MediaType;
 import org.jboss.resteasy.reactive.server.spi.ServerHttpResponse;
 import org.jboss.resteasy.reactive.server.spi.ServerRequestContext;
 import org.junit.jupiter.api.Test;
@@ -47,7 +48,12 @@ class JjqValueServerMessageBodyWriterTest {
                     }
                 });
         return (ServerRequestContext) Proxy.newProxyInstance(loader,
-                new Class<?>[] { ServerRequestContext.class }, (proxy, method, args) -> response);
+                new Class<?>[] { ServerRequestContext.class }, (proxy, method, args) -> {
+                    if (method.getName().equals("getResponseMediaType")) {
+                        return MediaType.APPLICATION_JSON_TYPE;
+                    }
+                    return response;
+                });
     }
 
     private static byte[] write(JqValue value) throws Exception {

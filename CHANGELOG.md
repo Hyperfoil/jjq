@@ -2,6 +2,18 @@
 
 ## [Unreleased] - 0.2.4
 
+- `jjq-quarkus` / `jjq-jakarta`: HTTP parity with `quarkus-rest-jackson`
+  (issue #296). Endpoints without `@Produces` default to
+  `application/json`; providers also claim `text/json` (Quarkus REST
+  ungroups `+json` suffixes). Request bodies with a non-UTF-8 `charset=`
+  are transcoded to UTF-8 before strict parsing, responses are encoded in
+  the negotiated charset, and `text/json` request/response bodies are
+  matched. Empty or JSON-`null` bodies bind `Optional.empty()` instead of
+  null, while primitive targets are rejected with `400` instead of an
+  unboxing `NullPointerException`. `JqValue` parameter conversion is
+  registered for client-only applications, and `@RegisterRestClient`
+  response payloads are scanned for direct-reader generation when
+  `rest-replacement=false`.
 - `jjq-quarkus`: mapper customization and configuration parity (issue #295).
   Applications can now customize the CDI mapper with `JqMapperCustomizer`
   beans (priority-ordered, run once before `build()`), or replace it

@@ -18,6 +18,8 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 
+import org.eclipse.microprofile.rest.client.inject.RegisterRestClient;
+import org.jboss.jandex.Index;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -25,6 +27,7 @@ import io.hyperfoil.tools.jjq.mapper.JqInclude;
 import io.hyperfoil.tools.jjq.mapper.JqNaming;
 import io.hyperfoil.tools.jjq.mapper.spi.AnnotationBridge;
 import io.hyperfoil.tools.jjq.quarkus.test.AliasBridge;
+import io.hyperfoil.tools.jjq.quarkus.test.Greeting;
 import io.quarkus.maven.dependency.ResolvedDependency;
 import io.quarkus.maven.dependency.ResolvedDependencyBuilder;
 
@@ -149,6 +152,29 @@ class JjqProducerGenerationTest {
                 NoNoArgBridge.class.getName(), cl));
         assertThrows(IllegalStateException.class, () -> JjqProcessor.validateServiceBridge(
                 InaccessibleBridge.class.getName(), cl));
+    }
+
+    @RegisterRestClient
+    interface ClientApi {
+        @jakarta.ws.rs.GET
+        Greeting greeting();
+
+        @jakarta.ws.rs.GET
+        java.util.concurrent.CompletionStage<Greeting> async();
+
+        @jakarta.ws.rs.GET
+        List<Greeting> list();
+    }
+
+    @Test
+    void clientResponseTypesBecomeDirectReaderTargets() throws Exception {
+        Index index = Index.of(ClientApi.class);
+        JjqProcessor.RequestTypes types = JjqProcessor.requestClassNames(
+                index, Set.of(Greeting.class.getName()));
+        assertTrue(types.bodies().contains(Greeting.class.getName()),
+                "plain and async response payloads need a reader");
+        assertTrue(types.listElements().contains(Greeting.class.getName()),
+                "List<Greeting> responses need an element reader");
     }
 
     @Test

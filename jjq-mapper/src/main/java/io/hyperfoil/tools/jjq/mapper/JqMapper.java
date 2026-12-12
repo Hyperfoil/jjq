@@ -1306,9 +1306,9 @@ public final class JqMapper {
                 }
             }
         }
-        if (json.length == 0) return null;
+        if (json.length == 0) return (T) TypeConverter.missingValue(type);
         JqValue value = JqValues.parseStrict(json, strictParseOptions());
-        if (value instanceof JqNull) return null;
+        if (value instanceof JqNull) return (T) TypeConverter.missingValue(type);
         return fromJqValue(value, type);
     }
 
@@ -1378,17 +1378,19 @@ public final class JqMapper {
      * {@link #fromJson} overloads on purpose: trailing content, malformed
      * JSON, duplicate keys and binding failures all throw instead of
      * tolerating. Empty input and JSON null bind a {@code null} reference,
-     * mirroring Jackson.</p>
+     * mirroring Jackson — except {@code Optional} targets, which bind
+     * {@link java.util.Optional#empty()} (issue #296).</p>
      *
      * @param json the JSON bytes to parse and deserialize (may be empty)
      * @param type the target type
      * @param <T>  the target type
-     * @return the bound value, or null for empty or JSON-null input
+     * @return the bound value, null for empty/JSON-null references, or an
+     *         empty optional for {@code Optional} targets
      * @throws IllegalArgumentException on malformed input (positions included)
      * @throws JqMapperException on binding failures (paths included)
      */
     public <T> T fromJsonStrict(byte[] json, Class<T> type) {
-        if (json.length == 0) return null;
+        if (json.length == 0) return (T) TypeConverter.missingValue(type);
         if (unwrapRootValue) return fromUnwrapped(JqValues.parseStrict(json, strictParseOptions()), type);
         // Explicit registration consults first and needs no mapping
         // resolution on a hit: registered readers may cover targets
@@ -3322,7 +3324,9 @@ public final class JqMapper {
     private <T> T fromUnwrapped(JqValue document, Type type) {
         Class<?> raw = TypeConverter.rawClass(type);
         JqValue inner = unwrapEnvelope(document, raw);
-        if (inner == null || inner instanceof JqNull) return null;
+        if (inner == null || inner instanceof JqNull) {
+            return (T) TypeConverter.missingValue(type);
+        }
         return (T) fromJqValue(inner, type);
     }
 

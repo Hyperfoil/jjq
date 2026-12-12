@@ -1,6 +1,8 @@
 package io.hyperfoil.tools.jjq.jakarta;
 
 import io.hyperfoil.tools.jjq.value.*;
+import jakarta.ws.rs.core.MediaType;
+
 import org.junit.jupiter.api.Test;
 
 import java.io.ByteArrayInputStream;
@@ -108,4 +110,16 @@ class JqValueMessageBodyReaderTest {
         return reader.readFrom(JqValue.class, null, null, null, null,
                 new ByteArrayInputStream(json.getBytes(StandardCharsets.UTF_8)));
     }
+
+    @Test
+    void readFrom_iso88591Body() throws IOException {
+        byte[] bytes = "{\"greeting\":\"café\"}"
+                .getBytes(StandardCharsets.ISO_8859_1);
+        JqValue result = reader.readFrom(JqValue.class, null, null,
+                new MediaType("application", "json",
+                java.util.Map.of("charset", "ISO-8859-1")),
+                null, new ByteArrayInputStream(bytes));
+        assertEquals("café", ((JqObject) result).get("greeting").stringValue());
+    }
+
 }

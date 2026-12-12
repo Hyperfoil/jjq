@@ -91,6 +91,7 @@ import io.quarkus.gizmo2.creator.BlockCreator;
 import io.quarkus.gizmo2.desc.ConstructorDesc;
 import io.quarkus.gizmo2.desc.FieldDesc;
 import io.quarkus.gizmo2.desc.MethodDesc;
+import io.quarkus.resteasy.reactive.common.deployment.ServerDefaultProducesHandlerBuildItem;
 import io.quarkus.resteasy.reactive.spi.MessageBodyReaderBuildItem;
 import io.quarkus.resteasy.reactive.spi.MessageBodyWriterBuildItem;
 import io.quarkus.resteasy.reactive.spi.ExceptionMapperBuildItem;
@@ -240,6 +241,8 @@ public class JjqProcessor {
     private static final DotName SINGLETON = DotName.createSimple(Singleton.class.getName());
 
     private static final String JSON = "application/json";
+    private static final String TEXT_JSON = "text/json";
+    private static final List<String> JSON_MEDIA_TYPES = List.of(JSON, TEXT_JSON);
 
     /** Wire type for RFC 9457 problem details (no JAX-RS constant exists). */
     private static final String PROBLEM_JSON = "application/problem+json";
@@ -555,6 +558,18 @@ public class JjqProcessor {
     @BuildStep
     FeatureBuildItem feature() {
         return new FeatureBuildItem("jjq");
+    }
+
+    /**
+     * Endpoints without an explicit {@code @Produces} default to
+     * {@code application/json}, matching {@code quarkus-rest-jackson}
+     * (issue #296).
+     *
+     * @return the JSON default-produces handler
+     */
+    @BuildStep
+    ServerDefaultProducesHandlerBuildItem jsonDefaultProduces() {
+        return ServerDefaultProducesHandlerBuildItem.json();
     }
 
     /**
@@ -1236,9 +1251,19 @@ public class JjqProcessor {
      */
     static final int KEY_TABLE_ABOVE_KEYS = 8;
 
+    private static final DotName JAX_GET = DotName.createSimple("jakarta.ws.rs.GET");
     private static final DotName JAX_POST = DotName.createSimple("jakarta.ws.rs.POST");
     private static final DotName JAX_PUT = DotName.createSimple("jakarta.ws.rs.PUT");
     private static final DotName JAX_PATCH = DotName.createSimple("jakarta.ws.rs.PATCH");
+    private static final DotName JAX_DELETE = DotName.createSimple("jakarta.ws.rs.DELETE");
+    private static final DotName JAX_HEAD = DotName.createSimple("jakarta.ws.rs.HEAD");
+    private static final DotName JAX_OPTIONS = DotName.createSimple("jakarta.ws.rs.OPTIONS");
+    private static final DotName REGISTER_REST_CLIENT = DotName.createSimple(
+            "org.eclipse.microprofile.rest.client.inject.RegisterRestClient");
+
+    /** HTTP methods whose client return type carries a response body. */
+    private static final List<DotName> CLIENT_RESPONSE_METHODS = List.of(
+            JAX_GET, JAX_POST, JAX_PUT, JAX_PATCH, JAX_DELETE, JAX_HEAD, JAX_OPTIONS);
 
     /**
      * Request-body classification from one pass over the body-carrying
@@ -1254,8 +1279,9 @@ public class JjqProcessor {
     record RequestTypes(Set<String> bodies, Set<String> listElements, Set<String> arrayElements) {}
 
     /**
-     * Classify the request parameters of every {@code @POST}/{@code @PUT}/
-     * {@code @PATCH} resource method in one index pass.
+     * Classify request parameters of every {@code @POST}/{@code @PUT}/
+     * {@code @PATCH} resource method plus {@code @RegisterRestClient}
+     * response payloads in one index pass.
      *
      * @param index  the application Jandex index
      * @param mapped discovered {@code @JqMapped} class names (Jandex dotted form)
@@ -1265,39 +1291,85 @@ public class JjqProcessor {
         Set<String> bodies = new LinkedHashSet<>();
         Set<String> listElements = new LinkedHashSet<>();
         Set<String> arrayElements = new LinkedHashSet<>();
-        DotName listName = DotName.createSimple(java.util.List.class.getName());
         for (DotName method : List.of(JAX_POST, JAX_PUT, JAX_PATCH)) {
             for (AnnotationInstance ann : index.getAnnotations(method)) {
                 if (ann.target().kind() != AnnotationTarget.Kind.METHOD) continue;
                 for (org.jboss.jandex.MethodParameterInfo param : ann.target().asMethod().parameters()) {
-                    org.jboss.jandex.Type type = param.type();
-                    switch (type.kind()) {
-                        case CLASS -> {
-                            String name = type.asClassType().name().toString();
-                            if (mapped.contains(name)) bodies.add(name);
-                        }
-                        case PARAMETERIZED_TYPE -> {
-                            org.jboss.jandex.ParameterizedType pt = type.asParameterizedType();
-                            List<org.jboss.jandex.Type> args = pt.arguments();
-                            if (!listName.equals(pt.name()) || args.size() != 1
-                                    || args.get(0).kind() != org.jboss.jandex.Type.Kind.CLASS) {
-                                continue;
-                            }
-                            String name = args.get(0).asClassType().name().toString();
-                            if (mapped.contains(name)) listElements.add(name);
-                        }
-                        case ARRAY -> {
-                            org.jboss.jandex.Type component = type.asArrayType().component();
-                            if (component.kind() != org.jboss.jandex.Type.Kind.CLASS) continue;
-                            String name = component.asClassType().name().toString();
-                            if (mapped.contains(name)) arrayElements.add(name);
-                        }
-                        default -> { }
-                    }
+                    collectBodyType(param.type(), mapped, bodies, listElements, arrayElements);
                 }
             }
         }
+        // REST Client responses (issue #296): when rest-replacement is off,
+        // @JqMapped response types declared on @RegisterRestClient methods
+        // still deserve generated DirectReaders. Single-value async wrappers
+        // unwrap to their payload; streaming Multi stays on the tree path.
+        for (AnnotationInstance client : index.getAnnotations(REGISTER_REST_CLIENT)) {
+            if (client.target().kind() != AnnotationTarget.Kind.CLASS) continue;
+            for (MethodInfo method : client.target().asClass().methods()) {
+                if (!hasHttpMethod(method)) continue;
+                collectBodyType(unwrapAsync(method.returnType()), mapped, bodies,
+                        listElements, arrayElements);
+            }
+        }
         return new RequestTypes(bodies, listElements, arrayElements);
+    }
+
+    /** Whether a client method carries an HTTP method annotation. */
+    private static boolean hasHttpMethod(MethodInfo method) {
+        for (AnnotationInstance annotation : method.annotations()) {
+            if (annotation.target().kind() == AnnotationTarget.Kind.METHOD
+                    && CLIENT_RESPONSE_METHODS.contains(annotation.name())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Unwrap Uni/CompletionStage/CompletableFuture response payloads. */
+    private static org.jboss.jandex.Type unwrapAsync(org.jboss.jandex.Type type) {
+        org.jboss.jandex.Type current = type;
+        while (current.kind() == org.jboss.jandex.Type.Kind.PARAMETERIZED_TYPE) {
+            org.jboss.jandex.ParameterizedType parameterized = current.asParameterizedType();
+            String raw = parameterized.name().toString();
+            if (!raw.equals("io.smallrye.mutiny.Uni")
+                    && !raw.equals(java.util.concurrent.CompletionStage.class.getName())
+                    && !raw.equals(java.util.concurrent.CompletableFuture.class.getName())) {
+                break;
+            }
+            List<org.jboss.jandex.Type> args = parameterized.arguments();
+            if (args.size() != 1) break;
+            current = args.get(0);
+        }
+        return current;
+    }
+
+    /** Classify one body/response type into the direct-reader sets. */
+    private static void collectBodyType(org.jboss.jandex.Type type, Set<String> mapped,
+            Set<String> bodies, Set<String> listElements, Set<String> arrayElements) {
+        switch (type.kind()) {
+            case CLASS -> {
+                String name = type.asClassType().name().toString();
+                if (mapped.contains(name)) bodies.add(name);
+            }
+            case PARAMETERIZED_TYPE -> {
+                org.jboss.jandex.ParameterizedType pt = type.asParameterizedType();
+                List<org.jboss.jandex.Type> args = pt.arguments();
+                if (!java.util.List.class.getName().equals(pt.name().toString())
+                        || args.size() != 1
+                        || args.get(0).kind() != org.jboss.jandex.Type.Kind.CLASS) {
+                    return;
+                }
+                String name = args.get(0).asClassType().name().toString();
+                if (mapped.contains(name)) listElements.add(name);
+            }
+            case ARRAY -> {
+                org.jboss.jandex.Type component = type.asArrayType().component();
+                if (component.kind() != org.jboss.jandex.Type.Kind.CLASS) return;
+                String name = component.asClassType().name().toString();
+                if (mapped.contains(name)) arrayElements.add(name);
+            }
+            default -> { }
+        }
     }
 
     /**
@@ -3630,7 +3702,7 @@ public class JjqProcessor {
         // builtin=true so explicit user @Providers still take precedence.
         additionalReaders.produce(new MessageBodyReaderBuildItem.Builder(
                 JjqServerMessageBodyReader.class.getName(), Object.class.getName())
-                .setMediaTypeStrings(List.of(JSON))
+                .setMediaTypeStrings(JSON_MEDIA_TYPES)
                 .setBuiltin(true)
                 .setPriority(Priorities.USER - 100)
                 .setRuntimeType(RuntimeType.SERVER)
@@ -3638,21 +3710,21 @@ public class JjqProcessor {
         additionalWriters.produce(new MessageBodyWriterBuildItem.Builder(
                 JjqServerMessageBodyWriter.class.getName(),
                 Object.class.getName())
-                .setMediaTypeStrings(List.of(JSON))
+                .setMediaTypeStrings(JSON_MEDIA_TYPES)
                 .setBuiltin(true)
                 .setPriority(Priorities.USER + 100)
                 .setRuntimeType(RuntimeType.SERVER)
                 .build());
         additionalReaders.produce(new MessageBodyReaderBuildItem.Builder(
                 JjqValueServerMessageBodyReader.class.getName(), JqValue.class.getName())
-                .setMediaTypeStrings(List.of(JSON))
+                .setMediaTypeStrings(JSON_MEDIA_TYPES)
                 .setBuiltin(true)
                 .setPriority(Priorities.USER - 100)
                 .setRuntimeType(RuntimeType.SERVER)
                 .build());
         additionalWriters.produce(new MessageBodyWriterBuildItem.Builder(
                 JjqValueServerMessageBodyWriter.class.getName(), JqValue.class.getName())
-                .setMediaTypeStrings(List.of(JSON))
+                .setMediaTypeStrings(JSON_MEDIA_TYPES)
                 .setBuiltin(true)
                 .setPriority(Priorities.USER + 100)
                 .setRuntimeType(RuntimeType.SERVER)
@@ -3703,7 +3775,8 @@ public class JjqProcessor {
             CurateOutcomeBuildItem curateOutcome,
             BuildProducer<AdditionalBeanBuildItem> additionalBeans,
             BuildProducer<MessageBodyReaderBuildItem> additionalReaders,
-            BuildProducer<MessageBodyWriterBuildItem> additionalWriters) {
+            BuildProducer<MessageBodyWriterBuildItem> additionalWriters,
+            BuildProducer<ParamConverterBuildItem> paramConverters) {
         if (!restClientPresent(capabilities, curateOutcome.getApplicationModel().getDependencies())) {
             return;
         }
@@ -3718,32 +3791,40 @@ public class JjqProcessor {
         // keeping builtin=true so explicit user @Providers take precedence.
         additionalReaders.produce(new MessageBodyReaderBuildItem.Builder(
                 JjqClientMessageBodyReader.class.getName(), Object.class.getName())
-                .setMediaTypeStrings(List.of(JSON))
+                .setMediaTypeStrings(JSON_MEDIA_TYPES)
                 .setBuiltin(true)
                 .setPriority(Priorities.USER - 100)
                 .setRuntimeType(RuntimeType.CLIENT)
                 .build());
         additionalWriters.produce(new MessageBodyWriterBuildItem.Builder(
                 JjqClientMessageBodyWriter.class.getName(), Object.class.getName())
-                .setMediaTypeStrings(List.of(JSON))
+                .setMediaTypeStrings(JSON_MEDIA_TYPES)
                 .setBuiltin(true)
                 .setPriority(Priorities.USER + 100)
                 .setRuntimeType(RuntimeType.CLIENT)
                 .build());
         additionalReaders.produce(new MessageBodyReaderBuildItem.Builder(
                 JjqValueClientMessageBodyReader.class.getName(), JqValue.class.getName())
-                .setMediaTypeStrings(List.of(JSON))
+                .setMediaTypeStrings(JSON_MEDIA_TYPES)
                 .setBuiltin(true)
                 .setPriority(Priorities.USER - 100)
                 .setRuntimeType(RuntimeType.CLIENT)
                 .build());
         additionalWriters.produce(new MessageBodyWriterBuildItem.Builder(
                 JjqValueClientMessageBodyWriter.class.getName(), JqValue.class.getName())
-                .setMediaTypeStrings(List.of(JSON))
+                .setMediaTypeStrings(JSON_MEDIA_TYPES)
                 .setBuiltin(true)
                 .setPriority(Priorities.USER + 100)
                 .setRuntimeType(RuntimeType.CLIENT)
                 .build());
+        if (capabilities.isMissing(Capability.REST)) {
+            // Client-only applications never run registerRestProviders, but
+            // @QueryParam/@HeaderParam JqValue conversion needs the converter
+            // on the client side too (issue #296). When the server extension
+            // is present it already registers it.
+            paramConverters.produce(new ParamConverterBuildItem(
+                    JqValueParamConverterProvider.class.getName(), Priorities.USER, true));
+        }
     }
 
     /**
