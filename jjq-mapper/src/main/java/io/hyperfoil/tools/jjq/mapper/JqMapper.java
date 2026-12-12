@@ -115,6 +115,7 @@ public final class JqMapper {
     private final boolean orderMapEntriesByKeys;
     private final boolean writeDatesAsTimestamps;
     private final boolean failOnEmptyBeans;
+    private final boolean generatedMappingsEnabled;
     private final MappingDefaults mappingDefaults;
     // Type-keyed global converters (issue #288): consulted before every
     // built-in kind and structural strategy on both binding directions.
@@ -156,14 +157,14 @@ public final class JqMapper {
 
     private JqMapper(List<AnnotationBridge> bridges) {
         this(bridges, false, false, false, false, null,
-                false, false, false, false, false, false, false, false,
+                false, false, false, false, false, false, false, false, true,
                 MappingDefaults.DEFAULTS,
                 java.util.Map.of(), java.util.Map.of());
     }
 
     private JqMapper(List<AnnotationBridge> bridges, boolean failOnUnknownProperties) {
         this(bridges, failOnUnknownProperties, false, false, false, null,
-                false, false, false, false, false, false, false, false,
+                false, false, false, false, false, false, false, false, true,
                 MappingDefaults.DEFAULTS,
                 java.util.Map.of(), java.util.Map.of());
     }
@@ -171,7 +172,7 @@ public final class JqMapper {
     private JqMapper(List<AnnotationBridge> bridges, boolean failOnUnknownProperties,
             java.util.Map<Class<?>, ValueConverter<?>> registeredConverters) {
         this(bridges, failOnUnknownProperties, false, false, false, null,
-                false, false, false, false, false, false, false, false,
+                false, false, false, false, false, false, false, false, true,
                 MappingDefaults.DEFAULTS,
                 registeredConverters, java.util.Map.of());
     }
@@ -187,6 +188,7 @@ public final class JqMapper {
             boolean orderMapEntriesByKeys,
             boolean writeDatesAsTimestamps,
             boolean failOnEmptyBeans,
+            boolean generatedMappingsEnabled,
             MappingDefaults mappingDefaults,
             java.util.Map<Class<?>, ValueConverter<?>> registeredConverters,
             java.util.Map<Class<?>, Class<?>> mixins) {
@@ -206,11 +208,13 @@ public final class JqMapper {
         this.orderMapEntriesByKeys = orderMapEntriesByKeys;
         this.writeDatesAsTimestamps = writeDatesAsTimestamps;
         this.failOnEmptyBeans = failOnEmptyBeans;
+        this.generatedMappingsEnabled = generatedMappingsEnabled;
         this.mappingDefaults = mappingDefaults != null ? mappingDefaults : MappingDefaults.DEFAULTS;
         this.fastPathsAllowed = hasDefaultParseOptions
                 && !acceptCaseInsensitiveProperties && !acceptCaseInsensitiveEnums
                 && !readUnknownEnumValuesAsNull && !acceptSingleValueAsArray
-                && !failOnNullForPrimitives && !this.mappingDefaults.hasOverrides();
+                && !failOnNullForPrimitives && generatedMappingsEnabled
+                && !this.mappingDefaults.hasOverrides();
         this.registeredConverters = registeredConverters;
         this.hasRegisteredConverters = !registeredConverters.isEmpty();
         this.mixins = mixins;
@@ -504,6 +508,7 @@ public final class JqMapper {
         private java.time.ZoneId defaultTimeZone;
         private boolean writeDatesAsTimestamps;
         private boolean failOnEmptyBeans;
+        private boolean generatedMappingsEnabled = true;
 
         private Builder() {}
 
@@ -946,6 +951,22 @@ public final class JqMapper {
         }
 
         /**
+         * Enable or disable compile-time generated mappings, compiled enum
+         * bindings, and direct readers (enabled by default). Disable when an
+         * annotation bridge that the code generator cannot see is
+         * registered: every bake captures annotation semantics at build
+         * time, so the reflective path must own the type instead. Disabling
+         * does not change accepted inputs or output, only the route.
+         *
+         * @param enabled true to use generated mappings/enum bindings/direct readers
+         * @return this builder for chaining
+         */
+        public Builder generatedMappingsEnabled(boolean enabled) {
+            this.generatedMappingsEnabled = enabled;
+            return this;
+        }
+
+        /**
          * Build the mapper with all registered mappings and bridges.
          * Types not pre-registered will still fall back to {@code Class.forName()}
          * discovery and reflection-based mapping.
@@ -963,7 +984,8 @@ public final class JqMapper {
                     acceptCaseInsensitiveProperties, acceptCaseInsensitiveEnums,
                     readUnknownEnumValuesAsNull, acceptSingleValueAsArray,
                     failOnNullForPrimitives, orderMapEntriesByKeys,
-                    writeDatesAsTimestamps, failOnEmptyBeans, defaults,
+                    writeDatesAsTimestamps, failOnEmptyBeans, generatedMappingsEnabled,
+                    defaults,
                     java.util.Map.copyOf(registeredConverters), java.util.Map.copyOf(mixins));
             if (mapper.generatedMappingsAllowed()) {
                 for (var m : mappings) {
@@ -971,8 +993,10 @@ public final class JqMapper {
                             wrapId(wrapPoly(m, mapper.bridges), mapper.bridges)));
                 }
             }
-            for (var b : enumBindings) {
-                mapper.compiledEnums.put(b.type(), b);
+            if (generatedMappingsEnabled) {
+                for (var b : enumBindings) {
+                    mapper.compiledEnums.put(b.type(), b);
+                }
             }
             for (var r : directReaders) {
                 if (mapper.directReaders.putIfAbsent(r.type(), r) != null) {
@@ -3631,7 +3655,8 @@ public final class JqMapper {
 
     /** Binding/serialization flags that generated mappings cannot express (#294). */
     private boolean generatedMappingsAllowed() {
-        return !acceptCaseInsensitiveProperties && !failOnNullForPrimitives
+        return generatedMappingsEnabled
+                && !acceptCaseInsensitiveProperties && !failOnNullForPrimitives
                 && !orderMapEntriesByKeys && !writeDatesAsTimestamps
                 && !failOnEmptyBeans && !mappingDefaults.hasOverrides();
     }

@@ -2,8 +2,10 @@ package io.hyperfoil.tools.jjq.quarkus.runtime;
 
 import io.hyperfoil.tools.jjq.jakarta.JqBadRequestException;
 import io.hyperfoil.tools.jjq.jakarta.JqMappedMessageBodyReader;
+import io.hyperfoil.tools.jjq.mapper.JqMapper;
 import io.hyperfoil.tools.jjq.value.JqValue;
 import io.hyperfoil.tools.jjq.value.JqValues;
+import jakarta.inject.Inject;
 import jakarta.inject.Singleton;
 import jakarta.ws.rs.Consumes;
 import jakarta.ws.rs.WebApplicationException;
@@ -29,8 +31,19 @@ import java.lang.reflect.Type;
 @Consumes(MediaType.APPLICATION_JSON)
 public class JjqValueServerMessageBodyReader implements ServerMessageBodyReader<JqValue> {
 
-    /** Creates a new JjqValueServerMessageBodyReader. */
-    public JjqValueServerMessageBodyReader() {}
+    private final JqMapper mapper;
+
+    /**
+     * Creates the reader bound to the application mapper so strict parse
+     * options ({@code quarkus.jjq.duplicate-key-policy}) apply to raw
+     * {@link JqValue} bodies too (issue #295).
+     *
+     * @param mapper the CDI-managed {@link JqMapper}
+     */
+    @Inject
+    public JjqValueServerMessageBodyReader(JqMapper mapper) {
+        this.mapper = mapper;
+    }
 
     @Override
     public boolean isReadable(Class<?> type, Type genericType,
@@ -59,12 +72,12 @@ public class JjqValueServerMessageBodyReader implements ServerMessageBodyReader<
         return parseStrict(JqMappedMessageBodyReader.readAllBytes(entityStream));
     }
 
-    private static JqValue parseStrict(byte[] bytes) {
+    private JqValue parseStrict(byte[] bytes) {
         if (bytes.length == 0) {
             return null;
         }
         try {
-            return JqValues.parseStrict(bytes);
+            return JqValues.parseStrict(bytes, mapper.strictParseOptions());
         } catch (IllegalArgumentException e) {
             throw JqBadRequestException.of("Invalid JSON request body", e);
         }

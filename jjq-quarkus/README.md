@@ -16,8 +16,13 @@ dependency order.
 
 - `@JqMapped` records/classes: their `_JqMapping` classes are instantiated
   with direct constructor calls in a generated CDI producer. Types without
-  a generated mapping keep the reflection fallback; bridges come only from
-  explicit `jjq-mapper-jackson` / `jjq-mapper-jsonb` module dependencies.
+  a generated mapping keep the reflection fallback; bridges come from
+  explicit `jjq-mapper-jackson` / `jjq-mapper-jsonb` module dependencies,
+  `ServiceLoader` registrations, and CDI beans implementing
+  `AnnotationBridge`. When a custom bridge is present, static annotation
+  bakes (generated mappings, enum bindings, polymorphic tables, direct
+  readers) are skipped so the reflective path, which sees every bridge,
+  owns wire semantics.
 - Enums with `@JsonValue`/`@JsonCreator` (or native equivalents) get
   compiled `_EnumBinding` classes when expressible; anything else stays
   reflective.
@@ -38,6 +43,65 @@ dependency order.
 | `quarkus.jjq.fail-on-unknown-properties` | `false` | Fail request binding on unrecognized JSON properties (Jackson `FAIL_ON_UNKNOWN_PROPERTIES` parity); otherwise unknown keys are ignored. |
 | `quarkus.jjq.direct-readers` | `true` | Generate direct byte-to-record readers for eligible flat request records (see below) and consult them before the tree path. Set `false` to keep request handling exactly on the strict parse-plus-map path. |
 | `quarkus.jjq.rest-replacement` | auto: `true` when jjq is the only JSON REST engine, `false` when a JSON-B REST extension is present | Serve plain, Jackson-annotated, and JSON-B-annotated REST models (server and client) without `@JqMapped`. Set `true`/`false` to override. |
+| `quarkus.jjq.serialization-inclusion` | `always` | `always`, `non-null`, `non-empty`, or `non-default`: mapper-wide serialization inclusion for properties without an explicit annotation (Jackson `setSerializationInclusion`). |
+| `quarkus.jjq.property-naming-strategy` | `identity` | `identity`, `snake-case`, or `lower-camel-case`: mapper-wide property naming for types without an explicit annotation (Jackson `PropertyNamingStrategies`). |
+| `quarkus.jjq.timezone` | unset (UTC) | Default zone for temporal binding without an explicit `@JqFormat` zone and for epoch-based `OffsetDateTime`/`ZonedDateTime` values. |
+| `quarkus.jjq.write-dates-as-timestamps` | `false` | Serialize temporals as numeric timestamps / Jackson JSR-310 arrays instead of ISO-8601 strings (Jackson `WRITE_DATES_AS_TIMESTAMPS`). |
+| `quarkus.jjq.pretty-print` | `false` | Indent serialized JSON documents (two spaces; no width knob). |
+| `quarkus.jjq.accept-case-insensitive-enums` | `false` | Accept enum wire values and constant names in any case (Jackson `ACCEPT_CASE_INSENSITIVE_ENUMS`). |
+| `quarkus.jjq.fail-on-null-for-primitives` | `false` | Fail binding when JSON `null` targets a primitive property (Jackson `FAIL_ON_NULL_FOR_PRIMITIVES`). |
+| `quarkus.jjq.fail-on-empty-beans` | `false` | Fail serialization for property-less beans (Jackson `FAIL_ON_EMPTY_BEANS`). |
+| `quarkus.jjq.duplicate-key-policy` | `reject` | Strict REST duplicate-key handling: `reject` (default, keeps direct readers), `keep-last` (Jackson parity; disables the fast paths), or `trust-unique`. |
+
+## Customizing the mapper
+
+The extension produces one `@Singleton` `JqMapper`. Applications can
+customize it without replacing it by contributing a `JqMapperCustomizer`
+CDI bean:
+
+```java
+@Singleton
+public class PrettyMapper implements JqMapperCustomizer {
+    @Override
+    public void customize(JqMapper.Builder builder) {
+        builder.prettyPrint(true);
+    }
+
+    @Override
+    public int priority() {
+        return 100;
+    }
+}
+```
+
+Customizers run once at startup in descending `priority()` order (higher
+first), after the `quarkus.jjq.*` configuration has been applied, so a
+customizer can override a configured value. They only apply to the
+extension-provided mapper.
+
+To take full ownership of the mapper, provide a producer instead; the
+extension producer is a CDI `@Reserve` bean and backs off automatically:
+
+```java
+@Singleton
+public class MyMapper {
+    @Produces
+    @Singleton
+    JqMapper mapper() {
+        return JqMapper.builder().build();
+    }
+}
+```
+
+Custom annotation bridges can be registered either as CDI beans
+implementing `io.hyperfoil.tools.jjq.mapper.spi.AnnotationBridge`, or
+through `META-INF/services/io.hyperfoil.tools.jjq.mapper.spi.AnnotationBridge`.
+CDI-bean bridges are applied at runtime only; ServiceLoader bridges are
+also discovered during augmentation. Because the annotation processor
+cannot see custom bridges, registering a non-built-in bridge disables
+generated mappings, compiled enum bindings, baked polymorphic tables and
+direct readers; the reflective mapper (which consults every bridge) serves
+those types. The wire format is unchanged, only the route.
 
 ## REST replacement mode (default, auto-safe)
 

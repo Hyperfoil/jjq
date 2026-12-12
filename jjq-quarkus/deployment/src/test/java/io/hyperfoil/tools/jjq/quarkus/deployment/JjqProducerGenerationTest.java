@@ -4,14 +4,22 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.net.URL;
+import java.net.URLClassLoader;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
+import io.hyperfoil.tools.jjq.mapper.spi.AnnotationBridge;
+import io.hyperfoil.tools.jjq.quarkus.test.AliasBridge;
 import io.quarkus.maven.dependency.ResolvedDependency;
 import io.quarkus.maven.dependency.ResolvedDependencyBuilder;
 
@@ -56,7 +64,13 @@ class JjqProducerGenerationTest {
                 "KeyPolyConfig",
                 "produceProblemPolicy",
                 "JqProblemPolicy",
-                "produceMapper")) {
+                "produceMapper",
+                "Reserve",
+                "Priority",
+                "JjqMapperCustomizers",
+                "generatedMappingsEnabled",
+                "namingStrategy",
+                "parseOptions")) {
             assertTrue(pool.contains(expected), "emitted class should reference " + expected);
         }
         for (String banned : List.of(
@@ -66,6 +80,25 @@ class JjqProducerGenerationTest {
                 "getAnnotation",
                 "getPermittedSubclasses")) {
             assertFalse(pool.contains(banned), "emitted class must not reference " + banned);
+        }
+    }
+
+    @Test
+    void serviceLoaderBridgesAreDiscovered(@TempDir Path tempDir) throws Exception {
+        Path serviceFile = tempDir.resolve("META-INF/services/"
+                + AnnotationBridge.class.getName());
+        Files.createDirectories(serviceFile.getParent());
+        Files.writeString(serviceFile, AliasBridge.class.getName());
+        try (URLClassLoader loader = new URLClassLoader(
+                new URL[]{tempDir.toUri().toURL()}, getClass().getClassLoader())) {
+            assertEquals(List.of(AliasBridge.class.getName()),
+                    JjqProcessor.discoverServiceLoaderBridges(loader,
+                            JjqProcessor.builtInBridgeClassNames()));
+            Set<String> excluded = new java.util.LinkedHashSet<>(
+                    JjqProcessor.builtInBridgeClassNames());
+            excluded.add(AliasBridge.class.getName());
+            assertTrue(JjqProcessor.discoverServiceLoaderBridges(loader, excluded).isEmpty(),
+                    "explicitly selected bridges must not be discovered twice");
         }
     }
 

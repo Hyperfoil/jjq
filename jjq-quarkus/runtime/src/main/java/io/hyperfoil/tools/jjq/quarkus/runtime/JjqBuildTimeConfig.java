@@ -4,6 +4,9 @@ import static io.quarkus.runtime.annotations.ConfigPhase.BUILD_AND_RUN_TIME_FIXE
 
 import java.util.Optional;
 
+import io.hyperfoil.tools.jjq.mapper.JqInclude;
+import io.hyperfoil.tools.jjq.mapper.JqNaming;
+import io.hyperfoil.tools.jjq.value.ParseOptions;
 import io.quarkus.runtime.annotations.ConfigRoot;
 import io.smallrye.config.ConfigMapping;
 import io.smallrye.config.WithDefault;
@@ -42,6 +45,79 @@ public interface JjqBuildTimeConfig {
      */
     @WithDefault("true")
     boolean directReaders();
+
+    /**
+     * Mapper-wide default serialization inclusion applied to properties
+     * without an explicit {@code @JqInclude} / {@code @JsonInclude}
+     * declaration (Jackson {@code setSerializationInclusion} parity,
+     * issue #295).
+     */
+    @WithDefault("always")
+    JqInclude.Include serializationInclusion();
+
+    /**
+     * Mapper-wide property naming strategy applied to types without an
+     * explicit {@code @JqNaming} / {@code @JsonNaming} declaration
+     * (Jackson {@code PropertyNamingStrategies} parity, issue #295).
+     */
+    @WithDefault("identity")
+    JqNaming.Strategy propertyNamingStrategy();
+
+    /**
+     * Default timezone for temporal binding without an explicit
+     * {@code @JqFormat} timezone, and for epoch-based
+     * {@code OffsetDateTime}/{@code ZonedDateTime}/{@code Calendar}
+     * values (Jackson {@code TimeZone} parity, issue #295). Unset means
+     * UTC.
+     */
+    Optional<String> timezone();
+
+    /**
+     * Serialize temporal values as numeric timestamps / Jackson JSR-310
+     * arrays instead of ISO-8601 strings (Jackson
+     * {@code WRITE_DATES_AS_TIMESTAMPS} parity, issue #295). Explicit
+     * {@code @JqFormat} patterns keep priority.
+     */
+    @WithDefault("false")
+    boolean writeDatesAsTimestamps();
+
+    /**
+     * Pretty-print serialized JSON documents (Jackson
+     * {@code SerializationFeature.INDENT_OUTPUT} parity, issue #295).
+     * Indentation is fixed at two spaces; there is no configurable width.
+     */
+    @WithDefault("false")
+    boolean prettyPrint();
+
+    /**
+     * Accept enum wire values and constant names in any case (Jackson
+     * {@code ACCEPT_CASE_INSENSITIVE_ENUMS} parity, issue #295).
+     */
+    @WithDefault("false")
+    boolean acceptCaseInsensitiveEnums();
+
+    /**
+     * Fail binding when a JSON {@code null} targets a primitive property
+     * (Jackson {@code FAIL_ON_NULL_FOR_PRIMITIVES} parity, issue #295).
+     */
+    @WithDefault("false")
+    boolean failOnNullForPrimitives();
+
+    /**
+     * Fail serialization when a bean/record exposes no serializable
+     * properties (Jackson {@code FAIL_ON_EMPTY_BEANS} parity, issue #295).
+     */
+    @WithDefault("false")
+    boolean failOnEmptyBeans();
+
+    /**
+     * What strict REST parsing does with duplicate object keys (Jackson's
+     * default is last-wins). The default here stays {@code reject} to keep
+     * the direct-reader fast paths enabled; {@code keep-last} matches
+     * Jackson and disables those fast paths for correctness (issue #295).
+     */
+    @WithDefault("reject")
+    ParseOptions.DuplicatePolicy duplicateKeyPolicy();
 
     /**
      * Act as a drop-in JSON REST replacement (server and client) for plain,

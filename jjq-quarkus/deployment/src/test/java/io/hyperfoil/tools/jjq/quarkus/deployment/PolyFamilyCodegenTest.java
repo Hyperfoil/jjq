@@ -4,7 +4,9 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.lang.annotation.Annotation;
 import java.util.ArrayList;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -14,6 +16,8 @@ import org.junit.jupiter.api.Test;
 import io.hyperfoil.tools.jjq.mapper.JqMapper;
 import io.hyperfoil.tools.jjq.mapper.KeyPolyConfig;
 import io.hyperfoil.tools.jjq.mapper.PolyConfig;
+import jakarta.enterprise.inject.Instance;
+import jakarta.enterprise.util.TypeLiteral;
 
 /**
  * Codegen coverage for large polymorphic families (issue #287): the
@@ -75,6 +79,59 @@ class PolyFamilyCodegenTest {
         }
     }
 
+    /** Empty {@link Instance} for the producer's customizer/bridge parameters. */
+    private static final class EmptyInstance<T> implements Instance<T> {
+        @Override
+        public Instance<T> select(Annotation... qualifiers) {
+            return this;
+        }
+
+        @Override
+        public <U extends T> Instance<U> select(Class<U> subtype, Annotation... qualifiers) {
+            return new EmptyInstance<>();
+        }
+
+        @Override
+        public <U extends T> Instance<U> select(TypeLiteral<U> subtype,
+                Annotation... qualifiers) {
+            return new EmptyInstance<>();
+        }
+
+        @Override
+        public boolean isUnsatisfied() {
+            return true;
+        }
+
+        @Override
+        public boolean isAmbiguous() {
+            return false;
+        }
+
+        @Override
+        public void destroy(T instance) {
+        }
+
+        @Override
+        public Handle<T> getHandle() {
+            throw new UnsupportedOperationException("empty instance");
+        }
+
+        @Override
+        public Iterable<? extends Handle<T>> handles() {
+            return List.of();
+        }
+
+        @Override
+        public T get() {
+            throw new UnsupportedOperationException("empty instance");
+        }
+
+        @Override
+        public Iterator<T> iterator() {
+            return List.<T>of().iterator();
+        }
+    }
+
     private static JqMapper produceMapper(Map<Class<?>, PolyConfig> polyFamilies,
             Map<Class<?>, KeyPolyConfig> keyFamilies) throws Exception {
         Map<String, byte[]> classes = new LinkedHashMap<>();
@@ -86,7 +143,8 @@ class PolyFamilyCodegenTest {
         Class<?> producer = new BytesClassLoader(PolyFamilyCodegenTest.class.getClassLoader())
                 .define("io.hyperfoil.tools.jjq.quarkus.generated.JjqMapperProducer", bytes);
         Object instance = producer.getDeclaredConstructor().newInstance();
-        return (JqMapper) producer.getMethod("produceMapper").invoke(instance);
+        return (JqMapper) producer.getMethod("produceMapper", Instance.class, Instance.class)
+                .invoke(instance, new EmptyInstance<>(), new EmptyInstance<>());
     }
 
     @Test

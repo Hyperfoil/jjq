@@ -2,6 +2,22 @@
 
 ## [Unreleased] - 0.2.4
 
+- `jjq-quarkus`: mapper customization and configuration parity (issue #295).
+  Applications can now customize the CDI mapper with `JqMapperCustomizer`
+  beans (priority-ordered, run once before `build()`), or replace it
+  entirely with their own `@Produces @Singleton JqMapper` producer; the
+  extension producer is a CDI `@Reserve` bean and backs off instead of
+  failing with an ambiguous resolution. Custom `AnnotationBridge`
+  implementations are discovered from CDI beans and `META-INF/services`;
+  because static codegen cannot see them, a non-built-in bridge disables
+  generated mappings, compiled enum bindings, baked polymorphic tables and
+  direct readers, leaving the reflective path in charge. `quarkus.jjq.*`
+  gained `serialization-inclusion`, `property-naming-strategy`, `timezone`,
+  `write-dates-as-timestamps`, `pretty-print`,
+  `accept-case-insensitive-enums`, `fail-on-null-for-primitives`,
+  `fail-on-empty-beans`, and `duplicate-key-policy` (raw `JqValue` REST
+  readers now honor the mapper's strict parse options instead of always
+  using the defaults).
 - `jjq-quarkus`: fix REST model discovery, native-image reflection, and the
   polymorphic codegen cap (issue #287). JAX-RS resource interfaces with a
   concrete implementation are now classified as server resources, so their

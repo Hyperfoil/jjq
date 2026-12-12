@@ -40,7 +40,9 @@ import io.hyperfoil.tools.jjq.quarkus.runtime.JjqValueServerMessageBodyWriter;
 import io.hyperfoil.tools.jjq.mapper.BindingSchema;
 import io.hyperfoil.tools.jjq.mapper.DirectReadFallbackException;
 import io.hyperfoil.tools.jjq.mapper.DirectReader;
+import io.hyperfoil.tools.jjq.mapper.JqInclude;
 import io.hyperfoil.tools.jjq.mapper.JqMapped;
+import io.hyperfoil.tools.jjq.mapper.JqNaming;
 import io.hyperfoil.tools.jjq.mapper.JqMapper;
 import io.hyperfoil.tools.jjq.mapper.EnumBinding;
 import io.hyperfoil.tools.jjq.mapper.JqMapperException;
@@ -53,10 +55,13 @@ import io.hyperfoil.tools.jjq.jakarta.JqProblemPolicy;
 import io.hyperfoil.tools.jjq.mapper.TypeConverter;
 import io.hyperfoil.tools.jjq.mapper.spi.AnnotationBridge;
 import io.hyperfoil.tools.jjq.quarkus.runtime.JjqFormatMapper;
+import io.hyperfoil.tools.jjq.quarkus.runtime.JjqMapperCustomizers;
+import io.hyperfoil.tools.jjq.quarkus.runtime.JqMapperCustomizer;
 import io.hyperfoil.tools.jjq.quarkus.runtime.JjqBuildTimeConfig;
 import io.hyperfoil.tools.jjq.quarkus.runtime.JjqConfigRecorder;
 import io.hyperfoil.tools.jjq.quarkus.runtime.JjqRestReplacementMode;
 import io.hyperfoil.tools.jjq.value.JqString;
+import io.hyperfoil.tools.jjq.value.ParseOptions;
 import io.hyperfoil.tools.jjq.value.JqValue;
 import io.hyperfoil.tools.jjq.value.JqValues;
 import io.quarkus.arc.deployment.AdditionalBeanBuildItem;
@@ -78,8 +83,10 @@ import io.quarkus.maven.dependency.ResolvedDependency;
 import io.quarkus.gizmo2.ClassOutput;
 import io.quarkus.gizmo2.Const;
 import io.quarkus.gizmo2.Expr;
+import io.quarkus.gizmo2.GenericType;
 import io.quarkus.gizmo2.Gizmo;
 import io.quarkus.gizmo2.LocalVar;
+import io.quarkus.gizmo2.TypeArgument;
 import io.quarkus.gizmo2.creator.BlockCreator;
 import io.quarkus.gizmo2.desc.ConstructorDesc;
 import io.quarkus.gizmo2.desc.FieldDesc;
@@ -89,6 +96,7 @@ import io.quarkus.resteasy.reactive.spi.MessageBodyWriterBuildItem;
 import io.quarkus.resteasy.reactive.spi.ExceptionMapperBuildItem;
 import io.quarkus.resteasy.reactive.spi.ParamConverterBuildItem;
 import io.quarkus.runtime.configuration.ConfigurationException;
+import jakarta.enterprise.inject.Instance;
 import jakarta.inject.Singleton;
 import jakarta.ws.rs.Priorities;
 import jakarta.ws.rs.RuntimeType;
@@ -281,6 +289,10 @@ public class JjqProcessor {
             new BridgeModule("io.hyperfoil.tools", "jjq-mapper-jsonb",
                     "io.hyperfoil.tools.jjq.mapper.jsonb.JsonbAnnotationBridge"));
 
+    /** Jandex name of the bridge SPI, for custom-bridge detection (issue #295). */
+    private static final DotName ANNOTATION_BRIDGE =
+            DotName.createSimple(AnnotationBridge.class.getName());
+
     /**
      * Whether the http-problem extension renders the application's errors:
      * when {@code quarkus-http-problem} is an application dependency, bind
@@ -327,6 +339,90 @@ public class JjqProcessor {
             }
         }
         return names;
+    }
+
+    /** Built-in bridge class names, which never count as custom (issue #295). */
+    static Set<String> builtInBridgeClassNames() {
+        Set<String> names = new LinkedHashSet<>();
+        for (BridgeModule bridge : BRIDGE_MODULES) {
+            names.add(bridge.bridgeClass());
+        }
+        return names;
+    }
+
+    /**
+     * User bridges discovered through {@link java.util.ServiceLoader} on the
+     * application classpath, excluding classes already registered from
+     * explicit bridge modules (issue #295). The provider type is inspected
+     * without instantiating the bridge.
+     *
+     * @param cl       the classloader carrying application services
+     * @param excluded class names to skip
+     * @return discovered bridge class names in service-file order
+     */
+    static List<String> discoverServiceLoaderBridges(ClassLoader cl, Collection<String> excluded) {
+        Set<String> seen = new LinkedHashSet<>(excluded);
+        List<String> names = new ArrayList<>();
+        try {
+            for (java.util.ServiceLoader.Provider<AnnotationBridge> provider
+                    : java.util.ServiceLoader.load(AnnotationBridge.class, cl).stream().toList()) {
+                String name = provider.type().getName();
+                if (seen.add(name)) {
+                    names.add(name);
+                }
+            }
+        } catch (java.util.ServiceConfigurationError e) {
+            throw new IllegalStateException("jjq: broken AnnotationBridge service registration: "
+                    + e.getMessage(), e);
+        }
+        return names;
+    }
+
+    /**
+     * Bridges active for augmentation and runtime registration: explicit
+     * bridge modules first (load-bearing precedence), then user
+     * ServiceLoader bridges (issue #295).
+     *
+     * @param dependencies the application model dependencies
+     * @param cl           the deployment classloader
+     * @return bridge class names in registration order
+     */
+    static List<String> activeBridgeClassNames(Collection<ResolvedDependency> dependencies,
+            ClassLoader cl) {
+        List<String> names = new ArrayList<>(bridgeClassNames(dependencies));
+        // Built-in modules are registered only when they are application
+        // dependencies: a ServiceLoader hit on the (deployment) classpath
+        // does not imply the class is present at runtime.
+        names.addAll(discoverServiceLoaderBridges(cl, builtInBridgeClassNames()));
+        return names;
+    }
+
+    /**
+     * Whether the application contributes a bridge that the static codegen
+     * cannot see: a CDI bean implementing {@link AnnotationBridge}, or a
+     * ServiceLoader registration outside the built-in modules. Generated
+     * mappings, enum bindings, polymorphic tables and direct readers bake
+     * annotation semantics at build time, so they are all skipped for such
+     * applications and the reflective path (which sees every bridge)
+     * serves the types instead (issue #295).
+     *
+     * @param index        the combined index
+     * @param dependencies the application model dependencies
+     * @param cl           the deployment classloader
+     * @return true when a custom bridge is present
+     */
+    static boolean customBridgePresent(IndexView index,
+            Collection<ResolvedDependency> dependencies, ClassLoader cl) {
+        Set<String> builtIns = builtInBridgeClassNames();
+        for (org.jboss.jandex.ClassInfo info : index.getAllKnownImplementors(ANNOTATION_BRIDGE)) {
+            if (Modifier.isAbstract(info.flags()) || info.isInterface()) {
+                continue;
+            }
+            if (!builtIns.contains(info.name().toString())) {
+                return true;
+            }
+        }
+        return !discoverServiceLoaderBridges(cl, builtIns).isEmpty();
     }
 
     /**
@@ -747,8 +843,17 @@ public class JjqProcessor {
             BuildProducer<JjqEnumBindingBuildItem> enumBindings,
             BuildProducer<GeneratedBeanBuildItem> generatedBeans,
             BuildProducer<ReflectiveClassBuildItem> reflective) {
-        List<String> selectedBridges = bridgeClassNames(curateOutcome.getApplicationModel().getDependencies());
         ClassLoader cl = Thread.currentThread().getContextClassLoader();
+        if (customBridgePresent(combinedIndex.getIndex(),
+                curateOutcome.getApplicationModel().getDependencies(), cl)) {
+            // Custom bridges are invisible to this codegen: a baked enum wire
+            // name could disagree with the bridge used at runtime, so the
+            // reflective path (which sees every bridge) keeps ownership.
+            LOG.debug("jjq: custom AnnotationBridge present, skipping generated enum bindings");
+            return;
+        }
+        List<String> selectedBridges = activeBridgeClassNames(
+                curateOutcome.getApplicationModel().getDependencies(), cl);
         List<AnnotationBridge> bridges = new ArrayList<>();
         for (String name : selectedBridges) {
             try {
@@ -756,7 +861,7 @@ public class JjqProcessor {
                 bridges.add((AnnotationBridge) cls.getDeclaredConstructor().newInstance());
             } catch (ReflectiveOperationException e) {
                 throw new IllegalStateException("jjq: cannot instantiate annotation bridge " + name
-                        + " — check the bridge module dependency", e);
+                        + " — check the bridge module dependency or service registration", e);
             }
         }
         ClassOutput output = new GeneratedBeanGizmo2Adaptor(generatedBeans);
@@ -2637,8 +2742,10 @@ public class JjqProcessor {
      * discovered here, then a producer class is generated whose body
      * constructs every instance with direct constructor calls. Generated
      * mappings missing from the classpath are skipped (the runtime
-     * reflection fallback still covers them); bridges must load since
-     * their modules are explicit dependencies.
+     * reflection fallback still covers them); bridges must load, whether
+     * they come from an explicit module dependency or a
+     * {@code META-INF/services} registration. CDI-bean bridges are
+     * registered by the producer at runtime (issue #295).
      */
     @BuildStep
     void createMapperBean(JjqBuildTimeConfig config,
@@ -2684,42 +2791,61 @@ public class JjqProcessor {
                         type.getMappingClassName());
             }
         }
-        // Bridges come from explicit module dependencies only.
-        List<String> bridgeClassNames = bridgeClassNames(curateOutcome.getApplicationModel().getDependencies());
+        ProducerOptions options = mapperOptions(config);
+        boolean customBridges = customBridgePresent(combinedIndex.getIndex(),
+                curateOutcome.getApplicationModel().getDependencies(), cl);
+        if (customBridges) {
+            options = options.withGeneratedMappingsEnabled(false);
+            // A custom bridge can change wire names, inclusion or create
+            // semantics that the annotation processor never saw. Static
+            // bakes would silently disagree with the runtime bridge, so the
+            // reflective path (which sees every bridge) takes over (#295).
+            LOG.debug("jjq: custom AnnotationBridge present, using reflective mapping");
+            mappingClassNames.clear();
+            compileTimeDirectReaderMappings.clear();
+        }
+        // Bridges: explicit modules first (load-bearing precedence), then
+        // user ServiceLoader registrations.
+        List<String> bridgeClassNames = activeBridgeClassNames(
+                curateOutcome.getApplicationModel().getDependencies(), cl);
         List<AnnotationBridge> bridges = new ArrayList<>();
-        for (String name : bridgeClassNames) {
-            try {
-                Class<?> cls = Class.forName(name, true, cl);
-                bridges.add((AnnotationBridge) cls.getDeclaredConstructor().newInstance());
-            } catch (ReflectiveOperationException e) {
-                throw new IllegalStateException("jjq: cannot instantiate annotation bridge " + name
-                        + " — check the bridge module dependency", e);
+        if (!customBridges) {
+            for (String name : bridgeClassNames) {
+                try {
+                    Class<?> cls = Class.forName(name, true, cl);
+                    bridges.add((AnnotationBridge) cls.getDeclaredConstructor().newInstance());
+                } catch (ReflectiveOperationException e) {
+                    throw new IllegalStateException("jjq: cannot instantiate annotation bridge " + name
+                            + " — check the bridge module dependency or service registration", e);
+                }
             }
         }
         java.util.Map<Class<?>, PolyConfig> polyFamilies = new java.util.LinkedHashMap<>();
         java.util.Map<Class<?>, KeyPolyConfig> keyFamilies = new java.util.LinkedHashMap<>();
-        for (JjqPolyFamilyBuildItem family : polyFamilyItems) {
-            Class<?> base;
-            try {
-                base = Class.forName(family.getClassName(), false, cl);
-            } catch (ClassNotFoundException | LinkageError e) {
-                LOG.warnf("jjq: polymorphic family %s not found, type will use reflection-based mapping",
-                        family.getClassName());
-                continue;
-            }
-            try {
-                KeyPolyConfig keys = KeyPolyMapping.resolveKeyConfig(base);
-                if (keys != null) {
-                    keyFamilies.put(base, keys);
+        if (!customBridges) {
+            for (JjqPolyFamilyBuildItem family : polyFamilyItems) {
+                Class<?> base;
+                try {
+                    base = Class.forName(family.getClassName(), false, cl);
+                } catch (ClassNotFoundException | LinkageError e) {
+                    LOG.warnf("jjq: polymorphic family %s not found, type will use reflection-based mapping",
+                            family.getClassName());
                     continue;
                 }
-                PolyConfig poly = PolyMapping.resolvePolyConfig(base, bridges);
-                if (poly != null) {
-                    polyFamilies.put(base, poly);
+                try {
+                    KeyPolyConfig keys = KeyPolyMapping.resolveKeyConfig(base);
+                    if (keys != null) {
+                        keyFamilies.put(base, keys);
+                        continue;
+                    }
+                    PolyConfig poly = PolyMapping.resolvePolyConfig(base, bridges);
+                    if (poly != null) {
+                        polyFamilies.put(base, poly);
+                    }
+                } catch (JqMapperException e) {
+                    throw new IllegalStateException(
+                            "jjq: invalid polymorphic family " + base.getName() + ": " + e.getMessage(), e);
                 }
-            } catch (JqMapperException e) {
-                throw new IllegalStateException(
-                        "jjq: invalid polymorphic family " + base.getName() + ": " + e.getMessage(), e);
             }
         }
         List<String> enumBindingClassNames = enumBindings.stream()
@@ -2730,7 +2856,9 @@ public class JjqProcessor {
         java.util.Set<String> reusedMappingDirectReaders = new java.util.LinkedHashSet<>();
         java.util.Map<String, Class<?>> reusedMappingListReaders = new java.util.LinkedHashMap<>();
         java.util.Map<String, Class<?>> reusedMappingArrayReaders = new java.util.LinkedHashMap<>();
-        List<String> directReaderClassNames = generateDirectReaders(config.directReaders(),
+        boolean directReadersEnabled = config.directReaders() && !customBridges
+                && !options.hasIntrospectionOverrides();
+        List<String> directReaderClassNames = generateDirectReaders(directReadersEnabled,
                 restReplacement.enabled()
                         ? JjqRestModelsBuildItem.single(restModelItems) : null,
                 combinedIndex.getIndex(), mappedTypes, bridges, config.failOnUnknownProperties(),
@@ -2739,11 +2867,39 @@ public class JjqProcessor {
                 compileTimeDirectReaderMappings, reusedMappingDirectReaders,
                 reusedMappingListReaders, reusedMappingArrayReaders);
         generateMapperProducer(new GeneratedBeanGizmo2Adaptor(generatedBeans),
-                mappingClassNames, config.failOnUnknownProperties(), bridgeClassNames, enumBindingClassNames,
+                mappingClassNames, options, bridgeClassNames, enumBindingClassNames,
                 directReaderClassNames, directListReaders, directArrayReaders,
                 reusedMappingDirectReaders, reusedMappingListReaders, reusedMappingArrayReaders,
                 polyFamilies, keyFamilies,
                 httpProblemPresent(curateOutcome.getApplicationModel().getDependencies()));
+    }
+
+    /**
+     * Translate {@code quarkus.jjq.*} into the settings baked into the
+     * generated producer (issue #295).
+     *
+     * @param config the build-time extension configuration
+     * @return mapper options for the producer
+     */
+    static ProducerOptions mapperOptions(JjqBuildTimeConfig config) {
+        java.time.ZoneId zone = null;
+        if (config.timezone().isPresent() && !config.timezone().get().isBlank()) {
+            String configured = config.timezone().get().trim();
+            try {
+                zone = java.time.ZoneId.of(configured);
+            } catch (java.time.DateTimeException e) {
+                throw new ConfigurationException(
+                        "Invalid quarkus.jjq.timezone value '" + configured + "': " + e.getMessage(), e);
+            }
+        }
+        ParseOptions parseOptions = config.duplicateKeyPolicy() == ParseOptions.DuplicatePolicy.REJECT
+                ? ParseOptions.defaults()
+                : ParseOptions.defaults().withDuplicatePolicy(config.duplicateKeyPolicy());
+        return new ProducerOptions(config.failOnUnknownProperties(),
+                config.serializationInclusion(), config.propertyNamingStrategy(), zone,
+                config.writeDatesAsTimestamps(), config.prettyPrint(),
+                config.acceptCaseInsensitiveEnums(), config.failOnNullForPrimitives(),
+                config.failOnEmptyBeans(), true, parseOptions);
     }
 
     /**
@@ -2981,7 +3137,8 @@ public class JjqProcessor {
             java.util.Map<Class<?>, String> directArrayReaders,
             java.util.Map<Class<?>, PolyConfig> polyFamilies, java.util.Map<Class<?>, KeyPolyConfig> keyFamilies,
             boolean alwaysProblemDetails) {
-        generateMapperProducer(output, mappingClassNames, failOnUnknownProperties, bridgeClassNames,
+        generateMapperProducer(output, mappingClassNames,
+                ProducerOptions.defaults(failOnUnknownProperties), bridgeClassNames,
                 enumBindingClassNames, directReaderClassNames, directListReaders, directArrayReaders,
                 java.util.Set.of(), java.util.Map.of(), java.util.Map.of(),
                 polyFamilies, keyFamilies, alwaysProblemDetails);
@@ -2989,6 +3146,22 @@ public class JjqProcessor {
 
     static void generateMapperProducer(ClassOutput output, List<String> mappingClassNames,
             boolean failOnUnknownProperties, List<String> bridgeClassNames, List<String> enumBindingClassNames,
+            List<String> directReaderClassNames, java.util.Map<Class<?>, String> directListReaders,
+            java.util.Map<Class<?>, String> directArrayReaders,
+            java.util.Set<String> reusedMappingDirectReaders,
+            java.util.Map<String, Class<?>> reusedMappingListReaders,
+            java.util.Map<String, Class<?>> reusedMappingArrayReaders,
+            java.util.Map<Class<?>, PolyConfig> polyFamilies, java.util.Map<Class<?>, KeyPolyConfig> keyFamilies,
+            boolean alwaysProblemDetails) {
+        generateMapperProducer(output, mappingClassNames,
+                ProducerOptions.defaults(failOnUnknownProperties), bridgeClassNames,
+                enumBindingClassNames, directReaderClassNames, directListReaders, directArrayReaders,
+                reusedMappingDirectReaders, reusedMappingListReaders, reusedMappingArrayReaders,
+                polyFamilies, keyFamilies, alwaysProblemDetails);
+    }
+
+    static void generateMapperProducer(ClassOutput output, List<String> mappingClassNames,
+            ProducerOptions options, List<String> bridgeClassNames, List<String> enumBindingClassNames,
             List<String> directReaderClassNames, java.util.Map<Class<?>, String> directListReaders,
             java.util.Map<Class<?>, String> directArrayReaders,
             java.util.Set<String> reusedMappingDirectReaders,
@@ -3005,13 +3178,22 @@ public class JjqProcessor {
                 mc.addAnnotation(jakarta.enterprise.inject.Produces.class);
                 mc.addAnnotation(Singleton.class);
                 mc.addAnnotation(io.quarkus.runtime.Startup.class);
+                // A user-supplied @Produces @Singleton JqMapper disables this
+                // producer instead of causing an ambiguous resolution (#295).
+                // CDI 5 replaced Quarkus's @DefaultBean with @Reserve, which
+                // must carry an explicit @Priority to stay enabled.
+                mc.addAnnotation(jakarta.enterprise.inject.Reserve.class);
+                mc.addAnnotation(jakarta.annotation.Priority.class, annotation -> annotation.add("value", 0));
+                io.quarkus.gizmo2.Var customizers = mc.parameter("customizers",
+                        GenericType.of(Instance.class,
+                                List.of(TypeArgument.of(JqMapperCustomizer.class))));
+                io.quarkus.gizmo2.Var cdiBridges = mc.parameter("annotationBridges",
+                        GenericType.of(Instance.class,
+                                List.of(TypeArgument.of(AnnotationBridge.class))));
                 mc.body(bc -> {
                     LocalVar builder = bc.localVar("builder", bc.invokeStatic(
                             MethodDesc.of(JqMapper.class, "builder", JqMapper.Builder.class)));
-                    bc.set(builder, bc.invokeVirtual(
-                            MethodDesc.of(JqMapper.Builder.class, "failOnUnknownProperties",
-                                    JqMapper.Builder.class, boolean.class),
-                            builder, Const.of(failOnUnknownProperties)));
+                    emitProducerConfig(bc, builder, options);
                     for (String bridge : bridgeClassNames) {
                         bc.set(builder, bc.invokeVirtual(
                                 MethodDesc.of(JqMapper.Builder.class, "bridge",
@@ -3102,6 +3284,16 @@ public class JjqProcessor {
                                         JqMapper.Builder.class, Class.class, KeyPolyConfig.class),
                                 builder, Const.of(keys.getKey()), emitKeyConfig(bc, keys.getValue())));
                     }
+                    // User-provided bridge beans, then customizers. Config is
+                    // already applied, so a customizer can override it (#295).
+                    bc.invokeStatic(MethodDesc.of(JjqMapperCustomizers.class, "registerBridges",
+                            void.class, JqMapper.Builder.class, Instance.class, List.class),
+                            builder, cdiBridges,
+                            emitListOf(bc, bridgeClassNames.stream()
+                                    .map(name -> (Expr) Const.of(name)).toList()));
+                    bc.invokeStatic(MethodDesc.of(JjqMapperCustomizers.class, "apply",
+                            void.class, JqMapper.Builder.class, Instance.class),
+                            builder, customizers);
                     bc.return_(bc.invokeVirtual(
                             MethodDesc.of(JqMapper.Builder.class, "build", JqMapper.class), builder));
                 });
@@ -3114,6 +3306,84 @@ public class JjqProcessor {
                         List.of(Const.of(alwaysProblemDetails)))));
             });
         });
+    }
+
+    /**
+     * Bake {@code quarkus.jjq.*} settings into the producer body
+     * (issue #295). Enum constants are read as static fields and
+     * {@link ParseOptions} is built from its immutable factory methods, so
+     * the generated class still avoids reflection.
+     *
+     * @param bc      the producer method body
+     * @param builder the builder local variable
+     * @param options the resolved mapper settings
+     */
+    private static void emitProducerConfig(BlockCreator bc, LocalVar builder,
+            ProducerOptions options) {
+        bc.set(builder, bc.invokeVirtual(
+                MethodDesc.of(JqMapper.Builder.class, "failOnUnknownProperties",
+                        JqMapper.Builder.class, boolean.class),
+                builder, Const.of(options.failOnUnknownProperties())));
+        bc.set(builder, bc.invokeVirtual(
+                MethodDesc.of(JqMapper.Builder.class, "inclusion",
+                        JqMapper.Builder.class, JqInclude.Include.class),
+                builder, bc.getStaticField(FieldDesc.of(JqInclude.Include.class,
+                        options.serializationInclusion().name()))));
+        bc.set(builder, bc.invokeVirtual(
+                MethodDesc.of(JqMapper.Builder.class, "namingStrategy",
+                        JqMapper.Builder.class, JqNaming.Strategy.class),
+                builder, bc.getStaticField(FieldDesc.of(JqNaming.Strategy.class,
+                        options.propertyNamingStrategy().name()))));
+        Expr zone = options.defaultTimeZone() == null
+                ? Const.ofNull(java.time.ZoneId.class)
+                : bc.invokeStatic(MethodDesc.of(java.time.ZoneId.class, "of",
+                        java.time.ZoneId.class, String.class),
+                        Const.of(options.defaultTimeZone().getId()));
+        bc.set(builder, bc.invokeVirtual(
+                MethodDesc.of(JqMapper.Builder.class, "defaultTimeZone",
+                        JqMapper.Builder.class, java.time.ZoneId.class),
+                builder, zone));
+        bc.set(builder, bc.invokeVirtual(
+                MethodDesc.of(JqMapper.Builder.class, "writeDatesAsTimestamps",
+                        JqMapper.Builder.class, boolean.class),
+                builder, Const.of(options.writeDatesAsTimestamps())));
+        bc.set(builder, bc.invokeVirtual(
+                MethodDesc.of(JqMapper.Builder.class, "prettyPrint",
+                        JqMapper.Builder.class, boolean.class),
+                builder, Const.of(options.prettyPrint())));
+        bc.set(builder, bc.invokeVirtual(
+                MethodDesc.of(JqMapper.Builder.class, "acceptCaseInsensitiveEnums",
+                        JqMapper.Builder.class, boolean.class),
+                builder, Const.of(options.acceptCaseInsensitiveEnums())));
+        bc.set(builder, bc.invokeVirtual(
+                MethodDesc.of(JqMapper.Builder.class, "failOnNullForPrimitives",
+                        JqMapper.Builder.class, boolean.class),
+                builder, Const.of(options.failOnNullForPrimitives())));
+        bc.set(builder, bc.invokeVirtual(
+                MethodDesc.of(JqMapper.Builder.class, "failOnEmptyBeans",
+                        JqMapper.Builder.class, boolean.class),
+                builder, Const.of(options.failOnEmptyBeans())));
+        bc.set(builder, bc.invokeVirtual(
+                MethodDesc.of(JqMapper.Builder.class, "generatedMappingsEnabled",
+                        JqMapper.Builder.class, boolean.class),
+                builder, Const.of(options.generatedMappingsEnabled())));
+        Expr defaults = bc.invokeStatic(MethodDesc.of(ParseOptions.class, "defaults",
+                ParseOptions.class));
+        Expr parseOptions;
+        if (options.parseOptions().duplicatePolicy()
+                == ParseOptions.DuplicatePolicy.REJECT) {
+            parseOptions = defaults;
+        } else {
+            parseOptions = bc.invokeVirtual(
+                    MethodDesc.of(ParseOptions.class, "withDuplicatePolicy",
+                            ParseOptions.class, ParseOptions.DuplicatePolicy.class),
+                    defaults, bc.getStaticField(FieldDesc.of(ParseOptions.DuplicatePolicy.class,
+                            options.parseOptions().duplicatePolicy().name())));
+        }
+        bc.set(builder, bc.invokeVirtual(
+                MethodDesc.of(JqMapper.Builder.class, "parseOptions",
+                        JqMapper.Builder.class, ParseOptions.class),
+                builder, parseOptions));
     }
 
     /**
