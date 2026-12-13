@@ -111,6 +111,14 @@ public interface JjqBuildTimeConfig {
     boolean failOnEmptyBeans();
 
     /**
+     * Whether properties without an explicit {@code @JqView}/{@code @JsonView}
+     * participate when an endpoint activates a view (Jackson
+     * {@code DEFAULT_VIEW_INCLUSION}, enabled by default; issue #297).
+     */
+    @WithDefault("true")
+    boolean defaultViewInclusion();
+
+    /**
      * What strict REST parsing does with duplicate object keys (Jackson's
      * default is last-wins). The default here stays {@code reject} to keep
      * the direct-reader fast paths enabled; {@code keep-last} matches

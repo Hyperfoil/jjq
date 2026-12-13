@@ -3120,7 +3120,7 @@ public class JjqProcessor {
                 config.serializationInclusion(), config.propertyNamingStrategy(), zone,
                 config.writeDatesAsTimestamps(), config.prettyPrint(),
                 config.acceptCaseInsensitiveEnums(), config.failOnNullForPrimitives(),
-                config.failOnEmptyBeans(), true, parseOptions);
+                config.failOnEmptyBeans(), true, config.defaultViewInclusion(), parseOptions);
     }
 
     /**
@@ -3588,6 +3588,10 @@ public class JjqProcessor {
                 MethodDesc.of(JqMapper.Builder.class, "generatedMappingsEnabled",
                         JqMapper.Builder.class, boolean.class),
                 builder, Const.of(options.generatedMappingsEnabled())));
+        bc.set(builder, bc.invokeVirtual(
+                MethodDesc.of(JqMapper.Builder.class, "defaultViewInclusion",
+                        JqMapper.Builder.class, boolean.class),
+                builder, Const.of(options.defaultViewInclusion())));
         Expr defaults = bc.invokeStatic(MethodDesc.of(ParseOptions.class, "defaults",
                 ParseOptions.class));
         Expr parseOptions;

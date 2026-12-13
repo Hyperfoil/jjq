@@ -97,14 +97,15 @@ public class JjqClientMessageBodyWriter implements MessageBodyWriter<Object> {
         if (value == null) {
             return;
         }
+        JqMapper effective = mapper.withView(JjqViewSupport.viewFrom(annotations));
         java.nio.charset.Charset charset = CharsetSupport.charset(mediaType);
         if (!CharsetSupport.isUtf8(charset)) {
-            entityStream.write(mapper.toJson(value).getBytes(charset));
+            entityStream.write(effective.toJson(value).getBytes(charset));
             return;
         }
         BytOutput out = JqValues.acquireByteBuffer();
         try {
-            JjqRestReplacement.serializeBody(mapper, value, type, out, restReplacement);
+            JjqRestReplacement.serializeBody(effective, value, type, out, restReplacement);
         } catch (Throwable t) {
             JqValues.discardByteBuffer(out);
             throw t;

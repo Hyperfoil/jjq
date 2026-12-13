@@ -2,6 +2,18 @@
 
 ## [Unreleased] - 0.2.4
 
+- `jjq-mapper` / `jjq-mapper-jackson` / `jjq-quarkus`: `@JsonView` and
+  native `@JqView` support (issue #297). Properties participate when the
+  active view is the same class or a subtype of a declared view;
+  unannotated properties follow `defaultViewInclusion` (Jackson
+  `DEFAULT_VIEW_INCLUSION`, default true). `JqMapper` gained
+  `withView(Class)`, `toJsonWithView`, `toJsonBytesWithView`,
+  `toJqValueWithView`, `fromJsonWithView`, and
+  `Builder.defaultViewInclusion(boolean)`. Quarkus REST resolves endpoint
+  and body-parameter view annotations once per method (cached), and
+  `quarkus.jjq.default-view-inclusion` exposes the config knob. View-bound
+  mapping uses reflection because generated mappings, compiled enum
+  bindings and direct readers cannot express view filtering.
 - `jjq-quarkus` / `jjq-jakarta`: HTTP parity with `quarkus-rest-jackson`
   (issue #296). Endpoints without `@Produces` default to
   `application/json`; providers also claim `text/json` (Quarkus REST

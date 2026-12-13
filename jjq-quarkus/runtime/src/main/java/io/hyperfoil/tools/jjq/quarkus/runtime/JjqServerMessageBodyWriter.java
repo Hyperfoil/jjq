@@ -129,14 +129,16 @@ public class JjqServerMessageBodyWriter implements ServerMessageBodyWriter<Objec
             context.serverResponse().end();
             return;
         }
+        JqMapper effective = mapper.withView(
+                JjqViewSupport.viewFor(context.getResteasyReactiveResourceInfo()));
         BytOutput out = JqValues.acquireByteBuffer();
         try {
             java.nio.charset.Charset charset = CharsetSupport.charset(
                     context.getResponseMediaType());
             if (!CharsetSupport.isUtf8(charset)) {
-                out.writeBytes(mapper.toJson(value).getBytes(charset));
+                out.writeBytes(effective.toJson(value).getBytes(charset));
             } else {
-                JjqRestReplacement.serializeBody(mapper, value, value.getClass(), out, restReplacement);
+                JjqRestReplacement.serializeBody(effective, value, value.getClass(), out, restReplacement);
             }
         } catch (Throwable t) {
             JqValues.discardByteBuffer(out);
@@ -155,14 +157,15 @@ public class JjqServerMessageBodyWriter implements ServerMessageBodyWriter<Objec
         if (value == null) {
             return;
         }
+        JqMapper effective = mapper.withView(JjqViewSupport.viewFrom(annotations));
         java.nio.charset.Charset charset = CharsetSupport.charset(mediaType);
         if (!CharsetSupport.isUtf8(charset)) {
-            entityStream.write(mapper.toJson(value).getBytes(charset));
+            entityStream.write(effective.toJson(value).getBytes(charset));
             return;
         }
         BytOutput out = JqValues.acquireByteBuffer();
         try {
-            JjqRestReplacement.serializeBody(mapper, value, type, out, restReplacement);
+            JjqRestReplacement.serializeBody(effective, value, type, out, restReplacement);
         } catch (Throwable t) {
             JqValues.discardByteBuffer(out);
             throw t;

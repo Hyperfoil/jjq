@@ -51,6 +51,7 @@ dependency order.
 | `quarkus.jjq.accept-case-insensitive-enums` | `false` | Accept enum wire values and constant names in any case (Jackson `ACCEPT_CASE_INSENSITIVE_ENUMS`). |
 | `quarkus.jjq.fail-on-null-for-primitives` | `false` | Fail binding when JSON `null` targets a primitive property (Jackson `FAIL_ON_NULL_FOR_PRIMITIVES`). |
 | `quarkus.jjq.fail-on-empty-beans` | `false` | Fail serialization for property-less beans (Jackson `FAIL_ON_EMPTY_BEANS`). |
+| `quarkus.jjq.default-view-inclusion` | `true` | Include properties without `@JqView`/`@JsonView` when an endpoint activates a view (Jackson `DEFAULT_VIEW_INCLUSION`). |
 | `quarkus.jjq.duplicate-key-policy` | `reject` | Strict REST duplicate-key handling: `reject` (default, keeps direct readers), `keep-last` (Jackson parity; disables the fast paths), or `trust-unique`. |
 
 ## Customizing the mapper
@@ -119,6 +120,39 @@ those types. The wire format is unchanged, only the route.
 - With `rest-replacement=false`, `@RegisterRestClient` response types
   (including `List<T>` and `Uni<T>`/`CompletionStage<T>` payloads) are
   scanned for build-time direct-reader generation.
+
+## Views (`@JsonView` / `@JqView`)
+
+Jackson `@JsonView` on record components, fields, accessors, creator
+parameters and REST endpoint/body-parameter annotations is honored, as is
+the native `@JqView`. A property participates when the active view is the
+same class as, or a subtype of, one of its declared views; unannotated
+properties follow `quarkus.jjq.default-view-inclusion` (default `true`).
+
+```java
+public interface Views {
+    interface Public {}
+    interface Internal extends Public {}
+}
+
+@JqMapped
+record User(@JsonView(Views.Public.class) String name,
+            @JsonView(Views.Internal.class) String email) {}
+
+@GET
+@Path("/users/{id}")
+@JsonView(Views.Public.class)
+User get() { ... }
+```
+
+Endpoint and body-parameter annotations are resolved once per Java method
+and cached, so endpoints without views pay one map lookup and never enter
+the view-filtered path. View-bound mapping intentionally uses reflection:
+generated mappings, compiled enum bindings and direct readers bake a fixed
+property set and cannot express view filtering. The mapper API exposes
+`withView(Class)`, `toJsonWithView`, `toJsonBytesWithView`,
+`toJqValueWithView`, `fromJsonWithView`, and
+`Builder.defaultViewInclusion(boolean)` for non-REST callers.
 
 ## REST replacement mode (default, auto-safe)
 

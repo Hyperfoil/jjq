@@ -23,6 +23,7 @@ import io.hyperfoil.tools.jjq.value.ParseOptions;
  * @param failOnNullForPrimitives    fail when JSON null targets a primitive
  * @param failOnEmptyBeans           fail serializing property-less beans
  * @param generatedMappingsEnabled   use compile-time mappings/direct readers
+ * @param defaultViewInclusion       include unannotated properties under a view
  * @param parseOptions               strict parse options (duplicate-key policy)
  */
 record ProducerOptions(
@@ -36,6 +37,7 @@ record ProducerOptions(
         boolean failOnNullForPrimitives,
         boolean failOnEmptyBeans,
         boolean generatedMappingsEnabled,
+        boolean defaultViewInclusion,
         ParseOptions parseOptions) {
 
     /**
@@ -48,7 +50,7 @@ record ProducerOptions(
     static ProducerOptions defaults(boolean failOnUnknownProperties) {
         return new ProducerOptions(failOnUnknownProperties,
                 JqInclude.Include.ALWAYS, JqNaming.Strategy.IDENTITY, null,
-                false, false, false, false, false, true, ParseOptions.defaults());
+                false, false, false, false, false, true, true, ParseOptions.defaults());
     }
 
     /**
@@ -61,7 +63,7 @@ record ProducerOptions(
         return new ProducerOptions(failOnUnknownProperties, serializationInclusion,
                 propertyNamingStrategy, defaultTimeZone, writeDatesAsTimestamps,
                 prettyPrint, acceptCaseInsensitiveEnums, failOnNullForPrimitives,
-                failOnEmptyBeans, enabled, parseOptions);
+                failOnEmptyBeans, enabled, defaultViewInclusion, parseOptions);
     }
 
     /**

@@ -87,6 +87,9 @@ class JjqServerBufferOwnershipTest {
                     if (method.getName().equals("getResponseMediaType")) {
                         return MediaType.APPLICATION_JSON_TYPE;
                     }
+                    if (method.getName().equals("getResteasyReactiveResourceInfo")) {
+                        return null;
+                    }
                     return response;
                 });
     }

@@ -114,14 +114,15 @@ public class JjqClientMessageBodyReader implements MessageBodyReader<Object> {
         }
         int mode = cachedMode(type, genericType);
         Type effectiveType = genericType != null ? genericType : type;
+        JqMapper effectiveMapper = mapper.withView(JjqViewSupport.viewFrom(annotations));
         try {
             Object result;
             if (bytes.length == 0) {
                 result = JqMappedMessageBodyReader.emptyBody(type);
             } else if (mode == JqMappedMessageBodyReader.MODE_DIRECT) {
-                result = mapper.fromJsonStrict(bytes, type);
+                result = effectiveMapper.fromJsonStrict(bytes, type);
             } else if (mode == JqMappedMessageBodyReader.MODE_COLLECTION) {
-                result = mapper.fromJsonStrict(bytes, effectiveType);
+                result = effectiveMapper.fromJsonStrict(bytes, effectiveType);
             } else {
                 JqValue value = JqValues.parseStrict(bytes, mapper.strictParseOptions());
                 if (value instanceof JqNull) {
@@ -129,7 +130,7 @@ public class JjqClientMessageBodyReader implements MessageBodyReader<Object> {
                 } else {
                     // Document-level bind honors UNWRAP_ROOT_VALUE (review
                     // finding 3), matching the server/portable readers.
-                    result = mapper.fromJqValueDocument(value, effectiveType);
+                    result = effectiveMapper.fromJqValueDocument(value, effectiveType);
                 }
             }
             if (result == null && type.isPrimitive()) {

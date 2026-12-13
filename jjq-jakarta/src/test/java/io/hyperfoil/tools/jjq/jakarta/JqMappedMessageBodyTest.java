@@ -13,6 +13,7 @@ import org.junit.jupiter.api.Test;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.lang.annotation.Annotation;
 import java.nio.charset.StandardCharsets;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -21,6 +22,10 @@ class JqMappedMessageBodyTest {
 
     private final JqMappedMessageBodyReader reader = new JqMappedMessageBodyReader();
     private final JqMappedMessageBodyWriter writer = new JqMappedMessageBodyWriter();
+
+    private static JqMapper writerMapper() {
+        return JqMapper.create();
+    }
 
     // ---- Test records ----
 
@@ -42,6 +47,22 @@ class JqMappedMessageBodyTest {
             String name,
             @JqIgnore String secret
     ) {}
+
+    interface PublicView {}
+
+    interface InternalView extends PublicView {}
+
+    @JqMapped
+    record Viewed(@io.hyperfoil.tools.jjq.mapper.JqView(PublicView.class) String name,
+                  @io.hyperfoil.tools.jjq.mapper.JqView(InternalView.class) String secret) {}
+
+    @io.hyperfoil.tools.jjq.mapper.JqView(PublicView.class)
+    static void publicEndpoint() {}
+
+    private static Annotation[] publicViewAnnotations() throws Exception {
+        return JqMappedMessageBodyTest.class.getDeclaredMethod("publicEndpoint")
+                .getAnnotations();
+    }
 
     // Non-annotated record — should NOT be handled
     record PlainRecord(String name) {}
@@ -823,6 +844,31 @@ class JqMappedMessageBodyTest {
                 null, out);
         String json = out.toString(StandardCharsets.ISO_8859_1);
         assertTrue(json.contains("\"café\""), json);
+    }
+
+    @Test
+    void writeTo_methodViewFiltersProperties() throws Exception {
+        assertEquals(PublicView.class, ViewSupport.viewFrom(publicViewAnnotations()));
+        assertEquals("{\"name\":\"ann\"}",
+                writerMapper().withView(PublicView.class).toJson(new Viewed("ann", "s")));
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        writer.writeTo(new Viewed("ann", "s"), Viewed.class, Viewed.class,
+                publicViewAnnotations(), null, null, out);
+        String json = out.toString(StandardCharsets.UTF_8);
+        assertTrue(json.contains("\"name\":\"ann\""), json);
+        assertFalse(json.contains("secret"), json);
+    }
+
+    @Test
+    void readFrom_methodViewFiltersProperties() throws Exception {
+        @SuppressWarnings("unchecked")
+        Class<Object> target = (Class<Object>) (Class<?>) Viewed.class;
+        Viewed viewed = (Viewed) reader.readFrom(target, Viewed.class,
+                publicViewAnnotations(), null, null, new ByteArrayInputStream(
+                        "{\"name\":\"ann\",\"secret\":\"s\"}"
+                                .getBytes(StandardCharsets.UTF_8)));
+        assertEquals("ann", viewed.name());
+        assertNull(viewed.secret());
     }
 
     @Test

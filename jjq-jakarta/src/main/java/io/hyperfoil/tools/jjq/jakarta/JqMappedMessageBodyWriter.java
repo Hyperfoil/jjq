@@ -105,16 +105,17 @@ public class JqMappedMessageBodyWriter implements MessageBodyWriter<Object> {
         if (value == null) {
             return;
         }
+        JqMapper effective = mapper.withView(ViewSupport.viewFrom(annotations));
         java.nio.charset.Charset charset = CharsetSupport.charset(mediaType);
         if (!CharsetSupport.isUtf8(charset)) {
             // Non-UTF-8 response charset: encode the document directly
             // instead of streaming UTF-8 bytes (issue #296).
-            CharsetSupport.write(entityStream, mapper.toJson(value), charset);
+            CharsetSupport.write(entityStream, effective.toJson(value), charset);
             return;
         }
         BytOutput out = JqValues.acquireByteBuffer();
         try {
-            serializeBody(value, type, out);
+            serializeBody(effective, value, type, out);
         } catch (Throwable t) {
             JqValues.discardByteBuffer(out);
             throw t;

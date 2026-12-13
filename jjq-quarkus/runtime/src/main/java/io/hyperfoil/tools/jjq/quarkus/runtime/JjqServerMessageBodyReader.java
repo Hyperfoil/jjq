@@ -120,6 +120,8 @@ public class JjqServerMessageBodyReader implements ServerMessageBodyReader<Objec
         // slice overloads copy internally on every retaining route.
         JjqVertxBuffers.BodySlice slice = JjqVertxBuffers.readBodySlice(context);
         Type effectiveType = genericType != null ? genericType : type;
+        JqMapper effectiveMapper = mapper.withView(
+                JjqViewSupport.viewFor(context.getResteasyReactiveResourceInfo(), type));
         MediaType requestMediaType = context.getRequestHeaders().getMediaType();
         java.nio.charset.Charset charset;
         try {
@@ -140,17 +142,17 @@ public class JjqServerMessageBodyReader implements ServerMessageBodyReader<Objec
                         .of("Invalid JSON request body", e);
             }
             return JqMappedMessageBodyReader.decodeBytes(
-                    mapper, type, effectiveType, cachedMode(type, genericType), utf8);
+                    effectiveMapper, type, effectiveType, cachedMode(type, genericType), utf8);
         }
         if (slice.borrowed()) {
             return JqMappedMessageBodyReader.decodeBytes(
-                    mapper, type, effectiveType, cachedMode(type, genericType),
+                    effectiveMapper, type, effectiveType, cachedMode(type, genericType),
                     slice.data(), slice.offset(), slice.length());
         }
         // Already an owned copy (direct/composite buffer or InputStream):
         // the whole-array decode avoids a second copy on retaining routes.
         return JqMappedMessageBodyReader.decodeBytes(
-                mapper, type, effectiveType, cachedMode(type, genericType), slice.data());
+                effectiveMapper, type, effectiveType, cachedMode(type, genericType), slice.data());
     }
 
     @Override
@@ -169,7 +171,8 @@ public class JjqServerMessageBodyReader implements ServerMessageBodyReader<Objec
                     .of("Invalid JSON request body", e);
         }
         Type effectiveType = genericType != null ? genericType : type;
+        JqMapper effectiveMapper = mapper.withView(JjqViewSupport.viewFrom(annotations));
         return JqMappedMessageBodyReader.decodeBytes(
-                mapper, type, effectiveType, cachedMode(type, genericType), bytes);
+                effectiveMapper, type, effectiveType, cachedMode(type, genericType), bytes);
     }
 }
