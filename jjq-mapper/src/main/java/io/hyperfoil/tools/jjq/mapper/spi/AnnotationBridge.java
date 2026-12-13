@@ -114,6 +114,22 @@ public interface AnnotationBridge {
     }
 
     /**
+     * Resolve the view classes declared on a property (Jackson
+     * {@code @JsonView} equivalent, issue #297).
+     *
+     * <p>The default implementation returns {@code null} (no view
+     * metadata). Bridges return an empty array only when the annotation is
+     * present but declares no views (rare), which still counts as an
+     * explicit declaration for the default-view-inclusion policy.</p>
+     *
+     * @param element the field, record component, accessor or parameter
+     * @return the declared view classes, or {@code null} when absent
+     */
+    default Class<?>[] resolveViews(AnnotatedElement element) {
+        return null;
+    }
+
+    /**
      * Resolve a field name override from this bridge's annotations.
      *
      * @param element the field or record component to inspect

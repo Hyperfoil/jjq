@@ -201,7 +201,20 @@ record CreatorSpec(MethodHandle spreader, FieldMapping[] params, boolean delegat
             }
         }
         return new FieldMapping(name, jsonName, jsonName, null, paramType, genericType,
-                null, null, index, false, JqInclude.Include.ALWAYS, converter, false, false, null, null, false, false, unwrapped);
+                null, null, index, false, JqInclude.Include.ALWAYS, converter, false, false,
+                null, null, false, false, unwrapped, resolveViews(parameter, bridges));
+    }
+
+    /** View restriction on a creator parameter: native {@code @JqView}, then bridges. */
+    private static Class<?>[] resolveViews(Parameter parameter,
+            List<AnnotationBridge> bridges) {
+        JqView nativeView = parameter.getAnnotation(JqView.class);
+        if (nativeView != null) return nativeView.value();
+        for (AnnotationBridge bridge : bridges) {
+            Class<?>[] views = bridge.resolveViews(parameter);
+            if (views != null) return views;
+        }
+        return null;
     }
 
     /**

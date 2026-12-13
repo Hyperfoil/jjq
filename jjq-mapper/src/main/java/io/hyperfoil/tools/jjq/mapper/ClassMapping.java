@@ -583,6 +583,8 @@ final class ClassMapping<T> implements Mapping<T> {
             // Raw-value serialization (issue #291): String/CharSequence
             // content is already JSON and emits verbatim.
             boolean rawValue = !ignored && resolveRawValue(meta, bridges);
+            // View restriction (issue #297): native @JqView, then bridges.
+            Class<?>[] views = !ignored ? resolveViews(meta, bridges) : null;
             // Unwrapped flattening (issue #291): the property's members join
             // the enclosing object with the configured affixes.
             io.hyperfoil.tools.jjq.mapper.spi.UnwrappedSpec unwrapped =
@@ -607,7 +609,7 @@ final class ClassMapping<T> implements Mapping<T> {
                             effectiveDefaults.defaultTimeZone()),
                     ignored ? false : resolveShape(fieldType, meta,
                             "'" + name + "' of " + type.getName(), bridges),
-                    rawValue, unwrapped);
+                    rawValue, unwrapped, views);
         }
 
         // Find and cache the canonical constructor + pre-cached spreader
@@ -1043,6 +1045,9 @@ final class ClassMapping<T> implements Mapping<T> {
                 }
             }
 
+            // View restriction (issue #297): native @JqView, then bridges.
+            Class<?>[] views = !ignored ? resolveViews(meta, bridges) : null;
+
             // Resolve @JqAdapter (backs the same custom-converter slot) or @JqConverter
             ValueConverter<?> converter = resolveAdapter(meta, fieldType, type, name);
             if (converter == null) converter = resolveConverter(meta.getAnnotation(JqConverter.class));
@@ -1066,7 +1071,7 @@ final class ClassMapping<T> implements Mapping<T> {
                             effectiveDefaults.defaultTimeZone()),
                     ignored ? false : resolveShape(fieldType, meta,
                             "'" + name + "' of " + type.getName(), bridges),
-                    rawValue, unwrapped);
+                    rawValue, unwrapped, views);
             fieldMappings.add(fm);
             // Back-refs link after construction; a final (setterless) field
             // cannot receive the parent, so it stays an ordinary skipped field.
@@ -1248,6 +1253,18 @@ final class ClassMapping<T> implements Mapping<T> {
         return null;
     }
 
+    /** View restriction: native {@code @JqView} first, then bridges. */
+    private static Class<?>[] resolveViews(AnnotatedElement meta,
+            List<AnnotationBridge> bridges) {
+        JqView nativeView = meta.getAnnotation(JqView.class);
+        if (nativeView != null) return nativeView.value();
+        for (AnnotationBridge bridge : bridges) {
+            Class<?>[] views = bridge.resolveViews(meta);
+            if (views != null) return views;
+        }
+        return null;
+    }
+
     /** Raw-value marker: native {@code @JqRawValue} first, then bridges. */
     private static boolean resolveRawValue(AnnotatedElement meta, List<AnnotationBridge> bridges) {
         if (meta.isAnnotationPresent(JqRawValue.class)) return true;
@@ -1405,11 +1422,12 @@ final class ClassMapping<T> implements Mapping<T> {
 
         // Record path: positional constructor (or property creator).
         // Fast path: single-pass iteration over the object's entries.
-        if (useForEachFastPath && !mapper.isFailOnNullForPrimitives()
+        if (useForEachFastPath && mapper.activeView() == null
+                && !mapper.isFailOnNullForPrimitives()
                 && value instanceof JqObject obj && obj.size() == deserFields.length) {
             Object[] args = forEachExtract(obj, mapper, deserFields);
             if (args != null) {
-                TypeConverter.checkRequired(obj, required, type.getSimpleName());
+                TypeConverter.checkRequired(obj, requiredFor(mapper), type.getSimpleName());
                 T created = invokeCreatorOrConstruct(args);
                 applyAnySetter(created, obj, mapper, null);
                 return created;
@@ -1426,12 +1444,18 @@ final class ClassMapping<T> implements Mapping<T> {
             failOnUnknown(strictObj, claimedKeys);
         }
         // Required properties fail before extraction (no partial work).
-        TypeConverter.checkRequired(value, required, type.getSimpleName());
+        TypeConverter.checkRequired(value, requiredFor(mapper), type.getSimpleName());
 
         // Standard record path: per-field extraction via get() or JqProgram
+        Class<?> view = mapper.activeView();
+        boolean defaultViewInclusion = mapper.isDefaultViewInclusion();
         Object[] args = new Object[deserFields.length];
         for (int i = 0; i < deserFields.length; i++) {
             FieldMapping field = deserFields[i];
+            if (view != null && !field.visibleFor(view, defaultViewInclusion)) {
+                args[field.constructorIndex()] = defaultValue(field.type());
+                continue;
+            }
             try {
                 JqValue extracted = extractField(field, value, unwrappedValues, mapper);
                 args[field.constructorIndex()] = field.convert(extracted, mapper);
@@ -1499,6 +1523,37 @@ final class ClassMapping<T> implements Mapping<T> {
             if (field.jsonName().equals(idInfo.property())) return field;
         }
         return null;
+    }
+
+    /**
+     * Required wire names visible under the active view (issue #297): an
+     * excluded required property must not fail binding.
+     */
+    private Set<String> requiredFor(JqMapper mapper) {
+        Class<?> view = mapper.activeView();
+        if (view == null) return required;
+        boolean defaultViewInclusion = mapper.isDefaultViewInclusion();
+        Set<String> filtered = new HashSet<>();
+        for (FieldMapping field : deserFields) {
+            if (field.visibleFor(view, defaultViewInclusion)
+                    && required.contains(field.jsonName())) {
+                filtered.add(field.jsonName());
+            }
+        }
+        return filtered;
+    }
+
+    /** Java default for a constructor/creator slot excluded by a view. */
+    private static Object defaultValue(Class<?> type) {
+        if (!type.isPrimitive()) return null;
+        if (type == boolean.class) return false;
+        if (type == char.class) return '\0';
+        if (type == byte.class) return (byte) 0;
+        if (type == short.class) return (short) 0;
+        if (type == int.class) return 0;
+        if (type == long.class) return 0L;
+        if (type == float.class) return 0f;
+        return 0d;
     }
 
     /** True when every mapped field uses a direct name lookup (no @JqField programs). */
@@ -1975,6 +2030,14 @@ final class ClassMapping<T> implements Mapping<T> {
 
     /** Lazily resolve the key-claim structure (nested mappings are per-mapper). */
     private UnwrappedTarget[] unwrappedTargets(JqMapper mapper) {
+        if (mapper.activeView() != null) {
+            FieldMapping[] visible = visibleUnwrappedFields(mapper);
+            UnwrappedTarget[] targets = new UnwrappedTarget[visible.length];
+            for (int i = 0; i < visible.length; i++) {
+                targets[i] = unwrappedTargetFor(visible[i], mapper, new HashSet<>());
+            }
+            return targets;
+        }
         UnwrappedTarget[] targets = unwrappedTargets;
         if (targets != null) return targets;
         synchronized (this) {
@@ -1988,6 +2051,17 @@ final class ClassMapping<T> implements Mapping<T> {
             }
             return targets;
         }
+    }
+
+    /** Unwrapped fields visible under the mapper's active view. */
+    private FieldMapping[] visibleUnwrappedFields(JqMapper mapper) {
+        Class<?> view = mapper.activeView();
+        boolean defaultViewInclusion = mapper.isDefaultViewInclusion();
+        java.util.List<FieldMapping> visible = new java.util.ArrayList<>(unwrappedFields.length);
+        for (FieldMapping field : unwrappedFields) {
+            if (field.visibleFor(view, defaultViewInclusion)) visible.add(field);
+        }
+        return visible.toArray(new FieldMapping[0]);
     }
 
     /** Resolve one unwrapped property's claim structure, recursing through its own unwrapped fields. */
@@ -2068,8 +2142,10 @@ final class ClassMapping<T> implements Mapping<T> {
     private java.util.Map<FieldMapping, JqObject> extractUnwrapped(JqObject source,
             Set<String> claimed, JqMapper mapper) {
         UnwrappedTarget[] targets = unwrappedTargets(mapper);
+        FieldMapping[] eligible = mapper.activeView() != null
+                ? visibleUnwrappedFields(mapper) : unwrappedFields;
         var builders = new java.util.LinkedHashMap<FieldMapping, JqObject.Builder>();
-        for (FieldMapping field : unwrappedFields) {
+        for (FieldMapping field : eligible) {
             builders.put(field, JqObject.builder());
         }
         for (int i = 0; i < source.size(); i++) {
@@ -2178,9 +2254,12 @@ final class ClassMapping<T> implements Mapping<T> {
         } catch (Throwable e) {
             throw new JqMapperException("Failed to create builder for " + type.getName(), e);
         }
+        Class<?> view = mapper.activeView();
+        boolean defaultViewInclusion = mapper.isDefaultViewInclusion();
         for (int i = 0; i < fields.length; i++) {
             FieldMapping field = fields[i];
             if (field.isIgnored() || field.skipDeserialize()) continue;
+            if (view != null && !field.visibleFor(view, defaultViewInclusion)) continue;
             if (builder.binders()[i] == null) continue;
             // Absent keys leave builder defaults in place (same leniency as
             // the setter path); @JqField programs keep write-always semantics.
@@ -2257,7 +2336,7 @@ final class ClassMapping<T> implements Mapping<T> {
             failOnUnknown(strictObj, claimedKeys);
         }
         // Required properties fail before construction (no partial work).
-        TypeConverter.checkRequired(value, required, type.getSimpleName());
+        TypeConverter.checkRequired(value, requiredFor(mapper), type.getSimpleName());
         if (builder != null) {
             return fromJqValueBuilder(value, mapper, unwrappedValues, claimedKeys);
         }
@@ -2265,9 +2344,15 @@ final class ClassMapping<T> implements Mapping<T> {
         Set<String> creatorCovered = null;
         if (creator != null && !creator.delegating()) {
             // Property creator constructs; setters bind the rest.
+            Class<?> view = mapper.activeView();
+            boolean defaultViewInclusion = mapper.isDefaultViewInclusion();
             Object[] args = new Object[creator.params().length];
             for (int i = 0; i < creator.params().length; i++) {
                 FieldMapping param = creator.params()[i];
+                if (view != null && !param.visibleFor(view, defaultViewInclusion)) {
+                    args[param.constructorIndex()] = defaultValue(param.type());
+                    continue;
+                }
                 try {
                     JqValue extracted = extractField(param, value, unwrappedValues, mapper);
                     args[param.constructorIndex()] = param.convert(extracted, mapper);
@@ -2308,8 +2393,11 @@ final class ClassMapping<T> implements Mapping<T> {
         // pay the ThreadLocal cost (review finding 5).
         if (hasManagedRefs) BackReferenceContext.push(instance);
         try {
+            Class<?> view = mapper.activeView();
+            boolean defaultViewInclusion = mapper.isDefaultViewInclusion();
             for (FieldMapping field : fields) {
                 if (field.isIgnored() || field.skipDeserialize() || !field.hasSetter()) continue;
+                if (view != null && !field.visibleFor(view, defaultViewInclusion)) continue;
                 // Creator-bound properties are already set (JSON parity: the
                 // creator owns them, setters bind the rest).
                 if (creatorCovered != null && creatorCovered.contains(field.jsonName())) continue;
@@ -2441,7 +2529,9 @@ final class ClassMapping<T> implements Mapping<T> {
         if (idInfo == null) return toJqValueTree(instance, mapper);
         JqValue ref = IdBindings.lookupSer(instance, idInfo);
         if (ref != null) return ref;
-        if (idField != null) {
+        if (idField != null
+                && (mapper.activeView() == null || idField.visibleFor(
+                        mapper.activeView(), mapper.isDefaultViewInclusion()))) {
             // Pre-register before child binding so true cycles terminate:
             // nested repeats hit the registration above instead of rebuilding.
             Object javaId = idField.readValue(instance);
@@ -2458,8 +2548,11 @@ final class ClassMapping<T> implements Mapping<T> {
 
     private JqValue toJqValueTree(T instance, JqMapper mapper) {
         var builder = JqObject.builder(polySer != null ? fields.length + 1 : fields.length);
+        Class<?> view = mapper.activeView();
+        boolean defaultViewInclusion = mapper.isDefaultViewInclusion();
         for (FieldMapping field : fields) {
             if (field.isIgnored() || field.skipSerialize()) continue;
+            if (view != null && !field.visibleFor(view, defaultViewInclusion)) continue;
             Object value = field.readValue(instance);
             if (!field.shouldInclude(value)) continue;
             if (field.unwrapped() != null) {
@@ -2647,7 +2740,9 @@ final class ClassMapping<T> implements Mapping<T> {
             toJqValue(instance, mapper).appendToBytes(out);
             return;
         }
-        if (keyBytesFused != null) {
+        Class<?> view = mapper.activeView();
+        boolean defaultViewInclusion = mapper.isDefaultViewInclusion();
+        if (keyBytesFused != null && view == null) {
             // All fields ALWAYS-included: one fused constant per field.
             FieldMapping[] fs = serFields;
             int n = fs.length;
@@ -2662,6 +2757,7 @@ final class ClassMapping<T> implements Mapping<T> {
         boolean sep = false;
         for (int i = 0; i < serFields.length; i++) {
             FieldMapping field = serFields[i];
+            if (view != null && !field.visibleFor(view, defaultViewInclusion)) continue;
             Object value = field.readValue(instance);
             if (!field.shouldInclude(value)) continue;
             if (sep) out.writeByte(',');
@@ -2689,7 +2785,9 @@ final class ClassMapping<T> implements Mapping<T> {
             toJqValue(instance, mapper).appendTo(sb);
             return;
         }
-        if (keyCharsFused != null) {
+        Class<?> view = mapper.activeView();
+        boolean defaultViewInclusion = mapper.isDefaultViewInclusion();
+        if (keyCharsFused != null && view == null) {
             FieldMapping[] fs = serFields;
             int n = fs.length;
             for (int i = 0; i < n; i++) {
@@ -2703,6 +2801,7 @@ final class ClassMapping<T> implements Mapping<T> {
         boolean sep = false;
         for (int i = 0; i < serFields.length; i++) {
             FieldMapping field = serFields[i];
+            if (view != null && !field.visibleFor(view, defaultViewInclusion)) continue;
             Object value = field.readValue(instance);
             if (!field.shouldInclude(value)) continue;
             if (sep) sb.append(',');

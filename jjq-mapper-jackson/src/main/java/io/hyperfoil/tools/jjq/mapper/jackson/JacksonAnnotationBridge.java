@@ -14,6 +14,7 @@ import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import com.fasterxml.jackson.annotation.ObjectIdGenerators;
 import com.fasterxml.jackson.annotation.JsonValue;
+import com.fasterxml.jackson.annotation.JsonView;
 import io.hyperfoil.tools.jjq.mapper.JqFormat;
 import io.hyperfoil.tools.jjq.mapper.JqInclude;
 import io.hyperfoil.tools.jjq.mapper.JqNaming;
@@ -87,6 +88,15 @@ public class JacksonAnnotationBridge implements AnnotationBridge {
             if (candidate.getAnnotation(JsonProperty.class) != null) return true;
         }
         return false;
+    }
+
+    @Override
+    public Class<?>[] resolveViews(AnnotatedElement element) {
+        for (AnnotatedElement candidate : selfThenAccessors(element)) {
+            JsonView view = candidate.getAnnotation(JsonView.class);
+            if (view != null) return view.value();
+        }
+        return null;
     }
 
     @Override

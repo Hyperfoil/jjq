@@ -49,12 +49,13 @@ final class FieldMapping {
     private final String[] aliases; // alternative accepted keys on deser (null when none)
     private final boolean rawValue; // emit CharSequence content verbatim as JSON (ser only)
     private final io.hyperfoil.tools.jjq.mapper.spi.UnwrappedSpec unwrapped; // flatten config (#291)
+    private final Class<?>[] views; // @JqView / @JsonView markers, null when undeclared (#297)
 
     /** Constructor for record components (positional constructor, no setter). */
     FieldMapping(String name, String directFieldName, JqProgram program,
                  Class<?> type, Type genericType,
                  MethodHandle getter, int constructorIndex, boolean ignored) {
-        this(name, name, directFieldName, program, type, genericType, getter, null, constructorIndex, ignored, JqInclude.Include.ALWAYS, null, false, false, null, null, false, false, null);
+        this(name, name, directFieldName, program, type, genericType, getter, null, constructorIndex, ignored, JqInclude.Include.ALWAYS, null, false, false, null, null, false, false, null, null);
     }
 
     /** Full constructor with all options. */
@@ -65,7 +66,8 @@ final class FieldMapping {
                  boolean skipSerialize, boolean skipDeserialize, String[] aliases,
                  java.time.format.DateTimeFormatter formatter, boolean stringShaped,
                  boolean rawValue,
-                 io.hyperfoil.tools.jjq.mapper.spi.UnwrappedSpec unwrapped) {
+                 io.hyperfoil.tools.jjq.mapper.spi.UnwrappedSpec unwrapped,
+                 Class<?>[] views) {
         this.name = name;
         this.jsonName = jsonName.intern();
         this.directFieldName = directFieldName != null ? directFieldName.intern() : null;
@@ -89,6 +91,7 @@ final class FieldMapping {
         this.aliases = aliases;
         this.rawValue = rawValue;
         this.unwrapped = unwrapped;
+        this.views = views != null && views.length > 0 ? views.clone() : null;
         this.conversionKind = ignored ? TypeConverter.Kind.DEFAULT
                                      : TypeConverter.resolveKind(type, genericType);
         this.generic = !ignored && carriesTypeVariable(genericType);
@@ -259,11 +262,29 @@ final class FieldMapping {
     /** Flattening configuration ({@code @JqUnwrapped}), or null. */
     io.hyperfoil.tools.jjq.mapper.spi.UnwrappedSpec unwrapped() { return unwrapped; }
 
+    /**
+     * Whether this property is bound under the given view.
+     *
+     * @param activeView the active view class, or null for no view filtering
+     * @param defaultViewInclusion whether properties without {@code @JqView}
+     *                             are included when a view is active
+     * @return true when the property participates
+     */
+    boolean visibleFor(Class<?> activeView, boolean defaultViewInclusion) {
+        if (activeView == null) return true;
+        if (views == null) return defaultViewInclusion;
+        for (Class<?> view : views) {
+            if (view.isAssignableFrom(activeView)) return true;
+        }
+        return false;
+    }
+
     /** Copy carrying the given flattening configuration (creator metadata merge). */
     FieldMapping withUnwrapped(io.hyperfoil.tools.jjq.mapper.spi.UnwrappedSpec spec) {
         return new FieldMapping(name, jsonName, directFieldName, program, type, genericType,
                 getter, setter, constructorIndex, ignored, inclusion, customConverter,
-                skipSerialize, skipDeserialize, aliases, formatter, stringShaped, rawValue, spec);
+                skipSerialize, skipDeserialize, aliases, formatter, stringShaped, rawValue,
+                spec, views);
     }
     boolean skipSerialize() { return skipSerialize; }
     boolean skipDeserialize() { return skipDeserialize; }
