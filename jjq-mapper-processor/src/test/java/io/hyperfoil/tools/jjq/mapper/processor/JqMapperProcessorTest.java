@@ -4974,6 +4974,116 @@ class JqMapperProcessorTest {
     }
 
     @Test
+    void creatorParameterViewsDoNotCollideWithPropertyViews() throws Exception {
+        String source = """
+                package test;
+                import io.hyperfoil.tools.jjq.mapper.JqCreator;
+                import io.hyperfoil.tools.jjq.mapper.JqMapped;
+                import io.hyperfoil.tools.jjq.mapper.JqName;
+                import io.hyperfoil.tools.jjq.mapper.JqRequired;
+                import io.hyperfoil.tools.jjq.mapper.JqView;
+                @JqMapped
+                public class CreatorCollision {
+                    @JqView(Public.class) public String name;
+                    @JqView(Internal.class) public String secret;
+                    @JqCreator
+                    public CreatorCollision(
+                            @JqName("name") @JqRequired @JqView(Internal.class) String name,
+                            @JqName("secret") @JqView(Public.class) String secret) {
+                        this.name = name;
+                        this.secret = secret;
+                    }
+                    public interface Public {}
+                    public interface Internal {}
+                }
+                """;
+        Class<?> type = compileAndLoad("test.CreatorCollision", source);
+        Class<?> mappingClass = Class.forName("test.CreatorCollision_JqMapping", true,
+                type.getClassLoader());
+        var mapping = (io.hyperfoil.tools.jjq.mapper.GeneratedMapping<?>) mappingClass
+                .getDeclaredConstructor().newInstance();
+        JqMapper mapper = JqMapper.builder().register(mapping).build();
+        Class<?> publicView = Class.forName("test.CreatorCollision$Public", true,
+                type.getClassLoader());
+        Object value = mapper.fromJsonWithView("{\"secret\":\"s\"}", type, publicView);
+        assertNull(type.getField("name").get(value), "creator parameter view must win");
+        assertEquals("s", type.getField("secret").get(value));
+    }
+
+    @Test
+    void generatedBuilderPojoWithViewCompiles() throws Exception {
+        String source = """
+                package test;
+                import io.hyperfoil.tools.jjq.mapper.JqBuilder;
+                import io.hyperfoil.tools.jjq.mapper.JqMapped;
+                import io.hyperfoil.tools.jjq.mapper.JqView;
+                @JqMapped
+                @JqBuilder(value = BView.B.class, factory = "builder", prefix = "")
+                public class BView {
+                    @JqView(Public.class) public String name;
+                    public interface Public {}
+                    public static B builder() { return new B(); }
+                    public static class B {
+                        String name;
+                        public B name(String name) { this.name = name; return this; }
+                        public BView build() { BView v = new BView(); v.name = name; return v; }
+                    }
+                }
+                """;
+        Class<?> type = compileAndLoad("test.BView", source);
+        Class<?> mappingClass = Class.forName("test.BView_JqMapping", true, type.getClassLoader());
+        Object mapping = mappingClass.getDeclaredConstructor().newInstance();
+        assertEquals(false, mappingClass.getMethod("supportsViews").invoke(mapping),
+                "builder mappings keep the reflective view fallback");
+    }
+
+    @Test
+    void inaccessibleViewFallsBackToReflection() throws Exception {
+        String source = """
+                package test;
+                import io.hyperfoil.tools.jjq.mapper.JqMapped;
+                import io.hyperfoil.tools.jjq.mapper.JqView;
+                @JqMapped
+                public record SecretView(@JqView(Secret.class) String value) {
+                    private interface Secret {}
+                }
+                """;
+        Class<?> type = compileAndLoad("test.SecretView", source);
+        assertThrows(ClassNotFoundException.class,
+                () -> Class.forName("test.SecretView_JqMapping", true, type.getClassLoader()));
+    }
+
+    @Test
+    void nativeViewWinsOverJsonViewInGeneratedCode() throws Exception {
+        String source = """
+                package test;
+                import io.hyperfoil.tools.jjq.mapper.JqMapped;
+                import io.hyperfoil.tools.jjq.mapper.JqView;
+                import com.fasterxml.jackson.annotation.JsonView;
+                @JqMapped
+                public record BothViews(
+                        @JqView(Public.class) @JsonView(Internal.class) String value) {
+                    public interface Public {}
+                    public interface Internal {}
+                }
+                """;
+        Class<?> type = compileAndLoad("test.BothViews", source);
+        Class<?> mappingClass = Class.forName("test.BothViews_JqMapping", true, type.getClassLoader());
+        var mapping = (io.hyperfoil.tools.jjq.mapper.GeneratedMapping<?>) mappingClass
+                .getDeclaredConstructor().newInstance();
+        JqMapper mapper = JqMapper.builder()
+                .bridge(new io.hyperfoil.tools.jjq.mapper.jackson.JacksonAnnotationBridge())
+                .register(mapping)
+                .build();
+        Class<?> publicView = Class.forName("test.BothViews$Public", true, type.getClassLoader());
+        Class<?> internalView = Class.forName("test.BothViews$Internal", true, type.getClassLoader());
+        Object value = mapper.fromJsonWithView("{\"value\":\"x\"}", type, publicView);
+        assertEquals("{\"value\":\"x\"}", mapper.toJsonWithView(value, publicView));
+        Object hidden = mapper.fromJsonWithView("{\"value\":\"x\"}", type, internalView);
+        assertEquals("{}", mapper.toJsonWithView(hidden, internalView));
+    }
+
+    @Test
     void generatedPojoSupportsViews() throws Exception {
         String source = """
                 package test;

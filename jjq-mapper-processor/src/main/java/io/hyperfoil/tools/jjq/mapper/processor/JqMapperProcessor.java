@@ -1380,6 +1380,17 @@ public class JqMapperProcessor extends AbstractProcessor {
                 if (views != null) return views;
             }
         }
+        // An explicit accessor override (record components propagate to the
+        // field, but generated code may annotate the accessor itself).
+        for (Element e : enclosing.getEnclosedElements()) {
+            if (e.getKind() == ElementKind.METHOD
+                    && e.getSimpleName().contentEquals(rc.getSimpleName())
+                    && e instanceof javax.lang.model.element.ExecutableElement method
+                    && method.getParameters().isEmpty()) {
+                views = viewsFromMirrors(e.getAnnotationMirrors());
+                if (views != null) return views;
+            }
+        }
         return null;
     }
 
@@ -1389,10 +1400,19 @@ public class JqMapperProcessor extends AbstractProcessor {
         for (String view : views) {
             TypeElement element = processingEnv.getElementUtils().getTypeElement(view);
             if (element == null) return false;
-            if (element.getModifiers().contains(Modifier.PUBLIC)) continue;
             String pkg = processingEnv.getElementUtils().getPackageOf(element)
                     .getQualifiedName().toString();
-            if (!pkg.equals(mappingPackage)) return false;
+            // Walk the enclosing type chain: private is never referenceable
+            // from a sibling generated class; a non-public type is only
+            // reachable when the generated class shares its package.
+            for (Element current = element; current instanceof TypeElement type;
+                    current = current.getEnclosingElement()) {
+                if (type.getModifiers().contains(Modifier.PRIVATE)) return false;
+                if (!type.getModifiers().contains(Modifier.PUBLIC)
+                        && !pkg.equals(mappingPackage)) {
+                    return false;
+                }
+            }
         }
         return true;
     }
@@ -1400,11 +1420,18 @@ public class JqMapperProcessor extends AbstractProcessor {
     /** Read @JqView/@JsonView value() from mirrors without loading either class. */
     private static java.util.List<String> viewsFromMirrors(
             java.util.List<? extends javax.lang.model.element.AnnotationMirror> mirrors) {
+        // Native annotations always win over bridge annotations, regardless
+        // of declaration order (runtime ClassMapping precedence).
+        java.util.List<String> nativeViews = viewsFromMirrorNamed(mirrors, JQ_VIEW_ANNOTATION);
+        if (nativeViews != null) return nativeViews;
+        return viewsFromMirrorNamed(mirrors, JSON_VIEW_ANNOTATION);
+    }
+
+    private static java.util.List<String> viewsFromMirrorNamed(
+            java.util.List<? extends javax.lang.model.element.AnnotationMirror> mirrors,
+            String annotationName) {
         for (var mirror : mirrors) {
-            String name = mirror.getAnnotationType().toString();
-            if (!JQ_VIEW_ANNOTATION.equals(name) && !JSON_VIEW_ANNOTATION.equals(name)) {
-                continue;
-            }
+            if (!mirror.getAnnotationType().toString().equals(annotationName)) continue;
             for (var entry : mirror.getElementValues().entrySet()) {
                 if (!entry.getKey().getSimpleName().contentEquals("value")) continue;
                 Object raw = entry.getValue().getValue();

@@ -264,14 +264,6 @@ final class FieldMapping {
     /** Flattening configuration ({@code @JqUnwrapped}), or null. */
     io.hyperfoil.tools.jjq.mapper.spi.UnwrappedSpec unwrapped() { return unwrapped; }
 
-    /**
-     * Whether this property is bound under the given view.
-     *
-     * @param activeView the active view class, or null for no view filtering
-     * @param defaultViewInclusion whether properties without {@code @JqView}
-     *                             are included when a view is active
-     * @return true when the property participates
-     */
     /** Declared view classes, or null when unannotated (defensive copy). */
     Class<?>[] views() {
         return views != null ? views.clone() : null;
@@ -285,6 +277,14 @@ final class FieldMapping {
                 unwrapped, newViews);
     }
 
+    /**
+     * Whether this property is bound under the given view.
+     *
+     * @param activeView the active view class, or null for no view filtering
+     * @param defaultViewInclusion whether properties without {@code @JqView}
+     *                             are included when a view is active
+     * @return true when the property participates
+     */
     boolean visibleFor(Class<?> activeView, boolean defaultViewInclusion) {
         if (activeView == null) return true;
         if (views == null) return defaultViewInclusion;

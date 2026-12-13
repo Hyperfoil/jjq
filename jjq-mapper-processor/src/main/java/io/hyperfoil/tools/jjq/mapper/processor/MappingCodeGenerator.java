@@ -74,7 +74,7 @@ final class MappingCodeGenerator {
         sb.append("public final class ").append(mappingClassName);
         sb.append(" extends GeneratedMapping<").append(recordSimpleName).append("> {\n\n");
 
-        emitViewSupport(sb, components, deser, required);
+        emitViewSupport(sb, components, creator, required);
 
         // Slow-path direct lookups: with no @JqField program anywhere in the
         // bound fields (and no delegating creator), the object-shape gate
@@ -1081,66 +1081,27 @@ final class MappingCodeGenerator {
     /** View constants + supportsViews override for generated classes (#297). */
     private static void emitViewSupport(StringBuilder sb,
             List<JqMapperProcessor.ComponentInfo> components,
-            List<JqMapperProcessor.ComponentInfo> deser,
+            JqMapperProcessor.CreatorInfo creator,
             List<String> required) {
-        var byName = new java.util.LinkedHashMap<String, java.util.List<String>>();
-        var byJson = new java.util.LinkedHashMap<String, java.util.List<String>>();
+        var propertyViews = new java.util.LinkedHashMap<String, java.util.List<String>>();
         for (var comp : components) {
-            collectViews(byName, byJson, comp.name(), comp.jsonName(), comp.views());
+            if (comp.views() != null) {
+                propertyViews.putIfAbsent(comp.name(), comp.views());
+            }
         }
-        for (var comp : deser) {
-            collectViews(byName, byJson, comp.name(), comp.jsonName(), comp.views());
+        var creatorViews = new java.util.LinkedHashMap<String, java.util.List<String>>();
+        if (creator != null && !creator.delegating()) {
+            for (var param : creator.params()) {
+                if (param.views() != null) {
+                    creatorViews.putIfAbsent(param.name(), param.views());
+                }
+            }
         }
-        for (var entry : byName.entrySet()) {
-            sb.append("    private static final Class<?>[] ").append(viewConst(entry.getKey()))
-              .append(" = ");
-            appendViewArray(sb, entry.getValue());
-            sb.append(";\n");
-        }
+        emitViewConstants(sb, propertyViews, viewConstPrefix());
+        emitViewConstants(sb, creatorViews, creatorViewConstPrefix());
         sb.append("\n    @Override\n");
         sb.append("    public boolean supportsViews() { return true; }\n\n");
-        if (!required.isEmpty()) {
-            sb.append("    private static final Class<?>[][] _REQUIRED_VIEWS = {");
-            for (int i = 0; i < required.size(); i++) {
-                if (i > 0) sb.append(", ");
-                var views = byJson.get(required.get(i));
-                String name = byName.entrySet().stream()
-                        .filter(e -> e.getValue() == views)
-                        .map(java.util.Map.Entry::getKey).findFirst().orElse(null);
-                sb.append(views == null ? "null"
-                        : name != null ? viewConst(name) : "new Class<?>[0]");
-            }
-            sb.append("};\n\n");
-        }
-    }
-
-    private static void collectViews(java.util.Map<String, java.util.List<String>> byName,
-            java.util.Map<String, java.util.List<String>> byJson, String name, String jsonName,
-            java.util.List<String> views) {
-        if (views == null) return;
-        byName.putIfAbsent(name, views);
-        byJson.putIfAbsent(jsonName, views);
-    }
-
-    private static String viewConst(String name) {
-        return "_VIEWS_" + name.toUpperCase(java.util.Locale.ROOT);
-    }
-
-    private static String viewExpr(String name, java.util.List<String> views) {
-        return views == null ? "null" : viewConst(name);
-    }
-
-    private static void appendViewArray(StringBuilder sb, java.util.List<String> views) {
-        if (views.isEmpty()) {
-            sb.append("new Class<?>[0]");
-            return;
-        }
-        sb.append("new Class<?>[] { ");
-        for (int i = 0; i < views.size(); i++) {
-            if (i > 0) sb.append(", ");
-            sb.append(views.get(i)).append(".class");
-        }
-        sb.append(" }");
+        emitRequiredViews(sb, required, components, creator);
     }
 
     /** View constants + supportsViews override for generated POJOs (#297). */
@@ -1155,38 +1116,130 @@ final class MappingCodeGenerator {
             sb.append("    public boolean supportsViews() { return false; }\n\n");
             return;
         }
-        var byName = new java.util.LinkedHashMap<String, java.util.List<String>>();
-        var byJson = new java.util.LinkedHashMap<String, java.util.List<String>>();
+        var propertyViews = new java.util.LinkedHashMap<String, java.util.List<String>>();
         for (var prop : properties) {
-            collectViews(byName, byJson, prop.name(), prop.jsonName(), prop.views());
-        }
-        if (creator != null) {
-            for (var param : creator.params()) {
-                collectViews(byName, byJson, param.name(), param.jsonName(), param.views());
+            if (prop.views() != null) {
+                propertyViews.putIfAbsent(prop.name(), prop.views());
             }
         }
+        var creatorViews = new java.util.LinkedHashMap<String, java.util.List<String>>();
+        if (creator != null && !creator.delegating()) {
+            for (var param : creator.params()) {
+                if (param.views() != null) {
+                    creatorViews.putIfAbsent(param.name(), param.views());
+                }
+            }
+        }
+        emitViewConstants(sb, propertyViews, viewConstPrefix());
+        emitViewConstants(sb, creatorViews, creatorViewConstPrefix());
+        sb.append("\n    @Override\n");
+        sb.append("    public boolean supportsViews() { return true; }\n\n");
+        emitPojoRequiredViews(sb, required, properties, creator);
+    }
+
+    private static void emitViewConstants(StringBuilder sb,
+            java.util.Map<String, java.util.List<String>> byName, String prefix) {
         for (var entry : byName.entrySet()) {
-            sb.append("    private static final Class<?>[] ").append(viewConst(entry.getKey()))
-              .append(" = ");
+            sb.append("    private static final Class<?>[] ").append(prefix)
+              .append(entry.getKey().toUpperCase(java.util.Locale.ROOT)).append(" = ");
             appendViewArray(sb, entry.getValue());
             sb.append(";\n");
         }
-        sb.append("\n    @Override\n");
-        sb.append("    public boolean supportsViews() { return true; }\n\n");
-        if (!required.isEmpty()) {
+    }
+
+    private static void emitRequiredViews(StringBuilder sb, List<String> required,
+            List<JqMapperProcessor.ComponentInfo> components,
+            JqMapperProcessor.CreatorInfo creator) {
+        if (required.isEmpty()) return;
+        java.util.Map<String, JqMapperProcessor.ComponentInfo> byJson = new java.util.LinkedHashMap<>();
+        if (creator != null && !creator.delegating()) {
+            // Creator parameters own required names; use their own constants.
+            for (var comp : creatorComponents(creator)) {
+                byJson.putIfAbsent(comp.jsonName(), comp);
+            }
+        } else {
+            for (var comp : components) {
+                byJson.putIfAbsent(comp.jsonName(), comp);
+            }
+        }
+        sb.append("    private static final Class<?>[][] _REQUIRED_VIEWS = {");
+        for (int i = 0; i < required.size(); i++) {
+            if (i > 0) sb.append(", ");
+            var comp = byJson.get(required.get(i));
+            if (comp == null || comp.views() == null) {
+                sb.append("null");
+            } else {
+                sb.append(creator != null && !creator.delegating()
+                        ? creatorViewConst(comp.name()) : viewConst(comp.name()));
+            }
+        }
+        sb.append("};\n\n");
+    }
+
+    private static void emitPojoRequiredViews(StringBuilder sb, List<String> required,
+            java.util.List<JqMapperProcessor.PropertyInfo> properties,
+            JqMapperProcessor.CreatorInfo creator) {
+        if (required.isEmpty()) return;
+        if (creator != null && !creator.delegating()) {
+            var byJson = new java.util.LinkedHashMap<String, JqMapperProcessor.CreatorParamInfo>();
+            for (var param : creator.params()) byJson.putIfAbsent(param.jsonName(), param);
             sb.append("    private static final Class<?>[][] _REQUIRED_VIEWS = {");
             for (int i = 0; i < required.size(); i++) {
                 if (i > 0) sb.append(", ");
-                var views = byJson.get(required.get(i));
-                String name = null;
-                for (var entry : byName.entrySet()) {
-                    if (entry.getValue() == views) { name = entry.getKey(); break; }
-                }
-                sb.append(views == null ? "null"
-                        : name != null ? viewConst(name) : "new Class<?>[0]");
+                var param = byJson.get(required.get(i));
+                sb.append(param == null || param.views() == null
+                        ? "null" : creatorViewConst(param.name()));
             }
             sb.append("};\n\n");
+            return;
         }
+        var byJson = new java.util.LinkedHashMap<String, JqMapperProcessor.PropertyInfo>();
+        for (var prop : properties) byJson.putIfAbsent(prop.jsonName(), prop);
+        sb.append("    private static final Class<?>[][] _REQUIRED_VIEWS = {");
+        for (int i = 0; i < required.size(); i++) {
+            if (i > 0) sb.append(", ");
+            var prop = byJson.get(required.get(i));
+            sb.append(prop == null || prop.views() == null
+                    ? "null" : viewConst(prop.name()));
+        }
+        sb.append("};\n\n");
+    }
+
+    private static String viewConstPrefix() {
+        return "_VIEWS_";
+    }
+
+    private static String creatorViewConstPrefix() {
+        return "_CVIEWS_";
+    }
+
+    private static String viewConst(String name) {
+        return viewConstPrefix() + name.toUpperCase(java.util.Locale.ROOT);
+    }
+
+    private static String creatorViewConst(String name) {
+        return creatorViewConstPrefix() + name.toUpperCase(java.util.Locale.ROOT);
+    }
+
+    private static String viewExpr(String name, java.util.List<String> views) {
+        return views == null ? "null" : viewConst(name);
+    }
+
+    private static String creatorViewExpr(String name, java.util.List<String> views) {
+        return views == null ? "null" : creatorViewConst(name);
+    }
+
+    private static void appendViewArray(StringBuilder sb, java.util.List<String> views) {
+        if (views.isEmpty()) {
+            sb.append("new Class<?>[0]");
+            return;
+        }
+        sb.append("new Class<?>[] { ");
+        for (int i = 0; i < views.size(); i++) {
+            if (i > 0) sb.append(", ");
+            sb.append(views.get(i)).append(".class");
+        }
+        sb.append(" }");
     }
 
     private static void generateToJqValue(StringBuilder sb, String recordSimpleName,
@@ -3059,7 +3112,9 @@ final class MappingCodeGenerator {
 
         sb.append("    @Override\n");
         sb.append("    public JqValue toJqValue(").append(classSimpleName).append(" instance, JqMapper mapper) {\n");
-        sb.append("        if (mapper.activeView() != null) return toJqValueWithView(instance, mapper);\n");
+        if (builder == null) {
+            sb.append("        if (mapper.activeView() != null) return toJqValueWithView(instance, mapper);\n");
+        }
 
         if (!hasInclusion && !anyInfo.hasGetter()) {
             // Fast path: no inclusion filtering
@@ -3109,7 +3164,9 @@ final class MappingCodeGenerator {
         }
 
         sb.append("    }\n\n");
-        generatePojoToJqValueWithView(sb, classSimpleName, properties, anyInfo, wires);
+        if (builder == null) {
+            generatePojoToJqValueWithView(sb, classSimpleName, properties, anyInfo, wires);
+        }
 
         // appendJson — direct-to-JSON, bypasses JqValue tree
         generateAppendJsonForPojo(sb, classSimpleName, properties, anyInfo, mappedTypeNames, wires);
@@ -3170,7 +3227,7 @@ final class MappingCodeGenerator {
                 sb.append("        ").append(param.typeName()).append(" _carg").append(i)
                   .append(" = ").append(defaultLiteral(param.typeName())).append(";\n");
                 sb.append("        if (GeneratedMapping.viewAllows(mapper, ")
-                  .append(viewExpr(param.name(), param.views())).append(")) {\n");
+                  .append(creatorViewExpr(param.name(), param.views())).append(")) {\n");
                 sb.append("            try {\n");
                 sb.append("                _carg").append(i).append(" = ")
                   .append(buildExtraction(creatorProperty(param),
@@ -3205,14 +3262,22 @@ final class MappingCodeGenerator {
             String vc = viewExpr(prop.name(), prop.views());
             sb.append("        if (GeneratedMapping.viewAllows(mapper, ").append(vc).append(")) {\n");
             if (prop.hasJqField()) {
-                sb.append("            try {\n");
-                sb.append("                ").append(pojoWriteStatement(prop,
-                        buildExtraction(prop, "P_" + prop.name().toUpperCase() + ".apply(input)",
-                                typeRefs))).append("\n");
-                sb.append("            } catch (io.hyperfoil.tools.jjq.mapper.JqMapperException _e) {\n");
-                sb.append("                throw _e.prependPath(\"").append(escapeJava(prop.jsonName()))
-                  .append("\");\n");
-                sb.append("            }\n");
+                String extraction = buildExtraction(prop,
+                        "P_" + prop.name().toUpperCase() + ".apply(input)", typeRefs);
+                if (isFalliblePojoExtraction(prop)) {
+                    sb.append("            ").append(prop.typeName()).append(" _val_")
+                      .append(prop.name()).append(";\n");
+                    sb.append("            try {\n");
+                    sb.append("                _val_").append(prop.name()).append(" = ")
+                      .append(extraction).append(";\n");
+                    sb.append("            } catch (io.hyperfoil.tools.jjq.mapper.JqMapperException _e) {\n");
+                    sb.append("                throw _e.prependPath(\"").append(escapeJava(prop.jsonName()))
+                      .append("\");\n");
+                    sb.append("            }\n");
+                    emitPojoWrite(sb, "            ", prop, "_val_" + prop.name(), classSimpleName);
+                } else {
+                    emitPojoWrite(sb, "            ", prop, extraction, classSimpleName);
+                }
             } else {
                 sb.append("            var _v_").append(prop.name()).append(" = input.tryGet(K_")
                   .append(prop.name().toUpperCase()).append(");\n");
@@ -3222,13 +3287,21 @@ final class MappingCodeGenerator {
                       .append(escapeJava(alias)).append("\");\n");
                 }
                 sb.append("            if (_v_").append(prop.name()).append(".isPresent()) {\n");
-                sb.append("                try {\n");
-                sb.append("                    ").append(pojoWriteStatement(prop,
-                        buildExtraction(prop, "_v_" + prop.name() + ".get()", typeRefs))).append("\n");
-                sb.append("                } catch (io.hyperfoil.tools.jjq.mapper.JqMapperException _e) {\n");
-                sb.append("                    throw _e.prependPath(\"")
-                  .append(escapeJava(prop.jsonName())).append("\");\n");
-                sb.append("                }\n");
+                String extraction = buildExtraction(prop, "_v_" + prop.name() + ".get()", typeRefs);
+                if (isFalliblePojoExtraction(prop)) {
+                    sb.append("                ").append(prop.typeName()).append(" _val_")
+                      .append(prop.name()).append(";\n");
+                    sb.append("                try {\n");
+                    sb.append("                    _val_").append(prop.name()).append(" = ")
+                      .append(extraction).append(";\n");
+                    sb.append("                } catch (io.hyperfoil.tools.jjq.mapper.JqMapperException _e) {\n");
+                    sb.append("                    throw _e.prependPath(\"")
+                      .append(escapeJava(prop.jsonName())).append("\");\n");
+                    sb.append("                }\n");
+                    emitPojoWrite(sb, "                ", prop, "_val_" + prop.name(), classSimpleName);
+                } else {
+                    emitPojoWrite(sb, "                ", prop, extraction, classSimpleName);
+                }
                 sb.append("            }\n");
             }
             sb.append("        }\n");

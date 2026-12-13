@@ -233,10 +233,11 @@ public final class JqMapper {
     }
 
     /**
-     * View-bound copy: shares immutable configuration and reflection mappings
-     * are resolved in a private cache. Generated mappings, direct readers and
-     * other static bakes are disabled because they cannot express
-     * {@code @JqView} filtering (issue #297).
+     * View-bound copy: shares immutable configuration and resolves mappings
+     * in a private cache. Generated mappings that report
+     * {@link GeneratedMapping#supportsViews()} are reused; direct readers and
+     * other static bakes that cannot express {@code @JqView} filtering stay
+     * disabled (issue #297).
      */
     private JqMapper(JqMapper base, Class<?> view) {
         this.bridges = base.bridges;
@@ -287,12 +288,13 @@ public final class JqMapper {
     /**
      * A mapper bound to the given view class. The returned mapper filters
      * properties through {@code @JqView}/{@code @JsonView} and shares this
-     * mapper's configuration. View-bound mappers never use generated
-     * mappings or direct readers, because those bakes cannot express view
-     * filtering; mapping behavior is otherwise identical.
+     * mapper's configuration. Generated mappings with view guards and
+     * registered polymorphic families are reused; direct readers and other
+     * static bakes that cannot express view filtering stay disabled.
      *
-     * @param view the active view class, or null for this mapper
-     * @return this mapper for null, otherwise a view-bound mapper (cached)
+     * @param view the active view class, or null for the unfiltered root
+     * @return the unfiltered root for null, otherwise a view-bound mapper
+     *         (cached on the root)
      */
     public JqMapper withView(Class<?> view) {
         JqMapper root = baseMapper != null ? baseMapper : this;
@@ -339,9 +341,17 @@ public final class JqMapper {
      */
     public Class<?> resolveView(java.lang.annotation.Annotation[] annotations) {
         if (annotations == null) return null;
+        // Native annotations win over bridges regardless of declaration order.
         for (java.lang.annotation.Annotation annotation : annotations) {
-            Class<?> view = resolveView(annotation);
-            if (view != null) return view;
+            if (annotation instanceof JqView jqView) {
+                return firstView(jqView.value());
+            }
+        }
+        for (java.lang.annotation.Annotation annotation : annotations) {
+            for (AnnotationBridge bridge : bridges) {
+                Class<?>[] views = bridge.resolveView(annotation);
+                if (views != null) return firstView(views);
+            }
         }
         return null;
     }
@@ -3891,7 +3901,8 @@ public final class JqMapper {
         // has no knowledge of the mix-in and would silently diverge from
         // the registered intent. Explicit Builder.register entries keep
         // their priority — deliberate registrations win over mix-ins.
-        GeneratedMapping<T> generated = (idInfo != null && !type.isRecord()
+        GeneratedMapping<T> generated = (activeView != null && idInfo != null
+                || idInfo != null && !type.isRecord()
                 || mixin != null || !generatedMappingsAllowed())
                 ? null : loadGenerated(type);
         if (generated != null && activeView != null && !generated.supportsViews()) {
