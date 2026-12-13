@@ -29,7 +29,8 @@ import java.lang.reflect.Type;
  * {@code VertxOutputStream}, no chunked transfer framing).
  */
 @Singleton
-@Produces({MediaType.APPLICATION_JSON, "text/json"})
+@Produces({MediaType.APPLICATION_JSON, "text/json",
+        "application/x-ndjson", "application/stream+json"})
 public class JjqValueServerMessageBodyWriter implements ServerMessageBodyWriter<JqValue> {
 
     private final JqMapper mapper;

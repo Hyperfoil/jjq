@@ -24,7 +24,8 @@ import java.lang.reflect.Type;/**
  * implementations (Quarkus RESTEasy, Jersey, etc.).</p>
  */
 @Provider
-@Produces({MediaType.APPLICATION_JSON, "text/json"})
+@Produces({MediaType.APPLICATION_JSON, "text/json",
+        "application/x-ndjson", "application/stream+json"})
 public class JqValueMessageBodyWriter implements MessageBodyWriter<JqValue> {
 
     /** Creates a new JqValueMessageBodyWriter. */

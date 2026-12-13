@@ -47,7 +47,8 @@ import java.lang.reflect.Type;
  * scanning register it as a second, competing writer.</p>
  */
 @Singleton
-@Produces({MediaType.APPLICATION_JSON, "text/json"})
+@Produces({MediaType.APPLICATION_JSON, "text/json",
+        "application/x-ndjson", "application/stream+json"})
 public class JjqServerMessageBodyWriter implements ServerMessageBodyWriter<Object> {
 
     /** Fast zero-alloc writeability cache for non-parameterized types. */

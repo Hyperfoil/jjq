@@ -108,9 +108,14 @@ those types. The wire format is unchanged, only the route.
 
 - Endpoints without `@Produces` default to `application/json`, matching
   `quarkus-rest-jackson`.
-- Providers claim `application/json` and `text/json`; Quarkus REST also
+- Providers claim `application/json`, `text/json`,
+  `application/x-ndjson`, and `application/stream+json`; Quarkus REST also
   ungroups `+json` suffixes (`application/problem+json`,
   `application/vnd.*+json`).
+- Server `Multi<T>` endpoints stream one JSON object per line for
+  `application/x-ndjson` / `application/stream+json` (no array wrapping)
+  and JSON event data for `text/event-stream`; client `Multi<T>` methods
+  read line-delimited responses.
 - Non-UTF-8 `charset=` request bodies are transcoded before strict
   parsing, and responses are encoded in the negotiated charset.
 - An empty or JSON-`null` body binds `Optional.empty()` for

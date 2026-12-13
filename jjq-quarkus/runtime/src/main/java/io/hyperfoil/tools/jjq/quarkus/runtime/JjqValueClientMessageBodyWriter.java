@@ -23,7 +23,8 @@ import java.lang.reflect.Type;
  * request bodies (issue #266).
  */
 @Singleton
-@Produces({MediaType.APPLICATION_JSON, "text/json"})
+@Produces({MediaType.APPLICATION_JSON, "text/json",
+        "application/x-ndjson", "application/stream+json"})
 public class JjqValueClientMessageBodyWriter implements MessageBodyWriter<JqValue> {
 
     private final JqMapper mapper;

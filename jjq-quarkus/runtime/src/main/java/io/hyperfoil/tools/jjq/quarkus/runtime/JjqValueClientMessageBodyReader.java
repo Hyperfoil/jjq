@@ -24,7 +24,8 @@ import java.lang.reflect.Type;
  * response bodies (issue #266).
  */
 @Singleton
-@Consumes({MediaType.APPLICATION_JSON, "text/json"})
+@Consumes({MediaType.APPLICATION_JSON, "text/json",
+        "application/x-ndjson", "application/stream+json"})
 public class JjqValueClientMessageBodyReader implements MessageBodyReader<JqValue> {
 
     private final JqMapper mapper;

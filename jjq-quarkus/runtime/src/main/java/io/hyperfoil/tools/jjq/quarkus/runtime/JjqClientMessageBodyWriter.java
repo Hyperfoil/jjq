@@ -27,7 +27,8 @@ import java.lang.reflect.Type;
  * SPI types so client-only applications stay free of {@code quarkus-rest}.</p>
  */
 @Singleton
-@Produces({MediaType.APPLICATION_JSON, "text/json"})
+@Produces({MediaType.APPLICATION_JSON, "text/json",
+        "application/x-ndjson", "application/stream+json"})
 public class JjqClientMessageBodyWriter implements MessageBodyWriter<Object> {
 
     private final ClassValue<Boolean> directWriteable = new ClassValue<>() {

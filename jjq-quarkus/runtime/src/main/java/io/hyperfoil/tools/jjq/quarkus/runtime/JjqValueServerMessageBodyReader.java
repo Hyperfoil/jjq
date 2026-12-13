@@ -29,7 +29,8 @@ import java.lang.reflect.Type;
  * {@link JqBadRequestException}.
  */
 @Singleton
-@Consumes({MediaType.APPLICATION_JSON, "text/json"})
+@Consumes({MediaType.APPLICATION_JSON, "text/json",
+        "application/x-ndjson", "application/stream+json"})
 public class JjqValueServerMessageBodyReader implements ServerMessageBodyReader<JqValue> {
 
     private final JqMapper mapper;

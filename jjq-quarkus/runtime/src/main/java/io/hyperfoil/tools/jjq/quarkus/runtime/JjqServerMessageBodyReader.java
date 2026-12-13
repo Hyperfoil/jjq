@@ -38,7 +38,8 @@ import java.lang.reflect.Type;
  * competing reader.</p>
  */
 @Singleton
-@Consumes({MediaType.APPLICATION_JSON, "text/json"})
+@Consumes({MediaType.APPLICATION_JSON, "text/json",
+        "application/x-ndjson", "application/stream+json"})
 public class JjqServerMessageBodyReader implements ServerMessageBodyReader<Object> {
 
     /** Zero-alloc dispatch-mode cache for non-parameterized types. */

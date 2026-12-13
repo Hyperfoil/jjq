@@ -21,7 +21,10 @@
   ungroups `+json` suffixes). Request bodies with a non-UTF-8 `charset=`
   are transcoded to UTF-8 before strict parsing, responses are encoded in
   the negotiated charset, and `text/json` request/response bodies are
-  matched. Empty or JSON-`null` bodies bind `Optional.empty()` instead of
+  matched. Server `Multi<T>` endpoints stream one JSON object per line for
+  `application/x-ndjson` / `application/stream+json` (and JSON event data
+  for `text/event-stream`); client `Multi<T>` methods read line-delimited
+  responses. Empty or JSON-`null` bodies bind `Optional.empty()` instead of
   null, while primitive targets are rejected with `400` instead of an
   unboxing `NullPointerException`. `JqValue` parameter conversion is
   registered for client-only applications, and `@RegisterRestClient`

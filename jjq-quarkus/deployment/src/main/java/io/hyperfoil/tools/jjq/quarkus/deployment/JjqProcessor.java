@@ -242,7 +242,10 @@ public class JjqProcessor {
 
     private static final String JSON = "application/json";
     private static final String TEXT_JSON = "text/json";
-    private static final List<String> JSON_MEDIA_TYPES = List.of(JSON, TEXT_JSON);
+    private static final String NDJSON = "application/x-ndjson";
+    private static final String STREAM_JSON = "application/stream+json";
+    private static final List<String> JSON_MEDIA_TYPES =
+            List.of(JSON, TEXT_JSON, NDJSON, STREAM_JSON);
 
     /** Wire type for RFC 9457 problem details (no JAX-RS constant exists). */
     private static final String PROBLEM_JSON = "application/problem+json";

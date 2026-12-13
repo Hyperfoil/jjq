@@ -33,7 +33,8 @@ import java.lang.reflect.Type;
  * {@link ProcessingException} rather than server-side HTTP 400 errors.</p>
  */
 @Singleton
-@Consumes({MediaType.APPLICATION_JSON, "text/json"})
+@Consumes({MediaType.APPLICATION_JSON, "text/json",
+        "application/x-ndjson", "application/stream+json"})
 public class JjqClientMessageBodyReader implements MessageBodyReader<Object> {
 
     private final ClassValue<Integer> directMode = new ClassValue<>() {

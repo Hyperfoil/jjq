@@ -19,6 +19,7 @@ import io.hyperfoil.tools.jjq.quarkus.test.Greeting_JqMapping;
 import io.hyperfoil.tools.jjq.value.JqValue;
 import io.hyperfoil.tools.jjq.value.JqValues;
 import io.quarkus.rest.client.reactive.QuarkusRestClientBuilder;
+import io.smallrye.mutiny.Multi;
 import io.quarkus.test.QuarkusExtensionTest;
 import io.restassured.RestAssured;
 import jakarta.ws.rs.Consumes;
@@ -110,6 +111,20 @@ class JjqRestClientTest {
         public Response nullJson() {
             return Response.ok("null", MediaType.APPLICATION_JSON).build();
         }
+
+        @GET
+        @Path("/ndjson")
+        @Produces("application/x-ndjson")
+        public Multi<Greeting> ndjson() {
+            return Multi.createFrom().items(new Greeting("a", 1), new Greeting("b", 2));
+        }
+
+        @GET
+        @Path("/stream-json")
+        @Produces("application/stream+json")
+        public Multi<Greeting> streamJson() {
+            return Multi.createFrom().items(new Greeting("c", 3), new Greeting("d", 4));
+        }
     }
 
     @Path("/client-test")
@@ -166,6 +181,16 @@ class JjqRestClientTest {
         @Path("/null-json")
         @Produces(MediaType.APPLICATION_JSON)
         Greeting getNull();
+
+        @GET
+        @Path("/ndjson")
+        @Produces("application/x-ndjson")
+        Multi<Greeting> ndjson();
+
+        @GET
+        @Path("/stream-json")
+        @Produces("application/stream+json")
+        Multi<Greeting> streamJson();
     }
 
     @RegisterExtension
@@ -247,4 +272,17 @@ class JjqRestClientTest {
     void clientNullJsonBindsNull() {
         assertNull(client().getNull());
     }
+
+    @Test
+    void clientStreamsNdjsonItems() {
+        List<Greeting> items = client().ndjson().collect().asList().await().indefinitely();
+        assertEquals(List.of(new Greeting("a", 1), new Greeting("b", 2)), items);
+    }
+
+    @Test
+    void clientStreamsStreamJsonItems() {
+        List<Greeting> items = client().streamJson().collect().asList().await().indefinitely();
+        assertEquals(List.of(new Greeting("c", 3), new Greeting("d", 4)), items);
+    }
+
 }

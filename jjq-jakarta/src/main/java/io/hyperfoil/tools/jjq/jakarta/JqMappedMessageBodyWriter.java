@@ -57,7 +57,8 @@ import jakarta.inject.Inject;
  * @see JqMapped
  */
 @Provider
-@Produces({MediaType.APPLICATION_JSON, "text/json"})
+@Produces({MediaType.APPLICATION_JSON, "text/json",
+        "application/x-ndjson", "application/stream+json"})
 public class JqMappedMessageBodyWriter implements MessageBodyWriter<Object> {
 
     private final JqMapper mapper;
