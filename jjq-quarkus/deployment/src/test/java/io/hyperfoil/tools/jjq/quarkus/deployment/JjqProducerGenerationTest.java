@@ -164,6 +164,9 @@ class JjqProducerGenerationTest {
 
         @jakarta.ws.rs.GET
         List<Greeting> list();
+
+        @jakarta.ws.rs.GET
+        org.jboss.resteasy.reactive.RestResponse<Greeting> wrapped();
     }
 
     @Test

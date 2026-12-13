@@ -131,10 +131,10 @@ public class JjqServerMessageBodyWriter implements ServerMessageBodyWriter<Objec
         }
         BytOutput out = JqValues.acquireByteBuffer();
         try {
-            MediaType responseMediaType = context.getResponseMediaType();
-            if (!CharsetSupport.isUtf8(responseMediaType)) {
-                out.writeBytes(mapper.toJson(value)
-                        .getBytes(CharsetSupport.charset(responseMediaType)));
+            java.nio.charset.Charset charset = CharsetSupport.charset(
+                    context.getResponseMediaType());
+            if (!CharsetSupport.isUtf8(charset)) {
+                out.writeBytes(mapper.toJson(value).getBytes(charset));
             } else {
                 JjqRestReplacement.serializeBody(mapper, value, value.getClass(), out, restReplacement);
             }
@@ -155,9 +155,9 @@ public class JjqServerMessageBodyWriter implements ServerMessageBodyWriter<Objec
         if (value == null) {
             return;
         }
-        if (!CharsetSupport.isUtf8(mediaType)) {
-            entityStream.write(mapper.toJson(value)
-                    .getBytes(CharsetSupport.charset(mediaType)));
+        java.nio.charset.Charset charset = CharsetSupport.charset(mediaType);
+        if (!CharsetSupport.isUtf8(charset)) {
+            entityStream.write(mapper.toJson(value).getBytes(charset));
             return;
         }
         BytOutput out = JqValues.acquireByteBuffer();

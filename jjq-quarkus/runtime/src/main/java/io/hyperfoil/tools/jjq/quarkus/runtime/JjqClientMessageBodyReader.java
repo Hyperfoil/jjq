@@ -103,10 +103,12 @@ public class JjqClientMessageBodyReader implements MessageBodyReader<Object> {
             Annotation[] annotations, MediaType mediaType,
             MultivaluedMap<String, String> httpHeaders, InputStream entityStream)
             throws IOException, WebApplicationException {
-        byte[] bytes;
+        byte[] bytes = JqMappedMessageBodyReader.readAllBytes(entityStream);
         try {
-            bytes = CharsetSupport.toUtf8(
-                    JqMappedMessageBodyReader.readAllBytes(entityStream), mediaType);
+            java.nio.charset.Charset charset = CharsetSupport.charset(mediaType);
+            if (!CharsetSupport.isUtf8(charset)) {
+                bytes = CharsetSupport.toUtf8(bytes, charset);
+            }
         } catch (IllegalArgumentException e) {
             throw new ProcessingException("Invalid JSON response body", e);
         }

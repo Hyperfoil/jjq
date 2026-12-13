@@ -4,7 +4,10 @@ import jakarta.ws.rs.core.MediaType;
 
 import java.io.IOException;
 import java.io.OutputStream;
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
 import java.nio.charset.Charset;
+import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 
 /**
@@ -16,6 +19,10 @@ import java.nio.charset.StandardCharsets;
  * incoming bytes to UTF-8 before the byte parser sees them; writers encode
  * the serialized document in the response charset. Missing or blank
  * charset parameters mean UTF-8.</p>
+ *
+ * <p>Non-UTF-8 decoding is strict: malformed or unmappable byte sequences
+ * fail instead of being replaced with {@code U+FFFD}, matching the strict
+ * UTF-8 parser.</p>
  */
 public final class CharsetSupport {
 
@@ -42,58 +49,71 @@ public final class CharsetSupport {
     }
 
     /**
-     * Whether the media type declares UTF-8 (or no charset).
+     * Whether the charset is UTF-8.
      *
-     * @param mediaType the media type (may be null)
+     * @param charset the resolved charset
      * @return true when the bytes need no transcoding
      */
-    public static boolean isUtf8(MediaType mediaType) {
-        return StandardCharsets.UTF_8.equals(charset(mediaType));
+    public static boolean isUtf8(Charset charset) {
+        return StandardCharsets.UTF_8.equals(charset);
     }
 
     /**
      * Transcode a request body to UTF-8 for the byte parser.
      *
-     * @param bytes     the raw body
-     * @param mediaType the request media type
+     * @param bytes   the raw body
+     * @param charset the declared charset
      * @return the same array when already UTF-8, otherwise a UTF-8 copy
+     * @throws IllegalArgumentException on malformed input
      */
-    public static byte[] toUtf8(byte[] bytes, MediaType mediaType) {
-        Charset charset = charset(mediaType);
-        if (StandardCharsets.UTF_8.equals(charset)) {
+    public static byte[] toUtf8(byte[] bytes, Charset charset) {
+        if (isUtf8(charset)) {
             return bytes;
         }
-        return new String(bytes, charset).getBytes(StandardCharsets.UTF_8);
+        return decode(bytes, 0, bytes.length, charset).getBytes(StandardCharsets.UTF_8);
     }
 
     /**
      * Transcode a body slice to UTF-8 for the byte parser.
      *
-     * @param bytes     the buffer holding the body
-     * @param offset    the slice start
-     * @param length    the slice length
-     * @param mediaType the request media type
+     * @param bytes   the buffer holding the body
+     * @param offset  the slice start
+     * @param length  the slice length
+     * @param charset the declared charset
      * @return the same window copied as UTF-8 (never aliases the input)
+     * @throws IllegalArgumentException on malformed input
      */
-    public static byte[] toUtf8(byte[] bytes, int offset, int length, MediaType mediaType) {
-        Charset charset = charset(mediaType);
-        if (StandardCharsets.UTF_8.equals(charset)) {
+    public static byte[] toUtf8(byte[] bytes, int offset, int length, Charset charset) {
+        if (isUtf8(charset)) {
             return java.util.Arrays.copyOfRange(bytes, offset, offset + length);
         }
-        return new String(bytes, offset, length, charset).getBytes(StandardCharsets.UTF_8);
+        return decode(bytes, offset, length, charset).getBytes(StandardCharsets.UTF_8);
     }
 
     /**
      * Write a serialized document in the response charset.
      *
-     * @param out       the response stream
-     * @param json      the serialized JSON document
-     * @param mediaType the response media type
+     * @param out     the response stream
+     * @param json    the serialized JSON document
+     * @param charset the response charset
      * @throws IOException when the stream fails
      */
-    public static void write(OutputStream out, String json, MediaType mediaType)
+    public static void write(OutputStream out, String json, Charset charset)
             throws IOException {
-        out.write(json.getBytes(charset(mediaType)));
+        out.write(json.getBytes(charset));
+    }
+
+    private static String decode(byte[] bytes, int offset, int length, Charset charset) {
+        try {
+            return charset.newDecoder()
+                    .onMalformedInput(CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(CodingErrorAction.REPORT)
+                    .decode(ByteBuffer.wrap(bytes, offset, length))
+                    .toString();
+        } catch (CharacterCodingException e) {
+            throw new IllegalArgumentException("Malformed input for charset "
+                    + charset.name(), e);
+        }
     }
 
     private static String charsetName(MediaType mediaType) {

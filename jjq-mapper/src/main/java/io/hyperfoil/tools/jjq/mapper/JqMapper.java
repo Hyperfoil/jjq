@@ -1240,7 +1240,7 @@ public final class JqMapper {
     @SuppressWarnings({"unchecked", "rawtypes"})
     public <T> T fromJsonStrict(byte[] json, Type type) {
         if (unwrapRootValue) {
-            if (json.length == 0) return null;
+            if (json.length == 0) return (T) TypeConverter.missingValue(type);
             return fromUnwrapped(JqValues.parseStrict(json, strictParseOptions()), type);
         }
         if (type instanceof Class<?> raw && raw.isArray()) {
@@ -1398,7 +1398,9 @@ public final class JqMapper {
         // Native Image types without reflection metadata).
         // Wire scalars (issue #289): TypeConverter owns the wire form; parse
         // + convert directly, no mapping or reader resolution.
-        if (TypeConverter.WIRE_SCALAR_KINDS.contains(TypeConverter.resolveKind(type, type))) {
+        TypeConverter.Kind scalarKind = TypeConverter.resolveKind(type, type);
+        if (TypeConverter.WIRE_SCALAR_KINDS.contains(scalarKind)
+                || scalarKind == TypeConverter.Kind.OPTIONAL) {
             return fromJqValue(JqValues.parseStrict(json, strictParseOptions()), type);
         }
         DirectReader<T> reader = directReaderFor(type);
@@ -1509,14 +1511,16 @@ public final class JqMapper {
      */
     public <T> T fromJsonStrict(byte[] json, int offset, int length, Class<T> type) {
         java.util.Objects.checkFromIndexSize(offset, length, json.length);
-        if (length == 0) return null;
+        if (length == 0) return (T) TypeConverter.missingValue(type);
         if (unwrapRootValue) {
             return fromUnwrapped(JqValues.parseStrict(json, offset, length,
                     strictParseOptions()), type);
         }
         // Wire scalars (issue #289): same bypass as the whole-array route,
         // but only AFTER the bounds and empty-slice contracts above.
-        if (TypeConverter.WIRE_SCALAR_KINDS.contains(TypeConverter.resolveKind(type, type))) {
+        TypeConverter.Kind scalarKind = TypeConverter.resolveKind(type, type);
+        if (TypeConverter.WIRE_SCALAR_KINDS.contains(scalarKind)
+                || scalarKind == TypeConverter.Kind.OPTIONAL) {
             return fromJqValue(JqValues.parseStrict(copySlice(json, offset, length), strictParseOptions()), type);
         }
         // Mirror the whole-array route: registered reader first, then the
@@ -1570,7 +1574,7 @@ public final class JqMapper {
     @SuppressWarnings({"unchecked", "rawtypes"})
     public <T> T fromJsonStrict(byte[] json, int offset, int length, Type type) {
         java.util.Objects.checkFromIndexSize(offset, length, json.length);
-        if (length == 0) return null;
+        if (length == 0) return (T) TypeConverter.missingValue(type);
         if (unwrapRootValue) {
             return fromUnwrapped(JqValues.parseStrict(json, offset, length,
                     strictParseOptions()), type);
@@ -1650,7 +1654,7 @@ public final class JqMapper {
         // any reader.
         byte[] slice = copySlice(json, offset, length);
         JqValue value = JqValues.parseStrict(slice, strictParseOptions());
-        if (value instanceof JqNull) return null;
+        if (value instanceof JqNull) return (T) TypeConverter.missingValue(type);
         return fromJqValue(value, type);
     }
 
@@ -1683,7 +1687,8 @@ public final class JqMapper {
         // wire forms. byte[] must especially not reach ArrayMapping (its wire
         // form is a Base64 string, not a JSON array).
         TypeConverter.Kind scalarKind = TypeConverter.resolveKind(type, type);
-        if (TypeConverter.WIRE_SCALAR_KINDS.contains(scalarKind)) {
+        if (TypeConverter.WIRE_SCALAR_KINDS.contains(scalarKind)
+                || scalarKind == TypeConverter.Kind.OPTIONAL) {
             @SuppressWarnings("unchecked")
             T result = (T) TypeConverter.convert(value, scalarKind, type, type, this);
             return result;

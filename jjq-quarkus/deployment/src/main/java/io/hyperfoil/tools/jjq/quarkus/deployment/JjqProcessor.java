@@ -1325,7 +1325,7 @@ public class JjqProcessor {
         return false;
     }
 
-    /** Unwrap Uni/CompletionStage/CompletableFuture response payloads. */
+    /** Unwrap async and RestResponse wrappers to the response payload. */
     private static org.jboss.jandex.Type unwrapAsync(org.jboss.jandex.Type type) {
         org.jboss.jandex.Type current = type;
         while (current.kind() == org.jboss.jandex.Type.Kind.PARAMETERIZED_TYPE) {
@@ -1333,7 +1333,8 @@ public class JjqProcessor {
             String raw = parameterized.name().toString();
             if (!raw.equals("io.smallrye.mutiny.Uni")
                     && !raw.equals(java.util.concurrent.CompletionStage.class.getName())
-                    && !raw.equals(java.util.concurrent.CompletableFuture.class.getName())) {
+                    && !raw.equals(java.util.concurrent.CompletableFuture.class.getName())
+                    && !raw.equals("org.jboss.resteasy.reactive.RestResponse")) {
                 break;
             }
             List<org.jboss.jandex.Type> args = parameterized.arguments();
@@ -3780,8 +3781,16 @@ public class JjqProcessor {
         if (!restClientPresent(capabilities, curateOutcome.getApplicationModel().getDependencies())) {
             return;
         }
+        List<String> clientBeans = new ArrayList<>(List.of(CLIENT_BODY_PROVIDER_CLASSES));
+        if (capabilities.isMissing(Capability.REST)) {
+            // Client-only applications never run registerRestProviders, and
+            // jjq-jakarta classes are outside application scanning, so the
+            // param converter needs an explicit bean registration here
+            // (issue #296 review).
+            clientBeans.add(JqValueParamConverterProvider.class.getName());
+        }
         additionalBeans.produce(AdditionalBeanBuildItem.builder()
-                .addBeanClasses(List.of(CLIENT_BODY_PROVIDER_CLASSES))
+                .addBeanClasses(clientBeans)
                 .setDefaultScope(SINGLETON)
                 .setUnremovable()
                 .build());

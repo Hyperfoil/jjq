@@ -3,6 +3,7 @@ package io.hyperfoil.tools.jjq.quarkus.deployment;
 import static io.restassured.RestAssured.given;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.nio.charset.StandardCharsets;
@@ -134,4 +135,44 @@ class JjqHttpParityTest {
                 .then()
                 .statusCode(400);
     }
+
+    @Test
+    void invalidCharsetIsRejected() throws Exception {
+        // RestAssured rejects the unknown charset before sending, so use the
+        // JDK client to exercise the server-side reader path.
+        java.net.http.HttpRequest request = java.net.http.HttpRequest.newBuilder()
+                .uri(java.net.URI.create("http://localhost:" + io.restassured.RestAssured.port
+                        + "/default-json"))
+                .header("Content-Type", "application/json; charset=no-such-charset")
+                .POST(java.net.http.HttpRequest.BodyPublishers.ofString(
+                        "{\"message\":\"hi\",\"count\":1}"))
+                .build();
+        int status = java.net.http.HttpClient.newHttpClient()
+                .send(request, java.net.http.HttpResponse.BodyHandlers.discarding())
+                .statusCode();
+        assertEquals(400, status);
+    }
+
+    @Test
+    void optionalBodyBindsWhenPresent() {
+        given()
+                .contentType("application/json")
+                .body("{\"message\":\"present\",\"count\":2}")
+                .when().post("/body-edge/optional")
+                .then()
+                .statusCode(200)
+                .body(equalTo("present"));
+    }
+
+    @Test
+    void primitiveBodyBindsWhenPresent() {
+        given()
+                .contentType("application/json")
+                .body("7")
+                .when().post("/body-edge/primitive")
+                .then()
+                .statusCode(200)
+                .body(equalTo("7"));
+    }
+
 }

@@ -87,7 +87,10 @@ public class JjqValueServerMessageBodyReader implements ServerMessageBodyReader<
             return null;
         }
         try {
-            bytes = CharsetSupport.toUtf8(bytes, mediaType);
+            java.nio.charset.Charset charset = CharsetSupport.charset(mediaType);
+            if (!CharsetSupport.isUtf8(charset)) {
+                bytes = CharsetSupport.toUtf8(bytes, charset);
+            }
         } catch (IllegalArgumentException e) {
             throw JqBadRequestException.of("Invalid JSON request body", e);
         }

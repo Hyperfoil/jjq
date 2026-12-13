@@ -61,13 +61,14 @@ public class JjqValueClientMessageBodyWriter implements MessageBodyWriter<JqValu
         if (value == null) {
             return;
         }
+        java.nio.charset.Charset charset = CharsetSupport.charset(mediaType);
         if (mapper != null && mapper.isPrettyPrint()) {
             CharsetSupport.write(entityStream,
-                    JqValues.toPrettyJsonString(value, PrettyPrintOptions.JACKSON), mediaType);
+                    JqValues.toPrettyJsonString(value, PrettyPrintOptions.JACKSON), charset);
             return;
         }
-        if (!CharsetSupport.isUtf8(mediaType)) {
-            CharsetSupport.write(entityStream, JqValues.serialize(value), mediaType);
+        if (!CharsetSupport.isUtf8(charset)) {
+            CharsetSupport.write(entityStream, JqValues.serialize(value), charset);
             return;
         }
         JqValues.serializeTo(value, entityStream);

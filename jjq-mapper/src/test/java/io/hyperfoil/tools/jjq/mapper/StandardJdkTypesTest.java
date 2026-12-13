@@ -367,8 +367,9 @@ class StandardJdkTypesTest {
         // Bounds contract intact (issue #289 review fix 1).
         assertThrows(IndexOutOfBoundsException.class,
                 () -> mapper.fromJsonStrict(json, 0, json.length + 1, java.util.Date.class));
-        // Empty slice: null, not OptionalInt.empty().
-        assertNull(mapper.fromJsonStrict(new byte[0], 0, 0, OptionalInt.class));
+        // Empty slice: empty optionals, null references (#296).
+        assertEquals(OptionalInt.empty(),
+                mapper.fromJsonStrict(new byte[0], 0, 0, OptionalInt.class));
         assertNull(mapper.fromJsonStrict(new byte[0], 0, 0, java.util.Date.class));
         // fromDocument routes wire scalars correctly.
         var doc = io.hyperfoil.tools.jjq.value.JqValues.parseDocument(json);

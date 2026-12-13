@@ -838,4 +838,16 @@ class JqMappedMessageBodyTest {
                                 .getBytes(StandardCharsets.UTF_8))));
     }
 
+
+    @Test
+    void readFrom_malformedNonUtf8IsBadRequest() {
+        @SuppressWarnings("unchecked")
+        Class<Object> target = (Class<Object>) (Class<?>) SimpleUser.class;
+        assertThrows(JqBadRequestException.class, () -> reader.readFrom(
+                target, SimpleUser.class, null,
+                new jakarta.ws.rs.core.MediaType("application", "json",
+                        java.util.Map.of("charset", "UTF-16")),
+                null, new ByteArrayInputStream(new byte[] { 0x00 })));
+    }
+
 }

@@ -121,13 +121,20 @@ public class JjqServerMessageBodyReader implements ServerMessageBodyReader<Objec
         JjqVertxBuffers.BodySlice slice = JjqVertxBuffers.readBodySlice(context);
         Type effectiveType = genericType != null ? genericType : type;
         MediaType requestMediaType = context.getRequestHeaders().getMediaType();
-        if (!CharsetSupport.isUtf8(requestMediaType)) {
+        java.nio.charset.Charset charset;
+        try {
+            charset = CharsetSupport.charset(requestMediaType);
+        } catch (IllegalArgumentException e) {
+            throw io.hyperfoil.tools.jjq.jakarta.JqBadRequestException
+                    .of("Invalid JSON request body", e);
+        }
+        if (!CharsetSupport.isUtf8(charset)) {
             // Non-UTF-8 request charset: transcode once, then take the
             // normal whole-array path (issue #296).
             byte[] utf8;
             try {
                 utf8 = CharsetSupport.toUtf8(slice.data(), slice.offset(),
-                        slice.length(), requestMediaType);
+                        slice.length(), charset);
             } catch (IllegalArgumentException e) {
                 throw io.hyperfoil.tools.jjq.jakarta.JqBadRequestException
                         .of("Invalid JSON request body", e);
@@ -153,7 +160,10 @@ public class JjqServerMessageBodyReader implements ServerMessageBodyReader<Objec
             throws IOException, WebApplicationException {
         byte[] bytes = JqMappedMessageBodyReader.readAllBytes(entityStream);
         try {
-            bytes = CharsetSupport.toUtf8(bytes, mediaType);
+            java.nio.charset.Charset charset = CharsetSupport.charset(mediaType);
+            if (!CharsetSupport.isUtf8(charset)) {
+                bytes = CharsetSupport.toUtf8(bytes, charset);
+            }
         } catch (IllegalArgumentException e) {
             throw io.hyperfoil.tools.jjq.jakarta.JqBadRequestException
                     .of("Invalid JSON request body", e);

@@ -505,4 +505,21 @@ class MapperDefaultsTest {
                 JqMapper.builder().register(sentinel)
                         .failOnEmptyBeans(true).build().toJson(u));
     }
+
+    @Test
+    void optionalMissingSlices() {
+        JqMapper mapper = JqMapper.builder().build();
+        byte[] padded = "xxnull".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        assertEquals(java.util.Optional.empty(),
+                mapper.fromJsonStrict(padded, 2, 4, java.util.Optional.class));
+        assertEquals(java.util.Optional.empty(),
+                mapper.fromJsonStrict(padded, 2, 4, (java.lang.reflect.Type)
+                        java.util.Optional.class));
+        assertEquals(java.util.Optional.empty(),
+                mapper.fromJsonStrict(new byte[0], 0, 0, java.util.Optional.class));
+        assertEquals(java.util.Optional.empty(),
+                mapper.fromJsonStrict(new byte[0], 0, 0, (java.lang.reflect.Type)
+                        java.util.Optional.class));
+    }
+
 }

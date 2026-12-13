@@ -295,8 +295,12 @@ public class JqMappedMessageBodyReader implements MessageBodyReader<Object> {
                             MultivaluedMap<String, String> httpHeaders,
                             InputStream entityStream) throws IOException, WebApplicationException {
         byte[] bytes = IoSupport.readAll(entityStream);
+        java.nio.charset.Charset charset;
         try {
-            bytes = CharsetSupport.toUtf8(bytes, mediaType);
+            charset = CharsetSupport.charset(mediaType);
+            if (!CharsetSupport.isUtf8(charset)) {
+                bytes = CharsetSupport.toUtf8(bytes, charset);
+            }
         } catch (IllegalArgumentException e) {
             throw JqBadRequestException.of("Invalid JSON request body", e);
         }

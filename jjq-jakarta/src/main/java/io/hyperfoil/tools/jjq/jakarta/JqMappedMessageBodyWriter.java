@@ -105,10 +105,11 @@ public class JqMappedMessageBodyWriter implements MessageBodyWriter<Object> {
         if (value == null) {
             return;
         }
-        if (!CharsetSupport.isUtf8(mediaType)) {
+        java.nio.charset.Charset charset = CharsetSupport.charset(mediaType);
+        if (!CharsetSupport.isUtf8(charset)) {
             // Non-UTF-8 response charset: encode the document directly
             // instead of streaming UTF-8 bytes (issue #296).
-            CharsetSupport.write(entityStream, mapper.toJson(value), mediaType);
+            CharsetSupport.write(entityStream, mapper.toJson(value), charset);
             return;
         }
         BytOutput out = JqValues.acquireByteBuffer();

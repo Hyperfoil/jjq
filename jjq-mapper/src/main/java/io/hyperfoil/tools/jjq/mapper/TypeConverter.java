@@ -149,15 +149,6 @@ public final class TypeConverter {
             Kind.BYTE_BUFFER, Kind.BIT_SET, Kind.STRING_VALUE);
 
     /**
-     * Resolve the conversion kind for a target type at introspection time.
-     * This replaces the if/else chain in the old toJava() with a single
-     * enum constant that can be dispatched via switch.
-     *
-     * @param targetType  the raw target class
-     * @param genericType the generic type (may carry type arguments)
-     * @return the resolved conversion kind
-     */
-    /**
      * Value for a missing (empty or JSON {@code null}) document: empty
      * optionals, null references. Used by the strict byte overloads so a
      * top-level {@code Optional<T>} target binds {@link Optional#empty()}
@@ -183,6 +174,15 @@ public final class TypeConverter {
         return null;
     }
 
+    /**
+     * Resolve the conversion kind for a target type at introspection time.
+     * This replaces the if/else chain in the old toJava() with a single
+     * enum constant that can be dispatched via switch.
+     *
+     * @param targetType  the raw target class
+     * @param genericType the generic type (may carry type arguments)
+     * @return the resolved conversion kind
+     */
     public static Kind resolveKind(Class<?> targetType, Type genericType) {
         if (targetType == Optional.class) return Kind.OPTIONAL;
         // byte[]/char[] have their own wire forms (issue #289): Base64 string

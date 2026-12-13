@@ -78,12 +78,13 @@ public class JjqValueServerMessageBodyWriter implements ServerMessageBodyWriter<
         // and re-pay the full doubling chain on every large response).
         BytOutput out = JqValues.acquireByteBufferFor(value.estimatedSizeInBytes());
         try {
-            MediaType responseMediaType = context.getResponseMediaType();
-            if (!CharsetSupport.isUtf8(responseMediaType)) {
+            java.nio.charset.Charset charset = CharsetSupport.charset(
+                    context.getResponseMediaType());
+            if (!CharsetSupport.isUtf8(charset)) {
                 String json = mapper != null && mapper.isPrettyPrint()
                         ? JqValues.toPrettyJsonString(value, PrettyPrintOptions.JACKSON)
                         : JqValues.serialize(value);
-                out.writeBytes(json.getBytes(CharsetSupport.charset(responseMediaType)));
+                out.writeBytes(json.getBytes(charset));
             } else if (mapper != null && mapper.isPrettyPrint()) {
                 out.writeUTF8(JqValues.toPrettyJsonString(value, PrettyPrintOptions.JACKSON));
             } else {
@@ -104,13 +105,14 @@ public class JjqValueServerMessageBodyWriter implements ServerMessageBodyWriter<
         if (value == null) {
             return;
         }
+        java.nio.charset.Charset charset = CharsetSupport.charset(mediaType);
         if (mapper != null && mapper.isPrettyPrint()) {
             CharsetSupport.write(entityStream,
-                    JqValues.toPrettyJsonString(value, PrettyPrintOptions.JACKSON), mediaType);
+                    JqValues.toPrettyJsonString(value, PrettyPrintOptions.JACKSON), charset);
             return;
         }
-        if (!CharsetSupport.isUtf8(mediaType)) {
-            CharsetSupport.write(entityStream, JqValues.serialize(value), mediaType);
+        if (!CharsetSupport.isUtf8(charset)) {
+            CharsetSupport.write(entityStream, JqValues.serialize(value), charset);
             return;
         }
         JqValues.serializeTo(value, entityStream);

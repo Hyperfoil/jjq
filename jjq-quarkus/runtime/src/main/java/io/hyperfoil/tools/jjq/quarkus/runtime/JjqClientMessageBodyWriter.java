@@ -97,9 +97,9 @@ public class JjqClientMessageBodyWriter implements MessageBodyWriter<Object> {
         if (value == null) {
             return;
         }
-        if (!CharsetSupport.isUtf8(mediaType)) {
-            entityStream.write(mapper.toJson(value)
-                    .getBytes(CharsetSupport.charset(mediaType)));
+        java.nio.charset.Charset charset = CharsetSupport.charset(mediaType);
+        if (!CharsetSupport.isUtf8(charset)) {
+            entityStream.write(mapper.toJson(value).getBytes(charset));
             return;
         }
         BytOutput out = JqValues.acquireByteBuffer();

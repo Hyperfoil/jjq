@@ -44,8 +44,9 @@ public class JqValueMessageBodyWriter implements MessageBodyWriter<JqValue> {
         if (value == null) {
             return;
         }
-        if (!CharsetSupport.isUtf8(mediaType)) {
-            CharsetSupport.write(entityStream, JqValues.serialize(value), mediaType);
+        java.nio.charset.Charset charset = CharsetSupport.charset(mediaType);
+        if (!CharsetSupport.isUtf8(charset)) {
+            CharsetSupport.write(entityStream, JqValues.serialize(value), charset);
             return;
         }
         JqValues.serializeTo(value, entityStream);
