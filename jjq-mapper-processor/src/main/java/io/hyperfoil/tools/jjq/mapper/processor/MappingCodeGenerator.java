@@ -576,8 +576,13 @@ final class MappingCodeGenerator {
             if (comp.ignored() || comp.skipDeserialize()) continue;
             sb.append("        ").append(comp.typeName()).append(" _v").append(i)
               .append(" = ").append(defaultLiteral(comp.typeName())).append(";\n");
+            String viewExpr = creator != null && !creator.delegating()
+                    && i < creator.params().size()
+                    ? creatorViewExpr(creator.params().get(i).name(),
+                            creator.params().get(i).views())
+                    : viewExpr(comp.name(), comp.views());
             sb.append("        if (GeneratedMapping.viewAllows(mapper, ")
-              .append(viewExpr(comp.name(), comp.views())).append(")) {\n");
+              .append(viewExpr).append(")) {\n");
             sb.append("            try {\n");
             sb.append("                _v").append(i).append(" = ");
             generateExtraction(sb, comp, deserApply(comp, slowPathDirect), typeRefs);

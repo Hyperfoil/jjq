@@ -4974,6 +4974,44 @@ class JqMapperProcessorTest {
     }
 
     @Test
+    void recordCreatorParameterViewsAreUsedForDeserialization() throws Exception {
+        String source = """
+                package test;
+                import io.hyperfoil.tools.jjq.mapper.JqCreator;
+                import io.hyperfoil.tools.jjq.mapper.JqMapped;
+                import io.hyperfoil.tools.jjq.mapper.JqName;
+                import io.hyperfoil.tools.jjq.mapper.JqView;
+                @JqMapped
+                public record RecordCreator(
+                        @JqView(Public.class) String name,
+                        String secret) {
+                    @JqCreator
+                    public RecordCreator(
+                            @JqName("name") @JqView(Internal.class) String name,
+                            @JqName("secret") @JqView(Public.class) String secret) {
+                        this.name = name;
+                        this.secret = secret;
+                    }
+                    public interface Public {}
+                    public interface Internal {}
+                }
+                """;
+        Class<?> type = compileAndLoad("test.RecordCreator", source);
+        Class<?> mappingClass = Class.forName("test.RecordCreator_JqMapping", true,
+                type.getClassLoader());
+        var mapping = (io.hyperfoil.tools.jjq.mapper.GeneratedMapping<?>) mappingClass
+                .getDeclaredConstructor().newInstance();
+        JqMapper mapper = JqMapper.builder().register(mapping).build();
+        Class<?> publicView = Class.forName("test.RecordCreator$Public", true,
+                type.getClassLoader());
+        Object value = mapper.fromJsonWithView("{\"name\":\"n\",\"secret\":\"s\"}",
+                type, publicView);
+        assertNull(type.getMethod("name").invoke(value),
+                "creator parameter Internal view must exclude name");
+        assertEquals("s", type.getMethod("secret").invoke(value));
+    }
+
+    @Test
     void creatorParameterViewsDoNotCollideWithPropertyViews() throws Exception {
         String source = """
                 package test;
@@ -5062,7 +5100,7 @@ class JqMapperProcessorTest {
                 import com.fasterxml.jackson.annotation.JsonView;
                 @JqMapped
                 public record BothViews(
-                        @JqView(Public.class) @JsonView(Internal.class) String value) {
+                        @JsonView(Internal.class) @JqView(Public.class) String value) {
                     public interface Public {}
                     public interface Internal {}
                 }
