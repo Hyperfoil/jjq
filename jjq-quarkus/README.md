@@ -147,9 +147,10 @@ User get() { ... }
 
 Endpoint and body-parameter annotations are resolved once per Java method
 and cached, so endpoints without views pay one map lookup and never enter
-the view-filtered path. View-bound mapping intentionally uses reflection:
-generated mappings, compiled enum bindings and direct readers bake a fixed
-property set and cannot express view filtering. The mapper API exposes
+the view-filtered path. `@JqMapped` types use their generated mapping's
+view guards when the processor emitted them; older generated classes, POJO
+builders, and identity mappings fall back to the reflection mapping. Direct
+byte readers stay bypassed under a view. The mapper API exposes
 `withView(Class)`, `toJsonWithView`, `toJsonBytesWithView`,
 `toJqValueWithView`, `fromJsonWithView`, and
 `Builder.defaultViewInclusion(boolean)` for non-REST callers.

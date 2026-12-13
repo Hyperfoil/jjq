@@ -74,6 +74,8 @@ final class MappingCodeGenerator {
         sb.append("public final class ").append(mappingClassName);
         sb.append(" extends GeneratedMapping<").append(recordSimpleName).append("> {\n\n");
 
+        emitViewSupport(sb, components, deser, required);
+
         // Slow-path direct lookups: with no @JqField program anywhere in the
         // bound fields (and no delegating creator), the object-shape gate
         // guarantees null/JqNull/JqObject at extraction, where
@@ -364,7 +366,8 @@ final class MappingCodeGenerator {
                     p.name(), p.jsonName(), p.typeName(),
                     JqMapperProcessor.fieldProgram(p.jsonName()),
                     false, false, "ALWAYS", p.converterClass(), false, false,
-                    false, false, null, p.converterField(), java.util.List.of(), null, false));
+                    false, false, null, p.converterField(), java.util.List.of(), null, false,
+                    p.views()));
         }
         return list;
     }
@@ -403,6 +406,9 @@ final class MappingCodeGenerator {
                 : "new " + recordSimpleName + "(";
         sb.append("    @Override\n");
         sb.append("    public ").append(recordSimpleName).append(" fromJqValue(JqValue input, JqMapper mapper) {\n");
+        if (creator == null || !creator.delegating()) {
+            sb.append("        if (mapper.activeView() != null) return fromJqValueWithView(input, mapper);\n");
+        }
         emitObjectShapeGate(sb, recordSimpleName, components.stream()
                 .filter(c -> !c.ignored() && !c.skipDeserialize())
                 .anyMatch(JqMapperProcessor.ComponentInfo::hasJqField));
@@ -537,6 +543,88 @@ final class MappingCodeGenerator {
             }
         }
         sb.append("    }\n\n");
+        if (creator == null || !creator.delegating()) {
+            generateFromJqValueWithView(sb, recordSimpleName, components, anyInfo, creator,
+                    required, typeRefs, slowPathDirect);
+        }
+    }
+
+    /** View-aware deserialization fallback (issue #297); generated, no reflection. */
+    private static void generateFromJqValueWithView(StringBuilder sb, String recordSimpleName,
+            List<JqMapperProcessor.ComponentInfo> components,
+            JqMapperProcessor.AnyInfo anyInfo,
+            JqMapperProcessor.CreatorInfo creator,
+            List<String> required,
+            java.util.Map<String, String> typeRefs,
+            boolean slowPathDirect) {
+        String constructPrefix = creator != null ? creator.constructPrefix()
+                : "new " + recordSimpleName + "(";
+        sb.append("    private ").append(recordSimpleName)
+          .append(" fromJqValueWithView(JqValue input, JqMapper mapper) {\n");
+        emitObjectShapeGate(sb, recordSimpleName, components.stream()
+                .filter(c -> !c.ignored() && !c.skipDeserialize())
+                .anyMatch(JqMapperProcessor.ComponentInfo::hasJqField));
+        if (!anyInfo.hasSetter()) {
+            generateStrictCheck(sb, recordSimpleName);
+        }
+        if (!required.isEmpty()) {
+            sb.append("        GeneratedMapping.checkRequiredForView(input, _REQUIRED, "
+                    + "_REQUIRED_VIEWS, mapper, \"").append(recordSimpleName).append("\");\n");
+        }
+        for (int i = 0; i < components.size(); i++) {
+            var comp = components.get(i);
+            if (comp.ignored() || comp.skipDeserialize()) continue;
+            sb.append("        ").append(comp.typeName()).append(" _v").append(i)
+              .append(" = ").append(defaultLiteral(comp.typeName())).append(";\n");
+            sb.append("        if (GeneratedMapping.viewAllows(mapper, ")
+              .append(viewExpr(comp.name(), comp.views())).append(")) {\n");
+            sb.append("            try {\n");
+            sb.append("                _v").append(i).append(" = ");
+            generateExtraction(sb, comp, deserApply(comp, slowPathDirect), typeRefs);
+            sb.append(";\n");
+            sb.append("            } catch (io.hyperfoil.tools.jjq.mapper.JqMapperException _e) {\n");
+            sb.append("                throw _e.prependPath(\"").append(escapeJava(comp.jsonName()))
+              .append("\");\n");
+            sb.append("            }\n");
+            sb.append("        }\n");
+        }
+        if (anyInfo.hasSetter()) {
+            sb.append("        ").append(recordSimpleName).append(" instance;\n");
+            sb.append("        try {\n");
+            sb.append("            instance = ").append(constructPrefix).append("\n");
+        } else {
+            sb.append("        try {\n");
+            sb.append("            return ").append(constructPrefix).append("\n");
+        }
+        for (int i = 0; i < components.size(); i++) {
+            var comp = components.get(i);
+            sb.append("            ");
+            if (comp.ignored() || comp.skipDeserialize()) {
+                sb.append(defaultLiteral(comp.typeName()));
+            } else {
+                sb.append("_v").append(i);
+            }
+            if (i < components.size() - 1) sb.append(",");
+            sb.append("\n");
+        }
+        if (anyInfo.hasSetter()) {
+            sb.append("        );\n");
+            if (creator != null) {
+                emitCreatorCatch(sb, "        ", recordSimpleName, creator.label());
+            } else {
+                emitConstructCatch(sb, "        ", recordSimpleName);
+            }
+            generateAnySetterForward(sb, "instance", recordSimpleName, anyInfo, typeRefs);
+            sb.append("        return instance;\n");
+        } else {
+            sb.append("        );\n");
+            if (creator != null) {
+                emitCreatorCatch(sb, "        ", recordSimpleName, creator.label());
+            } else {
+                emitConstructCatch(sb, "        ", recordSimpleName);
+            }
+        }
+        sb.append("    }\n\n");
     }
 
     /**
@@ -585,6 +673,7 @@ final class MappingCodeGenerator {
         sb.append("    @Override\n");
         sb.append("    public ").append(recordSimpleName)
           .append(" fromDocument(io.hyperfoil.tools.jjq.value.JqDocument doc, JqMapper mapper) {\n");
+        sb.append("        if (mapper.activeView() != null) return null;\n");
         sb.append("        if (mapper.isFailOnUnknownProperties()) return null;\n");
         emitSparseBody(sb, recordSimpleName, components, "doc", typeRefs);
         sb.append("    }\n\n");
@@ -593,6 +682,7 @@ final class MappingCodeGenerator {
         sb.append("    @Override\n");
         sb.append("    public ").append(recordSimpleName)
           .append(" fromJsonBytes(byte[] json, JqMapper mapper) {\n");
+        sb.append("        if (mapper.activeView() != null) return null;\n");
         sb.append("        if (mapper.isFailOnUnknownProperties()) return null;\n");
         if (bindCount >= 5) {
             sb.append("        return fromDocument(io.hyperfoil.tools.jjq.value.JqValues.parseDocument(json), mapper);\n");
@@ -988,6 +1078,117 @@ final class MappingCodeGenerator {
         }
     }
 
+    /** View constants + supportsViews override for generated classes (#297). */
+    private static void emitViewSupport(StringBuilder sb,
+            List<JqMapperProcessor.ComponentInfo> components,
+            List<JqMapperProcessor.ComponentInfo> deser,
+            List<String> required) {
+        var byName = new java.util.LinkedHashMap<String, java.util.List<String>>();
+        var byJson = new java.util.LinkedHashMap<String, java.util.List<String>>();
+        for (var comp : components) {
+            collectViews(byName, byJson, comp.name(), comp.jsonName(), comp.views());
+        }
+        for (var comp : deser) {
+            collectViews(byName, byJson, comp.name(), comp.jsonName(), comp.views());
+        }
+        for (var entry : byName.entrySet()) {
+            sb.append("    private static final Class<?>[] ").append(viewConst(entry.getKey()))
+              .append(" = ");
+            appendViewArray(sb, entry.getValue());
+            sb.append(";\n");
+        }
+        sb.append("\n    @Override\n");
+        sb.append("    public boolean supportsViews() { return true; }\n\n");
+        if (!required.isEmpty()) {
+            sb.append("    private static final Class<?>[][] _REQUIRED_VIEWS = {");
+            for (int i = 0; i < required.size(); i++) {
+                if (i > 0) sb.append(", ");
+                var views = byJson.get(required.get(i));
+                String name = byName.entrySet().stream()
+                        .filter(e -> e.getValue() == views)
+                        .map(java.util.Map.Entry::getKey).findFirst().orElse(null);
+                sb.append(views == null ? "null"
+                        : name != null ? viewConst(name) : "new Class<?>[0]");
+            }
+            sb.append("};\n\n");
+        }
+    }
+
+    private static void collectViews(java.util.Map<String, java.util.List<String>> byName,
+            java.util.Map<String, java.util.List<String>> byJson, String name, String jsonName,
+            java.util.List<String> views) {
+        if (views == null) return;
+        byName.putIfAbsent(name, views);
+        byJson.putIfAbsent(jsonName, views);
+    }
+
+    private static String viewConst(String name) {
+        return "_VIEWS_" + name.toUpperCase(java.util.Locale.ROOT);
+    }
+
+    private static String viewExpr(String name, java.util.List<String> views) {
+        return views == null ? "null" : viewConst(name);
+    }
+
+    private static void appendViewArray(StringBuilder sb, java.util.List<String> views) {
+        if (views.isEmpty()) {
+            sb.append("new Class<?>[0]");
+            return;
+        }
+        sb.append("new Class<?>[] { ");
+        for (int i = 0; i < views.size(); i++) {
+            if (i > 0) sb.append(", ");
+            sb.append(views.get(i)).append(".class");
+        }
+        sb.append(" }");
+    }
+
+    /** View constants + supportsViews override for generated POJOs (#297). */
+    private static void emitPojoViewSupport(StringBuilder sb,
+            List<JqMapperProcessor.PropertyInfo> properties,
+            JqMapperProcessor.CreatorInfo creator,
+            List<String> required, boolean hasBuilder) {
+        if (hasBuilder) {
+            // Builder terminal/build chains cannot be guarded field-by-field
+            // without duplicating the builder model; use the reflection path.
+            sb.append("    @Override\n");
+            sb.append("    public boolean supportsViews() { return false; }\n\n");
+            return;
+        }
+        var byName = new java.util.LinkedHashMap<String, java.util.List<String>>();
+        var byJson = new java.util.LinkedHashMap<String, java.util.List<String>>();
+        for (var prop : properties) {
+            collectViews(byName, byJson, prop.name(), prop.jsonName(), prop.views());
+        }
+        if (creator != null) {
+            for (var param : creator.params()) {
+                collectViews(byName, byJson, param.name(), param.jsonName(), param.views());
+            }
+        }
+        for (var entry : byName.entrySet()) {
+            sb.append("    private static final Class<?>[] ").append(viewConst(entry.getKey()))
+              .append(" = ");
+            appendViewArray(sb, entry.getValue());
+            sb.append(";\n");
+        }
+        sb.append("\n    @Override\n");
+        sb.append("    public boolean supportsViews() { return true; }\n\n");
+        if (!required.isEmpty()) {
+            sb.append("    private static final Class<?>[][] _REQUIRED_VIEWS = {");
+            for (int i = 0; i < required.size(); i++) {
+                if (i > 0) sb.append(", ");
+                var views = byJson.get(required.get(i));
+                String name = null;
+                for (var entry : byName.entrySet()) {
+                    if (entry.getValue() == views) { name = entry.getKey(); break; }
+                }
+                sb.append(views == null ? "null"
+                        : name != null ? viewConst(name) : "new Class<?>[0]");
+            }
+            sb.append("};\n\n");
+        }
+    }
+
     private static void generateToJqValue(StringBuilder sb, String recordSimpleName,
                                             List<JqMapperProcessor.ComponentInfo> components,
                                             JqMapperProcessor.AnyInfo anyInfo, EnumWires wires) {
@@ -997,6 +1198,7 @@ final class MappingCodeGenerator {
 
         sb.append("    @Override\n");
         sb.append("    public JqValue toJqValue(").append(recordSimpleName).append(" instance, JqMapper mapper) {\n");
+        sb.append("        if (mapper.activeView() != null) return toJqValueWithView(instance, mapper);\n");
 
         if (!hasInclusion && !anyInfo.hasGetter()) {
             // Fast path: no inclusion filtering, keys unique — use putUnchecked
@@ -1040,6 +1242,45 @@ final class MappingCodeGenerator {
             sb.append("        return _b.build();\n");
         }
 
+        sb.append("    }\n\n");
+        generateToJqValueWithView(sb, recordSimpleName, components, anyInfo, wires);
+    }
+
+    /** View-aware serialization fallback (issue #297); generated, no reflection. */
+    private static void generateToJqValueWithView(StringBuilder sb, String recordSimpleName,
+            List<JqMapperProcessor.ComponentInfo> components,
+            JqMapperProcessor.AnyInfo anyInfo, EnumWires wires) {
+        int activeCount = (int) components.stream().filter(c -> !c.ignored()).count();
+        sb.append("    private JqValue toJqValueWithView(").append(recordSimpleName)
+          .append(" instance, JqMapper mapper) {\n");
+        sb.append("        var _b = JqObject.builder(").append(activeCount).append(");\n");
+        for (var comp : components) {
+            if (comp.ignored() || comp.skipSerialize()) continue;
+            String vc = viewExpr(comp.name(), comp.views());
+            sb.append("        if (GeneratedMapping.viewAllows(mapper, ").append(vc).append(")) {\n");
+            if ("ALWAYS".equals(comp.inclusion())) {
+                sb.append("            _b.putUnchecked(\"").append(escapeJava(comp.jsonName()))
+                  .append("\", ");
+                generateSerializationValue(sb, comp, "instance." + comp.name() + "()", wires);
+                sb.append(");\n");
+            } else {
+                sb.append("            var _f_").append(comp.name()).append(" = instance.")
+                  .append(comp.name()).append("();\n");
+                String condition = inclusionCondition(comp.inclusion(),
+                        "_f_" + comp.name(), comp.typeName());
+                sb.append("            if (").append(condition).append(") {\n");
+                sb.append("                _b.putUnchecked(\"").append(escapeJava(comp.jsonName()))
+                  .append("\", ");
+                generateSerializationValue(sb, comp, "_f_" + comp.name(), wires);
+                sb.append(");\n            }\n");
+            }
+            sb.append("        }\n");
+        }
+        if (anyInfo.hasGetter()) {
+            sb.append("        putExtras(_b, instance.").append(anyInfo.getterName())
+              .append("(), mapper);\n");
+        }
+        sb.append("        return _b.build();\n");
         sb.append("    }\n\n");
     }
 
@@ -1486,6 +1727,7 @@ final class MappingCodeGenerator {
         sb.append("    @Override\n");
         sb.append("    public void appendJson(").append(recordSimpleName)
           .append(" instance, ").append(outputType).append(" _sb, JqMapper mapper) {\n");
+        sb.append("        if (mapper.activeView() != null) { toJqValue(instance, mapper).appendTo(_sb); return; }\n");
         if (anyInfo.hasGetter()) {
             // Any-getter extras need tree materialization — fall back (issue #87).
             // Emitting only the fallback: body after return would be unreachable code.
@@ -1699,6 +1941,7 @@ final class MappingCodeGenerator {
         sb.append("    @Override\n");
         sb.append("    public void appendJsonBytes(").append(recordSimpleName)
           .append(" instance, io.hyperfoil.tools.jjq.value.BytOutput _out, JqMapper mapper) {\n");
+        sb.append("        if (mapper.activeView() != null) { toJqValue(instance, mapper).appendToBytes(_out); return; }\n");
         if (anyInfo.hasGetter()) {
             // Any-getter extras need tree materialization — fall back (issue #87).
             // Emitting only the fallback: body after return would be unreachable code.
@@ -2094,7 +2337,8 @@ final class MappingCodeGenerator {
         return new JqMapperProcessor.PropertyInfo(
                 "_anyValue", "_anyValue", valueTypeName, null, false, false,
                 null, null, false, "ALWAYS", null, false, false,
-                false, false, false, false, null, null, java.util.List.of(), null, false, false);
+                false, false, false, false, null, null, java.util.List.of(), null, false, false,
+                null);
     }
 
     /** Return the Java default value literal for a type name. */
@@ -2390,6 +2634,7 @@ final class MappingCodeGenerator {
         sb.append(" */\n");
         sb.append("public final class ").append(mappingClassName);
         sb.append(" extends GeneratedMapping<").append(classSimpleName).append("> {\n\n");
+        emitPojoViewSupport(sb, properties, creator, required, builder != null);
 
         // Static JqProgram fields for custom @JqField expressions only;
         // direct fields use tryGet with interned literal keys (no program needed)
@@ -2553,6 +2798,9 @@ final class MappingCodeGenerator {
         // fromJqValue: no-arg constructor + setters (or creator)
         sb.append("    @Override\n");
         sb.append("    public ").append(classSimpleName).append(" fromJqValue(JqValue input, JqMapper mapper) {\n");
+        if (!hasPojoDelegating && !hasBuilder) {
+            sb.append("        if (mapper.activeView() != null) return fromJqValueWithView(input, mapper);\n");
+        }
         if (hasPojoDelegating) {
             // Delegating creator owns binding: null stays lenient, objects
             // mismatch (creator validation cannot be bypassed), scalars convert.
@@ -2752,6 +3000,10 @@ final class MappingCodeGenerator {
         }
         sb.append("        return instance;\n");
         sb.append("    }\n\n");
+        if (!hasPojoDelegating && !hasBuilder) {
+            generatePojoFromJqValueWithView(sb, classSimpleName, properties, anyInfo,
+                    creator, required, creatorWires, typeRefs);
+        }
         }
 
         // toJqValue: getter calls (serialization iterates the ordered view;
@@ -2807,6 +3059,7 @@ final class MappingCodeGenerator {
 
         sb.append("    @Override\n");
         sb.append("    public JqValue toJqValue(").append(classSimpleName).append(" instance, JqMapper mapper) {\n");
+        sb.append("        if (mapper.activeView() != null) return toJqValueWithView(instance, mapper);\n");
 
         if (!hasInclusion && !anyInfo.hasGetter()) {
             // Fast path: no inclusion filtering
@@ -2856,6 +3109,7 @@ final class MappingCodeGenerator {
         }
 
         sb.append("    }\n\n");
+        generatePojoToJqValueWithView(sb, classSimpleName, properties, anyInfo, wires);
 
         // appendJson — direct-to-JSON, bypasses JqValue tree
         generateAppendJsonForPojo(sb, classSimpleName, properties, anyInfo, mappedTypeNames, wires);
@@ -2889,6 +3143,143 @@ final class MappingCodeGenerator {
         return sb.toString();
     }
 
+    /** View-aware POJO deserialization fallback (issue #297); generated, no reflection. */
+    private static void generatePojoFromJqValueWithView(StringBuilder sb, String classSimpleName,
+            List<JqMapperProcessor.PropertyInfo> properties,
+            JqMapperProcessor.AnyInfo anyInfo,
+            JqMapperProcessor.CreatorInfo creator,
+            List<String> required,
+            java.util.Set<String> creatorWires,
+            java.util.Map<String, String> typeRefs) {
+        boolean hasCreator = creator != null && !creator.delegating();
+        sb.append("    private ").append(classSimpleName)
+          .append(" fromJqValueWithView(JqValue input, JqMapper mapper) {\n");
+        emitObjectShapeGate(sb, classSimpleName, properties.stream()
+                .filter(p -> !p.ignored() && !p.skipDeserialize())
+                .anyMatch(JqMapperProcessor.PropertyInfo::hasJqField));
+        if (!anyInfo.hasSetter()) {
+            generateStrictCheck(sb, classSimpleName);
+        }
+        if (!required.isEmpty()) {
+            sb.append("        GeneratedMapping.checkRequiredForView(input, _REQUIRED, "
+                    + "_REQUIRED_VIEWS, mapper, \"").append(classSimpleName).append("\");\n");
+        }
+        if (hasCreator) {
+            for (int i = 0; i < creator.params().size(); i++) {
+                var param = creator.params().get(i);
+                sb.append("        ").append(param.typeName()).append(" _carg").append(i)
+                  .append(" = ").append(defaultLiteral(param.typeName())).append(";\n");
+                sb.append("        if (GeneratedMapping.viewAllows(mapper, ")
+                  .append(viewExpr(param.name(), param.views())).append(")) {\n");
+                sb.append("            try {\n");
+                sb.append("                _carg").append(i).append(" = ")
+                  .append(buildExtraction(creatorProperty(param),
+                          "input.tryGet(C_" + param.name().toUpperCase()
+                                  + ").orElse(JqNull.NULL)", typeRefs)).append(";\n");
+                sb.append("            } catch (io.hyperfoil.tools.jjq.mapper.JqMapperException _e) {\n");
+                sb.append("                throw _e.prependPath(\"").append(escapeJava(param.jsonName()))
+                  .append("\");\n");
+                sb.append("            }\n");
+                sb.append("        }\n");
+            }
+            sb.append("        ").append(classSimpleName).append(" instance;\n");
+            sb.append("        try {\n");
+            sb.append("            instance = ").append(creator.constructPrefix()).append("\n");
+            for (int i = 0; i < creator.params().size(); i++) {
+                sb.append("                    _carg").append(i);
+                if (i < creator.params().size() - 1) sb.append(",");
+                sb.append("\n");
+            }
+            sb.append("            );\n");
+            emitCreatorCatch(sb, "        ", classSimpleName, creator.label());
+        } else {
+            sb.append("        ").append(classSimpleName).append(" instance;\n");
+            sb.append("        try {\n");
+            sb.append("            instance = new ").append(classSimpleName).append("();\n");
+            emitConstructCatch(sb, "        ", classSimpleName);
+        }
+        for (var prop : properties) {
+            if (prop.ignored() || prop.skipDeserialize()) continue;
+            if (creatorWires.contains(prop.jsonName())) continue;
+            if (pojoWriteStatement(prop, "null") == null) continue;
+            String vc = viewExpr(prop.name(), prop.views());
+            sb.append("        if (GeneratedMapping.viewAllows(mapper, ").append(vc).append(")) {\n");
+            if (prop.hasJqField()) {
+                sb.append("            try {\n");
+                sb.append("                ").append(pojoWriteStatement(prop,
+                        buildExtraction(prop, "P_" + prop.name().toUpperCase() + ".apply(input)",
+                                typeRefs))).append("\n");
+                sb.append("            } catch (io.hyperfoil.tools.jjq.mapper.JqMapperException _e) {\n");
+                sb.append("                throw _e.prependPath(\"").append(escapeJava(prop.jsonName()))
+                  .append("\");\n");
+                sb.append("            }\n");
+            } else {
+                sb.append("            var _v_").append(prop.name()).append(" = input.tryGet(K_")
+                  .append(prop.name().toUpperCase()).append(");\n");
+                for (String alias : prop.aliases()) {
+                    sb.append("            if (_v_").append(prop.name())
+                      .append(".isEmpty()) _v_").append(prop.name()).append(" = input.tryGet(\"")
+                      .append(escapeJava(alias)).append("\");\n");
+                }
+                sb.append("            if (_v_").append(prop.name()).append(".isPresent()) {\n");
+                sb.append("                try {\n");
+                sb.append("                    ").append(pojoWriteStatement(prop,
+                        buildExtraction(prop, "_v_" + prop.name() + ".get()", typeRefs))).append("\n");
+                sb.append("                } catch (io.hyperfoil.tools.jjq.mapper.JqMapperException _e) {\n");
+                sb.append("                    throw _e.prependPath(\"")
+                  .append(escapeJava(prop.jsonName())).append("\");\n");
+                sb.append("                }\n");
+                sb.append("            }\n");
+            }
+            sb.append("        }\n");
+        }
+        if (anyInfo.hasSetter()) {
+            generateAnySetterForward(sb, "instance", classSimpleName, anyInfo, typeRefs);
+        }
+        sb.append("        return instance;\n");
+        sb.append("    }\n\n");
+    }
+
+    /** View-aware POJO serialization fallback (issue #297); generated, no reflection. */
+    private static void generatePojoToJqValueWithView(StringBuilder sb, String classSimpleName,
+            List<JqMapperProcessor.PropertyInfo> properties,
+            JqMapperProcessor.AnyInfo anyInfo, EnumWires wires) {
+        int activeCount = (int) properties.stream().filter(p -> !p.ignored()).count();
+        sb.append("    private JqValue toJqValueWithView(").append(classSimpleName)
+          .append(" instance, JqMapper mapper) {\n");
+        sb.append("        var _b = JqObject.builder(").append(activeCount).append(");\n");
+        for (var prop : properties) {
+            if (prop.ignored() || prop.skipSerialize()) continue;
+            String readExpr = resolvePojoReadExpr(prop);
+            if (readExpr == null) continue;
+            sb.append("        if (GeneratedMapping.viewAllows(mapper, ")
+              .append(viewExpr(prop.name(), prop.views())).append(")) {\n");
+            if ("ALWAYS".equals(prop.inclusion())) {
+                sb.append("            _b.putUnchecked(\"").append(escapeJava(prop.jsonName()))
+                  .append("\", ");
+                generateSerializationValueForPojo(sb, prop, readExpr, wires);
+                sb.append(");\n");
+            } else {
+                sb.append("            var _f_").append(prop.name()).append(" = ")
+                  .append(readExpr).append(";\n");
+                String condition = inclusionCondition(prop.inclusion(),
+                        "_f_" + prop.name(), prop.typeName());
+                sb.append("            if (").append(condition).append(") {\n");
+                sb.append("                _b.putUnchecked(\"").append(escapeJava(prop.jsonName()))
+                  .append("\", ");
+                generateSerializationValueForPojo(sb, prop, "_f_" + prop.name(), wires);
+                sb.append(");\n            }\n");
+            }
+            sb.append("        }\n");
+        }
+        if (anyInfo.hasGetter()) {
+            sb.append("        putExtras(_b, ").append(anyGetterReadExpr(anyInfo))
+              .append(", mapper);\n");
+        }
+        sb.append("        return _b.build();\n");
+        sb.append("    }\n\n");
+    }
+
     /**
      * Generate appendJson for POJOs — same pattern as records but uses getter/field access.
      */
@@ -2915,6 +3306,7 @@ final class MappingCodeGenerator {
         sb.append("    @Override\n");
         sb.append("    public void appendJson(").append(classSimpleName)
           .append(" instance, ").append(outputType).append(" _sb, JqMapper mapper) {\n");
+        sb.append("        if (mapper.activeView() != null) { toJqValue(instance, mapper).appendTo(_sb); return; }\n");
         if (anyInfo.hasGetter()) {
             // Any-getter extras need tree materialization — fall back (issue #87).
             // Emitting only the fallback: body after return would be unreachable code.
@@ -2986,6 +3378,7 @@ final class MappingCodeGenerator {
         sb.append("    @Override\n");
         sb.append("    public void appendJsonBytes(").append(classSimpleName)
           .append(" instance, io.hyperfoil.tools.jjq.value.BytOutput _out, JqMapper mapper) {\n");
+        sb.append("        if (mapper.activeView() != null) { toJqValue(instance, mapper).appendToBytes(_out); return; }\n");
         if (anyInfo.hasGetter()) {
             // Any-getter extras need tree materialization — fall back (issue #87).
             // Emitting only the fallback: body after return would be unreachable code.
@@ -3385,7 +3778,8 @@ final class MappingCodeGenerator {
         return new JqMapperProcessor.PropertyInfo(
                 p.name(), p.jsonName(), p.typeName(), null, false, false,
                 null, null, false, "ALWAYS", p.converterClass(), false, false,
-                false, false, false, false, null, p.converterField(), java.util.List.of(), null, false, false);
+                false, false, false, false, null, p.converterField(), java.util.List.of(), null, false, false,
+                p.views());
     }
 
     /**

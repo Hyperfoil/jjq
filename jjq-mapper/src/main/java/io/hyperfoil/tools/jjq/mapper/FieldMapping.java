@@ -91,7 +91,9 @@ final class FieldMapping {
         this.aliases = aliases;
         this.rawValue = rawValue;
         this.unwrapped = unwrapped;
-        this.views = views != null && views.length > 0 ? views.clone() : null;
+        // Empty means an explicit annotation with no views: it stays
+        // distinct from null (unannotated) for default-view inclusion.
+        this.views = views != null ? views.clone() : null;
         this.conversionKind = ignored ? TypeConverter.Kind.DEFAULT
                                      : TypeConverter.resolveKind(type, genericType);
         this.generic = !ignored && carriesTypeVariable(genericType);
@@ -270,6 +272,19 @@ final class FieldMapping {
      *                             are included when a view is active
      * @return true when the property participates
      */
+    /** Declared view classes, or null when unannotated (defensive copy). */
+    Class<?>[] views() {
+        return views != null ? views.clone() : null;
+    }
+
+    /** Copy carrying the given view markers (creator metadata merge). */
+    FieldMapping withViews(Class<?>[] newViews) {
+        return new FieldMapping(name, jsonName, directFieldName, program, type, genericType,
+                getter, setter, constructorIndex, ignored, inclusion, customConverter,
+                skipSerialize, skipDeserialize, aliases, formatter, stringShaped, rawValue,
+                unwrapped, newViews);
+    }
+
     boolean visibleFor(Class<?> activeView, boolean defaultViewInclusion) {
         if (activeView == null) return true;
         if (views == null) return defaultViewInclusion;

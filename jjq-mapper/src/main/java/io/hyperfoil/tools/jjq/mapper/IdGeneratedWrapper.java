@@ -27,6 +27,13 @@ final class IdGeneratedWrapper<T> extends GeneratedMapping<T> {
     }
 
     @Override
+    public boolean supportsViews() {
+        // Identity adds shared-state registration around the delegate; keep
+        // the reflective ClassMapping fallback for view-bound calls.
+        return false;
+    }
+
+    @Override
     @SuppressWarnings("unchecked")
     public T fromJqValue(JqValue value, JqMapper mapper) {
         Object known = IdBindings.lookupDeser(value, idInfo, type().getSimpleName());

@@ -72,6 +72,7 @@ public class JjqServerMessageBodyWriter implements ServerMessageBodyWriter<Objec
 
     private final JqMapper mapper;
     private final boolean restReplacement;
+    private final JjqViewSupport.Cache views;
 
     /**
      * Creates the writer bound to the application's shared mapper and
@@ -98,6 +99,7 @@ public class JjqServerMessageBodyWriter implements ServerMessageBodyWriter<Objec
     JjqServerMessageBodyWriter(JqMapper mapper, boolean restReplacement) {
         this.mapper = mapper;
         this.restReplacement = restReplacement;
+        this.views = JjqViewSupport.cache(mapper);
     }
 
     private boolean cachedWriteable(Class<?> type, Type genericType) {
@@ -130,7 +132,7 @@ public class JjqServerMessageBodyWriter implements ServerMessageBodyWriter<Objec
             return;
         }
         JqMapper effective = mapper.withView(
-                JjqViewSupport.viewFor(context.getResteasyReactiveResourceInfo()));
+                views.methodView(context.getResteasyReactiveResourceInfo()));
         BytOutput out = JqValues.acquireByteBuffer();
         try {
             java.nio.charset.Charset charset = CharsetSupport.charset(
@@ -157,7 +159,7 @@ public class JjqServerMessageBodyWriter implements ServerMessageBodyWriter<Objec
         if (value == null) {
             return;
         }
-        JqMapper effective = mapper.withView(JjqViewSupport.viewFrom(annotations));
+        JqMapper effective = mapper.withView(JjqViewSupport.viewFrom(annotations, mapper));
         java.nio.charset.Charset charset = CharsetSupport.charset(mediaType);
         if (!CharsetSupport.isUtf8(charset)) {
             entityStream.write(effective.toJson(value).getBytes(charset));

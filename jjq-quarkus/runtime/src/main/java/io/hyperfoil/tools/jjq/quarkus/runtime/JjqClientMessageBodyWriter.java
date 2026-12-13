@@ -97,7 +97,8 @@ public class JjqClientMessageBodyWriter implements MessageBodyWriter<Object> {
         if (value == null) {
             return;
         }
-        JqMapper effective = mapper.withView(JjqViewSupport.viewFrom(annotations));
+        JqMapper effective = mapper.withView(
+                JjqViewSupport.viewFrom(annotations, mapper));
         java.nio.charset.Charset charset = CharsetSupport.charset(mediaType);
         if (!CharsetSupport.isUtf8(charset)) {
             entityStream.write(effective.toJson(value).getBytes(charset));

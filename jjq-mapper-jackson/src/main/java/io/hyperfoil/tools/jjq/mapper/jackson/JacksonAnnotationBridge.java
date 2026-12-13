@@ -91,6 +91,11 @@ public class JacksonAnnotationBridge implements AnnotationBridge {
     }
 
     @Override
+    public Class<?>[] resolveView(java.lang.annotation.Annotation annotation) {
+        return annotation instanceof JsonView view ? view.value() : null;
+    }
+
+    @Override
     public Class<?>[] resolveViews(AnnotatedElement element) {
         for (AnnotatedElement candidate : selfThenAccessors(element)) {
             JsonView view = candidate.getAnnotation(JsonView.class);

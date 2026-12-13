@@ -1,71 +1,89 @@
 package io.hyperfoil.tools.jjq.quarkus.runtime;
 
 import java.lang.annotation.Annotation;
-import java.lang.reflect.Method;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
 import io.hyperfoil.tools.jjq.jakarta.ViewSupport;
+import io.hyperfoil.tools.jjq.mapper.JqMapper;
 import org.jboss.resteasy.reactive.server.spi.ResteasyReactiveResourceInfo;
 
 /**
  * Per-resource-method view resolution for the Quarkus REST providers
- * (issue #297). The method and parameter annotations are inspected once
- * per Java method and cached, so endpoints without views pay one map lookup
- * and zero reflection.
+ * (issue #297). Caches are owned by the provider singletons; only
+ * {@code ResteasyReactiveResourceInfo} identity keys are retained (no
+ * {@code Method} reflection and no static app-class retention, so dev-mode
+ * reloads are safe).
  */
 final class JjqViewSupport {
-
-    private record MethodViews(Class<?> methodView,
-            Map<Class<?>, Class<?>> parameterViews) {
-    }
-
-    private static final ConcurrentHashMap<Method, MethodViews> CACHE =
-            new ConcurrentHashMap<>();
 
     private JjqViewSupport() {
     }
 
-    /** View declared on the resource method, or null. */
-    static Class<?> viewFor(ResteasyReactiveResourceInfo info) {
-        MethodViews views = views(info);
-        return views == null ? null : views.methodView();
-    }
-
     /**
-     * View for a body parameter: the method-level view wins, then the
-     * parameter's own annotation for the declared raw type.
+     * Create an instance cache bound to one provider's mapper.
+     *
+     * @param mapper the application mapper carrying the bridge registry
+     * @return a provider-local cache
      */
-    static Class<?> viewFor(ResteasyReactiveResourceInfo info, Class<?> parameterType) {
-        MethodViews views = views(info);
-        if (views == null) return null;
-        if (views.methodView() != null) return views.methodView();
-        return views.parameterViews().get(parameterType);
+    static Cache cache(JqMapper mapper) {
+        return new Cache(mapper);
     }
 
-    /** View declared by a provider's annotation array (portable routes). */
-    static Class<?> viewFrom(Annotation[] annotations) {
-        return ViewSupport.viewFrom(annotations);
-    }
+    /** Provider-local view cache; dies with the singleton on reload. */
+    static final class Cache {
 
-    private static MethodViews views(ResteasyReactiveResourceInfo info) {
-        if (info == null) return null;
-        Method method = info.getMethod();
-        if (method == null) {
-            return new MethodViews(ViewSupport.viewFrom(info.getAnnotations()), Map.of());
+        private final JqMapper mapper;
+        private final ConcurrentHashMap<ResteasyReactiveResourceInfo, MethodViews> cache =
+                new ConcurrentHashMap<>();
+
+        private Cache(JqMapper mapper) {
+            this.mapper = mapper;
         }
-        return CACHE.computeIfAbsent(method, key -> {
-            Class<?> methodView = ViewSupport.viewFrom(info.getAnnotations());
+
+        /** View declared on the resource method, or null. */
+        Class<?> methodView(ResteasyReactiveResourceInfo info) {
+            MethodViews views = views(info);
+            return views == null ? null : views.methodView();
+        }
+
+        /**
+         * View for a body parameter: its own annotation wins over a wider
+         * method-level view, falling back to the method view when absent.
+         */
+        Class<?> parameterView(ResteasyReactiveResourceInfo info, Class<?> parameterType) {
+            MethodViews views = views(info);
+            if (views == null) return null;
+            Class<?> parameterView = views.parameterViews().get(parameterType);
+            return parameterView != null ? parameterView : views.methodView();
+        }
+
+        private MethodViews views(ResteasyReactiveResourceInfo info) {
+            if (info == null) return null;
+            return cache.computeIfAbsent(info, this::build);
+        }
+
+        private MethodViews build(ResteasyReactiveResourceInfo info) {
+            Class<?> methodView = ViewSupport.viewFrom(info.getAnnotations(), mapper);
             Map<Class<?>, Class<?>> parameterViews = new LinkedHashMap<>();
             Class<?>[] parameterTypes = info.getParameterTypes();
             for (int i = 0; parameterTypes != null && i < parameterTypes.length; i++) {
-                Class<?> view = ViewSupport.viewFrom(info.getParameterAnnotations(i));
+                Class<?> view = ViewSupport.viewFrom(info.getParameterAnnotations(i), mapper);
                 if (view != null) {
                     parameterViews.putIfAbsent(parameterTypes[i], view);
                 }
             }
             return new MethodViews(methodView, Map.copyOf(parameterViews));
-        });
+        }
+    }
+
+    private record MethodViews(Class<?> methodView,
+            Map<Class<?>, Class<?>> parameterViews) {
+    }
+
+    /** First view declared by an annotation array (portable routes). */
+    static Class<?> viewFrom(Annotation[] annotations, JqMapper mapper) {
+        return ViewSupport.viewFrom(annotations, mapper);
     }
 }

@@ -4973,6 +4973,90 @@ class JqMapperProcessorTest {
         assertFalse(out.contains("\"extras\""), out);
     }
 
+    @Test
+    void generatedPojoSupportsViews() throws Exception {
+        String source = """
+                package test;
+                import io.hyperfoil.tools.jjq.mapper.JqMapped;
+                import io.hyperfoil.tools.jjq.mapper.JqView;
+                import com.fasterxml.jackson.annotation.JsonView;
+                @JqMapped
+                public class ViewedPojo {
+                    @JqView(Public.class) public String name;
+                    @JsonView(Internal.class) public String secret;
+                    public String plain;
+                    public interface Public {}
+                    public interface Internal extends Public {}
+                }
+                """;
+        Class<?> type = compileAndLoad("test.ViewedPojo", source);
+        Class<?> mappingClass = Class.forName("test.ViewedPojo_JqMapping", true, type.getClassLoader());
+        var mapping = (io.hyperfoil.tools.jjq.mapper.GeneratedMapping<?>) mappingClass
+                .getDeclaredConstructor().newInstance();
+        assertTrue(mapping.supportsViews(), "generated POJO mapping must emit view guards");
+        JqMapper mapper = JqMapper.builder()
+                .bridge(new io.hyperfoil.tools.jjq.mapper.jackson.JacksonAnnotationBridge())
+                .register(mapping)
+                .build();
+        Class<?> publicView = Class.forName("test.ViewedPojo$Public", true, type.getClassLoader());
+        String json = "{\"name\":\"n\",\"secret\":\"s\",\"plain\":\"p\"}";
+        Object value = mapper.fromJsonWithView(json, type, publicView);
+        assertEquals("{\"name\":\"n\",\"plain\":\"p\"}",
+                mapper.toJsonWithView(value, publicView));
+    }
+
+    @Test
+    void generatedMappingSupportsViews() throws Exception {
+        String source = """
+                package test;
+                import io.hyperfoil.tools.jjq.mapper.JqMapped;
+                import io.hyperfoil.tools.jjq.mapper.JqView;
+                import io.hyperfoil.tools.jjq.mapper.JqRequired;
+                import com.fasterxml.jackson.annotation.JsonView;
+                @JqMapped
+                public record Viewed(
+                        @JqView(Public.class) @JqRequired String name,
+                        @JsonView(Internal.class) String secret,
+                        String plain,
+                        @JqView({}) String hidden) {
+                    public interface Public {}
+                    public interface Internal extends Public {}
+                }
+                """;
+        Class<?> type = compileAndLoad("test.Viewed", source);
+        Class<?> mappingClass = Class.forName("test.Viewed_JqMapping", true, type.getClassLoader());
+        var mapping = (io.hyperfoil.tools.jjq.mapper.GeneratedMapping<?>) mappingClass
+                .getDeclaredConstructor().newInstance();
+        assertTrue(mapping.supportsViews(), "generated mapping must emit view guards");
+        JqMapper mapper = JqMapper.builder()
+                .bridge(new io.hyperfoil.tools.jjq.mapper.jackson.JacksonAnnotationBridge())
+                .register(mapping)
+                .build();
+        Class<?> publicView = Class.forName("test.Viewed$Public", true, type.getClassLoader());
+        Class<?> internalView = Class.forName("test.Viewed$Internal", true, type.getClassLoader());
+
+        String json = "{\"name\":\"n\",\"secret\":\"s\",\"plain\":\"p\",\"hidden\":\"h\"}";
+        Object value = mapper.fromJsonWithView(json, type, publicView);
+        assertEquals("{\"name\":\"n\",\"plain\":\"p\"}",
+                mapper.toJsonWithView(value, publicView));
+        assertEquals("{\"name\":\"n\",\"plain\":\"p\"}",
+                new String(mapper.toJsonBytesWithView(value, publicView),
+                        java.nio.charset.StandardCharsets.UTF_8));
+        assertEquals("{\"name\":\"n\",\"plain\":\"p\"}",
+                mapper.toJqValueWithView(value, publicView).toJsonString());
+        Object internal = mapper.fromJsonWithView(json, type, internalView);
+        assertEquals("{\"name\":\"n\",\"secret\":\"s\",\"plain\":\"p\"}",
+                mapper.toJsonWithView(internal, internalView));
+
+        JqMapper strict = JqMapper.builder()
+                .bridge(new io.hyperfoil.tools.jjq.mapper.jackson.JacksonAnnotationBridge())
+                .register(mapping)
+                .defaultViewInclusion(false)
+                .build();
+        Object strictValue = strict.fromJsonWithView(json, type, publicView);
+        assertEquals("{\"name\":\"n\"}", strict.toJsonWithView(strictValue, publicView));
+    }
+
     // ========================================================================
     //  Helpers
     // ========================================================================

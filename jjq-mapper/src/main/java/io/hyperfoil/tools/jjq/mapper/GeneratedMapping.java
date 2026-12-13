@@ -79,6 +79,64 @@ public abstract non-sealed class GeneratedMapping<T> implements Mapping<T> {
     public abstract Class<T> type();
 
     /**
+     * Whether this mapping can filter properties under an active
+     * {@code @JqView}/{@code @JsonView} (issue #297). Older generated
+     * classes return false, so view-bound mappers fall back to reflective
+     * mapping instead of silently ignoring the view.
+     *
+     * @return true when generated view guards were emitted
+     */
+    public boolean supportsViews() {
+        return false;
+    }
+
+    /**
+     * Generated-code view predicate: true when the property participates
+     * under the mapper's active view (issue #297).
+     *
+     * @param mapper the application mapper
+     * @param views  the property's declared views; null when unannotated,
+     *               an empty array for an explicit empty declaration
+     * @return true when the property is bound
+     */
+    protected static boolean viewAllows(JqMapper mapper, Class<?>[] views) {
+        Class<?> active = mapper.activeView();
+        if (active == null) return true;
+        if (views == null) return mapper.isDefaultViewInclusion();
+        for (Class<?> view : views) {
+            if (view.isAssignableFrom(active)) return true;
+        }
+        return false;
+    }
+
+    /**
+     * View-aware required-property check (issue #297): required names whose
+     * property is excluded by the active view are not enforced.
+     *
+     * @param input      the source document
+     * @param names      required wire names
+     * @param views      parallel view arrays (null entries when unannotated)
+     * @param mapper     the application mapper
+     * @param simpleName the mapped type name for diagnostics
+     */
+    protected static void checkRequiredForView(JqValue input, java.util.List<String> names,
+            Class<?>[][] views, JqMapper mapper, String simpleName) {
+        if (mapper.activeView() == null) {
+            TypeConverter.checkRequired(input, names, simpleName);
+            return;
+        }
+        if (names.isEmpty() || !(input instanceof JqObject obj)) return;
+        for (int i = 0; i < names.size(); i++) {
+            Class<?>[] declared = views != null && i < views.length ? views[i] : null;
+            if (viewAllows(mapper, declared) && !obj.has(names.get(i))) {
+                throw new JqMapperException("Missing required field \""
+                        + names.get(i) + "\" for " + simpleName)
+                        .prependPath(names.get(i));
+            }
+        }
+    }
+
+    /**
      * Wire names this generated mapping binds on deserialization
      * (including ignored ones), or {@code null} when the mapping accepts
      * arbitrary keys (any-setter, delegating creator) or does not expose

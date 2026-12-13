@@ -114,7 +114,8 @@ public class JjqClientMessageBodyReader implements MessageBodyReader<Object> {
         }
         int mode = cachedMode(type, genericType);
         Type effectiveType = genericType != null ? genericType : type;
-        JqMapper effectiveMapper = mapper.withView(JjqViewSupport.viewFrom(annotations));
+        JqMapper effectiveMapper = mapper.withView(
+                JjqViewSupport.viewFrom(annotations, mapper));
         try {
             Object result;
             if (bytes.length == 0) {

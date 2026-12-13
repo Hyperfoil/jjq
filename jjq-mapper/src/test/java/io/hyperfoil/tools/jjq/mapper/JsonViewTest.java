@@ -38,6 +38,51 @@ class JsonViewTest {
     public record PrimitiveSecret(@JqView(Internal.class) int secret, String name) {
     }
 
+    @JqMapped
+    record EmptyView(String name, @JqView({}) String hidden) {
+    }
+
+    public interface Animal {
+    }
+
+    @JqMapped
+    record Dog(String name, @JqView(Internal.class) String secret) implements Animal {
+    }
+
+    public static class MutableUser {
+        @JqView(Public.class)
+        public String name;
+        @JqView(Internal.class)
+        public String email;
+    }
+
+    public static class RequiredCreator {
+        public final String name;
+        public final String secret;
+
+        @JqCreator
+        public RequiredCreator(
+                @JqName("name") @JqView(Public.class) String name,
+                @JqName("secret") @JqRequired @JqView(Internal.class) String secret) {
+            this.name = name;
+            this.secret = secret;
+        }
+    }
+
+    public static class FieldViewCreator {
+        @JqView(Public.class)
+        public final String name;
+        @JqView(Internal.class)
+        public final String secret;
+
+        @JqCreator
+        public FieldViewCreator(@JqName("name") String name,
+                                @JqName("secret") String secret) {
+            this.name = name;
+            this.secret = secret;
+        }
+    }
+
     public static class CreatorPojo {
         public final String name;
         public final String email;
@@ -136,6 +181,63 @@ class JsonViewTest {
         assertEquals("{\"name\":\"ann\"}",
                 JqMapper.builder().build().toJsonWithView(
                         new PackageUser("ann", "s"), Public.class));
+    }
+
+    @Test
+    void withViewCanSwitchViews() {
+        User user = new User("ann", "ann@example.com", "p");
+        assertEquals("{\"name\":\"ann\",\"email\":\"ann@example.com\",\"plain\":\"p\"}",
+                mapper.withView(Public.class).withView(Internal.class).toJson(user));
+        assertEquals("{\"name\":\"ann\",\"email\":\"ann@example.com\",\"plain\":\"p\"}",
+                mapper.withView(Public.class).toJsonWithView(user, Internal.class));
+    }
+
+    @Test
+    void registeredPolymorphicFamiliesSurviveViewBinding() {
+        PolyConfig config = new PolyConfig("kind", java.util.Map.of("dog", Dog.class));
+        JqMapper poly = JqMapper.builder().registerPoly(Animal.class, config).build();
+        Dog dog = (Dog) poly.fromJsonWithView(
+                "{\"kind\":\"dog\",\"name\":\"rex\",\"secret\":\"s\"}",
+                Animal.class, Public.class);
+        assertEquals("rex", dog.name());
+        assertNull(dog.secret());
+    }
+
+    @Test
+    void emptyViewArrayExcludesUnderEveryView() {
+        EmptyView value = new EmptyView("ann", "hidden");
+        assertEquals("{\"name\":\"ann\",\"hidden\":\"hidden\"}",
+                mapper.toJson(value));
+        assertEquals("{\"name\":\"ann\"}",
+                mapper.toJsonWithView(value, Public.class));
+    }
+
+    @Test
+    void updateValueHonorsTheActiveView() {
+        MutableUser user = new MutableUser();
+        user.name = "old";
+        user.email = "secret";
+        mapper.withView(Public.class).updateValue(user,
+                "{\"name\":\"new\",\"email\":\"changed\"}");
+        assertEquals("new", user.name);
+        assertEquals("secret", user.email);
+    }
+
+    @Test
+    void excludedRequiredCreatorParameterDoesNotFail() {
+        RequiredCreator value = mapper.fromJsonWithView(
+                "{\"name\":\"ann\"}", RequiredCreator.class, Public.class);
+        assertEquals("ann", value.name);
+        assertNull(value.secret);
+    }
+
+    @Test
+    void creatorParametersInheritFieldViews() {
+        FieldViewCreator value = mapper.fromJsonWithView(
+                "{\"name\":\"ann\",\"secret\":\"s\"}",
+                FieldViewCreator.class, Public.class);
+        assertEquals("ann", value.name);
+        assertNull(value.secret);
     }
 
     @Test

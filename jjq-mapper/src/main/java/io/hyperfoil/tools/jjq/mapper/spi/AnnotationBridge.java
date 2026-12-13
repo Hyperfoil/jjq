@@ -3,6 +3,7 @@ package io.hyperfoil.tools.jjq.mapper.spi;
 import io.hyperfoil.tools.jjq.mapper.JqInclude;
 import io.hyperfoil.tools.jjq.mapper.JqNaming;
 
+import java.lang.annotation.Annotation;
 import java.lang.reflect.AnnotatedElement;
 
 /**
@@ -126,6 +127,21 @@ public interface AnnotationBridge {
      * @return the declared view classes, or {@code null} when absent
      */
     default Class<?>[] resolveViews(AnnotatedElement element) {
+        return null;
+    }
+
+    /**
+     * Resolve the view classes carried by a single annotation instance
+     * (issue #297): lets REST providers extract a framework annotation
+     * without reflecting on its {@code value()} method.
+     *
+     * <p>The default implementation returns {@code null} (not this
+     * bridge's annotation).</p>
+     *
+     * @param annotation the annotation instance to inspect
+     * @return the declared view classes, or {@code null} when unrelated
+     */
+    default Class<?>[] resolveView(Annotation annotation) {
         return null;
     }
 

@@ -848,7 +848,8 @@ class JqMappedMessageBodyTest {
 
     @Test
     void writeTo_methodViewFiltersProperties() throws Exception {
-        assertEquals(PublicView.class, ViewSupport.viewFrom(publicViewAnnotations()));
+        assertEquals(PublicView.class,
+                ViewSupport.viewFrom(publicViewAnnotations(), writerMapper()));
         assertEquals("{\"name\":\"ann\"}",
                 writerMapper().withView(PublicView.class).toJson(new Viewed("ann", "s")));
         ByteArrayOutputStream out = new ByteArrayOutputStream();

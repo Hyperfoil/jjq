@@ -636,8 +636,9 @@ final class ClassMapping<T> implements Mapping<T> {
         // components (Jackson style) before binding is derived (review).
         if (creator != null && !creator.delegating()) {
             FieldMapping[] mergedParams = mergeUnwrappedMetadata(creator.params(), fields);
-            if (mergedParams != creator.params()) {
-                creator = new CreatorSpec(creator.spreader(), mergedParams, false,
+            FieldMapping[] viewMerged = mergeViewMetadata(mergedParams, fields);
+            if (viewMerged != creator.params()) {
+                creator = new CreatorSpec(creator.spreader(), viewMerged, false,
                         creator.label(), creator.required());
             }
         }
@@ -1156,8 +1157,9 @@ final class ClassMapping<T> implements Mapping<T> {
         // (Jackson style) before binding is derived (review).
         if (creator != null && !creator.delegating()) {
             FieldMapping[] mergedParams = mergeUnwrappedMetadata(creator.params(), fields);
-            if (mergedParams != creator.params()) {
-                creator = new CreatorSpec(creator.spreader(), mergedParams, false,
+            FieldMapping[] viewMerged = mergeViewMetadata(mergedParams, fields);
+            if (viewMerged != creator.params()) {
+                creator = new CreatorSpec(creator.spreader(), viewMerged, false,
                         creator.label(), creator.required());
             }
         }
@@ -1218,6 +1220,28 @@ final class ClassMapping<T> implements Mapping<T> {
                         && field.jsonName().equals(deser[i].jsonName())) {
                     if (merged == null) merged = deser.clone();
                     merged[i] = merged[i].withUnwrapped(field.unwrapped());
+                    break;
+                }
+            }
+        }
+        return merged != null ? merged : deser;
+    }
+
+    /**
+     * Propagate view markers from the property field/component to a
+     * same-wired creator parameter when the parameter has no explicit
+     * {@code @JqView}/{@code @JsonView} of its own (issue #297 review).
+     */
+    private static FieldMapping[] mergeViewMetadata(FieldMapping[] deser,
+            FieldMapping[] fields) {
+        FieldMapping[] merged = null;
+        for (int i = 0; i < deser.length; i++) {
+            if (deser[i].views() != null) continue;
+            for (FieldMapping field : fields) {
+                Class<?>[] views = field.views();
+                if (views != null && field.jsonName().equals(deser[i].jsonName())) {
+                    if (merged == null) merged = deser.clone();
+                    merged[i] = merged[i].withViews(views);
                     break;
                 }
             }
@@ -1533,8 +1557,12 @@ final class ClassMapping<T> implements Mapping<T> {
         Class<?> view = mapper.activeView();
         if (view == null) return required;
         boolean defaultViewInclusion = mapper.isDefaultViewInclusion();
+        // Creator required names come from creator params only; an
+        // unannotated same-wire field must not re-add an excluded param.
+        FieldMapping[] source = creator != null && !creator.delegating()
+                ? creator.params() : fields;
         Set<String> filtered = new HashSet<>();
-        for (FieldMapping field : deserFields) {
+        for (FieldMapping field : source) {
             if (field.visibleFor(view, defaultViewInclusion)
                     && required.contains(field.jsonName())) {
                 filtered.add(field.jsonName());
@@ -2480,8 +2508,11 @@ final class ClassMapping<T> implements Mapping<T> {
         }
         if (hasManagedRefs) BackReferenceContext.push(instance);
         try {
+            Class<?> view = mapper.activeView();
+            boolean defaultViewInclusion = mapper.isDefaultViewInclusion();
             for (FieldMapping field : fields) {
                 if (field.isIgnored() || field.skipDeserialize() || !field.hasSetter()) continue;
+                if (view != null && !field.visibleFor(view, defaultViewInclusion)) continue;
                 Object converted;
                 try {
                     JqValue extracted;

@@ -317,6 +317,8 @@ public class JqMapperProcessor extends AbstractProcessor {
                             rc);
                     return null;
                 }
+                java.util.List<String> compViews = resolveRecordViews(rc, recordType);
+                if (!viewsAccessible(compViews, mappingPackage)) return null;
                 JqFormat.Spec compFormat = resolveFormatSpec(rc, recordType, typeName,
                         "'" + name + "' of " + recordType.getQualifiedName());
                 Boolean compStringShape = resolveShapeFlag(rc, recordType, typeName,
@@ -327,7 +329,7 @@ public class JqMapperProcessor extends AbstractProcessor {
                 components.add(new ComponentInfo(name, serName, typeName, jqExpr, ignored, jqField != null, inclusion, converterClass,
                         isRecordType(rc.asType()), isMappedNestedType(rc.asType()),
                         rcSkipSer, rcSkipDeser, adapter, converterField,
-                        compAliases, compFormat, compStringShape));
+                        compAliases, compFormat, compStringShape, compViews));
             }
         }
 
@@ -350,6 +352,13 @@ public class JqMapperProcessor extends AbstractProcessor {
         CreatorInfo recordCreator = resolveCreatorInfo(recordType, recordSourceName, packageName,
                 convFields, usedConvNames);
         if (recordCreator == null && hasCreatorMarker(recordType)) return null;
+        var recordViewsByJson = new java.util.HashMap<String, java.util.List<String>>();
+        for (ComponentInfo component : components) {
+            if (component.views() != null) {
+                recordViewsByJson.put(component.jsonName(), component.views());
+            }
+        }
+        recordCreator = mergeCreatorViews(recordCreator, recordViewsByJson);
         if (hasBuilderMarker(recordType)) {
             processingEnv.getMessager().printMessage(Diagnostic.Kind.ERROR,
                     "Builder configuration on record " + recordType.getQualifiedName()
@@ -664,6 +673,8 @@ public class JqMapperProcessor extends AbstractProcessor {
                         field);
                 return null;
             }
+            java.util.List<String> propViews = resolveViews(field, annGetter, annSetter);
+            if (!viewsAccessible(propViews, mappingPackage)) return null;
             JqFormat.Spec propFormat = resolveFormatSpec(field, null, typeName,
                     "'" + name + "' of " + classType.getQualifiedName());
             Boolean propStringShape = resolveShapeFlag(field, null, typeName,
@@ -707,7 +718,7 @@ public class JqMapperProcessor extends AbstractProcessor {
                     getterName, setterName, isPublic, inclusion, converterClass,
                     isRecordType(field.asType()), isMappedNestedType(field.asType()),
                     skipSer, skipDeser, reflectionHandle, isFinal, adapter, converterField,
-                    propAliases, propFormat, propStringShape, inherited));
+                    propAliases, propFormat, propStringShape, inherited, propViews));
         }
 
         // Generate the mapping class
@@ -726,6 +737,13 @@ public class JqMapperProcessor extends AbstractProcessor {
         CreatorInfo pojoCreator = resolveCreatorInfo(classType, classSourceName, packageName,
                 convFields, usedConvNames);
         if (pojoCreator == null && hasCreatorMarker(classType)) return null;
+        var pojoViewsByJson = new java.util.HashMap<String, java.util.List<String>>();
+        for (PropertyInfo property : properties) {
+            if (property.views() != null) {
+                pojoViewsByJson.put(property.jsonName(), property.views());
+            }
+        }
+        pojoCreator = mergeCreatorViews(pojoCreator, pojoViewsByJson);
         BuilderInfo pojoBuilder = resolveBuilderInfo(classType, classSourceName, properties);
         if (pojoBuilder == null && hasBuilderMarker(classType)) return null;
         if (pojoCreator != null && pojoBuilder != null) {
@@ -1329,6 +1347,108 @@ public class JqMapperProcessor extends AbstractProcessor {
                 "jakarta.json.bind.annotation.JsonbProperty");
     }
 
+    private static final String JQ_VIEW_ANNOTATION =
+            "io.hyperfoil.tools.jjq.mapper.JqView";
+    private static final String JSON_VIEW_ANNOTATION =
+            "com.fasterxml.jackson.annotation.JsonView";
+
+    /**
+     * View classes declared by the element or one of its accessors
+     * (issue #297); null means "unannotated", an empty list means an
+     * explicit annotation with no view classes.
+     */
+    private static java.util.List<String> resolveViews(Element element, Element... accessors) {
+        java.util.List<String> views = viewsFromMirrors(element.getAnnotationMirrors());
+        if (views != null) return views;
+        for (Element accessor : accessors) {
+            if (accessor == null) continue;
+            views = viewsFromMirrors(accessor.getAnnotationMirrors());
+            if (views != null) return views;
+        }
+        return null;
+    }
+
+    /** Record components may carry the marker on the component or backing field. */
+    private static java.util.List<String> resolveRecordViews(RecordComponentElement rc,
+            TypeElement enclosing) {
+        java.util.List<String> views = viewsFromMirrors(rc.getAnnotationMirrors());
+        if (views != null) return views;
+        for (Element e : enclosing.getEnclosedElements()) {
+            if (e.getKind() == ElementKind.FIELD
+                    && e.getSimpleName().contentEquals(rc.getSimpleName())) {
+                views = viewsFromMirrors(e.getAnnotationMirrors());
+                if (views != null) return views;
+            }
+        }
+        return null;
+    }
+
+    /** Whether generated code can reference every declared view class. */
+    private boolean viewsAccessible(java.util.List<String> views, String mappingPackage) {
+        if (views == null) return true;
+        for (String view : views) {
+            TypeElement element = processingEnv.getElementUtils().getTypeElement(view);
+            if (element == null) return false;
+            if (element.getModifiers().contains(Modifier.PUBLIC)) continue;
+            String pkg = processingEnv.getElementUtils().getPackageOf(element)
+                    .getQualifiedName().toString();
+            if (!pkg.equals(mappingPackage)) return false;
+        }
+        return true;
+    }
+
+    /** Read @JqView/@JsonView value() from mirrors without loading either class. */
+    private static java.util.List<String> viewsFromMirrors(
+            java.util.List<? extends javax.lang.model.element.AnnotationMirror> mirrors) {
+        for (var mirror : mirrors) {
+            String name = mirror.getAnnotationType().toString();
+            if (!JQ_VIEW_ANNOTATION.equals(name) && !JSON_VIEW_ANNOTATION.equals(name)) {
+                continue;
+            }
+            for (var entry : mirror.getElementValues().entrySet()) {
+                if (!entry.getKey().getSimpleName().contentEquals("value")) continue;
+                Object raw = entry.getValue().getValue();
+                if (raw instanceof java.util.List<?> values) {
+                    var names = new java.util.ArrayList<String>(values.size());
+                    for (Object value : values) {
+                        names.add(((TypeMirror) ((javax.lang.model.element.AnnotationValue) value)
+                                .getValue()).toString());
+                    }
+                    return java.util.List.copyOf(names);
+                }
+                if (raw instanceof TypeMirror type) {
+                    return java.util.List.of(type.toString());
+                }
+            }
+            return java.util.List.of();
+        }
+        return null;
+    }
+
+    /**
+     * Propagate field/component views to same-wired creator parameters
+     * that do not declare their own (mirrors the runtime merge).
+     */
+    private static CreatorInfo mergeCreatorViews(CreatorInfo creator,
+            java.util.Map<String, java.util.List<String>> viewsByJson) {
+        if (creator == null || creator.delegating() || viewsByJson.isEmpty()) return creator;
+        boolean changed = false;
+        var params = new java.util.ArrayList<CreatorParamInfo>(creator.params().size());
+        for (CreatorParamInfo param : creator.params()) {
+            java.util.List<String> views = param.views();
+            if (views == null) {
+                views = viewsByJson.get(param.jsonName());
+                if (views != null) changed = true;
+            }
+            params.add(views == param.views() ? param
+                    : new CreatorParamInfo(param.name(), param.jsonName(), param.typeName(),
+                            param.converterClass(), param.converterField(),
+                            param.required(), views));
+        }
+        return changed ? new CreatorInfo(creator.delegating(), creator.label(),
+                creator.constructPrefix(), java.util.List.copyOf(params)) : creator;
+    }
+
     /**
      * Bridge rename for a record component. Jackson/JSON-B annotations land on
      * the field rather than the component, so fall back to the same-named
@@ -1810,7 +1930,8 @@ public class JqMapperProcessor extends AbstractProcessor {
 
     /** Metadata for one creator parameter. */
     record CreatorParamInfo(String name, String jsonName, String typeName,
-                            String converterClass, String converterField, boolean required) {}
+                            String converterClass, String converterField, boolean required,
+                            java.util.List<String> views) {}
 
     /**
      * Metadata for a {@code @JqCreator}/{@code @JsonCreator} deserialization
@@ -1932,8 +2053,10 @@ public class JqMapperProcessor extends AbstractProcessor {
                     ? converterFieldFor(convFields, usedConvNames, converterClass) : null;
             boolean paramRequired = param.getAnnotation(JqRequired.class) != null
                     || bridgeRequired(param, null);
+            java.util.List<String> paramViews = resolveViews(param);
+            if (!viewsAccessible(paramViews, mappingPackage)) return null;
             params.add(new CreatorParamInfo(paramName, jsonName, paramType, converterClass, converterField,
-                    paramRequired));
+                    paramRequired, paramViews));
         }
         boolean delegating = params.size() == 1 && !anyExplicitName;
         String methodName = executable.getSimpleName().toString();
@@ -2389,7 +2512,8 @@ public class JqMapperProcessor extends AbstractProcessor {
                          String inclusion, String converterClass, boolean nestedRecord, boolean nestedMapped,
                          boolean skipSerialize, boolean skipDeserialize, AdapterInfo adapter,
                          String converterField, java.util.List<String> aliases,
-                         io.hyperfoil.tools.jjq.mapper.JqFormat.Spec format, boolean stringShape) {}
+                         io.hyperfoil.tools.jjq.mapper.JqFormat.Spec format, boolean stringShape,
+                         java.util.List<String> views) {}
 
     /**
      * Metadata for a single POJO field. {@code privateField} means "binds
@@ -2406,7 +2530,7 @@ public class JqMapperProcessor extends AbstractProcessor {
                         boolean privateField, boolean finalField, AdapterInfo adapter,
                         String converterField, java.util.List<String> aliases,
                         io.hyperfoil.tools.jjq.mapper.JqFormat.Spec format, boolean stringShape,
-                        boolean inheritedField) {}
+                        boolean inheritedField, java.util.List<String> views) {}
 
     /**
      * Shared {@code CONV_} field name per converter class, first-seen order

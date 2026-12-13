@@ -304,7 +304,7 @@ public class JqMappedMessageBodyReader implements MessageBodyReader<Object> {
         } catch (IllegalArgumentException e) {
             throw JqBadRequestException.of("Invalid JSON request body", e);
         }
-        return decodeBytes(mapper.withView(ViewSupport.viewFrom(annotations)),
+        return decodeBytes(mapper.withView(ViewSupport.viewFrom(annotations, mapper)),
                 type, genericType, dispatchMode(type, genericType), bytes);
     }
 }

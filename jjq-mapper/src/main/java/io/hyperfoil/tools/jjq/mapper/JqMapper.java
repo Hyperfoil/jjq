@@ -119,8 +119,8 @@ public final class JqMapper {
     private final boolean defaultViewInclusion;
     /** Active @JqView/@JsonView, or null for unfiltered mapping (#297). */
     private final Class<?> activeView;
-    /** View-bound mappers resolve reflection mappings only (no static bakes). */
-    private final boolean reflectionOnly;
+    /** Root mapper for view-bound copies; null on the root itself. */
+    private final JqMapper baseMapper;
     private final ConcurrentHashMap<Class<?>, JqMapper> viewMappers =
             new ConcurrentHashMap<>();
     private final MappingDefaults mappingDefaults;
@@ -219,7 +219,7 @@ public final class JqMapper {
         this.generatedMappingsEnabled = generatedMappingsEnabled;
         this.defaultViewInclusion = defaultViewInclusion;
         this.activeView = null;
-        this.reflectionOnly = false;
+        this.baseMapper = null;
         this.mappingDefaults = mappingDefaults != null ? mappingDefaults : MappingDefaults.DEFAULTS;
         this.fastPathsAllowed = hasDefaultParseOptions
                 && !acceptCaseInsensitiveProperties && !acceptCaseInsensitiveEnums
@@ -255,10 +255,10 @@ public final class JqMapper {
         this.orderMapEntriesByKeys = base.orderMapEntriesByKeys;
         this.writeDatesAsTimestamps = base.writeDatesAsTimestamps;
         this.failOnEmptyBeans = base.failOnEmptyBeans;
-        this.generatedMappingsEnabled = false;
+        this.generatedMappingsEnabled = base.generatedMappingsEnabled;
         this.defaultViewInclusion = base.defaultViewInclusion;
         this.activeView = view;
-        this.reflectionOnly = true;
+        this.baseMapper = base.baseMapper != null ? base.baseMapper : base;
         this.mappingDefaults = base.mappingDefaults;
         this.registeredConverters = base.registeredConverters;
         this.hasRegisteredConverters = base.hasRegisteredConverters;
@@ -266,6 +266,22 @@ public final class JqMapper {
         this.hasMixIns = base.hasMixIns;
         this.enumHandlers.putAll(base.enumHandlers);
         this.compiledEnums.putAll(base.compiledEnums);
+        // Registered polymorphic families (Builder.registerPoly/registerKeys,
+        // including Quarkus native-image bakes) are not annotation-derived;
+        // the view-bound mapper must reuse them or base dispatch fails.
+        // Generated mappings that emit view guards are reused the same way;
+        // older ones fall back to reflective ClassMapping.
+        for (var entry : base.cache.entrySet()) {
+            Mapping<?> mapping = entry.getValue().mapping();
+            if (mapping instanceof GeneratedMapping<?> generated) {
+                if (generated.supportsViews()) {
+                    this.cache.put(entry.getKey(), entry.getValue());
+                }
+            } else if (mapping instanceof PolyMapping
+                    || mapping instanceof KeyPolyMapping) {
+                this.cache.put(entry.getKey(), entry.getValue());
+            }
+        }
     }
 
     /**
@@ -279,13 +295,59 @@ public final class JqMapper {
      * @return this mapper for null, otherwise a view-bound mapper (cached)
      */
     public JqMapper withView(Class<?> view) {
-        if (view == null || activeView != null) return this;
-        return viewMappers.computeIfAbsent(view, v -> new JqMapper(this, v));
+        JqMapper root = baseMapper != null ? baseMapper : this;
+        if (view == null) return root;
+        if (activeView == view) return this;
+        return root.viewMappers.computeIfAbsent(view, v -> new JqMapper(root, v));
     }
 
-    /** The active view class, or null when unfiltered (issue #297). */
-    Class<?> activeView() {
+    /**
+     * The active view class, or null when unfiltered (issue #297). Generated
+     * mappings consult this for view fallbacks.
+     *
+     * @return the active view class, or null
+     */
+    public Class<?> activeView() {
         return activeView;
+    }
+
+    /**
+     * Resolve the view declared by one annotation instance, native first
+     * then registered bridges (issue #297). Used by REST integrations to
+     * avoid reflecting on {@code @JsonView.value()}.
+     *
+     * @param annotation the annotation instance (may be null)
+     * @return the first declared view class, or null
+     */
+    public Class<?> resolveView(java.lang.annotation.Annotation annotation) {
+        if (annotation == null) return null;
+        if (annotation instanceof JqView jqView) {
+            return firstView(jqView.value());
+        }
+        for (AnnotationBridge bridge : bridges) {
+            Class<?>[] views = bridge.resolveView(annotation);
+            if (views != null) return firstView(views);
+        }
+        return null;
+    }
+
+    /**
+     * Resolve the first view declared by any annotation in the array.
+     *
+     * @param annotations the annotations to scan (may be null)
+     * @return the first declared view class, or null
+     */
+    public Class<?> resolveView(java.lang.annotation.Annotation[] annotations) {
+        if (annotations == null) return null;
+        for (java.lang.annotation.Annotation annotation : annotations) {
+            Class<?> view = resolveView(annotation);
+            if (view != null) return view;
+        }
+        return null;
+    }
+
+    private static Class<?> firstView(Class<?>[] views) {
+        return views != null && views.length > 0 ? views[0] : null;
     }
 
     /** Whether properties without an explicit view participate (issue #297). */
@@ -1841,6 +1903,19 @@ public final class JqMapper {
      * @return the bound value
      */
     public <T> T fromJsonWithView(byte[] json, Type type, Class<?> view) {
+        return withView(view).fromJson(json, type);
+    }
+
+    /**
+     * Deserialize a JSON string through the given view with a generic type.
+     *
+     * @param json the JSON document
+     * @param type the target type
+     * @param view the active view class, or null for unfiltered binding
+     * @param <T>  the target type
+     * @return the bound value
+     */
+    public <T> T fromJsonWithView(String json, Type type, Class<?> view) {
         return withView(view).fromJson(json, type);
     }
 
@@ -3816,10 +3891,12 @@ public final class JqMapper {
         // has no knowledge of the mix-in and would silently diverge from
         // the registered intent. Explicit Builder.register entries keep
         // their priority — deliberate registrations win over mix-ins.
-        GeneratedMapping<T> generated = (reflectionOnly
-                || idInfo != null && !type.isRecord() || mixin != null
-                || !generatedMappingsAllowed())
+        GeneratedMapping<T> generated = (idInfo != null && !type.isRecord()
+                || mixin != null || !generatedMappingsAllowed())
                 ? null : loadGenerated(type);
+        if (generated != null && activeView != null && !generated.supportsViews()) {
+            generated = null;
+        }
         if (generated != null) {
             Mapping<T> mapping = serInfo == null ? generated
                     : new PolyGeneratedWrapper<>(generated, serInfo);
@@ -3837,7 +3914,7 @@ public final class JqMapper {
 
     /** Binding/serialization flags that generated mappings cannot express (#294). */
     private boolean generatedMappingsAllowed() {
-        return generatedMappingsEnabled && !reflectionOnly
+        return generatedMappingsEnabled
                 && !acceptCaseInsensitiveProperties && !failOnNullForPrimitives
                 && !orderMapEntriesByKeys && !writeDatesAsTimestamps
                 && !failOnEmptyBeans && !mappingDefaults.hasOverrides();

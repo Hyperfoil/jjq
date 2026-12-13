@@ -253,6 +253,7 @@ public class JjqProcessor {
      */
     private static final String HTTP_PROBLEM_CLASS = "io.quarkiverse.httpproblem.HttpProblem";
 
+
     /** REST JSON engines whose presence keeps HttpProblem on the engine path. */
     private static final java.util.Set<String> JSON_ENGINE_ARTIFACTS = java.util.Set.of(
             "quarkus-rest-jackson", "quarkus-resteasy-jackson",

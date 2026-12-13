@@ -50,6 +50,11 @@ final class PolyGeneratedWrapper<T> extends GeneratedMapping<T> {
     }
 
     @Override
+    public boolean supportsViews() {
+        return delegate.supportsViews();
+    }
+
+    @Override
     public T fromJqValue(JqValue value, JqMapper mapper) {
         return delegate.fromJqValue(value, mapper);
     }
@@ -61,6 +66,10 @@ final class PolyGeneratedWrapper<T> extends GeneratedMapping<T> {
 
     @Override
     public void appendJson(T instance, StringBuilder sb, JqMapper mapper) {
+        if (mapper.activeView() != null) {
+            toJqValue(instance, mapper).appendTo(sb);
+            return;
+        }
         if (delegate.supportsAppendJsonBody()) {
             sb.append('{');
             if (delegate.appendJsonBody(instance, sb, mapper)) sb.append(',');
@@ -73,6 +82,10 @@ final class PolyGeneratedWrapper<T> extends GeneratedMapping<T> {
 
     @Override
     public void appendJsonBytes(T instance, BytOutput out, JqMapper mapper) {
+        if (mapper.activeView() != null) {
+            toJqValue(instance, mapper).appendToBytes(out);
+            return;
+        }
         if (delegate.supportsAppendJsonBody()) {
             out.writeByte('{');
             if (delegate.appendJsonBytesBody(instance, out, mapper)) out.writeByte(',');

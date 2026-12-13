@@ -77,4 +77,19 @@ public class ViewResource {
             @JsonView(Views.Public.class) ViewedGreeting greeting) {
         return greeting;
     }
+
+    /**
+     * Asymmetric views: wider response view on the method, narrower input
+     * view on the body parameter (input must win).
+     *
+     * @param greeting the body
+     * @return the same body
+     */
+    @POST
+    @Path("/asymmetric")
+    @JsonView(Views.Internal.class)
+    public ViewedGreeting asymmetric(
+            @JsonView(Views.Public.class) ViewedGreeting greeting) {
+        return greeting;
+    }
 }

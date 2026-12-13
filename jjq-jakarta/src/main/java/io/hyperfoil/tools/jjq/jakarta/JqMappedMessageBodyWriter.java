@@ -105,7 +105,7 @@ public class JqMappedMessageBodyWriter implements MessageBodyWriter<Object> {
         if (value == null) {
             return;
         }
-        JqMapper effective = mapper.withView(ViewSupport.viewFrom(annotations));
+        JqMapper effective = mapper.withView(ViewSupport.viewFrom(annotations, mapper));
         java.nio.charset.Charset charset = CharsetSupport.charset(mediaType);
         if (!CharsetSupport.isUtf8(charset)) {
             // Non-UTF-8 response charset: encode the document directly

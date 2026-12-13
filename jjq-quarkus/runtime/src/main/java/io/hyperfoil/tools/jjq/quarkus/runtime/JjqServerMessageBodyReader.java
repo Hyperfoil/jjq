@@ -64,6 +64,7 @@ public class JjqServerMessageBodyReader implements ServerMessageBodyReader<Objec
 
     private final JqMapper mapper;
     private final boolean restReplacement;
+    private final JjqViewSupport.Cache views;
 
     /**
      * Creates the reader bound to the application's shared mapper and
@@ -90,6 +91,7 @@ public class JjqServerMessageBodyReader implements ServerMessageBodyReader<Objec
     JjqServerMessageBodyReader(JqMapper mapper, boolean restReplacement) {
         this.mapper = mapper;
         this.restReplacement = restReplacement;
+        this.views = JjqViewSupport.cache(mapper);
     }
 
     int cachedMode(Class<?> type, Type genericType) {
@@ -121,7 +123,7 @@ public class JjqServerMessageBodyReader implements ServerMessageBodyReader<Objec
         JjqVertxBuffers.BodySlice slice = JjqVertxBuffers.readBodySlice(context);
         Type effectiveType = genericType != null ? genericType : type;
         JqMapper effectiveMapper = mapper.withView(
-                JjqViewSupport.viewFor(context.getResteasyReactiveResourceInfo(), type));
+                views.parameterView(context.getResteasyReactiveResourceInfo(), type));
         MediaType requestMediaType = context.getRequestHeaders().getMediaType();
         java.nio.charset.Charset charset;
         try {
@@ -171,7 +173,8 @@ public class JjqServerMessageBodyReader implements ServerMessageBodyReader<Objec
                     .of("Invalid JSON request body", e);
         }
         Type effectiveType = genericType != null ? genericType : type;
-        JqMapper effectiveMapper = mapper.withView(JjqViewSupport.viewFrom(annotations));
+        JqMapper effectiveMapper = mapper.withView(
+                JjqViewSupport.viewFrom(annotations, mapper));
         return JqMappedMessageBodyReader.decodeBytes(
                 effectiveMapper, type, effectiveType, cachedMode(type, genericType), bytes);
     }

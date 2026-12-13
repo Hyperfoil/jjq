@@ -72,6 +72,18 @@ class JjqViewTest {
     }
 
     @Test
+    void parameterViewWinsOverMethodViewOnDeserialization() {
+        given()
+                .contentType("application/json")
+                .body("{\"name\":\"ann\",\"secret\":\"s\",\"plain\":\"p\"}")
+                .when().post("/views/asymmetric")
+                .then().statusCode(200)
+                .body("name", equalTo("ann"))
+                .body("secret", equalTo(null))
+                .body("plain", equalTo("p"));
+    }
+
+    @Test
     void internalViewBindsAndWritesSecret() {
         given()
                 .contentType("application/json")
