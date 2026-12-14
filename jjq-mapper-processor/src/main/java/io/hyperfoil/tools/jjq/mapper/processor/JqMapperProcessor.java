@@ -340,8 +340,11 @@ public class JqMapperProcessor extends AbstractProcessor {
                         rc.asType(), "'" + name + "' of " + recordType.getQualifiedName());
                 if (compStringShape == null) return null;
                 if (compFormat == null
-                        && (hasPatternMarker(rc) || hasPatternMarker(recordAccessor))
-                        && !isNumberTypeName(typeName) && !isBooleanTypeName(typeName)) return null;
+                        && (hasJsonbDateFormatPatternMarker(rc)
+                            || hasJsonbDateFormatPatternMarker(recordAccessor)
+                            || ((hasPatternMarker(rc) || hasPatternMarker(recordAccessor))
+                                && !isNumberTypeName(typeName)
+                                && !isBooleanTypeName(typeName)))) return null;
                 components.add(new ComponentInfo(name, serName, typeName, jqExpr, ignored, jqField != null, inclusion, converterClass,
                         isRecordType(rc.asType()), isMappedNestedType(rc.asType()),
                         rcSkipSer, rcSkipDeser, adapter, converterField,
@@ -723,9 +726,13 @@ public class JqMapperProcessor extends AbstractProcessor {
                     field.asType(), "'" + name + "' of " + classType.getQualifiedName());
             if (propStringShape == null) return null;
             if (propFormat == null
-                    && (hasPatternMarker(field) || hasPatternMarker(annGetter)
-                        || hasPatternMarker(annSetter))
-                    && !isNumberTypeName(typeName) && !isBooleanTypeName(typeName)) return null;
+                    && (hasJsonbDateFormatPatternMarker(field)
+                        || hasJsonbDateFormatPatternMarker(annGetter)
+                        || hasJsonbDateFormatPatternMarker(annSetter)
+                        || ((hasPatternMarker(field) || hasPatternMarker(annGetter)
+                                || hasPatternMarker(annSetter))
+                            && !isNumberTypeName(typeName)
+                            && !isBooleanTypeName(typeName)))) return null;
             // @JsonFormat(shape=STRING) on accessors (issue #286): the first
             // format marker wins regardless of shape, mirroring the runtime
             // resolveShape order field-then-getter-then-setter.
@@ -2612,15 +2619,25 @@ public class JqMapperProcessor extends AbstractProcessor {
                         return true;
                     }
                 }
-            } else if (annotation.equals(JSONB_DATE_FORMAT)) {
-                var value = mirrorMember(mirror, "value");
-                if (value != null && value.getValue() instanceof String s
-                        && !s.isEmpty() && !s.equals("##default")) {
-                    return true;
-                }
+            } else if (annotation.equals(JSONB_DATE_FORMAT)
+                    && hasJsonbDateFormatPatternMarker(mirror)) {
+                return true;
             }
         }
         return false;
+    }
+
+    private static boolean hasJsonbDateFormatPatternMarker(Element element) {
+        if (element == null) return false;
+        return hasJsonbDateFormatPatternMarker(mirrorOf(element, JSONB_DATE_FORMAT));
+    }
+
+    private static boolean hasJsonbDateFormatPatternMarker(
+            javax.lang.model.element.AnnotationMirror mirror) {
+        if (mirror == null) return false;
+        var value = mirrorMember(mirror, "value");
+        if (value == null || !(value.getValue() instanceof String s)) return false;
+        return !s.isEmpty() && !s.equals("##default");
     }
 
     /**

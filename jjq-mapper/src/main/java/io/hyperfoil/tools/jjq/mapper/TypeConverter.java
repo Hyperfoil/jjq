@@ -327,7 +327,8 @@ public final class TypeConverter {
                         value == null ? JqNull.NULL : value, mapper);
             }
         }
-        if (mapper != null && mapper.hasBridgeTypeConverters()) {
+        if (mapper != null && mapper.hasBridgeTypeConverters()
+                && mayHaveBridgeTypeConverter(targetType, kind)) {
             ValueConverter<?> bridged = mapper.bridgeTypeConverterFor(targetType);
             if (bridged != null) {
                 return ((ValueConverter) bridged).fromJqValue(
@@ -1199,13 +1200,6 @@ public final class TypeConverter {
         if (isIdentityTarget(targetType, mapper) || hasDelegatingCreator(targetType, mapper)) {
             return mapper.fromJqValue(value, targetType);
         }
-        if (mapper != null) {
-            ValueConverter<?> bridged = mapper.bridgeTypeConverterFor(targetType);
-            if (bridged != null) {
-                return ((ValueConverter) bridged).fromJqValue(
-                        value == null ? JqNull.NULL : value, mapper);
-            }
-        }
         throw mismatch(JqValue.Type.OBJECT, "object for " + targetType.getSimpleName(), value);
     }
 
@@ -1427,14 +1421,15 @@ public final class TypeConverter {
                         value == null ? JqNull.NULL : value, mapper);
             }
         }
-        if (mapper != null && mapper.hasBridgeTypeConverters()) {
+        Kind kind = resolveKind(targetType, genericType);
+        if (mapper != null && mapper.hasBridgeTypeConverters()
+                && mayHaveBridgeTypeConverter(targetType, kind)) {
             ValueConverter<?> bridged = mapper.bridgeTypeConverterFor(targetType);
             if (bridged != null) {
                 return ((ValueConverter) bridged).fromJqValue(
                         value == null ? JqNull.NULL : value, mapper);
             }
         }
-        Kind kind = resolveKind(targetType, genericType);
         if (kind != Kind.DEFAULT) {
             return convert(value, kind, targetType, genericType, mapper);
         }
@@ -2461,13 +2456,6 @@ public final class TypeConverter {
                 return wire instanceof JqString s ? s.stringValue() : wire.toJsonString();
             }
         }
-        if (mapper != null && key != null && mapper.hasBridgeTypeConverters()) {
-            ValueConverter<?> bridged = mapper.bridgeTypeConverterFor(key.getClass());
-            if (bridged != null) {
-                JqValue wire = ((ValueConverter) bridged).toJqValue(key, mapper);
-                return wire instanceof JqString s ? s.stringValue() : wire.toJsonString();
-            }
-        }
         if (key instanceof Enum<?> constant) {
             JqValue wire = toJqValue(constant, mapper);
             return wire instanceof JqString s ? s.stringValue() : wire.toJsonString();
@@ -2486,6 +2474,14 @@ public final class TypeConverter {
                 || key instanceof java.util.Calendar) {
             JqValue wire = toJqValue(key, mapper);
             return wire instanceof JqString s ? s.stringValue() : wire.toJsonString();
+        }
+        if (mapper != null && mapper.hasBridgeTypeConverters()
+                && !key.getClass().isArray() && !isJdkClass(key.getClass())) {
+            ValueConverter<?> bridged = mapper.bridgeTypeConverterFor(key.getClass());
+            if (bridged != null) {
+                JqValue wire = ((ValueConverter) bridged).toJqValue(key, mapper);
+                return wire instanceof JqString s ? s.stringValue() : wire.toJsonString();
+            }
         }
         return String.valueOf(key);
     }
@@ -2613,6 +2609,13 @@ public final class TypeConverter {
         if (value instanceof Number n) return JqNumber.of(n);
         if (value instanceof Boolean b) return JqBoolean.of(b);
         if (value instanceof Character c) return JqString.of(String.valueOf(c));
+        if (mapper != null && mapper.hasBridgeTypeConverters()
+                && !value.getClass().isArray() && !isJdkClass(value.getClass())) {
+            ValueConverter<?> bridged = mapper.bridgeTypeConverterFor(value.getClass());
+            if (bridged != null) {
+                return ((ValueConverter) bridged).toJqValue(value, mapper);
+            }
+        }
         if (value instanceof java.util.UUID u) return JqString.of(u.toString());
         boolean asTimestamps = mapper != null && mapper.isWriteDatesAsTimestamps();
         if (value instanceof java.time.Instant i) {
@@ -2837,6 +2840,27 @@ public final class TypeConverter {
      * True for JDK platform classes, which keep lenient conversion instead of
      * structural binding (their internals are not meaningful bean properties).
      */
+    /**
+     * Cheap kinds/targets guard for whole-type bridge converters: primitives
+     * and JDK built-ins cannot carry class-level annotations, so hot scalar
+     * and container paths skip the bridge lookup map entirely.
+     */
+    private static boolean mayHaveBridgeTypeConverter(Class<?> type, Kind kind) {
+        if (type == null || type.isPrimitive() || type.isArray()) return false;
+        return switch (kind) {
+            case ENUM, RECORD, DEFAULT -> true;
+            case STRING, INT, LONG, DOUBLE, FLOAT, BOOLEAN, SHORT, BYTE, CHAR,
+                 BIG_DECIMAL, BIG_INTEGER, UUID, URI, URL, OPTIONAL, LIST, SET, MAP,
+                 INSTANT, LOCAL_DATE, LOCAL_TIME, LOCAL_DATE_TIME,
+                 OFFSET_DATE_TIME, ZONED_DATE_TIME, DURATION, PERIOD, YEAR,
+                 YEAR_MONTH, MONTH_DAY, OFFSET_TIME, ZONE_ID, ZONE_OFFSET,
+                 JQ_VALUE, ARRAY, BYTE_ARRAY, CHAR_ARRAY, UTIL_DATE, SQL_DATE,
+                 SQL_TIME, CALENDAR, OPT_INT, OPT_LONG, OPT_DOUBLE,
+                 ATOMIC_BOOLEAN, ATOMIC_INT, ATOMIC_LONG, ATOMIC_REFERENCE,
+                 BYTE_BUFFER, BIT_SET, STRING_VALUE -> false;
+        };
+    }
+
     private static boolean isJdkClass(Class<?> type) {
         String name = type.getName();
         return name.startsWith("java.") || name.startsWith("jdk.") || name.startsWith("sun.");
