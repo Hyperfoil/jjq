@@ -1304,8 +1304,9 @@ public class JjqProcessor {
         }
         // REST Client responses (issue #296): when rest-replacement is off,
         // @JqMapped response types declared on @RegisterRestClient methods
-        // still deserve generated DirectReaders. Single-value async wrappers
-        // unwrap to their payload; streaming Multi stays on the tree path.
+        // still deserve generated DirectReaders. Async/streaming wrappers
+        // unwrap to their payload; Quarkus REST Client feeds Multi elements
+        // through the normal per-line reader, so the element reader applies.
         for (AnnotationInstance client : index.getAnnotations(REGISTER_REST_CLIENT)) {
             if (client.target().kind() != AnnotationTarget.Kind.CLASS) continue;
             for (MethodInfo method : client.target().asClass().methods()) {
@@ -1335,6 +1336,7 @@ public class JjqProcessor {
             org.jboss.jandex.ParameterizedType parameterized = current.asParameterizedType();
             String raw = parameterized.name().toString();
             if (!raw.equals("io.smallrye.mutiny.Uni")
+                    && !raw.equals("io.smallrye.mutiny.Multi")
                     && !raw.equals(java.util.concurrent.CompletionStage.class.getName())
                     && !raw.equals(java.util.concurrent.CompletableFuture.class.getName())
                     && !raw.equals("org.jboss.resteasy.reactive.RestResponse")) {

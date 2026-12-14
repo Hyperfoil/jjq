@@ -115,7 +115,8 @@ those types. The wire format is unchanged, only the route.
 - Server `Multi<T>` endpoints stream one JSON object per line for
   `application/x-ndjson` / `application/stream+json` (no array wrapping)
   and JSON event data for `text/event-stream`; client `Multi<T>` methods
-  read line-delimited responses.
+  read line-delimited responses. Line-delimited items are always compact
+  single lines, even when `quarkus.jjq.pretty-print=true`.
 - Non-UTF-8 `charset=` request bodies are transcoded before strict
   parsing, and responses are encoded in the negotiated charset.
 - An empty or JSON-`null` body binds `Optional.empty()` for

@@ -2,6 +2,7 @@ package io.hyperfoil.tools.jjq.quarkus.runtime;
 
 import io.hyperfoil.tools.jjq.mapper.JqMapper;
 import io.hyperfoil.tools.jjq.jakarta.CharsetSupport;
+import io.hyperfoil.tools.jjq.jakarta.MediaTypeSupport;
 import io.hyperfoil.tools.jjq.value.JqValue;
 import io.hyperfoil.tools.jjq.value.JqValues;
 import io.hyperfoil.tools.jjq.value.PrettyPrintOptions;
@@ -63,6 +64,10 @@ public class JjqValueClientMessageBodyWriter implements MessageBodyWriter<JqValu
             return;
         }
         java.nio.charset.Charset charset = CharsetSupport.charset(mediaType);
+        if (MediaTypeSupport.isLineDelimited(mediaType)) {
+            CharsetSupport.write(entityStream, JqValues.serialize(value), charset);
+            return;
+        }
         if (mapper != null && mapper.isPrettyPrint()) {
             CharsetSupport.write(entityStream,
                     JqValues.toPrettyJsonString(value, PrettyPrintOptions.JACKSON), charset);

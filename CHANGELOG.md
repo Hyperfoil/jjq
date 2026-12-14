@@ -24,9 +24,10 @@
   matched. Server `Multi<T>` endpoints stream one JSON object per line for
   `application/x-ndjson` / `application/stream+json` (and JSON event data
   for `text/event-stream`); client `Multi<T>` methods read line-delimited
-  responses. Empty or JSON-`null` bodies bind `Optional.empty()` instead of
-  null, while primitive targets are rejected with `400` instead of an
-  unboxing `NullPointerException`. `JqValue` parameter conversion is
+  responses. Line-delimited items are always compact, even when
+  `pretty-print` is enabled. Empty or JSON-`null` bodies bind
+  `Optional.empty()` instead of null, while primitive targets are rejected
+  with `400` instead of an unboxing `NullPointerException`. `JqValue` parameter conversion is
   registered for client-only applications, and `@RegisterRestClient`
   response payloads are scanned for direct-reader generation when
   `rest-replacement=false`.

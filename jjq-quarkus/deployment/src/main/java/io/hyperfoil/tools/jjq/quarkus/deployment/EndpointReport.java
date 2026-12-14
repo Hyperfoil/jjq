@@ -58,6 +58,8 @@ final class EndpointReport {
     private static final DotName JAX_PATH = DotName.createSimple("jakarta.ws.rs.Path");
     private static final DotName JAX_CONSUMES = DotName.createSimple("jakarta.ws.rs.Consumes");
     private static final DotName JAX_PRODUCES = DotName.createSimple("jakarta.ws.rs.Produces");
+    private static final DotName REST_STREAM_ELEMENT_TYPE = DotName.createSimple(
+            "org.jboss.resteasy.reactive.RestStreamElementType");
     private static final List<DotName> HTTP_METHODS = List.of(
             DotName.createSimple("jakarta.ws.rs.GET"),
             DotName.createSimple("jakarta.ws.rs.POST"),
@@ -92,6 +94,7 @@ final class EndpointReport {
             DotName.createSimple("io.hyperfoil.tools.jjq.value.JqNull"));
 
     private static final DotName UNI = DotName.createSimple("io.smallrye.mutiny.Uni");
+    private static final DotName MULTI = DotName.createSimple("io.smallrye.mutiny.Multi");
     private static final String COMPLETION_STAGE = "java.util.concurrent.CompletionStage";
     private static final String COMPLETABLE_FUTURE = "java.util.concurrent.CompletableFuture";
     private static final DotName JAX_RESPONSE = DotName.createSimple("jakarta.ws.rs.core.Response");
@@ -203,10 +206,30 @@ final class EndpointReport {
         AnnotationInstance ann = method.annotation(consumesOrProduces);
         if (ann == null) ann = resource.declaredAnnotation(consumesOrProduces);
         if (ann == null || ann.value() == null) return true;
+        boolean sseJson = consumesOrProduces.equals(JAX_PRODUCES)
+                && isSseJson(method, resource, ann);
         for (String media : ann.value().asStringArray()) {
-            if (media.toLowerCase(java.util.Locale.ROOT).contains("json")) return true;
+            if (media.toLowerCase(java.util.Locale.ROOT).contains("json") || sseJson) {
+                return true;
+            }
         }
         return false;
+    }
+
+    private static boolean isSseJson(MethodInfo method, ClassInfo resource,
+            AnnotationInstance produces) {
+        boolean sse = false;
+        for (String media : produces.value().asStringArray()) {
+            if (media.toLowerCase(java.util.Locale.ROOT).startsWith("text/event-stream")) {
+                sse = true;
+                break;
+            }
+        }
+        if (!sse) return false;
+        AnnotationInstance element = method.annotation(REST_STREAM_ELEMENT_TYPE);
+        if (element == null) element = resource.declaredAnnotation(REST_STREAM_ELEMENT_TYPE);
+        if (element == null || element.value() == null) return true;
+        return element.value().asString().toLowerCase(java.util.Locale.ROOT).contains("json");
     }
 
     private static Entry classify(IndexView index, String verb, String path,
@@ -284,7 +307,7 @@ final class EndpointReport {
     private static boolean isAsyncWrapper(Type type) {
         if (type.kind() != Type.Kind.PARAMETERIZED_TYPE) return false;
         DotName raw = type.name();
-        if (raw.equals(UNI)) return true;
+        if (raw.equals(UNI) || raw.equals(MULTI)) return true;
         if (raw.toString().equals(COMPLETION_STAGE) || raw.toString().equals(COMPLETABLE_FUTURE)) return true;
         try {
             Class<?> rawClass = Class.forName(raw.toString(), false,

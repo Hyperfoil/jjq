@@ -13,6 +13,7 @@ import org.eclipse.microprofile.rest.client.inject.RegisterRestClient;
 import org.jboss.jandex.Index;
 import org.jboss.resteasy.reactive.PartType;
 import org.jboss.resteasy.reactive.RestForm;
+import org.jboss.resteasy.reactive.RestStreamElementType;
 import org.junit.jupiter.api.Test;
 
 import com.fasterxml.jackson.annotation.JsonAnySetter;
@@ -23,6 +24,7 @@ import com.fasterxml.jackson.annotation.JsonTypeInfo;
 import io.hyperfoil.tools.jjq.mapper.JqKey;
 import io.hyperfoil.tools.jjq.mapper.JqKeys;
 import io.hyperfoil.tools.jjq.value.JqValue;
+import io.smallrye.mutiny.Multi;
 import io.vertx.core.json.JsonArray;
 import io.vertx.core.json.JsonObject;
 import jakarta.ws.rs.BeanParam;
@@ -51,6 +53,47 @@ class RestModelDiscoveryTest {
     public record ClientListItem(String key) {}
     public record ClientArrayItem(int rank) {}
     public record AnyValue(String detail) {}
+    public record SseModel(String detail) {}
+    public record SseExplicit(int value) {}
+
+    @Path("/sse")
+    static class SseResource {
+        @GET
+        @Produces(jakarta.ws.rs.core.MediaType.SERVER_SENT_EVENTS)
+        public Multi<SseModel> json() {
+            return Multi.createFrom().items(new SseModel("x"));
+        }
+
+        @GET
+        @Path("/explicit")
+        @Produces(jakarta.ws.rs.core.MediaType.SERVER_SENT_EVENTS)
+        @RestStreamElementType("application/json")
+        public Multi<SseExplicit> explicit() {
+            return Multi.createFrom().items(new SseExplicit(1));
+        }
+
+        @GET
+        @Path("/text")
+        @Produces(jakarta.ws.rs.core.MediaType.SERVER_SENT_EVENTS)
+        @RestStreamElementType("text/plain")
+        public Multi<String> text() {
+            return Multi.createFrom().items("x");
+        }
+    }
+
+    @Path("/sse")
+    @RegisterRestClient
+    interface SseClient {
+        @GET
+        @Produces(jakarta.ws.rs.core.MediaType.SERVER_SENT_EVENTS)
+        Multi<SseModel> json();
+
+        @GET
+        @Path("/explicit")
+        @Produces(jakarta.ws.rs.core.MediaType.SERVER_SENT_EVENTS)
+        @RestStreamElementType("application/json")
+        Multi<SseExplicit> explicit();
+    }
 
     public static class AnyPojo {
         public String name;
@@ -357,7 +400,8 @@ class RestModelDiscoveryTest {
                 ClientBody.class, ClientListItem.class, ClientArrayItem.class,
                 ClientRequest.class, ClientPart.class,
                 AnyPojo.class, AnyValue.class,
-                PolyBase.class, SubA.class, SubB.class);
+                PolyBase.class, SubA.class, SubB.class,
+                SseResource.class, SseClient.class, SseModel.class, SseExplicit.class);
 
         RestModelDiscovery.Result res = RestModelDiscovery.discover(index);
 
@@ -395,6 +439,10 @@ class RestModelDiscoveryTest {
         assertTrue(res.allModelTypes().contains(PolyBase.class.getName()));
         assertTrue(res.allModelTypes().contains(SubA.class.getName()));
         assertTrue(res.allModelTypes().contains(SubB.class.getName()));
+        assertTrue(res.allModelTypes().contains(SseModel.class.getName()));
+        assertTrue(res.allModelTypes().contains(SseExplicit.class.getName()));
+        assertTrue(res.readBodyTypes().contains(SseModel.class.getName()));
+        assertTrue(res.readBodyTypes().contains(SseExplicit.class.getName()));
 
         // Excluded carriers never enter allModelTypes.
         assertFalse(res.allModelTypes().contains(String.class.getName()));

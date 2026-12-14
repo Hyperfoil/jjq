@@ -2,6 +2,7 @@ package io.hyperfoil.tools.jjq.quarkus.runtime;
 
 import io.hyperfoil.tools.jjq.jakarta.CharsetSupport;
 import io.hyperfoil.tools.jjq.jakarta.JqMappedMessageBodyWriter;
+import io.hyperfoil.tools.jjq.jakarta.MediaTypeSupport;
 import io.hyperfoil.tools.jjq.mapper.JqMapper;
 import io.hyperfoil.tools.jjq.value.BytOutput;
 import io.hyperfoil.tools.jjq.value.JqValues;
@@ -136,9 +137,14 @@ public class JjqServerMessageBodyWriter implements ServerMessageBodyWriter<Objec
                 views.methodView(context.getResteasyReactiveResourceInfo()));
         BytOutput out = JqValues.acquireByteBuffer();
         try {
-            java.nio.charset.Charset charset = CharsetSupport.charset(
-                    context.getResponseMediaType());
-            if (!CharsetSupport.isUtf8(charset)) {
+            MediaType responseMediaType = context.getResponseMediaType();
+            java.nio.charset.Charset charset = CharsetSupport.charset(responseMediaType);
+            if (MediaTypeSupport.isLineDelimited(responseMediaType)) {
+                // One compact line per Multi item; pretty-print must not frame-break.
+                out.writeBytes(CharsetSupport.isUtf8(charset)
+                        ? effective.toCompactJsonBytes(value)
+                        : effective.toCompactJsonDocument(value).getBytes(charset));
+            } else if (!CharsetSupport.isUtf8(charset)) {
                 out.writeBytes(effective.toJson(value).getBytes(charset));
             } else {
                 JjqRestReplacement.serializeBody(effective, value, value.getClass(), out, restReplacement);
@@ -162,6 +168,12 @@ public class JjqServerMessageBodyWriter implements ServerMessageBodyWriter<Objec
         }
         JqMapper effective = mapper.withView(JjqViewSupport.viewFrom(annotations, mapper));
         java.nio.charset.Charset charset = CharsetSupport.charset(mediaType);
+        if (MediaTypeSupport.isLineDelimited(mediaType)) {
+            entityStream.write(CharsetSupport.isUtf8(charset)
+                    ? effective.toCompactJsonBytes(value)
+                    : effective.toCompactJsonDocument(value).getBytes(charset));
+            return;
+        }
         if (!CharsetSupport.isUtf8(charset)) {
             entityStream.write(effective.toJson(value).getBytes(charset));
             return;

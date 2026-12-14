@@ -2520,6 +2520,31 @@ public final class JqMapper {
         return withView(view).toJqValue(value);
     }
 
+    /**
+     * Serialize a compact document, honoring the root envelope but ignoring
+     * the mapper's pretty-print setting (line-delimited formats need one
+     * line per item, issue #296).
+     *
+     * @param value the value to serialize
+     * @return the compact JSON document
+     */
+    public String toCompactJsonDocument(Object value) {
+        if (value == null) return "null";
+        String json = toCompactJson(value);
+        return wrapRootValue ? wrapRoot(value.getClass(), json) : json;
+    }
+
+    /**
+     * UTF-8 bytes of {@link #toCompactJsonDocument(Object)}.
+     *
+     * @param value the value to serialize
+     * @return the compact UTF-8 JSON bytes
+     */
+    public byte[] toCompactJsonBytes(Object value) {
+        return toCompactJsonDocument(value)
+                .getBytes(java.nio.charset.StandardCharsets.UTF_8);
+    }
+
     /** Compact document without the root envelope or pretty formatting. */
     private String toCompactJson(Object value) {
         IdentityScope scope = IdentityScope.enterOwned();

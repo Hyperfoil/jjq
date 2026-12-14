@@ -1,6 +1,7 @@
 package io.hyperfoil.tools.jjq.quarkus.runtime;
 
 import io.hyperfoil.tools.jjq.jakarta.CharsetSupport;
+import io.hyperfoil.tools.jjq.jakarta.MediaTypeSupport;
 import io.hyperfoil.tools.jjq.mapper.JqMapper;
 import io.hyperfoil.tools.jjq.value.BytOutput;
 import io.hyperfoil.tools.jjq.value.JqValues;
@@ -101,6 +102,12 @@ public class JjqClientMessageBodyWriter implements MessageBodyWriter<Object> {
         JqMapper effective = mapper.withView(
                 JjqViewSupport.viewFrom(annotations, mapper));
         java.nio.charset.Charset charset = CharsetSupport.charset(mediaType);
+        if (MediaTypeSupport.isLineDelimited(mediaType)) {
+            entityStream.write(CharsetSupport.isUtf8(charset)
+                    ? effective.toCompactJsonBytes(value)
+                    : effective.toCompactJsonDocument(value).getBytes(charset));
+            return;
+        }
         if (!CharsetSupport.isUtf8(charset)) {
             entityStream.write(effective.toJson(value).getBytes(charset));
             return;

@@ -8,14 +8,17 @@ import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 
 import org.jboss.jandex.Index;
+import org.jboss.resteasy.reactive.RestStreamElementType;
 import org.junit.jupiter.api.Test;
 
 import io.hyperfoil.tools.jjq.mapper.JqMapped;
+import io.smallrye.mutiny.Multi;
 import jakarta.ws.rs.Consumes;
 import jakarta.ws.rs.GET;
 import jakarta.ws.rs.POST;
 import jakarta.ws.rs.Path;
 import jakarta.ws.rs.Produces;
+import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.Response;
 
 /**
@@ -77,6 +80,31 @@ class EndpointReportTest {
         @Produces("application/json")
         public PlainPojo plain(PlainPojo in) {
             return in;
+        }
+    }
+
+    @Path("/events")
+    static class SseResource {
+        @GET
+        @Produces(MediaType.SERVER_SENT_EVENTS)
+        public Multi<ReportHero> events() {
+            return null;
+        }
+
+        @GET
+        @Path("/explicit")
+        @Produces(MediaType.SERVER_SENT_EVENTS)
+        @RestStreamElementType("application/json")
+        public Multi<ReportHero> explicit() {
+            return null;
+        }
+
+        @GET
+        @Path("/text")
+        @Produces(MediaType.SERVER_SENT_EVENTS)
+        @RestStreamElementType("text/plain")
+        public Multi<String> text() {
+            return null;
         }
     }
 
@@ -160,5 +188,19 @@ class EndpointReportTest {
         assertEquals("unmapped-pojo", in.reason());
         var out = find(entries, "POST", "/report/plain", EndpointReport.Direction.OUT);
         assertEquals(EndpointReport.Verdict.DECLINED, out.verdict());
+    }
+
+    @Test
+    void sseDefaultsToJsonAndRespectsStreamElementType() throws Exception {
+        var entries = EndpointReport.endpointReportEntries(
+                Index.of(SseResource.class, ReportHero.class), false);
+        var defaultSse = find(entries, "GET", "/events/", EndpointReport.Direction.OUT);
+        assertEquals(EndpointReport.Verdict.SERVED, defaultSse.verdict());
+        assertEquals("directly-mappable", defaultSse.reason());
+        var explicit = find(entries, "GET", "/events/explicit", EndpointReport.Direction.OUT);
+        assertEquals(EndpointReport.Verdict.SERVED, explicit.verdict());
+        var text = find(entries, "GET", "/events/text", EndpointReport.Direction.OUT);
+        assertEquals(EndpointReport.Verdict.SKIPPED, text.verdict());
+        assertEquals("non-json-media", text.reason());
     }
 }

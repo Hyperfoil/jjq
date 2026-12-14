@@ -1,5 +1,7 @@
 package io.hyperfoil.tools.jjq.quarkus.test;
 
+import io.hyperfoil.tools.jjq.value.JqValue;
+import io.hyperfoil.tools.jjq.value.JqValues;
 import io.smallrye.mutiny.Multi;
 import jakarta.ws.rs.GET;
 import jakarta.ws.rs.Path;
@@ -43,5 +45,18 @@ public class NdjsonResource {
     @Produces(MediaType.SERVER_SENT_EVENTS)
     public Multi<Greeting> sse() {
         return Multi.createFrom().items(new Greeting("e", 5), new Greeting("f", 6));
+    }
+
+    /**
+     * Raw JqValue line-delimited stream.
+     *
+     * @return two JSON values
+     */
+    @GET
+    @Path("/jvalues")
+    @Produces("application/x-ndjson")
+    public Multi<JqValue> jvalues() {
+        return Multi.createFrom().items(
+                JqValues.parse("{\"a\":1}"), JqValues.parse("{\"b\":2}"));
     }
 }

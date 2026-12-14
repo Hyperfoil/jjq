@@ -1,6 +1,7 @@
 package io.hyperfoil.tools.jjq.quarkus.runtime;
 
 import io.hyperfoil.tools.jjq.jakarta.CharsetSupport;
+import io.hyperfoil.tools.jjq.jakarta.MediaTypeSupport;
 import io.hyperfoil.tools.jjq.mapper.JqMapper;
 import io.hyperfoil.tools.jjq.value.BytOutput;
 import io.hyperfoil.tools.jjq.value.JqValue;
@@ -79,9 +80,13 @@ public class JjqValueServerMessageBodyWriter implements ServerMessageBodyWriter<
         // and re-pay the full doubling chain on every large response).
         BytOutput out = JqValues.acquireByteBufferFor(value.estimatedSizeInBytes());
         try {
-            java.nio.charset.Charset charset = CharsetSupport.charset(
-                    context.getResponseMediaType());
-            if (!CharsetSupport.isUtf8(charset)) {
+            MediaType responseMediaType = context.getResponseMediaType();
+            java.nio.charset.Charset charset = CharsetSupport.charset(responseMediaType);
+            if (MediaTypeSupport.isLineDelimited(responseMediaType)) {
+                String json = JqValues.serialize(value);
+                if (CharsetSupport.isUtf8(charset)) out.writeUTF8(json);
+                else out.writeBytes(json.getBytes(charset));
+            } else if (!CharsetSupport.isUtf8(charset)) {
                 String json = mapper != null && mapper.isPrettyPrint()
                         ? JqValues.toPrettyJsonString(value, PrettyPrintOptions.JACKSON)
                         : JqValues.serialize(value);
@@ -107,6 +112,10 @@ public class JjqValueServerMessageBodyWriter implements ServerMessageBodyWriter<
             return;
         }
         java.nio.charset.Charset charset = CharsetSupport.charset(mediaType);
+        if (MediaTypeSupport.isLineDelimited(mediaType)) {
+            CharsetSupport.write(entityStream, JqValues.serialize(value), charset);
+            return;
+        }
         if (mapper != null && mapper.isPrettyPrint()) {
             CharsetSupport.write(entityStream,
                     JqValues.toPrettyJsonString(value, PrettyPrintOptions.JACKSON), charset);

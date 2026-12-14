@@ -49,6 +49,8 @@ public final class RestModelDiscovery {
 
     private static final DotName JAX_CONSUMES = DotName.createSimple("jakarta.ws.rs.Consumes");
     private static final DotName JAX_PRODUCES = DotName.createSimple("jakarta.ws.rs.Produces");
+    private static final DotName REST_STREAM_ELEMENT_TYPE = DotName.createSimple(
+            "org.jboss.resteasy.reactive.RestStreamElementType");
     private static final DotName REST_FORM =
             DotName.createSimple("org.jboss.resteasy.reactive.RestForm");
     private static final DotName PART_TYPE =
@@ -802,12 +804,30 @@ public final class RestModelDiscovery {
         if (ann == null || ann.value() == null) {
             return true;
         }
+        boolean sseJson = consumesOrProduces.equals(JAX_PRODUCES)
+                && isSseJson(method, owner, ann);
         for (String media : ann.value().asStringArray()) {
-            if (isJsonMediaType(media)) {
+            if (isJsonMediaType(media) || sseJson) {
                 return true;
             }
         }
         return false;
+    }
+
+    /** SSE defaults non-text elements to JSON; @RestStreamElementType can narrow it. */
+    private static boolean isSseJson(MethodInfo method, ClassInfo owner, AnnotationInstance produces) {
+        boolean sse = false;
+        for (String media : produces.value().asStringArray()) {
+            if (media.toLowerCase(Locale.ROOT).startsWith("text/event-stream")) {
+                sse = true;
+                break;
+            }
+        }
+        if (!sse) return false;
+        AnnotationInstance element = method.annotation(REST_STREAM_ELEMENT_TYPE);
+        if (element == null) element = owner.declaredAnnotation(REST_STREAM_ELEMENT_TYPE);
+        if (element == null || element.value() == null) return true;
+        return isJsonMediaType(element.value().asString());
     }
 
     private static boolean isJsonMediaType(String media) {

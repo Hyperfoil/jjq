@@ -46,6 +46,10 @@ public class JqValueMessageBodyWriter implements MessageBodyWriter<JqValue> {
             return;
         }
         java.nio.charset.Charset charset = CharsetSupport.charset(mediaType);
+        if (MediaTypeSupport.isLineDelimited(mediaType)) {
+            CharsetSupport.write(entityStream, JqValues.serialize(value), charset);
+            return;
+        }
         if (!CharsetSupport.isUtf8(charset)) {
             CharsetSupport.write(entityStream, JqValues.serialize(value), charset);
             return;
