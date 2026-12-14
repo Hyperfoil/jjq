@@ -83,6 +83,8 @@ final class StrictByteValidator {
         }
         boolean rejectNul = options.nulPolicy() == ParseOptions.NulPolicy.REJECT;
         int maxDepth = options.maxDepth();
+        int maxNumberLength = options.maxNumberLength();
+        int maxNumberScale = options.maxNumberScale();
         // Whole-document kernel FIRST: for compact input it proves UTF-8
         // validity and grammar in ONE pass over the bytes (fast-path
         // blocks are pure ASCII; the general path validates any string
@@ -92,7 +94,8 @@ final class StrictByteValidator {
         // walk — the exact pre-kernel behavior.
         JsonStrictValidateKernel strict = STRICT_KERNEL;
         if (strict != null && strict.isEnabled()
-                && strict.validate(d, p, end, maxDepth)) {
+                && strict.validate(d, p, end, maxDepth,
+                        maxNumberLength, maxNumberScale)) {
             // The kernel treats raw NULs inside strings as grammar-legal
             // ASCII; mirror the parser's upfront check under REJECT via
             // SWAR. Running it only after kernel acceptance avoids a wasted
@@ -109,7 +112,8 @@ final class StrictByteValidator {
         // costly to repeat per string (hundreds of thousands of calls).
         JsonStringValidateKernel kernel = STRING_KERNEL;
         if (kernel != null && !kernel.isEnabled()) kernel = null;
-        p = validateValue(d, p, end, 0, maxDepth, kernel);
+        p = validateValue(d, p, end, 0, maxDepth, kernel,
+                maxNumberLength, maxNumberScale);
         if (p < 0) return false;
         p = skipWs(d, p, end);
         return p == end;
@@ -117,23 +121,28 @@ final class StrictByteValidator {
 
     /** Validate one value dispatched at nesting {@code level}; containers enter at {@code level + 1}. */
     private static int validateValue(byte[] d, int p, int end, int level, int maxDepth,
-            JsonStringValidateKernel kernel) {
+            JsonStringValidateKernel kernel,
+            int maxNumberLength, int maxNumberScale) {
         if (p >= end) return -1;
         byte b = d[p];
         switch (b) {
-            case '{': return validateObject(d, p, end, level + 1, maxDepth, kernel);
-            case '[': return validateArray(d, p, end, level + 1, maxDepth, kernel);
+            case '{': return validateObject(d, p, end, level + 1, maxDepth, kernel,
+                    maxNumberLength, maxNumberScale);
+            case '[': return validateArray(d, p, end, level + 1, maxDepth, kernel,
+                    maxNumberLength, maxNumberScale);
             case '"': return validateString(d, p, end, kernel);
             case 't': return p + 4 <= end && SwarUtil.loadInt(d, p) == SwarUtil.TRUE_INT ? p + 4 : -1;
             case 'f': return p + 5 <= end && SwarUtil.loadInt(d, p + 1) == SwarUtil.ALSE_INT ? p + 5 : -1;
             case 'n': return p + 4 <= end && SwarUtil.loadInt(d, p) == SwarUtil.NULL_INT ? p + 4 : -1;
             default:
-                return (b == '-' || (b >= '0' && b <= '9')) ? validateNumber(d, p, end) : -1;
+                return (b == '-' || (b >= '0' && b <= '9'))
+                        ? validateNumber(d, p, end, maxNumberLength, maxNumberScale) : -1;
         }
     }
 
     private static int validateObject(byte[] d, int p, int end, int level, int maxDepth,
-            JsonStringValidateKernel kernel) {
+            JsonStringValidateKernel kernel,
+            int maxNumberLength, int maxNumberScale) {
         if (level > maxDepth) return -1;
         p = skipWs(d, p + 1, end);
         if (p >= end) return -1;
@@ -146,7 +155,8 @@ final class StrictByteValidator {
             if (p >= end || d[p] != ':') return -1;
             p = skipWs(d, p + 1, end);
             if (p >= end) return -1;
-            p = validateValue(d, p, end, level, maxDepth, kernel);
+            p = validateValue(d, p, end, level, maxDepth, kernel,
+                    maxNumberLength, maxNumberScale);
             if (p < 0) return -1;
             p = skipWs(d, p, end);
             if (p >= end) return -1; // unterminated object
@@ -159,13 +169,15 @@ final class StrictByteValidator {
     }
 
     private static int validateArray(byte[] d, int p, int end, int level, int maxDepth,
-            JsonStringValidateKernel kernel) {
+            JsonStringValidateKernel kernel,
+            int maxNumberLength, int maxNumberScale) {
         if (level > maxDepth) return -1;
         p = skipWs(d, p + 1, end);
         if (p >= end) return -1; // unterminated array
         if (d[p] == ']') return p + 1;
         while (true) {
-            p = validateValue(d, p, end, level, maxDepth, kernel);
+            p = validateValue(d, p, end, level, maxDepth, kernel,
+                    maxNumberLength, maxNumberScale);
             if (p < 0) return -1;
             p = skipWs(d, p, end);
             if (p >= end) return -1; // unterminated array
@@ -272,6 +284,14 @@ final class StrictByteValidator {
      * @return the offset just past the number token, or -1
      */
     static int validateNumber(byte[] d, int p, int end) {
+        return validateNumber(d, p, end,
+                ParseOptions.defaults().maxNumberLength(),
+                ParseOptions.defaults().maxNumberScale());
+    }
+
+    static int validateNumber(byte[] d, int start, int end,
+                              int maxNumberLength, int maxNumberScale) {
+        int p = start;
         if (d[p] == '-') {
             p++;
             if (p >= end) return -1;
@@ -296,6 +316,10 @@ final class StrictByteValidator {
             int exp = 0;
             while (p < end && isDigit(d[p])) { p++; exp++; }
             if (exp == 0) return -1;
+        }
+        if (JqValues.numberLimitViolation(d, start, p,
+                maxNumberLength, maxNumberScale) != null) {
+            return -1;
         }
         return p;
     }

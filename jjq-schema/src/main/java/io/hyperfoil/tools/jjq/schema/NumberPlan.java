@@ -2,6 +2,7 @@ package io.hyperfoil.tools.jjq.schema;
 
 import io.hyperfoil.tools.jjq.value.JqNumber;
 import io.hyperfoil.tools.jjq.value.JqValue;
+import io.hyperfoil.tools.jjq.value.ParseOptions;
 
 /**
  * Compiled numeric rules: inclusive/exclusive bounds plus
@@ -12,6 +13,9 @@ import io.hyperfoil.tools.jjq.value.JqValue;
  * JSON input contract, but deterministic).
  */
 final class NumberPlan {
+
+    /** Defense-in-depth bound for exact decimal remainder materialization. */
+    private static final int MAX_SAFE_SCALE = ParseOptions.defaults().maxNumberScale();
 
     private final JqNumber lower;
     private final boolean lowerExclusive;
@@ -77,6 +81,14 @@ final class NumberPlan {
                 || divisor.isNaN() || divisor.isInfinite()) {
             return instance.doubleValue() % divisor.doubleValue() == 0;
         }
-        return instance.decimalValue().remainder(divisor.decimalValue()).signum() == 0;
+        java.math.BigDecimal left = instance.decimalValue();
+        java.math.BigDecimal right = divisor.decimalValue();
+        // Exact remainder aligns scales and materializes up to 10^|scale|
+        // digits; refuse huge-scale operands instead of hanging the thread.
+        if (Math.abs((long) left.scale()) > MAX_SAFE_SCALE
+                || Math.abs((long) right.scale()) > MAX_SAFE_SCALE) {
+            return false;
+        }
+        return left.remainder(right).signum() == 0;
     }
 }

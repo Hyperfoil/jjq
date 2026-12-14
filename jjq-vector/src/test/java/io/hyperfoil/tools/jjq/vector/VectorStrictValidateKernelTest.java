@@ -829,6 +829,32 @@ class VectorStrictValidateKernelTest {
     // Helpers
     // ------------------------------------------------------------------
 
+    @Test
+    void numericLimitsDeclineKernelAndMatchScalar() {
+        String pad = "{\"pad\":\"" + "x".repeat(4 * STEP) + "\"";
+        String[] bad = {
+                pad + ",\"exp\":1e100000000}",
+                pad + ",\"neg\":1e-100000000}",
+                pad + ",\"long\":" + "1".repeat(1_001) + "}"
+        };
+        for (String doc : bad) {
+            byte[] b = utf8(doc);
+            assertFalse(kernel.validate(b, 0, b.length, MAX_DEPTH));
+            assertFalse(JqValues.strictValidate(b, 0, b.length, TRUST_UNIQUE));
+            assertFalse(withVectorDisabled(
+                    () -> JqValues.strictValidate(b, 0, b.length, TRUST_UNIQUE)));
+        }
+        ParseOptions tinyScale = TRUST_UNIQUE.withMaxNumberScale(5);
+        byte[] scaleBad = utf8(pad + ",\"v\":1e6}");
+        assertFalse(kernel.validate(scaleBad, 0, scaleBad.length, MAX_DEPTH,
+                tinyScale.maxNumberLength(), tinyScale.maxNumberScale()));
+        assertFalse(JqValues.strictValidate(scaleBad, 0, scaleBad.length, tinyScale));
+        assertFalse(withVectorDisabled(
+                () -> JqValues.strictValidate(scaleBad, 0, scaleBad.length, tinyScale)));
+        byte[] ok = utf8(pad + ",\"v\":1e5}");
+        assertTrue(JqValues.strictValidate(ok, 0, ok.length, tinyScale));
+    }
+
     private interface BoolCall {
         boolean run();
     }

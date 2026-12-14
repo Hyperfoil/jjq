@@ -359,6 +359,7 @@ public final class JqValues {
     // Only the uncommon number fallback uses this buffer. Bound retention so
     // one unusually long literal does not enlarge every subsequent parse.
     private static final int MAX_NUMBER_BUFFER_CHARS = 4096;
+    private static final long NUMBER_EXP_SATURATION = 1L << 40;
     private static final ThreadLocal<char[]> NUMBER_BUFFER =
             ThreadLocal.withInitial(() -> new char[64]);
 
@@ -1530,6 +1531,8 @@ public final class JqValues {
         reader.strict = true;
         reader.base = offset;
         reader.maxDepth = options.maxDepth();
+        reader.maxNumberLength = options.maxNumberLength();
+        reader.maxNumberScale = options.maxNumberScale();
         reader.setDuplicatePolicy(options.duplicatePolicy());
         reader.loneReplace = options.loneSurrogatePolicy() == ParseOptions.LoneSurrogatePolicy.REPLACE;
         reader.schema = schema;
@@ -1947,6 +1950,8 @@ public final class JqValues {
             reader.strict = true;
             reader.base = offset;
             reader.maxDepth = options.maxDepth();
+            reader.maxNumberLength = options.maxNumberLength();
+            reader.maxNumberScale = options.maxNumberScale();
             reader.setDuplicatePolicy(options.duplicatePolicy());
             reader.loneReplace = options.loneSurrogatePolicy() == ParseOptions.LoneSurrogatePolicy.REPLACE;
             this.r = reader;
@@ -2566,7 +2571,8 @@ public final class JqValues {
 
         private static boolean skipStrictNumber(JsonByteReader r) {
             byte[] d = r.data;
-            int p = r.pos;
+            int start = r.pos;
+            int p = start;
             int end = r.end;
             if (d[p] == '-') {
                 p++;
@@ -2594,6 +2600,10 @@ public final class JqValues {
                 int exp = p;
                 while (p < end && d[p] >= '0' && d[p] <= '9') p++;
                 if (p == exp) return false;
+            }
+            if (JqValues.numberLimitViolation(d, start, p,
+                    r.maxNumberLength, r.maxNumberScale) != null) {
+                return false;
             }
             r.pos = p;
             return true;
@@ -2876,6 +2886,7 @@ public final class JqValues {
             byte[] d = r.data;
             int e = r.end;
             int p = r.pos;
+            int start = p;
             if (p >= e) return false;
             boolean negative = false;
             if (d[p] == '-') {
@@ -2897,6 +2908,7 @@ public final class JqValues {
             byte sep = p < e ? d[p] : 0;
             if (sep != '.' && sep != 'e' && sep != 'E') {
                 if (intDigits > 18) return false;
+                if (!withinNumberLimits(r, start, p, 0L)) return false;
                 // Integer-lexed: the same double the parser's long-backed
                 // number yields (negating zero keeps negative zero).
                 double value = (double) acc;
@@ -2960,11 +2972,19 @@ public final class JqValues {
             // decline so the parser's exact fallback serves the literal.
             int scale = fracCount - expValue;
             if (scale < -22 || scale > 22) return false;
+            if (!withinNumberLimits(r, start, p, scale)) return false;
             long n = fracCount > 0 ? acc * POW10_LONG[fracCount] + fracPart : acc;
             double value = scale >= 0 ? (double) n / POW10[scale] : (double) n * POW10[-scale];
             doubleHolder = negative ? -value : value;
             r.pos = p;
             return true;
+        }
+
+        private static boolean withinNumberLimits(JsonByteReader r, int start, int end, long scale) {
+            int maxLength = r.maxNumberLength;
+            if (maxLength >= 0 && end - start > maxLength) return false;
+            int maxScale = r.maxNumberScale;
+            return maxScale < 0 || (scale <= maxScale && scale >= -maxScale);
         }
 
         /** Decoded value of the last successful {@link #readDouble}. */
@@ -3016,6 +3036,7 @@ public final class JqValues {
             byte sep = p < e ? d[p] : 0;
             if (sep != '.' && sep != 'e' && sep != 'E') {
                 if (intDigits > 18) return null;
+                if (!withinNumberLimits(r, start, p, 0L)) return null;
                 r.pos = p;
                 if (neg && acc == 0) return java.math.BigDecimal.valueOf(-0.0);
                 return java.math.BigDecimal.valueOf(neg ? -acc : acc);
@@ -3040,7 +3061,8 @@ public final class JqValues {
         private boolean scanInteger(long cap) {
             JsonByteReader r = this.r;
             byte[] d = r.data;
-            int p = r.pos;
+            int start = r.pos;
+            int p = start;
             int e = r.end;
             if (p >= e) return false;
             boolean neg = false;
@@ -3090,6 +3112,8 @@ public final class JqValues {
             } else {
                 return false;
             }
+            if (p < e && (d[p] == '.' || d[p] == 'e' || d[p] == 'E')) return false;
+            if (!withinNumberLimits(r, start, p, 0L)) return false;
             r.pos = p;
             // Long.MIN accumulates to 9223372036854775808, which wraps to
             // Long.MIN on store; negating wraps back to Long.MIN — the exact
@@ -3174,6 +3198,10 @@ public final class JqValues {
         // Maximum tolerated nesting depth (configurable strict option;
         // defaults to MAX_PARSE_DEPTH so lenient parsing is unchanged).
         int maxDepth = MAX_PARSE_DEPTH;
+        // Numeric token limits for strict/bounded parsing; -1 = unlimited
+        // (lenient parsing keeps its historical tolerance).
+        int maxNumberLength = -1;
+        int maxNumberScale = -1;
         // Duplicate-key policy for strict objects (0=REJECT, 1=KEEP_LAST, 2=TRUST_UNIQUE).
         // Stored as a byte rather than an enum reference to keep JsonByteReader at 64 bytes.
         private static final byte DUP_REJECT = 0;
@@ -3866,6 +3894,8 @@ public final class JqValues {
         if (strictOptions != null) {
             reader.strict = true;
             reader.maxDepth = strictOptions.maxDepth();
+            reader.maxNumberLength = strictOptions.maxNumberLength();
+            reader.maxNumberScale = strictOptions.maxNumberScale();
             reader.setDuplicatePolicy(strictOptions.duplicatePolicy());
             reader.loneReplace = strictOptions.loneSurrogatePolicy() == ParseOptions.LoneSurrogatePolicy.REPLACE;
         }
@@ -3893,6 +3923,12 @@ public final class JqValues {
 
     static JqValue parseStreamRecordStrict(JsonByteReader reader, byte[] bytes, ParseOptions options) {
         validateStrictInput(bytes, 0, bytes.length, options);
+        reader.strict = true;
+        reader.maxDepth = options.maxDepth();
+        reader.maxNumberLength = options.maxNumberLength();
+        reader.maxNumberScale = options.maxNumberScale();
+        reader.setDuplicatePolicy(options.duplicatePolicy());
+        reader.loneReplace = options.loneSurrogatePolicy() == ParseOptions.LoneSurrogatePolicy.REPLACE;
         int offset = 0;
         int end = bytes.length;
         int docStart = 0;
@@ -5411,6 +5447,96 @@ public final class JqValues {
         return p;
     }
 
+    /**
+     * Check a complete JSON number token against the configured numeric
+     * limits (issue #307). Returns a human-readable violation message, or
+     * {@code null} when the token is within both limits. Negative limits
+     * disable the corresponding check. Shared with the tape/vector parsers
+     * and cursor fast paths; the token must already be syntactically valid.
+     *
+     * @hidden
+     */
+    public static String numberLimitViolation(byte[] d, int start, int end,
+                                              int maxNumberLength, int maxNumberScale) {
+        if (maxNumberLength < 0 && maxNumberScale < 0) return null;
+        int length = end - start;
+        if (maxNumberLength >= 0 && length > maxNumberLength) {
+            return "Number token length " + length + " exceeds maximum " + maxNumberLength;
+        }
+        if (maxNumberScale < 0) return null;
+        int p = start;
+        if (p < end && d[p] == '-') p++;
+        while (p < end && d[p] >= '0' && d[p] <= '9') p++;
+        int frac = 0;
+        if (p < end && d[p] == '.') {
+            p++;
+            int fracStart = p;
+            while (p < end && d[p] >= '0' && d[p] <= '9') p++;
+            frac = p - fracStart;
+        }
+        long exp = 0;
+        boolean expNegative = false;
+        if (p < end && (d[p] == 'e' || d[p] == 'E')) {
+            p++;
+            if (p < end && (d[p] == '+' || d[p] == '-')) {
+                expNegative = d[p] == '-';
+                p++;
+            }
+            while (p < end && d[p] >= '0' && d[p] <= '9') {
+                if (exp < NUMBER_EXP_SATURATION) {
+                    exp = exp * 10 + (d[p] - '0');
+                    if (exp > NUMBER_EXP_SATURATION) exp = NUMBER_EXP_SATURATION;
+                }
+                p++;
+            }
+        }
+        long scale = (long) frac - (expNegative ? -exp : exp);
+        if (scale > maxNumberScale || scale < -maxNumberScale) {
+            return "Number scale " + scale + " exceeds maximum absolute scale " + maxNumberScale;
+        }
+        return null;
+    }
+
+    private static String numberLimitViolationChars(char[] chars, int length,
+                                                     int maxNumberLength, int maxNumberScale) {
+        if (maxNumberLength < 0 && maxNumberScale < 0) return null;
+        if (maxNumberLength >= 0 && length > maxNumberLength) {
+            return "Number token length " + length + " exceeds maximum " + maxNumberLength;
+        }
+        if (maxNumberScale < 0) return null;
+        int p = 0;
+        if (p < length && chars[p] == '-') p++;
+        while (p < length && chars[p] >= '0' && chars[p] <= '9') p++;
+        int frac = 0;
+        if (p < length && chars[p] == '.') {
+            p++;
+            int fracStart = p;
+            while (p < length && chars[p] >= '0' && chars[p] <= '9') p++;
+            frac = p - fracStart;
+        }
+        long exp = 0;
+        boolean expNegative = false;
+        if (p < length && (chars[p] == 'e' || chars[p] == 'E')) {
+            p++;
+            if (p < length && (chars[p] == '+' || chars[p] == '-')) {
+                expNegative = chars[p] == '-';
+                p++;
+            }
+            while (p < length && chars[p] >= '0' && chars[p] <= '9') {
+                if (exp < NUMBER_EXP_SATURATION) {
+                    exp = exp * 10 + (chars[p] - '0');
+                    if (exp > NUMBER_EXP_SATURATION) exp = NUMBER_EXP_SATURATION;
+                }
+                p++;
+            }
+        }
+        long scale = (long) frac - (expNegative ? -exp : exp);
+        if (scale > maxNumberScale || scale < -maxNumberScale) {
+            return "Number scale " + scale + " exceeds maximum absolute scale " + maxNumberScale;
+        }
+        return null;
+    }
+
     static JqNumber parseNumberBytes(JsonByteReader r) {
         final byte[] d = r.data;
         final int e = r.end;
@@ -5446,14 +5572,33 @@ public final class JqValues {
             if (r.strict && (intDigitCount == 0 || (intDigitCount > 1 && d[intStart] == '0'))) {
                 throw strictError(r, "Invalid number");
             }
+            checkNumberTokenLength(r, start, p);
             if (intDigitCount <= 18) {
                 if (negative && acc == 0) return JqNumber.of(-0.0, true);
                 return JqNumber.of(negative ? -acc : acc);
             }
-            return parseNumberFallback(d, start, p, false, negative);
+            return parseNumberFallback(d, start, p, false, negative,
+                    r.maxNumberLength, r.maxNumberScale);
         }
 
         return parseDecimalOrExpBytes(r, start, p, intStart, intDigitCount, acc, negative, sep);
+    }
+
+    private static void checkNumberTokenLength(JsonByteReader r, int start, int end) {
+        int max = r.maxNumberLength;
+        if (max >= 0 && end - start > max) {
+            throw strictError(r, "Number token length " + (end - start)
+                    + " exceeds maximum " + max);
+        }
+    }
+
+    private static void checkNumberScale(JsonByteReader r, int end, long scale) {
+        int max = r.maxNumberScale;
+        if (max >= 0 && (scale > max || scale < -max)) {
+            r.pos = end;
+            throw strictError(r, "Number scale " + scale
+                    + " exceeds maximum absolute scale " + max);
+        }
     }
 
     private static JqNumber parseNegativeSpecial(JsonByteReader r, int p) {
@@ -5484,7 +5629,8 @@ public final class JqValues {
             while (p < e) {
                 int digit = d[p] - '0';
                 if (Integer.compareUnsigned(digit, 9) > 0) break;
-                if (fracCount < 18) { fracPart = fracPart * 10 + digit; fracCount++; }
+                if (fracCount < 18) fracPart = fracPart * 10 + digit;
+                fracCount++;
                 p++;
             }
             if (r.strict && fracCount == 0) {
@@ -5495,9 +5641,10 @@ public final class JqValues {
 
         int expValue = 0;
         int expCount = 0;
+        long expMagnitude = 0;
+        boolean expNegative = false;
         if (p < e && (d[p] == 'e' || d[p] == 'E')) {
             p++;
-            boolean expNegative = false;
             if (p < e) {
                 byte sign = d[p];
                 if (sign == '-') { expNegative = true; p++; }
@@ -5520,6 +5667,12 @@ public final class JqValues {
                 // ±18 fast-path window); keep counting digits for validation
                 // but stop accumulating so the int cannot wrap around.
                 if (expCount < 9) expValue = expValue * 10 + digit;
+                if (expMagnitude < NUMBER_EXP_SATURATION) {
+                    expMagnitude = expMagnitude * 10 + digit;
+                    if (expMagnitude > NUMBER_EXP_SATURATION) {
+                        expMagnitude = NUMBER_EXP_SATURATION;
+                    }
+                }
                 expCount++;
                 p++;
             }
@@ -5536,6 +5689,11 @@ public final class JqValues {
         if (r.strict && (intDigitCount == 0 || (intDigitCount > 1 && d[intStart] == '0'))) {
             throw strictError(r, "Invalid number");
         }
+
+        checkNumberTokenLength(r, start, p);
+        long signedExp = expNegative ? -expMagnitude : expMagnitude;
+        long decimalScale = (long) fracCount - signedExp;
+        checkNumberScale(r, p, decimalScale);
 
         if (intDigitCount <= 15 && fracCount <= 15) {
             int totalDigits = intDigitCount + fracCount;
@@ -5576,12 +5734,19 @@ public final class JqValues {
             }
         }
 
-        return parseNumberFallback(d, start, p, true, negative);
+        return parseNumberFallback(d, start, p, true, negative,
+                r.maxNumberLength, r.maxNumberScale);
     }
 
     /** Numeric tokens contain only ASCII; BigDecimal can parse the copied slice directly. */
     private static JqNumber parseNumberFallback(byte[] source, int start, int end,
-                                                 boolean isDecimal, boolean negative) {
+                                                 boolean isDecimal, boolean negative,
+                                                 int maxNumberLength, int maxNumberScale) {
+        String violation = numberLimitViolation(source, start, end,
+                maxNumberLength, maxNumberScale);
+        if (violation != null) {
+            throw new IllegalArgumentException(violation);
+        }
         int length = end - start;
         if (!isDecimal && length - (negative ? 1 : 0) > 19) {
             int scan = negative ? 1 : 0;
@@ -5597,7 +5762,8 @@ public final class JqValues {
         for (int i = 0; i < length; i++) {
             chars[i] = (char) (source[start + i] & 0xFF);
         }
-        return parseNumberChars(chars, length, isDecimal, negative);
+        return parseNumberChars(chars, length, isDecimal, negative,
+                maxNumberLength, maxNumberScale);
     }
 
     private static char[] numberBuffer(int length) {
@@ -5611,7 +5777,13 @@ public final class JqValues {
 
     /** Range-check integer literals before conversion: overflow is not an exceptional input. */
     private static JqNumber parseNumberChars(char[] chars, int length,
-                                             boolean isDecimal, boolean negative) {
+                                             boolean isDecimal, boolean negative,
+                                             int maxNumberLength, int maxNumberScale) {
+        String violation = numberLimitViolationChars(chars, length,
+                maxNumberLength, maxNumberScale);
+        if (violation != null) {
+            throw new IllegalArgumentException(violation);
+        }
         if (!isDecimal) {
             int first = negative ? 1 : 0;
             while (first < length && chars[first] == '0') first++;

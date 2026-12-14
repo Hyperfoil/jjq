@@ -2405,6 +2405,28 @@ class JqMapperTest {
     }
 
     @Test
+    void hugeScaleBigIntegerBindingFailsFast() {
+        JqNumber huge = JqNumber.of(new BigDecimal("1e100000000"));
+        JqNumber tiny = JqNumber.of(new BigDecimal("1e-100000000"));
+        assertTimeoutPreemptively(java.time.Duration.ofSeconds(2), () -> {
+            assertThrows(ShapeMismatchException.class,
+                    () -> mapper.fromJqValue(huge, BigIntHolder.class));
+            assertThrows(ShapeMismatchException.class,
+                    () -> mapper.fromJqValue(tiny, BigIntHolder.class));
+            // Lenient parse produces the huge-scale number; coercion guards it.
+            assertThrows(ShapeMismatchException.class,
+                    () -> mapper.fromJson("{\"v\":1e100000000}", BigIntHolder.class));
+            assertThrows(ShapeMismatchException.class,
+                    () -> mapper.fromJson("{\"v\":1e-100000000}", BigIntHolder.class));
+            // Strict parsing rejects the literal before binding.
+            assertThrows(IllegalArgumentException.class,
+                    () -> mapper.fromJsonStrict("{\"v\":1e100000000}", BigIntHolder.class));
+            assertThrows(IllegalArgumentException.class,
+                    () -> mapper.fromJsonStrict("{\"v\":1e-100000000}", BigIntHolder.class));
+        });
+    }
+
+    @Test
     void bigIntegerRejectsLossyShapes() {
         assertThrows(ShapeMismatchException.class, () -> mapper.fromJqValue(
                 JqValues.parse("{\"v\":3.5}"), BigIntHolder.class));

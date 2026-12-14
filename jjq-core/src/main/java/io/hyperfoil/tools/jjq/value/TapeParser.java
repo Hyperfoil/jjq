@@ -41,11 +41,12 @@ final class TapeParser {
         JsonTapeParseKernel kernel = TAPE_KERNEL;
         if (kernel != null && kernel.isEnabled()) {
             JqDocument fast = tryVectorParse(kernel, d, offset, length, false, JqValues.MAX_PARSE_DEPTH,
-                    ParseOptions.BomPolicy.STRIP);
+                    ParseOptions.BomPolicy.STRIP, -1, -1);
             if (fast != null) return fast;
         }
         return new Builder(d, offset, length, false, JqValues.MAX_PARSE_DEPTH,
-                ParseOptions.BomPolicy.STRIP, ParseOptions.DuplicatePolicy.TRUST_UNIQUE, false)
+                ParseOptions.BomPolicy.STRIP, ParseOptions.DuplicatePolicy.TRUST_UNIQUE, false,
+                -1, -1)
                 .parse();
     }
 
@@ -68,7 +69,8 @@ final class TapeParser {
                 }
                 if (nulOk) {
                     JqDocument fast = tryVectorParse(kernel, d, offset, length, true,
-                            options.maxDepth(), options.bomPolicy());
+                            options.maxDepth(), options.bomPolicy(),
+                            options.maxNumberLength(), options.maxNumberScale());
                     if (fast != null) {
                         if (dupPolicy == ParseOptions.DuplicatePolicy.TRUST_UNIQUE
                                 || new TapeUniqueVerifier(d, offset + length, fast.tape).verify(0, 0)) {
@@ -81,13 +83,15 @@ final class TapeParser {
         JqValues.validateStrictInput(d, offset, length, options);
         return new Builder(d, offset, length, true, options.maxDepth(),
                 options.bomPolicy(), options.duplicatePolicy(),
-                options.loneSurrogatePolicy() == ParseOptions.LoneSurrogatePolicy.REPLACE)
+                options.loneSurrogatePolicy() == ParseOptions.LoneSurrogatePolicy.REPLACE,
+                options.maxNumberLength(), options.maxNumberScale())
                 .parse();
     }
 
     private static JqDocument tryVectorParse(JsonTapeParseKernel kernel, byte[] d,
                                              int offset, int length, boolean strict,
-                                             int maxDepth, ParseOptions.BomPolicy bomPolicy) {
+                                             int maxDepth, ParseOptions.BomPolicy bomPolicy,
+                                             int maxNumberLength, int maxNumberScale) {
         int end = offset + length;
         int p = skipWs(d, offset, end);
         if (p >= end) return null; // empty -> scalar
@@ -97,7 +101,8 @@ final class TapeParser {
             p = skipWs(d, p + 3, end);
             if (p >= end) return null;
         }
-        JsonTapeParseKernel.Result res = kernel.parse(d, p, end, maxDepth);
+        JsonTapeParseKernel.Result res = kernel.parse(d, p, end, maxDepth,
+                maxNumberLength, maxNumberScale);
         if (res == null) return null;
         return new JqDocument(d, offset, length, res.tape(), res.size(), false, strict);
     }
@@ -183,6 +188,8 @@ final class TapeParser {
         final ParseOptions.DuplicatePolicy dupPolicy;
         final boolean trackDup;
         final boolean loneReplace;
+        final int maxNumberLength;
+        final int maxNumberScale;
 
         int base; // positioned-error baseline (after BOM if stripped)
         int p;
@@ -201,7 +208,7 @@ final class TapeParser {
 
         Builder(byte[] d, int offset, int length, boolean strict, int maxDepth,
                 ParseOptions.BomPolicy bomPolicy, ParseOptions.DuplicatePolicy dupPolicy,
-                boolean loneReplace) {
+                boolean loneReplace, int maxNumberLength, int maxNumberScale) {
             this.d = d;
             this.baseOffset = offset;
             this.sourceLength = length;
@@ -214,6 +221,8 @@ final class TapeParser {
             this.dupPolicy = dupPolicy;
             this.trackDup = strict && dupPolicy != ParseOptions.DuplicatePolicy.TRUST_UNIQUE;
             this.loneReplace = loneReplace;
+            this.maxNumberLength = maxNumberLength;
+            this.maxNumberScale = maxNumberScale;
             this.tape = new long[Math.max(16, length >>> 4)];
             this.ti = 0;
         }
@@ -771,6 +780,7 @@ final class TapeParser {
             if (!strict) return scanNumberNonStrict(p);
             final byte[] d = this.d;
             final int end = this.end;
+            final int start = p;
             if (d[p] == '-') {
                 p++;
                 if (p >= end) throw strictError("Invalid number", p);
@@ -799,6 +809,11 @@ final class TapeParser {
                 int expStart = p;
                 while (p < end && Integer.compareUnsigned(d[p] - '0', 9) <= 0) p++;
                 if (p == expStart) throw strictError("Invalid number", p);
+            }
+            String violation = JqValues.numberLimitViolation(d, start, p,
+                    maxNumberLength, maxNumberScale);
+            if (violation != null) {
+                throw strictError(violation, p);
             }
             return p;
         }

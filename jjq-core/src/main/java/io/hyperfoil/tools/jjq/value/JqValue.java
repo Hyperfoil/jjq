@@ -629,6 +629,15 @@ public sealed interface JqValue extends Comparable<JqValue>, Serializable
         return 0;
     }
 
+    private static BigDecimal boundedArithmeticDecimal(JqNumber n) {
+        BigDecimal value = n.decimalValue();
+        if (Math.abs((long) value.scale()) > ParseOptions.DEFAULT_MAX_NUMBER_SCALE) {
+            throw new JqTypeError("Number scale " + value.scale()
+                    + " exceeds safe arithmetic limit " + ParseOptions.DEFAULT_MAX_NUMBER_SCALE);
+        }
+        return value;
+    }
+
     default JqValue add(JqValue other) {
         if (other instanceof JqNull) return this;
         return switch (this) {
@@ -644,7 +653,7 @@ public sealed interface JqValue extends Comparable<JqValue>, Serializable
                 if (n.isNaN() || n.isInfinite() || m.isNaN() || m.isInfinite()) {
                     yield JqNumber.of(n.doubleValue() + m.doubleValue());
                 }
-                yield JqNumber.of(n.decimalValue().add(m.decimalValue()));
+                yield JqNumber.of(boundedArithmeticDecimal(n).add(boundedArithmeticDecimal(m)));
             }
             case JqNumber ignored -> throw arithTypeError(this, other, "added");
             case JqString s -> JqString.of(s.stringValue() + other.stringValue());
@@ -673,7 +682,7 @@ public sealed interface JqValue extends Comparable<JqValue>, Serializable
                 if (n.isNaN() || n.isInfinite() || m.isNaN() || m.isInfinite()) {
                     yield JqNumber.of(n.doubleValue() - m.doubleValue());
                 }
-                yield JqNumber.of(n.decimalValue().subtract(m.decimalValue()));
+                yield JqNumber.of(boundedArithmeticDecimal(n).subtract(boundedArithmeticDecimal(m)));
             }
             case JqNumber n -> JqNumber.of(n.decimalValue().subtract(other.decimalValue()));
             case JqArray a -> {

@@ -63,4 +63,26 @@ public interface JsonStrictValidateKernel {
      * @return true when the range holds one strict-valid UTF-8 value
      */
     boolean validate(byte[] bytes, int start, int end, int maxDepth);
+
+    /**
+     * Limit-aware variant of {@link #validate(byte[], int, int, int)}.
+     *
+     * <p>Numeric limits use the {@link ParseOptions} convention: negative
+     * values disable the corresponding check. Implementations that cannot
+     * enforce the limits must return {@code false} so the caller falls back
+     * to the scalar validator (which enforces them). The default
+     * implementation is conservative and always declines.</p>
+     *
+     * @param bytes           the UTF-8 JSON buffer
+     * @param start           first non-whitespace byte of the value
+     * @param end             one past the last byte of the range
+     * @param maxDepth        maximum tolerated nesting depth
+     * @param maxNumberLength maximum number token length, or negative for unlimited
+     * @param maxNumberScale  maximum absolute exponent/scale, or negative for unlimited
+     * @return true only when the range holds one strict-valid UTF-8 value
+     */
+    default boolean validate(byte[] bytes, int start, int end, int maxDepth,
+                             int maxNumberLength, int maxNumberScale) {
+        return false;
+    }
 }

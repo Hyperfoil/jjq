@@ -46,13 +46,18 @@ class DeferredNumberTest {
         return JqNumber.of(new BigDecimal(literal));
     }
 
+    private static final ParseOptions BIG_LITERAL_OPTIONS =
+            ParseOptions.defaults().withMaxNumberLength(6_000);
+
     private static JqNumber parsed(String literal) {
-        return assertInstanceOf(JqNumber.class, JqValues.parseStrict(literal));
+        return assertInstanceOf(JqNumber.class,
+                JqValues.parseStrict(literal, BIG_LITERAL_OPTIONS));
     }
 
     private static JqNumber parsedBytes(String literal) {
         return assertInstanceOf(JqNumber.class,
-                JqValues.parseStrict(literal.getBytes(StandardCharsets.UTF_8)));
+                JqValues.parseStrict(literal.getBytes(StandardCharsets.UTF_8),
+                        BIG_LITERAL_OPTIONS));
     }
 
     private static void assertSameAsEager(String literal) {

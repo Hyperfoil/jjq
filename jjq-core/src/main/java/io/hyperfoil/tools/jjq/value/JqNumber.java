@@ -172,6 +172,10 @@ public final class JqNumber implements JqValue {
     public Object integralValueExact() {
         if (isLong) return longVal;
         BigDecimal value = decimalValue();
+        if (Math.abs((long) value.scale()) > ParseOptions.DEFAULT_MAX_NUMBER_SCALE) {
+            throw new ArithmeticException("Number scale " + value.scale()
+                    + " exceeds safe limit " + ParseOptions.DEFAULT_MAX_NUMBER_SCALE);
+        }
         if (value.signum() == 0 || fitsInLong(value, value.scale())) {
             return value.longValueExact();
         }

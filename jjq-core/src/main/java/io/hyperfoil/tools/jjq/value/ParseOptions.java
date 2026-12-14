@@ -8,10 +8,13 @@ import java.util.Objects;
  *
  * <p>Immutable and thread-safe: build once, share freely. The defaults
  * bound untrusted strict/binding input to 1000 nesting levels (Jackson's
- * post-CVE-2020-36518 default), strip BOMs, and allow NUL bytes; adapters
- * with different contracts (e.g. serde-compatible layers rejecting
- * byte-order marks and NUL bytes) narrow or widen from there. Note that
- * lenient {@code JqValues.parse} keeps its separate 10000-level limit.</p>
+ * post-CVE-2020-36518 default), cap number tokens at 1000 characters and
+ * absolute exponent/scale at 10000 (Jackson's StreamReadConstraints
+ * defaults), strip BOMs, and allow NUL bytes; adapters with different
+ * contracts (e.g. serde-compatible layers rejecting byte-order marks and
+ * NUL bytes) narrow or widen from there. Note that lenient
+ * {@code JqValues.parse} keeps its separate 10000-level limit and does not
+ * apply these strict numeric limits.</p>
  *
  * <pre>{@code
  * ParseOptions opts = ParseOptions.defaults()
@@ -80,21 +83,31 @@ public final class ParseOptions {
 
     /** Jackson's post-CVE-2020-36518 default, safe against binding recursion. */
     static final int DEFAULT_MAX_DEPTH = 1_000;
+    /** Jackson's default maximum number token length in characters. */
+    static final int DEFAULT_MAX_NUMBER_LENGTH = 1_000;
+    /** Jackson's default maximum absolute number exponent/scale. */
+    static final int DEFAULT_MAX_NUMBER_SCALE = 10_000;
 
     private static final ParseOptions DEFAULTS = new ParseOptions(
-            DEFAULT_MAX_DEPTH, BomPolicy.STRIP, NulPolicy.ALLOW,
+            DEFAULT_MAX_DEPTH, DEFAULT_MAX_NUMBER_LENGTH, DEFAULT_MAX_NUMBER_SCALE,
+            BomPolicy.STRIP, NulPolicy.ALLOW,
             DuplicatePolicy.REJECT, LoneSurrogatePolicy.REJECT);
 
     private final int maxDepth;
+    private final int maxNumberLength;
+    private final int maxNumberScale;
     private final BomPolicy bomPolicy;
     private final NulPolicy nulPolicy;
     private final DuplicatePolicy duplicatePolicy;
     private final LoneSurrogatePolicy loneSurrogatePolicy;
 
-    private ParseOptions(int maxDepth, BomPolicy bomPolicy, NulPolicy nulPolicy,
+    private ParseOptions(int maxDepth, int maxNumberLength, int maxNumberScale,
+                         BomPolicy bomPolicy, NulPolicy nulPolicy,
                          DuplicatePolicy duplicatePolicy,
                          LoneSurrogatePolicy loneSurrogatePolicy) {
         this.maxDepth = maxDepth;
+        this.maxNumberLength = maxNumberLength;
+        this.maxNumberScale = maxNumberScale;
         this.bomPolicy = bomPolicy;
         this.nulPolicy = nulPolicy;
         this.duplicatePolicy = duplicatePolicy;
@@ -126,7 +139,51 @@ public final class ParseOptions {
         if (maxDepth == this.maxDepth) {
             return this;
         }
-        return new ParseOptions(maxDepth, bomPolicy, nulPolicy, duplicatePolicy, loneSurrogatePolicy);
+        return new ParseOptions(maxDepth, maxNumberLength, maxNumberScale,
+                bomPolicy, nulPolicy, duplicatePolicy, loneSurrogatePolicy);
+    }
+
+    /**
+     * Maximum number token length in characters (sign, decimal point and
+     * exponent included). Out-of-bounds literals fail strict parsing with
+     * {@link IllegalArgumentException}. Must be at least 1.
+     *
+     * @param maxNumberLength the maximum token length
+     * @return options with this limit ({@code this} if unchanged)
+     * @throws IllegalArgumentException if {@code maxNumberLength} is less than 1
+     */
+    public ParseOptions withMaxNumberLength(int maxNumberLength) {
+        if (maxNumberLength < 1) {
+            throw new IllegalArgumentException(
+                    "maxNumberLength must be >= 1, got " + maxNumberLength);
+        }
+        if (maxNumberLength == this.maxNumberLength) {
+            return this;
+        }
+        return new ParseOptions(maxDepth, maxNumberLength, maxNumberScale,
+                bomPolicy, nulPolicy, duplicatePolicy, loneSurrogatePolicy);
+    }
+
+    /**
+     * Maximum absolute exponent/scale (the decimal scale of the parsed
+     * value, {@code fractionDigits - exponent}). Out-of-bounds literals fail
+     * strict parsing with {@link IllegalArgumentException}. Must be at least
+     * 0 (0 permits only scale-0 values). Defaults to 10000.
+     *
+     * @param maxNumberScale the maximum absolute exponent/scale
+     * @return options with this limit ({@code this} if unchanged)
+     * @throws IllegalArgumentException if {@code maxNumberScale} is less than 0
+     */
+    public ParseOptions withMaxNumberScale(int maxNumberScale) {
+        if (maxNumberScale < 0) {
+            throw new IllegalArgumentException(
+                    "maxNumberScale must be >= 0, got " + maxNumberScale);
+        }
+        if (maxNumberScale == this.maxNumberScale) {
+            return this;
+        }
+        return new ParseOptions(maxDepth, maxNumberLength, maxNumberScale,
+                bomPolicy, nulPolicy, duplicatePolicy, loneSurrogatePolicy);
     }
 
     /**
@@ -141,7 +198,8 @@ public final class ParseOptions {
         if (bomPolicy == this.bomPolicy) {
             return this;
         }
-        return new ParseOptions(maxDepth, bomPolicy, nulPolicy, duplicatePolicy, loneSurrogatePolicy);
+        return new ParseOptions(maxDepth, maxNumberLength, maxNumberScale,
+                bomPolicy, nulPolicy, duplicatePolicy, loneSurrogatePolicy);
     }
 
     /**
@@ -157,7 +215,8 @@ public final class ParseOptions {
         if (nulPolicy == this.nulPolicy) {
             return this;
         }
-        return new ParseOptions(maxDepth, bomPolicy, nulPolicy, duplicatePolicy, loneSurrogatePolicy);
+        return new ParseOptions(maxDepth, maxNumberLength, maxNumberScale,
+                bomPolicy, nulPolicy, duplicatePolicy, loneSurrogatePolicy);
     }
 
     /**
@@ -173,7 +232,8 @@ public final class ParseOptions {
         if (duplicatePolicy == this.duplicatePolicy) {
             return this;
         }
-        return new ParseOptions(maxDepth, bomPolicy, nulPolicy, duplicatePolicy, loneSurrogatePolicy);
+        return new ParseOptions(maxDepth, maxNumberLength, maxNumberScale,
+                bomPolicy, nulPolicy, duplicatePolicy, loneSurrogatePolicy);
     }
 
     /**
@@ -181,6 +241,20 @@ public final class ParseOptions {
      */
     public int maxDepth() {
         return maxDepth;
+    }
+
+    /**
+     * @return the maximum number token length in characters
+     */
+    public int maxNumberLength() {
+        return maxNumberLength;
+    }
+
+    /**
+     * @return the maximum absolute number exponent/scale
+     */
+    public int maxNumberScale() {
+        return maxNumberScale;
     }
 
     /**
@@ -211,8 +285,8 @@ public final class ParseOptions {
         if (loneSurrogatePolicy == this.loneSurrogatePolicy) {
             return this;
         }
-        return new ParseOptions(maxDepth, bomPolicy, nulPolicy, duplicatePolicy,
-                loneSurrogatePolicy);
+        return new ParseOptions(maxDepth, maxNumberLength, maxNumberScale,
+                bomPolicy, nulPolicy, duplicatePolicy, loneSurrogatePolicy);
     }
 
     /**

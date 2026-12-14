@@ -434,6 +434,35 @@ class VectorTapeParseKernelTest {
         assertEquals(scalarEx.getMessage(), vecEx.getMessage());
     }
 
+    @Test
+    void numericLimitsDeclineKernelAndMatchScalar() {
+        String pad = "{\"pad\":\"" + "x".repeat(4 * STEP) + "\"";
+        String[] bad = {
+                pad + ",\"exp\":1e100000000}",
+                pad + ",\"neg\":1e-100000000}",
+                pad + ",\"long\":" + "1".repeat(1_001) + "}"
+        };
+        for (String doc : bad) {
+            byte[] b = utf8(doc);
+            assertThrows(IllegalArgumentException.class, () -> JqValues.parseDocumentStrict(b, TU));
+            assertThrows(IllegalArgumentException.class,
+                    () -> withVectorDisabled(() -> JqValues.parseDocumentStrict(b, TU)));
+            assertNull(kernel.parse(b, 0, b.length, 10_000));
+        }
+        byte[] ok = utf8(pad + ",\"v\":123456789012345}");
+        assertNotNull(JqValues.parseDocumentStrict(ok,
+                TU.withMaxNumberLength(10_000)));
+        ParseOptions tinyLen = TU.withMaxNumberLength(10);
+        assertThrows(IllegalArgumentException.class,
+                () -> JqValues.parseDocumentStrict(ok, tinyLen));
+        ParseOptions tinyScale = TU.withMaxNumberScale(5);
+        byte[] scaleBad = utf8(pad + ",\"v\":1e6}");
+        assertThrows(IllegalArgumentException.class,
+                () -> JqValues.parseDocumentStrict(scaleBad, tinyScale));
+        assertThrows(IllegalArgumentException.class,
+                () -> withVectorDisabled(() -> JqValues.parseDocumentStrict(scaleBad, tinyScale)));
+    }
+
     private interface Supplier<T> {
         T get();
     }

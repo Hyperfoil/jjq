@@ -196,6 +196,27 @@ class JqSchemaTest {
     }
 
     @Test
+    void multipleOfGuardsHugeScaleFast() {
+        JqSchema schema = JqSchema.compile(schemaOf("{\"multipleOf\":3}"));
+        JqNumber huge = assertInstanceOf(JqNumber.class, JqValues.parse("1e100000000"));
+        JqNumber tiny = assertInstanceOf(JqNumber.class, JqValues.parse("1e-100000000"));
+        JqNumber direct = JqNumber.of(new java.math.BigDecimal("1e100000000"));
+        org.junit.jupiter.api.Assertions.assertTimeoutPreemptively(java.time.Duration.ofSeconds(2), () -> {
+            assertFalse(schema.isValid(huge));
+            assertFalse(schema.isValid(tiny));
+            assertFalse(schema.isValid(direct));
+            JqArray errors = schema.validate(huge);
+            assertEquals(1, errors.size());
+            assertEquals("multipleOf",
+                    ((JqObject) errors.get(0)).getField("keyword").stringValue());
+        });
+        // A huge-scale divisor is guarded symmetrically.
+        JqSchema hugeDivisor = JqSchema.compile(schemaOf("{\"multipleOf\":1e100000000}"));
+        org.junit.jupiter.api.Assertions.assertTimeoutPreemptively(java.time.Duration.ofSeconds(2), () ->
+                assertFalse(hugeDivisor.isValid(JqNumber.of(3))));
+    }
+
+    @Test
     void multipleOfRejectsBadOperands() {
         assertThrows(JqSchemaException.class, () -> JqSchema.compile(schemaOf("{\"multipleOf\":0}")));
         assertThrows(JqSchemaException.class, () -> JqSchema.compile(schemaOf("{\"multipleOf\":-2}")));

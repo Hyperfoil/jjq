@@ -1,6 +1,8 @@
 package io.hyperfoil.tools.jjq.vector;
 
 import io.hyperfoil.tools.jjq.value.JsonTapeParseKernel;
+import io.hyperfoil.tools.jjq.value.JqValues;
+import io.hyperfoil.tools.jjq.value.ParseOptions;
 import jdk.incubator.vector.ByteVector;
 import jdk.incubator.vector.VectorOperators;
 import jdk.incubator.vector.VectorSpecies;
@@ -57,8 +59,17 @@ public final class VectorTapeParseKernel implements JsonTapeParseKernel {
 
     @Override
     public Result parse(byte[] bytes, int start, int end, int maxDepth) {
+        return parse(bytes, start, end, maxDepth,
+                ParseOptions.defaults().maxNumberLength(),
+                ParseOptions.defaults().maxNumberScale());
+    }
+
+    @Override
+    public Result parse(byte[] bytes, int start, int end, int maxDepth,
+                        int maxNumberLength, int maxNumberScale) {
         if (!compactHead(bytes, start, end)) return null;
-        return new Builder(bytes, start, end, maxDepth).parse();
+        return new Builder(bytes, start, end, maxDepth,
+                maxNumberLength, maxNumberScale).parse();
     }
 
     /**
@@ -138,16 +149,21 @@ public final class VectorTapeParseKernel implements JsonTapeParseKernel {
         final int baseOffset;
         final int end;
         final int maxDepth;
+        final int maxNumberLength;
+        final int maxNumberScale;
         int p;
         long[] tape;
         int ti;
 
-        Builder(byte[] d, int start, int end, int maxDepth) {
+        Builder(byte[] d, int start, int end, int maxDepth,
+                int maxNumberLength, int maxNumberScale) {
             this.d = d;
             this.baseOffset = start;
             this.p = start;
             this.end = end;
             this.maxDepth = maxDepth;
+            this.maxNumberLength = maxNumberLength;
+            this.maxNumberScale = maxNumberScale;
             this.tape = new long[Math.max(16, (end - start) >>> 4)];
             this.ti = 0;
         }
@@ -238,7 +254,12 @@ public final class VectorTapeParseKernel implements JsonTapeParseKernel {
                 while (p < end && d[p] >= '0' && d[p] <= '9') p++;
                 if (p == e) return -1;
             }
-            return ((p - start) & ~MASK_29) == 0 ? p : -1;
+            if (((p - start) & ~MASK_29) != 0) return -1;
+            if (JqValues.numberLimitViolation(d, start, p,
+                    maxNumberLength, maxNumberScale) != null) {
+                return -1;
+            }
+            return p;
         }
 
         private boolean parseValue(int depth) {
@@ -544,6 +565,10 @@ public final class VectorTapeParseKernel implements JsonTapeParseKernel {
                                     } else {
                                         int len = pos - tokStart;
                                         if ((len & ~MASK_29) != 0) return false;
+                                        if (JqValues.numberLimitViolation(d, tokStart, pos,
+                                                maxNumberLength, maxNumberScale) != null) {
+                                            return false;
+                                        }
                                         tape[ti++] = packRange(TAG_NUMBER, tokStart, len);
                                     }
                                     count++;
@@ -560,6 +585,10 @@ public final class VectorTapeParseKernel implements JsonTapeParseKernel {
                                 } else {
                                     int len = pos - tokStart;
                                     if ((len & ~MASK_29) != 0) return false;
+                                    if (JqValues.numberLimitViolation(d, tokStart, pos,
+                                            maxNumberLength, maxNumberScale) != null) {
+                                        return false;
+                                    }
                                     tape[ti++] = packRange(TAG_NUMBER, tokStart, len);
                                 }
                                 count++;

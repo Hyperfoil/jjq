@@ -1,6 +1,8 @@
 package io.hyperfoil.tools.jjq.vector;
 
 import io.hyperfoil.tools.jjq.value.JsonStrictValidateKernel;
+import io.hyperfoil.tools.jjq.value.JqValues;
+import io.hyperfoil.tools.jjq.value.ParseOptions;
 import io.hyperfoil.tools.jjq.value.Utf8;
 import jdk.incubator.vector.ByteVector;
 import jdk.incubator.vector.VectorOperators;
@@ -82,6 +84,14 @@ public final class VectorStrictValidateKernel implements JsonStrictValidateKerne
 
     @Override
     public boolean validate(byte[] d, int start, int end, int maxDepth) {
+        return validate(d, start, end, maxDepth,
+                ParseOptions.defaults().maxNumberLength(),
+                ParseOptions.defaults().maxNumberScale());
+    }
+
+    @Override
+    public boolean validate(byte[] d, int start, int end, int maxDepth,
+                            int maxNumberLength, int maxNumberScale) {
         // Compactness probe: the KV-run fast path only pays on compact
         // input, and this kernel's general walk is marginally slower
         // than the caller's walk on pretty-printed or escape-bearing
@@ -90,7 +100,8 @@ public final class VectorStrictValidateKernel implements JsonStrictValidateKerne
         // proceed to full validation. Any decline is sound — the
         // caller re-walks and produces the definitive answer.
         if (!compactHead(d, start, end)) return false;
-        int p = validateValue(d, start, end, 0, maxDepth);
+        int p = validateValue(d, start, end, 0, maxDepth,
+                maxNumberLength, maxNumberScale);
         return p >= 0 && skipWs(d, p, end) == end;
     }
 
@@ -150,18 +161,22 @@ public final class VectorStrictValidateKernel implements JsonStrictValidateKerne
     // Value dispatch
     // ==================================================================
 
-    private static int validateValue(byte[] d, int p, int end, int level, int maxDepth) {
+    private static int validateValue(byte[] d, int p, int end, int level, int maxDepth,
+                                     int maxNumberLength, int maxNumberScale) {
         if (p >= end) return -1;
         byte b = d[p];
         switch (b) {
-            case '{': return validateObject(d, p, end, level + 1, maxDepth);
-            case '[': return validateArray(d, p, end, level + 1, maxDepth);
+            case '{': return validateObject(d, p, end, level + 1, maxDepth,
+                    maxNumberLength, maxNumberScale);
+            case '[': return validateArray(d, p, end, level + 1, maxDepth,
+                    maxNumberLength, maxNumberScale);
             case '"': return validateString(d, p, end);
             case 't': return p + 4 <= end && loadInt(d, p) == TRUE_INT ? p + 4 : -1;
             case 'f': return p + 5 <= end && loadInt(d, p + 1) == ALSE_INT ? p + 5 : -1;
             case 'n': return p + 4 <= end && loadInt(d, p) == NULL_INT ? p + 4 : -1;
             default:
-                return (b == '-' || (b >= '0' && b <= '9')) ? validateNumber(d, p, end) : -1;
+                return (b == '-' || (b >= '0' && b <= '9'))
+                        ? validateNumber(d, p, end, maxNumberLength, maxNumberScale) : -1;
         }
     }
 
@@ -169,7 +184,8 @@ public final class VectorStrictValidateKernel implements JsonStrictValidateKerne
     // Object validation with KV-run fast path
     // ==================================================================
 
-    private static int validateObject(byte[] d, int p, int end, int level, int maxDepth) {
+    private static int validateObject(byte[] d, int p, int end, int level, int maxDepth,
+                                      int maxNumberLength, int maxNumberScale) {
         if (level > maxDepth) return -1;
         p++; // consume '{'
         p = skipWs(d, p, end);
@@ -281,7 +297,8 @@ public final class VectorStrictValidateKernel implements JsonStrictValidateKerne
                         continue;
                     }
                     // At "expect value": validate it, then handle ',' or '}'.
-                    p = validateValue(d, p, end, level, maxDepth);
+                    p = validateValue(d, p, end, level, maxDepth,
+                            maxNumberLength, maxNumberScale);
                     if (p < 0) return -1;
                     p = skipWs(d, p, end);
                     if (p >= end) return -1;
@@ -310,8 +327,12 @@ public final class VectorStrictValidateKernel implements JsonStrictValidateKerne
                 boolean numeric = false; // string run until numeric content
                 int strOpen = -1, valStart = -1;
                 int fp = p;
+                long segmentLimit = Long.MAX_VALUE;
+                if (maxNumberLength >= 0) segmentLimit = maxNumberLength;
+                if (maxNumberScale >= 0) segmentLimit = Math.min(segmentLimit, maxNumberScale);
 
-                while (fp + STEP <= end) {
+                while (fp + STEP <= end
+                        && ((long) fp + STEP - runStart) <= segmentLimit) {
                     ByteVector v = ByteVector.fromArray(SPECIES, d, fp);
                     long stop = v.compare(VectorOperators.LT, (byte) 0)
                             .or(v.compare(VectorOperators.EQ, (byte) '\\'))
@@ -502,7 +523,8 @@ public final class VectorStrictValidateKernel implements JsonStrictValidateKerne
                         // Mid-numeric-value: revalidate from the value
                         // start (covers digits, dots, and signs).
                         if (valStart < 0) return -1;
-                        p = validateNumber(d, valStart, end);
+                        p = validateNumber(d, valStart, end,
+                                maxNumberLength, maxNumberScale);
                         if (p < 0) return -1;
                         p = skipWs(d, p, end);
                         if (p >= end) return -1;
@@ -523,7 +545,8 @@ public final class VectorStrictValidateKernel implements JsonStrictValidateKerne
                     }
                     if (!declined) {
                         // At "expect value": validate it, then handle ',' or '}'.
-                        p = validateValue(d, p, end, level, maxDepth);
+                        p = validateValue(d, p, end, level, maxDepth,
+                            maxNumberLength, maxNumberScale);
                         if (p < 0) return -1;
                         p = skipWs(d, p, end);
                         if (p >= end) return -1;
@@ -546,7 +569,8 @@ public final class VectorStrictValidateKernel implements JsonStrictValidateKerne
             if (p >= end || d[p] != ':') return -1;
             p = skipWs(d, p + 1, end);
             if (p >= end) return -1;
-            p = validateValue(d, p, end, level, maxDepth);
+            p = validateValue(d, p, end, level, maxDepth,
+                    maxNumberLength, maxNumberScale);
             if (p < 0) return -1;
             p = skipWs(d, p, end);
             if (p >= end) return -1;
@@ -562,14 +586,16 @@ public final class VectorStrictValidateKernel implements JsonStrictValidateKerne
     // Array validation (general path)
     // ==================================================================
 
-    private static int validateArray(byte[] d, int p, int end, int level, int maxDepth) {
+    private static int validateArray(byte[] d, int p, int end, int level, int maxDepth,
+                                     int maxNumberLength, int maxNumberScale) {
         if (level > maxDepth) return -1;
         p++; // consume '['
         p = skipWs(d, p, end);
         if (p >= end) return -1;
         if (d[p] == ']') return p + 1;
         while (true) {
-            p = validateValue(d, p, end, level, maxDepth);
+            p = validateValue(d, p, end, level, maxDepth,
+                    maxNumberLength, maxNumberScale);
             if (p < 0) return -1;
             p = skipWs(d, p, end);
             if (p >= end) return -1;
@@ -712,6 +738,14 @@ public final class VectorStrictValidateKernel implements JsonStrictValidateKerne
     // ==================================================================
 
     static int validateNumber(byte[] d, int p, int end) {
+        return validateNumber(d, p, end,
+                ParseOptions.defaults().maxNumberLength(),
+                ParseOptions.defaults().maxNumberScale());
+    }
+
+    static int validateNumber(byte[] d, int start, int end,
+                              int maxNumberLength, int maxNumberScale) {
+        int p = start;
         if (d[p] == '-') {
             p++;
             if (p >= end) return -1;
@@ -736,6 +770,10 @@ public final class VectorStrictValidateKernel implements JsonStrictValidateKerne
             int exp = 0;
             while (p < end && isDigit(d[p])) { p++; exp++; }
             if (exp == 0) return -1;
+        }
+        if (JqValues.numberLimitViolation(d, start, p,
+                maxNumberLength, maxNumberScale) != null) {
+            return -1;
         }
         return p;
     }

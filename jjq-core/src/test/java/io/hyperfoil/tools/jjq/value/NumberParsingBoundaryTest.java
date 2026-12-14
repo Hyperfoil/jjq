@@ -168,8 +168,10 @@ class NumberParsingBoundaryTest {
         assertEquals(1.0e9, JqValues.parseStrict("1e0000000009").doubleValue());
         assertEquals(Double.POSITIVE_INFINITY,
                 JqValues.parseStrict("1e" + "0".repeat(40) + "999").doubleValue());
+        String hugeExponent = "1e" + "0".repeat(8) + "9999999999";
         assertEquals(Double.POSITIVE_INFINITY,
-                JqValues.parseStrict("1e" + "0".repeat(8) + "9999999999").doubleValue());
+                ((JqNumber) JqValues.parse(hugeExponent)).doubleValue());
+        assertThrows(IllegalArgumentException.class, () -> JqValues.parseStrict(hugeExponent));
     }
 
     @Test
@@ -207,23 +209,24 @@ class NumberParsingBoundaryTest {
 
     @Test
     void hugeExponentsMatchDoubleReferenceWithoutWraparound() {
-        // 10-digit exponents overflow int accumulation; the value must match
-        // Double.parseDouble (infinity/zero), like the 3-digit "1e999" case,
-        // in both strict and lenient modes and on both input paths.
+        // 10-digit exponents overflow int accumulation; lenient parsing still
+        // matches Double.parseDouble (infinity/zero) without wraparound, while
+        // strict parsing now rejects them via the numeric scale limit (#307).
         for (String literal : new String[]{"1e4294967296", "1e9999999999", "1e-4294967296"}) {
             double expected = Double.parseDouble(literal);
             for (JqValue parsed : new JqValue[]{
-                    JqValues.parseStrict(literal),
-                    JqValues.parseStrict(literal.getBytes(StandardCharsets.UTF_8)),
                     JqValues.parse(literal),
                     JqValues.parse(literal.getBytes(StandardCharsets.UTF_8))}) {
                 JqNumber number = assertInstanceOf(JqNumber.class, parsed);
                 assertEquals(expected, number.doubleValue(), literal);
                 assertEquals(Double.toString(expected), Double.toString(number.doubleValue()), literal);
             }
+            assertThrows(IllegalArgumentException.class, () -> JqValues.parseStrict(literal));
+            assertThrows(IllegalArgumentException.class,
+                    () -> JqValues.parseStrict(literal.getBytes(StandardCharsets.UTF_8)));
         }
-        assertEquals("null", JqValues.parseStrict("1e4294967296").toJsonString());
-        assertEquals("0", JqValues.parseStrict("1e-4294967296").toJsonString());
+        assertEquals("null", JqValues.parse("1e4294967296").toJsonString());
+        assertEquals("0", JqValues.parse("1e-4294967296").toJsonString());
     }
 
     @Test
@@ -239,11 +242,14 @@ class NumberParsingBoundaryTest {
         assertEquals(Long.valueOf(Long.MIN_VALUE), JqValues.parseStrict("-9223372036854775808.000").toJavaObject());
     }
 
+    private static final ParseOptions BIG_INTEGER_OPTIONS =
+            ParseOptions.defaults().withMaxNumberLength(6_000);
+
     private static void assertInteger(BigInteger expected) {
         String text = expected.toString();
         byte[] bytes = text.getBytes(StandardCharsets.UTF_8);
-        assertIntegerValue(expected, JqValues.parseStrict(text));
-        assertIntegerValue(expected, JqValues.parseStrict(bytes));
+        assertIntegerValue(expected, JqValues.parseStrict(text, BIG_INTEGER_OPTIONS));
+        assertIntegerValue(expected, JqValues.parseStrict(bytes, BIG_INTEGER_OPTIONS));
         assertIntegerValue(expected, JqValues.parse(text));
         assertIntegerValue(expected, JqValues.parse(bytes));
     }

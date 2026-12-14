@@ -29,6 +29,8 @@ public final class TypeConverter {
      * non-amplifying beyond that.
      */
     static final int MAX_BITSET_INDEX = 1_000_000;
+    /** Defense-in-depth bound for exact BigInteger materialization. */
+    private static final int MAX_SAFE_NUMBER_SCALE = ParseOptions.defaults().maxNumberScale();
 
     /** Pre-resolved conversion strategy -- one enum constant per target type category. */
     public enum Kind {
@@ -1760,8 +1762,12 @@ public final class TypeConverter {
             // decimalValue().toBigIntegerExact() computes, without the
             // BigDecimal materialization.
             if (n.isLongBacked()) return java.math.BigInteger.valueOf(n.longValue());
+            BigDecimal decimal = n.decimalValue();
+            if (Math.abs((long) decimal.scale()) > MAX_SAFE_NUMBER_SCALE) {
+                throw mismatch(JqValue.Type.NUMBER, "BigInteger", value);
+            }
             try {
-                return n.decimalValue().toBigIntegerExact();
+                return decimal.toBigIntegerExact();
             } catch (ArithmeticException e) {
                 throw mismatch(JqValue.Type.NUMBER, "BigInteger", value);
             }
