@@ -13,6 +13,7 @@ import jakarta.ws.rs.WebApplicationException;
 import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.MultivaluedMap;
 import jakarta.ws.rs.ext.MessageBodyReader;
+import jakarta.ws.rs.ext.Providers;
 import jakarta.ws.rs.ext.Provider;
 
 import java.io.IOException;
@@ -25,6 +26,7 @@ import java.util.OptionalInt;
 import java.util.OptionalLong;
 
 import jakarta.inject.Inject;
+import jakarta.ws.rs.core.Context;
 
 /**
  * JAX-RS {@link MessageBodyReader} that deserializes JSON request bodies directly
@@ -78,6 +80,10 @@ import jakarta.inject.Inject;
 public class JqMappedMessageBodyReader implements MessageBodyReader<Object> {
 
     private final JqMapper mapper;
+
+    /** Per-endpoint mapper override (issue #296). */
+    @Context
+    private Providers providers;
 
     /** Creates a new reader with a default JqMapper. */
     public JqMappedMessageBodyReader() {
@@ -305,7 +311,8 @@ public class JqMappedMessageBodyReader implements MessageBodyReader<Object> {
         } catch (IllegalArgumentException e) {
             throw JqBadRequestException.of("Invalid JSON request body", e);
         }
-        return decodeBytes(mapper.withView(ViewSupport.viewFrom(annotations, mapper)),
+        JqMapper base = MapperResolver.resolve(providers, mapper, type, mediaType);
+        return decodeBytes(base.withView(ViewSupport.viewFrom(annotations, base)),
                 type, genericType, dispatchMode(type, genericType), bytes);
     }
 }

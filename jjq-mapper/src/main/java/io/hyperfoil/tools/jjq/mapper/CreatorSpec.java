@@ -202,7 +202,7 @@ record CreatorSpec(MethodHandle spreader, FieldMapping[] params, boolean delegat
         }
         return new FieldMapping(name, jsonName, jsonName, null, paramType, genericType,
                 null, null, index, false, JqInclude.Include.ALWAYS, converter, false, false,
-                null, null, false, false, unwrapped, resolveViews(parameter, bridges));
+                null, null, false, false, unwrapped, resolveViews(parameter, bridges), null);
     }
 
     /** View restriction on a creator parameter: native {@code @JqView}, then bridges. */

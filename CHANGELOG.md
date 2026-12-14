@@ -31,6 +31,16 @@
   registered for client-only applications, and `@RegisterRestClient`
   response payloads are scanned for direct-reader generation when
   `rest-replacement=false`.
+- `jjq-quarkus` / `jjq-jakarta`: per-endpoint and per-client mapper
+  customization and role filtering (issue #296). `@CustomSerialization` /
+  `@CustomDeserialization` accept a `BiFunction<JqMapper, Type, JqMapper>`
+  on a resource method or class, with `JqMapper.toBuilder()` seeding a
+  variant from the application mapper. `ContextResolver<JqMapper>` is
+  honored by the portable and Quarkus server/client providers, and
+  `@ClientObjectMapper` on a REST client static method selects a mapper
+  per interface. `@SecureField` hides role-guarded properties using the
+  JAX-RS `SecurityContext`, with `@EnableSecureSerialization` /
+  `@DisableSecureSerialization` method and class overrides.
 - `jjq-quarkus`: mapper customization and configuration parity (issue #295).
   Applications can now customize the CDI mapper with `JqMapperCustomizer`
   beans (priority-ordered, run once before `build()`), or replace it

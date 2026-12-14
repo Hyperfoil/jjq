@@ -284,6 +284,27 @@ The `JqMappedMessageBodyReader` and `JqMappedMessageBodyWriter` are annotated wi
 `@Provider` and auto-discovered. They only activate for types with `@JqMapped` — all
 other types fall through to Jackson or other registered providers.
 
+Both providers consult a standard `ContextResolver<JqMapper>` before using the
+application mapper, so one endpoint (or one media type) can override the mapper
+without replacing the global instance:
+
+```java
+@Provider
+public class SnakeMapperResolver implements ContextResolver<JqMapper> {
+    private final JqMapper snake = JqMapper.builder()
+            .namingStrategy(JqNaming.Strategy.SNAKE_CASE)
+            .build();
+
+    @Override
+    public JqMapper getContext(Class<?> type) {
+        return MyBody.class == type ? snake : null;
+    }
+}
+```
+
+A resolver for the exact request/response media type wins over one registered
+for all media types, and a `null` result keeps the application mapper.
+
 With the `jjq-mapper-processor` annotation processor on the classpath, mapping
 executes in ~20 ns per 5-field record (~11x faster than Jackson 3). Without the
 processor, reflection-based mapping is used (~39 ns, ~6x faster than Jackson 3).

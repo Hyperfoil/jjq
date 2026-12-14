@@ -127,6 +127,71 @@ those types. The wire format is unchanged, only the route.
   (including `List<T>` and `Uni<T>`/`CompletionStage<T>` payloads) are
   scanned for build-time direct-reader generation.
 
+## Per-endpoint and per-client customization
+
+`jjq-quarkus` mirrors Quarkus REST Jackson's customization hooks with
+`JqMapper`-typed equivalents:
+
+```java
+public final class SnakeWriter implements BiFunction<JqMapper, Type, JqMapper> {
+    @Override
+    public JqMapper apply(JqMapper mapper, Type type) {
+        return mapper.toBuilder()
+                .namingStrategy(JqNaming.Strategy.SNAKE_CASE)
+                .build();
+    }
+}
+
+@GET
+@CustomSerialization(SnakeWriter.class)
+public MyBody body() { ... }
+```
+
+`@CustomSerialization` and `@CustomDeserialization` accept a public no-arg
+`BiFunction<JqMapper, Type, JqMapper>` on a resource method or class; the
+function receives the effective mapper after any `ContextResolver` lookup and
+the endpoint's generic type. `JqMapper.toBuilder()` seeds a variant with the
+application's converters, mix-ins, polymorphic families, generated mappings,
+and configuration.
+
+A standard `ContextResolver<JqMapper>` registered as a provider overrides the
+mapper for the types and media types it returns; the portable `jjq-jakarta`
+providers honor the same contract. On the client, annotate a static method of
+the REST client interface with `@ClientObjectMapper`:
+
+```java
+@RegisterRestClient
+public interface BillingClient {
+    @ClientObjectMapper
+    static JqMapper mapper(JqMapper defaultMapper) {
+        return defaultMapper.toBuilder()
+                .namingStrategy(JqNaming.Strategy.SNAKE_CASE)
+                .build();
+    }
+}
+```
+
+A client-specific mapper wins over a client-context `ContextResolver`, which
+wins over the application mapper. Methods and classes may also carry
+`@CustomSerialization` / `@CustomDeserialization`.
+
+### Role-guarded properties
+
+`@SecureField(rolesAllowed = ...)` hides a record component, field, or getter
+from responses unless the JAX-RS `SecurityContext` grants one of the roles:
+
+```java
+public record Account(String id,
+        @SecureField(rolesAllowed = "admin") String billingEmail) {}
+```
+
+Filtering applies to nested beans and runs on serialization only; request
+bodies still bind the property. `@DisableSecureSerialization` on a resource
+method or class turns it off, and `@EnableSecureSerialization` on a method
+overrides a class-level disable. The check uses
+`SecurityContext.isUserInRole`, so it follows whatever authentication
+mechanism (Quarkus Security, custom filters) populated the request.
+
 ## Views (`@JsonView` / `@JqView`)
 
 Jackson `@JsonView` on record components, fields, accessors, creator

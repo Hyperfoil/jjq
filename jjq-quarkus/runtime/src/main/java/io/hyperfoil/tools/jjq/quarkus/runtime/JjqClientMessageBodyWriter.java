@@ -6,12 +6,12 @@ import io.hyperfoil.tools.jjq.mapper.JqMapper;
 import io.hyperfoil.tools.jjq.value.BytOutput;
 import io.hyperfoil.tools.jjq.value.JqValues;
 import jakarta.inject.Inject;
-import jakarta.inject.Singleton;
 import jakarta.ws.rs.Produces;
 import jakarta.ws.rs.WebApplicationException;
 import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.MultivaluedMap;
-import jakarta.ws.rs.ext.MessageBodyWriter;
+import org.jboss.resteasy.reactive.client.impl.RestClientRequestContext;
+import org.jboss.resteasy.reactive.client.spi.ClientMessageBodyWriter;
 
 import java.io.IOException;
 import java.io.OutputStream;
@@ -27,10 +27,9 @@ import java.lang.reflect.Type;
  * cannot pick it up as a competing writer) and without depending on server
  * SPI types so client-only applications stay free of {@code quarkus-rest}.</p>
  */
-@Singleton
 @Produces({MediaType.APPLICATION_JSON, "text/json",
         "application/x-ndjson", "application/stream+json"})
-public class JjqClientMessageBodyWriter implements MessageBodyWriter<Object> {
+public class JjqClientMessageBodyWriter implements ClientMessageBodyWriter<Object> {
 
     private final ClassValue<Boolean> directWriteable = new ClassValue<>() {
         @Override
@@ -53,6 +52,8 @@ public class JjqClientMessageBodyWriter implements MessageBodyWriter<Object> {
 
     private final JqMapper mapper;
     private final boolean restReplacement;
+    private final JjqClientMappers clientMappers;
+    private final JjqCustomization customizations = new JjqCustomization();
 
     /**
      * Creates the client writer bound to the application's shared mapper and
@@ -79,6 +80,7 @@ public class JjqClientMessageBodyWriter implements MessageBodyWriter<Object> {
     JjqClientMessageBodyWriter(JqMapper mapper, boolean restReplacement) {
         this.mapper = mapper;
         this.restReplacement = restReplacement;
+        this.clientMappers = new JjqClientMappers(mapper);
     }
 
     @Override
@@ -96,11 +98,26 @@ public class JjqClientMessageBodyWriter implements MessageBodyWriter<Object> {
             Annotation[] annotations, MediaType mediaType,
             MultivaluedMap<String, Object> httpHeaders, OutputStream entityStream)
             throws IOException, WebApplicationException {
+        writeTo(value, type, genericType, annotations, mediaType, httpHeaders,
+                entityStream, null);
+    }
+
+    @Override
+    public void writeTo(Object value, Class<?> type, Type genericType,
+            Annotation[] annotations, MediaType mediaType,
+            MultivaluedMap<String, Object> httpHeaders, OutputStream entityStream,
+            RestClientRequestContext context)
+            throws IOException, WebApplicationException {
         if (value == null) {
             return;
         }
-        JqMapper effective = mapper.withView(
-                JjqViewSupport.viewFrom(annotations, mapper));
+        JqMapper base = clientMappers.resolve(context,
+                value.getClass(), mediaType);
+        base = customizations.serialize(base,
+                genericType != null ? genericType : value.getClass(),
+                context != null ? context.getInvokedMethod() : null);
+        JqMapper effective = base.withView(
+                JjqViewSupport.viewFrom(annotations, base));
         java.nio.charset.Charset charset = CharsetSupport.charset(mediaType);
         if (MediaTypeSupport.isLineDelimited(mediaType)) {
             entityStream.write(CharsetSupport.isUtf8(charset)

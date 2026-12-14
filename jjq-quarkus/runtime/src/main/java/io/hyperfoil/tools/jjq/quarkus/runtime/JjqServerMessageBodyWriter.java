@@ -2,6 +2,7 @@ package io.hyperfoil.tools.jjq.quarkus.runtime;
 
 import io.hyperfoil.tools.jjq.jakarta.CharsetSupport;
 import io.hyperfoil.tools.jjq.jakarta.JqMappedMessageBodyWriter;
+import io.hyperfoil.tools.jjq.jakarta.MapperResolver;
 import io.hyperfoil.tools.jjq.jakarta.MediaTypeSupport;
 import io.hyperfoil.tools.jjq.mapper.JqMapper;
 import io.hyperfoil.tools.jjq.value.BytOutput;
@@ -12,9 +13,12 @@ import jakarta.ws.rs.Produces;
 import jakarta.ws.rs.WebApplicationException;
 import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.MultivaluedMap;
+import org.jboss.resteasy.reactive.server.core.CurrentRequestManager;
+import org.jboss.resteasy.reactive.server.core.ResteasyReactiveRequestContext;
 import org.jboss.resteasy.reactive.server.spi.ResteasyReactiveResourceInfo;
 import org.jboss.resteasy.reactive.server.spi.ServerMessageBodyWriter;
 import org.jboss.resteasy.reactive.server.spi.ServerRequestContext;
+import jakarta.ws.rs.core.SecurityContext;
 
 import java.io.IOException;
 import java.io.OutputStream;
@@ -74,7 +78,9 @@ public class JjqServerMessageBodyWriter implements ServerMessageBodyWriter<Objec
 
     private final JqMapper mapper;
     private final boolean restReplacement;
+    private final boolean secureSerialization;
     private final JjqViewSupport.Cache views;
+    private final JjqCustomization customizations = new JjqCustomization();
 
     /**
      * Creates the writer bound to the application's shared mapper and
@@ -84,8 +90,9 @@ public class JjqServerMessageBodyWriter implements ServerMessageBodyWriter<Objec
      * @param mode the resolved {@code quarkus.jjq.rest-replacement} mode
      */
     @Inject
-    public JjqServerMessageBodyWriter(JqMapper mapper, JjqRestReplacementMode mode) {
-        this(mapper, mode.enabled());
+    public JjqServerMessageBodyWriter(JqMapper mapper, JjqRestReplacementMode mode,
+            JjqSecureSerializationMode secureSerialization) {
+        this(mapper, mode.enabled(), secureSerialization.enabled());
     }
 
     /**
@@ -99,8 +106,14 @@ public class JjqServerMessageBodyWriter implements ServerMessageBodyWriter<Objec
     }
 
     JjqServerMessageBodyWriter(JqMapper mapper, boolean restReplacement) {
+        this(mapper, restReplacement, false);
+    }
+
+    JjqServerMessageBodyWriter(JqMapper mapper, boolean restReplacement,
+            boolean secureSerialization) {
         this.mapper = mapper;
         this.restReplacement = restReplacement;
+        this.secureSerialization = secureSerialization;
         this.views = JjqViewSupport.cache(mapper);
     }
 
@@ -133,27 +146,42 @@ public class JjqServerMessageBodyWriter implements ServerMessageBodyWriter<Objec
             context.serverResponse().end();
             return;
         }
-        JqMapper effective = mapper.withView(
-                views.methodView(context.getResteasyReactiveResourceInfo()));
-        BytOutput out = JqValues.acquireByteBuffer();
+        ResteasyReactiveResourceInfo info = context.getResteasyReactiveResourceInfo();
+        boolean secure = secureSerialization && JjqSecurity.enabled(info);
+        SecurityContext securityContext = context instanceof ResteasyReactiveRequestContext request
+                ? request.getSecurityContext() : null;
+        if (secure) JjqSecurity.enter(securityContext);
         try {
             MediaType responseMediaType = context.getResponseMediaType();
-            java.nio.charset.Charset charset = CharsetSupport.charset(responseMediaType);
-            if (MediaTypeSupport.isLineDelimited(responseMediaType)) {
-                // One compact line per Multi item; pretty-print must not frame-break.
-                out.writeBytes(CharsetSupport.isUtf8(charset)
-                        ? effective.toCompactJsonBytes(value)
-                        : effective.toCompactJsonDocument(value).getBytes(charset));
-            } else if (!CharsetSupport.isUtf8(charset)) {
-                out.writeBytes(effective.toJson(value).getBytes(charset));
-            } else {
-                JjqRestReplacement.serializeBody(effective, value, value.getClass(), out, restReplacement);
+            JqMapper base = MapperResolver.resolve(
+                    context instanceof ResteasyReactiveRequestContext request
+                            ? request.getProviders() : null,
+                    mapper, value.getClass(), responseMediaType);
+            base = customizations.serialize(base,
+                    genericType != null ? genericType : value.getClass(), info);
+            JqMapper effective = base.withView(views.methodView(info));
+            if (secure) effective = effective.withSecureFieldFilter(JjqSecurity::hasAnyRole);
+            BytOutput out = JqValues.acquireByteBuffer();
+            try {
+                java.nio.charset.Charset charset = CharsetSupport.charset(responseMediaType);
+                if (MediaTypeSupport.isLineDelimited(responseMediaType)) {
+                    // One compact line per Multi item; pretty-print must not frame-break.
+                    out.writeBytes(CharsetSupport.isUtf8(charset)
+                            ? effective.toCompactJsonBytes(value)
+                            : effective.toCompactJsonDocument(value).getBytes(charset));
+                } else if (!CharsetSupport.isUtf8(charset)) {
+                    out.writeBytes(effective.toJson(value).getBytes(charset));
+                } else {
+                    JjqRestReplacement.serializeBody(effective, value, value.getClass(), out, restReplacement);
+                }
+            } catch (Throwable t) {
+                JqValues.discardByteBuffer(out);
+                throw t;
             }
-        } catch (Throwable t) {
-            JqValues.discardByteBuffer(out);
-            throw t;
+            JjqVertxBuffers.endResponse(out, context);
+        } finally {
+            if (secure) JjqSecurity.exit();
         }
-        JjqVertxBuffers.endResponse(out, context);
     }
 
     @Override
@@ -166,25 +194,44 @@ public class JjqServerMessageBodyWriter implements ServerMessageBodyWriter<Objec
         if (value == null) {
             return;
         }
-        JqMapper effective = mapper.withView(JjqViewSupport.viewFrom(annotations, mapper));
-        java.nio.charset.Charset charset = CharsetSupport.charset(mediaType);
-        if (MediaTypeSupport.isLineDelimited(mediaType)) {
-            entityStream.write(CharsetSupport.isUtf8(charset)
-                    ? effective.toCompactJsonBytes(value)
-                    : effective.toCompactJsonDocument(value).getBytes(charset));
-            return;
-        }
-        if (!CharsetSupport.isUtf8(charset)) {
-            entityStream.write(effective.toJson(value).getBytes(charset));
-            return;
-        }
-        BytOutput out = JqValues.acquireByteBuffer();
+        ResteasyReactiveRequestContext request = CurrentRequestManager.get();
+        ResteasyReactiveResourceInfo info = request != null
+                ? request.getResteasyReactiveResourceInfo() : null;
+        boolean secure = secureSerialization
+                && (info != null ? JjqSecurity.enabled(info)
+                        : JjqSecurity.enabled(annotations));
+        if (secure) JjqSecurity.enter(request != null ? request.getSecurityContext() : null);
         try {
-            JjqRestReplacement.serializeBody(effective, value, type, out, restReplacement);
-        } catch (Throwable t) {
-            JqValues.discardByteBuffer(out);
-            throw t;
+            JqMapper base = MapperResolver.resolve(
+                    request != null ? request.getProviders() : null,
+                    mapper, value.getClass(), mediaType);
+            if (info != null) {
+                base = customizations.serialize(base,
+                        genericType != null ? genericType : value.getClass(), info);
+            }
+            JqMapper effective = base.withView(JjqViewSupport.viewFrom(annotations, base));
+            if (secure) effective = effective.withSecureFieldFilter(JjqSecurity::hasAnyRole);
+            java.nio.charset.Charset charset = CharsetSupport.charset(mediaType);
+            if (MediaTypeSupport.isLineDelimited(mediaType)) {
+                entityStream.write(CharsetSupport.isUtf8(charset)
+                        ? effective.toCompactJsonBytes(value)
+                        : effective.toCompactJsonDocument(value).getBytes(charset));
+                return;
+            }
+            if (!CharsetSupport.isUtf8(charset)) {
+                entityStream.write(effective.toJson(value).getBytes(charset));
+                return;
+            }
+            BytOutput out = JqValues.acquireByteBuffer();
+            try {
+                JjqRestReplacement.serializeBody(effective, value, type, out, restReplacement);
+            } catch (Throwable t) {
+                JqValues.discardByteBuffer(out);
+                throw t;
+            }
+            JqValues.writeByteBuffer(out, entityStream);
+        } finally {
+            if (secure) JjqSecurity.exit();
         }
-        JqValues.writeByteBuffer(out, entityStream);
     }
 }

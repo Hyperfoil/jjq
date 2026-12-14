@@ -21,4 +21,15 @@ public class JjqConfigRecorder {
     public RuntimeValue<JjqRestReplacementMode> restReplacementMode(boolean enabled) {
         return new RuntimeValue<>(new JjqRestReplacementMode(enabled));
     }
+
+    /**
+     * Create the singleton secure-serialization flag resolved during
+     * augmentation (issue #296).
+     *
+     * @param enabled whether the application declares any {@code @SecureField}
+     * @return the recorded bean value
+     */
+    public RuntimeValue<JjqSecureSerializationMode> secureSerializationMode(boolean enabled) {
+        return new RuntimeValue<>(new JjqSecureSerializationMode(enabled));
+    }
 }

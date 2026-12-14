@@ -50,12 +50,13 @@ final class FieldMapping {
     private final boolean rawValue; // emit CharSequence content verbatim as JSON (ser only)
     private final io.hyperfoil.tools.jjq.mapper.spi.UnwrappedSpec unwrapped; // flatten config (#291)
     private final Class<?>[] views; // @JqView / @JsonView markers, null when undeclared (#297)
+    private final String[] secureRoles; // @SecureField roles, null when unguarded (#296)
 
     /** Constructor for record components (positional constructor, no setter). */
     FieldMapping(String name, String directFieldName, JqProgram program,
                  Class<?> type, Type genericType,
                  MethodHandle getter, int constructorIndex, boolean ignored) {
-        this(name, name, directFieldName, program, type, genericType, getter, null, constructorIndex, ignored, JqInclude.Include.ALWAYS, null, false, false, null, null, false, false, null, null);
+        this(name, name, directFieldName, program, type, genericType, getter, null, constructorIndex, ignored, JqInclude.Include.ALWAYS, null, false, false, null, null, false, false, null, null, null);
     }
 
     /** Full constructor with all options. */
@@ -67,7 +68,7 @@ final class FieldMapping {
                  java.time.format.DateTimeFormatter formatter, boolean stringShaped,
                  boolean rawValue,
                  io.hyperfoil.tools.jjq.mapper.spi.UnwrappedSpec unwrapped,
-                 Class<?>[] views) {
+                 Class<?>[] views, String[] secureRoles) {
         this.name = name;
         this.jsonName = jsonName.intern();
         this.directFieldName = directFieldName != null ? directFieldName.intern() : null;
@@ -94,6 +95,7 @@ final class FieldMapping {
         // Empty means an explicit annotation with no views: it stays
         // distinct from null (unannotated) for default-view inclusion.
         this.views = views != null ? views.clone() : null;
+        this.secureRoles = secureRoles != null ? secureRoles.clone() : null;
         this.conversionKind = ignored ? TypeConverter.Kind.DEFAULT
                                      : TypeConverter.resolveKind(type, genericType);
         this.generic = !ignored && carriesTypeVariable(genericType);
@@ -274,7 +276,7 @@ final class FieldMapping {
         return new FieldMapping(name, jsonName, directFieldName, program, type, genericType,
                 getter, setter, constructorIndex, ignored, inclusion, customConverter,
                 skipSerialize, skipDeserialize, aliases, formatter, stringShaped, rawValue,
-                unwrapped, newViews);
+                unwrapped, newViews, secureRoles);
     }
 
     /**
@@ -294,12 +296,32 @@ final class FieldMapping {
         return false;
     }
 
+    /**
+     * Whether this property participates under the mapper's active view and
+     * secure-field filter (issue #296). Deserialization keeps using
+     * {@link #visibleFor(Class, boolean)} — role filtering only applies when
+     * serializing a response.
+     *
+     * @param mapper the active mapper
+     * @return true when the property is visible
+     */
+    boolean visibleFor(JqMapper mapper) {
+        if (!visibleFor(mapper.activeView(), mapper.isDefaultViewInclusion())) {
+            return false;
+        }
+        if (secureRoles == null || secureRoles.length == 0) {
+            return true;
+        }
+        var filter = mapper.secureFieldFilter();
+        return filter == null || filter.include(secureRoles);
+    }
+
     /** Copy carrying the given flattening configuration (creator metadata merge). */
     FieldMapping withUnwrapped(io.hyperfoil.tools.jjq.mapper.spi.UnwrappedSpec spec) {
         return new FieldMapping(name, jsonName, directFieldName, program, type, genericType,
                 getter, setter, constructorIndex, ignored, inclusion, customConverter,
                 skipSerialize, skipDeserialize, aliases, formatter, stringShaped, rawValue,
-                spec, views);
+                spec, views, secureRoles);
     }
     boolean skipSerialize() { return skipSerialize; }
     boolean skipDeserialize() { return skipDeserialize; }

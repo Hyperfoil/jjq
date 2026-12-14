@@ -585,6 +585,11 @@ final class ClassMapping<T> implements Mapping<T> {
             boolean rawValue = !ignored && resolveRawValue(meta, bridges);
             // View restriction (issue #297): native @JqView, then bridges.
             Class<?>[] views = !ignored ? resolveViews(meta, bridges) : null;
+            // Role restriction (issue #296): @SecureField, then bridges.
+            // Record accessors may carry the annotation instead of the
+            // component, so consult both.
+            String[] secureRoles = !ignored
+                    ? resolveSecureRoles(meta, rc.getAccessor(), bridges) : null;
             // Unwrapped flattening (issue #291): the property's members join
             // the enclosing object with the configured affixes.
             io.hyperfoil.tools.jjq.mapper.spi.UnwrappedSpec unwrapped =
@@ -609,7 +614,7 @@ final class ClassMapping<T> implements Mapping<T> {
                             effectiveDefaults.defaultTimeZone()),
                     ignored ? false : resolveShape(fieldType, meta,
                             "'" + name + "' of " + type.getName(), bridges),
-                    rawValue, unwrapped, views);
+                    rawValue, unwrapped, views, secureRoles);
         }
 
         // Find and cache the canonical constructor + pre-cached spreader
@@ -1048,6 +1053,11 @@ final class ClassMapping<T> implements Mapping<T> {
 
             // View restriction (issue #297): native @JqView, then bridges.
             Class<?>[] views = !ignored ? resolveViews(meta, bridges) : null;
+            // Role restriction (issue #296): @SecureField, then bridges.
+            // Getters may carry the annotation instead of the field.
+            String[] secureRoles = !ignored
+                    ? resolveSecureRoles(meta, findGetterMethod(type, name, fieldType), bridges)
+                    : null;
 
             // Resolve @JqAdapter (backs the same custom-converter slot) or @JqConverter
             ValueConverter<?> converter = resolveAdapter(meta, fieldType, type, name);
@@ -1072,7 +1082,7 @@ final class ClassMapping<T> implements Mapping<T> {
                             effectiveDefaults.defaultTimeZone()),
                     ignored ? false : resolveShape(fieldType, meta,
                             "'" + name + "' of " + type.getName(), bridges),
-                    rawValue, unwrapped, views);
+                    rawValue, unwrapped, views, secureRoles);
             fieldMappings.add(fm);
             // Back-refs link after construction; a final (setterless) field
             // cannot receive the parent, so it stays an ordinary skipped field.
@@ -1285,6 +1295,19 @@ final class ClassMapping<T> implements Mapping<T> {
         for (AnnotationBridge bridge : bridges) {
             Class<?>[] views = bridge.resolveViews(meta);
             if (views != null) return views;
+        }
+        return null;
+    }
+
+    /** Role restriction: {@code @SecureField} via bridges (issue #296). */
+    private static String[] resolveSecureRoles(AnnotatedElement meta,
+            AnnotatedElement accessor, List<AnnotationBridge> bridges) {
+        for (AnnotationBridge bridge : bridges) {
+            String[] roles = bridge.resolveSecureRoles(meta);
+            if (roles == null && accessor != null) {
+                roles = bridge.resolveSecureRoles(accessor);
+            }
+            if (roles != null) return roles;
         }
         return null;
     }
@@ -2081,13 +2104,11 @@ final class ClassMapping<T> implements Mapping<T> {
         }
     }
 
-    /** Unwrapped fields visible under the mapper's active view. */
+    /** Unwrapped fields visible under the mapper's view and role filter. */
     private FieldMapping[] visibleUnwrappedFields(JqMapper mapper) {
-        Class<?> view = mapper.activeView();
-        boolean defaultViewInclusion = mapper.isDefaultViewInclusion();
         java.util.List<FieldMapping> visible = new java.util.ArrayList<>(unwrappedFields.length);
         for (FieldMapping field : unwrappedFields) {
-            if (field.visibleFor(view, defaultViewInclusion)) visible.add(field);
+            if (field.visibleFor(mapper)) visible.add(field);
         }
         return visible.toArray(new FieldMapping[0]);
     }
@@ -2560,9 +2581,7 @@ final class ClassMapping<T> implements Mapping<T> {
         if (idInfo == null) return toJqValueTree(instance, mapper);
         JqValue ref = IdBindings.lookupSer(instance, idInfo);
         if (ref != null) return ref;
-        if (idField != null
-                && (mapper.activeView() == null || idField.visibleFor(
-                        mapper.activeView(), mapper.isDefaultViewInclusion()))) {
+        if (idField != null && idField.visibleFor(mapper)) {
             // Pre-register before child binding so true cycles terminate:
             // nested repeats hit the registration above instead of rebuilding.
             Object javaId = idField.readValue(instance);
@@ -2579,11 +2598,9 @@ final class ClassMapping<T> implements Mapping<T> {
 
     private JqValue toJqValueTree(T instance, JqMapper mapper) {
         var builder = JqObject.builder(polySer != null ? fields.length + 1 : fields.length);
-        Class<?> view = mapper.activeView();
-        boolean defaultViewInclusion = mapper.isDefaultViewInclusion();
         for (FieldMapping field : fields) {
             if (field.isIgnored() || field.skipSerialize()) continue;
-            if (view != null && !field.visibleFor(view, defaultViewInclusion)) continue;
+            if (!field.visibleFor(mapper)) continue;
             Object value = field.readValue(instance);
             if (!field.shouldInclude(value)) continue;
             if (field.unwrapped() != null) {
@@ -2771,9 +2788,8 @@ final class ClassMapping<T> implements Mapping<T> {
             toJqValue(instance, mapper).appendToBytes(out);
             return;
         }
-        Class<?> view = mapper.activeView();
-        boolean defaultViewInclusion = mapper.isDefaultViewInclusion();
-        if (keyBytesFused != null && view == null) {
+        if (keyBytesFused != null && mapper.activeView() == null
+                && mapper.secureFieldFilter() == null) {
             // All fields ALWAYS-included: one fused constant per field.
             FieldMapping[] fs = serFields;
             int n = fs.length;
@@ -2788,7 +2804,7 @@ final class ClassMapping<T> implements Mapping<T> {
         boolean sep = false;
         for (int i = 0; i < serFields.length; i++) {
             FieldMapping field = serFields[i];
-            if (view != null && !field.visibleFor(view, defaultViewInclusion)) continue;
+            if (!field.visibleFor(mapper)) continue;
             Object value = field.readValue(instance);
             if (!field.shouldInclude(value)) continue;
             if (sep) out.writeByte(',');
@@ -2816,9 +2832,8 @@ final class ClassMapping<T> implements Mapping<T> {
             toJqValue(instance, mapper).appendTo(sb);
             return;
         }
-        Class<?> view = mapper.activeView();
-        boolean defaultViewInclusion = mapper.isDefaultViewInclusion();
-        if (keyCharsFused != null && view == null) {
+        if (keyCharsFused != null && mapper.activeView() == null
+                && mapper.secureFieldFilter() == null) {
             FieldMapping[] fs = serFields;
             int n = fs.length;
             for (int i = 0; i < n; i++) {
@@ -2832,7 +2847,7 @@ final class ClassMapping<T> implements Mapping<T> {
         boolean sep = false;
         for (int i = 0; i < serFields.length; i++) {
             FieldMapping field = serFields[i];
-            if (view != null && !field.visibleFor(view, defaultViewInclusion)) continue;
+            if (!field.visibleFor(mapper)) continue;
             Object value = field.readValue(instance);
             if (!field.shouldInclude(value)) continue;
             if (sep) sb.append(',');

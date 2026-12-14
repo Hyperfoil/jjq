@@ -146,6 +146,21 @@ public interface AnnotationBridge {
     }
 
     /**
+     * Resolve the roles guarding a property (issue #296): a REST integration
+     * reads its {@code @SecureField} equivalent through this hook, and the
+     * mapper hides the property when the caller has none of the roles.
+     *
+     * <p>The default implementation returns {@code null} (no role
+     * metadata).</p>
+     *
+     * @param element the field, record component, accessor or parameter
+     * @return the allowed roles, or {@code null} when absent
+     */
+    default String[] resolveSecureRoles(AnnotatedElement element) {
+        return null;
+    }
+
+    /**
      * Resolve a field name override from this bridge's annotations.
      *
      * @param element the field or record component to inspect

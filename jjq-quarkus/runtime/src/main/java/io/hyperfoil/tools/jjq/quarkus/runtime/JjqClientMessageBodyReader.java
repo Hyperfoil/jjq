@@ -8,13 +8,13 @@ import io.hyperfoil.tools.jjq.value.JqNull;
 import io.hyperfoil.tools.jjq.value.JqValue;
 import io.hyperfoil.tools.jjq.value.JqValues;
 import jakarta.inject.Inject;
-import jakarta.inject.Singleton;
 import jakarta.ws.rs.Consumes;
 import jakarta.ws.rs.ProcessingException;
 import jakarta.ws.rs.WebApplicationException;
 import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.MultivaluedMap;
-import jakarta.ws.rs.ext.MessageBodyReader;
+import org.jboss.resteasy.reactive.client.impl.RestClientRequestContext;
+import org.jboss.resteasy.reactive.client.spi.ClientMessageBodyReader;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -32,10 +32,9 @@ import java.lang.reflect.Type;
  * Client-side parse and binding failures surface as
  * {@link ProcessingException} rather than server-side HTTP 400 errors.</p>
  */
-@Singleton
 @Consumes({MediaType.APPLICATION_JSON, "text/json",
         "application/x-ndjson", "application/stream+json"})
-public class JjqClientMessageBodyReader implements MessageBodyReader<Object> {
+public class JjqClientMessageBodyReader implements ClientMessageBodyReader<Object> {
 
     private final ClassValue<Integer> directMode = new ClassValue<>() {
         @Override
@@ -58,6 +57,8 @@ public class JjqClientMessageBodyReader implements MessageBodyReader<Object> {
 
     private final JqMapper mapper;
     private final boolean restReplacement;
+    private final JjqClientMappers clientMappers;
+    private final JjqCustomization customizations = new JjqCustomization();
 
     /**
      * Creates the client reader bound to the application's shared mapper and
@@ -84,6 +85,7 @@ public class JjqClientMessageBodyReader implements MessageBodyReader<Object> {
     JjqClientMessageBodyReader(JqMapper mapper, boolean restReplacement) {
         this.mapper = mapper;
         this.restReplacement = restReplacement;
+        this.clientMappers = new JjqClientMappers(mapper);
     }
 
     private int cachedMode(Class<?> type, Type genericType) {
@@ -104,6 +106,16 @@ public class JjqClientMessageBodyReader implements MessageBodyReader<Object> {
             Annotation[] annotations, MediaType mediaType,
             MultivaluedMap<String, String> httpHeaders, InputStream entityStream)
             throws IOException, WebApplicationException {
+        return readFrom(type, genericType, annotations, mediaType, httpHeaders,
+                entityStream, null);
+    }
+
+    @Override
+    public Object readFrom(Class<Object> type, Type genericType,
+            Annotation[] annotations, MediaType mediaType,
+            MultivaluedMap<String, String> httpHeaders, InputStream entityStream,
+            RestClientRequestContext context)
+            throws IOException, WebApplicationException {
         byte[] bytes = JqMappedMessageBodyReader.readAllBytes(entityStream);
         try {
             java.nio.charset.Charset charset = CharsetSupport.charset(mediaType);
@@ -115,8 +127,11 @@ public class JjqClientMessageBodyReader implements MessageBodyReader<Object> {
         }
         int mode = cachedMode(type, genericType);
         Type effectiveType = genericType != null ? genericType : type;
-        JqMapper effectiveMapper = mapper.withView(
-                JjqViewSupport.viewFrom(annotations, mapper));
+        JqMapper base = clientMappers.resolve(context, type, mediaType);
+        base = customizations.deserialize(base, effectiveType,
+                context != null ? context.getInvokedMethod() : null);
+        JqMapper effectiveMapper = base.withView(
+                JjqViewSupport.viewFrom(annotations, base));
         try {
             Object result;
             if (bytes.length == 0) {
@@ -126,7 +141,8 @@ public class JjqClientMessageBodyReader implements MessageBodyReader<Object> {
             } else if (mode == JqMappedMessageBodyReader.MODE_COLLECTION) {
                 result = effectiveMapper.fromJsonStrict(bytes, effectiveType);
             } else {
-                JqValue value = JqValues.parseStrict(bytes, mapper.strictParseOptions());
+                JqValue value = JqValues.parseStrict(bytes,
+                        effectiveMapper.strictParseOptions());
                 if (value instanceof JqNull) {
                     result = JqMappedMessageBodyReader.nullBody(type);
                 } else {

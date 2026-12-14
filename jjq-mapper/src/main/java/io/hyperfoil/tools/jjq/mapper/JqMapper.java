@@ -134,6 +134,13 @@ public final class JqMapper {
     // whose source you cannot annotate. Immutable after build.
     private final java.util.Map<Class<?>, Class<?>> mixins;
     private final boolean hasMixIns;
+    /** Generated mappings registered on the builder, before poly/id wrapping. */
+    private final List<GeneratedMapping<?>> registeredMappings;
+    /** Pre-registered polymorphic families, retained for {@link #toBuilder()}. */
+    private final java.util.Map<Class<?>, PolyConfig> polyFamilies;
+    private final java.util.Map<Class<?>, KeyPolyConfig> keyFamilies;
+    /** Serialization field filter, or null for unfiltered output (issue #296). */
+    private final SecureFieldFilter secureFieldFilter;
     // Resolved @JsonValue/@JsonCreator handlers per enum class (empty = none present).
     private final ConcurrentHashMap<Class<?>, Optional<TypeConverter.EnumHandlers>> enumHandlers =
             new ConcurrentHashMap<>();
@@ -166,14 +173,16 @@ public final class JqMapper {
         this(bridges, false, false, false, false, null,
                 false, false, false, false, false, false, false, false, true, true,
                 MappingDefaults.DEFAULTS,
-                java.util.Map.of(), java.util.Map.of());
+                java.util.Map.of(), java.util.Map.of(),
+                List.of(), java.util.Map.of(), java.util.Map.of());
     }
 
     private JqMapper(List<AnnotationBridge> bridges, boolean failOnUnknownProperties) {
         this(bridges, failOnUnknownProperties, false, false, false, null,
                 false, false, false, false, false, false, false, false, true, true,
                 MappingDefaults.DEFAULTS,
-                java.util.Map.of(), java.util.Map.of());
+                java.util.Map.of(), java.util.Map.of(),
+                List.of(), java.util.Map.of(), java.util.Map.of());
     }
 
     private JqMapper(List<AnnotationBridge> bridges, boolean failOnUnknownProperties,
@@ -181,7 +190,8 @@ public final class JqMapper {
         this(bridges, failOnUnknownProperties, false, false, false, null,
                 false, false, false, false, false, false, false, false, true, true,
                 MappingDefaults.DEFAULTS,
-                registeredConverters, java.util.Map.of());
+                registeredConverters, java.util.Map.of(),
+                List.of(), java.util.Map.of(), java.util.Map.of());
     }
 
     private JqMapper(List<AnnotationBridge> bridges, boolean failOnUnknownProperties,
@@ -199,7 +209,10 @@ public final class JqMapper {
             boolean defaultViewInclusion,
             MappingDefaults mappingDefaults,
             java.util.Map<Class<?>, ValueConverter<?>> registeredConverters,
-            java.util.Map<Class<?>, Class<?>> mixins) {
+            java.util.Map<Class<?>, Class<?>> mixins,
+            List<GeneratedMapping<?>> registeredMappings,
+            java.util.Map<Class<?>, PolyConfig> polyFamilies,
+            java.util.Map<Class<?>, KeyPolyConfig> keyFamilies) {
         this.bridges = bridges;
         this.failOnUnknownProperties = failOnUnknownProperties;
         this.wrapRootValue = wrapRootValue;
@@ -230,6 +243,10 @@ public final class JqMapper {
         this.hasRegisteredConverters = !registeredConverters.isEmpty();
         this.mixins = mixins;
         this.hasMixIns = !mixins.isEmpty();
+        this.registeredMappings = List.copyOf(registeredMappings);
+        this.polyFamilies = java.util.Map.copyOf(polyFamilies);
+        this.keyFamilies = java.util.Map.copyOf(keyFamilies);
+        this.secureFieldFilter = null;
     }
 
     /**
@@ -239,7 +256,7 @@ public final class JqMapper {
      * other static bakes that cannot express {@code @JqView} filtering stay
      * disabled (issue #297).
      */
-    private JqMapper(JqMapper base, Class<?> view) {
+    private JqMapper(JqMapper base, Class<?> view, SecureFieldFilter filter) {
         this.bridges = base.bridges;
         this.failOnUnknownProperties = base.failOnUnknownProperties;
         this.wrapRootValue = base.wrapRootValue;
@@ -256,26 +273,32 @@ public final class JqMapper {
         this.orderMapEntriesByKeys = base.orderMapEntriesByKeys;
         this.writeDatesAsTimestamps = base.writeDatesAsTimestamps;
         this.failOnEmptyBeans = base.failOnEmptyBeans;
-        this.generatedMappingsEnabled = base.generatedMappingsEnabled;
+        // A role filter cannot be expressed by generated mappings or direct
+        // readers: the reflective path owns every type under a filter.
+        this.generatedMappingsEnabled = base.generatedMappingsEnabled && filter == null;
         this.defaultViewInclusion = base.defaultViewInclusion;
         this.activeView = view;
+        this.secureFieldFilter = filter;
         this.baseMapper = base.baseMapper != null ? base.baseMapper : base;
         this.mappingDefaults = base.mappingDefaults;
         this.registeredConverters = base.registeredConverters;
         this.hasRegisteredConverters = base.hasRegisteredConverters;
         this.mixins = base.mixins;
         this.hasMixIns = base.hasMixIns;
+        this.registeredMappings = base.registeredMappings;
+        this.polyFamilies = base.polyFamilies;
+        this.keyFamilies = base.keyFamilies;
         this.enumHandlers.putAll(base.enumHandlers);
         this.compiledEnums.putAll(base.compiledEnums);
         // Registered polymorphic families (Builder.registerPoly/registerKeys,
         // including Quarkus native-image bakes) are not annotation-derived;
-        // the view-bound mapper must reuse them or base dispatch fails.
-        // Generated mappings that emit view guards are reused the same way;
-        // older ones fall back to reflective ClassMapping.
+        // view/filter copies must reuse them or base dispatch fails.
+        // Generated mappings that emit view guards are reused when no role
+        // filter is active; older ones fall back to reflective ClassMapping.
         for (var entry : base.cache.entrySet()) {
             Mapping<?> mapping = entry.getValue().mapping();
             if (mapping instanceof GeneratedMapping<?> generated) {
-                if (generated.supportsViews()) {
+                if (filter == null && generated.supportsViews()) {
                     this.cache.put(entry.getKey(), entry.getValue());
                 }
             } else if (mapping instanceof PolyMapping
@@ -298,9 +321,46 @@ public final class JqMapper {
      */
     public JqMapper withView(Class<?> view) {
         JqMapper root = baseMapper != null ? baseMapper : this;
+        if (secureFieldFilter != null) {
+            if (view == activeView) return this;
+            return new JqMapper(root, view, secureFieldFilter);
+        }
         if (view == null) return root;
         if (activeView == view) return this;
-        return root.viewMappers.computeIfAbsent(view, v -> new JqMapper(root, v));
+        return root.viewMappers.computeIfAbsent(view, v -> new JqMapper(root, v, null));
+    }
+
+    /**
+     * A mapper that hides fields whose {@code @SecureField} roles do not
+     * match the current request (issue #296). The returned mapper shares
+     * this mapper's configuration but bypasses generated mappings and
+     * direct readers, because their statically baked field lists cannot
+     * express a per-request role filter. The filter runs for every nested
+     * bean, not just the root object.
+     *
+     * @param filter the role filter, or null for this mapper
+     * @return this mapper for null or the same filter, otherwise a filtered
+     *         copy
+     */
+    public JqMapper withSecureFieldFilter(SecureFieldFilter filter) {
+        if (filter == null) {
+            if (secureFieldFilter == null) return this;
+            JqMapper root = baseMapper != null ? baseMapper : this;
+            return activeView != null ? root.withView(activeView) : root;
+        }
+        if (secureFieldFilter == filter) return this;
+        JqMapper root = baseMapper != null ? baseMapper : this;
+        return new JqMapper(root, activeView, filter);
+    }
+
+    /**
+     * The active secure-field filter, or null when all fields are emitted
+     * (issue #296).
+     *
+     * @return the filter, or null
+     */
+    public SecureFieldFilter secureFieldFilter() {
+        return secureFieldFilter;
     }
 
     /**
@@ -614,6 +674,18 @@ public final class JqMapper {
     }
 
     /**
+     * A builder seeded with this mapper's full configuration and
+     * registrations (issue #296). Use it to derive a per-endpoint or
+     * per-client variant without losing converters, mix-ins, polymorphic
+     * families, generated mappings, or codec options.
+     *
+     * @return a builder pre-populated from this mapper
+     */
+    public Builder toBuilder() {
+        return new Builder(this);
+    }
+
+    /**
      * Builder for constructing a {@link JqMapper} with pre-registered mappings.
      * The builder is not thread-safe — build the mapper once, then share it.
      */
@@ -656,6 +728,47 @@ public final class JqMapper {
         private boolean defaultViewInclusion = true;
 
         private Builder() {}
+
+        /**
+         * Copy everything a built mapper knows, so a per-endpoint or
+         * per-client customization can derive from the application-wide
+         * configuration instead of rebuilding it (issue #296).
+         */
+        private Builder(JqMapper mapper) {
+            this.mappings.addAll(mapper.registeredMappings);
+            this.bridges.addAll(mapper.bridges);
+            this.enumBindings.addAll(mapper.compiledEnums.values());
+            this.directReaders.addAll(mapper.directReaders.values());
+            for (var entry : mapper.directListReaders.entrySet()) {
+                this.directListReaders.add(new ListReaderEntry(entry.getKey(), entry.getValue()));
+            }
+            for (var entry : mapper.directArrayReaders.entrySet()) {
+                this.directArrayReaders.add(new ArrayReaderEntry(entry.getKey(), entry.getValue()));
+            }
+            this.polyFamilies.putAll(mapper.polyFamilies);
+            this.keyFamilies.putAll(mapper.keyFamilies);
+            this.registeredConverters.putAll(mapper.registeredConverters);
+            this.mixins.putAll(mapper.mixins);
+            this.failOnUnknownProperties = mapper.failOnUnknownProperties;
+            this.wrapRootValue = mapper.wrapRootValue;
+            this.unwrapRootValue = mapper.unwrapRootValue;
+            this.prettyPrint = mapper.prettyPrint;
+            this.parseOptions = mapper.parseOptions;
+            this.acceptCaseInsensitiveProperties = mapper.acceptCaseInsensitiveProperties;
+            this.acceptCaseInsensitiveEnums = mapper.acceptCaseInsensitiveEnums;
+            this.readUnknownEnumValuesAsNull = mapper.readUnknownEnumValuesAsNull;
+            this.acceptSingleValueAsArray = mapper.acceptSingleValueAsArray;
+            this.failOnNullForPrimitives = mapper.failOnNullForPrimitives;
+            this.orderMapEntriesByKeys = mapper.orderMapEntriesByKeys;
+            this.namingStrategy = mapper.mappingDefaults.namingStrategy();
+            this.inclusion = mapper.mappingDefaults.inclusion();
+            this.sortPropertiesAlphabetically = mapper.mappingDefaults.sortPropertiesAlphabetically();
+            this.defaultTimeZone = mapper.mappingDefaults.defaultTimeZone();
+            this.writeDatesAsTimestamps = mapper.writeDatesAsTimestamps;
+            this.failOnEmptyBeans = mapper.failOnEmptyBeans;
+            this.generatedMappingsEnabled = mapper.generatedMappingsEnabled;
+            this.defaultViewInclusion = mapper.defaultViewInclusion;
+        }
 
         /**
          * Register a global converter for {@code type} (issue #288): one
@@ -1156,7 +1269,9 @@ public final class JqMapper {
                     failOnNullForPrimitives, orderMapEntriesByKeys,
                     writeDatesAsTimestamps, failOnEmptyBeans, generatedMappingsEnabled,
                     defaultViewInclusion, defaults,
-                    java.util.Map.copyOf(registeredConverters), java.util.Map.copyOf(mixins));
+                    java.util.Map.copyOf(registeredConverters), java.util.Map.copyOf(mixins),
+                    java.util.List.copyOf(mappings),
+                    java.util.Map.copyOf(polyFamilies), java.util.Map.copyOf(keyFamilies));
             if (mapper.generatedMappingsAllowed()) {
                 for (var m : mappings) {
                     mapper.cache.put(m.type(), new LastHit(m.type(),

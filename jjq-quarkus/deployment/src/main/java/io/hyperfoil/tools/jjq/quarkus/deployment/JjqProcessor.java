@@ -29,12 +29,8 @@ import org.jboss.logging.Logger;
 import io.hyperfoil.tools.jjq.jakarta.JqBadRequestException;
 import io.hyperfoil.tools.jjq.jakarta.JqBadRequestExceptionMapper;
 import io.hyperfoil.tools.jjq.jakarta.JqValueParamConverterProvider;
-import io.hyperfoil.tools.jjq.quarkus.runtime.JjqClientMessageBodyReader;
-import io.hyperfoil.tools.jjq.quarkus.runtime.JjqClientMessageBodyWriter;
 import io.hyperfoil.tools.jjq.quarkus.runtime.JjqServerMessageBodyReader;
 import io.hyperfoil.tools.jjq.quarkus.runtime.JjqServerMessageBodyWriter;
-import io.hyperfoil.tools.jjq.quarkus.runtime.JjqValueClientMessageBodyReader;
-import io.hyperfoil.tools.jjq.quarkus.runtime.JjqValueClientMessageBodyWriter;
 import io.hyperfoil.tools.jjq.quarkus.runtime.JjqValueServerMessageBodyReader;
 import io.hyperfoil.tools.jjq.quarkus.runtime.JjqValueServerMessageBodyWriter;
 import io.hyperfoil.tools.jjq.mapper.BindingSchema;
@@ -60,6 +56,7 @@ import io.hyperfoil.tools.jjq.quarkus.runtime.JqMapperCustomizer;
 import io.hyperfoil.tools.jjq.quarkus.runtime.JjqBuildTimeConfig;
 import io.hyperfoil.tools.jjq.quarkus.runtime.JjqConfigRecorder;
 import io.hyperfoil.tools.jjq.quarkus.runtime.JjqRestReplacementMode;
+import io.hyperfoil.tools.jjq.quarkus.runtime.JjqSecureSerializationMode;
 import io.hyperfoil.tools.jjq.value.JqString;
 import io.hyperfoil.tools.jjq.value.ParseOptions;
 import io.hyperfoil.tools.jjq.value.JqValue;
@@ -78,6 +75,7 @@ import io.quarkus.deployment.annotations.Record;
 import io.quarkus.deployment.builditem.CombinedIndexBuildItem;
 import io.quarkus.deployment.builditem.FeatureBuildItem;
 import io.quarkus.deployment.builditem.nativeimage.ReflectiveClassBuildItem;
+import io.quarkus.deployment.builditem.nativeimage.ReflectiveMethodBuildItem;
 import io.quarkus.deployment.pkg.builditem.CurateOutcomeBuildItem;
 import io.quarkus.maven.dependency.ResolvedDependency;
 import io.quarkus.gizmo2.ClassOutput;
@@ -274,11 +272,23 @@ public class JjqProcessor {
             JqBadRequestExceptionMapper.class.getName(),
     };
 
+    // Client providers are named as strings: referencing their classes here
+    // would load them (and the REST client SPI) in server-only applications,
+    // where resteasy-reactive-client is absent (issue #296).
+    private static final String CLIENT_MAPPED_READER =
+            "io.hyperfoil.tools.jjq.quarkus.runtime.JjqClientMessageBodyReader";
+    private static final String CLIENT_MAPPED_WRITER =
+            "io.hyperfoil.tools.jjq.quarkus.runtime.JjqClientMessageBodyWriter";
+    private static final String CLIENT_VALUE_READER =
+            "io.hyperfoil.tools.jjq.quarkus.runtime.JjqValueClientMessageBodyReader";
+    private static final String CLIENT_VALUE_WRITER =
+            "io.hyperfoil.tools.jjq.quarkus.runtime.JjqValueClientMessageBodyWriter";
+
     private static final String[] CLIENT_BODY_PROVIDER_CLASSES = {
-            JjqClientMessageBodyReader.class.getName(),
-            JjqClientMessageBodyWriter.class.getName(),
-            JjqValueClientMessageBodyReader.class.getName(),
-            JjqValueClientMessageBodyWriter.class.getName(),
+            CLIENT_MAPPED_READER,
+            CLIENT_MAPPED_WRITER,
+            CLIENT_VALUE_READER,
+            CLIENT_VALUE_WRITER,
     };
 
     /**
@@ -294,6 +304,19 @@ public class JjqProcessor {
                     "io.hyperfoil.tools.jjq.mapper.jackson.JacksonAnnotationBridge"),
             new BridgeModule("io.hyperfoil.tools", "jjq-mapper-jsonb",
                     "io.hyperfoil.tools.jjq.mapper.jsonb.JsonbAnnotationBridge"));
+
+    /** Runtime bridge that reads the extension's own {@code @SecureField} (#296). */
+    private static final String SECURE_FIELD_BRIDGE =
+            "io.hyperfoil.tools.jjq.quarkus.runtime.JjqSecureFieldBridge";
+
+    private static final DotName CLIENT_OBJECT_MAPPER = DotName.createSimple(
+            "io.hyperfoil.tools.jjq.quarkus.ClientObjectMapper");
+    private static final DotName CUSTOM_SERIALIZATION = DotName.createSimple(
+            "io.hyperfoil.tools.jjq.quarkus.CustomSerialization");
+    private static final DotName CUSTOM_DESERIALIZATION = DotName.createSimple(
+            "io.hyperfoil.tools.jjq.quarkus.CustomDeserialization");
+    private static final DotName SECURE_FIELD = DotName.createSimple(
+            "io.hyperfoil.tools.jjq.quarkus.SecureField");
 
     /** Jandex name of the bridge SPI, for custom-bridge detection (issue #295). */
     private static final DotName ANNOTATION_BRIDGE =
@@ -366,6 +389,7 @@ public class JjqProcessor {
         for (BridgeModule bridge : BRIDGE_MODULES) {
             names.add(bridge.bridgeClass());
         }
+        names.add(SECURE_FIELD_BRIDGE);
         return names;
     }
 
@@ -409,6 +433,9 @@ public class JjqProcessor {
     static List<String> activeBridgeClassNames(Collection<ResolvedDependency> dependencies,
             ClassLoader cl) {
         List<String> names = new ArrayList<>(bridgeClassNames(dependencies));
+        // The extension's own security bridge is always available at runtime;
+        // it only contributes @SecureField role metadata (#296).
+        names.add(SECURE_FIELD_BRIDGE);
         // Built-in modules are registered only when they are application
         // dependencies: a ServiceLoader hit on the (deployment) classpath
         // does not imply the class is present at runtime.
@@ -701,6 +728,41 @@ public class JjqProcessor {
         return pkg + binary.replace('$', '_') + "_JqMapping";
     }
 
+    /**
+     * Register {@code @ClientObjectMapper} static methods for native-image
+     * reflection: the client providers invoke them to build a per-interface
+     * mapper (issue #296).
+     */
+    @BuildStep
+    void registerClientObjectMappers(CombinedIndexBuildItem combinedIndex,
+            BuildProducer<ReflectiveMethodBuildItem> reflective) {
+        for (AnnotationInstance instance : combinedIndex.getIndex().getAnnotations(CLIENT_OBJECT_MAPPER)) {
+            if (instance.target().kind() == AnnotationTarget.Kind.METHOD) {
+                reflective.produce(new ReflectiveMethodBuildItem(instance.target().asMethod()));
+            }
+        }
+    }
+
+    /**
+     * Register the no-arg constructors of {@code @CustomSerialization} /
+     * {@code @CustomDeserialization} functions; the providers instantiate
+     * them reflectively once per endpoint (issue #296).
+     */
+    @BuildStep
+    void registerCustomMapperFunctions(CombinedIndexBuildItem combinedIndex,
+            BuildProducer<ReflectiveClassBuildItem> reflective) {
+        for (DotName annotation : List.of(CUSTOM_SERIALIZATION, CUSTOM_DESERIALIZATION)) {
+            for (AnnotationInstance instance : combinedIndex.getIndex().getAnnotations(annotation)) {
+                AnnotationValue value = instance.value();
+                if (value != null && value.kind() == AnnotationValue.Kind.CLASS) {
+                    reflective.produce(ReflectiveClassBuildItem
+                            .builder(value.asClass().name().toString())
+                            .constructors().build());
+                }
+            }
+        }
+    }
+
     @BuildStep
     void discoverMappedTypes(CombinedIndexBuildItem combinedIndex,
             BuildProducer<JjqMappedTypeBuildItem> mappedTypes) {
@@ -748,6 +810,23 @@ public class JjqProcessor {
         return SyntheticBeanBuildItem.configure(JjqRestReplacementMode.class)
                 .scope(Singleton.class)
                 .runtimeValue(recorder.restReplacementMode(mode.enabled()))
+                .unremovable()
+                .done();
+    }
+
+    /**
+     * Record whether any {@code @SecureField} exists, so applications that
+     * never use role filtering keep generated mappings and direct
+     * serialization (issue #296).
+     */
+    @BuildStep
+    @Record(ExecutionTime.STATIC_INIT)
+    SyntheticBeanBuildItem recordSecureSerializationMode(CombinedIndexBuildItem combinedIndex,
+            JjqConfigRecorder recorder) {
+        boolean present = !combinedIndex.getIndex().getAnnotations(SECURE_FIELD).isEmpty();
+        return SyntheticBeanBuildItem.configure(JjqSecureSerializationMode.class)
+                .scope(Singleton.class)
+                .runtimeValue(recorder.secureSerializationMode(present))
                 .unremovable()
                 .done();
     }
@@ -3808,28 +3887,28 @@ public class JjqProcessor {
         // descending) so jjq wins over catch-all client providers while
         // keeping builtin=true so explicit user @Providers take precedence.
         additionalReaders.produce(new MessageBodyReaderBuildItem.Builder(
-                JjqClientMessageBodyReader.class.getName(), Object.class.getName())
+                CLIENT_MAPPED_READER, Object.class.getName())
                 .setMediaTypeStrings(JSON_MEDIA_TYPES)
                 .setBuiltin(true)
                 .setPriority(Priorities.USER - 100)
                 .setRuntimeType(RuntimeType.CLIENT)
                 .build());
         additionalWriters.produce(new MessageBodyWriterBuildItem.Builder(
-                JjqClientMessageBodyWriter.class.getName(), Object.class.getName())
+                CLIENT_MAPPED_WRITER, Object.class.getName())
                 .setMediaTypeStrings(JSON_MEDIA_TYPES)
                 .setBuiltin(true)
                 .setPriority(Priorities.USER + 100)
                 .setRuntimeType(RuntimeType.CLIENT)
                 .build());
         additionalReaders.produce(new MessageBodyReaderBuildItem.Builder(
-                JjqValueClientMessageBodyReader.class.getName(), JqValue.class.getName())
+                CLIENT_VALUE_READER, JqValue.class.getName())
                 .setMediaTypeStrings(JSON_MEDIA_TYPES)
                 .setBuiltin(true)
                 .setPriority(Priorities.USER - 100)
                 .setRuntimeType(RuntimeType.CLIENT)
                 .build());
         additionalWriters.produce(new MessageBodyWriterBuildItem.Builder(
-                JjqValueClientMessageBodyWriter.class.getName(), JqValue.class.getName())
+                CLIENT_VALUE_WRITER, JqValue.class.getName())
                 .setMediaTypeStrings(JSON_MEDIA_TYPES)
                 .setBuiltin(true)
                 .setPriority(Priorities.USER + 100)
