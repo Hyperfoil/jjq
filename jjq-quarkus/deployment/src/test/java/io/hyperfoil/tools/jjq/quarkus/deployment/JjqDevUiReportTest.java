@@ -1,33 +1,43 @@
 package io.hyperfoil.tools.jjq.quarkus.deployment;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.List;
+import java.util.Map;
 
 import org.junit.jupiter.api.Test;
 
 import io.hyperfoil.tools.jjq.value.JqObject;
+import io.quarkus.devui.spi.buildtime.BuildTimeData;
+import io.quarkus.devui.spi.page.CardPageBuildItem;
 
 /** Dev UI card data for the jjq extension (#300). */
 class JjqDevUiReportTest {
 
+    private static final List<JjqMappedTypeBuildItem> MAPPED = List.of(
+            new JjqMappedTypeBuildItem("com.example.Foo",
+                    "com.example.Foo_JqMapping"));
+    private static final List<JjqPolyFamilyBuildItem> POLY = List.of(
+            new JjqPolyFamilyBuildItem("com.example.Shape"));
+    private static final List<JjqDirectReaderBuildItem> READERS = List.of(
+            new JjqDirectReaderBuildItem("com.example.Foo",
+                    "com.example.Foo_DirectReader"));
+    private static final List<EndpointReport.Entry> ENTRIES = List.of(
+            new EndpointReport.Entry("GET", "/foo",
+                    EndpointReport.Direction.OUT, "Foo",
+                    EndpointReport.Verdict.SERVED, null),
+            new EndpointReport.Entry("POST", "/foo",
+                    EndpointReport.Direction.IN, "Foo",
+                    EndpointReport.Verdict.DECLINED, "not mapped"));
+    private static final List<String> BRIDGES = List.of(
+            "io.hyperfoil.tools.jjq.mapper.jackson.JacksonAnnotationBridge");
+
     @Test
     void reportContainsMappingsEndpointsReadersAndBridges() {
-        JqObject report = JjqProcessor.devUiReport(
-                List.of(new JjqMappedTypeBuildItem("com.example.Foo",
-                        "com.example.Foo_JqMapping")),
-                List.of(new JjqPolyFamilyBuildItem("com.example.Shape")),
-                List.of(new JjqDirectReaderBuildItem("com.example.Foo",
-                        "com.example.Foo_DirectReader")),
-                List.of(
-                        new EndpointReport.Entry("GET", "/foo",
-                                EndpointReport.Direction.OUT, "Foo",
-                                EndpointReport.Verdict.SERVED, null),
-                        new EndpointReport.Entry("POST", "/foo",
-                                EndpointReport.Direction.IN, "Foo",
-                                EndpointReport.Verdict.DECLINED, "not mapped")),
-                List.of("io.hyperfoil.tools.jjq.mapper.jackson.JacksonAnnotationBridge"));
+        JqObject report = JjqProcessor.devUiReport(MAPPED, POLY, READERS,
+                ENTRIES, BRIDGES);
 
         assertEquals("com.example.Foo", report.get("mappedTypes")
                 .arrayValue().get(0).stringValue());
@@ -43,5 +53,20 @@ class JjqDevUiReportTest {
         assertEquals("not mapped", report.get("endpoints").arrayValue().get(1)
                 .objectValue().get("reason").stringValue());
         assertTrue(report.toJsonString().contains("\"annotationBridges\""));
+    }
+
+    @Test
+    void cardPassesStructuredBuildTimeDataNotAnEncodedString() {
+        CardPageBuildItem card = JjqProcessor.createDevUiCard(MAPPED, POLY,
+                READERS, ENTRIES, BRIDGES);
+
+        BuildTimeData data = card.getBuildTimeData().get("jjq");
+        assertTrue(data.getContent() instanceof Map,
+                () -> "content should be plain Java data, was "
+                        + data.getContent().getClass());
+        assertEquals("jjq mapping report", data.getDescription());
+        assertEquals(3, card.getCardTexts().size());
+        assertEquals(1, card.getPages().size());
+        assertFalse(card.getCardTexts().get(1).getStaticText().isEmpty());
     }
 }

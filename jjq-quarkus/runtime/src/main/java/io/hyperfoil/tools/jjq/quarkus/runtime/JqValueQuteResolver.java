@@ -3,6 +3,7 @@ package io.hyperfoil.tools.jjq.quarkus.runtime;
 import java.util.concurrent.CompletionStage;
 
 import io.hyperfoil.tools.jjq.value.JqArray;
+import io.hyperfoil.tools.jjq.value.JqNumber;
 import io.hyperfoil.tools.jjq.value.JqObject;
 import io.hyperfoil.tools.jjq.value.JqValue;
 import io.quarkus.qute.CompletedStage;
@@ -18,7 +19,9 @@ import jakarta.inject.Singleton;
  * <p>Lets templates navigate parsed JSON without converting it to Java
  * objects: object fields, array indexes, {@code size}/{@code length},
  * {@code empty}/{@code isEmpty}, {@code keys}/{@code fields}, and
- * {@code get(key)} work on {@link JqValue} directly.</p>
+ * {@code get(key)} work on {@link JqValue} directly. Scalar results are
+ * unwrapped to Java values so Qute truthiness and fallbacks behave
+ * naturally ({@code null}, {@code false}, {@code 0}, raw strings).</p>
  */
 @Singleton
 public class JqValueQuteResolver implements ValueResolver {
@@ -33,15 +36,18 @@ public class JqValueQuteResolver implements ValueResolver {
         JqValue base = (JqValue) context.getBase();
         String name = context.getName();
         if (context.getParams().isEmpty()) {
+            // Own fields win over helper names: JSON may legitimately
+            // contain keys such as "size", "first", or "empty".
+            if (base instanceof JqObject object && object.has(name)) {
+                return CompletedStage.of(quteValue(object.get(name)));
+            }
             return switch (name) {
                 case "size", "length" -> CompletedStage.of(size(base));
                 case "empty", "isEmpty" -> CompletedStage.of(base.isEmpty());
                 case "keys", "fields", "fieldNames" -> base instanceof JqObject object
                         ? CompletedStage.of(object.keys()) : Results.notFound(context);
-                case "first" -> base instanceof JqArray array
-                        ? CompletedStage.of(array.first()) : Results.notFound(context);
-                case "last" -> base instanceof JqArray array
-                        ? CompletedStage.of(array.last()) : Results.notFound(context);
+                case "first" -> first(context, base, true);
+                case "last" -> first(context, base, false);
                 case "stringValue", "asString" -> base.isString()
                         ? CompletedStage.of(base.stringValue()) : Results.notFound(context);
                 case "json", "toJson" -> CompletedStage.of(base.toJsonString());
@@ -55,16 +61,24 @@ public class JqValueQuteResolver implements ValueResolver {
         return Results.notFound(context);
     }
 
+    private static CompletionStage<Object> first(EvalContext context, JqValue base,
+            boolean first) {
+        if (!(base instanceof JqArray array) || array.size() == 0) {
+            // Resolve to null instead of notFound: Qute would otherwise
+            // fall through to reflection, where JqArray.first() returns a
+            // truthy JqNull.NULL.
+            return CompletedStage.ofNull();
+        }
+        return CompletedStage.of(quteValue(first ? array.first() : array.last()));
+    }
+
     private static CompletionStage<Object> property(EvalContext context, JqValue base,
             String name) {
-        if (base instanceof JqObject object && object.has(name)) {
-            return CompletedStage.of(object.get(name));
-        }
         if (base instanceof JqArray array) {
             int index = index(name);
             if (index >= 0) {
                 return array.has(index)
-                        ? CompletedStage.of(array.get(index))
+                        ? CompletedStage.of(quteValue(array.get(index)))
                         : Results.notFound(context);
             }
         }
@@ -73,18 +87,24 @@ public class JqValueQuteResolver implements ValueResolver {
 
     private static CompletionStage<Object> get(EvalContext context, JqValue base, Object key) {
         if (base instanceof JqObject object && key != null) {
-            return CompletedStage.of(object.get(key.toString()));
+            String field = key.toString();
+            return object.has(field)
+                    ? CompletedStage.of(quteValue(object.get(field)))
+                    : CompletedStage.ofNull();
         }
         if (base instanceof JqArray array && key instanceof Number number) {
             int index = number.intValue();
             return array.has(index)
-                    ? CompletedStage.of(array.get(index))
-                    : Results.notFound(context);
+                    ? CompletedStage.of(quteValue(array.get(index)))
+                    : CompletedStage.ofNull();
         }
         return Results.notFound(context);
     }
 
     private static int size(JqValue value) {
+        if (value.isNull()) {
+            return 0;
+        }
         if (value instanceof JqObject object) {
             return object.size();
         }
@@ -92,6 +112,14 @@ public class JqValueQuteResolver implements ValueResolver {
             return array.size();
         }
         return value.isString() ? value.stringValue().length() : 1;
+    }
+
+    /** Scalars become Java values; containers stay navigable JqValues. */
+    private static Object quteValue(JqValue value) {
+        if (value instanceof JqNumber number && number.isFloatLexed()) {
+            return number.doubleValue();
+        }
+        return value.isContainer() ? value : value.toJavaObject();
     }
 
     private static int index(String name) {

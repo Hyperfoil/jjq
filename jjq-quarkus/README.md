@@ -284,12 +284,16 @@ The extension plugs jjq into the Jackson-free parts of the Quarkus ecosystem:
 - **Vert.x JSON** — `JsonObject.mapFrom(...)`, `JsonObject.mapTo(...)`,
   `Json.encode(...)`, and `Json.decodeValue(...)` use the CDI `JqMapper`
   (via a `JsonFactory` service ordered before Quarkus's Jackson factory).
+  This applies to JVM mode: Quarkus 4.0.1's GraalVM substitution for
+  `JsonFactory.load()` unconditionally returns the Jackson factory, so
+  native images still need an upstream fix before the Vert.x codec is used.
 - **Qute** — a `ValueResolver` lets templates navigate native values
   without conversion: `{data.name}`, `{data.nested.count}`,
   `{data.items.get(0)}`, `{data.items.size}`, `{data.items.first}`,
   `{data.items.last}`, `{data.items.isEmpty}`, `{data.get('field')}`,
-  and `{data.missing ?: 'fallback'}`. Use `{data.name.asString}` when a
-  string value should render without JSON quotes.
+  and `{data.missing ?: 'fallback'}`. Object fields win over helper
+  names; scalar values render as Java values (strings unquoted,
+  `null`/`false`/`0` falsy in `{#if}` and fallbacks).
 - **Dev UI** — a jjq card summarizes mapped types, polymorphic families,
   endpoint verdicts, direct readers, and active annotation bridges, with
   the full report available as build-time JSON data.

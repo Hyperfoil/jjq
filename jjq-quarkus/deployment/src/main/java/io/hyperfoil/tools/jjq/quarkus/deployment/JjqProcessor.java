@@ -77,6 +77,7 @@ import io.quarkus.arc.deployment.SyntheticBeanBuildItem;
 import io.quarkus.arc.deployment.ValidationPhaseBuildItem;
 import io.quarkus.deployment.Capabilities;
 import io.quarkus.deployment.Capability;
+import io.quarkus.deployment.IsLocalDevelopment;
 import io.quarkus.deployment.annotations.BuildProducer;
 import io.quarkus.deployment.annotations.BuildStep;
 import io.quarkus.deployment.annotations.ExecutionTime;
@@ -103,7 +104,6 @@ import io.quarkus.gizmo2.desc.FieldDesc;
 import io.quarkus.gizmo2.desc.MethodDesc;
 import io.quarkus.resteasy.reactive.common.deployment.ServerDefaultProducesHandlerBuildItem;
 import io.quarkus.smallrye.openapi.deployment.spi.AddToOpenAPIDefinitionBuildItem;
-import io.quarkus.vertx.deployment.ReinitializeVertxJsonBuildItem;
 import io.quarkus.resteasy.reactive.spi.MessageBodyReaderBuildItem;
 import io.quarkus.resteasy.reactive.spi.MessageBodyWriterBuildItem;
 import io.quarkus.resteasy.reactive.spi.ExceptionMapperBuildItem;
@@ -4590,13 +4590,6 @@ public class JjqProcessor {
     }
 
     @BuildStep
-    ReinitializeVertxJsonBuildItem reinitializeVertxJson() {
-        // Registers the JsonFactory service provider for native images and
-        // tells other extensions that the Vert.x JSON codec changed (#300).
-        return new ReinitializeVertxJsonBuildItem();
-    }
-
-    @BuildStep
     void registerQuteValueResolver(CurateOutcomeBuildItem curateOutcome,
             BuildProducer<AdditionalBeanBuildItem> additionalBeans) {
         boolean qutePresent = curateOutcome.getApplicationModel().getDependencies().stream()
@@ -4612,23 +4605,28 @@ public class JjqProcessor {
                 .build());
     }
 
-    @BuildStep
+    @BuildStep(onlyIf = IsLocalDevelopment.class)
     CardPageBuildItem devUiCard(CurateOutcomeBuildItem curateOutcome,
             List<JjqMappedTypeBuildItem> mappedTypes,
             List<JjqPolyFamilyBuildItem> polyFamilies,
             List<JjqDirectReaderBuildItem> directReaders,
             JjqEndpointReportBuildItem endpointReport) {
-        List<EndpointReport.Entry> entries = endpointReport.entries();
-        List<String> bridges = bridgeClassNames(
-                curateOutcome.getApplicationModel().getDependencies());
+        return createDevUiCard(mappedTypes, polyFamilies, directReaders,
+                endpointReport.entries(), bridgeClassNames(
+                        curateOutcome.getApplicationModel().getDependencies()));
+    }
+
+    /** Card construction split out so the Dev UI payload is unit-testable. */
+    static CardPageBuildItem createDevUiCard(
+            List<JjqMappedTypeBuildItem> mappedTypes,
+            List<JjqPolyFamilyBuildItem> polyFamilies,
+            List<JjqDirectReaderBuildItem> directReaders,
+            List<EndpointReport.Entry> entries, List<String> bridges) {
         JqObject report = devUiReport(mappedTypes, polyFamilies, directReaders,
                 entries, bridges);
-        long served = entries.stream()
-                .filter(e -> e.verdict() == EndpointReport.Verdict.SERVED).count();
-        long declined = entries.stream()
-                .filter(e -> e.verdict() == EndpointReport.Verdict.DECLINED).count();
-        long unknown = entries.stream()
-                .filter(e -> e.verdict() == EndpointReport.Verdict.UNKNOWN).count();
+        long served = report.get("served").longValue();
+        long declined = report.get("declined").longValue();
+        long unknown = report.get("unknown").longValue();
         CardPageBuildItem card = new CardPageBuildItem();
         card.addText(CardText.textBuilder().title("Mappings")
                 .staticText(mappedTypes.size() + " mapped types | "
@@ -4642,7 +4640,7 @@ public class JjqProcessor {
                 .staticText(directReaders.size() + " direct readers | "
                         + bridges.size() + " annotation bridges")
                 .build());
-        card.addBuildTimeData("jjq", report.toJsonString(), "application/json");
+        card.addBuildTimeData("jjq", report.toJavaObject(), "jjq mapping report");
         card.addPage(Page.rawDataPageBuilder("jjq").title("JSON report")
                 .icon("font-awesome-solid:gears")
                 .buildTimeDataKey("jjq"));

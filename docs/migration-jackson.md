@@ -107,6 +107,9 @@ hand-maintain renames/polymorphism in `@Schema` annotations.
 `jjq-quarkus` registers a Vert.x `JsonCodec` and a Qute `ValueResolver`, so
 `JsonObject.mapFrom` / `mapTo`, `Json.encode` / `decodeValue`, and Qute
 template navigation all use the application's `JqMapper` without Jackson.
+The Vert.x codec is JVM-only for now: Quarkus 4.0.1 substitutes
+`JsonFactory.load()` in native images with an unconditional Jackson
+factory, bypassing service-discovered codecs.
 Jackson-dependent ecosystem extensions (`quarkus-websockets-next`,
 `quarkus-redis-client`, Kafka/Messaging in Quarkus 4.0.1) still pull
 `quarkus-jackson` transitively and are not yet usable with the hard

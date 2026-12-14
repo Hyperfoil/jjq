@@ -25,7 +25,7 @@ class JjqQuteTest {
         JqValue data = JqValues.parse(
                 "{\"name\":\"jjq\",\"nested\":{\"count\":3},\"items\":[10,20]}");
         String rendered = engine.parse(
-                "{data.name.asString} {data.nested.count} {data.items.get(1)} "
+                "{data.name} {data.nested.count} {data.items.get(1)} "
                         + "{data.items.size} {data.missing ?: 'fallback'}")
                 .data("data", data)
                 .render();
@@ -33,14 +33,21 @@ class JjqQuteTest {
     }
 
     @Test
-    void templatesExposeShapeHelpers() {
-        JqValue data = JqValues.parse("{\"items\":[1,2,3],\"empty\":{}}");
+    void helpersDoNotShadowFieldsAndMissingValuesFallBack() {
+        JqValue data = JqValues.parse("{\"first\":\"Alice\",\"last\":\"Smith\","
+                + "\"empty\":{},\"items\":[1,2,3],\"none\":[],"
+                + "\"active\":false,\"nullable\":null}");
         String rendered = engine.parse(
-                "{data.items.size} {data.items.isEmpty} {data.items.first} "
-                        + "{data.items.last} {data.get('empty').isEmpty} "
-                        + "{data.items.json}")
+                "{data.first} {data.last} {data.items.size} "
+                        + "{data.items.isEmpty} {data.items.first} {data.items.last} "
+                        + "{data.get('missing') ?: 'fallback'} "
+                        + "{data.none.first ?: 'none'} "
+                        + "{#if data.active}yes{#else}no{/if} "
+                        + "{data.nullable ?: 'default'} "
+                        + "{data.get('empty').isEmpty} {data.items.json}")
                 .data("data", data)
                 .render();
-        assertEquals("3 false 1 3 true [1,2,3]", rendered);
+        assertEquals("Alice Smith 3 false 1 3 fallback none no default true [1,2,3]",
+                rendered);
     }
 }
