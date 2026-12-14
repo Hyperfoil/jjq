@@ -53,7 +53,8 @@ public class JjqValueServerMessageBodyWriter implements ServerMessageBodyWriter<
      * {@code quarkus.jjq.pretty-print} applies to raw {@link JqValue}
      * responses too (issue #295).
      *
-     * @param mapper the CDI-managed {@link JqMapper}
+     * @param mapper         the CDI-managed {@link JqMapper}
+     * @param customizations the custom endpoint registries
      */
     @Inject
     public JjqValueServerMessageBodyWriter(JqMapper mapper,
@@ -61,6 +62,12 @@ public class JjqValueServerMessageBodyWriter implements ServerMessageBodyWriter<
         this(mapper, JjqRegistries.list(customizations));
     }
 
+    /**
+     * Creates a writer bound to the given mapper with no custom endpoint
+     * registries.
+     *
+     * @param mapper the mapper supplying pretty-print settings
+     */
     public JjqValueServerMessageBodyWriter(JqMapper mapper) {
         this(mapper, java.util.List.of());
     }
@@ -90,14 +97,13 @@ public class JjqValueServerMessageBodyWriter implements ServerMessageBodyWriter<
             context.serverResponse().end();
             return;
         }
-        // Pre-sized acquisition (#272): pooled + reserved when the estimate
-        // fits retention, exact-size unpooled when it exceeds the cap (a
-        // pooled buffer would grow past retention, be discarded on release,
-        // and re-pay the full doubling chain on every large response).
-        BytOutput out = JqValues.acquireByteBufferFor(value.estimatedSizeInBytes());
-        try {
-            MediaType responseMediaType = context.getResponseMediaType();
-            JqMapper effective = MapperResolver.resolve(
+        MediaType responseMediaType = context.getResponseMediaType();
+        java.nio.charset.Charset charset = CharsetSupport.charset(responseMediaType);
+        boolean lineDelimited = MediaTypeSupport.isLineDelimited(responseMediaType);
+        // Streaming items never consult formatting; skip resolver work too.
+        JqMapper effective = null;
+        if (!lineDelimited) {
+            effective = MapperResolver.resolve(
                     context instanceof ResteasyReactiveRequestContext request
                             ? request.getProviders() : null,
                     mapper, JqValue.class, responseMediaType);
@@ -105,8 +111,14 @@ public class JjqValueServerMessageBodyWriter implements ServerMessageBodyWriter<
                 effective = customizations.serialize(effective, JqValue.class,
                         context.getResteasyReactiveResourceInfo());
             }
-            java.nio.charset.Charset charset = CharsetSupport.charset(responseMediaType);
-            if (MediaTypeSupport.isLineDelimited(responseMediaType)) {
+        }
+        // Pre-sized acquisition (#272): pooled + reserved when the estimate
+        // fits retention, exact-size unpooled when it exceeds the cap (a
+        // pooled buffer would grow past retention, be discarded on release,
+        // and re-pay the full doubling chain on every large response).
+        BytOutput out = JqValues.acquireByteBufferFor(value.estimatedSizeInBytes());
+        try {
+            if (lineDelimited) {
                 String json = JqValues.serialize(value);
                 if (CharsetSupport.isUtf8(charset)) out.writeUTF8(json);
                 else out.writeBytes(json.getBytes(charset));
@@ -135,6 +147,11 @@ public class JjqValueServerMessageBodyWriter implements ServerMessageBodyWriter<
         if (value == null) {
             return;
         }
+        java.nio.charset.Charset charset = CharsetSupport.charset(mediaType);
+        if (MediaTypeSupport.isLineDelimited(mediaType)) {
+            CharsetSupport.write(entityStream, JqValues.serialize(value), charset);
+            return;
+        }
         ResteasyReactiveRequestContext request = CurrentRequestManager.get();
         JqMapper effective = MapperResolver.resolve(
                 request != null ? request.getProviders() : null,
@@ -142,11 +159,6 @@ public class JjqValueServerMessageBodyWriter implements ServerMessageBodyWriter<
         if (!customizations.isEmpty()) {
             effective = customizations.serialize(effective, JqValue.class,
                     request != null ? request.getResteasyReactiveResourceInfo() : null);
-        }
-        java.nio.charset.Charset charset = CharsetSupport.charset(mediaType);
-        if (MediaTypeSupport.isLineDelimited(mediaType)) {
-            CharsetSupport.write(entityStream, JqValues.serialize(value), charset);
-            return;
         }
         if (effective != null && effective.isPrettyPrint()) {
             CharsetSupport.write(entityStream,
@@ -159,4 +171,5 @@ public class JjqValueServerMessageBodyWriter implements ServerMessageBodyWriter<
         }
         JqValues.serializeTo(value, entityStream);
     }
+
 }

@@ -53,7 +53,8 @@ public class JjqValueServerMessageBodyReader implements ServerMessageBodyReader<
      * options ({@code quarkus.jjq.duplicate-key-policy}) apply to raw
      * {@link JqValue} bodies too (issue #295).
      *
-     * @param mapper the CDI-managed {@link JqMapper}
+     * @param mapper         the CDI-managed {@link JqMapper}
+     * @param customizations the custom endpoint registries
      */
     @Inject
     public JjqValueServerMessageBodyReader(JqMapper mapper,
@@ -61,6 +62,12 @@ public class JjqValueServerMessageBodyReader implements ServerMessageBodyReader<
         this(mapper, JjqRegistries.list(customizations));
     }
 
+    /**
+     * Creates a reader bound to the given mapper with no custom endpoint
+     * registries.
+     *
+     * @param mapper the mapper supplying strict parse options
+     */
     public JjqValueServerMessageBodyReader(JqMapper mapper) {
         this(mapper, java.util.List.of());
     }

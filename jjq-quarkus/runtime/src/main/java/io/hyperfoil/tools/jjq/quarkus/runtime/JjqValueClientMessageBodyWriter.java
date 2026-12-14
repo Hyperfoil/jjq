@@ -31,7 +31,6 @@ import java.util.List;
         "application/x-ndjson", "application/stream+json"})
 public class JjqValueClientMessageBodyWriter implements ClientMessageBodyWriter<JqValue> {
 
-    private final JqMapper mapper;
     private final JjqClientMappers clientMappers;
     private final JjqCustomization customizations;
 
@@ -47,7 +46,9 @@ public class JjqValueClientMessageBodyWriter implements ClientMessageBodyWriter<
      * {@code quarkus.jjq.pretty-print} applies to raw {@link JqValue}
      * request bodies too (issue #295).
      *
-     * @param mapper the CDI-managed {@link JqMapper}
+     * @param mapper         the CDI-managed {@link JqMapper}
+     * @param clientMappers  the per-client mapper registries
+     * @param customizations the custom endpoint registries
      */
     @Inject
     public JjqValueClientMessageBodyWriter(JqMapper mapper,
@@ -56,6 +57,11 @@ public class JjqValueClientMessageBodyWriter implements ClientMessageBodyWriter<
         this(mapper, JjqRegistries.list(clientMappers), JjqRegistries.list(customizations));
     }
 
+    /**
+     * Creates a writer bound to the given mapper with no custom registries.
+     *
+     * @param mapper the mapper supplying pretty-print settings
+     */
     public JjqValueClientMessageBodyWriter(JqMapper mapper) {
         this(mapper, List.of(), List.of());
     }
@@ -63,7 +69,6 @@ public class JjqValueClientMessageBodyWriter implements ClientMessageBodyWriter<
     JjqValueClientMessageBodyWriter(JqMapper mapper,
             Iterable<JjqClientMapperRegistry> clientMappers,
             Iterable<JjqCustomizationRegistry> customizations) {
-        this.mapper = mapper;
         this.clientMappers = new JjqClientMappers(mapper, clientMappers);
         this.customizations = new JjqCustomization(customizations);
     }
@@ -92,15 +97,15 @@ public class JjqValueClientMessageBodyWriter implements ClientMessageBodyWriter<
         if (value == null) {
             return;
         }
-        JqMapper effective = clientMappers.resolve(context, JqValue.class, mediaType);
-        if (!customizations.isEmpty()) {
-            effective = customizations.serialize(effective, JqValue.class,
-                    context != null ? context.getInvokedMethod() : null);
-        }
         java.nio.charset.Charset charset = CharsetSupport.charset(mediaType);
         if (MediaTypeSupport.isLineDelimited(mediaType)) {
             CharsetSupport.write(entityStream, JqValues.serialize(value), charset);
             return;
+        }
+        JqMapper effective = clientMappers.resolve(context, JqValue.class, mediaType);
+        if (!customizations.isEmpty()) {
+            effective = customizations.serialize(effective, JqValue.class,
+                    context != null ? context.getInvokedMethod() : null);
         }
         if (effective != null && effective.isPrettyPrint()) {
             CharsetSupport.write(entityStream,
@@ -113,4 +118,5 @@ public class JjqValueClientMessageBodyWriter implements ClientMessageBodyWriter<
         }
         JqValues.serializeTo(value, entityStream);
     }
+
 }

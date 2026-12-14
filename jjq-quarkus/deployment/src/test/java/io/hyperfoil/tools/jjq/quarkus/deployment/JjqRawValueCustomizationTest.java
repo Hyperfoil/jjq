@@ -14,6 +14,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
 
 import io.hyperfoil.tools.jjq.mapper.JqMapper;
+import io.hyperfoil.tools.jjq.quarkus.ClientObjectMapper;
 import io.hyperfoil.tools.jjq.quarkus.CustomDeserialization;
 import io.hyperfoil.tools.jjq.quarkus.CustomSerialization;
 import io.hyperfoil.tools.jjq.value.JqValue;
@@ -39,6 +40,13 @@ class JjqRawValueCustomizationTest {
         @Override
         public JqMapper apply(JqMapper mapper, Type type) {
             return mapper.toBuilder().prettyPrint(true).build();
+        }
+    }
+
+    public static final class CompactRaw implements BiFunction<JqMapper, Type, JqMapper> {
+        @Override
+        public JqMapper apply(JqMapper mapper, Type type) {
+            return mapper.toBuilder().prettyPrint(false).build();
         }
     }
 
@@ -112,8 +120,14 @@ class JjqRawValueCustomizationTest {
         @Path("/echo")
         @Consumes(MediaType.APPLICATION_JSON)
         @Produces(MediaType.TEXT_PLAIN)
-        @CustomSerialization(PrettyRaw.class)
+        @CustomSerialization(CompactRaw.class)
         String echo(JqValue value);
+
+        @POST
+        @Path("/echo")
+        @Consumes(MediaType.APPLICATION_JSON)
+        @Produces(MediaType.TEXT_PLAIN)
+        String echoPlain(JqValue value);
 
         @GET
         @Path("/duplicate")
@@ -122,16 +136,39 @@ class JjqRawValueCustomizationTest {
         JqValue duplicate();
     }
 
+    @Path("/raw")
+    @RegisterRestClient
+    public interface RawMapperClient {
+        @ClientObjectMapper
+        static JqMapper mapper(JqMapper defaultMapper) {
+            return defaultMapper.toBuilder().prettyPrint(false).build();
+        }
+
+        @POST
+        @Path("/echo")
+        @Consumes(MediaType.APPLICATION_JSON)
+        @Produces(MediaType.TEXT_PLAIN)
+        String echoPlain(JqValue value);
+    }
+
     @RegisterExtension
     static final QuarkusExtensionTest UNIT_TEST = new QuarkusExtensionTest()
             .withApplicationRoot(jar -> jar.addClasses(
-                    PrettyRaw.class, KeepLast.class, CompactResolver.class,
-                    RawResource.class, RawClient.class))
+                    PrettyRaw.class, CompactRaw.class, KeepLast.class,
+                    CompactResolver.class, RawResource.class, RawClient.class,
+                    RawMapperClient.class))
             .overrideConfigKey("quarkus.jjq.pretty-print", "true");
 
     private static RawClient client() {
         return QuarkusRestClientBuilder.newBuilder()
                 .baseUri(URI.create("http://localhost:" + RestAssured.port))
+                .build(RawClient.class);
+    }
+
+    private static RawClient compactClient() {
+        return QuarkusRestClientBuilder.newBuilder()
+                .baseUri(URI.create("http://localhost:" + RestAssured.port))
+                .register(new CompactResolver())
                 .build(RawClient.class);
     }
 
@@ -163,9 +200,26 @@ class JjqRawValueCustomizationTest {
     }
 
     @Test
-    void clientCustomSerializationFormatsRawValues() {
+    void clientCustomSerializationOverridesAppMapper() {
+        // The application mapper pretty-prints, but the per-method function
+        // flips it off; a compact echo proves the annotation was applied.
         String echoed = client().echo(JqValues.parse("{\"a\":1,\"b\":2}"));
-        assertTrue(echoed.contains("\n"), echoed);
+        assertFalse(echoed.contains("\n"), echoed);
+    }
+
+    @Test
+    void clientContextResolverOverridesAppMapper() {
+        String echoed = compactClient().echoPlain(JqValues.parse("{\"a\":1,\"b\":2}"));
+        assertFalse(echoed.contains("\n"), echoed);
+    }
+
+    @Test
+    void clientObjectMapperOverridesAppMapper() {
+        RawMapperClient mapperClient = QuarkusRestClientBuilder.newBuilder()
+                .baseUri(URI.create("http://localhost:" + RestAssured.port))
+                .build(RawMapperClient.class);
+        String echoed = mapperClient.echoPlain(JqValues.parse("{\"a\":1,\"b\":2}"));
+        assertFalse(echoed.contains("\n"), echoed);
     }
 
     @Test

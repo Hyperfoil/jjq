@@ -31,7 +31,6 @@ import java.util.List;
         "application/x-ndjson", "application/stream+json"})
 public class JjqValueClientMessageBodyReader implements ClientMessageBodyReader<JqValue> {
 
-    private final JqMapper mapper;
     private final JjqClientMappers clientMappers;
     private final JjqCustomization customizations;
 
@@ -48,7 +47,9 @@ public class JjqValueClientMessageBodyReader implements ClientMessageBodyReader<
      * options ({@code quarkus.jjq.duplicate-key-policy}) apply to raw
      * {@link JqValue} response bodies too (issue #295).
      *
-     * @param mapper the CDI-managed {@link JqMapper}
+     * @param mapper         the CDI-managed {@link JqMapper}
+     * @param clientMappers  the per-client mapper registries
+     * @param customizations the custom endpoint registries
      */
     @Inject
     public JjqValueClientMessageBodyReader(JqMapper mapper,
@@ -57,6 +58,11 @@ public class JjqValueClientMessageBodyReader implements ClientMessageBodyReader<
         this(mapper, JjqRegistries.list(clientMappers), JjqRegistries.list(customizations));
     }
 
+    /**
+     * Creates a reader bound to the given mapper with no custom registries.
+     *
+     * @param mapper the mapper supplying strict parse options
+     */
     public JjqValueClientMessageBodyReader(JqMapper mapper) {
         this(mapper, List.of(), List.of());
     }
@@ -64,7 +70,6 @@ public class JjqValueClientMessageBodyReader implements ClientMessageBodyReader<
     JjqValueClientMessageBodyReader(JqMapper mapper,
             Iterable<JjqClientMapperRegistry> clientMappers,
             Iterable<JjqCustomizationRegistry> customizations) {
-        this.mapper = mapper;
         this.clientMappers = new JjqClientMappers(mapper, clientMappers);
         this.customizations = new JjqCustomization(customizations);
     }
