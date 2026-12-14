@@ -55,8 +55,10 @@
   families in addition to `JqValue`, raw `String`, and `@JqMapped` types.
   Direct `JqValueFormatMapper` construction keeps the strict
   `@JqMapped`-only scope by default. When `jjq-xml` is an application
-  dependency, a `@XmlFormat` mapper backed by `jjq-xml` supports XML
-  columns. Hibernate 7/8's Oracle OSON streaming hooks remain on the
+  dependency, a `@PersistenceUnitExtension` `@XmlFormat` mapper backed by
+  `jjq-xml` supports XML columns, including collection/array wrappers, and
+  SQLXML/SQLXML-array columns are included in native-image reflection
+  registration. Hibernate 7/8's Oracle OSON streaming hooks remain on the
   standard `CharSequence` path because they require Jackson
   parser/generator types.
 - `jjq-quarkus`: mapper customization and configuration parity (issue #295).

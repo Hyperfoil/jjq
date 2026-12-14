@@ -238,6 +238,8 @@ public class JjqProcessor {
     private static final DotName VOID = DotName.createSimple("java.lang.Void");
     private static final int SQL_JSON = 3001;
     private static final int SQL_JSON_ARRAY = 3018;
+    private static final int SQL_XML = 2009;
+    private static final int SQL_XML_ARRAY = 3019;
     private static final DotName JSON_TYPE_INFO =
             DotName.createSimple("com.fasterxml.jackson.annotation.JsonTypeInfo");
     private static final DotName SINGLETON = DotName.createSimple(Singleton.class.getName());
@@ -3224,12 +3226,13 @@ public class JjqProcessor {
             roots.add(DotName.createSimple(family.getClassName()));
         }
 
-        // Hibernate stores these fields as JSON through the jjq FormatMapper;
-        // the runtime reflection fallback needs the field and nested model
-        // metadata in native images, independent of REST replacement mode.
+        // Hibernate stores these fields as JSON/XML through the jjq
+        // FormatMappers; the runtime reflection fallback needs the field and
+        // nested model metadata in native images, independent of REST
+        // replacement mode.
         List<Type> hibernateJsonFields = new ArrayList<>();
         for (AnnotationInstance annotation : index.getAnnotations(JDBC_TYPE_CODE)) {
-            if (isJsonJdbcType(annotation)) {
+            if (isJjqJdbcType(annotation)) {
                 Type type = jdbcTypeTarget(annotation.target());
                 if (type != null) {
                     hibernateJsonFields.add(type);
@@ -3281,13 +3284,14 @@ public class JjqProcessor {
         }
     }
 
-    private static boolean isJsonJdbcType(AnnotationInstance annotation) {
+    private static boolean isJjqJdbcType(AnnotationInstance annotation) {
         AnnotationValue value = annotation.value();
         if (value == null || value.kind() != AnnotationValue.Kind.INTEGER) {
             return false;
         }
         int code = value.asInt();
-        return code == SQL_JSON || code == SQL_JSON_ARRAY;
+        return code == SQL_JSON || code == SQL_JSON_ARRAY
+                || code == SQL_XML || code == SQL_XML_ARRAY;
     }
 
     private static Type jdbcTypeTarget(AnnotationTarget target) {

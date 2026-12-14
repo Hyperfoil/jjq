@@ -8,8 +8,11 @@ import org.hibernate.type.format.FormatMapper;
 
 import io.hyperfoil.tools.jjq.mapper.JqMapper;
 import io.hyperfoil.tools.jjq.value.JqObject;
+import io.hyperfoil.tools.jjq.value.JqArray;
 import io.hyperfoil.tools.jjq.value.JqValue;
+import io.hyperfoil.tools.jjq.value.JqValues;
 import io.hyperfoil.tools.jjq.xml.JqXml;
+import io.quarkus.hibernate.orm.PersistenceUnitExtension;
 import io.quarkus.hibernate.orm.XmlFormat;
 import jakarta.inject.Inject;
 
@@ -21,12 +24,21 @@ import jakarta.inject.Inject;
  *
  * <p>String columns carry raw XML; {@link JqValue} columns use the XML tree
  * projection; typed columns convert through the shared {@link JqMapper}
- * under a single root element named after the Java type.</p>
+ * under a single root element named after the Java type. Collections and
+ * arrays use a repeated {@code <item>} wrapper so empty and single-element
+ * values stay valid XML. XML has no strict {@code @JqMapped}-only scope, so
+ * this mapper deliberately ignores {@code quarkus.jjq.rest-replacement}.</p>
+ *
+ * <p>Caveat: the {@code jjq-xml} projection represents an empty element
+ * ({@code <name></name>}) as JSON {@code null}, not {@code ""}.</p>
  */
 @XmlFormat
+@PersistenceUnitExtension
 public final class JjqXmlFormatMapper implements FormatMapper {
 
     private final JqMapper mapper;
+    /** XML has no array container: a single child binds as a one-element list. */
+    private final JqMapper xmlMapper;
 
     /**
      * Creates the XML format mapper backed by the application's shared mapper.
@@ -36,6 +48,8 @@ public final class JjqXmlFormatMapper implements FormatMapper {
     @Inject
     public JjqXmlFormatMapper(JqMapper mapper) {
         this.mapper = mapper;
+        this.xmlMapper = mapper != null
+                ? mapper.toBuilder().acceptSingleValueAsArray(true).build() : null;
     }
 
     @Override
@@ -58,12 +72,20 @@ public final class JjqXmlFormatMapper implements FormatMapper {
                     "JjqXmlFormatMapper cannot bind XML to " + target.getName()
                             + ": parsed " + tree.getClass().getSimpleName());
         }
-        if (mapper == null) {
+        if (xmlMapper == null) {
             throw new org.hibernate.HibernateException(
                     "JjqXmlFormatMapper cannot bind typed XML without a JqMapper");
         }
         Type type = javaType.getJavaType();
-        return (T) mapper.fromJqValue(unwrapRoot(tree), type);
+        JqValue payload = unwrapRoot(tree);
+        boolean collection = isCollectionLike(javaType);
+        if (collection) {
+            payload = unwrapItemContainer(payload);
+            if (payload instanceof io.hyperfoil.tools.jjq.value.JqNull) {
+                payload = JqValues.parse("[]");
+            }
+        }
+        return (T) xmlMapper.fromJqValue(payload, type);
     }
 
     @Override
@@ -83,8 +105,15 @@ public final class JjqXmlFormatMapper implements FormatMapper {
                     "JjqXmlFormatMapper cannot write typed XML without a JqMapper");
         }
         JqValue tree = mapper.toJqValue(value);
+        String rootName = rootName(javaType);
+        if (tree instanceof JqArray) {
+            // XML requires a single root; wrap elements as repeated <item>
+            // children so collections/arrays and empty lists stay valid.
+            JqValue items = JqObject.builder(1).putUnchecked("item", tree).build();
+            tree = items;
+        }
         JqObject root = JqObject.builder(1)
-                .putUnchecked(rootName(javaType), tree)
+                .putUnchecked(rootName, tree)
                 .build();
         return JqXml.toXml(root);
     }
@@ -95,6 +124,20 @@ public final class JjqXmlFormatMapper implements FormatMapper {
             return object.valueAt(0);
         }
         return tree;
+    }
+
+    /** Top-level collections are emitted under a repeated &lt;item&gt; wrapper. */
+    private static JqValue unwrapItemContainer(JqValue tree) {
+        if (tree instanceof JqObject object && object.size() == 1
+                && "item".equals(object.keyAt(0))) {
+            return object.valueAt(0);
+        }
+        return tree;
+    }
+
+    private static boolean isCollectionLike(JavaType<?> javaType) {
+        Class<?> type = javaType != null ? javaType.getJavaTypeClass() : null;
+        return type != null && (type.isArray() || java.util.Collection.class.isAssignableFrom(type));
     }
 
     private static String rootName(JavaType<?> javaType) {

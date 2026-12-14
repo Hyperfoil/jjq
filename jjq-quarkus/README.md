@@ -275,7 +275,11 @@ as REST; strict `@JqMapped`-only behavior remains the default for direct
 
 When `jjq-xml` is an application dependency, the extension also registers
 the `@XmlFormat` `JjqXmlFormatMapper`, supporting raw XML `String`/`JqValue`
-columns and typed records through the XML tree projection.
+columns and typed records through the XML tree projection. XML has no strict
+`@JqMapped`-only scope, so this mapper always binds typed values regardless
+of `quarkus.jjq.rest-replacement`; collections/arrays use a repeated
+`<item>` wrapper. The XML projection represents empty elements as JSON
+`null`, not `""`.
 
 Hibernate 7/8's Oracle OSON streaming hooks (`readFromSource`/
 `writeToTarget`) are Jackson parser/generator-specific; jjq deliberately

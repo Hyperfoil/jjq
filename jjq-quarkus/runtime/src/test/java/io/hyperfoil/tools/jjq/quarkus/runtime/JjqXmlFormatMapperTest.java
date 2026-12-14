@@ -13,6 +13,9 @@ class JjqXmlFormatMapperTest {
     record Person(String name, int age) {
     }
 
+    record Team(java.util.List<String> members) {
+    }
+
     private final JjqXmlFormatMapper xml =
             new JjqXmlFormatMapper(JqMapper.create());
 
@@ -34,6 +37,34 @@ class JjqXmlFormatMapperTest {
     }
 
     @Test
+    void singleElementCollectionFieldRoundTrips() throws Exception {
+        var teamType = new SimpleJavaType<>(Team.class);
+        Team team = new Team(java.util.List.of("Alice"));
+        String document = xml.toString(team, teamType, null);
+        assertEquals(team, xml.fromString(document, teamType, null));
+    }
+
+    @Test
+    void topLevelCollectionAndEmptyCollectionRoundTrip() throws Exception {
+        var listType = new SimpleJavaType<>((Class) java.util.List.class,
+                listType());
+        java.util.List<String> list = java.util.List.of("a", "b");
+        String document = xml.toString(list, listType, null);
+        assertEquals(list, xml.fromString(document, listType, null));
+
+        java.util.List<String> empty = java.util.List.of();
+        String emptyDocument = xml.toString(empty, listType, null);
+        assertEquals(empty, xml.fromString(emptyDocument, listType, null));
+    }
+
+    private static java.lang.reflect.Type listType() throws Exception {
+        return new Object() {
+            @SuppressWarnings("unused")
+            java.util.List<String> values;
+        }.getClass().getDeclaredField("values").getGenericType();
+    }
+
+    @Test
     void nullStaysNull() {
         assertEquals(null, xml.fromString(null, new SimpleJavaType<>(Person.class), null));
         assertEquals(null, xml.toString(null, new SimpleJavaType<>(Person.class), null));
@@ -43,8 +74,15 @@ class JjqXmlFormatMapperTest {
             implements org.hibernate.type.descriptor.java.JavaType<T> {
         private final Class<T> clazz;
 
+        private final java.lang.reflect.Type genericType;
+
         SimpleJavaType(Class<T> clazz) {
+            this(clazz, clazz);
+        }
+
+        SimpleJavaType(Class<T> clazz, java.lang.reflect.Type genericType) {
             this.clazz = clazz;
+            this.genericType = genericType;
         }
 
         @Override
@@ -54,7 +92,7 @@ class JjqXmlFormatMapperTest {
 
         @Override
         public java.lang.reflect.Type getJavaType() {
-            return clazz;
+            return genericType;
         }
 
         @Override

@@ -146,6 +146,13 @@ public class JqValueFormatMapper implements FormatMapper {
             return json.toJsonString();
         }
         if (mapper != null && restReplacement) {
+            // Keep the #273 zero-tree char path for container columns;
+            // scalar/POJO values still use the document serializer.
+            if (value instanceof java.util.Collection<?>
+                    || value instanceof java.util.Map<?, ?>
+                    || value instanceof Object[]) {
+                return serializeMapped(value);
+            }
             return mapper.toJson(value);
         }
         if (mapper != null) {

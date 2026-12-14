@@ -8,6 +8,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
 
 import io.hyperfoil.tools.jjq.quarkus.runtime.JjqXmlFormatMapper;
+import io.quarkus.hibernate.orm.PersistenceUnitExtension;
 import io.quarkus.hibernate.orm.XmlFormat;
 import io.quarkus.test.QuarkusExtensionTest;
 import jakarta.inject.Inject;
@@ -21,6 +22,7 @@ class JjqXmlFormatMapperRegistrationTest {
 
     @Inject
     @XmlFormat
+    @PersistenceUnitExtension
     FormatMapper xmlMapper;
 
     @Test
