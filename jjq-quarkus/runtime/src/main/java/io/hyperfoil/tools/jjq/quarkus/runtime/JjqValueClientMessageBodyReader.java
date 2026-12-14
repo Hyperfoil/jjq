@@ -5,37 +5,42 @@ import io.hyperfoil.tools.jjq.jakarta.JqMappedMessageBodyReader;
 import io.hyperfoil.tools.jjq.mapper.JqMapper;
 import io.hyperfoil.tools.jjq.value.JqValue;
 import io.hyperfoil.tools.jjq.value.JqValues;
+import jakarta.enterprise.inject.Instance;
 import jakarta.inject.Inject;
-import jakarta.inject.Singleton;
 import jakarta.ws.rs.Consumes;
 import jakarta.ws.rs.ProcessingException;
 import jakarta.ws.rs.WebApplicationException;
 import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.MultivaluedMap;
-import jakarta.ws.rs.ext.MessageBodyReader;
+import org.jboss.resteasy.reactive.client.impl.RestClientRequestContext;
+import org.jboss.resteasy.reactive.client.spi.ClientMessageBodyReader;
 
 import java.io.IOException;
 import java.io.InputStream;
 import java.lang.annotation.Annotation;
 import java.lang.reflect.Type;
+import java.util.List;
 
 /**
- * Quarkus REST Client {@link MessageBodyReader} for raw {@link JqValue}
- * response bodies (issue #266).
+ * Quarkus REST Client {@link ClientMessageBodyReader} for raw {@link JqValue}
+ * response bodies (issue #266). Registered as an explicit client bean; the
+ * class is not a CDI auto-bean so server-only applications never load the
+ * client SPI.
  */
-@Singleton
 @Consumes({MediaType.APPLICATION_JSON, "text/json",
         "application/x-ndjson", "application/stream+json"})
-public class JjqValueClientMessageBodyReader implements MessageBodyReader<JqValue> {
+public class JjqValueClientMessageBodyReader implements ClientMessageBodyReader<JqValue> {
 
     private final JqMapper mapper;
+    private final JjqClientMappers clientMappers;
+    private final JjqCustomization customizations;
 
     /**
      * Creates a standalone reader with the default strict parse options
      * (unit tests).
      */
     public JjqValueClientMessageBodyReader() {
-        this.mapper = null;
+        this(null, List.of(), List.of());
     }
 
     /**
@@ -46,8 +51,22 @@ public class JjqValueClientMessageBodyReader implements MessageBodyReader<JqValu
      * @param mapper the CDI-managed {@link JqMapper}
      */
     @Inject
+    public JjqValueClientMessageBodyReader(JqMapper mapper,
+            Instance<JjqClientMapperRegistry> clientMappers,
+            Instance<JjqCustomizationRegistry> customizations) {
+        this(mapper, JjqRegistries.list(clientMappers), JjqRegistries.list(customizations));
+    }
+
     public JjqValueClientMessageBodyReader(JqMapper mapper) {
+        this(mapper, List.of(), List.of());
+    }
+
+    JjqValueClientMessageBodyReader(JqMapper mapper,
+            Iterable<JjqClientMapperRegistry> clientMappers,
+            Iterable<JjqCustomizationRegistry> customizations) {
         this.mapper = mapper;
+        this.clientMappers = new JjqClientMappers(mapper, clientMappers);
+        this.customizations = new JjqCustomization(customizations);
     }
 
     @Override
@@ -61,9 +80,24 @@ public class JjqValueClientMessageBodyReader implements MessageBodyReader<JqValu
             Annotation[] annotations, MediaType mediaType,
             MultivaluedMap<String, String> httpHeaders, InputStream entityStream)
             throws IOException, WebApplicationException {
+        return readFrom(type, genericType, annotations, mediaType, httpHeaders,
+                entityStream, null);
+    }
+
+    @Override
+    public JqValue readFrom(Class<JqValue> type, Type genericType,
+            Annotation[] annotations, MediaType mediaType,
+            MultivaluedMap<String, String> httpHeaders, InputStream entityStream,
+            RestClientRequestContext context)
+            throws IOException, WebApplicationException {
         byte[] bytes = JqMappedMessageBodyReader.readAllBytes(entityStream);
         if (bytes.length == 0) {
             return null;
+        }
+        JqMapper effective = clientMappers.resolve(context, JqValue.class, mediaType);
+        if (!customizations.isEmpty()) {
+            effective = customizations.deserialize(effective, JqValue.class,
+                    context != null ? context.getInvokedMethod() : null);
         }
         try {
             java.nio.charset.Charset charset = CharsetSupport.charset(mediaType);
@@ -74,8 +108,8 @@ public class JjqValueClientMessageBodyReader implements MessageBodyReader<JqValu
             throw new ProcessingException("Invalid JSON response body", e);
         }
         try {
-            return mapper != null
-                    ? JqValues.parseStrict(bytes, mapper.strictParseOptions())
+            return effective != null
+                    ? JqValues.parseStrict(bytes, effective.strictParseOptions())
                     : JqValues.parseStrict(bytes);
         } catch (IllegalArgumentException e) {
             throw new ProcessingException("Invalid JSON response body", e);

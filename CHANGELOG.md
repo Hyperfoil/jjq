@@ -44,7 +44,9 @@
   using the JAX-RS `SecurityContext`, with `@EnableSecureSerialization` /
   `@DisableSecureSerialization` method and class overrides; generated
   `@JqMapped` mappings emit role guards while unguarded types keep their
-  direct-to-bytes path.
+  direct-to-bytes path. Raw `JqValue` server/client providers also consult
+  the endpoint's `ContextResolver<JqMapper>` and custom annotations for
+  pretty-printing and strict parse options.
 - `jjq-quarkus`: mapper customization and configuration parity (issue #295).
   Applications can now customize the CDI mapper with `JqMapperCustomizer`
   beans (priority-ordered, run once before `build()`), or replace it

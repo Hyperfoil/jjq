@@ -1,18 +1,22 @@
 package io.hyperfoil.tools.jjq.quarkus.runtime;
 
 import io.hyperfoil.tools.jjq.jakarta.CharsetSupport;
+import io.hyperfoil.tools.jjq.jakarta.MapperResolver;
 import io.hyperfoil.tools.jjq.jakarta.MediaTypeSupport;
 import io.hyperfoil.tools.jjq.mapper.JqMapper;
 import io.hyperfoil.tools.jjq.value.BytOutput;
 import io.hyperfoil.tools.jjq.value.JqValue;
 import io.hyperfoil.tools.jjq.value.JqValues;
 import io.hyperfoil.tools.jjq.value.PrettyPrintOptions;
+import jakarta.enterprise.inject.Instance;
 import jakarta.inject.Inject;
 import jakarta.inject.Singleton;
 import jakarta.ws.rs.Produces;
 import jakarta.ws.rs.WebApplicationException;
 import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.MultivaluedMap;
+import org.jboss.resteasy.reactive.server.core.CurrentRequestManager;
+import org.jboss.resteasy.reactive.server.core.ResteasyReactiveRequestContext;
 import org.jboss.resteasy.reactive.server.spi.ResteasyReactiveResourceInfo;
 import org.jboss.resteasy.reactive.server.spi.ServerMessageBodyWriter;
 import org.jboss.resteasy.reactive.server.spi.ServerRequestContext;
@@ -35,12 +39,13 @@ import java.lang.reflect.Type;
 public class JjqValueServerMessageBodyWriter implements ServerMessageBodyWriter<JqValue> {
 
     private final JqMapper mapper;
+    private final JjqServerCustomization customizations;
 
     /**
      * Creates a standalone writer with compact output (unit tests).
      */
     public JjqValueServerMessageBodyWriter() {
-        this.mapper = null;
+        this(null, java.util.List.of());
     }
 
     /**
@@ -51,8 +56,19 @@ public class JjqValueServerMessageBodyWriter implements ServerMessageBodyWriter<
      * @param mapper the CDI-managed {@link JqMapper}
      */
     @Inject
+    public JjqValueServerMessageBodyWriter(JqMapper mapper,
+            Instance<JjqCustomizationRegistry> customizations) {
+        this(mapper, JjqRegistries.list(customizations));
+    }
+
     public JjqValueServerMessageBodyWriter(JqMapper mapper) {
+        this(mapper, java.util.List.of());
+    }
+
+    JjqValueServerMessageBodyWriter(JqMapper mapper,
+            Iterable<JjqCustomizationRegistry> customizations) {
         this.mapper = mapper;
+        this.customizations = new JjqServerCustomization(customizations);
     }
 
     @Override
@@ -81,17 +97,25 @@ public class JjqValueServerMessageBodyWriter implements ServerMessageBodyWriter<
         BytOutput out = JqValues.acquireByteBufferFor(value.estimatedSizeInBytes());
         try {
             MediaType responseMediaType = context.getResponseMediaType();
+            JqMapper effective = MapperResolver.resolve(
+                    context instanceof ResteasyReactiveRequestContext request
+                            ? request.getProviders() : null,
+                    mapper, JqValue.class, responseMediaType);
+            if (!customizations.isEmpty()) {
+                effective = customizations.serialize(effective, JqValue.class,
+                        context.getResteasyReactiveResourceInfo());
+            }
             java.nio.charset.Charset charset = CharsetSupport.charset(responseMediaType);
             if (MediaTypeSupport.isLineDelimited(responseMediaType)) {
                 String json = JqValues.serialize(value);
                 if (CharsetSupport.isUtf8(charset)) out.writeUTF8(json);
                 else out.writeBytes(json.getBytes(charset));
             } else if (!CharsetSupport.isUtf8(charset)) {
-                String json = mapper != null && mapper.isPrettyPrint()
+                String json = effective != null && effective.isPrettyPrint()
                         ? JqValues.toPrettyJsonString(value, PrettyPrintOptions.JACKSON)
                         : JqValues.serialize(value);
                 out.writeBytes(json.getBytes(charset));
-            } else if (mapper != null && mapper.isPrettyPrint()) {
+            } else if (effective != null && effective.isPrettyPrint()) {
                 out.writeUTF8(JqValues.toPrettyJsonString(value, PrettyPrintOptions.JACKSON));
             } else {
                 value.appendToBytes(out);
@@ -111,12 +135,20 @@ public class JjqValueServerMessageBodyWriter implements ServerMessageBodyWriter<
         if (value == null) {
             return;
         }
+        ResteasyReactiveRequestContext request = CurrentRequestManager.get();
+        JqMapper effective = MapperResolver.resolve(
+                request != null ? request.getProviders() : null,
+                mapper, JqValue.class, mediaType);
+        if (!customizations.isEmpty()) {
+            effective = customizations.serialize(effective, JqValue.class,
+                    request != null ? request.getResteasyReactiveResourceInfo() : null);
+        }
         java.nio.charset.Charset charset = CharsetSupport.charset(mediaType);
         if (MediaTypeSupport.isLineDelimited(mediaType)) {
             CharsetSupport.write(entityStream, JqValues.serialize(value), charset);
             return;
         }
-        if (mapper != null && mapper.isPrettyPrint()) {
+        if (effective != null && effective.isPrettyPrint()) {
             CharsetSupport.write(entityStream,
                     JqValues.toPrettyJsonString(value, PrettyPrintOptions.JACKSON), charset);
             return;

@@ -182,6 +182,9 @@ reflection or reflective-registration metadata. A REST client listener records
 the concrete client interface, so a client that shares a base interface with
 another client does not inherit that client's mapper.
 
+Raw `JqValue` endpoints honor the same `ContextResolver<JqMapper>` and custom
+annotations for their `pretty-print` and strict `parseOptions` settings.
+
 ### Role-guarded properties
 
 `@SecureField(rolesAllowed = ...)` hides a record component, field, or getter

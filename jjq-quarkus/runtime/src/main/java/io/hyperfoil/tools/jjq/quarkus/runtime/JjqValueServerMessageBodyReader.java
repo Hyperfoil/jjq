@@ -3,15 +3,19 @@ package io.hyperfoil.tools.jjq.quarkus.runtime;
 import io.hyperfoil.tools.jjq.jakarta.CharsetSupport;
 import io.hyperfoil.tools.jjq.jakarta.JqBadRequestException;
 import io.hyperfoil.tools.jjq.jakarta.JqMappedMessageBodyReader;
+import io.hyperfoil.tools.jjq.jakarta.MapperResolver;
 import io.hyperfoil.tools.jjq.mapper.JqMapper;
 import io.hyperfoil.tools.jjq.value.JqValue;
 import io.hyperfoil.tools.jjq.value.JqValues;
+import jakarta.enterprise.inject.Instance;
 import jakarta.inject.Inject;
 import jakarta.inject.Singleton;
 import jakarta.ws.rs.Consumes;
 import jakarta.ws.rs.WebApplicationException;
 import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.MultivaluedMap;
+import org.jboss.resteasy.reactive.server.core.CurrentRequestManager;
+import org.jboss.resteasy.reactive.server.core.ResteasyReactiveRequestContext;
 import org.jboss.resteasy.reactive.server.spi.ResteasyReactiveResourceInfo;
 import org.jboss.resteasy.reactive.server.spi.ServerMessageBodyReader;
 import org.jboss.resteasy.reactive.server.spi.ServerRequestContext;
@@ -34,13 +38,14 @@ import java.lang.reflect.Type;
 public class JjqValueServerMessageBodyReader implements ServerMessageBodyReader<JqValue> {
 
     private final JqMapper mapper;
+    private final JjqServerCustomization customizations;
 
     /**
      * Creates a standalone reader with the default strict parse options
      * (unit tests).
      */
     public JjqValueServerMessageBodyReader() {
-        this.mapper = null;
+        this(null, java.util.List.of());
     }
 
     /**
@@ -51,8 +56,19 @@ public class JjqValueServerMessageBodyReader implements ServerMessageBodyReader<
      * @param mapper the CDI-managed {@link JqMapper}
      */
     @Inject
+    public JjqValueServerMessageBodyReader(JqMapper mapper,
+            Instance<JjqCustomizationRegistry> customizations) {
+        this(mapper, JjqRegistries.list(customizations));
+    }
+
     public JjqValueServerMessageBodyReader(JqMapper mapper) {
+        this(mapper, java.util.List.of());
+    }
+
+    JjqValueServerMessageBodyReader(JqMapper mapper,
+            Iterable<JjqCustomizationRegistry> customizations) {
         this.mapper = mapper;
+        this.customizations = new JjqServerCustomization(customizations);
     }
 
     @Override
@@ -71,8 +87,15 @@ public class JjqValueServerMessageBodyReader implements ServerMessageBodyReader<
     public JqValue readFrom(Class<JqValue> type, Type genericType,
             MediaType mediaType, ServerRequestContext context)
             throws WebApplicationException, IOException {
-        return parseStrict(JjqVertxBuffers.readBodyBytes(context),
-                context.getRequestHeaders().getMediaType());
+        JqMapper effective = MapperResolver.resolve(
+                context instanceof ResteasyReactiveRequestContext request
+                        ? request.getProviders() : null,
+                mapper, JqValue.class, mediaType);
+        if (!customizations.isEmpty()) {
+            effective = customizations.deserialize(effective, JqValue.class,
+                    context.getResteasyReactiveResourceInfo());
+        }
+        return parseStrict(JjqVertxBuffers.readBodyBytes(context), mediaType, effective);
     }
 
     @Override
@@ -80,10 +103,19 @@ public class JjqValueServerMessageBodyReader implements ServerMessageBodyReader<
             Annotation[] annotations, MediaType mediaType,
             MultivaluedMap<String, String> httpHeaders, InputStream entityStream)
             throws IOException, WebApplicationException {
-        return parseStrict(JqMappedMessageBodyReader.readAllBytes(entityStream), mediaType);
+        ResteasyReactiveRequestContext request = CurrentRequestManager.get();
+        JqMapper effective = MapperResolver.resolve(
+                request != null ? request.getProviders() : null,
+                mapper, JqValue.class, mediaType);
+        if (!customizations.isEmpty()) {
+            effective = customizations.deserialize(effective, JqValue.class,
+                    request != null ? request.getResteasyReactiveResourceInfo() : null);
+        }
+        return parseStrict(JqMappedMessageBodyReader.readAllBytes(entityStream), mediaType,
+                effective);
     }
 
-    private JqValue parseStrict(byte[] bytes, MediaType mediaType) {
+    private JqValue parseStrict(byte[] bytes, MediaType mediaType, JqMapper effective) {
         if (bytes.length == 0) {
             return null;
         }
@@ -96,8 +128,8 @@ public class JjqValueServerMessageBodyReader implements ServerMessageBodyReader<
             throw JqBadRequestException.of("Invalid JSON request body", e);
         }
         try {
-            return mapper != null
-                    ? JqValues.parseStrict(bytes, mapper.strictParseOptions())
+            return effective != null
+                    ? JqValues.parseStrict(bytes, effective.strictParseOptions())
                     : JqValues.parseStrict(bytes);
         } catch (IllegalArgumentException e) {
             throw JqBadRequestException.of("Invalid JSON request body", e);

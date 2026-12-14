@@ -26,6 +26,10 @@ final class JjqServerCustomization {
         this.support = new JjqCustomizationSupport(registries);
     }
 
+    boolean isEmpty() {
+        return support.isEmpty();
+    }
+
     JqMapper serialize(JqMapper base, Type type, ResteasyReactiveResourceInfo info) {
         if (info == null || support.isEmpty()) return base;
         return support.derive(serializers.computeIfAbsent(info,

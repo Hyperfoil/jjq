@@ -25,6 +25,10 @@ final class JjqCustomization {
         this.support = new JjqCustomizationSupport(registries);
     }
 
+    boolean isEmpty() {
+        return support.isEmpty();
+    }
+
     JqMapper serialize(JqMapper base, Type type, Method method) {
         if (method == null || support.isEmpty()) return base;
         return support.derive(serializers.computeIfAbsent(method,
