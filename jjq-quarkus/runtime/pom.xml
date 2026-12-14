@@ -44,6 +44,13 @@
             <artifactId>resteasy-reactive-client</artifactId>
             <scope>provided</scope>
         </dependency>
+        <!-- RestClientListener SPI; provided so server-only apps do not gain
+             the REST client runtime. -->
+        <dependency>
+            <groupId>org.eclipse.microprofile.rest.client</groupId>
+            <artifactId>microprofile-rest-client-api</artifactId>
+            <scope>provided</scope>
+        </dependency>
         <dependency>
             <groupId>io.quarkus.vertx.utils</groupId>
             <artifactId>quarkus-vertx-utils</artifactId>

@@ -34,6 +34,14 @@ final class IdGeneratedWrapper<T> extends GeneratedMapping<T> {
     }
 
     @Override
+    public boolean supportsSecureFields() {
+        // Role filtering is serialization-only and delegates to the generated
+        // mapping, so identity wrappers can stay on the generated path under
+        // a filter (issue #296).
+        return delegate.supportsSecureFields();
+    }
+
+    @Override
     @SuppressWarnings("unchecked")
     public T fromJqValue(JqValue value, JqMapper mapper) {
         Object known = IdBindings.lookupDeser(value, idInfo, type().getSimpleName());

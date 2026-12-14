@@ -11,21 +11,24 @@ import io.hyperfoil.tools.jjq.mapper.JqMapperException;
 
 /**
  * Shared lookup/caching for the build-time customization registry
- * (issue #296): function instances are resolved once per endpoint, and the
- * derived mapper is cached per {@code (endpoint, base mapper, type)} so the
- * documented {@code mapper.toBuilder().build()} pattern runs once, not per
- * request.
+ * (issue #296): each endpoint resolves its function once (including misses),
+ * and the derived mapper is cached per {@code (endpoint, base mapper, type)}
+ * so the documented {@code mapper.toBuilder().build()} pattern runs once,
+ * not per request.
  */
 final class JjqCustomizationSupport {
 
     private static final int MAX_DERIVED = 256;
 
     private final List<JjqCustomizationRegistry> registries;
-    private final ConcurrentHashMap<String, BiFunction<JqMapper, Type, JqMapper>> functions =
-            new ConcurrentHashMap<>();
     private final ConcurrentHashMap<DerivedKey, JqMapper> derived = new ConcurrentHashMap<>();
 
     private record DerivedKey(String endpoint, JqMapper base, Type type) {
+    }
+
+    /** Resolved function (or a cached miss) for one endpoint annotation. */
+    record Resolved(BiFunction<JqMapper, Type, JqMapper> function, String endpoint) {
+        static final Resolved NONE = new Resolved(null, null);
     }
 
     JjqCustomizationSupport(Iterable<JjqCustomizationRegistry> registries) {
@@ -38,45 +41,42 @@ final class JjqCustomizationSupport {
         this.registries = List.copyOf(list);
     }
 
-    JqMapper apply(boolean serialize, String methodKey, String classKey,
-            JqMapper base, Type type) {
-        if (registries.isEmpty() || methodKey == null) return base;
-        String key = methodKey;
-        BiFunction<JqMapper, Type, JqMapper> function = function(serialize, key);
+    Resolved resolve(boolean serialize, String methodKey, String classKey) {
+        if (registries.isEmpty() || methodKey == null) return Resolved.NONE;
+        BiFunction<JqMapper, Type, JqMapper> function = function(serialize, methodKey);
+        String endpoint = methodKey;
         if (function == null && classKey != null) {
-            key = classKey;
-            function = function(serialize, key);
+            endpoint = classKey;
+            function = function(serialize, endpoint);
         }
-        if (function == null) return base;
+        return function == null ? Resolved.NONE : new Resolved(function, endpoint);
+    }
+
+    JqMapper derive(Resolved resolved, JqMapper base, Type type) {
+        if (resolved.function() == null) return base;
         if (derived.size() >= MAX_DERIVED) {
             // Context resolvers/custom functions may produce new base mappers;
             // keep the cache bounded like Quarkus Jackson's resolver map.
             derived.clear();
         }
-        String endpoint = key;
-        BiFunction<JqMapper, Type, JqMapper> resolved = function;
-        JqMapper cached = derived.get(new DerivedKey(endpoint, base, type));
+        DerivedKey key = new DerivedKey(resolved.endpoint(), base, type);
+        JqMapper cached = derived.get(key);
         if (cached != null) return cached;
-        JqMapper result = resolved.apply(base, type);
+        JqMapper result = resolved.function().apply(base, type);
         if (result == null) {
-            throw new JqMapperException("Custom mapper function for " + endpoint
+            throw new JqMapperException("Custom mapper function for " + resolved.endpoint()
                     + " returned null for " + type);
         }
-        derived.put(new DerivedKey(endpoint, base, type), result);
-        return result;
+        JqMapper existing = derived.putIfAbsent(key, result);
+        return existing != null ? existing : result;
     }
 
     private BiFunction<JqMapper, Type, JqMapper> function(boolean serialize, String key) {
-        String cacheKey = (serialize ? "s:" : "d:") + key;
-        BiFunction<JqMapper, Type, JqMapper> function = functions.get(cacheKey);
-        if (function != null) return function;
         for (JjqCustomizationRegistry registry : registries) {
-            function = serialize ? registry.serializer(key) : registry.deserializer(key);
-            if (function != null) break;
+            BiFunction<JqMapper, Type, JqMapper> function =
+                    serialize ? registry.serializer(key) : registry.deserializer(key);
+            if (function != null) return function;
         }
-        if (function != null) {
-            functions.putIfAbsent(cacheKey, function);
-        }
-        return function;
+        return null;
     }
 }

@@ -224,7 +224,7 @@ final class MappingCodeGenerator {
         // - With inclusion filter: when field 1 is unconditional it carries
         //   '{' in KEYF_/KEYFB_; every field after the first unconditional one
         //   carries ',' in KEYC_/KEYCB_ (issue #221).
-        if (!anyInfo.hasGetter() && firstSerComp != null) {
+        if (!hasSecureFields && !anyInfo.hasGetter() && firstSerComp != null) {
             if (!recordHasInclusion) {
                 boolean firstKey = true;
                 for (var comp : components) {
@@ -3141,7 +3141,7 @@ final class MappingCodeGenerator {
         // - With inclusion filter: when field 1 is unconditional it carries
         //   '{' in KEYF_/KEYFB_; every field after the first unconditional one
         //   carries ',' in KEYC_/KEYCB_ (issue #221).
-        if (!anyInfo.hasGetter() && firstSerProp != null) {
+        if (!hasSecureFields && !anyInfo.hasGetter() && firstSerProp != null) {
             if (!pojoHasInclusion) {
                 boolean firstKey = true;
                 for (var prop : properties) {
@@ -3236,7 +3236,8 @@ final class MappingCodeGenerator {
 
         sb.append("    }\n\n");
         if (builder == null || hasSecureFields) {
-            generatePojoToJqValueWithView(sb, classSimpleName, properties, anyInfo, wires);
+            generatePojoToJqValueWithView(sb, classSimpleName, properties, anyInfo, wires,
+                    builder == null);
         }
 
         boolean buffered = false;
@@ -3390,7 +3391,7 @@ final class MappingCodeGenerator {
     /** View-aware POJO serialization fallback (issue #297); generated, no reflection. */
     private static void generatePojoToJqValueWithView(StringBuilder sb, String classSimpleName,
             List<JqMapperProcessor.PropertyInfo> properties,
-            JqMapperProcessor.AnyInfo anyInfo, EnumWires wires) {
+            JqMapperProcessor.AnyInfo anyInfo, EnumWires wires, boolean emitViews) {
         int activeCount = (int) properties.stream().filter(p -> !p.ignored()).count();
         sb.append("    private JqValue toJqValueWithView(").append(classSimpleName)
           .append(" instance, JqMapper mapper) {\n");
@@ -3399,13 +3400,18 @@ final class MappingCodeGenerator {
             if (prop.ignored() || prop.skipSerialize()) continue;
             String readExpr = resolvePojoReadExpr(prop);
             if (readExpr == null) continue;
-            sb.append("        if (GeneratedMapping.viewAllows(mapper, ")
-              .append(viewExpr(prop.name(), prop.views()));
-            if (prop.secureRoles() != null) {
-                sb.append(") && GeneratedMapping.secureAllows(mapper, ")
-                  .append(rolesConst(prop.name())).append(")");
+            if (emitViews) {
+                sb.append("        if (GeneratedMapping.viewAllows(mapper, ")
+                  .append(viewExpr(prop.name(), prop.views()));
+                if (prop.secureRoles() != null) {
+                    sb.append(") && GeneratedMapping.secureAllows(mapper, ")
+                      .append(rolesConst(prop.name())).append(")");
+                }
+                sb.append(prop.secureRoles() != null ? ") {\n" : ")) {\n");
+            } else if (prop.secureRoles() != null) {
+                sb.append("        if (GeneratedMapping.secureAllows(mapper, ")
+                  .append(rolesConst(prop.name())).append(")) {\n");
             }
-            sb.append(prop.secureRoles() != null ? ") {\n" : ")) {\n");
             if ("ALWAYS".equals(prop.inclusion())) {
                 sb.append("            _b.putUnchecked(\"").append(escapeJava(prop.jsonName()))
                   .append("\", ");
@@ -3422,7 +3428,9 @@ final class MappingCodeGenerator {
                 generateSerializationValueForPojo(sb, prop, "_f_" + prop.name(), wires);
                 sb.append(");\n            }\n");
             }
-            sb.append("        }\n");
+            if (emitViews || prop.secureRoles() != null) {
+                sb.append("        }\n");
+            }
         }
         if (anyInfo.hasGetter()) {
             sb.append("        putExtras(_b, ").append(anyGetterReadExpr(anyInfo))

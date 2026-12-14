@@ -10,6 +10,9 @@ import io.hyperfoil.tools.jjq.mapper.JqMapper;
  */
 public interface JjqClientMapperRegistry {
 
+    /** Request property set by the generated per-interface filter. */
+    String CLIENT_CLASS_PROPERTY = "io.hyperfoil.tools.jjq.quarkus.clientClass";
+
     /**
      * Resolve the client-specific mapper.
      *

@@ -20,6 +20,7 @@ import java.util.Set;
 import org.jboss.jandex.AnnotationInstance;
 import org.jboss.jandex.AnnotationTarget;
 import org.jboss.jandex.AnnotationValue;
+import org.jboss.jandex.ClassInfo;
 import org.jboss.jandex.DotName;
 import org.jboss.jandex.IndexView;
 import org.jboss.jandex.MethodInfo;
@@ -78,6 +79,7 @@ import io.quarkus.deployment.annotations.Record;
 import io.quarkus.deployment.builditem.CombinedIndexBuildItem;
 import io.quarkus.deployment.builditem.FeatureBuildItem;
 import io.quarkus.deployment.builditem.nativeimage.ReflectiveClassBuildItem;
+import io.quarkus.deployment.builditem.nativeimage.ServiceProviderBuildItem;
 import io.quarkus.deployment.pkg.builditem.CurateOutcomeBuildItem;
 import io.quarkus.maven.dependency.ResolvedDependency;
 import io.quarkus.gizmo2.ClassOutput;
@@ -742,57 +744,69 @@ public class JjqProcessor {
     }
 
     /**
-     * Generate the {@code @ClientObjectMapper} registry: each annotated
-     * static method becomes a direct {@code invokestatic} in a CDI bean, so
-     * runtime lookup is reflection-free and misses are O(1) (issue #296).
+     * Generate the {@code @ClientObjectMapper} registry (issue #296). The
+     * REST client listener stamps the actual client interface on the client
+     * configuration, so a client mapper never leaks into a sibling that
+     * shares a base interface. Each annotated method is invoked with direct
+     * bytecode; misses are O(1).
      */
     @BuildStep
     void generateClientMapperRegistry(CombinedIndexBuildItem combinedIndex,
             BuildProducer<GeneratedBeanBuildItem> generatedBeans) {
         ClassLoader loader = Thread.currentThread().getContextClassLoader();
-        Map<String, MethodInfo> byClient = new LinkedHashMap<>();
-        for (AnnotationInstance instance : combinedIndex.getIndex().getAnnotations(CLIENT_OBJECT_MAPPER)) {
+        IndexView index = combinedIndex.getIndex();
+        Map<String, MethodInfo> mapperMethods = new LinkedHashMap<>();
+        for (AnnotationInstance instance : index.getAnnotations(CLIENT_OBJECT_MAPPER)) {
             if (instance.target().kind() != AnnotationTarget.Kind.METHOD) continue;
             MethodInfo method = instance.target().asMethod();
             String owner = method.declaringClass().name().toString();
             if (owner.contains("$Companion")) continue;
-            if (!Modifier.isStatic(method.flags()) || !Modifier.isPublic(method.flags())) {
-                throw new IllegalStateException("@ClientObjectMapper method " + method
-                        + " must be public static");
-            }
-            if (!method.returnType().name().toString().equals(JqMapper.class.getName())) {
-                throw new IllegalStateException("@ClientObjectMapper method " + method
-                        + " must return JqMapper");
-            }
-            if (method.parametersCount() > 1
-                    || (method.parametersCount() == 1 && !method.parameterType(0).name()
-                            .toString().equals(JqMapper.class.getName()))) {
-                throw new IllegalStateException("@ClientObjectMapper method " + method
-                        + " must take no arguments or one JqMapper");
-            }
-            if (byClient.putIfAbsent(owner, method) != null) {
+            validateClientMapperMethod(method);
+            if (mapperMethods.putIfAbsent(owner, method) != null) {
                 throw new IllegalStateException("Only one @ClientObjectMapper method is allowed on "
                         + owner);
             }
         }
+
+        // Propagate the effective mapper to every concrete client interface,
+        // including sub-interfaces whose HTTP methods are inherited.
+        Map<String, MethodInfo> effective = new LinkedHashMap<>();
+        for (ClassInfo clazz : index.getKnownClasses()) {
+            if (!clazz.isInterface()) continue;
+            if (clazz.declaredAnnotation(REGISTER_REST_CLIENT) == null
+                    && !RestModelDiscovery.isRestClient(index, clazz)) {
+                continue;
+            }
+            MethodInfo mapper = inheritedClientMapper(clazz, mapperMethods, index);
+            if (mapper != null) effective.put(clazz.name().toString(), mapper);
+        }
+
+        ClassOutput output = new GeneratedBeanGizmo2Adaptor(generatedBeans);
         Map<String, List<ClientMapperEntry>> byPackage = new LinkedHashMap<>();
-        for (MethodInfo method : byClient.values()) {
-            String owner = method.declaringClass().name().toString();
+        for (var entry : effective.entrySet()) {
             Class<?> clientClass;
             try {
-                clientClass = Class.forName(owner, false, loader);
+                clientClass = Class.forName(entry.getKey(), false, loader);
             } catch (ClassNotFoundException e) {
-                throw new IllegalStateException("Cannot load REST client interface " + owner, e);
+                throw new IllegalStateException("Cannot load REST client interface " + entry.getKey(), e);
             }
             requireAccessible(clientClass, clientClass.getPackageName(), "REST client interface");
-            List<Class<?>> params = method.parametersCount() == 0
+            MethodInfo mapper = entry.getValue();
+            Class<?> owner;
+            try {
+                owner = Class.forName(mapper.declaringClass().name().toString(), false, loader);
+            } catch (ClassNotFoundException e) {
+                throw new IllegalStateException("Cannot load client mapper owner "
+                        + mapper.declaringClass().name(), e);
+            }
+            requireAccessible(owner, clientClass.getPackageName(), "client mapper method owner");
+            List<Class<?>> params = mapper.parametersCount() == 0
                     ? List.of() : List.of(JqMapper.class);
-            MethodDesc desc = MethodDesc.of(clientClass, method.name(), JqMapper.class, params);
+            MethodDesc desc = MethodDesc.of(owner, mapper.name(), JqMapper.class, params);
             byPackage.computeIfAbsent(clientClass.getPackageName(), key -> new ArrayList<>())
                     .add(new ClientMapperEntry(clientClass, desc, !params.isEmpty()));
         }
 
-        ClassOutput output = new GeneratedBeanGizmo2Adaptor(generatedBeans);
         for (var group : byPackage.entrySet()) {
             List<ClientMapperEntry> entries = group.getValue();
             Gizmo.create(output).withDebugInfo(false).withParameters(false)
@@ -806,9 +820,7 @@ public class JjqProcessor {
                             var defaultMapper = mc.parameter("defaultMapper", JqMapper.class);
                             mc.body(bc -> {
                                 for (ClientMapperEntry entry : entries) {
-                                    bc.if_(bc.invokeVirtual(MethodDesc.of(Object.class, "equals",
-                                                    boolean.class, Object.class),
-                                            clientClass, Const.of(entry.clientClass())),
+                                    bc.if_(bc.eq(clientClass, Const.of(entry.clientClass())),
                                             then -> {
                                                 LocalVar result = then.localVar("mapper",
                                                         then.invokeStatic(entry.method(),
@@ -832,6 +844,56 @@ public class JjqProcessor {
                         });
                     });
         }
+
+    }
+
+    @BuildStep
+    ServiceProviderBuildItem registerClientListener(Capabilities capabilities) {
+        if (capabilities.isMissing(Capability.REST_CLIENT)) {
+            // Server-only native builds must not register a service whose
+            // interface is absent from the runtime image.
+            return null;
+        }
+        return new ServiceProviderBuildItem(
+                "org.eclipse.microprofile.rest.client.spi.RestClientListener",
+                "io.hyperfoil.tools.jjq.quarkus.runtime.JjqClientListener");
+    }
+
+    private static void validateClientMapperMethod(MethodInfo method) {
+        if (!Modifier.isStatic(method.flags()) || !Modifier.isPublic(method.flags())) {
+            throw new IllegalStateException("@ClientObjectMapper method " + method
+                    + " must be public static");
+        }
+        if (!method.returnType().name().toString().equals(JqMapper.class.getName())) {
+            throw new IllegalStateException("@ClientObjectMapper method " + method
+                    + " must return JqMapper");
+        }
+        if (method.parametersCount() > 1
+                || (method.parametersCount() == 1 && !method.parameterType(0).name()
+                        .toString().equals(JqMapper.class.getName()))) {
+            throw new IllegalStateException("@ClientObjectMapper method " + method
+                    + " must take no arguments or one JqMapper");
+        }
+    }
+
+    private static MethodInfo inheritedClientMapper(ClassInfo client,
+            Map<String, MethodInfo> mapperMethods, IndexView index) {
+        Set<DotName> seen = new LinkedHashSet<>();
+        ArrayDeque<DotName> queue = new ArrayDeque<>();
+        queue.add(client.name());
+        while (!queue.isEmpty()) {
+            DotName name = queue.poll();
+            if (!seen.add(name)) continue;
+            MethodInfo mapper = mapperMethods.get(name.toString());
+            if (mapper != null) return mapper;
+            ClassInfo info = index.getClassByName(name);
+            if (info != null) {
+                for (DotName parent : info.interfaceNames()) {
+                    queue.add(parent);
+                }
+            }
+        }
+        return null;
     }
 
     /**
@@ -971,19 +1033,19 @@ public class JjqProcessor {
 
     private static String binaryName(Type type) {
         if (type.kind() == Type.Kind.ARRAY) {
-            return arrayDescriptor(type.asArrayType().component());
+            var array = type.asArrayType();
+            // Jandex's component() is the innermost element; constituent() is
+            // one dimension down. dimensions() carries the full rank.
+            return "[".repeat(array.dimensions()) + elementDescriptor(array.constituent());
         }
         return type.name().toString();
     }
 
-    private static String arrayDescriptor(Type component) {
-        if (component.kind() == Type.Kind.ARRAY) {
-            return "[" + arrayDescriptor(component.asArrayType().component());
-        }
-        return switch (component.kind()) {
-            case PRIMITIVE -> "[" + primitiveDescriptor(
-                    component.asPrimitiveType().primitive());
-            default -> "[L" + component.name() + ";";
+    private static String elementDescriptor(Type element) {
+        return switch (element.kind()) {
+            case PRIMITIVE -> String.valueOf(primitiveDescriptor(
+                    element.asPrimitiveType().primitive()));
+            default -> "L" + element.name() + ";";
         };
     }
 

@@ -178,7 +178,9 @@ wins over the application mapper. Methods and classes may also carry
 Both hooks are resolved through build-time generated direct calls: the
 extension validates the annotated methods/functions and emits a registry bean
 that invokes the static mapper or constructs the function without runtime
-reflection or reflective-registration metadata.
+reflection or reflective-registration metadata. A REST client listener records
+the concrete client interface, so a client that shares a base interface with
+another client does not inherit that client's mapper.
 
 ### Role-guarded properties
 

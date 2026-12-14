@@ -10,6 +10,8 @@ import java.security.Principal;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
 
+import io.hyperfoil.tools.jjq.mapper.JqBuilder;
+import io.hyperfoil.tools.jjq.mapper.JqId;
 import io.hyperfoil.tools.jjq.mapper.JqMapper;
 import io.hyperfoil.tools.jjq.mapper.JqMapped;
 import io.hyperfoil.tools.jjq.mapper.JqView;
@@ -63,6 +65,56 @@ class JjqSecureFieldTest {
     @JqMapped
     public record ResolverBody(@SecureField(rolesAllowed = "admin") String secret,
             String name) {
+    }
+
+    @JqMapped
+    @JqId
+    public record IdSecret(String id,
+            @SecureField(rolesAllowed = "admin") String secret) {
+    }
+
+    @JqMapped
+    @JqBuilder(value = BuiltBody.Builder.class, factory = "builder", prefix = "")
+    public static class BuiltBody {
+        @JqView(PublicView.class)
+        private String name;
+        @JqView(PublicView.class)
+        @SecureField(rolesAllowed = "admin")
+        private String secret;
+
+        public static Builder builder() {
+            return new Builder();
+        }
+
+        public String getName() {
+            return name;
+        }
+
+        public String getSecret() {
+            return secret;
+        }
+
+        public static class Builder {
+            private String name;
+            private String secret;
+
+            public Builder name(String name) {
+                this.name = name;
+                return this;
+            }
+
+            public Builder secret(String secret) {
+                this.secret = secret;
+                return this;
+            }
+
+            public BuiltBody build() {
+                BuiltBody body = new BuiltBody();
+                body.name = name;
+                body.secret = secret;
+                return body;
+            }
+        }
     }
 
     @JqMapped
@@ -139,6 +191,21 @@ class JjqSecureFieldTest {
         public ResolverBody resolver() {
             return new ResolverBody("secret", "public");
         }
+
+        @GET
+        @Path("/built")
+        @Produces(MediaType.APPLICATION_JSON)
+        @JqView(PublicView.class)
+        public BuiltBody built() {
+            return BuiltBody.builder().name("public").secret("secret").build();
+        }
+
+        @GET
+        @Path("/id")
+        @Produces(MediaType.APPLICATION_JSON)
+        public IdSecret id() {
+            return new IdSecret("id-1", "secret");
+        }
     }
 
     @Path("/secure-disabled")
@@ -210,7 +277,8 @@ class JjqSecureFieldTest {
     static final QuarkusExtensionTest UNIT_TEST = new QuarkusExtensionTest()
             .withApplicationRoot(jar -> jar.addClasses(
                     SecretBody.class, Wrapper.class, GetterBody.class, ViewedBody.class,
-                    EmptyRolesBody.class, ResolverBody.class, PublicView.class,
+                    EmptyRolesBody.class, ResolverBody.class, BuiltBody.class, IdSecret.class,
+                    PublicView.class,
                     SecureResource.class, DisabledResource.class, PlainResolver.class,
                     TestRoleFilter.class));
 
@@ -316,6 +384,34 @@ class JjqSecureFieldTest {
         given().accept(MediaType.APPLICATION_JSON)
                 .header("X-Test-Roles", "admin")
                 .when().get("/secure/viewed")
+                .then().statusCode(200)
+                .body("secret", is("secret"));
+    }
+
+    @Test
+    void builderViewAndSecureFieldCompileAndCompose() {
+        given().accept(MediaType.APPLICATION_JSON)
+                .when().get("/secure/built")
+                .then().statusCode(200)
+                .body("name", is("public"))
+                .body("secret", nullValue());
+        given().accept(MediaType.APPLICATION_JSON)
+                .header("X-Test-Roles", "admin")
+                .when().get("/secure/built")
+                .then().statusCode(200)
+                .body("secret", is("secret"));
+    }
+
+    @Test
+    void identityWrappedGeneratedMappingFiltersSecureFields() {
+        given().accept(MediaType.APPLICATION_JSON)
+                .when().get("/secure/id")
+                .then().statusCode(200)
+                .body("id", is("id-1"))
+                .body("secret", nullValue());
+        given().accept(MediaType.APPLICATION_JSON)
+                .header("X-Test-Roles", "admin")
+                .when().get("/secure/id")
                 .then().statusCode(200)
                 .body("secret", is("secret"));
     }

@@ -189,6 +189,27 @@ class JjqCustomizationTest {
     }
 
     @Path("/custom")
+    public interface SharedBaseClient {
+        @GET
+        @Path("/raw-snake")
+        @Produces(MediaType.APPLICATION_JSON)
+        Body snake();
+    }
+
+    @RegisterRestClient
+    public interface SnakeA extends SharedBaseClient {
+        @ClientObjectMapper
+        static JqMapper mapper(JqMapper defaultMapper) {
+            return defaultMapper.toBuilder()
+                    .namingStrategy(JqNaming.Strategy.SNAKE_CASE).build();
+        }
+    }
+
+    @RegisterRestClient
+    public interface PlainB extends SharedBaseClient {
+    }
+
+    @Path("/custom")
     public interface BaseSnakeClient {
         @GET
         @Path("/raw-snake")
@@ -263,7 +284,8 @@ class JjqCustomizationTest {
                     ClassSerializationResource.class, ClassDeserializationResource.class,
                     SnakeClient.class, ContextClient.class, CustomMethodClient.class,
                     NullMapperClient.class, BaseSnakeClient.class, SubSnakeClient.class,
-                    ParentWithMapper.class, ChildClient.class));
+                    ParentWithMapper.class, ChildClient.class, SharedBaseClient.class,
+                    SnakeA.class, PlainB.class));
 
     private static <T> T client(Class<T> type) {
         return QuarkusRestClientBuilder.newBuilder()
@@ -332,6 +354,12 @@ class JjqCustomizationTest {
     void nullClientMapperFailsClearly() {
         assertThrows(io.hyperfoil.tools.jjq.mapper.JqMapperException.class,
                 () -> client(NullMapperClient.class).snake());
+    }
+
+    @Test
+    void clientMappersDoNotLeakAcrossSiblings() {
+        assertEquals(new Body("snake"), client(SnakeA.class).snake());
+        assertEquals(new Body(null), client(PlainB.class).snake());
     }
 
     @Test
