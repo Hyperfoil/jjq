@@ -311,4 +311,130 @@ class JqValueFormatMapperTest {
             java.util.List<String> items;
         }.getClass().getDeclaredField("items").getGenericType();
     }
+
+    record PlainPayload(String name, int value) {}
+
+    enum Key { ALPHA }
+
+    record Page<T>(java.util.List<T> items) {}
+
+    @Test
+    void restReplacementAcceptsPlainPojosAndScalarCollections() throws Exception {
+        var withMapper = new JqValueFormatMapper(
+                io.hyperfoil.tools.jjq.mapper.JqMapper.create(), true);
+        var plainType = new SimpleJavaType<>(PlainPayload.class);
+        PlainPayload plain = new PlainPayload("x", 1);
+        assertEquals("{\"name\":\"x\",\"value\":1}",
+                withMapper.toString(plain, plainType, null));
+        assertEquals(plain, withMapper.fromString(
+                "{\"name\":\"x\",\"value\":1}", plainType, null));
+
+        var stringList = new SimpleJavaType<>((Class) java.util.List.class,
+                stringListType());
+        assertEquals("[\"a\",\"b\"]",
+                withMapper.toString(java.util.List.of("a", "b"), stringList, null));
+        assertEquals(java.util.List.of("a", "b"),
+                withMapper.fromString("[\"a\",\"b\"]", stringList, null));
+
+        var numbers = new SimpleJavaType<>((Class) int[].class);
+        assertEquals("[1,2,3]",
+                withMapper.toString(new int[]{1, 2, 3}, numbers, null));
+        assertArrayEquals(new int[]{1, 2, 3},
+                (int[]) withMapper.fromString("[1,2,3]", numbers, null));
+    }
+
+    @Test
+    void restReplacementAcceptsMapsNestedCollectionsAndGenericWrappers() throws Exception {
+        var mapper = io.hyperfoil.tools.jjq.mapper.JqMapper.create();
+        var withMapper = new JqValueFormatMapper(mapper, true);
+
+        var mapField = new Object() {
+            @SuppressWarnings("unused")
+            java.util.Map<String, Object> values;
+        }.getClass().getDeclaredField("values");
+        var mapType = new SimpleJavaType<java.util.Map<String, Object>>(
+                (Class) java.util.Map.class, mapField.getGenericType());
+        var map = new java.util.LinkedHashMap<String, Object>();
+        map.put("count", 2);
+        map.put("tags", java.util.List.of("a", "b"));
+        @SuppressWarnings("unchecked")
+        String mapJson = withMapper.toString((Object) map,
+                (org.hibernate.type.descriptor.java.JavaType) mapType, null);
+        @SuppressWarnings("unchecked")
+        Object mapBack = withMapper.fromString(mapJson,
+                (org.hibernate.type.descriptor.java.JavaType) mapType, null);
+        // Untyped JSON numbers bind as Long, so compare the canonical JSON
+        // rather than Java map equality.
+        assertEquals(mapJson, withMapper.toString((Object) mapBack,
+                (org.hibernate.type.descriptor.java.JavaType) mapType, null));
+
+        var nestedField = new Object() {
+            @SuppressWarnings("unused")
+            java.util.List<java.util.Map<String, Integer>> values;
+        }.getClass().getDeclaredField("values");
+        var nestedType = new SimpleJavaType<java.util.List<java.util.Map<String, Integer>>>(
+                (Class) java.util.List.class, nestedField.getGenericType());
+        var nested = java.util.List.of(java.util.Map.of("a", 1), java.util.Map.of("b", 2));
+        @SuppressWarnings("unchecked")
+        String nestedJson = withMapper.toString((Object) nested,
+                (org.hibernate.type.descriptor.java.JavaType) nestedType, null);
+        @SuppressWarnings("unchecked")
+        Object nestedBack = withMapper.fromString(nestedJson,
+                (org.hibernate.type.descriptor.java.JavaType) nestedType, null);
+        assertEquals(nested, nestedBack);
+
+        var pageField = new Object() {
+            @SuppressWarnings("unused")
+            Page<PlainPayload> values;
+        }.getClass().getDeclaredField("values");
+        var pageType = new SimpleJavaType<Page<PlainPayload>>(
+                (Class) Page.class, pageField.getGenericType());
+        Page<PlainPayload> page = new Page<>(java.util.List.of(new PlainPayload("p", 3)));
+        @SuppressWarnings("unchecked")
+        String pageJson = withMapper.toString(page,
+                (org.hibernate.type.descriptor.java.JavaType) pageType, null);
+        assertEquals(page, withMapper.fromString(pageJson, pageType, null));
+    }
+
+    @Test
+    void restReplacementAcceptsEnumMapsUuidsAndTemporalValues() throws Exception {
+        var withMapper = new JqValueFormatMapper(
+                io.hyperfoil.tools.jjq.mapper.JqMapper.create(), true);
+
+        var enumMapField = new Object() {
+            @SuppressWarnings("unused")
+            java.util.Map<Key, String> values;
+        }.getClass().getDeclaredField("values");
+        var enumMapType = new SimpleJavaType<java.util.Map<Key, String>>(
+                (Class) java.util.Map.class, enumMapField.getGenericType());
+        var enumMap = java.util.Map.of(Key.ALPHA, "a");
+        @SuppressWarnings("unchecked")
+        String enumJson = withMapper.toString((Object) enumMap,
+                (org.hibernate.type.descriptor.java.JavaType) enumMapType, null);
+        @SuppressWarnings("unchecked")
+        Object enumBack = withMapper.fromString(enumJson,
+                (org.hibernate.type.descriptor.java.JavaType) enumMapType, null);
+        assertEquals(enumMap, enumBack);
+
+        var uuidType = new SimpleJavaType<>(java.util.UUID.class);
+        java.util.UUID uuid = java.util.UUID.randomUUID();
+        String uuidJson = withMapper.toString(uuid, uuidType, null);
+        assertEquals(uuid, withMapper.fromString(uuidJson, uuidType, null));
+
+        var dateType = new SimpleJavaType<>(java.time.LocalDate.class);
+        java.time.LocalDate date = java.time.LocalDate.of(2026, 12, 14);
+        String dateJson = withMapper.toString(date, dateType, null);
+        assertEquals(date, withMapper.fromString(dateJson, dateType, null));
+    }
+
+    @Test
+    void strictModeStillRejectsPlainPojos() {
+        var strict = new JqValueFormatMapper(io.hyperfoil.tools.jjq.mapper.JqMapper.create());
+        var plainType = new SimpleJavaType<>(PlainPayload.class);
+        assertThrows(org.hibernate.HibernateException.class,
+                () -> strict.toString(new PlainPayload("x", 1), plainType, null));
+        assertThrows(org.hibernate.HibernateException.class,
+                () -> strict.fromString("{\"name\":\"x\",\"value\":1}", plainType, null));
+    }
+
 }

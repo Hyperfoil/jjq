@@ -15,7 +15,10 @@ import jakarta.inject.Singleton;
  * <p>Injects the CDI-managed {@link JqMapper} singleton so
  * {@code @JdbcTypeCode(SqlTypes.JSON)} columns bind {@code @JqMapped}
  * records/POJOs (and homogeneous collections/maps/arrays of them) directly
- * alongside {@code JqValue} and {@code String} columns.</p>
+ * alongside {@code JqValue} and {@code String} columns. In REST replacement
+ * mode the mapper's full dispatch also accepts plain records/POJOs, scalar
+ * and nested collections, arbitrary maps, generic wrappers, UUIDs, and
+ * temporal values.</p>
  *
  * <p>{@code @Singleton} (like every jjq provider in this extension) instead
  * of {@code @ApplicationScoped}: a pseudo-scoped bean is injected and looked
@@ -31,9 +34,10 @@ public class JjqFormatMapper extends JqValueFormatMapper {
      * Creates a new JjqFormatMapper backed by the application's shared mapper.
      *
      * @param mapper the CDI-managed {@link JqMapper}
+     * @param mode   the augmentation-resolved REST replacement mode
      */
     @Inject
-    public JjqFormatMapper(JqMapper mapper) {
-        super(mapper);
+    public JjqFormatMapper(JqMapper mapper, JjqRestReplacementMode mode) {
+        super(mapper, mode.enabled());
     }
 }

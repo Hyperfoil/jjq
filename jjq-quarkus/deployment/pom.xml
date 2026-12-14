@@ -113,6 +113,11 @@
             <artifactId>jjq-mapper-jsonb</artifactId>
             <scope>test</scope>
         </dependency>
+        <dependency>
+            <groupId>io.hyperfoil.tools</groupId>
+            <artifactId>jjq-xml</artifactId>
+            <scope>test</scope>
+        </dependency>
     </dependencies>
 
     <build>

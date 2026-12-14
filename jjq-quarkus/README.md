@@ -262,6 +262,26 @@ The default is auto-safe:
   adapters. Set `quarkus.jjq.rest-replacement=true` to opt in anyway.
 - An explicit `true` or `false` always wins.
 
+## Hibernate JSON/XML columns
+
+The extension registers a Hibernate `FormatMapper` for
+`@JdbcTypeCode(SqlTypes.JSON / JSON_ARRAY)` columns. It always supports
+`JqValue` and raw `String` columns. With `quarkus.jjq.rest-replacement=true`
+it also accepts plain or Jackson/JSON-B-annotated records/POJOs, scalar and
+nested collections, arrays, arbitrary maps, generic wrappers, UUIDs,
+temporal values, and polymorphic families through the same mapper dispatch
+as REST; strict `@JqMapped`-only behavior remains the default for direct
+`JqValueFormatMapper` use.
+
+When `jjq-xml` is an application dependency, the extension also registers
+the `@XmlFormat` `JjqXmlFormatMapper`, supporting raw XML `String`/`JqValue`
+columns and typed records through the XML tree projection.
+
+Hibernate 7/8's Oracle OSON streaming hooks (`readFromSource`/
+`writeToTarget`) are Jackson parser/generator-specific; jjq deliberately
+keeps the standard `CharSequence` path, matching Hibernate's JSON-B format
+mapper.
+
 ## Native-image reflection
 
 Quarkus augmentation registers model metadata for native images without

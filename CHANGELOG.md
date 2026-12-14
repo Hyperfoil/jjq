@@ -47,6 +47,18 @@
   direct-to-bytes path. Raw `JqValue` server/client providers also consult
   the endpoint's `ContextResolver<JqMapper>` and custom annotations for
   pretty-printing and strict parse options.
+- `jjq-quarkus` / `jjq-jakarta`: Hibernate JSON/XML `FormatMapper` parity
+  (issue #298). `JjqFormatMapper` now honors
+  `quarkus.jjq.rest-replacement`, so JSON columns accept plain or
+  Jackson/JSON-B-annotated POJOs, scalar/nested collections, arrays,
+  arbitrary maps, generic wrappers, UUIDs, temporal values, and polymorphic
+  families in addition to `JqValue`, raw `String`, and `@JqMapped` types.
+  Direct `JqValueFormatMapper` construction keeps the strict
+  `@JqMapped`-only scope by default. When `jjq-xml` is an application
+  dependency, a `@XmlFormat` mapper backed by `jjq-xml` supports XML
+  columns. Hibernate 7/8's Oracle OSON streaming hooks remain on the
+  standard `CharSequence` path because they require Jackson
+  parser/generator types.
 - `jjq-quarkus`: mapper customization and configuration parity (issue #295).
   Applications can now customize the CDI mapper with `JqMapperCustomizer`
   beans (priority-ordered, run once before `build()`), or replace it

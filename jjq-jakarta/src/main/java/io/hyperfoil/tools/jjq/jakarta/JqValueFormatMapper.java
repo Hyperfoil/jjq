@@ -17,7 +17,10 @@ import org.hibernate.type.format.FormatMapper;
  * path. Uses {@link JqValues#parse(String)} for reading {@link JqValue} columns
  * and {@link JqValue#toJsonString()} for writing them. When constructed with a
  * {@link JqMapper}, also binds {@code @JqMapped} records/POJOs and homogeneous
- * collections, maps, and arrays of {@code @JqMapped} types directly.</p>
+ * collections, maps, and arrays of {@code @JqMapped} types directly. With
+ * {@code restReplacement} enabled, the mapper's full REST dispatch is used
+ * instead, so plain records/POJOs, scalar/nested collections, arbitrary maps,
+ * generic wrappers, UUIDs, and temporal values all bind as JSON.</p>
  *
  * <p>Collection-binding verdicts are cached per {@link JavaType} descriptor
  * (issue #273): Hibernate passes the same descriptor instance on every column
@@ -25,6 +28,14 @@ import org.hibernate.type.format.FormatMapper;
  * {@code ParameterizedType} walk. Collection/map/array columns serialize
  * straight to chars ({@link CharOutput}) — no UTF-8 byte encode plus
  * {@code new String(...)} decode round trip.</p>
+ *
+ * <p>Hibernate 7/8's {@code supportsSourceType}/{@code supportsTargetType}/
+ * {@code readFromSource}/{@code writeToTarget} streaming hooks are only used
+ * by the Oracle OSON JDBC types with Jackson {@code JsonParser}/
+ * {@code JsonGenerator} sources; jjq has no such parser/generator types, so
+ * the defaults (no streaming source/target) are intentional and Hibernate
+ * uses the standard {@link CharSequence} path, exactly like its JSON-B
+ * format mapper.</p>
  *
  * <p>This class has no framework-specific annotations. Register it with your framework:</p>
  * <ul>
@@ -36,6 +47,7 @@ import org.hibernate.type.format.FormatMapper;
 public class JqValueFormatMapper implements FormatMapper {
 
     private final JqMapper mapper;
+    private final boolean restReplacement;
 
     /**
      * Collection-binding verdicts keyed by {@link JavaType} identity (issue
@@ -52,7 +64,7 @@ public class JqValueFormatMapper implements FormatMapper {
 
     /** Creates a new JqValueFormatMapper supporting {@link JqValue} and {@link String} columns. */
     public JqValueFormatMapper() {
-        this(null);
+        this(null, false);
     }
 
     /**
@@ -62,7 +74,21 @@ public class JqValueFormatMapper implements FormatMapper {
      * @param mapper the {@link JqMapper} for {@code @JqMapped} JSON columns (may be null)
      */
     public JqValueFormatMapper(JqMapper mapper) {
+        this(mapper, false);
+    }
+
+    /**
+     * Creates a mapper that either keeps the strict {@code @JqMapped} scope
+     * or uses the full REST replacement dispatch for arbitrary JSON shapes.
+     *
+     * @param mapper          the mapper for JSON columns (may be null)
+     * @param restReplacement true to accept plain POJOs, scalar/nested
+     *                        collections, arbitrary maps, generic wrappers,
+     *                        UUIDs, and temporal values
+     */
+    public JqValueFormatMapper(JqMapper mapper, boolean restReplacement) {
         this.mapper = mapper;
+        this.restReplacement = restReplacement;
     }
 
     @Override
@@ -87,6 +113,9 @@ public class JqValueFormatMapper implements FormatMapper {
                     "JqValueFormatMapper cannot bind JSON to " + target.getName()
                             + ": parsed " + parsed.getClass().getSimpleName());
         }
+        if (mapper != null && restReplacement) {
+            return mapper.fromJson(charSequence.toString(), javaType.getJavaType());
+        }
         if (mapper != null) {
             if (CollectionSupport.isDirectlyMappable(target)) {
                 return mapper.fromJson(charSequence.toString(), target);
@@ -98,7 +127,8 @@ public class JqValueFormatMapper implements FormatMapper {
         // Unmapped types fail fast instead of guessing a conversion.
         throw new org.hibernate.HibernateException(
                 "JqValueFormatMapper cannot bind JSON to " + target.getName()
-                        + ": map the column as JqValue, String, or a @JqMapped type");
+                        + ": map the column as JqValue, String, or a @JqMapped type"
+                        + " (or enable rest-replacement for arbitrary JSON shapes)");
     }
 
     @Override
@@ -115,6 +145,9 @@ public class JqValueFormatMapper implements FormatMapper {
         if (value instanceof JqValue json) {
             return json.toJsonString();
         }
+        if (mapper != null && restReplacement) {
+            return mapper.toJson(value);
+        }
         if (mapper != null) {
             Class<?> runtimeType = value.getClass();
             if (CollectionSupport.isDirectlyMappable(runtimeType)) {
@@ -127,7 +160,8 @@ public class JqValueFormatMapper implements FormatMapper {
             }
         }
         throw new org.hibernate.HibernateException(
-                "JqValueFormatMapper cannot write " + value.getClass().getName() + " as JSON");
+                "JqValueFormatMapper cannot write " + value.getClass().getName()
+                        + " as JSON (or enable rest-replacement for arbitrary JSON shapes)");
     }
 
     /**

@@ -4283,4 +4283,29 @@ public class JjqProcessor {
         // Jackson-free application where ours is the only FormatMapper.
         additionalBeans.produce(AdditionalBeanBuildItem.unremovableOf(JjqFormatMapper.class));
     }
+
+    private static final String XML_FORMAT_MAPPER_CLASS =
+            "io.hyperfoil.tools.jjq.quarkus.runtime.JjqXmlFormatMapper";
+
+    @BuildStep
+    void registerHibernateXmlFormatMapper(Capabilities capabilities,
+            CurateOutcomeBuildItem curateOutcome,
+            BuildProducer<AdditionalBeanBuildItem> additionalBeans) {
+        if (capabilities.isMissing(Capability.HIBERNATE_ORM)) {
+            return;
+        }
+        boolean xmlPresent = curateOutcome.getApplicationModel().getDependencies().stream()
+                .anyMatch(d -> d.getGroupId().equals("io.hyperfoil.tools")
+                        && d.getArtifactId().equals("jjq-xml"));
+        if (!xmlPresent) {
+            // The class references jjq-xml; never discover or load it
+            // unless the application actually includes the module.
+            return;
+        }
+        additionalBeans.produce(AdditionalBeanBuildItem.builder()
+                .addBeanClass(XML_FORMAT_MAPPER_CLASS)
+                .setDefaultScope(SINGLETON)
+                .setUnremovable()
+                .build());
+    }
 }
