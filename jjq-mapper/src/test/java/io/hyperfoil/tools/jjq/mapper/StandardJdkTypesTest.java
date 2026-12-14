@@ -266,12 +266,30 @@ class StandardJdkTypesTest {
         InetSocketAddress restored = mapper.fromJson(
                 "\"localhost:1234\"", InetSocketAddress.class);
         assertEquals(1234, restored.getPort());
+        assertTrue(restored.isUnresolved(), "deserialization must not resolve DNS");
         // Bracketed IPv6 form
         InetSocketAddress v6 = new InetSocketAddress("::1", 80);
         String v6Encoded = TypeConverter.toJqValue(v6, mapper).toJsonString();
         assertTrue(v6Encoded.startsWith("\"["), v6Encoded);
         InetSocketAddress v6Restored = mapper.fromJson("\"[::1]:80\"", InetSocketAddress.class);
         assertEquals(80, v6Restored.getPort());
+        assertTrue(v6Restored.isUnresolved());
+    }
+
+    @Test
+    void inetAddressRejectsHostnamesWithoutDnsLookup() {
+        JqMapper mapper = JqMapper.create();
+        // IP literals keep working.
+        assertEquals("192.168.1.1", mapper.fromJson("\"192.168.1.1\"",
+                InetAddress.class).getHostAddress());
+        assertInstanceOf(java.net.Inet6Address.class,
+                mapper.fromJson("\"::1\"", InetAddress.class));
+        // Hostnames are rejected before any DNS query is attempted.
+        JqMapperException e = assertThrows(JqMapperException.class,
+                () -> mapper.fromJson("\"example.invalid\"", InetAddress.class));
+        assertTrue(e.getMessage().contains("IP literals only"), e.getMessage());
+        assertThrows(JqMapperException.class,
+                () -> mapper.fromJson("\"127.0.0.999\"", InetAddress.class));
     }
 
     @Test
@@ -355,6 +373,20 @@ class StandardJdkTypesTest {
                 () -> mapper.fromJson("[-1,5]", BitSet.class));
         assertThrows(JqMapperException.class,
                 () -> mapper.fromJson("[2,-3]", BitSet.class));
+    }
+
+    @Test
+    void bitSetRejectsOversizedIndices() {
+        JqMapper mapper = JqMapper.create();
+        // Integer.MAX_VALUE would allocate ~256 MB; the safe cap rejects it.
+        assertThrows(JqMapperException.class,
+                () -> mapper.fromJson("[" + Integer.MAX_VALUE + "]", BitSet.class));
+        assertThrows(JqMapperException.class,
+                () -> mapper.fromJson("[" + (TypeConverter.MAX_BITSET_INDEX + 1) + "]",
+                        BitSet.class));
+        BitSet largest = mapper.fromJson("[" + TypeConverter.MAX_BITSET_INDEX + "]",
+                BitSet.class);
+        assertTrue(largest.get(TypeConverter.MAX_BITSET_INDEX));
     }
 
     @Test

@@ -1,6 +1,7 @@
 package io.hyperfoil.tools.jjq.mapper;
 
 import io.hyperfoil.tools.jjq.value.JqValues;
+import io.hyperfoil.tools.jjq.value.ParseOptions;
 import org.junit.jupiter.api.Test;
 
 import java.nio.charset.StandardCharsets;
@@ -62,6 +63,82 @@ class JqMapperStrictTest {
     }
 
     @Test
+    void nonDefaultParseOptionsBypassDirectReaders() {
+        ParseOptions options = ParseOptions.defaults().withMaxDepth(1);
+        StubReader stub = new StubReader();
+        JqMapper mapper = JqMapper.builder().registerDirectReader(stub)
+                .parseOptions(options).build();
+        assertThrows(IllegalArgumentException.class, () -> mapper.fromJsonStrict(
+                bytes("{\"name\":{\"nested\":1},\"age\":2}"), Flat.class));
+        assertEquals(0, stub.invocations, "direct reader must not bypass maxDepth");
+    }
+
+    @Test
+    void nonDefaultParseOptionsHonorBomNulDuplicateAndSurrogatePolicies() {
+        StubReader bomReader = new StubReader();
+        JqMapper bom = JqMapper.builder().registerDirectReader(bomReader)
+                .parseOptions(ParseOptions.defaults()
+                        .withBomPolicy(ParseOptions.BomPolicy.REJECT))
+                .build();
+        assertThrows(IllegalArgumentException.class, () -> bom.fromJsonStrict(
+                bytes("\uFEFF{\"name\":\"a\",\"age\":1}"), Flat.class));
+        assertEquals(0, bomReader.invocations);
+
+        StubReader nulReader = new StubReader();
+        JqMapper nul = JqMapper.builder().registerDirectReader(nulReader)
+                .parseOptions(ParseOptions.defaults()
+                        .withNulPolicy(ParseOptions.NulPolicy.REJECT))
+                .build();
+        assertThrows(IllegalArgumentException.class, () -> nul.fromJsonStrict(
+                bytes("{\"name\":\"a\0b\",\"age\":1}"), Flat.class));
+        assertEquals(0, nulReader.invocations);
+
+        StubReader duplicateReader = new StubReader();
+        JqMapper duplicate = JqMapper.builder().registerDirectReader(duplicateReader)
+                .parseOptions(ParseOptions.defaults()
+                        .withDuplicatePolicy(ParseOptions.DuplicatePolicy.KEEP_LAST))
+                .build();
+        assertEquals(new Flat("b", 1), duplicate.fromJsonStrict(
+                bytes("{\"name\":\"a\",\"name\":\"b\",\"age\":1}"), Flat.class));
+        assertEquals(0, duplicateReader.invocations);
+
+        StubReader surrogateReader = new StubReader();
+        JqMapper surrogate = JqMapper.builder().registerDirectReader(surrogateReader)
+                .parseOptions(ParseOptions.defaults()
+                        .withLoneSurrogatePolicy(ParseOptions.LoneSurrogatePolicy.REPLACE))
+                .build();
+        assertEquals(new Flat("\uFFFD", 1), surrogate.fromJsonStrict(
+                bytes("{\"name\":\"\\uD800\",\"age\":1}"), Flat.class));
+        assertEquals(0, surrogateReader.invocations);
+    }
+
+    @Test
+    void nonDefaultParseOptionsBypassListDirectReaders() {
+        java.util.concurrent.atomic.AtomicInteger calls =
+                new java.util.concurrent.atomic.AtomicInteger();
+        DirectReader<java.util.List<Flat>> reader = new DirectReader<>() {
+            @Override
+            public Class<java.util.List<Flat>> type() {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public java.util.List<Flat> read(byte[] json, JqMapper mapper) {
+                calls.incrementAndGet();
+                return java.util.List.of(new Flat("direct", 1));
+            }
+        };
+        JqMapper mapper = JqMapper.builder()
+                .registerDirectListReader(Flat.class, reader)
+                .parseOptions(ParseOptions.defaults().withMaxDepth(1))
+                .build();
+        assertThrows(IllegalArgumentException.class, () -> mapper.fromJsonStrict(
+                bytes("[{\"name\":{\"nested\":1},\"age\":2}]"),
+                new TypeToken<java.util.List<Flat>>() {}.getType()));
+        assertEquals(0, calls.get(), "list direct reader must honor parse options");
+    }
+
+    @Test
     void unregisteredTypesTakeTheGenericPath() {
         JqMapper mapper = JqMapper.create();
         assertEquals(new Flat("a", 2), mapper.fromJsonStrict(bytes("{\"name\":\"a\",\"age\":2}"), Flat.class));
@@ -101,6 +178,14 @@ class JqMapperStrictTest {
         JqMapperException e = assertThrows(JqMapperException.class,
                 () -> strict.fromJsonStrict(bytes(doc), Flat.class));
         assertTrue(e.getMessage().contains("\"bogus\""), e.getMessage());
+    }
+
+    @Test
+    void defaultStrictDepthRejectsDeepPayloadsBeforeBinding() {
+        String deep = "[".repeat(1_001) + "]".repeat(1_001);
+        assertThrows(IllegalArgumentException.class,
+                () -> JqMapper.create().fromJsonStrict(bytes(deep),
+                        java.util.Date.class));
     }
 
     @Test

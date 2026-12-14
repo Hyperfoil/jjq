@@ -32,7 +32,14 @@ import java.lang.annotation.Target;
  * {@code JqValue}; the JSON writers ({@code toJson}/{@code toJsonBytes})
  * emit the original text verbatim.</p>
  *
- * <p>Jackson equivalent: {@code @JsonRawValue} (same semantics).</p>
+ * <p><strong>Security:</strong> the fragment is emitted without escaping or
+ * validation. Never annotate a property populated from untrusted input: a
+ * value that closes the enclosing object and injects a property (JSON
+ * injection) is emitted as-is. Only use it for content that was already
+ * serialized as JSON by a trusted component.</p>
+ *
+ * <p>Jackson equivalent: {@code @JsonRawValue} (same semantics and the
+ * same injection caveat).</p>
  *
  * @see JqMapped
  */

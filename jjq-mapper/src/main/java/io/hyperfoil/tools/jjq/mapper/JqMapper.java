@@ -3446,6 +3446,11 @@ public final class JqMapper {
      * Lenient InputStream read (issue #294). The stream is fully consumed
      * but never closed.
      *
+     * <p><strong>Security:</strong> this overload buffers the entire input
+     * ({@code readAllBytes()}/{@code StringBuilder}) with no size limit.
+     * Bound the source upstream (HTTP body limit, file size check, or stream
+     * the records with {@code streamFromJson*}) when it is untrusted.</p>
+     *
      * @param in   the JSON source
      * @param type the target class
      * @param <T>  the target type
@@ -3457,6 +3462,11 @@ public final class JqMapper {
 
     /**
      * Lenient InputStream read with a generic target.
+     *
+     * <p><strong>Security:</strong> this overload buffers the entire input
+     * ({@code readAllBytes()}/{@code StringBuilder}) with no size limit.
+     * Bound the source upstream (HTTP body limit, file size check, or stream
+     * the records with {@code streamFromJson*}) when it is untrusted.</p>
      *
      * @param in   the JSON source
      * @param type the target type
@@ -3471,6 +3481,11 @@ public final class JqMapper {
      * Strict InputStream read (issue #294). The stream is fully consumed
      * but never closed.
      *
+     * <p><strong>Security:</strong> this overload buffers the entire input
+     * ({@code readAllBytes()}/{@code StringBuilder}) with no size limit.
+     * Bound the source upstream (HTTP body limit, file size check, or stream
+     * the records with {@code streamFromJson*}) when it is untrusted.</p>
+     *
      * @param in   the JSON source
      * @param type the target class
      * @param <T>  the target type
@@ -3482,6 +3497,11 @@ public final class JqMapper {
 
     /**
      * Strict InputStream read with a generic target.
+     *
+     * <p><strong>Security:</strong> this overload buffers the entire input
+     * ({@code readAllBytes()}/{@code StringBuilder}) with no size limit.
+     * Bound the source upstream (HTTP body limit, file size check, or stream
+     * the records with {@code streamFromJson*}) when it is untrusted.</p>
      *
      * @param in   the JSON source
      * @param type the target type
@@ -3496,6 +3516,11 @@ public final class JqMapper {
      * Lenient Reader read (issue #294). The reader is fully consumed but
      * never closed.
      *
+     * <p><strong>Security:</strong> this overload buffers the entire input
+     * ({@code readAllBytes()}/{@code StringBuilder}) with no size limit.
+     * Bound the source upstream (HTTP body limit, file size check, or stream
+     * the records with {@code streamFromJson*}) when it is untrusted.</p>
+     *
      * @param reader the JSON source
      * @param type   the target class
      * @param <T>    the target type
@@ -3507,6 +3532,11 @@ public final class JqMapper {
 
     /**
      * Lenient Reader read with a generic target.
+     *
+     * <p><strong>Security:</strong> this overload buffers the entire input
+     * ({@code readAllBytes()}/{@code StringBuilder}) with no size limit.
+     * Bound the source upstream (HTTP body limit, file size check, or stream
+     * the records with {@code streamFromJson*}) when it is untrusted.</p>
      *
      * @param reader the JSON source
      * @param type   the target type
@@ -3521,6 +3551,11 @@ public final class JqMapper {
      * Strict Reader read (issue #294). The reader is fully consumed but
      * never closed.
      *
+     * <p><strong>Security:</strong> this overload buffers the entire input
+     * ({@code readAllBytes()}/{@code StringBuilder}) with no size limit.
+     * Bound the source upstream (HTTP body limit, file size check, or stream
+     * the records with {@code streamFromJson*}) when it is untrusted.</p>
+     *
      * @param reader the JSON source
      * @param type   the target class
      * @param <T>    the target type
@@ -3532,6 +3567,11 @@ public final class JqMapper {
 
     /**
      * Strict Reader read with a generic target.
+     *
+     * <p><strong>Security:</strong> this overload buffers the entire input
+     * ({@code readAllBytes()}/{@code StringBuilder}) with no size limit.
+     * Bound the source upstream (HTTP body limit, file size check, or stream
+     * the records with {@code streamFromJson*}) when it is untrusted.</p>
      *
      * @param reader the JSON source
      * @param type   the target type
@@ -3769,6 +3809,14 @@ public final class JqMapper {
      * Merge JSON fields into an existing mutable POJO (issue #294): keys
      * present in the document overwrite, absent keys keep their current
      * values (HTTP PATCH). Lenient parse; JSON null returns null.
+     *
+     * <p><strong>Security:</strong> this is a mass-assignment surface. Every
+     * writable property the mapping exposes is assignable from the document,
+     * including fields a create-only DTO might not expect. Use strict parsing
+     * ({@link #updateValueStrict(Object, byte[])}), {@code @JqIgnore},
+     * {@code READ_ONLY}/{@code WRITE_ONLY}, views, and
+     * {@code @SecureField} to constrain the writable set; never pass an
+     * unvalidated request body to a privileged target.</p>
      *
      * @param target the instance to update (must be non-null)
      * @param json   the incoming JSON document

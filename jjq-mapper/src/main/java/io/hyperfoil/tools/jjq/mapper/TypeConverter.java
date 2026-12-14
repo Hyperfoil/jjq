@@ -21,6 +21,15 @@ import java.util.*;
  */
 public final class TypeConverter {
 
+    /**
+     * Highest bit index accepted by {@code BitSet} deserialization. A JSON
+     * array of set-bit indices can otherwise amplify a few bytes into a
+     * multi-megabyte {@code long[]}: {@code [2147483647]} allocates ~256 MB.
+     * The cap bounds one instance to ~125 KB and makes sparse-index payloads
+     * non-amplifying beyond that.
+     */
+    static final int MAX_BITSET_INDEX = 1_000_000;
+
     /** Pre-resolved conversion strategy -- one enum constant per target type category. */
     public enum Kind {
         /** Target is {@code String}. */
@@ -893,6 +902,11 @@ public final class TypeConverter {
                                 throw new JqMapperException(
                                         "BitSet bit index must be >= 0, got " + bit);
                             }
+                            if (bit > MAX_BITSET_INDEX) {
+                                throw new JqMapperException(
+                                        "BitSet bit index exceeds the safe limit of "
+                                        + MAX_BITSET_INDEX + ": " + bit);
+                            }
                             out.set(bit);
                         } catch (JqMapperException e) {
                             throw e.prependPath(i);
@@ -917,6 +931,16 @@ public final class TypeConverter {
      * Deserialization for the string-coded JDK value types (issue #289):
      * single JSON string in a type-specific text form, mirroring the
      * matching jackson-databind deserializers.
+     *
+     * <p><strong>Security:</strong> these are sharp, JDK-backed types.
+     * {@code Pattern} compiles attacker-controlled regexes (ReDoS),
+     * {@code File}/{@code Path} carry attacker-controlled paths (path
+     * traversal; no filesystem access happens here), {@code Class} performs
+     * classpath probing (loaded with {@code initialize=false}, so no static
+     * initializers run), and {@code InetAddress} accepts IP literals only
+     * (hostnames are rejected before a blocking DNS lookup); unresolved
+     * {@code InetSocketAddress} values never resolve. Prefer DTOs with
+     * constrained shapes when the source is untrusted.</p>
      */
     private static Object fromStringWire(String s, Class<?> targetType) {
         try {
@@ -950,6 +974,10 @@ public final class TypeConverter {
             if (targetType == StringBuffer.class) return new StringBuffer(s);
             if (CharSequence.class.isAssignableFrom(targetType)) return s;
             if (java.net.InetAddress.class.isAssignableFrom(targetType)) {
+                if (!isIpLiteral(s)) {
+                    throw new IllegalArgumentException("Refusing DNS resolution for '"
+                            + s + "'; InetAddress binding accepts IP literals only");
+                }
                 java.net.InetAddress address = java.net.InetAddress.getByName(s);
                 if (targetType == java.net.Inet4Address.class && !(address instanceof java.net.Inet4Address)) {
                     throw new IllegalArgumentException("Not an IPv4 address: " + s);
@@ -966,6 +994,36 @@ public final class TypeConverter {
                     "Cannot decode '" + s + "' into " + targetType.getName() + ": " + e, e);
         }
         throw new JqMapperException("Unsupported string-coded type: " + targetType.getName());
+    }
+
+    /**
+     * Whether {@code s} is an IP literal (IPv4 dotted quad or anything with
+     * a colon, i.e. IPv6/zone-id form) rather than a hostname. Hostnames are
+     * rejected before {@link java.net.InetAddress#getByName(String)} so
+     * deserialization can never trigger a blocking DNS lookup.
+     */
+    private static boolean isIpLiteral(String s) {
+        if (s.indexOf(':') >= 0) {
+            return true;
+        }
+        int parts = 0;
+        int digits = 0;
+        int value = 0;
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c >= '0' && c <= '9') {
+                if (++digits > 3) return false;
+                value = value * 10 + (c - '0');
+            } else if (c == '.') {
+                if (digits == 0 || value > 255) return false;
+                parts++;
+                digits = 0;
+                value = 0;
+            } else {
+                return false;
+            }
+        }
+        return parts == 3 && digits > 0 && value <= 255;
     }
 
     /** Locale from BCP-47 tag or legacy {@code en_US([_variant])} form. */
@@ -987,14 +1045,14 @@ public final class TypeConverter {
             if (close < 0 || close + 1 >= s.length() || s.charAt(close + 1) != ':') {
                 throw new IllegalArgumentException("Malformed InetSocketAddress: " + s);
             }
-            return new java.net.InetSocketAddress(
+            return java.net.InetSocketAddress.createUnresolved(
                     s.substring(1, close), Integer.parseInt(s.substring(close + 2)));
         }
         int colon = s.lastIndexOf(':');
         if (colon <= 0 || colon == s.length() - 1) {
             throw new IllegalArgumentException("Malformed InetSocketAddress: " + s);
         }
-        return new java.net.InetSocketAddress(
+        return java.net.InetSocketAddress.createUnresolved(
                 s.substring(0, colon), Integer.parseInt(s.substring(colon + 1)));
     }
 

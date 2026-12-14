@@ -26,6 +26,16 @@ import java.nio.charset.StandardCharsets;
  */
 public final class CharsetSupport {
 
+    /**
+     * JSON charsets accepted from request headers. Anything else is rejected
+     * before {@link Charset#forName(String)} so an arbitrary header value
+     * cannot select an unexpected decoder (issue #296/#303).
+     */
+    private static final java.util.Set<Charset> ALLOWED = java.util.Set.of(
+            StandardCharsets.UTF_8, StandardCharsets.UTF_16,
+            StandardCharsets.UTF_16BE, StandardCharsets.UTF_16LE,
+            StandardCharsets.ISO_8859_1);
+
     private CharsetSupport() {
     }
 
@@ -41,11 +51,17 @@ public final class CharsetSupport {
         if (name == null || name.isBlank()) {
             return StandardCharsets.UTF_8;
         }
+        Charset charset;
         try {
-            return Charset.forName(name.trim());
+            charset = Charset.forName(name.trim());
         } catch (IllegalArgumentException e) {
             throw new IllegalArgumentException("Unsupported charset '" + name + "'", e);
         }
+        if (!ALLOWED.contains(charset)) {
+            throw new IllegalArgumentException("Unsupported JSON charset '" + name
+                    + "'; accepted: UTF-8, UTF-16, UTF-16BE, UTF-16LE, ISO-8859-1");
+        }
+        return charset;
     }
 
     /**

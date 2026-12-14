@@ -1513,7 +1513,8 @@ class JqValueTest {
 
     @Test
     void strictOptionsDefaultsUnchanged() {
-        // Defaults keep the 10000 limit, strip BOMs, and allow NULs.
+        // Defaults cap strict nesting at 1000, strip BOMs, and allow NULs.
+        assertEquals(1000, ParseOptions.defaults().maxDepth());
         assertEquals(nestedArrays(200),
                 JqValues.parseStrict(nestedArrays(200), ParseOptions.defaults()).toJsonString());
         byte[] bom = {(byte) 0xEF, (byte) 0xBB, (byte) 0xBF, '[', ']'};
@@ -1522,6 +1523,15 @@ class JqValueTest {
                 JqValues.parseStrict("\uFEFF[]", ParseOptions.defaults()).toJsonString());
         assertEquals(JqValues.parse("\"a\0b\""),
                 JqValues.parseStrict("\"a\0b\"", ParseOptions.defaults()));
+    }
+
+    @Test
+    void strictOptionsDefaultDepthIsSafe() {
+        assertEquals(1000, ParseOptions.defaults().maxDepth());
+        assertEquals(nestedArrays(1000), JqValues.parseStrict(nestedArrays(1000)).toJsonString());
+        IllegalArgumentException e = assertThrows(IllegalArgumentException.class,
+                () -> JqValues.parseStrict(nestedArrays(1001)));
+        assertTrue(e.getMessage().contains("depth"), e.getMessage());
     }
 
     @Test

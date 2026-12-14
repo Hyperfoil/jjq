@@ -21,7 +21,9 @@ import java.util.Map;
  */
 public final class JqValues {
 
-    // Package-visible for ParseOptions.defaults(): the single canonical depth.
+    // Lenient-parser depth ceiling (strict/binding uses the lower
+    // ParseOptions.DEFAULT_MAX_DEPTH so untrusted documents cannot exhaust
+    // the stack during recursive binding).
     static final int MAX_PARSE_DEPTH = 10000;
     private static final int MAX_SERIALIZE_DEPTH = 10001;
     private static final int SERIALIZE_BUFFER_INIT = 8192;
@@ -1373,7 +1375,7 @@ public final class JqValues {
     /**
      * Strict parse of a JSON string with configurable options: nesting depth
      * limit, byte-order-mark policy, and raw-NUL policy. Defaults match
-     * {@link #parseStrict(String)} (10000 levels, BOMs stripped, NULs
+     * {@link #parseStrict(String)} (1000 levels, BOMs stripped, NULs
      * allowed); narrowing any of them only rejects more input, never more.
      *
      * @param json    the JSON string to parse
@@ -1418,7 +1420,7 @@ public final class JqValues {
     /**
      * Strict parse of a UTF-8 JSON byte array with configurable options:
      * nesting depth limit, byte-order-mark policy, and raw-NUL policy.
-     * Defaults match {@link #parseStrict(byte[])} (10000 levels, BOMs
+     * Defaults match {@link #parseStrict(byte[])} (1000 levels, BOMs
      * stripped, NULs allowed); narrowing any of them only rejects more
      * input, never more.
      *

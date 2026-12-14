@@ -6,11 +6,12 @@ import java.util.Objects;
  * Strict-parse options for {@link JqValues#parseStrict(String, ParseOptions)}
  * and {@link JqValues#parseStrict(byte[], ParseOptions)}.
  *
- * <p>Immutable and thread-safe: build once, share freely. The defaults match
- * {@code parseStrict} today (10000 nesting levels, BOMs stripped, NUL bytes
- * allowed), so existing callers are unaffected; adapters with stricter
- * contracts (e.g. serde-compatible layers rejecting deep nesting,
- * byte-order marks, and NUL bytes) narrow from there:</p>
+ * <p>Immutable and thread-safe: build once, share freely. The defaults
+ * bound untrusted strict/binding input to 1000 nesting levels (Jackson's
+ * post-CVE-2020-36518 default), strip BOMs, and allow NUL bytes; adapters
+ * with different contracts (e.g. serde-compatible layers rejecting
+ * byte-order marks and NUL bytes) narrow or widen from there. Note that
+ * lenient {@code JqValues.parse} keeps its separate 10000-level limit.</p>
  *
  * <pre>{@code
  * ParseOptions opts = ParseOptions.defaults()
@@ -44,6 +45,11 @@ public final class ParseOptions {
         /**
          * Later value wins at the first-seen key position (serde
          * compatibility; matches {@code LinkedHashMap} put semantics).
+         *
+         * <p><strong>Security:</strong> key-smuggling hazard when the same
+         * document is inspected by another parser/validator that keeps the
+         * first value instead (WAF, signature check, logging, audit). Use
+         * only for trusted input; {@link #REJECT} stays the default.</p>
          */
         KEEP_LAST,
         /**
@@ -72,8 +78,11 @@ public final class ParseOptions {
         REPLACE
     }
 
+    /** Jackson's post-CVE-2020-36518 default, safe against binding recursion. */
+    static final int DEFAULT_MAX_DEPTH = 1_000;
+
     private static final ParseOptions DEFAULTS = new ParseOptions(
-            JqValues.MAX_PARSE_DEPTH, BomPolicy.STRIP, NulPolicy.ALLOW,
+            DEFAULT_MAX_DEPTH, BomPolicy.STRIP, NulPolicy.ALLOW,
             DuplicatePolicy.REJECT, LoneSurrogatePolicy.REJECT);
 
     private final int maxDepth;
@@ -93,10 +102,10 @@ public final class ParseOptions {
     }
 
     /**
-     * The default options: the current {@code parseStrict} behavior.
-     * Returns a shared immutable singleton.
+     * The default options for strict reads and binding. Returns a shared
+     * immutable singleton.
      *
-     * @return options with depth 10000, BOM stripping, NUL allowed
+     * @return options with depth 1000, BOM stripping, NUL allowed
      */
     public static ParseOptions defaults() {
         return DEFAULTS;
