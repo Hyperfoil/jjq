@@ -45,6 +45,12 @@
             <groupId>io.quarkus.gizmo</groupId>
             <artifactId>gizmo2</artifactId>
         </dependency>
+        <!-- Dev UI card metadata (issue #300); a build-time SPI with no
+             runtime extension dependency. -->
+        <dependency>
+            <groupId>io.quarkus</groupId>
+            <artifactId>quarkus-devui-deployment-spi</artifactId>
+        </dependency>
         <dependency>
             <groupId>jakarta.ws.rs</groupId>
             <artifactId>jakarta.ws.rs-api</artifactId>
@@ -69,6 +75,11 @@
         <dependency>
             <groupId>io.quarkus</groupId>
             <artifactId>quarkus-smallrye-openapi</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>io.quarkus</groupId>
+            <artifactId>quarkus-qute</artifactId>
             <scope>test</scope>
         </dependency>
         <dependency>

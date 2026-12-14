@@ -102,6 +102,20 @@ annotations continue to be handled by SmallRye itself.
 Applications using `jjq-mapper` without `jjq-quarkus` still need to
 hand-maintain renames/polymorphism in `@Schema` annotations.
 
+## 6b. Ecosystem codecs use jjq
+
+`jjq-quarkus` registers a Vert.x `JsonCodec` and a Qute `ValueResolver`, so
+`JsonObject.mapFrom` / `mapTo`, `Json.encode` / `decodeValue`, and Qute
+template navigation all use the application's `JqMapper` without Jackson.
+Jackson-dependent ecosystem extensions (`quarkus-websockets-next`,
+`quarkus-redis-client`, Kafka/Messaging in Quarkus 4.0.1) still pull
+`quarkus-jackson` transitively and are not yet usable with the hard
+Jackson exclusion.
+
+**Verify:** round-trip a `@JqMapped` record through
+`JsonObject.mapFrom`/`mapTo` and render a nested `JqValue` in a Qute
+template.
+
 ## 7. http-problem no longer keeps the JSON-B engine
 
 **Symptom if skipped (historical):** after the cutover, `quarkus-jsonb`

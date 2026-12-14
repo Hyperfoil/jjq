@@ -277,6 +277,28 @@ renames, exclusions, required properties, naming strategies, and
 `oneOf`/discriminator mappings. Jackson/JSON-B annotations remain SmallRye's
 responsibility.
 
+## Ecosystem integrations
+
+The extension plugs jjq into the Jackson-free parts of the Quarkus ecosystem:
+
+- **Vert.x JSON** — `JsonObject.mapFrom(...)`, `JsonObject.mapTo(...)`,
+  `Json.encode(...)`, and `Json.decodeValue(...)` use the CDI `JqMapper`
+  (via a `JsonFactory` service ordered before Quarkus's Jackson factory).
+- **Qute** — a `ValueResolver` lets templates navigate native values
+  without conversion: `{data.name}`, `{data.nested.count}`,
+  `{data.items.get(0)}`, `{data.items.size}`, `{data.items.first}`,
+  `{data.items.last}`, `{data.items.isEmpty}`, `{data.get('field')}`,
+  and `{data.missing ?: 'fallback'}`. Use `{data.name.asString}` when a
+  string value should render without JSON quotes.
+- **Dev UI** — a jjq card summarizes mapped types, polymorphic families,
+  endpoint verdicts, direct readers, and active annotation bridges, with
+  the full report available as build-time JSON data.
+
+`quarkus-websockets-next`, `quarkus-redis-client`, and the Kafka/Messaging
+extensions in Quarkus 4.0.1 hard-depend on `quarkus-jackson`, which
+`jjq-quarkus` rejects. Those integrations need an upstream change (or a
+deliberate relaxation of the Jackson exclusion) and are tracked separately.
+
 ## Hibernate JSON/XML columns
 
 The extension registers a Hibernate `FormatMapper` for

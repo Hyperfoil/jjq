@@ -61,6 +61,12 @@
   registration. Hibernate 7/8's Oracle OSON streaming hooks remain on the
   standard `CharSequence` path because they require Jackson
   parser/generator types.
+- `jjq-quarkus`: Jackson-free ecosystem integrations (issue #300): a Vert.x
+  `JsonCodec`/`JsonFactory` for `JsonObject.mapFrom`/`mapTo` and
+  `Json.encode`/`decodeValue`, a Qute `ValueResolver` for navigating
+  `JqValue` trees, and a Dev UI card with mapping, endpoint, direct-reader,
+  and annotation-bridge details. WebSockets Next, Redis, and Kafka/Messaging
+  remain blocked by their hard `quarkus-jackson` dependency in Quarkus 4.0.1.
 - `jjq-quarkus`: JSON capability declaration and SmallRye OpenAPI schema
   integration (issue #299). The extension now provides
   `io.quarkus.json`, `io.quarkus.rest.json`, and

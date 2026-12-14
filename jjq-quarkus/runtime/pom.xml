@@ -61,6 +61,13 @@
             <artifactId>quarkus-vertx-utils</artifactId>
             <scope>provided</scope>
         </dependency>
+        <!-- Optional Qute value resolver (issue #300); the bean is only
+             registered when the application includes quarkus-qute. -->
+        <dependency>
+            <groupId>io.quarkus</groupId>
+            <artifactId>quarkus-qute</artifactId>
+            <scope>provided</scope>
+        </dependency>
         <dependency>
             <groupId>io.vertx</groupId>
             <artifactId>vertx-core</artifactId>

@@ -63,6 +63,9 @@ import io.hyperfoil.tools.jjq.quarkus.runtime.JjqCustomizationRegistry;
 import io.hyperfoil.tools.jjq.quarkus.runtime.JjqEndpointKeys;
 import io.hyperfoil.tools.jjq.quarkus.runtime.JjqRestReplacementMode;
 import io.hyperfoil.tools.jjq.quarkus.runtime.JjqSecureSerializationMode;
+import io.hyperfoil.tools.jjq.value.JqArray;
+import io.hyperfoil.tools.jjq.value.JqNull;
+import io.hyperfoil.tools.jjq.value.JqObject;
 import io.hyperfoil.tools.jjq.value.JqString;
 import io.hyperfoil.tools.jjq.value.ParseOptions;
 import io.hyperfoil.tools.jjq.value.JqValue;
@@ -83,6 +86,9 @@ import io.quarkus.deployment.builditem.FeatureBuildItem;
 import io.quarkus.deployment.builditem.nativeimage.ReflectiveClassBuildItem;
 import io.quarkus.deployment.builditem.nativeimage.ServiceProviderBuildItem;
 import io.quarkus.deployment.pkg.builditem.CurateOutcomeBuildItem;
+import io.quarkus.devui.spi.page.CardPageBuildItem;
+import io.quarkus.devui.spi.page.CardText;
+import io.quarkus.devui.spi.page.Page;
 import io.quarkus.maven.dependency.ResolvedDependency;
 import io.quarkus.gizmo2.ClassOutput;
 import io.quarkus.gizmo2.Const;
@@ -97,6 +103,7 @@ import io.quarkus.gizmo2.desc.FieldDesc;
 import io.quarkus.gizmo2.desc.MethodDesc;
 import io.quarkus.resteasy.reactive.common.deployment.ServerDefaultProducesHandlerBuildItem;
 import io.quarkus.smallrye.openapi.deployment.spi.AddToOpenAPIDefinitionBuildItem;
+import io.quarkus.vertx.deployment.ReinitializeVertxJsonBuildItem;
 import io.quarkus.resteasy.reactive.spi.MessageBodyReaderBuildItem;
 import io.quarkus.resteasy.reactive.spi.MessageBodyWriterBuildItem;
 import io.quarkus.resteasy.reactive.spi.ExceptionMapperBuildItem;
@@ -325,6 +332,10 @@ public class JjqProcessor {
     /** Runtime bridge that reads the extension's own {@code @SecureField} (#296). */
     private static final String SECURE_FIELD_BRIDGE =
             "io.hyperfoil.tools.jjq.quarkus.runtime.JjqSecureFieldBridge";
+
+    /** Qute value resolver registered only when the application has Qute (#300). */
+    private static final String QUTE_RESOLVER_CLASS =
+            "io.hyperfoil.tools.jjq.quarkus.runtime.JqValueQuteResolver";
 
     private static final DotName CLIENT_OBJECT_MAPPER = DotName.createSimple(
             "io.hyperfoil.tools.jjq.quarkus.ClientObjectMapper");
@@ -4576,6 +4587,121 @@ public class JjqProcessor {
     private static String capitalize(String name) {
         return name.isEmpty() ? name
                 : Character.toUpperCase(name.charAt(0)) + name.substring(1);
+    }
+
+    @BuildStep
+    ReinitializeVertxJsonBuildItem reinitializeVertxJson() {
+        // Registers the JsonFactory service provider for native images and
+        // tells other extensions that the Vert.x JSON codec changed (#300).
+        return new ReinitializeVertxJsonBuildItem();
+    }
+
+    @BuildStep
+    void registerQuteValueResolver(CurateOutcomeBuildItem curateOutcome,
+            BuildProducer<AdditionalBeanBuildItem> additionalBeans) {
+        boolean qutePresent = curateOutcome.getApplicationModel().getDependencies().stream()
+                .anyMatch(d -> d.getGroupId().equals("io.quarkus")
+                        && d.getArtifactId().equals("quarkus-qute"));
+        if (!qutePresent) {
+            return;
+        }
+        additionalBeans.produce(AdditionalBeanBuildItem.builder()
+                .addBeanClass(QUTE_RESOLVER_CLASS)
+                .setDefaultScope(SINGLETON)
+                .setUnremovable()
+                .build());
+    }
+
+    @BuildStep
+    CardPageBuildItem devUiCard(CurateOutcomeBuildItem curateOutcome,
+            List<JjqMappedTypeBuildItem> mappedTypes,
+            List<JjqPolyFamilyBuildItem> polyFamilies,
+            List<JjqDirectReaderBuildItem> directReaders,
+            JjqEndpointReportBuildItem endpointReport) {
+        List<EndpointReport.Entry> entries = endpointReport.entries();
+        List<String> bridges = bridgeClassNames(
+                curateOutcome.getApplicationModel().getDependencies());
+        JqObject report = devUiReport(mappedTypes, polyFamilies, directReaders,
+                entries, bridges);
+        long served = entries.stream()
+                .filter(e -> e.verdict() == EndpointReport.Verdict.SERVED).count();
+        long declined = entries.stream()
+                .filter(e -> e.verdict() == EndpointReport.Verdict.DECLINED).count();
+        long unknown = entries.stream()
+                .filter(e -> e.verdict() == EndpointReport.Verdict.UNKNOWN).count();
+        CardPageBuildItem card = new CardPageBuildItem();
+        card.addText(CardText.textBuilder().title("Mappings")
+                .staticText(mappedTypes.size() + " mapped types | "
+                        + polyFamilies.size() + " polymorphic families")
+                .build());
+        card.addText(CardText.textBuilder().title("Endpoints")
+                .staticText(served + " served | " + declined + " declined | "
+                        + unknown + " unverifiable")
+                .build());
+        card.addText(CardText.textBuilder().title("Code generation")
+                .staticText(directReaders.size() + " direct readers | "
+                        + bridges.size() + " annotation bridges")
+                .build());
+        card.addBuildTimeData("jjq", report.toJsonString(), "application/json");
+        card.addPage(Page.rawDataPageBuilder("jjq").title("JSON report")
+                .icon("font-awesome-solid:gears")
+                .buildTimeDataKey("jjq"));
+        return card;
+    }
+
+    /** Build-time data behind the Dev UI card, also unit-testable (#300). */
+    static JqObject devUiReport(List<JjqMappedTypeBuildItem> mappedTypes,
+            List<JjqPolyFamilyBuildItem> polyFamilies,
+            List<JjqDirectReaderBuildItem> directReaders,
+            List<EndpointReport.Entry> entries, List<String> bridges) {
+        JqArray.ArrayBuilder mapped = JqArray.arrayBuilder(mappedTypes.size());
+        for (JjqMappedTypeBuildItem type : mappedTypes) {
+            mapped.add(type.getClassName());
+        }
+        JqArray.ArrayBuilder families = JqArray.arrayBuilder(polyFamilies.size());
+        for (JjqPolyFamilyBuildItem family : polyFamilies) {
+            families.add(family.getClassName());
+        }
+        JqArray.ArrayBuilder readers = JqArray.arrayBuilder(directReaders.size());
+        for (JjqDirectReaderBuildItem reader : directReaders) {
+            readers.add(reader.getClassName());
+        }
+        JqArray.ArrayBuilder bridgeNames = JqArray.arrayBuilder(bridges.size());
+        for (String bridge : bridges) {
+            bridgeNames.add(bridge);
+        }
+        JqArray.ArrayBuilder endpoints = JqArray.arrayBuilder(entries.size());
+        long served = 0;
+        long declined = 0;
+        long unknown = 0;
+        for (EndpointReport.Entry entry : entries) {
+            switch (entry.verdict()) {
+                case SERVED -> served++;
+                case DECLINED -> declined++;
+                case UNKNOWN -> unknown++;
+                default -> {
+                }
+            }
+            endpoints.add(JqObject.builder()
+                    .put("httpMethod", entry.httpMethod())
+                    .put("path", entry.path())
+                    .put("direction", entry.direction().name())
+                    .put("javaType", entry.javaType())
+                    .put("verdict", entry.verdict().name())
+                    .put("reason", entry.reason() == null
+                            ? JqNull.NULL : JqString.of(entry.reason()))
+                    .build());
+        }
+        return JqObject.builder()
+                .put("mappedTypes", mapped.build())
+                .put("polymorphicFamilies", families.build())
+                .put("directReaders", readers.build())
+                .put("annotationBridges", bridgeNames.build())
+                .put("endpoints", endpoints.build())
+                .put("served", served)
+                .put("declined", declined)
+                .put("unknown", unknown)
+                .build();
     }
 
     @BuildStep
