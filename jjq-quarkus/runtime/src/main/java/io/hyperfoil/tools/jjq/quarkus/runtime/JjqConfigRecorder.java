@@ -32,4 +32,14 @@ public class JjqConfigRecorder {
     public RuntimeValue<JjqSecureSerializationMode> secureSerializationMode(boolean enabled) {
         return new RuntimeValue<>(new JjqSecureSerializationMode(enabled));
     }
+
+    /**
+     * Create the singleton view-resolution flag resolved during augmentation.
+     *
+     * @param enabled whether any view annotation or custom bridge/customizer exists
+     * @return the recorded bean value
+     */
+    public RuntimeValue<JjqViewMode> viewMode(boolean enabled) {
+        return new RuntimeValue<>(new JjqViewMode(enabled));
+    }
 }

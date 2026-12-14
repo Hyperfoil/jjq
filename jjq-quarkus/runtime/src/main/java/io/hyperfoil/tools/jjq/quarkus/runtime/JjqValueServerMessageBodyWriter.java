@@ -1,7 +1,6 @@
 package io.hyperfoil.tools.jjq.quarkus.runtime;
 
 import io.hyperfoil.tools.jjq.jakarta.CharsetSupport;
-import io.hyperfoil.tools.jjq.jakarta.MapperResolver;
 import io.hyperfoil.tools.jjq.jakarta.MediaTypeSupport;
 import io.hyperfoil.tools.jjq.mapper.JqMapper;
 import io.hyperfoil.tools.jjq.value.BytOutput;
@@ -103,10 +102,8 @@ public class JjqValueServerMessageBodyWriter implements ServerMessageBodyWriter<
         // Streaming items never consult formatting; skip resolver work too.
         JqMapper effective = null;
         if (!lineDelimited) {
-            effective = MapperResolver.resolve(
-                    context instanceof ResteasyReactiveRequestContext request
-                            ? request.getProviders() : null,
-                    mapper, JqValue.class, responseMediaType);
+            effective = JjqServerContextResolvers.resolve(
+                    context, mapper, JqValue.class, responseMediaType);
             if (!customizations.isEmpty()) {
                 effective = customizations.serialize(effective, JqValue.class,
                         context.getResteasyReactiveResourceInfo());
@@ -153,9 +150,8 @@ public class JjqValueServerMessageBodyWriter implements ServerMessageBodyWriter<
             return;
         }
         ResteasyReactiveRequestContext request = CurrentRequestManager.get();
-        JqMapper effective = MapperResolver.resolve(
-                request != null ? request.getProviders() : null,
-                mapper, JqValue.class, mediaType);
+        JqMapper effective = JjqServerContextResolvers.resolve(
+                request, mapper, JqValue.class, mediaType);
         if (!customizations.isEmpty()) {
             effective = customizations.serialize(effective, JqValue.class,
                     request != null ? request.getResteasyReactiveResourceInfo() : null);

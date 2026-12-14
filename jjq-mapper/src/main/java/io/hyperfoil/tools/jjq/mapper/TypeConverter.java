@@ -2775,6 +2775,21 @@ public final class TypeConverter {
     }
 
     /**
+     * Per-class verdict cache for {@link #routesThroughMapping(Class)}:
+     * avoids repeated {@code isAnnotationPresent} / {@code getAnnotation}
+     * lookups on element 0 of every collection/map serialization while
+     * keeping classloader unloading safe.
+     */
+    private static final ClassValue<Boolean> ROUTES_THROUGH_MAPPING = new ClassValue<>() {
+        @Override
+        protected Boolean computeValue(Class<?> cls) {
+            if (cls.getSuperclass() == java.lang.Record.class
+                    || cls.isAnnotationPresent(JqMapped.class)) return Boolean.TRUE;
+            return isPojoLike(cls) && !isJdkClass(cls);
+        }
+    };
+
+    /**
      * True when {@link #toJqValue(Object, JqMapper)} routes this class through
      * the mapper's mapping dispatch (records, {@code @JqMapped} types, and
      * pojo-like non-JDK classes). Scalars, enums, collections, maps, arrays
@@ -2788,9 +2803,7 @@ public final class TypeConverter {
      * serialization entry point.</p>
      */
     static boolean routesThroughMapping(Class<?> cls) {
-        if (cls.getSuperclass() == java.lang.Record.class
-                || cls.isAnnotationPresent(JqMapped.class)) return true;
-        return isPojoLike(cls) && !isJdkClass(cls);
+        return ROUTES_THROUGH_MAPPING.get(cls);
     }
 
     /**

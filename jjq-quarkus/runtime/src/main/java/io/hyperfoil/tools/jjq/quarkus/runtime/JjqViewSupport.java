@@ -28,18 +28,32 @@ final class JjqViewSupport {
      * @return a provider-local cache
      */
     static Cache cache(JqMapper mapper) {
-        return new Cache(mapper);
+        return new Cache(mapper, true);
+    }
+
+    /**
+     * Create an instance cache bound to one provider's mapper with an
+     * augmentation-resolved fast-exit flag.
+     *
+     * @param mapper  the application mapper carrying the bridge registry
+     * @param enabled whether any view annotation may be present in the app
+     * @return a provider-local cache
+     */
+    static Cache cache(JqMapper mapper, boolean enabled) {
+        return new Cache(mapper, enabled);
     }
 
     /** Provider-local view cache; dies with the singleton on reload. */
     static final class Cache {
 
         private final JqMapper mapper;
+        private final boolean enabled;
         private final ConcurrentHashMap<ResteasyReactiveResourceInfo, MethodViews> cache =
                 new ConcurrentHashMap<>();
 
-        private Cache(JqMapper mapper) {
+        private Cache(JqMapper mapper, boolean enabled) {
             this.mapper = mapper;
+            this.enabled = enabled;
         }
 
         /** View declared on the resource method, or null. */
@@ -60,7 +74,9 @@ final class JjqViewSupport {
         }
 
         private MethodViews views(ResteasyReactiveResourceInfo info) {
-            if (info == null) return null;
+            if (!enabled || info == null) return null;
+            MethodViews existing = cache.get(info);
+            if (existing != null) return existing;
             return cache.computeIfAbsent(info, this::build);
         }
 

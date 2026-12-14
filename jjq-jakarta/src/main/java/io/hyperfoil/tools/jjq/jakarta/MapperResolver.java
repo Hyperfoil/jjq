@@ -30,7 +30,7 @@ public final class MapperResolver {
         if (providers == null) return fallback;
         ContextResolver<JqMapper> resolver =
                 providers.getContextResolver(JqMapper.class, mediaType);
-        if (resolver == null) {
+        if (resolver == null && mediaType != null) {
             resolver = providers.getContextResolver(JqMapper.class, null);
         }
         if (resolver == null) return fallback;

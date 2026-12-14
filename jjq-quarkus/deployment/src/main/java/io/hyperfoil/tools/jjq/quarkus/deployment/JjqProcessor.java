@@ -63,6 +63,7 @@ import io.hyperfoil.tools.jjq.quarkus.runtime.JjqCustomizationRegistry;
 import io.hyperfoil.tools.jjq.quarkus.runtime.JjqEndpointKeys;
 import io.hyperfoil.tools.jjq.quarkus.runtime.JjqRestReplacementMode;
 import io.hyperfoil.tools.jjq.quarkus.runtime.JjqSecureSerializationMode;
+import io.hyperfoil.tools.jjq.quarkus.runtime.JjqViewMode;
 import io.hyperfoil.tools.jjq.value.JqArray;
 import io.hyperfoil.tools.jjq.value.JqNull;
 import io.hyperfoil.tools.jjq.value.JqObject;
@@ -351,6 +352,12 @@ public class JjqProcessor {
             "io.hyperfoil.tools.jjq.quarkus.CustomDeserialization");
     private static final DotName SECURE_FIELD = DotName.createSimple(
             "io.hyperfoil.tools.jjq.quarkus.SecureField");
+    private static final DotName JQ_VIEW = DotName.createSimple(
+            "io.hyperfoil.tools.jjq.mapper.JqView");
+    private static final DotName JSON_VIEW = DotName.createSimple(
+            "com.fasterxml.jackson.annotation.JsonView");
+    private static final DotName JQ_MAPPER_CUSTOMIZER = DotName.createSimple(
+            JqMapperCustomizer.class.getName());
 
     private static final String CLIENT_MAPPER_REGISTRY_NAME = "JjqClientMapperRegistryImpl";
     private static final String CUSTOMIZATION_REGISTRY_NAME = "JjqCustomizationRegistryImpl";
@@ -1170,6 +1177,42 @@ public class JjqProcessor {
                 .runtimeValue(recorder.secureSerializationMode(present))
                 .unremovable()
                 .done();
+    }
+
+    /**
+     * Record whether any view annotation ({@code @JqView}, {@code @JsonView})
+     * or custom bridge/customizer exists, so applications without views skip
+     * the per-request view cache lookup completely.
+     */
+    @BuildStep
+    @Record(ExecutionTime.STATIC_INIT)
+    SyntheticBeanBuildItem recordViewMode(CombinedIndexBuildItem combinedIndex,
+            JjqConfigRecorder recorder) {
+        IndexView index = combinedIndex.getIndex();
+        ClassLoader cl = Thread.currentThread().getContextClassLoader();
+        boolean present = !index.getAnnotations(JQ_VIEW).isEmpty()
+                || !index.getAnnotations(JSON_VIEW).isEmpty()
+                || anyCustomBridgeInIndex(index, cl)
+                || !index.getAllKnownImplementors(JQ_MAPPER_CUSTOMIZER).isEmpty();
+        return SyntheticBeanBuildItem.configure(JjqViewMode.class)
+                .scope(Singleton.class)
+                .runtimeValue(recorder.viewMode(present))
+                .unremovable()
+                .done();
+    }
+
+    private static boolean anyCustomBridgeInIndex(IndexView index, ClassLoader cl) {
+        if (customBridgePresent(index, cl)) {
+            return true;
+        }
+        Set<String> builtIns = builtInBridgeClassNames();
+        for (org.jboss.jandex.ClassInfo info : index.getAllKnownImplementors(ANNOTATION_BRIDGE)) {
+            if (!Modifier.isAbstract(info.flags()) && !info.isInterface()
+                    && !builtIns.contains(info.name().toString())) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**

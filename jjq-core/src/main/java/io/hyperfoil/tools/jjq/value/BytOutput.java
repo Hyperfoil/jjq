@@ -310,6 +310,7 @@ public final class BytOutput {
      * register spilling and prevented hoisting {@code CLEAN_ASCII_ID} and vector
      * constants out of the scan loop (issue #219, #224, #225).</p>
      */
+    @SuppressWarnings("deprecation")
     public void writeJsonString(String s) {
         final int len = s.length();
         ensureCapacity(len * 3 + 14); // worst clean-path reservation + 2 quotes
@@ -324,13 +325,8 @@ public final class BytOutput {
                 // Below 16 chars, fuse the clean-ASCII store into the scan loop
                 // instead of calling String.getBytes (which invokes an
                 // arraycopy stub on JDK < 27 Zen 4, JDK-8376794).
-                for (; i < len; i++) {
-                    char c = scratch[i];
-                    if (CLEAN_ASCII_ID[c & 0xFF] != c) {
-                        break;
-                    }
-                    dst[p++] = (byte) c;
-                }
+                i = writeShortAscii(scratch, len, dst, p);
+                p += i;
             } else {
                 if (ESCAPE_KERNEL_PRESENT) {
                     long res = escapeCharsVector(scratch, len, dst, p);
@@ -348,15 +344,12 @@ public final class BytOutput {
                     }
                 }
                 // [start, i) is all < 0x80, so getBytes' low-byte copy is exact.
+                // Call String.getBytes directly (no wrapper) so C2 sees this
+                // method's own Tier-3 MDO count when deciding to inline it.
                 final int start = i;
-                for (; i < len; i++) {
-                    char c = scratch[i];
-                    if (CLEAN_ASCII_ID[c & 0xFF] != c) {
-                        break;
-                    }
-                }
+                i = scanCleanAscii(scratch, start, len);
                 if (i > start) {
-                    copyAsciiPrefix(s, start, i, dst, p);
+                    s.getBytes(start, i, dst, p);
                     p += i - start;
                 }
             }
@@ -421,6 +414,7 @@ public final class BytOutput {
      *         the cleanliness memo into the escape run instead of
      *         pre-scanning with a pollution-exposed charAt loop)
      */
+    @SuppressWarnings("deprecation")
     public boolean escapeJsonToBytes(String s) {
         final int len = s.length();
         ensureCapacity(len * 3 + 12); // worst case: all escaped + UTF-8 expansion
@@ -435,13 +429,8 @@ public final class BytOutput {
                 // Below 16 chars, fuse the clean-ASCII store into the scan loop
                 // instead of calling String.getBytes (which invokes an
                 // arraycopy stub on JDK < 27 Zen 4, JDK-8376794).
-                for (; i < len; i++) {
-                    char c = scratch[i];
-                    if (CLEAN_ASCII_ID[c & 0xFF] != c) {
-                        break;
-                    }
-                    dst[p++] = (byte) c;
-                }
+                i = writeShortAscii(scratch, len, dst, p);
+                p += i;
             } else {
                 if (ESCAPE_KERNEL_PRESENT) {
                     long res = escapeCharsVector(scratch, len, dst, p);
@@ -458,14 +447,9 @@ public final class BytOutput {
                 }
                 // [start, i) is all < 0x80, so getBytes' low-byte copy is exact.
                 final int start = i;
-                for (; i < len; i++) {
-                    char c = scratch[i];
-                    if (CLEAN_ASCII_ID[c & 0xFF] != c) {
-                        break;
-                    }
-                }
+                i = scanCleanAscii(scratch, start, len);
                 if (i > start) {
-                    copyAsciiPrefix(s, start, i, dst, p);
+                    s.getBytes(start, i, dst, p);
                     p += i - start;
                 }
             }
@@ -553,12 +537,37 @@ public final class BytOutput {
     }
 
     /**
-     * Copies the low byte of {@code s[from, to)} into {@code dst} at {@code dstOff}.
-     * Callers guarantee every char in the range is below 0x80.
+     * Scan clean printable ASCII chars starting at {@code i}. Kept in a tiny
+     * helper (&lt; MaxInlineSize = 35 B) so {@link #writeJsonString} has no
+     * fast-path loop backedges and cannot promote to C2 Tier 4 after ~300
+     * calls before {@code String.getChars}/{@code String.getBytes} warm their
+     * Tier-3 MDOs; C2 still inlines this helper back into {@code writeJsonString}.
      */
-    @SuppressWarnings("deprecation")
-    private static void copyAsciiPrefix(String s, int from, int to, byte[] dst, int dstOff) {
-        s.getBytes(from, to, dst, dstOff);
+    private static int scanCleanAscii(char[] scratch, int i, int len) {
+        for (; i < len; i++) {
+            char c = scratch[i];
+            if (CLEAN_ASCII_ID[c & 0xFF] != c) {
+                break;
+            }
+        }
+        return i;
+    }
+
+    /**
+     * Fused scan-and-store for short (&lt; 16 char) ASCII strings. Kept small
+     * (&le; MaxInlineSize) so C2 inlines it into {@link #writeJsonString}
+     * without adding fast-path backedges that trigger premature Tier-4 promotion.
+     */
+    private static int writeShortAscii(char[] scratch, int len, byte[] dst, int dstOff) {
+        int i = 0;
+        for (; i < len; i++) {
+            char c = scratch[i];
+            if (CLEAN_ASCII_ID[c & 0xFF] != c) {
+                break;
+            }
+            dst[dstOff + i] = (byte) c;
+        }
+        return i;
     }
 
     /** Out-of-line wrapper keeping writeJsonString / escapeJsonToBytes bytecode clean. */

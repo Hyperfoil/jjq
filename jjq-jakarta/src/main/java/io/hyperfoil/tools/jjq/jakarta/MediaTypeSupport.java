@@ -20,11 +20,20 @@ public final class MediaTypeSupport {
      * @return true for {@code application/x-ndjson} / {@code application/stream+json}
      */
     public static boolean isLineDelimited(MediaType mediaType) {
-        if (mediaType == null) {
+        if (mediaType == null || mediaType == MediaType.APPLICATION_JSON_TYPE) {
             return false;
         }
-        return "application".equalsIgnoreCase(mediaType.getType())
-                && ("x-ndjson".equalsIgnoreCase(mediaType.getSubtype())
-                        || "stream+json".equalsIgnoreCase(mediaType.getSubtype()));
+        String subtype = mediaType.getSubtype();
+        if (subtype == null) {
+            return false;
+        }
+        int len = subtype.length();
+        // Fast-exit on "json" (len 4) and other common subtypes without case-folding scans.
+        if (len != 8 && len != 11) {
+            return false;
+        }
+        return (len == 8 ? "x-ndjson".equalsIgnoreCase(subtype)
+                : "stream+json".equalsIgnoreCase(subtype))
+                && "application".equalsIgnoreCase(mediaType.getType());
     }
 }

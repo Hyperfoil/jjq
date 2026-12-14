@@ -2,7 +2,6 @@ package io.hyperfoil.tools.jjq.quarkus.runtime;
 
 import io.hyperfoil.tools.jjq.jakarta.CharsetSupport;
 import io.hyperfoil.tools.jjq.jakarta.JqMappedMessageBodyReader;
-import io.hyperfoil.tools.jjq.jakarta.MapperResolver;
 import io.hyperfoil.tools.jjq.mapper.JqMapper;
 import jakarta.enterprise.inject.Instance;
 import jakarta.inject.Inject;
@@ -81,8 +80,9 @@ public class JjqServerMessageBodyReader implements ServerMessageBodyReader<Objec
      */
     @Inject
     public JjqServerMessageBodyReader(JqMapper mapper, JjqRestReplacementMode mode,
+            JjqViewMode viewMode,
             Instance<JjqCustomizationRegistry> customizations) {
-        this(mapper, mode.enabled(), JjqRegistries.list(customizations));
+        this(mapper, mode.enabled(), viewMode.enabled(), JjqRegistries.list(customizations));
     }
 
     /**
@@ -96,14 +96,19 @@ public class JjqServerMessageBodyReader implements ServerMessageBodyReader<Objec
     }
 
     JjqServerMessageBodyReader(JqMapper mapper, boolean restReplacement) {
-        this(mapper, restReplacement, java.util.List.of());
+        this(mapper, restReplacement, true, java.util.List.of());
     }
 
     JjqServerMessageBodyReader(JqMapper mapper, boolean restReplacement,
             Iterable<JjqCustomizationRegistry> customizations) {
+        this(mapper, restReplacement, true, customizations);
+    }
+
+    JjqServerMessageBodyReader(JqMapper mapper, boolean restReplacement,
+            boolean viewsEnabled, Iterable<JjqCustomizationRegistry> customizations) {
         this.mapper = mapper;
         this.restReplacement = restReplacement;
-        this.views = JjqViewSupport.cache(mapper);
+        this.views = JjqViewSupport.cache(mapper, viewsEnabled);
         this.customizations = new JjqServerCustomization(customizations);
     }
 
@@ -137,10 +142,8 @@ public class JjqServerMessageBodyReader implements ServerMessageBodyReader<Objec
         Type effectiveType = genericType != null ? genericType : type;
         ResteasyReactiveResourceInfo info = context.getResteasyReactiveResourceInfo();
         MediaType requestMediaType = context.getRequestHeaders().getMediaType();
-        JqMapper base = MapperResolver.resolve(
-                context instanceof ResteasyReactiveRequestContext request
-                        ? request.getProviders() : null,
-                mapper, type, requestMediaType);
+        JqMapper base = JjqServerContextResolvers.resolve(
+                context, mapper, type, requestMediaType);
         base = customizations.deserialize(base, effectiveType, info);
         JqMapper effectiveMapper = base.withView(views.parameterView(info, type));
         java.nio.charset.Charset charset;
@@ -194,9 +197,8 @@ public class JjqServerMessageBodyReader implements ServerMessageBodyReader<Objec
         ResteasyReactiveRequestContext request = CurrentRequestManager.get();
         ResteasyReactiveResourceInfo info = request != null
                 ? request.getResteasyReactiveResourceInfo() : null;
-        JqMapper base = MapperResolver.resolve(
-                request != null ? request.getProviders() : null,
-                mapper, type, mediaType);
+        JqMapper base = JjqServerContextResolvers.resolve(
+                request, mapper, type, mediaType);
         base = customizations.deserialize(base, effectiveType, info);
         JqMapper effectiveMapper = base.withView(JjqViewSupport.viewFrom(annotations, base));
         return JqMappedMessageBodyReader.decodeBytes(

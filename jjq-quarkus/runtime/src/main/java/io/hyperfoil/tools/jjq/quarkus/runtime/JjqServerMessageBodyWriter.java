@@ -2,7 +2,6 @@ package io.hyperfoil.tools.jjq.quarkus.runtime;
 
 import io.hyperfoil.tools.jjq.jakarta.CharsetSupport;
 import io.hyperfoil.tools.jjq.jakarta.JqMappedMessageBodyWriter;
-import io.hyperfoil.tools.jjq.jakarta.MapperResolver;
 import io.hyperfoil.tools.jjq.jakarta.MediaTypeSupport;
 import io.hyperfoil.tools.jjq.mapper.JqMapper;
 import io.hyperfoil.tools.jjq.value.BytOutput;
@@ -120,9 +119,10 @@ public class JjqServerMessageBodyWriter implements ServerMessageBodyWriter<Objec
     @Inject
     public JjqServerMessageBodyWriter(JqMapper mapper, JjqRestReplacementMode mode,
             JjqSecureSerializationMode secureSerialization,
+            JjqViewMode viewMode,
             Instance<JjqCustomizationRegistry> customizations) {
         this(mapper, mode.enabled(), secureSerialization.enabled(),
-                JjqRegistries.list(customizations));
+                viewMode.enabled(), JjqRegistries.list(customizations));
     }
 
     /**
@@ -141,15 +141,21 @@ public class JjqServerMessageBodyWriter implements ServerMessageBodyWriter<Objec
 
     JjqServerMessageBodyWriter(JqMapper mapper, boolean restReplacement,
             boolean secureSerialization) {
-        this(mapper, restReplacement, secureSerialization, java.util.List.of());
+        this(mapper, restReplacement, secureSerialization, true, java.util.List.of());
     }
 
     JjqServerMessageBodyWriter(JqMapper mapper, boolean restReplacement,
             boolean secureSerialization, Iterable<JjqCustomizationRegistry> customizations) {
+        this(mapper, restReplacement, secureSerialization, true, customizations);
+    }
+
+    JjqServerMessageBodyWriter(JqMapper mapper, boolean restReplacement,
+            boolean secureSerialization, boolean viewsEnabled,
+            Iterable<JjqCustomizationRegistry> customizations) {
         this.mapper = mapper;
         this.restReplacement = restReplacement;
         this.secureSerialization = secureSerialization;
-        this.views = JjqViewSupport.cache(mapper);
+        this.views = JjqViewSupport.cache(mapper, viewsEnabled);
         this.customizations = new JjqServerCustomization(customizations);
     }
 
@@ -189,10 +195,8 @@ public class JjqServerMessageBodyWriter implements ServerMessageBodyWriter<Objec
         SecurityContext previous = secure ? JjqSecurity.enter(securityContext) : null;
         try {
             MediaType responseMediaType = context.getResponseMediaType();
-            JqMapper base = MapperResolver.resolve(
-                    context instanceof ResteasyReactiveRequestContext request
-                            ? request.getProviders() : null,
-                    mapper, value.getClass(), responseMediaType);
+            JqMapper base = JjqServerContextResolvers.resolve(
+                    context, mapper, value.getClass(), responseMediaType);
             base = customizations.serialize(base,
                     genericType != null ? genericType : value.getClass(), info);
             Class<?> view = views.methodView(info);
@@ -240,9 +244,8 @@ public class JjqServerMessageBodyWriter implements ServerMessageBodyWriter<Objec
                 ? JjqSecurity.enter(request != null ? request.getSecurityContext() : null)
                 : null;
         try {
-            JqMapper base = MapperResolver.resolve(
-                    request != null ? request.getProviders() : null,
-                    mapper, value.getClass(), mediaType);
+            JqMapper base = JjqServerContextResolvers.resolve(
+                    request, mapper, value.getClass(), mediaType);
             if (info != null) {
                 base = customizations.serialize(base,
                         genericType != null ? genericType : value.getClass(), info);

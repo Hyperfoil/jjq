@@ -123,14 +123,18 @@ public final class CharsetSupport {
     }
 
     private static String charsetName(MediaType mediaType) {
-        if (mediaType == null) {
+        if (mediaType == null || mediaType == MediaType.APPLICATION_JSON_TYPE) {
             return null;
         }
-        String name = mediaType.getParameters().get(MediaType.CHARSET_PARAMETER);
+        var params = mediaType.getParameters();
+        if (params.isEmpty()) {
+            return null;
+        }
+        String name = params.get(MediaType.CHARSET_PARAMETER);
         if (name != null) {
             return name;
         }
-        for (var entry : mediaType.getParameters().entrySet()) {
+        for (var entry : params.entrySet()) {
             if (entry.getKey().equalsIgnoreCase(MediaType.CHARSET_PARAMETER)) {
                 return entry.getValue();
             }
