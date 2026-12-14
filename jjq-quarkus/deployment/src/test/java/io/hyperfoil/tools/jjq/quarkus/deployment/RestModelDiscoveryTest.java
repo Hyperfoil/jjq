@@ -20,6 +20,7 @@ import com.fasterxml.jackson.annotation.JsonAnySetter;
 import com.fasterxml.jackson.annotation.JsonCreator;
 import com.fasterxml.jackson.annotation.JsonSubTypes;
 import com.fasterxml.jackson.annotation.JsonTypeInfo;
+import jakarta.json.bind.annotation.JsonbCreator;
 import jakarta.json.bind.annotation.JsonbSubtype;
 import jakarta.json.bind.annotation.JsonbTypeInfo;
 
@@ -120,6 +121,17 @@ class RestModelDiscoveryTest {
     public record JsonbSubA(String a) implements JsonbPolyBase {}
     public record JsonbSubB(int b) implements JsonbPolyBase {}
 
+    public record JsonbCreatorPayload(String value) {}
+    public static class JsonbCreatorModel {
+        public String value;
+        @JsonbCreator
+        public static JsonbCreatorModel from(JsonbCreatorPayload payload) {
+            JsonbCreatorModel model = new JsonbCreatorModel();
+            model.value = payload.value();
+            return model;
+        }
+    }
+
     @Path("/server")
     static class ServerResource {
         @POST
@@ -127,6 +139,13 @@ class RestModelDiscoveryTest {
         @Consumes("application/json")
         @Produces("application/json")
         public JsonbPolyBase jsonbPoly(JsonbPolyBase in) {
+            return in;
+        }
+
+        @POST
+        @Path("/jsonb-creator")
+        @Consumes("application/json")
+        public JsonbCreatorModel jsonbCreator(JsonbCreatorModel in) {
             return in;
         }
 
@@ -420,6 +439,7 @@ class RestModelDiscoveryTest {
                 AnyPojo.class, AnyValue.class,
                 PolyBase.class, SubA.class, SubB.class,
                 JsonbPolyBase.class, JsonbSubA.class, JsonbSubB.class,
+                JsonbCreatorModel.class, JsonbCreatorPayload.class,
                 SseResource.class, SseClient.class, SseModel.class, SseExplicit.class);
 
         RestModelDiscovery.Result res = RestModelDiscovery.discover(index);
@@ -461,6 +481,8 @@ class RestModelDiscoveryTest {
         assertTrue(res.allModelTypes().contains(JsonbPolyBase.class.getName()));
         assertTrue(res.allModelTypes().contains(JsonbSubA.class.getName()));
         assertTrue(res.allModelTypes().contains(JsonbSubB.class.getName()));
+        assertTrue(res.allModelTypes().contains(JsonbCreatorModel.class.getName()));
+        assertTrue(res.allModelTypes().contains(JsonbCreatorPayload.class.getName()));
         assertTrue(res.allModelTypes().contains(SseModel.class.getName()));
         assertTrue(res.allModelTypes().contains(SseExplicit.class.getName()));
         assertTrue(res.readBodyTypes().contains(SseModel.class.getName()));

@@ -65,11 +65,18 @@ public final class NumberFormatConverter implements ValueConverter<Object> {
     }
 
     private static DecimalFormat buildFormatter(String pattern, Locale locale) {
+        DecimalFormat formatter;
         if (pattern.isEmpty() || pattern.equals("##default")) {
-            return (DecimalFormat) NumberFormat.getNumberInstance(locale);
+            NumberFormat instance = NumberFormat.getNumberInstance(locale);
+            if (!(instance instanceof DecimalFormat decimal)) {
+                throw new JqMapperException(
+                        "@JsonbNumberFormat default formatter is not a DecimalFormat for locale "
+                                + locale.toLanguageTag());
+            }
+            formatter = decimal;
+        } else {
+            formatter = new DecimalFormat(pattern, DecimalFormatSymbols.getInstance(locale));
         }
-        DecimalFormat formatter = new DecimalFormat(pattern,
-                DecimalFormatSymbols.getInstance(locale));
         formatter.setParseBigDecimal(true);
         return formatter;
     }

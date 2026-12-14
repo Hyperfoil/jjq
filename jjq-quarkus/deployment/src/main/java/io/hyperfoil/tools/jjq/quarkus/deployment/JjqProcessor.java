@@ -3326,6 +3326,25 @@ public class JjqProcessor {
                 }
             }
         }
+        // package-info classes carry package-level JSON-B annotations read
+        // through Package.getAnnotation by the runtime bridge.
+        for (String packageAnnotation : List.of(
+                "jakarta.json.bind.annotation.JsonbNillable",
+                "jakarta.json.bind.annotation.JsonbDateFormat",
+                "jakarta.json.bind.annotation.JsonbNumberFormat",
+                "jakarta.json.bind.annotation.JsonbTypeAdapter",
+                "jakarta.json.bind.annotation.JsonbVisibility")) {
+            for (AnnotationInstance annotation
+                    : index.getAnnotations(DotName.createSimple(packageAnnotation))) {
+                if (annotation.target() != null
+                        && annotation.target().kind() == AnnotationTarget.Kind.CLASS) {
+                    ClassInfo targetClass = annotation.target().asClass();
+                    if (targetClass.name().local().equals("package-info")) {
+                        roots.add(targetClass.name());
+                    }
+                }
+            }
+        }
 
         // @JqAdapter names its policy methods instead of a converter class:
         // the methods live on the annotated element's declared type, which

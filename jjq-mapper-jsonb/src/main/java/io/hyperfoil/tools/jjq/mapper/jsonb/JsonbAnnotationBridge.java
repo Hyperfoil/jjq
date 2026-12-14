@@ -62,6 +62,9 @@ import java.util.concurrent.ConcurrentHashMap;
  *   <li>{@code @JsonbTypeInfo} / {@code @JsonbSubtype} → polymorphism</li>
  *   <li>{@code @JsonbPropertyOrder} → serialization order</li>
  *   <li>{@code @JsonbDateFormat} → date/time format (field, accessor, type, package)</li>
+ *   <li>{@code @JsonbTypeAdapter} → JsonbAdapter conversion (field, accessor, type, package)</li>
+ *   <li>{@code @JsonbVisibility} → custom PropertyVisibilityStrategy</li>
+ *   <li>{@code @JsonbNumberFormat} → DecimalFormat string formatting for numeric properties</li>
  * </ul>
  *
  * <p>Register via ServiceLoader (automatic when on classpath) or explicitly:</p>
@@ -145,8 +148,8 @@ public class JsonbAnnotationBridge implements AnnotationBridge {
             return nillable.value() ? JqInclude.Include.ALWAYS : JqInclude.Include.NON_NULL;
         }
         JsonbProperty property = candidate.getAnnotation(JsonbProperty.class);
-        if (property != null) {
-            return property.nillable() ? JqInclude.Include.ALWAYS : JqInclude.Include.NON_NULL;
+        if (property != null && property.nillable()) {
+            return JqInclude.Include.ALWAYS;
         }
         return null;
     }
@@ -163,22 +166,10 @@ public class JsonbAnnotationBridge implements AnnotationBridge {
                 return nillable.value() ? JqInclude.Include.ALWAYS : JqInclude.Include.NON_NULL;
             }
         }
-        Set<Class<?>> seen = new LinkedHashSet<>();
-        List<Class<?>> queue = new ArrayList<>(List.of(type.getInterfaces()));
-        for (Class<?> level = type; level != null && level != Object.class;
-                level = level.getSuperclass()) {
-            for (Class<?> iface : level.getInterfaces()) {
-                if (seen.add(iface)) queue.add(iface);
-            }
-        }
-        for (int i = 0; i < queue.size(); i++) {
-            Class<?> iface = queue.get(i);
+        for (Class<?> iface : allInterfaces(type)) {
             JsonbNillable nillable = iface.getAnnotation(JsonbNillable.class);
             if (nillable != null) {
                 return nillable.value() ? JqInclude.Include.ALWAYS : JqInclude.Include.NON_NULL;
-            }
-            for (Class<?> parent : iface.getInterfaces()) {
-                if (seen.add(parent)) queue.add(parent);
             }
         }
         Package pkg = type.getPackage();
@@ -283,7 +274,15 @@ public class JsonbAnnotationBridge implements AnnotationBridge {
         }
         for (AnnotatedElement candidate : selfThenAccessors(element)) {
             JsonbDateFormat format = candidate.getAnnotation(JsonbDateFormat.class);
-            if (format != null) return parseDateFormat(format);
+            if (format != null) {
+                Class<?> valueType = elementType(element);
+                if (valueType != null && !isTemporalType(valueType)) {
+                    throw new JqMapperException("@JsonbDateFormat on " + describe(element)
+                            + ": patterns need a date/time type (Instant, LocalDate/Time/DateTime,"
+                            + " OffsetDateTime, ZonedDateTime)");
+                }
+                return parseDateFormat(format);
+            }
         }
         // Class/package defaults apply to temporal properties only; JSON-B
         // type-level annotations must not fail unrelated string/number fields.
@@ -326,7 +325,10 @@ public class JsonbAnnotationBridge implements AnnotationBridge {
 
     private static boolean isTemporalElement(AnnotatedElement element) {
         Class<?> type = elementType(element);
-        if (type == null) return true;
+        return type == null || isTemporalType(type);
+    }
+
+    private static boolean isTemporalType(Class<?> type) {
         return type == java.time.Instant.class
                 || type == java.time.LocalDate.class
                 || type == java.time.LocalTime.class
@@ -464,7 +466,10 @@ public class JsonbAnnotationBridge implements AnnotationBridge {
             Class<?> level = queue.get(i);
             if (level == null || level == Object.class || !seen.add(level)) continue;
             for (Method method : level.getDeclaredMethods()) {
-                if (method.isSynthetic() || method.isBridge()) continue;
+                if (method.isSynthetic() || method.isBridge()
+                        || java.lang.reflect.Modifier.isStatic(method.getModifiers())) {
+                    continue;
+                }
                 if (method.getName().equals(name)
                         && method.getParameterCount() == parameterCount) {
                     return method;
@@ -573,6 +578,7 @@ public class JsonbAnnotationBridge implements AnnotationBridge {
             adapter = level.getAnnotation(JsonbTypeAdapter.class);
             if (adapter != null) break;
         }
+        boolean packageLevel = false;
         if (adapter == null) {
             for (Class<?> iface : allInterfaces(type)) {
                 adapter = iface.getAnnotation(JsonbTypeAdapter.class);
@@ -581,11 +587,14 @@ public class JsonbAnnotationBridge implements AnnotationBridge {
         }
         if (adapter == null) {
             Package pkg = type.getPackage();
-            if (pkg != null) adapter = pkg.getAnnotation(JsonbTypeAdapter.class);
+            if (pkg != null) {
+                adapter = pkg.getAnnotation(JsonbTypeAdapter.class);
+                packageLevel = adapter != null;
+            }
         }
         if (adapter == null) return null;
         return buildAdapterConverter(adapter.value(), type,
-                "@JsonbTypeAdapter on " + type.getName());
+                "@JsonbTypeAdapter on " + type.getName(), packageLevel);
     }
 
     private static List<Class<?>> allInterfaces(Class<?> type) {
@@ -621,6 +630,12 @@ public class JsonbAnnotationBridge implements AnnotationBridge {
     @SuppressWarnings({"unchecked", "rawtypes"})
     private ValueConverter<?> buildAdapterConverter(Class<?> adapterClass, Class<?> expectedOriginal,
             String where) {
+        return buildAdapterConverter(adapterClass, expectedOriginal, where, false);
+    }
+
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    private ValueConverter<?> buildAdapterConverter(Class<?> adapterClass, Class<?> expectedOriginal,
+            String where, boolean allowMismatch) {
         if (adapterClass == null) {
             throw new JqMapperException(where + ": missing adapter class");
         }
@@ -635,6 +650,7 @@ public class JsonbAnnotationBridge implements AnnotationBridge {
         Class<?> originalClass = rawClass(originalType);
         if (expectedOriginal != null
                 && !boxed(originalClass).isAssignableFrom(boxed(expectedOriginal))) {
+            if (allowMismatch) return null;
             throw new JqMapperException(where + ": adapter Original type "
                     + originalClass.getName() + " does not match " + expectedOriginal.getName());
         }
@@ -707,11 +723,29 @@ public class JsonbAnnotationBridge implements AnnotationBridge {
         Type found = findJsonbAdapterType(adapterClass, env);
         if (!(found instanceof ParameterizedType pt)) return null;
         Type[] args = pt.getActualTypeArguments();
-        if (args.length != 2) return null;
+        if (args.length != 2
+                || !isConcreteAdapterType(args[0])
+                || !isConcreteAdapterType(args[1])) {
+            return null;
+        }
         Type original = resolveType(args[0], env);
         Type adapted = resolveType(args[1], env);
         if (rawClass(original) == null || rawClass(adapted) == null) return null;
         return new Type[]{original, adapted};
+    }
+
+    private static boolean isConcreteAdapterType(Type type) {
+        if (type instanceof Class<?>) return true;
+        if (type instanceof ParameterizedType pt) {
+            for (Type arg : pt.getActualTypeArguments()) {
+                if (!isConcreteAdapterType(arg)) return false;
+            }
+            return true;
+        }
+        if (type instanceof java.lang.reflect.GenericArrayType array) {
+            return isConcreteAdapterType(array.getGenericComponentType());
+        }
+        return false; // TypeVariable, WildcardType, unresolved
     }
 
     private static Type findJsonbAdapterType(Type current, Map<TypeVariable<?>, Type> env) {
@@ -921,26 +955,36 @@ public class JsonbAnnotationBridge implements AnnotationBridge {
         return null;
     }
 
+    @Override
+    public boolean supportsTypeConverters() {
+        return true;
+    }
+
+    @Override
+    public boolean hasVisibilityStrategy(Class<?> type) {
+        return findVisibility(type) != null;
+    }
+
     private PropertyVisibilityStrategy visibilityStrategy(Class<?> type) {
+        JsonbVisibility visibility = findVisibility(type);
+        if (visibility == null) return null;
+        return (PropertyVisibilityStrategy) instantiate(visibility.value(),
+                "@JsonbVisibility on " + type.getName());
+    }
+
+    private static JsonbVisibility findVisibility(Class<?> type) {
         JsonbVisibility visibility = null;
         for (Class<?> level = type; level != null && level != Object.class;
                 level = level.getSuperclass()) {
             visibility = level.getAnnotation(JsonbVisibility.class);
-            if (visibility != null) break;
+            if (visibility != null) return visibility;
         }
-        if (visibility == null) {
-            for (Class<?> iface : allInterfaces(type)) {
-                visibility = iface.getAnnotation(JsonbVisibility.class);
-                if (visibility != null) break;
-            }
+        for (Class<?> iface : allInterfaces(type)) {
+            visibility = iface.getAnnotation(JsonbVisibility.class);
+            if (visibility != null) return visibility;
         }
-        if (visibility == null) {
-            Package pkg = type.getPackage();
-            if (pkg != null) visibility = pkg.getAnnotation(JsonbVisibility.class);
-        }
-        if (visibility == null) return null;
-        return (PropertyVisibilityStrategy) instantiate(visibility.value(),
-                "@JsonbVisibility on " + type.getName());
+        Package pkg = type.getPackage();
+        return pkg == null ? null : pkg.getAnnotation(JsonbVisibility.class);
     }
 
     @Override

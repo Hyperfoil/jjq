@@ -150,6 +150,7 @@ public final class JqMapper {
     /** Cached bridge-declared whole-type converters (absent marker included). */
     private final ConcurrentHashMap<Class<?>, Object> bridgedTypeConverters =
             new ConcurrentHashMap<>();
+    private final boolean hasBridgeTypeConverters;
     private static final Object NO_BRIDGE_TYPE_CONVERTER = new Object();
     // Resolved @JsonValue/@JsonCreator handlers per enum class (empty = none present).
     private final ConcurrentHashMap<Class<?>, Optional<TypeConverter.EnumHandlers>> enumHandlers =
@@ -251,6 +252,8 @@ public final class JqMapper {
                 && !this.mappingDefaults.hasOverrides();
         this.registeredConverters = registeredConverters;
         this.hasRegisteredConverters = !registeredConverters.isEmpty();
+        this.hasBridgeTypeConverters = bridges != null
+                && bridges.stream().anyMatch(AnnotationBridge::supportsTypeConverters);
         this.mixins = mixins;
         this.hasMixIns = !mixins.isEmpty();
         this.registeredMappings = List.copyOf(registeredMappings);
@@ -291,6 +294,7 @@ public final class JqMapper {
         this.mappingDefaults = base.mappingDefaults;
         this.registeredConverters = base.registeredConverters;
         this.hasRegisteredConverters = base.hasRegisteredConverters;
+        this.hasBridgeTypeConverters = base.hasBridgeTypeConverters;
         this.mixins = base.mixins;
         this.hasMixIns = base.hasMixIns;
         this.registeredMappings = base.registeredMappings;
@@ -593,6 +597,11 @@ public final class JqMapper {
      */
     ValueConverter<?> registeredConverter(Class<?> type) {
         return registeredConverters.get(type);
+    }
+
+    /** Cheap guard: true when any bridge can supply whole-type converters. */
+    boolean hasBridgeTypeConverters() {
+        return hasBridgeTypeConverters;
     }
 
     /** Cached bridge-declared whole-type converter for a target type, or null. */
@@ -1462,6 +1471,7 @@ public final class JqMapper {
      */
     private boolean gatedType(Class<?> type) {
         return (hasRegisteredConverters && registeredConverters.containsKey(type))
+                || (hasBridgeTypeConverters && bridgeTypeConverterFor(type) != null)
                 || (hasMixIns && mixins.containsKey(type));
     }
 

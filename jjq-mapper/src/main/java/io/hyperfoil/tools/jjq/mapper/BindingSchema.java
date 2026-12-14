@@ -473,6 +473,14 @@ public final class BindingSchema {
             return unsupported(raw, type, bridges, mapper,
                     "Java array '" + raw.getSimpleName() + "' has no object binding");
         }
+        if (mapper.registeredConverter(raw) != null) {
+            return unsupported(raw, type, bridges, mapper,
+                    "'" + raw.getSimpleName() + "' uses a registered converter");
+        }
+        if (mapper.hasBridgeTypeConverters() && mapper.bridgeTypeConverterFor(raw) != null) {
+            return unsupported(raw, type, bridges, mapper,
+                    "'" + raw.getSimpleName() + "' uses a bridge type converter");
+        }
         if (raw.isEnum()) {
             return unsupported(raw, type, bridges, mapper,
                     "enum '" + raw.getSimpleName() + "' binds as a scalar, not an object");
@@ -520,6 +528,9 @@ public final class BindingSchema {
             // back-pointers would stay null (issue #291 review).
             reasons.add("reference-linked property graph "
                     + "(@JsonManagedReference/@JsonBackReference)");
+        }
+        if (mapping.hasBridgeVisibility()) {
+            reasons.add("bridge visibility strategy controls property access");
         }
 
         Construction construction;

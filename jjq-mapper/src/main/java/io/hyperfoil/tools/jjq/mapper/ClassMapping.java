@@ -125,6 +125,8 @@ final class ClassMapping<T> implements Mapping<T> {
     /** Jackson @JsonIgnoreProperties(ignoreUnknown = true) per type
      *  (issue #285): strict mode never fails this type's unknown keys. */
     private final boolean ignoresUnknown;
+    /** True when a bridge visibility strategy controls this type's accessors. */
+    private final boolean bridgeVisibility;
     /** True when the type has no serializable properties, any-getter, @JsonValue or discriminator (#294). */
     private final boolean emptyBean;
     /** Serialized (non-ignored, non-skipSerialize) fields in emission order. */
@@ -171,6 +173,8 @@ final class ClassMapping<T> implements Mapping<T> {
                          boolean hasManagedRefs) {
         this.ignoresUnknown = mixinIgnoresUnknown
                 || (bridges != null && bridges.stream().anyMatch(b -> b.ignoresUnknownProperties(type)));
+        this.bridgeVisibility = bridges != null
+                && bridges.stream().anyMatch(b -> b.hasVisibilityStrategy(type));
         this.type = type;
         this.fields = fields;
         this.constructor = constructor;
@@ -377,6 +381,13 @@ final class ClassMapping<T> implements Mapping<T> {
      * so the type stays on the tree path.
      */
     boolean hasUnwrappedFields() { return unwrappedFields.length > 0; }
+
+    /**
+     * True when a bridge visibility strategy (JSON-B {@code @JsonbVisibility})
+     * controls field/method visibility for this type: direct readers cannot
+     * bake that access choice and stay on the reflective tree path.
+     */
+    boolean hasBridgeVisibility() { return bridgeVisibility; }
 
     /**
      * Create a ClassMapping by introspecting a record class.
@@ -1462,8 +1473,11 @@ final class ClassMapping<T> implements Mapping<T> {
         for (Class<?> level = type; level != null && level != Object.class;
                 level = level.getSuperclass()) {
             for (Method method : level.getDeclaredMethods()) {
-                if (method.isSynthetic() || method.isBridge()) continue;
-                if (method.getParameterCount() == 0 && candidates.contains(method.getName())) {
+                if (method.isSynthetic() || method.isBridge()
+                        || Modifier.isStatic(method.getModifiers())) continue;
+                if (method.getParameterCount() == 0
+                        && method.getReturnType() != void.class
+                        && candidates.contains(method.getName())) {
                     return method;
                 }
             }
@@ -1478,7 +1492,8 @@ final class ClassMapping<T> implements Mapping<T> {
         for (Class<?> level = type; level != null && level != Object.class;
                 level = level.getSuperclass()) {
             for (Method method : level.getDeclaredMethods()) {
-                if (method.isSynthetic() || method.isBridge()) continue;
+                if (method.isSynthetic() || method.isBridge()
+                        || Modifier.isStatic(method.getModifiers())) continue;
                 if (method.getParameterCount() != 1 || !method.getName().equals(methodName)) continue;
                 Class<?> param = method.getParameterTypes()[0];
                 if (param.equals(fieldType)) return method;

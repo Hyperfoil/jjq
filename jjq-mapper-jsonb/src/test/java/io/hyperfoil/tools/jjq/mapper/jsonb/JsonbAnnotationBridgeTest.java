@@ -176,6 +176,33 @@ class JsonbAnnotationBridgeTest {
                 mapper.toJqValue(new NillableRecord(null, null, null)).toJsonString());
     }
 
+    @JsonbNillable(true)
+    record NillableRenamed(@JsonbProperty("full_name") String name) {}
+
+    record DefaultRenamed(@JsonbProperty("full_name") String name) {}
+
+    static class GetterNillablePojo {
+        @JsonbProperty("wire")
+        private String value;
+
+        public GetterNillablePojo() {}
+
+        @JsonbNillable(true)
+        public String getValue() { return value; }
+
+        public void setValue(String value) { this.value = value; }
+    }
+
+    @Test
+    void jsonbPropertyRenameDoesNotOverrideNillableOrDefaultInclusion() {
+        assertEquals("{\"full_name\":null}",
+                mapper.toJqValue(new NillableRenamed(null)).toJsonString());
+        assertEquals("{\"full_name\":null}",
+                mapper.toJqValue(new DefaultRenamed(null)).toJsonString());
+        GetterNillablePojo p = new GetterNillablePojo();
+        assertEquals("{\"wire\":null}", mapper.toJqValue(p).toJsonString());
+    }
+
     static class BarePropertyPojo {
         private String hidden = "x";
         @JsonbProperty
@@ -448,6 +475,57 @@ class JsonbAnnotationBridgeTest {
                 JqValues.parse("{\"price\":\"9c\"}"), AdaptedWallet.class));
     }
 
+    public static class ColorAdapter implements JsonbAdapter<Color, String> {
+        @Override public String adaptToJson(Color value) {
+            return value == Color.RED ? "r" : "b";
+        }
+        @Override public Color adaptFromJson(String value) {
+            return "r".equals(value) ? Color.RED : Color.BLUE;
+        }
+    }
+
+    @JsonbTypeAdapter(ColorAdapter.class)
+    enum Color { RED, BLUE }
+
+    public static class ShapeAdapter implements JsonbAdapter<Shape, String> {
+        @Override public String adaptToJson(Shape value) {
+            return "circle:" + ((Circle) value).radius();
+        }
+        @Override public Shape adaptFromJson(String value) {
+            return new Circle(value.substring("circle:".length()));
+        }
+    }
+
+    @JsonbTypeAdapter(ShapeAdapter.class)
+    interface Shape {}
+
+    record Circle(String radius) implements Shape {}
+
+    record Palette(java.util.List<Color> colors,
+                   java.util.Map<String, Color> byName,
+                   java.util.Optional<Color> favorite,
+                   java.util.List<Shape> shapes) {}
+
+    @Test
+    void jsonbTypeAdapterOnEnumAndInterfaceWorksInContainers() {
+        Palette palette = new Palette(
+                java.util.List.of(Color.RED, Color.BLUE),
+                new java.util.LinkedHashMap<>(java.util.Map.of("primary", Color.RED)),
+                java.util.Optional.of(Color.BLUE),
+                java.util.List.of(new Circle("2")));
+        String json = mapper.toJqValue(palette).toJsonString();
+        assertEquals("{\"colors\":[\"r\",\"b\"],\"byName\":{\"primary\":\"r\"},"
+                + "\"favorite\":\"b\",\"shapes\":[\"circle:2\"]}", json);
+        assertEquals(palette, mapper.fromJqValue(JqValues.parse(json), Palette.class));
+    }
+
+    @Test
+    void bridgeTypeConverterAndVisibilityTypesAreNotDirectReaderEligible() {
+        assertFalse(mapper.bindingSchemaFor(AdaptedMoney.class).eligibleForDirectReader());
+        assertFalse(mapper.bindingSchemaFor(MethodsOnlyPojo.class).eligibleForDirectReader());
+        assertFalse(mapper.bindingSchemaFor(FieldsOnlyPojo.class).eligibleForDirectReader());
+    }
+
     // ---- Tier 2: @JsonbVisibility ----
 
     public static class FieldsOnlyStrategy implements PropertyVisibilityStrategy {
@@ -526,6 +604,25 @@ class JsonbAnnotationBridgeTest {
         assertEquals(new ClassFormatted("x", new BigDecimal("12.30")), mapper.fromJqValue(
                 JqValues.parse("{\"label\":\"x\",\"amount\":\"12.30\"}"),
                 ClassFormatted.class));
+    }
+
+    record DefaultLocaleNumber(@JsonbNumberFormat(locale = "de-DE") BigDecimal amount) {}
+
+    @Test
+    void jsonbNumberFormatDefaultPatternKeepsBigDecimalPrecision() {
+        BigDecimal large = new BigDecimal("12345678901234567890.123");
+        DefaultLocaleNumber n = new DefaultLocaleNumber(large);
+        String json = mapper.toJqValue(n).toJsonString();
+        DefaultLocaleNumber parsed = mapper.fromJqValue(
+                JqValues.parse(json), DefaultLocaleNumber.class);
+        assertEquals(0, large.compareTo(parsed.amount()));
+    }
+
+    record DateFormatOnNumber(@JsonbDateFormat("yyyy") int day) {}
+
+    @Test
+    void jsonbDateFormatOnNumberFailsFast() {
+        assertThrows(JqMapperException.class, () -> mapper.toJqValue(new DateFormatOnNumber(1)));
     }
 
     // ---- annotationNames ----

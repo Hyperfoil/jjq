@@ -327,6 +327,13 @@ public final class TypeConverter {
                         value == null ? JqNull.NULL : value, mapper);
             }
         }
+        if (mapper != null && mapper.hasBridgeTypeConverters()) {
+            ValueConverter<?> bridged = mapper.bridgeTypeConverterFor(targetType);
+            if (bridged != null) {
+                return ((ValueConverter) bridged).fromJqValue(
+                        value == null ? JqNull.NULL : value, mapper);
+            }
+        }
         return switch (kind) {
             case OPTIONAL -> {
                 if (value == null || value instanceof JqNull) yield Optional.empty();
@@ -1420,6 +1427,13 @@ public final class TypeConverter {
                         value == null ? JqNull.NULL : value, mapper);
             }
         }
+        if (mapper != null && mapper.hasBridgeTypeConverters()) {
+            ValueConverter<?> bridged = mapper.bridgeTypeConverterFor(targetType);
+            if (bridged != null) {
+                return ((ValueConverter) bridged).fromJqValue(
+                        value == null ? JqNull.NULL : value, mapper);
+            }
+        }
         Kind kind = resolveKind(targetType, genericType);
         if (kind != Kind.DEFAULT) {
             return convert(value, kind, targetType, genericType, mapper);
@@ -2447,6 +2461,13 @@ public final class TypeConverter {
                 return wire instanceof JqString s ? s.stringValue() : wire.toJsonString();
             }
         }
+        if (mapper != null && key != null && mapper.hasBridgeTypeConverters()) {
+            ValueConverter<?> bridged = mapper.bridgeTypeConverterFor(key.getClass());
+            if (bridged != null) {
+                JqValue wire = ((ValueConverter) bridged).toJqValue(key, mapper);
+                return wire instanceof JqString s ? s.stringValue() : wire.toJsonString();
+            }
+        }
         if (key instanceof Enum<?> constant) {
             JqValue wire = toJqValue(constant, mapper);
             return wire instanceof JqString s ? s.stringValue() : wire.toJsonString();
@@ -2569,6 +2590,12 @@ public final class TypeConverter {
             ValueConverter<?> registered = mapper.registeredConverter(value.getClass());
             if (registered != null) {
                 return ((ValueConverter) registered).toJqValue(value, mapper);
+            }
+        }
+        if (mapper != null && mapper.hasBridgeTypeConverters()) {
+            ValueConverter<?> bridged = mapper.bridgeTypeConverterFor(value.getClass());
+            if (bridged != null) {
+                return ((ValueConverter) bridged).toJqValue(value, mapper);
             }
         }
         if (value instanceof String s) return JqString.of(s);

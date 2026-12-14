@@ -14,4 +14,20 @@ public class JsonbRichResource {
     public JsonbRich echo(JsonbRich body) {
         return body;
     }
+
+    @POST
+    @Path("/boxed")
+    @Consumes(MediaType.APPLICATION_JSON)
+    @Produces(MediaType.APPLICATION_JSON)
+    public JsonbBoxed boxed(JsonbBoxed body) {
+        return body;
+    }
+
+    @POST
+    @Path("/visible")
+    @Consumes(MediaType.APPLICATION_JSON)
+    @Produces(MediaType.APPLICATION_JSON)
+    public JsonbVisibilityPojo visible(JsonbVisibilityPojo body) {
+        return body;
+    }
 }

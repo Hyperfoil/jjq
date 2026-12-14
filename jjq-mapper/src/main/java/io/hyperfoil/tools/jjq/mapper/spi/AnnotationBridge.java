@@ -579,6 +579,30 @@ public interface AnnotationBridge {
     }
 
     /**
+     * Whether this bridge can provide whole-type converters through
+     * {@link #resolveTypeConverter(Class)}. Mappers use this cheap flag to
+     * skip per-value bridge converter lookups on hot conversion paths when
+     * no such bridge is registered.
+     *
+     * @return true when {@code resolveTypeConverter} may return a converter
+     */
+    default boolean supportsTypeConverters() {
+        return false;
+    }
+
+    /**
+     * Whether a bridge visibility strategy governs the mapped type. Used by
+     * direct-reader eligibility to keep strategy-driven access on the
+     * reflective path.
+     *
+     * @param type the mapped type
+     * @return true when visibility is controlled by a bridge strategy
+     */
+    default boolean hasVisibilityStrategy(Class<?> type) {
+        return false;
+    }
+
+    /**
      * Numeric format specification declared by this bridge (e.g. JSON-B
      * {@code @JsonbNumberFormat}). Only consulted for numeric properties.
      *

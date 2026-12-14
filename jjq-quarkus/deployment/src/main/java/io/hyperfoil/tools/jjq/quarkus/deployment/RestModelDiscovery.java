@@ -73,6 +73,8 @@ public final class RestModelDiscovery {
             DotName.createSimple("com.fasterxml.jackson.annotation.JsonCreator");
     private static final DotName JQ_CREATOR =
             DotName.createSimple("io.hyperfoil.tools.jjq.mapper.JqCreator");
+    private static final DotName JSONB_CREATOR =
+            DotName.createSimple("jakarta.json.bind.annotation.JsonbCreator");
     private static final DotName JQ_TYPE =
             DotName.createSimple("io.hyperfoil.tools.jjq.mapper.JqType");
     private static final DotName JQ_KEYS =
@@ -453,7 +455,8 @@ public final class RestModelDiscovery {
                 }
                 if (method.name().equals("<init>")
                         || method.hasDeclaredAnnotation(JSON_CREATOR)
-                        || method.hasDeclaredAnnotation(JQ_CREATOR)) {
+                        || method.hasDeclaredAnnotation(JQ_CREATOR)
+                        || method.hasDeclaredAnnotation(JSONB_CREATOR)) {
                     for (Type paramType : method.parameterTypes()) {
                         collectReferencedClasses(paramType, worklist);
                     }
@@ -529,7 +532,8 @@ public final class RestModelDiscovery {
                     continue;
                 }
                 if (hasReflectAnnotation(method, JSON_CREATOR)
-                        || hasReflectAnnotation(method, JQ_CREATOR)) {
+                        || hasReflectAnnotation(method, JQ_CREATOR)
+                        || hasReflectAnnotation(method, JSONB_CREATOR)) {
                     collectReflectTypesQuietly(method::getGenericParameterTypes, worklist);
                     continue;
                 }

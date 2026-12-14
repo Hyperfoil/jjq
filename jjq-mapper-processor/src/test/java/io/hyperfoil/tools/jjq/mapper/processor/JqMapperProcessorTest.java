@@ -6582,6 +6582,217 @@ class JqMapperProcessorTest {
         assertFalse(out.contains("secret"), out);
     }
 
+    @Test
+    void generatedMapping_jsonbPropertyRenameKeepsNillableAndDefaultInclusion() throws Exception {
+        String source = """
+                package test;
+
+                import io.hyperfoil.tools.jjq.mapper.JqMapped;
+                import jakarta.json.bind.annotation.JsonbNillable;
+                import jakarta.json.bind.annotation.JsonbProperty;
+
+                @JqMapped
+                @JsonbNillable(true)
+                public record RenamedNillable(@JsonbProperty("full_name") String name) {}
+                """;
+        String plain = """
+                package test;
+
+                import io.hyperfoil.tools.jjq.mapper.JqMapped;
+                import jakarta.json.bind.annotation.JsonbProperty;
+
+                @JqMapped
+                public record RenamedDefault(@JsonbProperty("full_name") String name) {}
+                """;
+        URLClassLoader loader = compileSources(
+                new String[]{"test.RenamedNillable", "test.RenamedDefault"},
+                new String[]{source, plain});
+        Class<?> withNillable = Class.forName("test.RenamedNillable", true, loader);
+        Class<?> defaulted = Class.forName("test.RenamedDefault", true, loader);
+        JqMapper mapper = JqMapper.create();
+        assertEquals("{\"full_name\":null}", mapper.toJqValue(
+                withNillable.getConstructor(String.class).newInstance((Object) null)).toJsonString());
+        assertEquals("{\"full_name\":null}", mapper.toJqValue(
+                defaulted.getConstructor(String.class).newInstance((Object) null)).toJsonString());
+    }
+
+    @Test
+    void generatedMapping_jsonbDateOnNumberFailsCompile() throws Exception {
+        String source = """
+                package test;
+
+                import io.hyperfoil.tools.jjq.mapper.JqMapped;
+                import jakarta.json.bind.annotation.JsonbDateFormat;
+
+                @JqMapped
+                public record JsonbDateOnInt(@JsonbDateFormat("yyyy") int day) {}
+                """;
+        com.google.testing.compile.Compilation compilation =
+                com.google.testing.compile.Compiler.javac()
+                        .withProcessors(new JqMapperProcessor())
+                        .compile(com.google.testing.compile.JavaFileObjects.forSourceString(
+                                "test.JsonbDateOnInt", source));
+        com.google.testing.compile.CompilationSubject.assertThat(compilation).failed();
+        com.google.testing.compile.CompilationSubject.assertThat(compilation)
+                .hadErrorContaining("patterns need a date/time type");
+    }
+
+    @Test
+    void generatedMapping_jsonbSupertypeAdapterOnSubtypeField() throws Exception {
+        String shape = """
+                package test;
+                public interface AdapterShape {}
+                """;
+        String circle = """
+                package test;
+                public record AdapterCircle(String radius) implements AdapterShape {}
+                """;
+        String adapter = """
+                package test;
+
+                import jakarta.json.bind.adapter.JsonbAdapter;
+
+                public class AdapterShapeText implements JsonbAdapter<AdapterShape, String> {
+                    @Override public String adaptToJson(AdapterShape value) {
+                        return "circle:" + ((AdapterCircle) value).radius();
+                    }
+                    @Override public AdapterShape adaptFromJson(String text) {
+                        return new AdapterCircle(text.substring(7));
+                    }
+                }
+                """;
+        String holder = """
+                package test;
+
+                import io.hyperfoil.tools.jjq.mapper.JqMapped;
+                import jakarta.json.bind.annotation.JsonbTypeAdapter;
+
+                @JqMapped
+                public record AdapterHolder(@JsonbTypeAdapter(AdapterShapeText.class)
+                                            AdapterCircle shape) {}
+                """;
+        URLClassLoader loader = compileSources(
+                new String[]{"test.AdapterShape", "test.AdapterCircle",
+                        "test.AdapterShapeText", "test.AdapterHolder"},
+                new String[]{shape, circle, adapter, holder});
+        Class<?> holderClass = Class.forName("test.AdapterHolder", true, loader);
+        Class<?> circleClass = Class.forName("test.AdapterCircle", true, loader);
+        Object circleObj = circleClass.getConstructor(String.class).newInstance("2");
+        Object holderObj = holderClass.getConstructor(circleClass).newInstance(circleObj);
+        JqMapper mapper = JqMapper.create();
+        assertEquals("{\"shape\":\"circle:2\"}", mapper.toJqValue(holderObj).toJsonString());
+        Object back = mapper.fromJqValue(
+                JqValues.parse("{\"shape\":\"circle:2\"}"), holderClass);
+        assertEquals("2", circleClass.getMethod("radius").invoke(
+                holderClass.getMethod("shape").invoke(back)));
+    }
+
+    @Test
+    void generatedMapping_jsonbSubtypeAdapterOnSupertypeFieldFailsCompile() throws Exception {
+        String source = """
+                package test;
+
+                import io.hyperfoil.tools.jjq.mapper.JqMapped;
+                import jakarta.json.bind.adapter.JsonbAdapter;
+                import jakarta.json.bind.annotation.JsonbTypeAdapter;
+
+                public record BadAdapterHolder(
+                        @JsonbTypeAdapter(CircleOnlyAdapter.class) AdapterShape shape) {}
+
+                interface AdapterShape {}
+                record AdapterCircle(String radius) implements AdapterShape {}
+                class CircleOnlyAdapter implements JsonbAdapter<AdapterCircle, String> {
+                    @Override public String adaptToJson(AdapterCircle v) { return v.radius(); }
+                    @Override public AdapterCircle adaptFromJson(String s) { return new AdapterCircle(s); }
+                }
+                """;
+        String source2 = source.replace("public record BadAdapterHolder",
+                "@JqMapped public record BadAdapterHolder");
+        com.google.testing.compile.Compilation compilation =
+                com.google.testing.compile.Compiler.javac()
+                        .withProcessors(new JqMapperProcessor())
+                        .compile(com.google.testing.compile.JavaFileObjects.forSourceString(
+                                "test.BadAdapterHolder", source2));
+        com.google.testing.compile.CompilationSubject.assertThat(compilation).failed();
+    }
+
+    @Test
+    void generatedMapping_jsonbUnresolvedGenericAdapterFailsCompile() throws Exception {
+        String source = """
+                package test;
+
+                import io.hyperfoil.tools.jjq.mapper.JqMapped;
+                import jakarta.json.bind.adapter.JsonbAdapter;
+                import jakarta.json.bind.annotation.JsonbTypeAdapter;
+
+                @JqMapped
+                public record GenericAdapterHolder(
+                        @JsonbTypeAdapter(GenericAdapter.class) String value) {}
+
+                class GenericAdapter<T> implements JsonbAdapter<T, String> {
+                    @Override public String adaptToJson(T v) { return String.valueOf(v); }
+                    @Override public T adaptFromJson(String s) { return null; }
+                }
+                """;
+        com.google.testing.compile.Compilation compilation =
+                com.google.testing.compile.Compiler.javac()
+                        .withProcessors(new JqMapperProcessor())
+                        .compile(com.google.testing.compile.JavaFileObjects.forSourceString(
+                                "test.GenericAdapterHolder", source));
+        com.google.testing.compile.CompilationSubject.assertThat(compilation).failed();
+        com.google.testing.compile.CompilationSubject.assertThat(compilation)
+                .hadErrorContaining("must declare concrete JsonbAdapter");
+    }
+
+    @Test
+    void generatedMapping_jsonbIgnoredFieldSkipsBridgeConverterHelper() throws Exception {
+        String source = """
+                package test;
+
+                import io.hyperfoil.tools.jjq.mapper.JqMapped;
+                import jakarta.json.bind.adapter.JsonbAdapter;
+                import jakarta.json.bind.annotation.JsonbTransient;
+                import jakarta.json.bind.annotation.JsonbTypeAdapter;
+
+                @JqMapped
+                public record IgnoredAdapterField(
+                        String kept,
+                        @JsonbTransient @JsonbTypeAdapter(BadAdapter.class) String broken) {}
+
+                class BadAdapter implements JsonbAdapter<String, String> {
+                    public BadAdapter(String required) {}
+                    @Override public String adaptToJson(String v) { return v; }
+                    @Override public String adaptFromJson(String s) { return s; }
+                }
+                """;
+        Class<?> recordClass = compileAndLoad("test.IgnoredAdapterField", source);
+        JqMapper mapper = JqMapper.create();
+        Object r = mapper.fromJqValue(
+                JqValues.parse("{\"kept\":\"k\",\"broken\":\"b\"}"), recordClass);
+        assertEquals("k", recordClass.getMethod("kept").invoke(r));
+        assertNull(recordClass.getMethod("broken").invoke(r));
+        assertEquals("{\"kept\":\"k\"}", mapper.toJqValue(r).toJsonString());
+    }
+
+    @Test
+    void generatedMapping_jsonbDefaultPackageHelperCompiles() throws Exception {
+        String source = """
+                import io.hyperfoil.tools.jjq.mapper.JqMapped;
+                import jakarta.json.bind.annotation.JsonbNumberFormat;
+                import java.math.BigDecimal;
+
+                @JqMapped
+                public record DefaultPkgFormatted(@JsonbNumberFormat("#0.00") BigDecimal amount) {}
+                """;
+        URLClassLoader loader = compileSources(
+                new String[]{"DefaultPkgFormatted"}, new String[]{source});
+        Class<?> recordClass = Class.forName("DefaultPkgFormatted", true, loader);
+        JqMapper mapper = JqMapper.create();
+        Object r = recordClass.getConstructor(java.math.BigDecimal.class)
+                .newInstance(new java.math.BigDecimal("12.3"));
+        assertEquals("{\"amount\":\"12.30\"}", mapper.toJqValue(r).toJsonString());
+    }
+
     private static java.util.Map<String, Long> linkedMap(Object... kv) {
         var m = new java.util.LinkedHashMap<String, Long>();
         for (int i = 0; i < kv.length; i += 2) {
