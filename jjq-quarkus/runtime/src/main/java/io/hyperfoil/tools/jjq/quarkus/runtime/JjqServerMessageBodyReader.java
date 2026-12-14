@@ -4,6 +4,7 @@ import io.hyperfoil.tools.jjq.jakarta.CharsetSupport;
 import io.hyperfoil.tools.jjq.jakarta.JqMappedMessageBodyReader;
 import io.hyperfoil.tools.jjq.jakarta.MapperResolver;
 import io.hyperfoil.tools.jjq.mapper.JqMapper;
+import jakarta.enterprise.inject.Instance;
 import jakarta.inject.Inject;
 import jakarta.inject.Singleton;
 import jakarta.ws.rs.Consumes;
@@ -69,7 +70,7 @@ public class JjqServerMessageBodyReader implements ServerMessageBodyReader<Objec
     private final JqMapper mapper;
     private final boolean restReplacement;
     private final JjqViewSupport.Cache views;
-    private final JjqCustomization customizations = new JjqCustomization();
+    private final JjqServerCustomization customizations;
 
     /**
      * Creates the reader bound to the application's shared mapper and
@@ -79,8 +80,9 @@ public class JjqServerMessageBodyReader implements ServerMessageBodyReader<Objec
      * @param mode the resolved {@code quarkus.jjq.rest-replacement} mode
      */
     @Inject
-    public JjqServerMessageBodyReader(JqMapper mapper, JjqRestReplacementMode mode) {
-        this(mapper, mode.enabled());
+    public JjqServerMessageBodyReader(JqMapper mapper, JjqRestReplacementMode mode,
+            Instance<JjqCustomizationRegistry> customizations) {
+        this(mapper, mode.enabled(), JjqRegistries.list(customizations));
     }
 
     /**
@@ -94,9 +96,15 @@ public class JjqServerMessageBodyReader implements ServerMessageBodyReader<Objec
     }
 
     JjqServerMessageBodyReader(JqMapper mapper, boolean restReplacement) {
+        this(mapper, restReplacement, java.util.List.of());
+    }
+
+    JjqServerMessageBodyReader(JqMapper mapper, boolean restReplacement,
+            Iterable<JjqCustomizationRegistry> customizations) {
         this.mapper = mapper;
         this.restReplacement = restReplacement;
         this.views = JjqViewSupport.cache(mapper);
+        this.customizations = new JjqServerCustomization(customizations);
     }
 
     int cachedMode(Class<?> type, Type genericType) {

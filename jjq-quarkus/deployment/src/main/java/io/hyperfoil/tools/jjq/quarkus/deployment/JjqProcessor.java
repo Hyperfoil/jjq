@@ -55,6 +55,9 @@ import io.hyperfoil.tools.jjq.quarkus.runtime.JjqMapperCustomizers;
 import io.hyperfoil.tools.jjq.quarkus.runtime.JqMapperCustomizer;
 import io.hyperfoil.tools.jjq.quarkus.runtime.JjqBuildTimeConfig;
 import io.hyperfoil.tools.jjq.quarkus.runtime.JjqConfigRecorder;
+import io.hyperfoil.tools.jjq.quarkus.runtime.JjqClientMapperRegistry;
+import io.hyperfoil.tools.jjq.quarkus.runtime.JjqCustomizationRegistry;
+import io.hyperfoil.tools.jjq.quarkus.runtime.JjqEndpointKeys;
 import io.hyperfoil.tools.jjq.quarkus.runtime.JjqRestReplacementMode;
 import io.hyperfoil.tools.jjq.quarkus.runtime.JjqSecureSerializationMode;
 import io.hyperfoil.tools.jjq.value.JqString;
@@ -75,7 +78,6 @@ import io.quarkus.deployment.annotations.Record;
 import io.quarkus.deployment.builditem.CombinedIndexBuildItem;
 import io.quarkus.deployment.builditem.FeatureBuildItem;
 import io.quarkus.deployment.builditem.nativeimage.ReflectiveClassBuildItem;
-import io.quarkus.deployment.builditem.nativeimage.ReflectiveMethodBuildItem;
 import io.quarkus.deployment.pkg.builditem.CurateOutcomeBuildItem;
 import io.quarkus.maven.dependency.ResolvedDependency;
 import io.quarkus.gizmo2.ClassOutput;
@@ -317,6 +319,9 @@ public class JjqProcessor {
             "io.hyperfoil.tools.jjq.quarkus.CustomDeserialization");
     private static final DotName SECURE_FIELD = DotName.createSimple(
             "io.hyperfoil.tools.jjq.quarkus.SecureField");
+
+    private static final String CLIENT_MAPPER_REGISTRY_NAME = "JjqClientMapperRegistryImpl";
+    private static final String CUSTOMIZATION_REGISTRY_NAME = "JjqCustomizationRegistryImpl";
 
     /** Jandex name of the bridge SPI, for custom-bridge detection (issue #295). */
     private static final DotName ANNOTATION_BRIDGE =
@@ -728,39 +733,271 @@ public class JjqProcessor {
         return pkg + binary.replace('$', '_') + "_JqMapping";
     }
 
+    private record ClientMapperEntry(Class<?> clientClass, MethodDesc method,
+            boolean takesMapper) {
+    }
+
+    private record CustomizationEntry(String packageName, String key, boolean serialize,
+            Class<?> functionClass) {
+    }
+
     /**
-     * Register {@code @ClientObjectMapper} static methods for native-image
-     * reflection: the client providers invoke them to build a per-interface
-     * mapper (issue #296).
+     * Generate the {@code @ClientObjectMapper} registry: each annotated
+     * static method becomes a direct {@code invokestatic} in a CDI bean, so
+     * runtime lookup is reflection-free and misses are O(1) (issue #296).
      */
     @BuildStep
-    void registerClientObjectMappers(CombinedIndexBuildItem combinedIndex,
-            BuildProducer<ReflectiveMethodBuildItem> reflective) {
+    void generateClientMapperRegistry(CombinedIndexBuildItem combinedIndex,
+            BuildProducer<GeneratedBeanBuildItem> generatedBeans) {
+        ClassLoader loader = Thread.currentThread().getContextClassLoader();
+        Map<String, MethodInfo> byClient = new LinkedHashMap<>();
         for (AnnotationInstance instance : combinedIndex.getIndex().getAnnotations(CLIENT_OBJECT_MAPPER)) {
-            if (instance.target().kind() == AnnotationTarget.Kind.METHOD) {
-                reflective.produce(new ReflectiveMethodBuildItem(instance.target().asMethod()));
+            if (instance.target().kind() != AnnotationTarget.Kind.METHOD) continue;
+            MethodInfo method = instance.target().asMethod();
+            String owner = method.declaringClass().name().toString();
+            if (owner.contains("$Companion")) continue;
+            if (!Modifier.isStatic(method.flags()) || !Modifier.isPublic(method.flags())) {
+                throw new IllegalStateException("@ClientObjectMapper method " + method
+                        + " must be public static");
             }
+            if (!method.returnType().name().toString().equals(JqMapper.class.getName())) {
+                throw new IllegalStateException("@ClientObjectMapper method " + method
+                        + " must return JqMapper");
+            }
+            if (method.parametersCount() > 1
+                    || (method.parametersCount() == 1 && !method.parameterType(0).name()
+                            .toString().equals(JqMapper.class.getName()))) {
+                throw new IllegalStateException("@ClientObjectMapper method " + method
+                        + " must take no arguments or one JqMapper");
+            }
+            if (byClient.putIfAbsent(owner, method) != null) {
+                throw new IllegalStateException("Only one @ClientObjectMapper method is allowed on "
+                        + owner);
+            }
+        }
+        Map<String, List<ClientMapperEntry>> byPackage = new LinkedHashMap<>();
+        for (MethodInfo method : byClient.values()) {
+            String owner = method.declaringClass().name().toString();
+            Class<?> clientClass;
+            try {
+                clientClass = Class.forName(owner, false, loader);
+            } catch (ClassNotFoundException e) {
+                throw new IllegalStateException("Cannot load REST client interface " + owner, e);
+            }
+            requireAccessible(clientClass, clientClass.getPackageName(), "REST client interface");
+            List<Class<?>> params = method.parametersCount() == 0
+                    ? List.of() : List.of(JqMapper.class);
+            MethodDesc desc = MethodDesc.of(clientClass, method.name(), JqMapper.class, params);
+            byPackage.computeIfAbsent(clientClass.getPackageName(), key -> new ArrayList<>())
+                    .add(new ClientMapperEntry(clientClass, desc, !params.isEmpty()));
+        }
+
+        ClassOutput output = new GeneratedBeanGizmo2Adaptor(generatedBeans);
+        for (var group : byPackage.entrySet()) {
+            List<ClientMapperEntry> entries = group.getValue();
+            Gizmo.create(output).withDebugInfo(false).withParameters(false)
+                    .class_(className(group.getKey(), CLIENT_MAPPER_REGISTRY_NAME), cc -> {
+                        cc.implements_(JjqClientMapperRegistry.class);
+                        cc.addAnnotation(Singleton.class);
+                        cc.defaultConstructor();
+                        cc.method("mapper", mc -> {
+                            mc.returning(JqMapper.class);
+                            var clientClass = mc.parameter("clientClass", Class.class);
+                            var defaultMapper = mc.parameter("defaultMapper", JqMapper.class);
+                            mc.body(bc -> {
+                                for (ClientMapperEntry entry : entries) {
+                                    bc.if_(bc.invokeVirtual(MethodDesc.of(Object.class, "equals",
+                                                    boolean.class, Object.class),
+                                            clientClass, Const.of(entry.clientClass())),
+                                            then -> {
+                                                LocalVar result = then.localVar("mapper",
+                                                        then.invokeStatic(entry.method(),
+                                                                entry.takesMapper()
+                                                                        ? List.of(defaultMapper)
+                                                                        : List.of()));
+                                                then.if_(then.isNull(result), missing -> missing.throw_(
+                                                        JqMapperException.class,
+                                                        Const.of("@ClientObjectMapper on "
+                                                                + entry.clientClass().getName()
+                                                                + " returned null")));
+                                                then.return_(result);
+                                            });
+                                }
+                                bc.return_(Const.ofNull(JqMapper.class));
+                            });
+                        });
+                        cc.method("isEmpty", mc -> {
+                            mc.returning(boolean.class);
+                            mc.body(bc -> bc.return_(Const.of(false)));
+                        });
+                    });
         }
     }
 
     /**
-     * Register the no-arg constructors of {@code @CustomSerialization} /
-     * {@code @CustomDeserialization} functions; the providers instantiate
-     * them reflectively once per endpoint (issue #296).
+     * Generate direct constructors for {@code @CustomSerialization} /
+     * {@code @CustomDeserialization} functions (issue #296). The registry
+     * keys method ids and class names; no runtime annotation or constructor
+     * reflection remains.
      */
     @BuildStep
-    void registerCustomMapperFunctions(CombinedIndexBuildItem combinedIndex,
-            BuildProducer<ReflectiveClassBuildItem> reflective) {
-        for (DotName annotation : List.of(CUSTOM_SERIALIZATION, CUSTOM_DESERIALIZATION)) {
-            for (AnnotationInstance instance : combinedIndex.getIndex().getAnnotations(annotation)) {
-                AnnotationValue value = instance.value();
-                if (value != null && value.kind() == AnnotationValue.Kind.CLASS) {
-                    reflective.produce(ReflectiveClassBuildItem
-                            .builder(value.asClass().name().toString())
-                            .constructors().build());
-                }
+    void generateCustomizationRegistry(CombinedIndexBuildItem combinedIndex,
+            BuildProducer<GeneratedBeanBuildItem> generatedBeans) {
+        List<CustomizationEntry> entries = new ArrayList<>();
+        collectCustomizationEntries(combinedIndex.getIndex(), CUSTOM_SERIALIZATION,
+                true, entries);
+        collectCustomizationEntries(combinedIndex.getIndex(), CUSTOM_DESERIALIZATION,
+                false, entries);
+
+        Map<String, List<CustomizationEntry>> byPackage = new LinkedHashMap<>();
+        for (CustomizationEntry entry : entries) {
+            byPackage.computeIfAbsent(entry.packageName(), key -> new ArrayList<>()).add(entry);
+        }
+        ClassOutput output = new GeneratedBeanGizmo2Adaptor(generatedBeans);
+        for (var group : byPackage.entrySet()) {
+            List<CustomizationEntry> packageEntries = group.getValue();
+            Gizmo.create(output).withDebugInfo(false).withParameters(false)
+                    .class_(className(group.getKey(), CUSTOMIZATION_REGISTRY_NAME), cc -> {
+                        cc.implements_(JjqCustomizationRegistry.class);
+                        cc.addAnnotation(Singleton.class);
+                        cc.defaultConstructor();
+                        emitCustomizationLookup(cc, "serializer", true, packageEntries);
+                        emitCustomizationLookup(cc, "deserializer", false, packageEntries);
+                        cc.method("isEmpty", mc -> {
+                            mc.returning(boolean.class);
+                            mc.body(bc -> bc.return_(Const.of(false)));
+                        });
+                    });
+        }
+    }
+
+    private static String className(String packageName, String simpleName) {
+        return packageName == null || packageName.isEmpty()
+                ? simpleName : packageName + '.' + simpleName;
+    }
+
+    private static void collectCustomizationEntries(IndexView index, DotName annotation,
+            boolean serialize, List<CustomizationEntry> entries) {
+        ClassLoader loader = Thread.currentThread().getContextClassLoader();
+        for (AnnotationInstance instance : index.getAnnotations(annotation)) {
+            AnnotationValue value = instance.value();
+            if (value == null || value.kind() != AnnotationValue.Kind.CLASS) continue;
+            String functionName = value.asClass().name().toString();
+            Class<?> functionClass;
+            try {
+                functionClass = Class.forName(functionName, false, loader);
+            } catch (ClassNotFoundException e) {
+                throw new IllegalStateException("Cannot load custom mapper function "
+                        + functionName, e);
+            }
+            if (!java.util.function.BiFunction.class.isAssignableFrom(functionClass)
+                    || functionClass.isInterface()
+                    || Modifier.isAbstract(functionClass.getModifiers())
+                    || !Modifier.isPublic(functionClass.getModifiers())) {
+                throw new IllegalStateException(annotation + " function " + functionName
+                        + " must be a public concrete BiFunction");
+            }
+            try {
+                functionClass.getConstructor();
+            } catch (NoSuchMethodException e) {
+                throw new IllegalStateException(annotation + " function " + functionName
+                        + " must have a public no-arg constructor", e);
+            }
+            AnnotationTarget target = instance.target();
+            String key;
+            String owner;
+            if (target.kind() == AnnotationTarget.Kind.METHOD) {
+                key = methodId(target.asMethod());
+                owner = target.asMethod().declaringClass().name().toString();
+            } else if (target.kind() == AnnotationTarget.Kind.CLASS) {
+                key = target.asClass().name().toString();
+                owner = key;
+            } else {
+                continue;
+            }
+            String targetPackage = packageOf(owner);
+            requireAccessible(functionClass, targetPackage, "custom mapper function");
+            entries.add(new CustomizationEntry(targetPackage, key, serialize, functionClass));
+        }
+    }
+
+    private static void requireAccessible(Class<?> type, String generatedPackage, String what) {
+        for (Class<?> current = type; current != null; current = current.getEnclosingClass()) {
+            int modifiers = current.getModifiers();
+            if (Modifier.isPrivate(modifiers)) {
+                throw new IllegalStateException(what + " " + type.getName()
+                        + " is private; the generated registry cannot access it");
+            }
+            if (!Modifier.isPublic(modifiers)
+                    && !current.getPackageName().equals(generatedPackage)) {
+                throw new IllegalStateException(what + " " + type.getName()
+                        + " is not public and lives in another package; make it public");
             }
         }
+    }
+
+    private static String packageOf(String className) {
+        int dot = className.lastIndexOf('.');
+        return dot < 0 ? "" : className.substring(0, dot);
+    }
+
+    private static void emitCustomizationLookup(
+            io.quarkus.gizmo2.creator.ClassCreator cc, String name, boolean serialize,
+            List<CustomizationEntry> entries) {
+        cc.method(name, mc -> {
+            mc.returning(java.util.function.BiFunction.class);
+            var key = mc.parameter("key", String.class);
+            mc.body(bc -> {
+                for (CustomizationEntry entry : entries) {
+                    if (entry.serialize() != serialize) continue;
+                    bc.if_(bc.invokeVirtual(MethodDesc.of(String.class, "equals",
+                                    boolean.class, Object.class),
+                            Const.of(entry.key()), key),
+                            then -> then.return_(then.new_(entry.functionClass())));
+                }
+                bc.return_(Const.ofNull(java.util.function.BiFunction.class));
+            });
+        });
+    }
+
+    private static String methodId(MethodInfo method) {
+        String[] params = new String[method.parametersCount()];
+        for (int i = 0; i < params.length; i++) {
+            params[i] = binaryName(method.parameterType(i));
+        }
+        return JjqEndpointKeys.methodId(method.declaringClass().name().toString(),
+                method.name(), params);
+    }
+
+    private static String binaryName(Type type) {
+        if (type.kind() == Type.Kind.ARRAY) {
+            return arrayDescriptor(type.asArrayType().component());
+        }
+        return type.name().toString();
+    }
+
+    private static String arrayDescriptor(Type component) {
+        if (component.kind() == Type.Kind.ARRAY) {
+            return "[" + arrayDescriptor(component.asArrayType().component());
+        }
+        return switch (component.kind()) {
+            case PRIMITIVE -> "[" + primitiveDescriptor(
+                    component.asPrimitiveType().primitive());
+            default -> "[L" + component.name() + ";";
+        };
+    }
+
+    private static char primitiveDescriptor(org.jboss.jandex.PrimitiveType.Primitive primitive) {
+        return switch (primitive) {
+            case BOOLEAN -> 'Z';
+            case BYTE -> 'B';
+            case CHAR -> 'C';
+            case SHORT -> 'S';
+            case INT -> 'I';
+            case LONG -> 'J';
+            case FLOAT -> 'F';
+            case DOUBLE -> 'D';
+        };
     }
 
     @BuildStep

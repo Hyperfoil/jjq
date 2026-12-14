@@ -55,6 +55,11 @@ final class PolyGeneratedWrapper<T> extends GeneratedMapping<T> {
     }
 
     @Override
+    public boolean supportsSecureFields() {
+        return delegate.supportsSecureFields();
+    }
+
+    @Override
     public T fromJqValue(JqValue value, JqMapper mapper) {
         return delegate.fromJqValue(value, mapper);
     }
@@ -66,7 +71,7 @@ final class PolyGeneratedWrapper<T> extends GeneratedMapping<T> {
 
     @Override
     public void appendJson(T instance, StringBuilder sb, JqMapper mapper) {
-        if (mapper.activeView() != null) {
+        if (mapper.activeView() != null || mapper.secureFieldFilter() != null) {
             toJqValue(instance, mapper).appendTo(sb);
             return;
         }
@@ -82,7 +87,7 @@ final class PolyGeneratedWrapper<T> extends GeneratedMapping<T> {
 
     @Override
     public void appendJsonBytes(T instance, BytOutput out, JqMapper mapper) {
-        if (mapper.activeView() != null) {
+        if (mapper.activeView() != null || mapper.secureFieldFilter() != null) {
             toJqValue(instance, mapper).appendToBytes(out);
             return;
         }

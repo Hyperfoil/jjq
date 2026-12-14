@@ -38,9 +38,13 @@
   variant from the application mapper. `ContextResolver<JqMapper>` is
   honored by the portable and Quarkus server/client providers, and
   `@ClientObjectMapper` on a REST client static method selects a mapper
-  per interface. `@SecureField` hides role-guarded properties using the
-  JAX-RS `SecurityContext`, with `@EnableSecureSerialization` /
-  `@DisableSecureSerialization` method and class overrides.
+  per interface. Both hooks are resolved through build-time generated
+  registries that call the mapper methods/construct the functions directly,
+  with no runtime reflection. `@SecureField` hides role-guarded properties
+  using the JAX-RS `SecurityContext`, with `@EnableSecureSerialization` /
+  `@DisableSecureSerialization` method and class overrides; generated
+  `@JqMapped` mappings emit role guards while unguarded types keep their
+  direct-to-bytes path.
 - `jjq-quarkus`: mapper customization and configuration parity (issue #295).
   Applications can now customize the CDI mapper with `JqMapperCustomizer`
   beans (priority-ordered, run once before `build()`), or replace it

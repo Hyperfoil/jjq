@@ -175,6 +175,11 @@ A client-specific mapper wins over a client-context `ContextResolver`, which
 wins over the application mapper. Methods and classes may also carry
 `@CustomSerialization` / `@CustomDeserialization`.
 
+Both hooks are resolved through build-time generated direct calls: the
+extension validates the annotated methods/functions and emits a registry bean
+that invokes the static mapper or constructs the function without runtime
+reflection or reflective-registration metadata.
+
 ### Role-guarded properties
 
 `@SecureField(rolesAllowed = ...)` hides a record component, field, or getter
@@ -186,11 +191,14 @@ public record Account(String id,
 ```
 
 Filtering applies to nested beans and runs on serialization only; request
-bodies still bind the property. `@DisableSecureSerialization` on a resource
+bodies still bind the property. An explicit `rolesAllowed = {}` fails closed
+(no caller sees the property). `@DisableSecureSerialization` on a resource
 method or class turns it off, and `@EnableSecureSerialization` on a method
 overrides a class-level disable. The check uses
 `SecurityContext.isUserInRole`, so it follows whatever authentication
-mechanism (Quarkus Security, custom filters) populated the request.
+mechanism (Quarkus Security, custom filters) populated the request. Generated
+`@JqMapped` mappings emit role guards; types without `@SecureField` keep their
+direct-to-bytes fast path.
 
 ## Views (`@JsonView` / `@JqView`)
 

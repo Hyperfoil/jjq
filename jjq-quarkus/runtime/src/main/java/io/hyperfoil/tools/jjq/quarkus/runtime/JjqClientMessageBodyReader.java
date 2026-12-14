@@ -2,11 +2,13 @@ package io.hyperfoil.tools.jjq.quarkus.runtime;
 
 import io.hyperfoil.tools.jjq.jakarta.CharsetSupport;
 import io.hyperfoil.tools.jjq.jakarta.JqMappedMessageBodyReader;
+import io.hyperfoil.tools.jjq.jakarta.ViewSupport;
 import io.hyperfoil.tools.jjq.mapper.JqMapper;
 import io.hyperfoil.tools.jjq.mapper.JqMapperException;
 import io.hyperfoil.tools.jjq.value.JqNull;
 import io.hyperfoil.tools.jjq.value.JqValue;
 import io.hyperfoil.tools.jjq.value.JqValues;
+import jakarta.enterprise.inject.Instance;
 import jakarta.inject.Inject;
 import jakarta.ws.rs.Consumes;
 import jakarta.ws.rs.ProcessingException;
@@ -20,6 +22,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.lang.annotation.Annotation;
 import java.lang.reflect.Type;
+import java.util.List;
 
 /**
  * Quarkus REST Client {@link MessageBodyReader} for {@code @JqMapped}
@@ -58,7 +61,7 @@ public class JjqClientMessageBodyReader implements ClientMessageBodyReader<Objec
     private final JqMapper mapper;
     private final boolean restReplacement;
     private final JjqClientMappers clientMappers;
-    private final JjqCustomization customizations = new JjqCustomization();
+    private final JjqCustomization customizations;
 
     /**
      * Creates the client reader bound to the application's shared mapper and
@@ -68,8 +71,11 @@ public class JjqClientMessageBodyReader implements ClientMessageBodyReader<Objec
      * @param mode the resolved {@code quarkus.jjq.rest-replacement} mode
      */
     @Inject
-    public JjqClientMessageBodyReader(JqMapper mapper, JjqRestReplacementMode mode) {
-        this(mapper, mode.enabled());
+    public JjqClientMessageBodyReader(JqMapper mapper, JjqRestReplacementMode mode,
+            Instance<JjqClientMapperRegistry> clientMappers,
+            Instance<JjqCustomizationRegistry> customizations) {
+        this(mapper, mode.enabled(), JjqRegistries.list(clientMappers),
+                JjqRegistries.list(customizations));
     }
 
     /**
@@ -79,13 +85,20 @@ public class JjqClientMessageBodyReader implements ClientMessageBodyReader<Objec
      * @param mapper the {@link JqMapper}
      */
     public JjqClientMessageBodyReader(JqMapper mapper) {
-        this(mapper, false);
+        this(mapper, false, List.of(), List.of());
     }
 
     JjqClientMessageBodyReader(JqMapper mapper, boolean restReplacement) {
+        this(mapper, restReplacement, List.of(), List.of());
+    }
+
+    JjqClientMessageBodyReader(JqMapper mapper, boolean restReplacement,
+            Iterable<JjqClientMapperRegistry> clientMappers,
+            Iterable<JjqCustomizationRegistry> customizations) {
         this.mapper = mapper;
         this.restReplacement = restReplacement;
-        this.clientMappers = new JjqClientMappers(mapper);
+        this.clientMappers = new JjqClientMappers(mapper, clientMappers);
+        this.customizations = new JjqCustomization(customizations);
     }
 
     private int cachedMode(Class<?> type, Type genericType) {
@@ -130,8 +143,7 @@ public class JjqClientMessageBodyReader implements ClientMessageBodyReader<Objec
         JqMapper base = clientMappers.resolve(context, type, mediaType);
         base = customizations.deserialize(base, effectiveType,
                 context != null ? context.getInvokedMethod() : null);
-        JqMapper effectiveMapper = base.withView(
-                JjqViewSupport.viewFrom(annotations, base));
+        JqMapper effectiveMapper = base.withView(ViewSupport.viewFrom(annotations, base));
         try {
             Object result;
             if (bytes.length == 0) {

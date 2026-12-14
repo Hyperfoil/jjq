@@ -74,7 +74,10 @@ final class MappingCodeGenerator {
         sb.append("public final class ").append(mappingClassName);
         sb.append(" extends GeneratedMapping<").append(recordSimpleName).append("> {\n\n");
 
+        boolean hasSecureFields = components.stream()
+                .anyMatch(c -> !c.ignored() && c.secureRoles() != null);
         emitViewSupport(sb, components, creator, required);
+        emitSecureSupport(sb, components);
 
         // Slow-path direct lookups: with no @JqField program anywhere in the
         // bound fields (and no delegating creator), the object-shape gate
@@ -254,28 +257,33 @@ final class MappingCodeGenerator {
                 }
             }
         }
-        generateToJqValue(sb, recordSimpleName, components, anyInfo, wires);
+        generateToJqValue(sb, recordSimpleName, components, anyInfo, wires, hasSecureFields);
 
-        // appendJson method — direct-to-JSON, bypasses JqValue tree
-        generateAppendJson(sb, recordSimpleName, components, anyInfo, mappedTypeNames, wires);
-        boolean buffered = !anyInfo.hasGetter() && components.stream()
-                .filter(c -> !c.ignored() && !c.skipSerialize())
-                .allMatch(c -> c.converterClass() == null && c.adapter() == null && !c.stringShape()
-                        && (c.format() != null
-                                || isDirectBufferedType(c.typeName(), c.nestedMapped(), mappedTypeNames, wires)));
-        if (buffered) {
-            emitBufferedWriterOptIn(sb);
-            generateAppendJson(sb, recordSimpleName, components, anyInfo, "CharOutput", mappedTypeNames, wires);
+        // Secured types stream through the filtered tree; keeping the direct
+        // emitters would require duplicating every guard in each writer.
+        boolean buffered = false;
+        if (!hasSecureFields) {
+            // appendJson method — direct-to-JSON, bypasses JqValue tree
+            generateAppendJson(sb, recordSimpleName, components, anyInfo, mappedTypeNames, wires);
+            buffered = !anyInfo.hasGetter() && components.stream()
+                    .filter(c -> !c.ignored() && !c.skipSerialize())
+                    .allMatch(c -> c.converterClass() == null && c.adapter() == null && !c.stringShape()
+                            && (c.format() != null
+                                    || isDirectBufferedType(c.typeName(), c.nestedMapped(), mappedTypeNames, wires)));
+            if (buffered) {
+                emitBufferedWriterOptIn(sb);
+                generateAppendJson(sb, recordSimpleName, components, anyInfo, "CharOutput", mappedTypeNames, wires);
+            }
+
+            // appendJsonBytes method — direct-to-bytes, bypasses JqValue tree
+            generateAppendJsonBytes(sb, recordSimpleName, components, anyInfo, mappedTypeNames, wires);
+
+            // Body seams for the polymorphic wrapper: brace-less field emission
+            // with separator tracking (the wrapper appends the discriminator
+            // last, matching the tree path's injection order).
+            generateAppendJsonBody(sb, recordSimpleName, components, anyInfo, mappedTypeNames, wires);
+            generateAppendJsonBytesBody(sb, recordSimpleName, components, anyInfo, mappedTypeNames, wires);
         }
-
-        // appendJsonBytes method — direct-to-bytes, bypasses JqValue tree
-        generateAppendJsonBytes(sb, recordSimpleName, components, anyInfo, mappedTypeNames, wires);
-
-        // Body seams for the polymorphic wrapper: brace-less field emission
-        // with separator tracking (the wrapper appends the discriminator
-        // last, matching the tree path's injection order).
-        generateAppendJsonBody(sb, recordSimpleName, components, anyInfo, mappedTypeNames, wires);
-        generateAppendJsonBytesBody(sb, recordSimpleName, components, anyInfo, mappedTypeNames, wires);
 
         // type() method
         sb.append("    @Override\n");
@@ -367,7 +375,7 @@ final class MappingCodeGenerator {
                     JqMapperProcessor.fieldProgram(p.jsonName()),
                     false, false, "ALWAYS", p.converterClass(), false, false,
                     false, false, null, p.converterField(), java.util.List.of(), null, false,
-                    p.views()));
+                    p.views(), null));
         }
         return list;
     }
@@ -1142,6 +1150,47 @@ final class MappingCodeGenerator {
         emitPojoRequiredViews(sb, required, properties, creator);
     }
 
+    /** Secure-field constants + supportsSecureFields for generated records. */
+    private static void emitSecureSupport(StringBuilder sb,
+            List<JqMapperProcessor.ComponentInfo> components) {
+        sb.append("    @Override\n");
+        sb.append("    public boolean supportsSecureFields() { return true; }\n\n");
+        for (var comp : components) {
+            if (comp.ignored() || comp.secureRoles() == null) continue;
+            emitRoleConstant(sb, comp.name(), comp.secureRoles());
+        }
+    }
+
+    /** Secure-field constants + supportsSecureFields for generated POJOs. */
+    private static void emitPojoSecureSupport(StringBuilder sb,
+            List<JqMapperProcessor.PropertyInfo> properties) {
+        sb.append("    @Override\n");
+        sb.append("    public boolean supportsSecureFields() { return true; }\n\n");
+        for (var prop : properties) {
+            if (prop.ignored() || prop.secureRoles() == null) continue;
+            emitRoleConstant(sb, prop.name(), prop.secureRoles());
+        }
+    }
+
+    private static void emitRoleConstant(StringBuilder sb, String name, java.util.List<String> roles) {
+        sb.append("    private static final String[] ").append(rolesConst(name)).append(" = ");
+        if (roles.isEmpty()) {
+            sb.append("new String[0]");
+        } else {
+            sb.append("new String[] { ");
+            for (int i = 0; i < roles.size(); i++) {
+                if (i > 0) sb.append(", ");
+                sb.append('"').append(escapeJava(roles.get(i))).append('"');
+            }
+            sb.append(" }");
+        }
+        sb.append(";\n");
+    }
+
+    private static String rolesConst(String name) {
+        return "_ROLES_" + name.toUpperCase(java.util.Locale.ROOT);
+    }
+
     private static void emitViewConstants(StringBuilder sb,
             java.util.Map<String, java.util.List<String>> byName, String prefix) {
         for (var entry : byName.entrySet()) {
@@ -1249,14 +1298,20 @@ final class MappingCodeGenerator {
 
     private static void generateToJqValue(StringBuilder sb, String recordSimpleName,
                                             List<JqMapperProcessor.ComponentInfo> components,
-                                            JqMapperProcessor.AnyInfo anyInfo, EnumWires wires) {
+                                            JqMapperProcessor.AnyInfo anyInfo, EnumWires wires,
+                                            boolean secureFields) {
         int activeCount = (int) components.stream().filter(c -> !c.ignored()).count();
         boolean hasInclusion = components.stream()
                 .anyMatch(c -> !c.ignored() && !"ALWAYS".equals(c.inclusion()));
 
         sb.append("    @Override\n");
         sb.append("    public JqValue toJqValue(").append(recordSimpleName).append(" instance, JqMapper mapper) {\n");
-        sb.append("        if (mapper.activeView() != null) return toJqValueWithView(instance, mapper);\n");
+        if (secureFields) {
+            sb.append("        if (mapper.activeView() != null || mapper.secureFieldFilter() != null)"
+                    + " return toJqValueWithView(instance, mapper);\n");
+        } else {
+            sb.append("        if (mapper.activeView() != null) return toJqValueWithView(instance, mapper);\n");
+        }
 
         if (!hasInclusion && !anyInfo.hasGetter()) {
             // Fast path: no inclusion filtering, keys unique — use putUnchecked
@@ -1315,7 +1370,12 @@ final class MappingCodeGenerator {
         for (var comp : components) {
             if (comp.ignored() || comp.skipSerialize()) continue;
             String vc = viewExpr(comp.name(), comp.views());
-            sb.append("        if (GeneratedMapping.viewAllows(mapper, ").append(vc).append(")) {\n");
+            sb.append("        if (GeneratedMapping.viewAllows(mapper, ").append(vc);
+            if (comp.secureRoles() != null) {
+                sb.append(") && GeneratedMapping.secureAllows(mapper, ")
+                  .append(rolesConst(comp.name())).append(")");
+            }
+            sb.append(comp.secureRoles() != null ? ") {\n" : ")) {\n");
             if ("ALWAYS".equals(comp.inclusion())) {
                 sb.append("            _b.putUnchecked(\"").append(escapeJava(comp.jsonName()))
                   .append("\", ");
@@ -2396,7 +2456,7 @@ final class MappingCodeGenerator {
                 "_anyValue", "_anyValue", valueTypeName, null, false, false,
                 null, null, false, "ALWAYS", null, false, false,
                 false, false, false, false, null, null, java.util.List.of(), null, false, false,
-                null);
+                null, null);
     }
 
     /** Return the Java default value literal for a type name. */
@@ -2692,7 +2752,10 @@ final class MappingCodeGenerator {
         sb.append(" */\n");
         sb.append("public final class ").append(mappingClassName);
         sb.append(" extends GeneratedMapping<").append(classSimpleName).append("> {\n\n");
+        boolean hasSecureFields = properties.stream()
+                .anyMatch(p -> !p.ignored() && p.secureRoles() != null);
         emitPojoViewSupport(sb, properties, creator, required, builder != null);
+        emitPojoSecureSupport(sb, properties);
 
         // Static JqProgram fields for custom @JqField expressions only;
         // direct fields use tryGet with interned literal keys (no program needed)
@@ -3120,6 +3183,9 @@ final class MappingCodeGenerator {
         if (builder == null) {
             sb.append("        if (mapper.activeView() != null) return toJqValueWithView(instance, mapper);\n");
         }
+        if (hasSecureFields) {
+            sb.append("        if (mapper.secureFieldFilter() != null) return toJqValueWithView(instance, mapper);\n");
+        }
 
         if (!hasInclusion && !anyInfo.hasGetter()) {
             // Fast path: no inclusion filtering
@@ -3169,28 +3235,31 @@ final class MappingCodeGenerator {
         }
 
         sb.append("    }\n\n");
-        if (builder == null) {
+        if (builder == null || hasSecureFields) {
             generatePojoToJqValueWithView(sb, classSimpleName, properties, anyInfo, wires);
         }
 
-        // appendJson — direct-to-JSON, bypasses JqValue tree
-        generateAppendJsonForPojo(sb, classSimpleName, properties, anyInfo, mappedTypeNames, wires);
-        boolean buffered = !anyInfo.hasGetter() && properties.stream()
-                .filter(p -> !p.ignored() && !p.skipSerialize() && resolvePojoReadExpr(p) != null)
-                .allMatch(p -> p.converterClass() == null && p.adapter() == null && !p.stringShape()
-                        && (p.format() != null
-                                || isDirectBufferedType(p.typeName(), p.nestedMapped(), mappedTypeNames, wires)));
-        if (buffered) {
-            emitBufferedWriterOptIn(sb);
-            generateAppendJsonForPojo(sb, classSimpleName, properties, anyInfo, "CharOutput", mappedTypeNames, wires);
+        boolean buffered = false;
+        if (!hasSecureFields) {
+            // appendJson — direct-to-JSON, bypasses JqValue tree
+            generateAppendJsonForPojo(sb, classSimpleName, properties, anyInfo, mappedTypeNames, wires);
+            buffered = !anyInfo.hasGetter() && properties.stream()
+                    .filter(p -> !p.ignored() && !p.skipSerialize() && resolvePojoReadExpr(p) != null)
+                    .allMatch(p -> p.converterClass() == null && p.adapter() == null && !p.stringShape()
+                            && (p.format() != null
+                                    || isDirectBufferedType(p.typeName(), p.nestedMapped(), mappedTypeNames, wires)));
+            if (buffered) {
+                emitBufferedWriterOptIn(sb);
+                generateAppendJsonForPojo(sb, classSimpleName, properties, anyInfo, "CharOutput", mappedTypeNames, wires);
+            }
+
+            // appendJsonBytes — direct-to-bytes, bypasses JqValue tree
+            generateAppendJsonBytesForPojo(sb, classSimpleName, properties, anyInfo, mappedTypeNames, wires);
+
+            // Body seams for the polymorphic wrapper; see the record path.
+            generateAppendJsonBodyForPojo(sb, classSimpleName, properties, anyInfo, mappedTypeNames, wires);
+            generateAppendJsonBytesBodyForPojo(sb, classSimpleName, properties, anyInfo, mappedTypeNames, wires);
         }
-
-        // appendJsonBytes — direct-to-bytes, bypasses JqValue tree
-        generateAppendJsonBytesForPojo(sb, classSimpleName, properties, anyInfo, mappedTypeNames, wires);
-
-        // Body seams for the polymorphic wrapper; see the record path.
-        generateAppendJsonBodyForPojo(sb, classSimpleName, properties, anyInfo, mappedTypeNames, wires);
-        generateAppendJsonBytesBodyForPojo(sb, classSimpleName, properties, anyInfo, mappedTypeNames, wires);
 
         // type()
         sb.append("    @Override\n");
@@ -3331,7 +3400,12 @@ final class MappingCodeGenerator {
             String readExpr = resolvePojoReadExpr(prop);
             if (readExpr == null) continue;
             sb.append("        if (GeneratedMapping.viewAllows(mapper, ")
-              .append(viewExpr(prop.name(), prop.views())).append(")) {\n");
+              .append(viewExpr(prop.name(), prop.views()));
+            if (prop.secureRoles() != null) {
+                sb.append(") && GeneratedMapping.secureAllows(mapper, ")
+                  .append(rolesConst(prop.name())).append(")");
+            }
+            sb.append(prop.secureRoles() != null ? ") {\n" : ")) {\n");
             if ("ALWAYS".equals(prop.inclusion())) {
                 sb.append("            _b.putUnchecked(\"").append(escapeJava(prop.jsonName()))
                   .append("\", ");
@@ -3857,7 +3931,7 @@ final class MappingCodeGenerator {
                 p.name(), p.jsonName(), p.typeName(), null, false, false,
                 null, null, false, "ALWAYS", p.converterClass(), false, false,
                 false, false, false, false, null, p.converterField(), java.util.List.of(), null, false, false,
-                p.views());
+                p.views(), null);
     }
 
     /**

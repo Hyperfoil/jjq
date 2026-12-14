@@ -26,6 +26,7 @@ import javax.annotation.processing.SupportedSourceVersion;
 import javax.lang.model.SourceVersion;
 import javax.lang.model.element.Element;
 import javax.lang.model.element.ElementKind;
+import javax.lang.model.element.ExecutableElement;
 import javax.lang.model.element.Modifier;
 import javax.lang.model.element.RecordComponentElement;
 import javax.lang.model.element.TypeElement;
@@ -319,6 +320,7 @@ public class JqMapperProcessor extends AbstractProcessor {
                 }
                 java.util.List<String> compViews = resolveRecordViews(rc, recordType);
                 if (!viewsAccessible(compViews, mappingPackage)) return null;
+                java.util.List<String> compSecureRoles = resolveRecordSecureRoles(rc, recordType);
                 JqFormat.Spec compFormat = resolveFormatSpec(rc, recordType, typeName,
                         "'" + name + "' of " + recordType.getQualifiedName());
                 Boolean compStringShape = resolveShapeFlag(rc, recordType, typeName,
@@ -329,7 +331,7 @@ public class JqMapperProcessor extends AbstractProcessor {
                 components.add(new ComponentInfo(name, serName, typeName, jqExpr, ignored, jqField != null, inclusion, converterClass,
                         isRecordType(rc.asType()), isMappedNestedType(rc.asType()),
                         rcSkipSer, rcSkipDeser, adapter, converterField,
-                        compAliases, compFormat, compStringShape, compViews));
+                        compAliases, compFormat, compStringShape, compViews, compSecureRoles));
             }
         }
 
@@ -675,6 +677,7 @@ public class JqMapperProcessor extends AbstractProcessor {
             }
             java.util.List<String> propViews = resolveViews(field, annGetter, annSetter);
             if (!viewsAccessible(propViews, mappingPackage)) return null;
+            java.util.List<String> propSecureRoles = resolveSecureRoles(field, annGetter, annSetter);
             JqFormat.Spec propFormat = resolveFormatSpec(field, null, typeName,
                     "'" + name + "' of " + classType.getQualifiedName());
             Boolean propStringShape = resolveShapeFlag(field, null, typeName,
@@ -718,7 +721,8 @@ public class JqMapperProcessor extends AbstractProcessor {
                     getterName, setterName, isPublic, inclusion, converterClass,
                     isRecordType(field.asType()), isMappedNestedType(field.asType()),
                     skipSer, skipDeser, reflectionHandle, isFinal, adapter, converterField,
-                    propAliases, propFormat, propStringShape, inherited, propViews));
+                    propAliases, propFormat, propStringShape, inherited, propViews,
+                    propSecureRoles));
         }
 
         // Generate the mapping class
@@ -1345,6 +1349,71 @@ public class JqMapperProcessor extends AbstractProcessor {
         if (name != null) return name;
         return renameFromMirrors(element.getAnnotationMirrors(),
                 "jakarta.json.bind.annotation.JsonbProperty");
+    }
+
+    private static final String SECURE_FIELD_ANNOTATION =
+            "io.hyperfoil.tools.jjq.quarkus.SecureField";
+
+    /**
+     * Role metadata declared by the element or one of its accessors
+     * (issue #296). Null means unguarded; an empty list is an explicit
+     * {@code rolesAllowed = {}} and must fail closed at runtime.
+     */
+    private static java.util.List<String> resolveSecureRoles(Element element, Element... accessors) {
+        java.util.List<String> roles = secureRolesFromMirrors(element.getAnnotationMirrors());
+        if (roles != null) return roles;
+        for (Element accessor : accessors) {
+            if (accessor == null) continue;
+            roles = secureRolesFromMirrors(accessor.getAnnotationMirrors());
+            if (roles != null) return roles;
+        }
+        return null;
+    }
+
+    /** Record components may carry the marker on the component, field, or accessor. */
+    private static java.util.List<String> resolveRecordSecureRoles(RecordComponentElement rc,
+            TypeElement enclosing) {
+        java.util.List<String> roles = secureRolesFromMirrors(rc.getAnnotationMirrors());
+        if (roles != null) return roles;
+        for (Element e : enclosing.getEnclosedElements()) {
+            if (e.getKind() == ElementKind.FIELD
+                    && e.getSimpleName().contentEquals(rc.getSimpleName())) {
+                roles = secureRolesFromMirrors(e.getAnnotationMirrors());
+                if (roles != null) return roles;
+            }
+        }
+        for (Element e : enclosing.getEnclosedElements()) {
+            if (e.getKind() == ElementKind.METHOD
+                    && e.getSimpleName().contentEquals(rc.getSimpleName())
+                    && e instanceof ExecutableElement method
+                    && method.getParameters().isEmpty()) {
+                roles = secureRolesFromMirrors(e.getAnnotationMirrors());
+                if (roles != null) return roles;
+            }
+        }
+        return null;
+    }
+
+    /** Read {@code @SecureField.rolesAllowed()} from mirrors without loading the class. */
+    private static java.util.List<String> secureRolesFromMirrors(
+            java.util.List<? extends javax.lang.model.element.AnnotationMirror> mirrors) {
+        for (var mirror : mirrors) {
+            if (!mirror.getAnnotationType().toString().equals(SECURE_FIELD_ANNOTATION)) continue;
+            for (var entry : mirror.getElementValues().entrySet()) {
+                if (!entry.getKey().getSimpleName().contentEquals("rolesAllowed")) continue;
+                Object raw = entry.getValue().getValue();
+                if (raw instanceof java.util.List<?> values) {
+                    var roles = new java.util.ArrayList<String>(values.size());
+                    for (Object value : values) {
+                        roles.add((String) ((javax.lang.model.element.AnnotationValue) value)
+                                .getValue());
+                    }
+                    return java.util.List.copyOf(roles);
+                }
+            }
+            return java.util.List.of();
+        }
+        return null;
     }
 
     private static final String JQ_VIEW_ANNOTATION =
@@ -2540,7 +2609,7 @@ public class JqMapperProcessor extends AbstractProcessor {
                          boolean skipSerialize, boolean skipDeserialize, AdapterInfo adapter,
                          String converterField, java.util.List<String> aliases,
                          io.hyperfoil.tools.jjq.mapper.JqFormat.Spec format, boolean stringShape,
-                         java.util.List<String> views) {}
+                         java.util.List<String> views, java.util.List<String> secureRoles) {}
 
     /**
      * Metadata for a single POJO field. {@code privateField} means "binds
@@ -2557,7 +2626,8 @@ public class JqMapperProcessor extends AbstractProcessor {
                         boolean privateField, boolean finalField, AdapterInfo adapter,
                         String converterField, java.util.List<String> aliases,
                         io.hyperfoil.tools.jjq.mapper.JqFormat.Spec format, boolean stringShape,
-                        boolean inheritedField, java.util.List<String> views) {}
+                        boolean inheritedField, java.util.List<String> views,
+                        java.util.List<String> secureRoles) {}
 
     /**
      * Shared {@code CONV_} field name per converter class, first-seen order

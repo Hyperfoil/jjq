@@ -123,6 +123,12 @@ public final class JqMapper {
     private final JqMapper baseMapper;
     private final ConcurrentHashMap<Class<?>, JqMapper> viewMappers =
             new ConcurrentHashMap<>();
+    /** Filtered copies keyed by filter identity and active view (issue #296). */
+    private final ConcurrentHashMap<SecureKey, JqMapper> secureMappers =
+            new ConcurrentHashMap<>();
+
+    private record SecureKey(SecureFieldFilter filter, Class<?> view) {
+    }
     private final MappingDefaults mappingDefaults;
     // Type-keyed global converters (issue #288): consulted before every
     // built-in kind and structural strategy on both binding directions.
@@ -273,9 +279,7 @@ public final class JqMapper {
         this.orderMapEntriesByKeys = base.orderMapEntriesByKeys;
         this.writeDatesAsTimestamps = base.writeDatesAsTimestamps;
         this.failOnEmptyBeans = base.failOnEmptyBeans;
-        // A role filter cannot be expressed by generated mappings or direct
-        // readers: the reflective path owns every type under a filter.
-        this.generatedMappingsEnabled = base.generatedMappingsEnabled && filter == null;
+        this.generatedMappingsEnabled = base.generatedMappingsEnabled;
         this.defaultViewInclusion = base.defaultViewInclusion;
         this.activeView = view;
         this.secureFieldFilter = filter;
@@ -298,7 +302,8 @@ public final class JqMapper {
         for (var entry : base.cache.entrySet()) {
             Mapping<?> mapping = entry.getValue().mapping();
             if (mapping instanceof GeneratedMapping<?> generated) {
-                if (filter == null && generated.supportsViews()) {
+                if ((filter == null || generated.supportsSecureFields())
+                        && (view == null || generated.supportsViews())) {
                     this.cache.put(entry.getKey(), entry.getValue());
                 }
             } else if (mapping instanceof PolyMapping
@@ -323,7 +328,9 @@ public final class JqMapper {
         JqMapper root = baseMapper != null ? baseMapper : this;
         if (secureFieldFilter != null) {
             if (view == activeView) return this;
-            return new JqMapper(root, view, secureFieldFilter);
+            return root.secureMappers.computeIfAbsent(
+                    new SecureKey(secureFieldFilter, view),
+                    key -> new JqMapper(root, view, secureFieldFilter));
         }
         if (view == null) return root;
         if (activeView == view) return this;
@@ -350,7 +357,22 @@ public final class JqMapper {
         }
         if (secureFieldFilter == filter) return this;
         JqMapper root = baseMapper != null ? baseMapper : this;
-        return new JqMapper(root, activeView, filter);
+        return root.secureMappers.computeIfAbsent(
+                new SecureKey(filter, activeView),
+                key -> new JqMapper(root, activeView, filter));
+    }
+
+    /**
+     * Whether this mapper consults the given bridge type.
+     *
+     * @param bridgeType the bridge class
+     * @return true when an instance is registered
+     */
+    public boolean hasBridge(Class<? extends AnnotationBridge> bridgeType) {
+        for (AnnotationBridge bridge : bridges) {
+            if (bridgeType.isInstance(bridge)) return true;
+        }
+        return false;
     }
 
     /**
@@ -734,7 +756,8 @@ public final class JqMapper {
          * per-client customization can derive from the application-wide
          * configuration instead of rebuilding it (issue #296).
          */
-        private Builder(JqMapper mapper) {
+        private Builder(JqMapper source) {
+            JqMapper mapper = source.baseMapper != null ? source.baseMapper : source;
             this.mappings.addAll(mapper.registeredMappings);
             this.bridges.addAll(mapper.bridges);
             this.enumBindings.addAll(mapper.compiledEnums.values());
@@ -4046,6 +4069,11 @@ public final class JqMapper {
                 || mixin != null || !generatedMappingsAllowed())
                 ? null : loadGenerated(type);
         if (generated != null && activeView != null && !generated.supportsViews()) {
+            generated = null;
+        }
+        // A role filter is a per-request projection: older generated classes
+        // cannot express it and must fall back to reflective ClassMapping.
+        if (generated != null && secureFieldFilter != null && !generated.supportsSecureFields()) {
             generated = null;
         }
         if (generated != null) {

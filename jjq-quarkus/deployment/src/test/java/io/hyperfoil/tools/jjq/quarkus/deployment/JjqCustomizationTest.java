@@ -3,6 +3,7 @@ package io.hyperfoil.tools.jjq.quarkus.deployment;
 import static io.restassured.RestAssured.given;
 import static org.hamcrest.Matchers.is;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.lang.reflect.Type;
@@ -188,6 +189,55 @@ class JjqCustomizationTest {
     }
 
     @Path("/custom")
+    public interface BaseSnakeClient {
+        @GET
+        @Path("/raw-snake")
+        @Produces(MediaType.APPLICATION_JSON)
+        Body snake();
+    }
+
+    @RegisterRestClient
+    public interface SubSnakeClient extends BaseSnakeClient {
+        @ClientObjectMapper
+        static JqMapper mapper(JqMapper defaultMapper) {
+            return defaultMapper.toBuilder()
+                    .namingStrategy(JqNaming.Strategy.SNAKE_CASE).build();
+        }
+    }
+
+    @Path("/custom")
+    public interface ParentWithMapper {
+        @ClientObjectMapper
+        static JqMapper mapper(JqMapper defaultMapper) {
+            return defaultMapper.toBuilder()
+                    .namingStrategy(JqNaming.Strategy.SNAKE_CASE).build();
+        }
+
+        @GET
+        @Path("/raw-snake")
+        @Produces(MediaType.APPLICATION_JSON)
+        Body snake();
+    }
+
+    @RegisterRestClient
+    public interface ChildClient extends ParentWithMapper {
+    }
+
+    @Path("/custom")
+    @RegisterRestClient
+    public interface NullMapperClient {
+        @ClientObjectMapper
+        static JqMapper mapper(JqMapper defaultMapper) {
+            return null;
+        }
+
+        @GET
+        @Path("/raw-snake")
+        @Produces(MediaType.APPLICATION_JSON)
+        Body snake();
+    }
+
+    @Path("/custom")
     @RegisterRestClient
     public interface CustomMethodClient {
         @GET
@@ -211,7 +261,9 @@ class JjqCustomizationTest {
                     CaseInsensitive.class, SnakeResolver.class,
                     ClientSnakeResolver.class, CustomResource.class,
                     ClassSerializationResource.class, ClassDeserializationResource.class,
-                    SnakeClient.class, ContextClient.class, CustomMethodClient.class));
+                    SnakeClient.class, ContextClient.class, CustomMethodClient.class,
+                    NullMapperClient.class, BaseSnakeClient.class, SubSnakeClient.class,
+                    ParentWithMapper.class, ChildClient.class));
 
     private static <T> T client(Class<T> type) {
         return QuarkusRestClientBuilder.newBuilder()
@@ -274,6 +326,18 @@ class JjqCustomizationTest {
     @Test
     void clientObjectMapperAppliesToTheClient() {
         assertEquals(new Body("snake"), client(SnakeClient.class).snake());
+    }
+
+    @Test
+    void nullClientMapperFailsClearly() {
+        assertThrows(io.hyperfoil.tools.jjq.mapper.JqMapperException.class,
+                () -> client(NullMapperClient.class).snake());
+    }
+
+    @Test
+    void inheritedAndSubInterfaceMappersResolve() {
+        assertEquals(new Body("snake"), client(SubSnakeClient.class).snake());
+        assertEquals(new Body("snake"), client(ChildClient.class).snake());
     }
 
     @Test

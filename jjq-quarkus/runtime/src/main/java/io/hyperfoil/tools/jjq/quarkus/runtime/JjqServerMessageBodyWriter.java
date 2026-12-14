@@ -7,6 +7,7 @@ import io.hyperfoil.tools.jjq.jakarta.MediaTypeSupport;
 import io.hyperfoil.tools.jjq.mapper.JqMapper;
 import io.hyperfoil.tools.jjq.value.BytOutput;
 import io.hyperfoil.tools.jjq.value.JqValues;
+import jakarta.enterprise.inject.Instance;
 import jakarta.inject.Inject;
 import jakarta.inject.Singleton;
 import jakarta.ws.rs.Produces;
@@ -24,6 +25,7 @@ import java.io.IOException;
 import java.io.OutputStream;
 import java.lang.annotation.Annotation;
 import java.lang.reflect.Type;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Quarkus REST {@link ServerMessageBodyWriter} for {@code @JqMapped}
@@ -80,7 +82,33 @@ public class JjqServerMessageBodyWriter implements ServerMessageBodyWriter<Objec
     private final boolean restReplacement;
     private final boolean secureSerialization;
     private final JjqViewSupport.Cache views;
-    private final JjqCustomization customizations = new JjqCustomization();
+    private final JjqServerCustomization customizations;
+    private final JjqSecurity.Cache security = new JjqSecurity.Cache();
+    private final ConcurrentHashMap<SecureMapperKey, JqMapper> secureMappers =
+            new ConcurrentHashMap<>();
+
+    private record SecureMapperKey(JqMapper base, Class<?> view) {
+    }
+
+    private static final JjqSecureFieldBridge SECURE_BRIDGE = new JjqSecureFieldBridge();
+
+    /**
+     * Cached secure projection for one base mapper and view. A custom mapper
+     * (context resolver or endpoint function) may have been built without the
+     * extension bridge, so add it before filtering to keep role metadata.
+     */
+    private JqMapper secureMapper(JqMapper base, Class<?> view) {
+        if (secureMappers.size() >= 256) {
+            // Context resolvers/custom functions may produce new base mappers;
+            // keep the cache bounded like Quarkus Jackson's resolver map.
+            secureMappers.clear();
+        }
+        return secureMappers.computeIfAbsent(new SecureMapperKey(base, view), key -> {
+            JqMapper bridged = base.hasBridge(JjqSecureFieldBridge.class)
+                    ? base : base.toBuilder().bridge(SECURE_BRIDGE).build();
+            return bridged.withSecureFieldFilter(JjqSecurity.FILTER).withView(view);
+        });
+    }
 
     /**
      * Creates the writer bound to the application's shared mapper and
@@ -91,8 +119,10 @@ public class JjqServerMessageBodyWriter implements ServerMessageBodyWriter<Objec
      */
     @Inject
     public JjqServerMessageBodyWriter(JqMapper mapper, JjqRestReplacementMode mode,
-            JjqSecureSerializationMode secureSerialization) {
-        this(mapper, mode.enabled(), secureSerialization.enabled());
+            JjqSecureSerializationMode secureSerialization,
+            Instance<JjqCustomizationRegistry> customizations) {
+        this(mapper, mode.enabled(), secureSerialization.enabled(),
+                JjqRegistries.list(customizations));
     }
 
     /**
@@ -111,10 +141,16 @@ public class JjqServerMessageBodyWriter implements ServerMessageBodyWriter<Objec
 
     JjqServerMessageBodyWriter(JqMapper mapper, boolean restReplacement,
             boolean secureSerialization) {
+        this(mapper, restReplacement, secureSerialization, java.util.List.of());
+    }
+
+    JjqServerMessageBodyWriter(JqMapper mapper, boolean restReplacement,
+            boolean secureSerialization, Iterable<JjqCustomizationRegistry> customizations) {
         this.mapper = mapper;
         this.restReplacement = restReplacement;
         this.secureSerialization = secureSerialization;
         this.views = JjqViewSupport.cache(mapper);
+        this.customizations = new JjqServerCustomization(customizations);
     }
 
     private boolean cachedWriteable(Class<?> type, Type genericType) {
@@ -147,10 +183,10 @@ public class JjqServerMessageBodyWriter implements ServerMessageBodyWriter<Objec
             return;
         }
         ResteasyReactiveResourceInfo info = context.getResteasyReactiveResourceInfo();
-        boolean secure = secureSerialization && JjqSecurity.enabled(info);
+        boolean secure = secureSerialization && security.enabled(info);
         SecurityContext securityContext = context instanceof ResteasyReactiveRequestContext request
                 ? request.getSecurityContext() : null;
-        if (secure) JjqSecurity.enter(securityContext);
+        SecurityContext previous = secure ? JjqSecurity.enter(securityContext) : null;
         try {
             MediaType responseMediaType = context.getResponseMediaType();
             JqMapper base = MapperResolver.resolve(
@@ -159,8 +195,8 @@ public class JjqServerMessageBodyWriter implements ServerMessageBodyWriter<Objec
                     mapper, value.getClass(), responseMediaType);
             base = customizations.serialize(base,
                     genericType != null ? genericType : value.getClass(), info);
-            JqMapper effective = base.withView(views.methodView(info));
-            if (secure) effective = effective.withSecureFieldFilter(JjqSecurity::hasAnyRole);
+            Class<?> view = views.methodView(info);
+            JqMapper effective = secure ? secureMapper(base, view) : base.withView(view);
             BytOutput out = JqValues.acquireByteBuffer();
             try {
                 java.nio.charset.Charset charset = CharsetSupport.charset(responseMediaType);
@@ -180,7 +216,7 @@ public class JjqServerMessageBodyWriter implements ServerMessageBodyWriter<Objec
             }
             JjqVertxBuffers.endResponse(out, context);
         } finally {
-            if (secure) JjqSecurity.exit();
+            if (secure) JjqSecurity.exit(previous);
         }
     }
 
@@ -198,9 +234,11 @@ public class JjqServerMessageBodyWriter implements ServerMessageBodyWriter<Objec
         ResteasyReactiveResourceInfo info = request != null
                 ? request.getResteasyReactiveResourceInfo() : null;
         boolean secure = secureSerialization
-                && (info != null ? JjqSecurity.enabled(info)
+                && (info != null ? security.enabled(info)
                         : JjqSecurity.enabled(annotations));
-        if (secure) JjqSecurity.enter(request != null ? request.getSecurityContext() : null);
+        SecurityContext previous = secure
+                ? JjqSecurity.enter(request != null ? request.getSecurityContext() : null)
+                : null;
         try {
             JqMapper base = MapperResolver.resolve(
                     request != null ? request.getProviders() : null,
@@ -209,8 +247,8 @@ public class JjqServerMessageBodyWriter implements ServerMessageBodyWriter<Objec
                 base = customizations.serialize(base,
                         genericType != null ? genericType : value.getClass(), info);
             }
-            JqMapper effective = base.withView(JjqViewSupport.viewFrom(annotations, base));
-            if (secure) effective = effective.withSecureFieldFilter(JjqSecurity::hasAnyRole);
+            Class<?> view = JjqViewSupport.viewFrom(annotations, base);
+            JqMapper effective = secure ? secureMapper(base, view) : base.withView(view);
             java.nio.charset.Charset charset = CharsetSupport.charset(mediaType);
             if (MediaTypeSupport.isLineDelimited(mediaType)) {
                 entityStream.write(CharsetSupport.isUtf8(charset)
@@ -231,7 +269,7 @@ public class JjqServerMessageBodyWriter implements ServerMessageBodyWriter<Objec
             }
             JqValues.writeByteBuffer(out, entityStream);
         } finally {
-            if (secure) JjqSecurity.exit();
+            if (secure) JjqSecurity.exit(previous);
         }
     }
 }

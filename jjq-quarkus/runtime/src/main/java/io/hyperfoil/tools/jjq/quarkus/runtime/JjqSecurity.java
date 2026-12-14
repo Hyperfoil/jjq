@@ -4,6 +4,7 @@ import java.lang.annotation.Annotation;
 
 import org.jboss.resteasy.reactive.server.spi.ResteasyReactiveResourceInfo;
 
+import io.hyperfoil.tools.jjq.mapper.SecureFieldFilter;
 import io.hyperfoil.tools.jjq.quarkus.DisableSecureSerialization;
 import io.hyperfoil.tools.jjq.quarkus.EnableSecureSerialization;
 import jakarta.ws.rs.core.SecurityContext;
@@ -19,19 +20,28 @@ final class JjqSecurity {
 
     private static final ThreadLocal<SecurityContext> CURRENT = new ThreadLocal<>();
 
+    /** Stateless filter: reads the request holder installed by {@link #enter}. */
+    static final SecureFieldFilter FILTER = JjqSecurity::hasAnyRole;
+
     private JjqSecurity() {
     }
 
-    static void enter(SecurityContext context) {
+    static SecurityContext enter(SecurityContext context) {
+        SecurityContext previous = CURRENT.get();
         if (context != null) {
             CURRENT.set(context);
         } else {
             CURRENT.remove();
         }
+        return previous;
     }
 
-    static void exit() {
-        CURRENT.remove();
+    static void exit(SecurityContext previous) {
+        if (previous != null) {
+            CURRENT.set(previous);
+        } else {
+            CURRENT.remove();
+        }
     }
 
     static boolean hasAnyRole(String[] rolesAllowed) {
@@ -64,6 +74,17 @@ final class JjqSecurity {
         if (annotations == null) return true;
         if (has(annotations, DisableSecureSerialization.class)) return false;
         return true;
+    }
+
+    /** Per-provider decision cache for resource methods (issue #296). */
+    static final class Cache {
+        private final java.util.concurrent.ConcurrentHashMap<ResteasyReactiveResourceInfo, Boolean> cache =
+                new java.util.concurrent.ConcurrentHashMap<>();
+
+        boolean enabled(ResteasyReactiveResourceInfo info) {
+            if (info == null) return true;
+            return cache.computeIfAbsent(info, JjqSecurity::enabled);
+        }
     }
 
     private static boolean has(Annotation[] annotations, Class<? extends Annotation> type) {

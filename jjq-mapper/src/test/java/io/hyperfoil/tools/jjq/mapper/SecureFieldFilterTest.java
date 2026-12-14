@@ -125,4 +125,38 @@ class SecureFieldFilterTest {
         assertTrue(json.contains("\"first_name\""), json);
         assertTrue(json.contains("\n"), json);
     }
+
+    record EmptyRoles(@Secret({}) String never, String visible) {
+    }
+
+    @Test
+    void emptyRolesFailClosed() {
+        JqMapper unfiltered = mapper();
+        // No filter installed: guarded metadata alone is inert.
+        assertTrue(unfiltered.toJson(new EmptyRoles("x", "v")).contains("never"));
+
+        JqMapper admin = mapper().withSecureFieldFilter(
+                roles -> List.of(roles).contains("admin"));
+        String json = admin.toJson(new EmptyRoles("x", "v"));
+        assertFalse(json.contains("never"), json);
+        assertTrue(json.contains("\"visible\":\"v\""), json);
+    }
+
+    @Test
+    void filteredViewCopiesAreCachedAndToBuilderDropsTheFilter() {
+        JqMapper base = mapper();
+        JqMapper first = base.withSecureFieldFilter(
+                roles -> List.of(roles).contains("user")).withView(Secret.class);
+        JqMapper second = base.withSecureFieldFilter(
+                roles -> List.of(roles).contains("user")).withView(Secret.class);
+        // Different lambda instances cannot share the cache; the writer uses
+        // one static filter. Verify the derived mapper itself and toBuilder.
+        assertFalse(first.toJson(value()).contains("secret"));
+        assertFalse(second.toJson(value()).contains("secret"));
+
+        JqMapper rebuilt = first.toBuilder().build();
+        assertTrue(rebuilt.toJson(value()).contains("secret"));
+        assertTrue(rebuilt.toJson(value()).contains("token"));
+    }
+
 }

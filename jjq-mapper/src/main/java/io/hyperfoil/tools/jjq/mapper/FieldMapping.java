@@ -309,7 +309,9 @@ final class FieldMapping {
         if (!visibleFor(mapper.activeView(), mapper.isDefaultViewInclusion())) {
             return false;
         }
-        if (secureRoles == null || secureRoles.length == 0) {
+        // Null means unguarded; an explicit empty roles array must fail
+        // closed and consult the filter (which denies everyone).
+        if (secureRoles == null) {
             return true;
         }
         var filter = mapper.secureFieldFilter();

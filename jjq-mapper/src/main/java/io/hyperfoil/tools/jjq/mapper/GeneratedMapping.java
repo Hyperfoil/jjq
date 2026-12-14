@@ -91,6 +91,18 @@ public abstract non-sealed class GeneratedMapping<T> implements Mapping<T> {
     }
 
     /**
+     * Whether this mapping can apply {@code @SecureField} role filtering
+     * (issue #296). Newly generated classes emit guards and return true;
+     * older generated classes return false, so filtered mappers fall back
+     * to reflective mapping instead of silently emitting guarded fields.
+     *
+     * @return true when generated secure-field guards were emitted
+     */
+    public boolean supportsSecureFields() {
+        return false;
+    }
+
+    /**
      * Generated-code view predicate: true when the property participates
      * under the mapper's active view (issue #297).
      *
@@ -107,6 +119,21 @@ public abstract non-sealed class GeneratedMapping<T> implements Mapping<T> {
             if (view.isAssignableFrom(active)) return true;
         }
         return false;
+    }
+
+    /**
+     * Generated-code secure-field predicate (issue #296): true when the
+     * property is unguarded or the active mapper's filter grants a role.
+     * An explicit empty {@code rolesAllowed = {}} fails closed.
+     *
+     * @param mapper the application mapper
+     * @param roles  the property's allowed roles; null when unguarded
+     * @return true when the property is serialized
+     */
+    protected static boolean secureAllows(JqMapper mapper, String[] roles) {
+        if (roles == null) return true;
+        SecureFieldFilter filter = mapper.secureFieldFilter();
+        return filter == null || filter.include(roles);
     }
 
     /**

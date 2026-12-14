@@ -2,9 +2,11 @@ package io.hyperfoil.tools.jjq.quarkus.runtime;
 
 import io.hyperfoil.tools.jjq.jakarta.CharsetSupport;
 import io.hyperfoil.tools.jjq.jakarta.MediaTypeSupport;
+import io.hyperfoil.tools.jjq.jakarta.ViewSupport;
 import io.hyperfoil.tools.jjq.mapper.JqMapper;
 import io.hyperfoil.tools.jjq.value.BytOutput;
 import io.hyperfoil.tools.jjq.value.JqValues;
+import jakarta.enterprise.inject.Instance;
 import jakarta.inject.Inject;
 import jakarta.ws.rs.Produces;
 import jakarta.ws.rs.WebApplicationException;
@@ -17,6 +19,7 @@ import java.io.IOException;
 import java.io.OutputStream;
 import java.lang.annotation.Annotation;
 import java.lang.reflect.Type;
+import java.util.List;
 
 /**
  * Quarkus REST Client {@link MessageBodyWriter} for {@code @JqMapped}
@@ -53,7 +56,7 @@ public class JjqClientMessageBodyWriter implements ClientMessageBodyWriter<Objec
     private final JqMapper mapper;
     private final boolean restReplacement;
     private final JjqClientMappers clientMappers;
-    private final JjqCustomization customizations = new JjqCustomization();
+    private final JjqCustomization customizations;
 
     /**
      * Creates the client writer bound to the application's shared mapper and
@@ -63,8 +66,11 @@ public class JjqClientMessageBodyWriter implements ClientMessageBodyWriter<Objec
      * @param mode the resolved {@code quarkus.jjq.rest-replacement} mode
      */
     @Inject
-    public JjqClientMessageBodyWriter(JqMapper mapper, JjqRestReplacementMode mode) {
-        this(mapper, mode.enabled());
+    public JjqClientMessageBodyWriter(JqMapper mapper, JjqRestReplacementMode mode,
+            Instance<JjqClientMapperRegistry> clientMappers,
+            Instance<JjqCustomizationRegistry> customizations) {
+        this(mapper, mode.enabled(), JjqRegistries.list(clientMappers),
+                JjqRegistries.list(customizations));
     }
 
     /**
@@ -74,13 +80,20 @@ public class JjqClientMessageBodyWriter implements ClientMessageBodyWriter<Objec
      * @param mapper the {@link JqMapper}
      */
     public JjqClientMessageBodyWriter(JqMapper mapper) {
-        this(mapper, false);
+        this(mapper, false, List.of(), List.of());
     }
 
     JjqClientMessageBodyWriter(JqMapper mapper, boolean restReplacement) {
+        this(mapper, restReplacement, List.of(), List.of());
+    }
+
+    JjqClientMessageBodyWriter(JqMapper mapper, boolean restReplacement,
+            Iterable<JjqClientMapperRegistry> clientMappers,
+            Iterable<JjqCustomizationRegistry> customizations) {
         this.mapper = mapper;
         this.restReplacement = restReplacement;
-        this.clientMappers = new JjqClientMappers(mapper);
+        this.clientMappers = new JjqClientMappers(mapper, clientMappers);
+        this.customizations = new JjqCustomization(customizations);
     }
 
     @Override
@@ -116,8 +129,7 @@ public class JjqClientMessageBodyWriter implements ClientMessageBodyWriter<Objec
         base = customizations.serialize(base,
                 genericType != null ? genericType : value.getClass(),
                 context != null ? context.getInvokedMethod() : null);
-        JqMapper effective = base.withView(
-                JjqViewSupport.viewFrom(annotations, base));
+        JqMapper effective = base.withView(ViewSupport.viewFrom(annotations, base));
         java.nio.charset.Charset charset = CharsetSupport.charset(mediaType);
         if (MediaTypeSupport.isLineDelimited(mediaType)) {
             entityStream.write(CharsetSupport.isUtf8(charset)

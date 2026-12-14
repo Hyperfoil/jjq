@@ -10,6 +10,9 @@ import java.security.Principal;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
 
+import io.hyperfoil.tools.jjq.mapper.JqMapper;
+import io.hyperfoil.tools.jjq.mapper.JqMapped;
+import io.hyperfoil.tools.jjq.mapper.JqView;
 import io.hyperfoil.tools.jjq.quarkus.DisableSecureSerialization;
 import io.hyperfoil.tools.jjq.quarkus.EnableSecureSerialization;
 import io.hyperfoil.tools.jjq.quarkus.SecureField;
@@ -23,11 +26,13 @@ import jakarta.ws.rs.container.ContainerRequestContext;
 import jakarta.ws.rs.container.ContainerRequestFilter;
 import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.SecurityContext;
+import jakarta.ws.rs.ext.ContextResolver;
 import jakarta.ws.rs.ext.Provider;
 
 /** Role-guarded response properties (issue #296). */
 class JjqSecureFieldTest {
 
+    @JqMapped
     public record SecretBody(String name,
             @SecureField(rolesAllowed = "admin") String secret,
             @SecureField(rolesAllowed = {"admin", "auditor"}) String audit) {
@@ -38,6 +43,29 @@ class JjqSecureFieldTest {
     }
 
     /** Getter-carried guard (the annotation target includes methods). */
+    @JqMapped
+    public record Wrapper(SecretBody inner, String label) {
+    }
+
+    public interface PublicView {
+    }
+
+    @JqMapped
+    public record ViewedBody(@JqView(PublicView.class) String name,
+            @JqView(PublicView.class) @SecureField(rolesAllowed = "admin") String secret) {
+    }
+
+    @JqMapped
+    public record EmptyRolesBody(String name,
+            @SecureField(rolesAllowed = {}) String never) {
+    }
+
+    @JqMapped
+    public record ResolverBody(@SecureField(rolesAllowed = "admin") String secret,
+            String name) {
+    }
+
+    @JqMapped
     public static class GetterBody {
         private String name;
         private String secret;
@@ -82,6 +110,35 @@ class JjqSecureFieldTest {
         public GetterBody getter() {
             return new GetterBody("public", "secret");
         }
+
+        @GET
+        @Path("/nested")
+        @Produces(MediaType.APPLICATION_JSON)
+        public Wrapper nested() {
+            return new Wrapper(body(), "outer");
+        }
+
+        @GET
+        @Path("/viewed")
+        @Produces(MediaType.APPLICATION_JSON)
+        @JqView(PublicView.class)
+        public ViewedBody viewed() {
+            return new ViewedBody("public", "secret");
+        }
+
+        @GET
+        @Path("/empty-roles")
+        @Produces(MediaType.APPLICATION_JSON)
+        public EmptyRolesBody emptyRoles() {
+            return new EmptyRolesBody("public", "never");
+        }
+
+        @GET
+        @Path("/resolver")
+        @Produces(MediaType.APPLICATION_JSON)
+        public ResolverBody resolver() {
+            return new ResolverBody("secret", "public");
+        }
     }
 
     @Path("/secure-disabled")
@@ -99,6 +156,17 @@ class JjqSecureFieldTest {
         @EnableSecureSerialization
         public SecretBody enabled() {
             return body();
+        }
+    }
+
+    /** Context resolver that returns a mapper built without the jjq bridge. */
+    @Provider
+    public static class PlainResolver implements ContextResolver<JqMapper> {
+        private final JqMapper plain = JqMapper.builder().build();
+
+        @Override
+        public JqMapper getContext(Class<?> type) {
+            return type == ResolverBody.class ? plain : null;
         }
     }
 
@@ -141,8 +209,10 @@ class JjqSecureFieldTest {
     @RegisterExtension
     static final QuarkusExtensionTest UNIT_TEST = new QuarkusExtensionTest()
             .withApplicationRoot(jar -> jar.addClasses(
-                    SecretBody.class, GetterBody.class, SecureResource.class,
-                    DisabledResource.class, TestRoleFilter.class));
+                    SecretBody.class, Wrapper.class, GetterBody.class, ViewedBody.class,
+                    EmptyRolesBody.class, ResolverBody.class, PublicView.class,
+                    SecureResource.class, DisabledResource.class, PlainResolver.class,
+                    TestRoleFilter.class));
 
     @Test
     void adminSeesGuardedFields() {
@@ -222,11 +292,58 @@ class JjqSecureFieldTest {
     }
 
     @Test
-    void adminSeesGuardedFieldThroughAView() {
+    void nestedGeneratedBeanStillFilters() {
+        given().accept(MediaType.APPLICATION_JSON)
+                .when().get("/secure/nested")
+                .then().statusCode(200)
+                .body("label", is("outer"))
+                .body("inner.name", is("public"))
+                .body("inner.secret", nullValue());
         given().accept(MediaType.APPLICATION_JSON)
                 .header("X-Test-Roles", "admin")
-                .when().get("/secure")
+                .when().get("/secure/nested")
                 .then().statusCode(200)
-                .body("secret", notNullValue());
+                .body("inner.secret", is("secret"));
+    }
+
+    @Test
+    void viewAndSecureFieldCompose() {
+        given().accept(MediaType.APPLICATION_JSON)
+                .when().get("/secure/viewed")
+                .then().statusCode(200)
+                .body("name", is("public"))
+                .body("secret", nullValue());
+        given().accept(MediaType.APPLICATION_JSON)
+                .header("X-Test-Roles", "admin")
+                .when().get("/secure/viewed")
+                .then().statusCode(200)
+                .body("secret", is("secret"));
+    }
+
+    @Test
+    void emptyRolesFailClosed() {
+        given().accept(MediaType.APPLICATION_JSON)
+                .when().get("/secure/empty-roles")
+                .then().statusCode(200)
+                .body("never", nullValue());
+        given().accept(MediaType.APPLICATION_JSON)
+                .header("X-Test-Roles", "admin")
+                .when().get("/secure/empty-roles")
+                .then().statusCode(200)
+                .body("never", nullValue());
+    }
+
+    @Test
+    void contextResolverMapperStillAppliesSecureFields() {
+        given().accept(MediaType.APPLICATION_JSON)
+                .when().get("/secure/resolver")
+                .then().statusCode(200)
+                .body("name", is("public"))
+                .body("secret", nullValue());
+        given().accept(MediaType.APPLICATION_JSON)
+                .header("X-Test-Roles", "admin")
+                .when().get("/secure/resolver")
+                .then().statusCode(200)
+                .body("secret", is("secret"));
     }
 }
