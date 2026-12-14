@@ -1635,17 +1635,6 @@ public final class JqValues {
         throw strictError(r, "Invalid literal, expected 'null'");
     }
 
-    private static boolean isHexByte(int b) {
-        return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F');
-    }
-
-    /** Numeric value of an ASCII hex digit (call only after {@link #isHexByte}). */
-    private static int hexVal(int b) {
-        if (b <= '9') return b - '0';
-        if (b <= 'F') return b - 'A' + 10;
-        return b - 'a' + 10;
-    }
-
     /**
      * Validate one escape sequence with the reader positioned at the escape
      * character (backslash already consumed). Advances past the sequence,
@@ -1664,15 +1653,13 @@ public final class JqValues {
         switch (e) {
             case '"', '\\', '/', 'b', 'f', 'n', 'r', 't' -> { }
             case 'u' -> {
-                for (int i = 1; i <= 4; i++) {
-                    if (r.pos + i >= r.end || !isHexByte(r.data[r.pos + i] & 0xFF)) {
-                        throw strictError(r, "Invalid \\u escape sequence");
-                    }
+                if (r.pos + 5 > r.end) {
+                    throw strictError(r, "Invalid \\u escape sequence");
                 }
-                int unit = (hexVal(r.data[r.pos + 1] & 0xFF) << 12)
-                        | (hexVal(r.data[r.pos + 2] & 0xFF) << 8)
-                        | (hexVal(r.data[r.pos + 3] & 0xFF) << 4)
-                        | hexVal(r.data[r.pos + 4] & 0xFF);
+                int unit = HexNibbles.hex4(r.data, r.pos + 1);
+                if (unit < 0) {
+                    throw strictError(r, "Invalid \\u escape sequence");
+                }
                 r.pos += 4;
                 if (unit >= 0xD800 && unit <= 0xDBFF) {
                     // High surrogate: the low half must follow immediately
@@ -1686,14 +1673,8 @@ public final class JqValues {
                         if (r.loneReplace && !forKey) break; // decode as U+FFFD later
                         throw strictError(r, "Unpaired surrogate escape");
                     }
-                    boolean pair = r.pos + 6 < r.end;
-                    int low = 0;
-                    for (int i = 3; pair && i <= 6; i++) {
-                        int h = r.data[r.pos + i] & 0xFF;
-                        if (!isHexByte(h)) pair = false;
-                        else low = (low << 4) | hexVal(h);
-                    }
-                    if (!pair) throw strictError(r, "Invalid \\u escape sequence");
+                    int low = HexNibbles.hex4(r.data, r.pos + 3, r.end);
+                    if (low < 0) throw strictError(r, "Invalid \\u escape sequence");
                     if (low < 0xDC00 || low > 0xDFFF) {
                         if (r.loneReplace) break; // not a pair; decode as U+FFFD later
                         throw strictError(r, "Unpaired surrogate escape");
@@ -2580,19 +2561,7 @@ public final class JqValues {
         }
 
         private static int parseHex4(byte[] d, int p) {
-            int h0 = hexDigit(d[p]);
-            int h1 = hexDigit(d[p + 1]);
-            int h2 = hexDigit(d[p + 2]);
-            int h3 = hexDigit(d[p + 3]);
-            if ((h0 | h1 | h2 | h3) < 0) return -1;
-            return (h0 << 12) | (h1 << 8) | (h2 << 4) | h3;
-        }
-
-        private static int hexDigit(byte b) {
-            if (b >= '0' && b <= '9') return b - '0';
-            if (b >= 'a' && b <= 'f') return b - 'a' + 10;
-            if (b >= 'A' && b <= 'F') return b - 'A' + 10;
-            return -1;
+            return HexNibbles.hex4(d, p);
         }
 
         private static boolean skipStrictNumber(JsonByteReader r) {

@@ -147,13 +147,6 @@ final class TapeParser {
         return p;
     }
 
-    private static int hexVal(int b) {
-        if (b >= '0' && b <= '9') return b - '0';
-        if (b >= 'a' && b <= 'f') return b - 'a' + 10;
-        if (b >= 'A' && b <= 'F') return b - 'A' + 10;
-        return -1;
-    }
-
     /** Fast 64-bit word hash over a raw UTF-8 slice (zero allocation). */
     private static int hashBytes(byte[] d, int start, int len, int end) {
         long h;
@@ -727,21 +720,13 @@ final class TapeParser {
                     return p + 1;
                 case 'u': {
                     if (p + 5 > end) throw strictError("Incomplete unicode escape", p);
-                    int unit = 0;
-                    for (int i = 1; i <= 4; i++) {
-                        int h = hexVal(d[p + i] & 0xFF);
-                        if (h < 0) throw strictError("Invalid hex digit in unicode escape", p + i);
-                        unit = (unit << 4) | h;
-                    }
+                    int unit = HexNibbles.hex4(d, p + 1);
+                    if (unit < 0) throw strictError("Invalid hex digit in unicode escape", p + 1);
                     if (unit >= 0xD800 && unit <= 0xDBFF) {
                         if (p + 6 < end && d[p + 5] == '\\' && d[p + 6] == 'u') {
                             if (p + 11 > end) throw strictError("Incomplete unicode escape", p + 6);
-                            int low = 0;
-                            for (int i = 7; i <= 10; i++) {
-                                int h = hexVal(d[p + i] & 0xFF);
-                                if (h < 0) throw strictError("Invalid hex digit in unicode escape", p + i);
-                                low = (low << 4) | h;
-                            }
+                            int low = HexNibbles.hex4(d, p + 7);
+                            if (low < 0) throw strictError("Invalid hex digit in unicode escape", p + 7);
                             if (low >= 0xDC00 && low <= 0xDFFF) {
                                 return p + 11;
                             }

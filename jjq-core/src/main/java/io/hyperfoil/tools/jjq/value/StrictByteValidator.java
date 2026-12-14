@@ -243,21 +243,16 @@ final class StrictByteValidator {
                 return p + 1;
             case 'u': {
                 if (p + 5 > end) return -1;
-                for (int i = 1; i <= 4; i++) {
-                    if (!isHex(d[p + i] & 0xFF)) return -1;
-                }
-                int unit = (hexVal(d[p + 1]) << 12) | (hexVal(d[p + 2]) << 8)
-                        | (hexVal(d[p + 3]) << 4) | hexVal(d[p + 4]);
+                int unit = HexNibbles.hex4(d, p + 1);
+                if (unit < 0) return -1;
                 if (unit >= 0xD800 && unit <= 0xDBFF) {
                     // High surrogate: a complete low-half escape must follow.
                     if (p + 11 > end
-                            || d[p + 5] != '\\' || d[p + 6] != 'u'
-                            || !isHex(d[p + 7] & 0xFF) || !isHex(d[p + 8] & 0xFF)
-                            || !isHex(d[p + 9] & 0xFF) || !isHex(d[p + 10] & 0xFF)) {
+                            || d[p + 5] != '\\' || d[p + 6] != 'u') {
                         return -1;
                     }
-                    int low = (hexVal(d[p + 7]) << 12) | (hexVal(d[p + 8]) << 8)
-                            | (hexVal(d[p + 9]) << 4) | hexVal(d[p + 10]);
+                    int low = HexNibbles.hex4(d, p + 7);
+                    if (low < 0) return -1;
                     if (low < 0xDC00 || low > 0xDFFF) return -1;
                     return p + 11;
                 }
@@ -307,17 +302,6 @@ final class StrictByteValidator {
 
     private static boolean isDigit(byte b) {
         return b >= '0' && b <= '9';
-    }
-
-    private static boolean isHex(int b) {
-        return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F');
-    }
-
-    private static int hexVal(byte b) {
-        int v = b & 0xFF;
-        if (v <= '9') return v - '0';
-        if (v <= 'F') return v - 'A' + 10;
-        return v - 'a' + 10;
     }
 
     private static int skipWs(byte[] d, int p, int end) {

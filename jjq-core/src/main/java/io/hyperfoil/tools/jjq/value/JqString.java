@@ -230,16 +230,7 @@ public final class JqString implements JqValue {
     }
 
     private static int asciiHex4(byte[] bytes, int pos, int end) {
-        if (end - pos < 4) return -1;
-        int code = 0;
-        for (int i = 0; i < 4; i++) {
-            int b = bytes[pos + i] & 0xFF;
-            if (b >= 0x80) return -1;
-            int digit = Character.digit((char) b, 16);
-            if (digit < 0) return -1;
-            code = code << 4 | digit;
-        }
-        return code;
+        return HexNibbles.hex4(bytes, pos, end);
     }
 
     /** Record a cleanliness verdict from an escape run (cold path). */

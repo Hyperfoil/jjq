@@ -2,6 +2,9 @@
 
 ## [Unreleased] - 0.2.4
 
+- `jjq-core`: shared 256-byte hex-nibble table for all `\uXXXX`
+  decoding (lenient string unescape, strict validation, tape parser,
+  and direct-reader escape checks, issue #304).
 - `jjq-mapper` / `jjq-mapper-jackson` / `jjq-quarkus`: `@JsonView` and
   native `@JqView` support (issue #297). Properties participate when the
   active view is the same class or a subtype of a declared view;
