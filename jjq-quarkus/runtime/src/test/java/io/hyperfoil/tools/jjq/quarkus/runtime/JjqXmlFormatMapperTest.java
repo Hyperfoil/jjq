@@ -118,4 +118,12 @@ class JjqXmlFormatMapperTest {
             throw new UnsupportedOperationException();
         }
     }
+
+    @Test
+    void charArraysUseStringWireFormNotCollectionWrapper() {
+        String document = xml.toString(new char[0],
+                new SimpleJavaType<>((Class) char[].class), null);
+        org.junit.jupiter.api.Assertions.assertFalse(document.contains("<item>"), document);
+    }
+
 }

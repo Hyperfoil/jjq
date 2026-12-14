@@ -10,7 +10,6 @@ import io.hyperfoil.tools.jjq.mapper.JqMapper;
 import io.hyperfoil.tools.jjq.value.JqObject;
 import io.hyperfoil.tools.jjq.value.JqArray;
 import io.hyperfoil.tools.jjq.value.JqValue;
-import io.hyperfoil.tools.jjq.value.JqValues;
 import io.hyperfoil.tools.jjq.xml.JqXml;
 import io.quarkus.hibernate.orm.PersistenceUnitExtension;
 import io.quarkus.hibernate.orm.XmlFormat;
@@ -82,7 +81,7 @@ public final class JjqXmlFormatMapper implements FormatMapper {
         if (collection) {
             payload = unwrapItemContainer(payload);
             if (payload instanceof io.hyperfoil.tools.jjq.value.JqNull) {
-                payload = JqValues.parse("[]");
+                payload = JqArray.EMPTY;
             }
         }
         return (T) xmlMapper.fromJqValue(payload, type);
@@ -137,7 +136,11 @@ public final class JjqXmlFormatMapper implements FormatMapper {
 
     private static boolean isCollectionLike(JavaType<?> javaType) {
         Class<?> type = javaType != null ? javaType.getJavaTypeClass() : null;
-        return type != null && (type.isArray() || java.util.Collection.class.isAssignableFrom(type));
+        if (type == null || type == byte[].class || type == char[].class) {
+            // byte[]/char[] have JSON string wire forms, not element arrays.
+            return false;
+        }
+        return type.isArray() || java.util.Collection.class.isAssignableFrom(type);
     }
 
     private static String rootName(JavaType<?> javaType) {
