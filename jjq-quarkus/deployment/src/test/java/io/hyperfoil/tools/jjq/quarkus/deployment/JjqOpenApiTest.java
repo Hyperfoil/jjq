@@ -18,6 +18,7 @@ import io.hyperfoil.tools.jjq.quarkus.test.Circle;
 import io.hyperfoil.tools.jjq.quarkus.test.Circle_JqMapping;
 import io.hyperfoil.tools.jjq.quarkus.test.LegacyDoc;
 import io.hyperfoil.tools.jjq.quarkus.test.OpenApiResource;
+import io.hyperfoil.tools.jjq.quarkus.test.Point;
 import io.hyperfoil.tools.jjq.quarkus.test.Shape;
 import io.hyperfoil.tools.jjq.quarkus.test.Square;
 import io.hyperfoil.tools.jjq.quarkus.test.Square_JqMapping;
@@ -31,6 +32,7 @@ class JjqOpenApiTest {
             .withApplicationRoot(jar -> jar.addClasses(
                     ApiDoc.class, ApiDoc_JqMapping.class,
                     Shape.class, Circle.class, Circle_JqMapping.class,
+                    Point.class,
                     Square.class, Square_JqMapping.class, BaseDoc.class,
                     LegacyDoc.class, OpenApiResource.class));
 
@@ -63,6 +65,7 @@ class JjqOpenApiTest {
                 .body("components.schemas", hasKey("Square"))
                 .body("components.schemas.Circle.properties.radius.type", is("number"))
                 .body("components.schemas.Circle.properties.labels.type", is("object"))
+                .body("components.schemas.Circle.properties.center.type", is("object"))
                 .body("components.schemas.Square.properties.side.type", is("number"));
     }
 

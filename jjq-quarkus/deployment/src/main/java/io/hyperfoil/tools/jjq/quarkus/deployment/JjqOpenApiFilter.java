@@ -1,6 +1,8 @@
 package io.hyperfoil.tools.jjq.quarkus.deployment;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Deque;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -66,20 +68,33 @@ final class JjqOpenApiFilter implements OASFilter {
             bySchema.put(type.schemaName(), type);
         }
         // Ensure poly subtype refs never dangle: SmallRye only scans types
-        // referenced by an endpoint, not every permitted subtype.
-        Set<String> needed = new LinkedHashSet<>();
+        // referenced by an endpoint, not every permitted subtype. Families
+        // absent from the document stay internal: their subtypes must not
+        // leak into /q/openapi. Nested families expand transitively once a
+        // synthesized subtype is itself a polymorphic base.
+        Set<String> synthesized = new LinkedHashSet<>();
+        Set<String> visitedPoly = new LinkedHashSet<>();
+        Deque<Type> pending = new ArrayDeque<>();
         for (Type type : types.values()) {
-            if (type.poly() != null) {
-                needed.addAll(type.poly().subtypes());
+            if (type.poly() != null && schemas.containsKey(type.schemaName())
+                    && visitedPoly.add(type.schemaName())) {
+                pending.add(type);
             }
         }
-        for (String name : needed) {
-            if (schemas.containsKey(name)) {
-                continue;
+        while (!pending.isEmpty()) {
+            Type base = pending.remove();
+            for (String subtype : base.poly().subtypes()) {
+                Type subtypeType = bySchema.get(subtype);
+                if (!schemas.containsKey(subtype)) {
+                    schemas.put(subtype, subtypeType != null ? createSchema(subtypeType)
+                            : OASFactory.createSchema().addType(SchemaType.OBJECT));
+                    synthesized.add(subtype);
+                }
+                if (subtypeType != null && subtypeType.poly() != null
+                        && visitedPoly.add(subtype)) {
+                    pending.add(subtypeType);
+                }
             }
-            Type type = bySchema.get(name);
-            schemas.put(name, type != null ? createSchema(type)
-                    : OASFactory.createSchema().addType(SchemaType.OBJECT));
         }
         components.setSchemas(schemas);
         for (Type type : types.values()) {
@@ -87,7 +102,10 @@ final class JjqOpenApiFilter implements OASFilter {
             if (schema == null) {
                 continue;
             }
-            patch(type, schema);
+            // createSchema already wrote final wire names and filtered
+            // ignored properties; a second property/required pass would
+            // treat wire names as field names.
+            patch(type, schema, synthesized.contains(type.schemaName()));
         }
     }
 
@@ -135,7 +153,14 @@ final class JjqOpenApiFilter implements OASFilter {
         };
     }
 
-    private static void patch(Type type, Schema schema) {
+    private static void patch(Type type, Schema schema, boolean synthesized) {
+        if (!synthesized) {
+            patchPropertiesAndRequired(type, schema);
+        }
+        patchPoly(type, schema);
+    }
+
+    private static void patchPropertiesAndRequired(Type type, Schema schema) {
         Map<String, Schema> original = schema.getProperties();
         if (original != null && type.properties() != null) {
             // Rebuild rather than remove in place: unrenamed properties must
@@ -174,6 +199,9 @@ final class JjqOpenApiFilter implements OASFilter {
             schema.setRequired(requiredNames.isEmpty() ? null
                     : new ArrayList<>(new LinkedHashSet<>(requiredNames)));
         }
+    }
+
+    private static void patchPoly(Type type, Schema schema) {
         if (type.poly() != null) {
             List<Schema> oneOf = new ArrayList<>();
             Set<String> seen = new LinkedHashSet<>();

@@ -6,5 +6,6 @@ import io.hyperfoil.tools.jjq.mapper.JqMapped;
 
 /** Shape variant; its schema is synthesized because no endpoint returns it. */
 @JqMapped
-public record Circle(double radius, Map<String, String> labels) implements Shape {
+public record Circle(double radius, Map<String, String> labels, Point center)
+        implements Shape {
 }

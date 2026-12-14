@@ -87,6 +87,62 @@ class JjqOpenApiFilterTest {
     }
 
     @Test
+    void internalFamiliesDoNotLeakSubtypeSchemas() {
+        OpenAPI api = openApi();
+        JjqOpenApiFilter.Type internal = new JjqOpenApiFilter.Type("Internal",
+                Map.of(), List.of(), new JjqOpenApiFilter.Poly("kind",
+                        Map.of("circle", "Circle"), List.of("Circle")));
+
+        new JjqOpenApiFilter(Map.of("Internal", internal)).filterOpenAPI(api);
+
+        assertFalse(api.getComponents().getSchemas().containsKey("Internal"));
+        assertFalse(api.getComponents().getSchemas().containsKey("Circle"));
+    }
+
+    @Test
+    void nestedPolyFamiliesExpandFromAPresentBase() {
+        OpenAPI api = openApi();
+        api.getComponents().addSchema("Base",
+                OASFactory.createSchema().addType(SchemaType.OBJECT));
+        JjqOpenApiFilter.Type base = new JjqOpenApiFilter.Type("Base", Map.of(),
+                List.of(), new JjqOpenApiFilter.Poly("kind", Map.of("middle", "Middle"),
+                        List.of("Middle")));
+        JjqOpenApiFilter.Type middle = new JjqOpenApiFilter.Type("Middle", Map.of(),
+                List.of(), new JjqOpenApiFilter.Poly("kind", Map.of("leaf", "Leaf"),
+                        List.of("Leaf")));
+
+        new JjqOpenApiFilter(Map.of("Base", base, "Middle", middle)).filterOpenAPI(api);
+
+        assertTrue(api.getComponents().getSchemas().containsKey("Middle"));
+        assertTrue(api.getComponents().getSchemas().containsKey("Leaf"));
+        assertEquals(1, api.getComponents().getSchemas().get("Middle").getOneOf().size());
+    }
+
+    @Test
+    void synthesizedSubtypesAreNotPatchedTwice() {
+        OpenAPI api = openApi();
+        api.getComponents().addSchema("Family",
+                OASFactory.createSchema().addType(SchemaType.OBJECT));
+        JjqOpenApiFilter.Type family = new JjqOpenApiFilter.Type("Family", Map.of(),
+                List.of(), new JjqOpenApiFilter.Poly("kind", Map.of("sub", "Sub"),
+                        List.of("Sub")));
+        // Overlapping Java/wire names expose a second rename pass: if the
+        // synthesized schema were patched again, bar -> foo would run twice
+        // and drop bar.
+        Map<String, JjqOpenApiFilter.Property> subProperties = new LinkedHashMap<>();
+        subProperties.put("bar", new JjqOpenApiFilter.Property("foo", false, "string", null));
+        subProperties.put("baz", new JjqOpenApiFilter.Property("bar", false, "string", null));
+        subProperties.put("drop", new JjqOpenApiFilter.Property("drop", true, "string", null));
+        JjqOpenApiFilter.Type sub = new JjqOpenApiFilter.Type("Sub", subProperties,
+                List.of(), null);
+
+        new JjqOpenApiFilter(Map.of("Family", family, "Sub", sub)).filterOpenAPI(api);
+
+        Schema subSchema = api.getComponents().getSchemas().get("Sub");
+        assertEquals(Set.of("foo", "bar"), subSchema.getProperties().keySet());
+    }
+
+    @Test
     void emptyRequiredIsOmitted() {
         OpenAPI api = openApi();
         Schema doc = api.getComponents().getSchemas().get("Doc");

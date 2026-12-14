@@ -4370,8 +4370,8 @@ public class JjqProcessor {
                         ? rename.value().asString() : strategy.transform(name);
                 Type fieldType = field.type();
                 properties.put(name, new JjqOpenApiFilter.Property(wireName,
-                        ignore != null, openApiSchemaType(fieldType),
-                        openApiItemType(fieldType)));
+                        ignore != null, openApiSchemaType(fieldType, index),
+                        openApiItemType(fieldType, index)));
                 if (ignore == null && memberAnnotation(level, name, JQ_REQUIRED) != null) {
                     required.add(wireName);
                 }
@@ -4479,9 +4479,10 @@ public class JjqProcessor {
 
     /**
      * OpenAPI type of a Java member, matching the JSON shape the mapper
-     * produces: maps are objects, collections and arrays are arrays.
+     * produces: maps are objects, collections and arrays are arrays, and
+     * arbitrary POJO/record types default to objects.
      */
-    private static String openApiSchemaType(Type type) {
+    private static String openApiSchemaType(Type type, IndexView index) {
         return switch (type.kind()) {
             case PRIMITIVE -> switch (type.asPrimitiveType().primitive()) {
                 case BOOLEAN -> "boolean";
@@ -4490,12 +4491,15 @@ public class JjqProcessor {
                 case CHAR -> "string";
             };
             case ARRAY -> "array";
-            case PARAMETERIZED_TYPE, CLASS -> scalarOrContainer(type.name().toString());
+            case PARAMETERIZED_TYPE, CLASS -> scalarOrContainer(type.name().toString(), index);
             default -> "object";
         };
     }
 
-    private static String scalarOrContainer(String className) {
+    private static String scalarOrContainer(String className, IndexView index) {
+        if (className.startsWith("java.time.")) {
+            return "string";
+        }
         return switch (className) {
             case "java.util.Map", "java.util.SortedMap", "java.util.NavigableMap",
                     "java.util.HashMap", "java.util.TreeMap", "java.util.LinkedHashMap" -> "object";
@@ -4503,24 +4507,41 @@ public class JjqProcessor {
                     "java.util.Queue", "java.util.Deque", "java.util.ArrayList",
                     "java.util.LinkedList", "java.util.HashSet", "java.util.LinkedHashSet",
                     "java.util.TreeSet" -> "array";
-            case "boolean", "java.lang.Boolean" -> "boolean";
+            case "boolean", "java.lang.Boolean",
+                    "java.util.concurrent.atomic.AtomicBoolean" -> "boolean";
             case "byte", "short", "int", "long",
                     "java.lang.Byte", "java.lang.Short", "java.lang.Integer",
-                    "java.lang.Long", "java.math.BigInteger" -> "integer";
+                    "java.lang.Long", "java.math.BigInteger",
+                    "java.util.OptionalInt", "java.util.OptionalLong",
+                    "java.util.concurrent.atomic.AtomicInteger",
+                    "java.util.concurrent.atomic.AtomicLong" -> "integer";
             case "float", "double", "java.lang.Float", "java.lang.Double",
-                    "java.math.BigDecimal" -> "number";
-            default -> "string";
+                    "java.math.BigDecimal", "java.util.OptionalDouble" -> "number";
+            case "char", "java.lang.Character", "java.lang.String",
+                    "java.lang.CharSequence", "java.lang.StringBuilder", "java.lang.StringBuffer",
+                    "java.util.UUID", "java.net.URI", "java.net.URL",
+                    "java.util.Date", "java.sql.Date", "java.sql.Time", "java.sql.Timestamp",
+                    "java.util.Calendar", "java.util.GregorianCalendar",
+                    "java.util.Locale", "java.util.Currency", "java.util.TimeZone",
+                    "java.util.regex.Pattern", "java.nio.file.Path", "java.io.File",
+                    "java.net.InetAddress", "java.net.Inet4Address", "java.net.Inet6Address",
+                    "java.net.InetSocketAddress", "java.lang.Class", "java.nio.ByteBuffer",
+                    "java.util.BitSet" -> "string";
+            default -> {
+                ClassInfo info = index.getClassByName(DotName.createSimple(className));
+                yield info != null && info.isEnum() ? "string" : "object";
+            }
         };
     }
 
-    private static String openApiItemType(Type type) {
+    private static String openApiItemType(Type type, IndexView index) {
         if (type.kind() == Type.Kind.ARRAY) {
-            return openApiSchemaType(type.asArrayType().constituent());
+            return openApiSchemaType(type.asArrayType().constituent(), index);
         }
         if (type.kind() == Type.Kind.PARAMETERIZED_TYPE) {
             List<Type> arguments = type.asParameterizedType().arguments();
             if (!arguments.isEmpty()) {
-                return openApiSchemaType(arguments.get(arguments.size() - 1));
+                return openApiSchemaType(arguments.get(arguments.size() - 1), index);
             }
             return null;
         }

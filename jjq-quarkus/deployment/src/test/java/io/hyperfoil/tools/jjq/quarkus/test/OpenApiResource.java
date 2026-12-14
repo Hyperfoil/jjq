@@ -22,7 +22,7 @@ public class OpenApiResource {
     @Path("/shape")
     @Produces(MediaType.APPLICATION_JSON)
     public Shape shape() {
-        return new Circle(1, Map.of());
+        return new Circle(1, Map.of(), new Point(0, 0));
     }
 
     @GET
