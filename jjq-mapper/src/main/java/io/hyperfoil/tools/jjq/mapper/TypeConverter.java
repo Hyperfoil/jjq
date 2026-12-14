@@ -974,18 +974,7 @@ public final class TypeConverter {
             if (targetType == StringBuffer.class) return new StringBuffer(s);
             if (CharSequence.class.isAssignableFrom(targetType)) return s;
             if (java.net.InetAddress.class.isAssignableFrom(targetType)) {
-                if (!isIpLiteral(s)) {
-                    throw new IllegalArgumentException("Refusing DNS resolution for '"
-                            + s + "'; InetAddress binding accepts IP literals only");
-                }
-                java.net.InetAddress address = java.net.InetAddress.getByName(s);
-                if (targetType == java.net.Inet4Address.class && !(address instanceof java.net.Inet4Address)) {
-                    throw new IllegalArgumentException("Not an IPv4 address: " + s);
-                }
-                if (targetType == java.net.Inet6Address.class && !(address instanceof java.net.Inet6Address)) {
-                    throw new IllegalArgumentException("Not an IPv6 address: " + s);
-                }
-                return address;
+                return parseInetAddress(s, targetType);
             }
         } catch (JqMapperException e) {
             throw e;
@@ -997,33 +986,118 @@ public final class TypeConverter {
     }
 
     /**
-     * Whether {@code s} is an IP literal (IPv4 dotted quad or anything with
-     * a colon, i.e. IPv6/zone-id form) rather than a hostname. Hostnames are
-     * rejected before {@link java.net.InetAddress#getByName(String)} so
-     * deserialization can never trigger a blocking DNS lookup.
+     * Parse an IP literal without ever invoking DNS. IPv4 is validated here
+     * (leading zeros rejected, exact four octets) and built with
+     * {@link java.net.InetAddress#getByAddress(byte[])}; IPv6 is validated
+     * for literal characters and passed to {@code getByName} in bracket form,
+     * which guarantees the JDK takes its literal parser rather than the
+     * hostname/DNS path.
      */
-    private static boolean isIpLiteral(String s) {
-        if (s.indexOf(':') >= 0) {
-            return true;
+    private static java.net.InetAddress parseInetAddress(String s, Class<?> targetType) {
+        byte[] ipv4 = ipv4Literal(s);
+        String ipv6 = ipv4 == null ? ipv6Literal(s) : null;
+        if (ipv4 == null && ipv6 == null) {
+            throw new IllegalArgumentException("Refusing DNS resolution for '" + s
+                    + "'; InetAddress binding accepts IP literals only");
         }
-        int parts = 0;
-        int digits = 0;
+        if (targetType == java.net.Inet4Address.class) {
+            if (ipv4 == null) {
+                throw new IllegalArgumentException("Not an IPv4 address: " + s);
+            }
+            try {
+                return java.net.InetAddress.getByAddress(ipv4);
+            } catch (java.net.UnknownHostException e) {
+                throw new IllegalArgumentException("Malformed IPv4 address: " + s, e);
+            }
+        }
+        if (targetType == java.net.Inet6Address.class && ipv6 == null) {
+            throw new IllegalArgumentException("Not an IPv6 address: " + s);
+        }
+        if (ipv4 != null) {
+            try {
+                return java.net.InetAddress.getByAddress(ipv4);
+            } catch (java.net.UnknownHostException e) {
+                throw new IllegalArgumentException("Malformed IPv4 address: " + s, e);
+            }
+        }
+        try {
+            java.net.InetAddress address = java.net.InetAddress.getByName("[" + ipv6 + "]");
+            if (targetType == java.net.Inet6Address.class
+                    && !(address instanceof java.net.Inet6Address)) {
+                throw new IllegalArgumentException("Not an IPv6 address: " + s);
+            }
+            return address;
+        } catch (java.net.UnknownHostException e) {
+            throw new IllegalArgumentException("Malformed IPv6 address: " + s, e);
+        }
+    }
+
+    /** Strict IPv4 dotted-quad; null for anything else (leading zeros rejected). */
+    private static byte[] ipv4Literal(String s) {
+        byte[] bytes = new byte[4];
+        int part = 0;
         int value = 0;
+        int digits = 0;
+        char first = 0;
         for (int i = 0; i < s.length(); i++) {
             char c = s.charAt(i);
             if (c >= '0' && c <= '9') {
-                if (++digits > 3) return false;
+                if (digits++ == 0) first = c;
+                if (digits > 3) return null;
                 value = value * 10 + (c - '0');
             } else if (c == '.') {
-                if (digits == 0 || value > 255) return false;
-                parts++;
-                digits = 0;
+                if (!octetComplete(digits, value, first) || part > 2) return null;
+                bytes[part++] = (byte) value;
                 value = 0;
+                digits = 0;
+                first = 0;
             } else {
+                return null;
+            }
+        }
+        if (part != 3 || !octetComplete(digits, value, first)) return null;
+        bytes[3] = (byte) value;
+        return bytes;
+    }
+
+    private static boolean octetComplete(int digits, int value, char first) {
+        return digits > 0 && value <= 255 && !(digits > 1 && first == '0');
+    }
+
+    /** Validated IPv6 literal (unbracketed), or null when not literal-shaped. */
+    private static String ipv6Literal(String s) {
+        String host = s;
+        if (host.length() >= 2 && host.charAt(0) == '[' && host.charAt(host.length() - 1) == ']') {
+            host = host.substring(1, host.length() - 1);
+        }
+        if (host.isEmpty()) return null;
+        int firstColon = host.indexOf(':');
+        if (firstColon < 0 || firstColon == host.lastIndexOf(':')) return null;
+        int percent = host.indexOf('%');
+        String address = percent >= 0 ? host.substring(0, percent) : host;
+        if (percent >= 0 && !validZoneId(host.substring(percent + 1))) return null;
+        for (int i = 0; i < address.length(); i++) {
+            char c = address.charAt(i);
+            if (!isAsciiHex(c) && c != ':' && c != '.') return null;
+        }
+        return host;
+    }
+
+    private static boolean validZoneId(String zone) {
+        if (zone.isEmpty()) return false;
+        for (int i = 0; i < zone.length(); i++) {
+            char c = zone.charAt(i);
+            boolean alphanumeric = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+                    || (c >= '0' && c <= '9');
+            if (!(alphanumeric || c == '.' || c == '_' || c == '-' || c == '~')) {
                 return false;
             }
         }
-        return parts == 3 && digits > 0 && value <= 255;
+        return true;
+    }
+
+    private static boolean isAsciiHex(char c) {
+        return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
     }
 
     /** Locale from BCP-47 tag or legacy {@code en_US([_variant])} form. */

@@ -282,14 +282,22 @@ class StandardJdkTypesTest {
         // IP literals keep working.
         assertEquals("192.168.1.1", mapper.fromJson("\"192.168.1.1\"",
                 InetAddress.class).getHostAddress());
+        assertEquals("0.0.0.0", mapper.fromJson("\"0.0.0.0\"",
+                InetAddress.class).getHostAddress());
         assertInstanceOf(java.net.Inet6Address.class,
                 mapper.fromJson("\"::1\"", InetAddress.class));
-        // Hostnames are rejected before any DNS query is attempted.
-        JqMapperException e = assertThrows(JqMapperException.class,
-                () -> mapper.fromJson("\"example.invalid\"", InetAddress.class));
-        assertTrue(e.getMessage().contains("IP literals only"), e.getMessage());
-        assertThrows(JqMapperException.class,
-                () -> mapper.fromJson("\"127.0.0.999\"", InetAddress.class));
+        assertInstanceOf(java.net.Inet6Address.class,
+                mapper.fromJson("\"[::1]\"", InetAddress.class));
+        // Hostnames and host:port-looking strings are rejected before any DNS
+        // query is attempted, including the JDK colon/leading-zero bypasses.
+        for (String host : new String[]{"example.invalid", "zzz.attacker.com:",
+                "evil.example.com:80", "010.0.0.1", "0177.0.0.1", "127.0.0.999"}) {
+            JqMapperException e = assertThrows(JqMapperException.class,
+                    () -> mapper.fromJson("\"" + host + "\"", InetAddress.class),
+                    host);
+            assertTrue(e.getMessage().contains("IP literals only")
+                    || e.getMessage().contains("Malformed IPv4"), e.getMessage());
+        }
     }
 
     @Test

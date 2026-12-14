@@ -26,16 +26,6 @@ import java.nio.charset.StandardCharsets;
  */
 public final class CharsetSupport {
 
-    /**
-     * JSON charsets accepted from request headers. Anything else is rejected
-     * before {@link Charset#forName(String)} so an arbitrary header value
-     * cannot select an unexpected decoder (issue #296/#303).
-     */
-    private static final java.util.Set<Charset> ALLOWED = java.util.Set.of(
-            StandardCharsets.UTF_8, StandardCharsets.UTF_16,
-            StandardCharsets.UTF_16BE, StandardCharsets.UTF_16LE,
-            StandardCharsets.ISO_8859_1);
-
     private CharsetSupport() {
     }
 
@@ -51,17 +41,17 @@ public final class CharsetSupport {
         if (name == null || name.isBlank()) {
             return StandardCharsets.UTF_8;
         }
-        Charset charset;
-        try {
-            charset = Charset.forName(name.trim());
-        } catch (IllegalArgumentException e) {
-            throw new IllegalArgumentException("Unsupported charset '" + name + "'", e);
-        }
-        if (!ALLOWED.contains(charset)) {
-            throw new IllegalArgumentException("Unsupported JSON charset '" + name
-                    + "'; accepted: UTF-8, UTF-16, UTF-16BE, UTF-16LE, ISO-8859-1");
-        }
-        return charset;
+        String key = name.trim().toUpperCase(java.util.Locale.ROOT)
+                .replace("-", "").replace("_", "");
+        return switch (key) {
+            case "UTF8" -> StandardCharsets.UTF_8;
+            case "UTF16" -> StandardCharsets.UTF_16;
+            case "UTF16BE", "UNICODEBIGUNMARKED" -> StandardCharsets.UTF_16BE;
+            case "UTF16LE", "UNICODELITTLEUNMARKED" -> StandardCharsets.UTF_16LE;
+            case "ISO88591", "LATIN1" -> StandardCharsets.ISO_8859_1;
+            default -> throw new IllegalArgumentException("Unsupported JSON charset '"
+                    + name + "'; accepted: UTF-8, UTF-16, UTF-16BE, UTF-16LE, ISO-8859-1");
+        };
     }
 
     /**

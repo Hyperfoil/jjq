@@ -19,6 +19,12 @@ class CharsetSupportTest {
                 mediaType(null)));
         assertEquals(StandardCharsets.UTF_8, CharsetSupport.charset(
                 mediaType("utf-8")));
+        assertEquals(StandardCharsets.UTF_8, CharsetSupport.charset(
+                mediaType("UTF8")));
+        assertEquals(StandardCharsets.ISO_8859_1, CharsetSupport.charset(
+                mediaType("latin1")));
+        assertEquals(StandardCharsets.ISO_8859_1, CharsetSupport.charset(
+                mediaType("ISO8859_1")));
         assertEquals(StandardCharsets.UTF_16, CharsetSupport.charset(
                 mediaType("UTF-16")));
         assertEquals(StandardCharsets.UTF_16BE, CharsetSupport.charset(

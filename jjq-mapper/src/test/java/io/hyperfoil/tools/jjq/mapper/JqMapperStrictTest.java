@@ -189,6 +189,14 @@ class JqMapperStrictTest {
     }
 
     @Test
+    void defaultStrictDepthAppliesWhileSkippingUnknownFields() {
+        String deep = "{\"name\":\"a\",\"age\":1,\"unknown\":"
+                + "[".repeat(1_001) + "]".repeat(1_001) + "}";
+        assertThrows(IllegalArgumentException.class,
+                () -> JqMapper.create().fromJsonStrict(bytes(deep), Flat.class));
+    }
+
+    @Test
     void readerErrorsKeepTheirClassification() {
         // A reader-thrown binding error stays a binding error (never a parse error).
         DirectReader<Flat> failing = new DirectReader<>() {
