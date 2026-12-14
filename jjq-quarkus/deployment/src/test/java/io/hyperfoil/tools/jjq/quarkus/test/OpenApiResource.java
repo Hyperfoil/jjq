@@ -1,5 +1,7 @@
 package io.hyperfoil.tools.jjq.quarkus.test;
 
+import java.util.Map;
+
 import jakarta.ws.rs.GET;
 import jakarta.ws.rs.Path;
 import jakarta.ws.rs.Produces;
@@ -20,6 +22,13 @@ public class OpenApiResource {
     @Path("/shape")
     @Produces(MediaType.APPLICATION_JSON)
     public Shape shape() {
-        return new Circle(1);
+        return new Circle(1, Map.of());
+    }
+
+    @GET
+    @Path("/legacy")
+    @Produces(MediaType.APPLICATION_JSON)
+    public LegacyDoc legacy() {
+        return new LegacyDoc();
     }
 }

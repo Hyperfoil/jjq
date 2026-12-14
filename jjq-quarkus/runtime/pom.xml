@@ -57,11 +57,6 @@
             <scope>provided</scope>
         </dependency>
         <dependency>
-            <groupId>org.eclipse.microprofile.openapi</groupId>
-            <artifactId>microprofile-openapi-api</artifactId>
-            <scope>provided</scope>
-        </dependency>
-        <dependency>
             <groupId>io.quarkus.vertx.utils</groupId>
             <artifactId>quarkus-vertx-utils</artifactId>
             <scope>provided</scope>
@@ -116,6 +111,16 @@
                 <groupId>io.quarkus</groupId>
                 <artifactId>quarkus-extension-maven-plugin</artifactId>
                 <version>${quarkus.version}</version>
+                <configuration>
+                    <!-- Capabilities are read by Quarkus from the generated
+                         META-INF/quarkus-extension.properties; declaring them
+                         in quarkus-extension.yaml alone is metadata only. -->
+                    <capabilities>
+                        <provides>io.quarkus.json</provides>
+                        <provides>io.quarkus.rest.json</provides>
+                        <provides>io.quarkus.resteasy.reactive.json</provides>
+                    </capabilities>
+                </configuration>
                 <executions>
                     <execution>
                         <phase>process-resources</phase>

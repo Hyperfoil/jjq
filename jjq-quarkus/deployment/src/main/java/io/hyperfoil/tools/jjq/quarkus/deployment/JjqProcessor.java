@@ -55,7 +55,6 @@ import io.hyperfoil.tools.jjq.mapper.TypeConverter;
 import io.hyperfoil.tools.jjq.mapper.spi.AnnotationBridge;
 import io.hyperfoil.tools.jjq.quarkus.runtime.JjqFormatMapper;
 import io.hyperfoil.tools.jjq.quarkus.runtime.JjqMapperCustomizers;
-import io.hyperfoil.tools.jjq.quarkus.runtime.JjqOpenApiFilter;
 import io.hyperfoil.tools.jjq.quarkus.runtime.JqMapperCustomizer;
 import io.hyperfoil.tools.jjq.quarkus.runtime.JjqBuildTimeConfig;
 import io.hyperfoil.tools.jjq.quarkus.runtime.JjqConfigRecorder;
@@ -247,12 +246,6 @@ public class JjqProcessor {
             DotName.createSimple("io.hyperfoil.tools.jjq.mapper.JqIgnore");
     private static final DotName JQ_NAMING =
             DotName.createSimple("io.hyperfoil.tools.jjq.mapper.JqNaming");
-    private static final DotName JQ_TYPE_ANN =
-            DotName.createSimple("io.hyperfoil.tools.jjq.mapper.JqType");
-    private static final DotName JQ_KEYS_ANN =
-            DotName.createSimple("io.hyperfoil.tools.jjq.mapper.JqKeys");
-    private static final DotName JQ_KEY =
-            DotName.createSimple("io.hyperfoil.tools.jjq.mapper.JqKey");
     private static final DotName VOID = DotName.createSimple("java.lang.Void");
     private static final int SQL_JSON = 3001;
     private static final int SQL_JSON_ARRAY = 3018;
@@ -4299,6 +4292,7 @@ public class JjqProcessor {
     void registerOpenApiSchemaFilter(Capabilities capabilities,
             CombinedIndexBuildItem combinedIndex, JjqBuildTimeConfig config,
             List<JjqMappedTypeBuildItem> mappedTypes,
+            List<JjqRestModelsBuildItem> restModelItems,
             List<JjqPolyFamilyBuildItem> polyFamilies,
             BuildProducer<AddToOpenAPIDefinitionBuildItem> filters) {
         if (capabilities.isMissing(Capability.SMALLRYE_OPENAPI)) {
@@ -4306,93 +4300,145 @@ public class JjqProcessor {
         }
         IndexView index = combinedIndex.getIndex();
         Map<String, JjqOpenApiFilter.Type> types = new LinkedHashMap<>();
+        Set<String> patched = new LinkedHashSet<>();
         for (JjqMappedTypeBuildItem mapped : mappedTypes) {
             ClassInfo clazz = index.getClassByName(DotName.createSimple(mapped.getClassName()));
+            if (clazz == null || !patched.add(clazz.name().toString())) continue;
+            types.put(clazz.name().toString(), openApiType(clazz, index, config));
+        }
+        // REST models are handled by jjq only while rest-replacement is on,
+        // and may carry native annotations without @JqMapped. The build item
+        // serves an empty result when replacement is off.
+        for (String className : JjqRestModelsBuildItem.single(restModelItems).allModelTypes()) {
+            if (!patched.add(className)) continue;
+            ClassInfo clazz = index.getClassByName(DotName.createSimple(className));
             if (clazz == null) continue;
-            types.put(clazz.name().toString(), openApiType(clazz, config));
+            types.put(className, openApiType(clazz, index, config));
         }
         for (JjqPolyFamilyBuildItem family : polyFamilies) {
             ClassInfo clazz = index.getClassByName(DotName.createSimple(family.getClassName()));
             if (clazz == null) continue;
-            JjqOpenApiFilter.Poly poly = openApiPoly(clazz, index);
-            if (poly == null) continue;
+            OpenApiPoly openApiPoly = openApiPoly(clazz, index);
+            if (openApiPoly == null) continue;
+            // SmallRye only scans endpoint-referenced types; add every
+            // permitted subtype so the oneOf refs resolve.
+            for (String subtypeClass : openApiPoly.subtypeClasses()) {
+                if (!patched.add(subtypeClass)) continue;
+                ClassInfo subtype = index.getClassByName(DotName.createSimple(subtypeClass));
+                if (subtype != null) {
+                    types.put(subtypeClass, openApiType(subtype, index, config));
+                }
+            }
             String className = clazz.name().toString();
             JjqOpenApiFilter.Type existing = types.get(className);
             types.put(className, new JjqOpenApiFilter.Type(
                     existing != null ? existing.schemaName() : openApiSchemaName(clazz),
                     existing != null ? existing.properties() : Map.of(),
                     existing != null ? existing.required() : List.of(),
-                    poly));
+                    openApiPoly.poly()));
         }
         if (!types.isEmpty()) {
             filters.produce(new AddToOpenAPIDefinitionBuildItem(new JjqOpenApiFilter(types)));
         }
     }
 
-    private static JjqOpenApiFilter.Type openApiType(ClassInfo clazz, JjqBuildTimeConfig config) {
+    private static JjqOpenApiFilter.Type openApiType(ClassInfo clazz, IndexView index,
+            JjqBuildTimeConfig config) {
         JqNaming.Strategy strategy = config.propertyNamingStrategy();
-        AnnotationInstance naming = clazz.declaredAnnotation(JQ_NAMING);
+        AnnotationInstance naming = inheritedClassAnnotation(clazz, index, JQ_NAMING);
         if (naming != null && naming.value() != null) {
             strategy = JqNaming.Strategy.valueOf(naming.value().asEnum());
         }
         Map<String, JjqOpenApiFilter.Property> properties = new LinkedHashMap<>();
         List<String> required = new ArrayList<>();
-        for (FieldInfo field : clazz.fields()) {
-            if (Modifier.isStatic(field.flags()) || field.isSynthetic()) continue;
-            String name = field.name();
-            AnnotationInstance ignore = memberAnnotation(clazz, name, JQ_IGNORE);
-            AnnotationInstance rename = memberAnnotation(clazz, name, JQ_NAME);
-            String wireName = rename != null && rename.value() != null
-                    && !rename.value().asString().isEmpty()
-                    ? rename.value().asString() : strategy.transform(name);
-            properties.put(name, new JjqOpenApiFilter.Property(wireName, ignore != null));
-            if (memberAnnotation(clazz, name, JQ_REQUIRED) != null) {
-                required.add(wireName);
+        Set<String> seenFields = new LinkedHashSet<>();
+        // Mirror ClassMapping: subclass first, a subclass field shadows an
+        // inherited one, and static/synthetic/transient fields never bind.
+        for (ClassInfo level = clazz; level != null
+                && !level.name().equals(DotName.OBJECT_NAME); level = superClass(index, level)) {
+            for (FieldInfo field : level.fields()) {
+                if (Modifier.isStatic(field.flags()) || field.isSynthetic()
+                        || Modifier.isTransient(field.flags())) {
+                    continue;
+                }
+                String name = field.name();
+                if (!seenFields.add(name)) continue;
+                AnnotationInstance ignore = memberAnnotation(level, name, JQ_IGNORE);
+                AnnotationInstance rename = memberAnnotation(level, name, JQ_NAME);
+                String wireName = rename != null && rename.value() != null
+                        && !rename.value().asString().isEmpty()
+                        ? rename.value().asString() : strategy.transform(name);
+                Type fieldType = field.type();
+                properties.put(name, new JjqOpenApiFilter.Property(wireName,
+                        ignore != null, openApiSchemaType(fieldType),
+                        openApiItemType(fieldType)));
+                if (ignore == null && memberAnnotation(level, name, JQ_REQUIRED) != null) {
+                    required.add(wireName);
+                }
             }
         }
         return new JjqOpenApiFilter.Type(openApiSchemaName(clazz), properties, required, null);
     }
 
-    private static JjqOpenApiFilter.Poly openApiPoly(ClassInfo clazz, IndexView index) {
-        AnnotationInstance jqType = clazz.declaredAnnotation(JQ_TYPE_ANN);
+    /** A resolved native family plus the Java names of its variants. */
+    private record OpenApiPoly(JjqOpenApiFilter.Poly poly, Set<String> subtypeClasses) {
+    }
+
+    private static OpenApiPoly openApiPoly(ClassInfo clazz, IndexView index) {
+        AnnotationInstance jqType = clazz.declaredAnnotation(JQ_TYPE);
         if (jqType != null) {
             String discriminator = jqType.value("discriminator") != null
                     ? jqType.value("discriminator").asString() : "type";
             Map<String, String> mapping = new LinkedHashMap<>();
+            Set<String> subtypeClasses = new LinkedHashSet<>();
             AnnotationValue mappings = jqType.value("mappings");
             if (mappings != null && mappings.asNestedArray().length > 0) {
                 for (AnnotationInstance subtype : mappings.asNestedArray()) {
-                    String wire = subtype.value("value").asString();
-                    String type = subtype.value("type").asClass().name().toString();
-                    mapping.put(wire, schemaNameFor(index, type));
+                    AnnotationValue value = subtype.value("value");
+                    AnnotationValue type = subtype.value("type");
+                    if (value == null || type == null) continue;
+                    String subtypeClass = type.asClass().name().toString();
+                    subtypeClasses.add(subtypeClass);
+                    mapping.put(value.asString(), schemaNameFor(index, subtypeClass));
                 }
             } else {
                 for (DotName permitted : clazz.permittedSubclasses()) {
-                    ClassInfo sub = index.getClassByName(permitted);
-                    String wire = sub != null && sub.declaredAnnotation(JQ_NAME) != null
-                            ? sub.declaredAnnotation(JQ_NAME).value().asString()
-                            : (sub != null ? sub.simpleName() : permitted.local());
-                    mapping.put(wire, sub != null ? openApiSchemaName(sub) : permitted.local());
+                    ClassInfo subtype = index.getClassByName(permitted);
+                    if (subtype != null) {
+                        subtypeClasses.add(subtype.name().toString());
+                        mapping.put(polyWireValue(subtype), openApiSchemaName(subtype));
+                    } else {
+                        subtypeClasses.add(permitted.toString());
+                        String simple = simpleName(permitted.toString());
+                        mapping.put(simple, simple);
+                    }
                 }
             }
-            return new JjqOpenApiFilter.Poly(discriminator, mapping,
-                    new ArrayList<>(mapping.values()));
+            List<String> subtypes = new ArrayList<>(new LinkedHashSet<>(mapping.values()));
+            return new OpenApiPoly(
+                    new JjqOpenApiFilter.Poly(discriminator, mapping, subtypes),
+                    subtypeClasses);
         }
-        AnnotationInstance jqKeys = clazz.declaredAnnotation(JQ_KEYS_ANN);
+        AnnotationInstance jqKeys = clazz.declaredAnnotation(JQ_KEYS);
         if (jqKeys != null && jqKeys.value() != null) {
-            List<String> subtypes = new ArrayList<>();
+            Set<String> subtypes = new LinkedHashSet<>();
+            Set<String> subtypeClasses = new LinkedHashSet<>();
             for (AnnotationInstance key : jqKeys.value().asNestedArray()) {
-                String type = key.value("type").asClass().name().toString();
-                subtypes.add(schemaNameFor(index, type));
+                AnnotationValue type = key.value("type");
+                if (type == null) continue;
+                String subtypeClass = type.asClass().name().toString();
+                subtypeClasses.add(subtypeClass);
+                subtypes.add(schemaNameFor(index, subtypeClass));
             }
-            if (jqKeys.value("defaultSubtype") != null) {
-                String def = jqKeys.value("defaultSubtype").asClass().name().toString();
-                if (!def.equals("java.lang.Void")) {
-                    String name = schemaNameFor(index, def);
-                    if (!subtypes.contains(name)) subtypes.add(name);
-                }
+            AnnotationValue defaultSubtype = jqKeys.value("defaultSubtype");
+            if (defaultSubtype != null && !VOID.equals(defaultSubtype.asClass().name())) {
+                String subtypeClass = defaultSubtype.asClass().name().toString();
+                subtypeClasses.add(subtypeClass);
+                subtypes.add(schemaNameFor(index, subtypeClass));
             }
-            return new JjqOpenApiFilter.Poly(null, Map.of(), subtypes);
+            return new OpenApiPoly(
+                    new JjqOpenApiFilter.Poly(null, Map.of(), new ArrayList<>(subtypes)),
+                    subtypeClasses);
         }
         return null;
     }
@@ -4408,7 +4454,77 @@ public class JjqProcessor {
 
     private static String schemaNameFor(IndexView index, String className) {
         ClassInfo info = index.getClassByName(DotName.createSimple(className));
-        return info != null ? openApiSchemaName(info) : className.substring(className.lastIndexOf('.') + 1);
+        return info != null ? openApiSchemaName(info) : simpleName(className);
+    }
+
+    private static String simpleName(String className) {
+        return className.substring(Math.max(className.lastIndexOf('.'),
+                className.lastIndexOf('$')) + 1);
+    }
+
+    private static ClassInfo superClass(IndexView index, ClassInfo clazz) {
+        DotName superName = clazz.superName();
+        return superName != null ? index.getClassByName(superName) : null;
+    }
+
+    private static AnnotationInstance inheritedClassAnnotation(ClassInfo clazz, IndexView index,
+            DotName annotation) {
+        for (ClassInfo level = clazz; level != null
+                && !level.name().equals(DotName.OBJECT_NAME); level = superClass(index, level)) {
+            AnnotationInstance found = level.declaredAnnotation(annotation);
+            if (found != null) return found;
+        }
+        return null;
+    }
+
+    /**
+     * OpenAPI type of a Java member, matching the JSON shape the mapper
+     * produces: maps are objects, collections and arrays are arrays.
+     */
+    private static String openApiSchemaType(Type type) {
+        return switch (type.kind()) {
+            case PRIMITIVE -> switch (type.asPrimitiveType().primitive()) {
+                case BOOLEAN -> "boolean";
+                case BYTE, SHORT, INT, LONG -> "integer";
+                case FLOAT, DOUBLE -> "number";
+                case CHAR -> "string";
+            };
+            case ARRAY -> "array";
+            case PARAMETERIZED_TYPE, CLASS -> scalarOrContainer(type.name().toString());
+            default -> "object";
+        };
+    }
+
+    private static String scalarOrContainer(String className) {
+        return switch (className) {
+            case "java.util.Map", "java.util.SortedMap", "java.util.NavigableMap",
+                    "java.util.HashMap", "java.util.TreeMap", "java.util.LinkedHashMap" -> "object";
+            case "java.util.List", "java.util.Set", "java.util.Collection", "java.lang.Iterable",
+                    "java.util.Queue", "java.util.Deque", "java.util.ArrayList",
+                    "java.util.LinkedList", "java.util.HashSet", "java.util.LinkedHashSet",
+                    "java.util.TreeSet" -> "array";
+            case "boolean", "java.lang.Boolean" -> "boolean";
+            case "byte", "short", "int", "long",
+                    "java.lang.Byte", "java.lang.Short", "java.lang.Integer",
+                    "java.lang.Long", "java.math.BigInteger" -> "integer";
+            case "float", "double", "java.lang.Float", "java.lang.Double",
+                    "java.math.BigDecimal" -> "number";
+            default -> "string";
+        };
+    }
+
+    private static String openApiItemType(Type type) {
+        if (type.kind() == Type.Kind.ARRAY) {
+            return openApiSchemaType(type.asArrayType().constituent());
+        }
+        if (type.kind() == Type.Kind.PARAMETERIZED_TYPE) {
+            List<Type> arguments = type.asParameterizedType().arguments();
+            if (!arguments.isEmpty()) {
+                return openApiSchemaType(arguments.get(arguments.size() - 1));
+            }
+            return null;
+        }
+        return null;
     }
 
     private static AnnotationInstance memberAnnotation(ClassInfo clazz, String name,

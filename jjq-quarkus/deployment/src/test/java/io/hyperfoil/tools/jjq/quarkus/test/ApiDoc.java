@@ -10,7 +10,7 @@ import io.hyperfoil.tools.jjq.mapper.JqRequired;
 @JqMapped
 @JqNaming(JqNaming.Strategy.SNAKE_CASE)
 public record ApiDoc(@JqName("display-name") String displayName,
-        @JqIgnore String internal,
+        @JqIgnore @JqRequired String internal,
         @JqRequired int count,
         String plainField) {
 }

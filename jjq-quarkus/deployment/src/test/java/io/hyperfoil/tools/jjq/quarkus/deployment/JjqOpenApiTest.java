@@ -5,6 +5,7 @@ import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.hasKey;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.notNullValue;
 
 import org.junit.jupiter.api.Test;
@@ -12,8 +13,10 @@ import org.junit.jupiter.api.extension.RegisterExtension;
 
 import io.hyperfoil.tools.jjq.quarkus.test.ApiDoc;
 import io.hyperfoil.tools.jjq.quarkus.test.ApiDoc_JqMapping;
+import io.hyperfoil.tools.jjq.quarkus.test.BaseDoc;
 import io.hyperfoil.tools.jjq.quarkus.test.Circle;
 import io.hyperfoil.tools.jjq.quarkus.test.Circle_JqMapping;
+import io.hyperfoil.tools.jjq.quarkus.test.LegacyDoc;
 import io.hyperfoil.tools.jjq.quarkus.test.OpenApiResource;
 import io.hyperfoil.tools.jjq.quarkus.test.Shape;
 import io.hyperfoil.tools.jjq.quarkus.test.Square;
@@ -28,7 +31,8 @@ class JjqOpenApiTest {
             .withApplicationRoot(jar -> jar.addClasses(
                     ApiDoc.class, ApiDoc_JqMapping.class,
                     Shape.class, Circle.class, Circle_JqMapping.class,
-                    Square.class, Square_JqMapping.class, OpenApiResource.class));
+                    Square.class, Square_JqMapping.class, BaseDoc.class,
+                    LegacyDoc.class, OpenApiResource.class));
 
     @Test
     void nativeRenamesIgnoresRequiredAndNamingStrategyAppearInSchema() {
@@ -36,19 +40,40 @@ class JjqOpenApiTest {
                 .when().get("/q/openapi")
                 .then().statusCode(200)
                 .body("components.schemas.ApiDoc.properties", hasKey("display-name"))
-                .body("components.schemas.ApiDoc.properties", org.hamcrest.Matchers.not(hasKey("internal")))
+                .body("components.schemas.ApiDoc.properties", hasKey("count"))
                 .body("components.schemas.ApiDoc.properties", hasKey("plain_field"))
+                .body("components.schemas.ApiDoc.properties", not(hasKey("internal")))
                 .body("components.schemas.ApiDoc.required", contains("count"));
     }
 
     @Test
-    void nativePolymorphicFamilyAddsOneOfAndDiscriminator() {
+    void nativePolymorphicFamilyAddsOneOfDiscriminatorAndSubtypeSchemas() {
         given().accept("application/json")
                 .when().get("/q/openapi")
                 .then().statusCode(200)
                 .body("components.schemas.Shape.discriminator.propertyName", is("kind"))
                 .body("components.schemas.Shape.oneOf", hasSize(2))
                 .body("components.schemas.Shape.discriminator.mapping.Circle",
-                        notNullValue());
+                        notNullValue())
+                .body("components.schemas.Shape.discriminator.mapping.Square",
+                        notNullValue())
+                // Unreferenced subtypes must still exist so the oneOf refs
+                // do not dangle.
+                .body("components.schemas", hasKey("Circle"))
+                .body("components.schemas", hasKey("Square"))
+                .body("components.schemas.Circle.properties.radius.type", is("number"))
+                .body("components.schemas.Circle.properties.labels.type", is("object"))
+                .body("components.schemas.Square.properties.side.type", is("number"));
+    }
+
+    @Test
+    void plainRestModelsAndInheritedFieldsArePatched() {
+        given().accept("application/json")
+                .when().get("/q/openapi")
+                .then().statusCode(200)
+                .body("components.schemas.LegacyDoc.properties", hasKey("base_id"))
+                .body("components.schemas.LegacyDoc.properties", hasKey("legacy_name"))
+                .body("components.schemas.LegacyDoc.properties", not(hasKey("id")))
+                .body("components.schemas.LegacyDoc.properties", not(hasKey("name")));
     }
 }

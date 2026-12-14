@@ -1,0 +1,113 @@
+package io.hyperfoil.tools.jjq.quarkus.deployment;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+
+import org.eclipse.microprofile.openapi.OASFactory;
+import org.eclipse.microprofile.openapi.models.Components;
+import org.eclipse.microprofile.openapi.models.OpenAPI;
+import org.eclipse.microprofile.openapi.models.media.Schema;
+import org.eclipse.microprofile.openapi.models.media.Schema.SchemaType;
+import org.junit.jupiter.api.Test;
+
+/** Unit-level checks for the build-time schema patches (#299). */
+class JjqOpenApiFilterTest {
+
+    @Test
+    void unrenamedPropertiesSurviveAndRequiredFollowsRenames() {
+        OpenAPI api = openApi();
+        Schema doc = api.getComponents().getSchemas().get("Doc");
+        doc.addProperty("keep", OASFactory.createSchema().addType(SchemaType.STRING));
+        doc.addProperty("oldName", OASFactory.createSchema().addType(SchemaType.STRING));
+        doc.addProperty("ignored", OASFactory.createSchema().addType(SchemaType.STRING));
+        doc.addRequired("oldName");
+        doc.addRequired("ignored");
+
+        Map<String, JjqOpenApiFilter.Property> properties = new LinkedHashMap<>();
+        properties.put("keep", new JjqOpenApiFilter.Property("keep", false, "string", null));
+        properties.put("oldName", new JjqOpenApiFilter.Property("newName", false, "string", null));
+        properties.put("ignored", new JjqOpenApiFilter.Property("ignored", true, "string", null));
+        new JjqOpenApiFilter(Map.of("Doc", new JjqOpenApiFilter.Type("Doc",
+                properties, List.of("keep"), null))).filterOpenAPI(api);
+
+        assertEquals(2, doc.getProperties().size());
+        assertTrue(doc.getProperties().containsKey("keep"));
+        assertTrue(doc.getProperties().containsKey("newName"));
+        assertFalse(doc.getProperties().containsKey("oldName"));
+        assertFalse(doc.getProperties().containsKey("ignored"));
+        assertEquals(Set.of("keep", "newName"), Set.copyOf(doc.getRequired()));
+    }
+
+    @Test
+    void duplicateSubtypesCollapseAndMissingSchemasAreSynthesized() {
+        OpenAPI api = openApi();
+        // Two wire values may map to the same subtype; oneOf must not repeat
+        // the ref. The subtype schemas are built from the property metadata.
+        Map<String, JjqOpenApiFilter.Property> circleProperties = new LinkedHashMap<>();
+        circleProperties.put("radius", new JjqOpenApiFilter.Property(
+                "radius", false, "number", null));
+        circleProperties.put("labels", new JjqOpenApiFilter.Property(
+                "labels", false, "object", null));
+        JjqOpenApiFilter.Type circleType = new JjqOpenApiFilter.Type(
+                "Circle", circleProperties, List.of(), null);
+        JjqOpenApiFilter.Type squareType = new JjqOpenApiFilter.Type("Square",
+                Map.of("side", new JjqOpenApiFilter.Property(
+                        "side", false, "number", null)),
+                List.of(), null);
+        Map<String, String> mapping = new LinkedHashMap<>();
+        mapping.put("circle", "Circle");
+        mapping.put("round", "Circle");
+        mapping.put("square", "Square");
+        JjqOpenApiFilter.Type shape = new JjqOpenApiFilter.Type("Shape", Map.of(),
+                List.of(), new JjqOpenApiFilter.Poly("kind", mapping,
+                        List.of("Circle", "Circle", "Square")));
+
+        new JjqOpenApiFilter(Map.of("Shape", shape, "Circle", circleType,
+                "Square", squareType)).filterOpenAPI(api);
+
+        Schema shapeSchema = api.getComponents().getSchemas().get("Shape");
+        assertEquals(2, shapeSchema.getOneOf().size());
+        assertTrue(api.getComponents().getSchemas().containsKey("Circle"));
+        assertTrue(api.getComponents().getSchemas().containsKey("Square"));
+        Schema circleSchema = api.getComponents().getSchemas().get("Circle");
+        assertEquals(List.of(SchemaType.NUMBER),
+                circleSchema.getProperties().get("radius").getType());
+        assertEquals(List.of(SchemaType.OBJECT),
+                circleSchema.getProperties().get("labels").getType());
+        assertEquals(List.of(SchemaType.NUMBER),
+                api.getComponents().getSchemas().get("Square")
+                        .getProperties().get("side").getType());
+    }
+
+    @Test
+    void emptyRequiredIsOmitted() {
+        OpenAPI api = openApi();
+        Schema doc = api.getComponents().getSchemas().get("Doc");
+        new JjqOpenApiFilter(Map.of("Doc", new JjqOpenApiFilter.Type("Doc",
+                properties("name", "name"), List.of(), null))).filterOpenAPI(api);
+        assertNull(doc.getRequired());
+    }
+
+    private static Map<String, JjqOpenApiFilter.Property> properties(String... pairs) {
+        Map<String, JjqOpenApiFilter.Property> properties = new LinkedHashMap<>();
+        for (int i = 0; i < pairs.length; i += 2) {
+            properties.put(pairs[i], new JjqOpenApiFilter.Property(
+                    pairs[i + 1], false, "string", null));
+        }
+        return properties;
+    }
+
+    private static OpenAPI openApi() {
+        Components components = OASFactory.createComponents();
+        components.addSchema("Doc", OASFactory.createSchema().addType(SchemaType.OBJECT));
+        components.addSchema("Shape", OASFactory.createSchema().addType(SchemaType.OBJECT));
+        return OASFactory.createOpenAPI().components(components);
+    }
+}

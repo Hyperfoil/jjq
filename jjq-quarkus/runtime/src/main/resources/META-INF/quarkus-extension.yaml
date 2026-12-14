@@ -12,8 +12,3 @@ metadata:
   categories:
   - "serialization"
   status: "experimental"
-  capabilities:
-    provides:
-    - "io.quarkus.json"
-    - "io.quarkus.rest.json"
-    - "io.quarkus.resteasy.reactive.json"
