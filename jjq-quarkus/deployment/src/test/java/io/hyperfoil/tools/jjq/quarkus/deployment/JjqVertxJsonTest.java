@@ -1,7 +1,9 @@
 package io.hyperfoil.tools.jjq.quarkus.deployment;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -74,7 +76,26 @@ class JjqVertxJsonTest {
         JsonObject object = (JsonObject) decoded;
         assertEquals(1, object.getJsonObject("child").getInteger("a"));
         assertEquals(2, object.getJsonArray("list").getJsonObject(0).getInteger("b"));
-        assertEquals("aGk=", object.getString("buffer"));
+        // Vert.x uses URL-safe, unpadded Base64 for container binary values.
+        assertEquals("aGk", object.getString("buffer"));
+    }
+
+    @Test
+    void arbitraryBinaryRoundTripsThroughVertxGetBufferAndGetBinary() {
+        byte[] bytes = {(byte) 0xFB, (byte) 0xFF, (byte) 0xFE};
+        JsonObject source = new JsonObject().put("buffer", Buffer.buffer(bytes));
+        JsonObject decoded = new JsonObject(Json.encode(source));
+        assertArrayEquals(bytes, decoded.getBuffer("buffer").getBytes());
+        assertArrayEquals(bytes, decoded.getBinary("buffer"));
+    }
+
+    @Test
+    void nullDecodesToNullForContainerTargets() {
+        assertNull(Json.decodeValue("null", Map.class));
+        assertNull(Json.decodeValue("null", List.class));
+        assertNull(Json.decodeValue("null", JsonObject.class));
+        assertNull(Json.decodeValue("null", JsonArray.class));
+        assertNull(Json.decodeValue("null", Object.class));
     }
 
     @Test

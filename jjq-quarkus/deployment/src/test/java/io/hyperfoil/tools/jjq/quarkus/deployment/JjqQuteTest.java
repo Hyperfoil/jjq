@@ -36,18 +36,20 @@ class JjqQuteTest {
     void helpersDoNotShadowFieldsAndMissingValuesFallBack() {
         JqValue data = JqValues.parse("{\"first\":\"Alice\",\"last\":\"Smith\","
                 + "\"empty\":{},\"items\":[1,2,3],\"none\":[],"
+                + "\"obj\":{\"name\":\"x\"},"
                 + "\"active\":false,\"nullable\":null}");
         String rendered = engine.parse(
                 "{data.first} {data.last} {data.items.size} "
                         + "{data.items.isEmpty} {data.items.first} {data.items.last} "
                         + "{data.get('missing') ?: 'fallback'} "
                         + "{data.none.first ?: 'none'} "
+                        + "{data.obj.first ?: 'not-array'} "
                         + "{#if data.active}yes{#else}no{/if} "
                         + "{data.nullable ?: 'default'} "
                         + "{data.get('empty').isEmpty} {data.items.json}")
                 .data("data", data)
                 .render();
-        assertEquals("Alice Smith 3 false 1 3 fallback none no default true [1,2,3]",
-                rendered);
+        assertEquals("Alice Smith 3 false 1 3 fallback none not-array no "
+                + "default true [1,2,3]", rendered);
     }
 }

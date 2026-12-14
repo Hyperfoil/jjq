@@ -63,7 +63,12 @@ public class JqValueQuteResolver implements ValueResolver {
 
     private static CompletionStage<Object> first(EvalContext context, JqValue base,
             boolean first) {
-        if (!(base instanceof JqArray array) || array.size() == 0) {
+        if (!(base instanceof JqArray array)) {
+            // No first()/last() exists on JqObject/JqValue, so let Qute's
+            // normal not-found handling (and strict rendering) apply.
+            return Results.notFound(context);
+        }
+        if (array.size() == 0) {
             // Resolve to null instead of notFound: Qute would otherwise
             // fall through to reflection, where JqArray.first() returns a
             // truthy JqNull.NULL.

@@ -17,6 +17,7 @@ import io.quarkus.arc.InstanceHandle;
 import io.vertx.core.buffer.Buffer;
 import io.vertx.core.json.DecodeException;
 import io.vertx.core.json.EncodeException;
+import io.vertx.core.json.impl.JsonUtil;
 import io.vertx.core.json.JsonArray;
 import io.vertx.core.json.JsonObject;
 import io.vertx.core.spi.json.JsonCodec;
@@ -40,26 +41,25 @@ public final class JjqVertxJsonCodec implements JsonCodec {
 
     private static final JqMapper FALLBACK = JqMapper.builder().build();
 
-    private static volatile ArcContainer cachedContainer;
-    private static volatile JqMapper cachedMapper;
+    private record MapperCache(ArcContainer container, JqMapper mapper) {
+    }
+
+    private static volatile MapperCache cache;
 
     private static JqMapper mapper() {
         ArcContainer container = Arc.container();
         if (container == null) {
             return FALLBACK;
         }
-        if (container == cachedContainer) {
-            JqMapper current = cachedMapper;
-            if (current != null) {
-                return current;
-            }
+        MapperCache current = cache;
+        if (current != null && current.container() == container) {
+            return current.mapper();
         }
         InstanceHandle<JqMapper> handle = container.instance(JqMapper.class);
         if (handle.isAvailable()) {
-            JqMapper current = handle.get();
-            cachedMapper = current;
-            cachedContainer = container;
-            return current;
+            JqMapper resolved = handle.get();
+            cache = new MapperCache(container, resolved);
+            return resolved;
         }
         return FALLBACK;
     }
@@ -99,7 +99,7 @@ public final class JjqVertxJsonCodec implements JsonCodec {
             return (T) value;
         }
         try {
-            Object adapted = adapt(value);
+            Object adapted = adapt(value, false);
             if (genericTarget(type)) {
                 JqValue tree = adapted instanceof JqValue jq ? jq
                         : mapper().toJqValue(adapted);
@@ -119,7 +119,7 @@ public final class JjqVertxJsonCodec implements JsonCodec {
             return "null";
         }
         try {
-            Object adapted = adapt(value);
+            Object adapted = adapt(value, true);
             return pretty ? mapper().toPrettyJson(adapted)
                     : mapper().toCompactJsonDocument(adapted);
         } catch (RuntimeException e) {
@@ -141,6 +141,9 @@ public final class JjqVertxJsonCodec implements JsonCodec {
 
     @SuppressWarnings("unchecked")
     private static <T> T convert(JqValue tree, Class<T> type) {
+        if (tree.isNull()) {
+            return null;
+        }
         if (type == Object.class) {
             return (T) adaptTopLevel(toJavaValue(tree));
         }
@@ -223,50 +226,61 @@ public final class JjqVertxJsonCodec implements JsonCodec {
      * Recursively normalize Vert.x containers to plain Java values so nested
      * {@code JsonObject}/{@code JsonArray}/{@code Buffer} members serialize
      * with Vert.x semantics instead of being treated as POJOs/Iterables.
+     *
+     * <p>Vert.x encodes container binary values with URL-safe, unpadded
+     * Base64 ({@code JsonUtil.BASE64_ENCODER}); mapper-level {@code byte[]}
+     * fields keep standard Base64. The {@code encodeBinary} flag selects the
+     * dialect: encoding uses Vert.x's, value conversion keeps {@code byte[]}
+     * for {@link JqMapper#convertValue(Object, Class)}.</p>
      */
-    private static Object adapt(Object value) {
+    private static Object adapt(Object value, boolean encodeBinary) {
         if (value instanceof JsonObject jsonObject) {
             Map<String, Object> map = new LinkedHashMap<>();
             for (Map.Entry<String, Object> entry : jsonObject.getMap().entrySet()) {
-                map.put(entry.getKey(), adapt(entry.getValue()));
+                map.put(entry.getKey(), adapt(entry.getValue(), encodeBinary));
             }
             return map;
         }
         if (value instanceof JsonArray jsonArray) {
             List<Object> list = new ArrayList<>(jsonArray.size());
             for (Object element : jsonArray.getList()) {
-                list.add(adapt(element));
+                list.add(adapt(element, encodeBinary));
             }
             return list;
         }
         if (value instanceof Buffer buffer) {
-            return buffer.getBytes();
+            return encodeBinary
+                    ? JsonUtil.BASE64_ENCODER.encodeToString(buffer.getBytes())
+                    : buffer.getBytes();
+        }
+        if (value instanceof byte[] bytes && encodeBinary) {
+            return JsonUtil.BASE64_ENCODER.encodeToString(bytes);
         }
         if (value instanceof Map<?, ?> map) {
             Map<Object, Object> copy = new LinkedHashMap<>(map.size());
             for (Map.Entry<?, ?> entry : map.entrySet()) {
-                copy.put(entry.getKey(), adapt(entry.getValue()));
+                copy.put(entry.getKey(), adapt(entry.getValue(), encodeBinary));
             }
             return copy;
         }
         if (value instanceof List<?> list) {
             List<Object> copy = new ArrayList<>(list.size());
             for (Object element : list) {
-                copy.add(adapt(element));
+                copy.add(adapt(element, encodeBinary));
             }
             return copy;
         }
         if (value instanceof Collection<?> collection) {
             List<Object> copy = new ArrayList<>(collection.size());
             for (Object element : collection) {
-                copy.add(adapt(element));
+                copy.add(adapt(element, encodeBinary));
             }
             return copy;
         }
         if (value instanceof Object[] array) {
             Object[] copy = new Object[array.length];
             for (int i = 0; i < array.length; i++) {
-                copy[i] = adapt(array[i]);
+                copy[i] = adapt(array[i], encodeBinary);
             }
             return copy;
         }
