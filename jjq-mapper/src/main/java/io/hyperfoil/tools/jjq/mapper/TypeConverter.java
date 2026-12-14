@@ -324,7 +324,7 @@ public final class TypeConverter {
             ValueConverter<?> registered = mapper.registeredConverter(targetType);
             if (registered != null) {
                 return ((ValueConverter) registered).fromJqValue(
-                        value == null ? JqNull.NULL : value);
+                        value == null ? JqNull.NULL : value, mapper);
             }
         }
         return switch (kind) {
@@ -1187,9 +1187,17 @@ public final class TypeConverter {
      * a shape mismatch. Shared by the RECORD case and the POJO fallback so
      * both fail identically.
      */
+    @SuppressWarnings({"unchecked", "rawtypes"})
     private static Object bindBeanScalar(JqValue value, Class<?> targetType, JqMapper mapper) {
         if (isIdentityTarget(targetType, mapper) || hasDelegatingCreator(targetType, mapper)) {
             return mapper.fromJqValue(value, targetType);
+        }
+        if (mapper != null) {
+            ValueConverter<?> bridged = mapper.bridgeTypeConverterFor(targetType);
+            if (bridged != null) {
+                return ((ValueConverter) bridged).fromJqValue(
+                        value == null ? JqNull.NULL : value, mapper);
+            }
         }
         throw mismatch(JqValue.Type.OBJECT, "object for " + targetType.getSimpleName(), value);
     }
@@ -1409,7 +1417,7 @@ public final class TypeConverter {
             ValueConverter<?> registered = mapper.registeredConverter(targetType);
             if (registered != null) {
                 return ((ValueConverter) registered).fromJqValue(
-                        value == null ? JqNull.NULL : value);
+                        value == null ? JqNull.NULL : value, mapper);
             }
         }
         Kind kind = resolveKind(targetType, genericType);
@@ -2435,7 +2443,7 @@ public final class TypeConverter {
         if (mapper != null && mapper.hasRegisteredConverters()) {
             ValueConverter<?> registered = mapper.registeredConverter(key.getClass());
             if (registered != null) {
-                JqValue wire = ((ValueConverter) registered).toJqValue(key);
+                JqValue wire = ((ValueConverter) registered).toJqValue(key, mapper);
                 return wire instanceof JqString s ? s.stringValue() : wire.toJsonString();
             }
         }
@@ -2560,7 +2568,7 @@ public final class TypeConverter {
         if (mapper != null && mapper.hasRegisteredConverters()) {
             ValueConverter<?> registered = mapper.registeredConverter(value.getClass());
             if (registered != null) {
-                return ((ValueConverter) registered).toJqValue(value);
+                return ((ValueConverter) registered).toJqValue(value, mapper);
             }
         }
         if (value instanceof String s) return JqString.of(s);

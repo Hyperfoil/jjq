@@ -554,6 +554,67 @@ public interface AnnotationBridge {
     }
 
     /**
+     * Property-level custom converter declared by this bridge (e.g. JSON-B
+     * {@code @JsonbTypeAdapter} on a field/accessor). Consulted only when no
+     * native {@code @JqAdapter}/{@code @JqConverter} is present.
+     *
+     * @param element the field, record component, accessor or creator parameter
+     * @return the converter, or null when absent
+     */
+    default io.hyperfoil.tools.jjq.mapper.ValueConverter<?> resolveConverter(
+            AnnotatedElement element) {
+        return null;
+    }
+
+    /**
+     * Whole-type custom converter declared by this bridge (e.g. class- or
+     * package-level JSON-B {@code @JsonbTypeAdapter}). Consulted when no
+     * explicit mapper-registered converter exists for the type.
+     *
+     * @param type the target type
+     * @return the converter, or null when absent
+     */
+    default io.hyperfoil.tools.jjq.mapper.ValueConverter<?> resolveTypeConverter(Class<?> type) {
+        return null;
+    }
+
+    /**
+     * Numeric format specification declared by this bridge (e.g. JSON-B
+     * {@code @JsonbNumberFormat}). Only consulted for numeric properties.
+     *
+     * @param element the field, record component, accessor or parameter
+     * @return the format spec, or null when absent
+     */
+    default NumberFormatSpec resolveNumberFormat(AnnotatedElement element) {
+        return null;
+    }
+
+    /**
+     * Per-field visibility override for a mapped type (e.g. JSON-B
+     * {@code @JsonbVisibility} with a {@code PropertyVisibilityStrategy}).
+     * Null means no opinion; true forces the field visible, false hides it.
+     *
+     * @param mappedType the class being mapped
+     * @param field      the field, record component or mixed element
+     * @return the visibility verdict, or null when unconfigured
+     */
+    default Boolean resolveFieldVisibility(Class<?> mappedType, AnnotatedElement field) {
+        return null;
+    }
+
+    /**
+     * Per-method visibility override for a mapped type (e.g. JSON-B
+     * {@code @JsonbVisibility}). Null means no opinion.
+     *
+     * @param mappedType the class being mapped
+     * @param method     the getter/setter method
+     * @return the visibility verdict, or null when unconfigured
+     */
+    default Boolean resolveMethodVisibility(Class<?> mappedType, AnnotatedElement method) {
+        return null;
+    }
+
+    /**
      * Whether the element marks a required property (fail on absence).
      * Only called for direct lookups; program lookups fail fast instead.
      *

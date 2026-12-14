@@ -833,7 +833,8 @@ final class MappingCodeGenerator {
         // Custom converter takes priority
         if (comp.converterClass() != null) {
             sb.append("(").append(comp.typeName()).append(") ")
-              .append(comp.converterField()).append(".fromJqValue(").append(apply).append(")");
+              .append(comp.converterField()).append(".fromJqValue(").append(apply)
+              .append(", mapper)");
             return;
         }
 
@@ -1422,7 +1423,8 @@ final class MappingCodeGenerator {
         // Custom converter takes priority
         if (comp.converterClass() != null) {
             sb.append("((io.hyperfoil.tools.jjq.mapper.ValueConverter) ")
-              .append(comp.converterField()).append(").toJqValue(").append(accessor).append(")");
+              .append(comp.converterField()).append(").toJqValue(").append(accessor)
+              .append(", mapper)");
             return;
         }
 
@@ -1956,7 +1958,8 @@ final class MappingCodeGenerator {
         // Custom converter — must go through JqValue (null-safe via appendJqValue)
         if (comp.converterClass() != null) {
             sb.append("        io.hyperfoil.tools.jjq.value.JqValues.appendJqValue(_sb, ((io.hyperfoil.tools.jjq.mapper.ValueConverter) ")
-              .append(comp.converterField()).append(").toJqValue(").append(accessor).append("));\n");
+              .append(comp.converterField()).append(").toJqValue(").append(accessor)
+              .append(", mapper));\n");
             return;
         }
         if (comp.adapter() != null) {
@@ -2164,7 +2167,8 @@ final class MappingCodeGenerator {
         // Custom converter — must go through JqValue (null-safe via appendJqValue)
         if (comp.converterClass() != null) {
             sb.append("        io.hyperfoil.tools.jjq.value.JqValues.appendJqValue(_out, ((io.hyperfoil.tools.jjq.mapper.ValueConverter) ")
-              .append(comp.converterField()).append(").toJqValue(").append(accessor).append("));\n");
+              .append(comp.converterField()).append(").toJqValue(").append(accessor)
+              .append(", mapper));\n");
             return;
         }
         if (comp.adapter() != null) {
@@ -3598,7 +3602,8 @@ final class MappingCodeGenerator {
         // Custom converter — must go through JqValue (null-safe via appendJqValue)
         if (prop.converterClass() != null) {
             sb.append("        io.hyperfoil.tools.jjq.value.JqValues.appendJqValue(_out, ((io.hyperfoil.tools.jjq.mapper.ValueConverter) ")
-              .append(prop.converterField()).append(").toJqValue(").append(readExpr).append("));\n");
+              .append(prop.converterField()).append(").toJqValue(").append(readExpr)
+              .append(", mapper));\n");
             return;
         }
         if (prop.adapter() != null) {
@@ -3725,7 +3730,8 @@ final class MappingCodeGenerator {
         // Custom converter — must go through JqValue (null-safe via appendJqValue)
         if (prop.converterClass() != null) {
             sb.append("        io.hyperfoil.tools.jjq.value.JqValues.appendJqValue(_sb, ((io.hyperfoil.tools.jjq.mapper.ValueConverter) ")
-              .append(prop.converterField()).append(").toJqValue(").append(readExpr).append("));\n");
+              .append(prop.converterField()).append(").toJqValue(").append(readExpr)
+              .append(", mapper));\n");
             return;
         }
         if (prop.adapter() != null) {
@@ -3851,7 +3857,7 @@ final class MappingCodeGenerator {
         // Custom converter takes priority (mirrors record generateExtraction)
         if (prop.converterClass() != null) {
             return "(" + prop.typeName() + ") " + prop.converterField()
-                    + ".fromJqValue(" + apply + ")";
+                    + ".fromJqValue(" + apply + ", mapper)";
         }
         // Static adapter: direct call, null short-circuits without calling (issue #120)
         if (prop.adapter() != null) {
@@ -4134,7 +4140,8 @@ final class MappingCodeGenerator {
         // Custom converter takes priority (mirrors record path)
         if (prop.converterClass() != null) {
             sb.append("((io.hyperfoil.tools.jjq.mapper.ValueConverter) ")
-              .append(prop.converterField()).append(").toJqValue(").append(readExpr).append(")");
+              .append(prop.converterField()).append(").toJqValue(").append(readExpr)
+              .append(", mapper)");
             return;
         }
         // Static adapter: direct call with the shared null contract (issue #120)

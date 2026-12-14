@@ -2,6 +2,19 @@
 
 ## [Unreleased] - 0.2.4
 
+- `jjq-mapper-jsonb` / `jjq-mapper-processor` / `jjq-quarkus`: expanded
+  Jakarta JSON-B 3.0 annotation coverage (issue #306). The bridge now
+  honors `@JsonbProperty(nillable)`, bare-property opt-in, directional
+  `@JsonbTransient` getter/setter splits, inherited and package-level
+  `@JsonbNillable`, `@JsonbTypeInfo`/`@JsonbSubtype` polymorphism,
+  `@JsonbPropertyOrder` (Java names translated to wire names),
+  `@JsonbDateFormat` (field/accessor/type/package, `##default` and
+  `##time-in-millis` handling), `@JsonbTypeAdapter`,
+  `@JsonbVisibility`, and `@JsonbNumberFormat`. The annotation processor
+  generates equivalent mappings/converters for `@JqMapped` types, and
+  `jjq-quarkus` discovers JSON-B polymorphic families at build time,
+  registers adapter/visibility classes for reflection, and maps JSON-B
+  polymorphism into OpenAPI schemas.
 - `jjq-core`: shared 256-byte hex-nibble table for all `\uXXXX`
   decoding (lenient string unescape, strict validation, tape parser,
   and direct-reader escape checks, issue #304).

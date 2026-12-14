@@ -184,6 +184,31 @@ record CreatorSpec(MethodHandle spreader, FieldMapping[] params, boolean delegat
                         + converterAnn.value().getName(), ex);
             }
         }
+        if (converter == null) {
+            for (AnnotationBridge bridge : bridges) {
+                converter = bridge.resolveConverter(parameter);
+                if (converter != null) break;
+            }
+        }
+        if (converter == null) {
+            for (AnnotationBridge bridge : bridges) {
+                converter = bridge.resolveTypeConverter(paramType);
+                if (converter != null) break;
+            }
+        }
+        if (converter == null) {
+            for (AnnotationBridge bridge : bridges) {
+                io.hyperfoil.tools.jjq.mapper.spi.NumberFormatSpec spec =
+                        bridge.resolveNumberFormat(parameter);
+                if (spec == null) continue;
+                if (!TypeConverter.isNumberType(paramType)) {
+                    throw new JqMapperException(label + " on " + type.getName()
+                            + ": @JsonbNumberFormat patterns need a numeric parameter");
+                }
+                converter = new NumberFormatConverter(paramType, spec.pattern(), spec.locale());
+                break;
+            }
+        }
         String jsonName = name.intern();
         io.hyperfoil.tools.jjq.mapper.spi.UnwrappedSpec unwrapped = null;
         JqUnwrapped nativeUnwrapped = parameter.getAnnotation(JqUnwrapped.class);

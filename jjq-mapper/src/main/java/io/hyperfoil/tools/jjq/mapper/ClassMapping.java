@@ -576,9 +576,8 @@ final class ClassMapping<T> implements Mapping<T> {
                 required.add(jsonName);
             }
 
-            // Resolve @JqAdapter (backs the same custom-converter slot) or @JqConverter
-            ValueConverter<?> converter = resolveAdapter(meta, fieldType, type, name);
-            if (converter == null) converter = resolveConverter(meta.getAnnotation(JqConverter.class));
+            // Resolve native @JqAdapter/@JqConverter first, then bridge converters
+            ValueConverter<?> converter = resolveFieldConverter(meta, fieldType, type, name, bridges);
 
             // Raw-value serialization (issue #291): String/CharSequence
             // content is already JSON and emits verbatim.
@@ -974,6 +973,87 @@ final class ClassMapping<T> implements Mapping<T> {
                 setter = findSetter(type, name, fieldType, lookup);
             }
 
+            // Bridge visibility strategy (e.g. JSON-B @JsonbVisibility):
+            // decides per-field/per-method visibility instead of the default
+            // modifier-based selection above. Unconfigured bridges return
+            // null and leave the existing behavior untouched.
+            boolean bridgeVisibilityPresent = false;
+            boolean bridgeFieldVisible = false;
+            boolean bridgeGetterVisible = false;
+            boolean bridgeSetterVisible = false;
+            boolean visibilitySkipSer = false;
+            boolean visibilitySkipDeser = false;
+            for (AnnotationBridge bridge : bridges) {
+                Boolean verdict = bridge.resolveFieldVisibility(type, meta);
+                if (verdict != null) {
+                    bridgeFieldVisible = verdict;
+                    bridgeVisibilityPresent = true;
+                    break;
+                }
+            }
+            if (bridgeVisibilityPresent) {
+                Method strategyGetter = (useGetters || useIsGetters)
+                        ? findDeclaredGetter(type, name, fieldType, useGetters, useIsGetters)
+                        : null;
+                Method strategySetter = findDeclaredSetter(type, name, fieldType);
+                if (strategyGetter != null) {
+                    for (AnnotationBridge bridge : bridges) {
+                        Boolean verdict = bridge.resolveMethodVisibility(type, strategyGetter);
+                        if (verdict != null) {
+                            bridgeGetterVisible = verdict;
+                            break;
+                        }
+                    }
+                }
+                if (strategySetter != null) {
+                    for (AnnotationBridge bridge : bridges) {
+                        Boolean verdict = bridge.resolveMethodVisibility(type, strategySetter);
+                        if (verdict != null) {
+                            bridgeSetterVisible = verdict;
+                            break;
+                        }
+                    }
+                }
+                getter = null;
+                setter = null;
+                if (bridgeGetterVisible && strategyGetter != null) {
+                    try {
+                        getter = lookupFor.apply(strategyGetter.getDeclaringClass())
+                                .unreflect(strategyGetter);
+                    } catch (IllegalAccessException e) {
+                        throw new JqMapperException("Cannot access getter for field '" + name
+                                + "' on " + type.getName(), e);
+                    }
+                } else if (bridgeFieldVisible) {
+                    try {
+                        field.setAccessible(true);
+                        getter = lookupFor.apply(field.getDeclaringClass()).unreflectGetter(field);
+                    } catch (Exception e) {
+                        throw new JqMapperException("Cannot access field '" + name + "' on "
+                                + type.getName(), e);
+                    }
+                }
+                if (bridgeSetterVisible && strategySetter != null) {
+                    try {
+                        setter = lookupFor.apply(strategySetter.getDeclaringClass())
+                                .unreflect(strategySetter);
+                    } catch (IllegalAccessException e) {
+                        throw new JqMapperException("Cannot access setter for field '" + name
+                                + "' on " + type.getName(), e);
+                    }
+                } else if (bridgeFieldVisible && !Modifier.isFinal(mods)) {
+                    try {
+                        field.setAccessible(true);
+                        setter = lookupFor.apply(field.getDeclaringClass()).unreflectSetter(field);
+                    } catch (Exception e) {
+                        // Setter is optional — field may be read-only for serialization
+                    }
+                }
+                if (getter == null) visibilitySkipSer = true;
+                if (setter == null) visibilitySkipDeser = true;
+                if (getter == null && setter == null) continue;
+            }
+
             // Last resort: setAccessible on the field itself, unless Jackson
             // parity applies (issue #95.2): a non-public field with neither a
             // getter nor a setter method is not a property unless explicitly
@@ -1023,7 +1103,7 @@ final class ClassMapping<T> implements Mapping<T> {
                     && backRefName == null && managedRefName == null) {
                 continue;
             }
-            if (getter == null) {
+            if (getter == null && (!bridgeVisibilityPresent || bridgeFieldVisible)) {
                 try {
                     field.setAccessible(true);
                     getter = lookupFor.apply(field.getDeclaringClass()).unreflectGetter(field);
@@ -1032,7 +1112,8 @@ final class ClassMapping<T> implements Mapping<T> {
                             + ". Add a public getter, make the field public, or use --add-opens.", e);
                 }
             }
-            if (setter == null && !Modifier.isFinal(mods)) {
+            if (setter == null && !Modifier.isFinal(mods)
+                    && (!bridgeVisibilityPresent || bridgeFieldVisible)) {
                 try {
                     field.setAccessible(true);
                     setter = lookupFor.apply(field.getDeclaringClass()).unreflectSetter(field);
@@ -1059,16 +1140,15 @@ final class ClassMapping<T> implements Mapping<T> {
                     ? resolveSecureRoles(meta, findGetterMethod(type, name, fieldType), bridges)
                     : null;
 
-            // Resolve @JqAdapter (backs the same custom-converter slot) or @JqConverter
-            ValueConverter<?> converter = resolveAdapter(meta, fieldType, type, name);
-            if (converter == null) converter = resolveConverter(meta.getAnnotation(JqConverter.class));
+            // Resolve native @JqAdapter/@JqConverter first, then bridge converters
+            ValueConverter<?> converter = resolveFieldConverter(meta, fieldType, type, name, bridges);
 
             // Directional exclusion: native @JqAccess first, then bridges.
             // Native wins (issue #113).
             JqAccess fieldAccess = meta.getAnnotation(JqAccess.class);
-            boolean skipSer = classSkipSer
+            boolean skipSer = classSkipSer || visibilitySkipSer
                     || (fieldAccess != null && fieldAccess.value() == JqAccess.Access.WRITE_ONLY);
-            boolean skipDeser = classSkipDeser
+            boolean skipDeser = classSkipDeser || visibilitySkipDeser
                     || (fieldAccess != null && fieldAccess.value() == JqAccess.Access.READ_ONLY);
             for (AnnotationBridge bridge : bridges) {
                 if (!skipSer && bridge.skipOnSerialize(meta)) skipSer = true;
@@ -1367,6 +1447,45 @@ final class ClassMapping<T> implements Mapping<T> {
         } catch (NoSuchMethodException | IllegalAccessException ignored) {
             return null;
         }
+    }
+
+    /** Declared getter candidate anywhere on the hierarchy (for visibility strategies). */
+    private static Method findDeclaredGetter(Class<?> type, String fieldName, Class<?> fieldType,
+                                             boolean useGet, boolean useIs) {
+        String capitalized = Character.toUpperCase(fieldName.charAt(0)) + fieldName.substring(1);
+        java.util.List<String> candidates = new java.util.ArrayList<>(2);
+        if (useGet) candidates.add("get" + capitalized);
+        if (useIs && (fieldType == boolean.class || fieldType == Boolean.class)) {
+            candidates.add("is" + capitalized);
+        }
+        if (candidates.isEmpty()) return null;
+        for (Class<?> level = type; level != null && level != Object.class;
+                level = level.getSuperclass()) {
+            for (Method method : level.getDeclaredMethods()) {
+                if (method.isSynthetic() || method.isBridge()) continue;
+                if (method.getParameterCount() == 0 && candidates.contains(method.getName())) {
+                    return method;
+                }
+            }
+        }
+        return null;
+    }
+
+    /** Declared setter candidate anywhere on the hierarchy (for visibility strategies). */
+    private static Method findDeclaredSetter(Class<?> type, String fieldName, Class<?> fieldType) {
+        String methodName = "set" + Character.toUpperCase(fieldName.charAt(0)) + fieldName.substring(1);
+        Method fallback = null;
+        for (Class<?> level = type; level != null && level != Object.class;
+                level = level.getSuperclass()) {
+            for (Method method : level.getDeclaredMethods()) {
+                if (method.isSynthetic() || method.isBridge()) continue;
+                if (method.getParameterCount() != 1 || !method.getName().equals(methodName)) continue;
+                Class<?> param = method.getParameterTypes()[0];
+                if (param.equals(fieldType)) return method;
+                if (fallback == null) fallback = method;
+            }
+        }
+        return fallback;
     }
 
     /**
@@ -3156,6 +3275,39 @@ final class ClassMapping<T> implements Mapping<T> {
         } catch (Exception e) {
             throw new JqMapperException("Failed to instantiate converter: " + annotation.value().getName(), e);
         }
+    }
+
+    /**
+     * Resolve a field converter: native {@code @JqAdapter}/{@code @JqConverter}
+     * first, then bridge-provided adapters (JSON-B {@code @JsonbTypeAdapter})
+     * and numeric formats (JSON-B {@code @JsonbNumberFormat}).
+     */
+    private static ValueConverter<?> resolveFieldConverter(AnnotatedElement meta, Class<?> fieldType,
+            Class<?> mappedType, String fieldName, List<AnnotationBridge> bridges) {
+        ValueConverter<?> converter = resolveAdapter(meta, fieldType, mappedType, fieldName);
+        if (converter == null) {
+            converter = resolveConverter(meta.getAnnotation(JqConverter.class));
+        }
+        if (converter != null) return converter;
+        for (AnnotationBridge bridge : bridges) {
+            converter = bridge.resolveConverter(meta);
+            if (converter != null) return converter;
+        }
+        for (AnnotationBridge bridge : bridges) {
+            converter = bridge.resolveTypeConverter(fieldType);
+            if (converter != null) return converter;
+        }
+        for (AnnotationBridge bridge : bridges) {
+            io.hyperfoil.tools.jjq.mapper.spi.NumberFormatSpec spec =
+                    bridge.resolveNumberFormat(meta);
+            if (spec == null) continue;
+            if (!TypeConverter.isNumberType(fieldType)) {
+                throw new JqMapperException("@JsonbNumberFormat on '" + fieldName
+                        + "' of " + mappedType.getName() + ": patterns need a numeric type");
+            }
+            return new NumberFormatConverter(fieldType, spec.pattern(), spec.locale());
+        }
+        return null;
     }
 
     /**

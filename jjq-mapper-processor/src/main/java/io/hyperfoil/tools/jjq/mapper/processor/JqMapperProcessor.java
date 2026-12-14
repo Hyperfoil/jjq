@@ -229,6 +229,7 @@ public class JqMapperProcessor extends AbstractProcessor {
                 String typeName = unannotatedTypeName(rc.asType());
                 boolean ignored = rc.getAnnotation(JqIgnore.class) != null
                         || hasJacksonJsonIgnoreForRecord(rc, recordType)
+                        || hasJsonbTransientForRecord(rc, recordType)
                         || recordClassIgnored.bothDirections().contains(name);
                 // One-direction residuals (issue #286), mirroring the POJO loop.
                 boolean classSkipSer = !ignored
@@ -290,8 +291,20 @@ public class JqMapperProcessor extends AbstractProcessor {
                 }
 
                 String serName = (jqField != null) ? name : jsonName; // @JqField overrides naming
+                Element recordField = recordBackingField(recordType, rc);
+                Element recordAccessor = recordAccessorMethod(recordType, rc);
+                AdapterInfo adapter = resolveAdapterInfo(rc, rc.asType(), mappingPackage);
+                if (adapter == null && rc.getAnnotation(JqAdapter.class) != null) return null;
                 String converterClass = resolveConverterClass(rc);
                 if (converterClass != null && !validateConverter(rc, mappingPackage)) return null;
+                if (converterClass == null && adapter == null) {
+                    String bridged = resolveBridgeConverterClass(recordType,
+                            new Element[]{rc, recordField, recordAccessor}, rc,
+                            recordType, rc.asType(), mappingPackage,
+                            name + "' of " + recordType.getQualifiedName());
+                    if ("".equals(bridged)) return null;
+                    converterClass = bridged;
+                }
                 String converterField = converterClass != null && !ignored
                         ? converterFieldFor(convFields, usedConvNames, converterClass)
                         : null;
@@ -299,10 +312,9 @@ public class JqMapperProcessor extends AbstractProcessor {
                 // Native @JqAccess wins over the bridged access (issue #113)
                 String rcAccess = nativeAccess(rc);
                 if (rcAccess == null) rcAccess = resolveJacksonAccess(rc, recordType);
-                boolean rcSkipSer = classSkipSer || "WRITE_ONLY".equals(rcAccess);
+                boolean rcSkipSer = classSkipSer || "WRITE_ONLY".equals(rcAccess)
+                        || recordAccessorTransient(recordType, rc);
                 boolean rcSkipDeser = classSkipDeser || "READ_ONLY".equals(rcAccess);
-                AdapterInfo adapter = resolveAdapterInfo(rc, rc.asType(), mappingPackage);
-                if (adapter == null && rc.getAnnotation(JqAdapter.class) != null) return null;
                 if (!ignored && (rc.getAnnotation(JqRequired.class) != null
                         || bridgeRequired(rc, recordType))) {
                     componentRequired.add(jsonName);
@@ -321,12 +333,14 @@ public class JqMapperProcessor extends AbstractProcessor {
                 java.util.List<String> compViews = resolveRecordViews(rc, recordType);
                 if (!viewsAccessible(compViews, mappingPackage)) return null;
                 java.util.List<String> compSecureRoles = resolveRecordSecureRoles(rc, recordType);
-                JqFormat.Spec compFormat = resolveFormatSpec(rc, recordType, typeName,
+                JqFormat.Spec compFormat = resolveFormatSpec(rc, recordAccessor, null,
+                        recordType, recordType, typeName,
                         "'" + name + "' of " + recordType.getQualifiedName());
                 Boolean compStringShape = resolveShapeFlag(rc, recordType, typeName,
                         rc.asType(), "'" + name + "' of " + recordType.getQualifiedName());
                 if (compStringShape == null) return null;
-                if (compFormat == null && hasPatternMarker(rc)
+                if (compFormat == null
+                        && (hasPatternMarker(rc) || hasPatternMarker(recordAccessor))
                         && !isNumberTypeName(typeName) && !isBooleanTypeName(typeName)) return null;
                 components.add(new ComponentInfo(name, serName, typeName, jqExpr, ignored, jqField != null, inclusion, converterClass,
                         isRecordType(rc.asType()), isMappedNestedType(rc.asType()),
@@ -372,7 +386,8 @@ public class JqMapperProcessor extends AbstractProcessor {
         List<String> recordRequired = resolveRequiredWires(recordType, components, componentRequired,
                 recordCreator);
         if (recordRequired == null) return null;
-        JqOrder.Spec recordOrder = orderSpecFor(recordType);
+        JqOrder.Spec recordOrder = orderSpecFor(recordType, components,
+                ComponentInfo::name, ComponentInfo::jsonName);
         if (!validateOrderSpec(recordType, components, ComponentInfo::jsonName, recordOrder)) return null;
         String source = MappingCodeGenerator.generate(
                 packageName, recordSourceName, recordQualifiedName, mappingClassName, components,
@@ -526,6 +541,16 @@ public class JqMapperProcessor extends AbstractProcessor {
             javax.lang.model.element.ExecutableElement annSetter =
                     publicSetters.get("set" + capitalized);
 
+            // JSON-B §4.3 transient split: field-level drops both directions;
+            // getter-only suppresses serialization, setter-only deserialization.
+            boolean jsonbFieldTransient = hasJsonbTransient(field);
+            boolean jsonbGetTransient = hasJsonbTransient(annGetter);
+            boolean jsonbSetTransient = hasJsonbTransient(annSetter);
+            if (!ignored && (jsonbFieldTransient
+                    || (jsonbGetTransient && jsonbSetTransient))) {
+                ignored = true;
+            }
+
             // Apply naming strategy
             String jsonName = namingStrategy.transform(name);
             JqField jqField = field.getAnnotation(JqField.class);
@@ -579,7 +604,8 @@ public class JqMapperProcessor extends AbstractProcessor {
             // the runtime binds them: public accessors, or the opt-in, plus
             // the F_ handle walk for reads/writes.
             if (!isPublic && annGetter == null && annSetter == null
-                    && jqField == null && bridgedRename == null) {
+                    && jqField == null && bridgedRename == null
+                    && !hasExplicitPropertyAnnotation(field, annGetter, annSetter)) {
                 continue;
             }
 
@@ -627,8 +653,20 @@ public class JqMapperProcessor extends AbstractProcessor {
             }
 
             String serName = (jqField != null) ? name : jsonName;
+            AdapterInfo adapter = resolveAdapterInfo(field, field.asType(), mappingPackage);
+            if (adapter == null && field.getAnnotation(JqAdapter.class) != null) return null;
             String converterClass = resolveConverterClass(field);
             if (converterClass != null && !validateConverter(field, mappingPackage)) return null;
+            if (converterClass == null && adapter == null) {
+                TypeElement owner = field.getEnclosingElement() instanceof TypeElement te
+                        ? te : classType;
+                String bridged = resolveBridgeConverterClass(classType,
+                        new Element[]{field, annGetter, annSetter}, field, owner,
+                        field.asType(), mappingPackage,
+                        name + "' of " + classType.getQualifiedName());
+                if ("".equals(bridged)) return null;
+                converterClass = bridged;
+            }
 
             if (!ignored && pojoAnyInfo.hasGetter()
                     && ((getterName != null && getterName.equals(pojoAnyInfo.getterName()))
@@ -648,12 +686,12 @@ public class JqMapperProcessor extends AbstractProcessor {
             }
             boolean skipSer = classSkipSer
                     || "WRITE_ONLY".equals(fieldAccess)
-                    || hasJacksonJsonIgnore(annGetter);
+                    || hasJacksonJsonIgnore(annGetter)
+                    || jsonbFieldTransient || jsonbGetTransient;
             boolean skipDeser = classSkipDeser
                     || "READ_ONLY".equals(fieldAccess)
-                    || hasJacksonJsonIgnore(annSetter);
-            AdapterInfo adapter = resolveAdapterInfo(field, field.asType(), mappingPackage);
-            if (adapter == null && field.getAnnotation(JqAdapter.class) != null) return null;
+                    || hasJacksonJsonIgnore(annSetter)
+                    || jsonbFieldTransient || jsonbSetTransient;
             String converterField = converterClass != null && !ignored
                     ? converterFieldFor(convFields, usedConvNames, converterClass)
                     : null;
@@ -678,32 +716,16 @@ public class JqMapperProcessor extends AbstractProcessor {
             java.util.List<String> propViews = resolveViews(field, annGetter, annSetter);
             if (!viewsAccessible(propViews, mappingPackage)) return null;
             java.util.List<String> propSecureRoles = resolveSecureRoles(field, annGetter, annSetter);
-            JqFormat.Spec propFormat = resolveFormatSpec(field, null, typeName,
+            JqFormat.Spec propFormat = resolveFormatSpec(field, annGetter, annSetter,
+                    classType, null, typeName,
                     "'" + name + "' of " + classType.getQualifiedName());
             Boolean propStringShape = resolveShapeFlag(field, null, typeName,
                     field.asType(), "'" + name + "' of " + classType.getQualifiedName());
             if (propStringShape == null) return null;
-            if (propFormat == null && hasPatternMarker(field)
+            if (propFormat == null
+                    && (hasPatternMarker(field) || hasPatternMarker(annGetter)
+                        || hasPatternMarker(annSetter))
                     && !isNumberTypeName(typeName) && !isBooleanTypeName(typeName)) return null;
-            // @JsonFormat on accessors (issue #286): the first pattern-
-            // bearing spec wins, scanning getter then setter exactly like
-            // the runtime resolveFormat (empty-pattern markers are skipped,
-            // not final).
-            if (propFormat == null) {
-                for (Element fmtSource : new Element[] { annGetter, annSetter }) {
-                    if (fmtSource == null) continue;
-                    propFormat = resolveFormatSpec(fmtSource, null, typeName,
-                            "'" + name + "' of " + classType.getQualifiedName());
-                    if (propFormat == null && hasPatternMarker(fmtSource)
-                            && !isNumberTypeName(typeName) && !isBooleanTypeName(typeName)) {
-                        // Invalid accessor pattern is fatal like the field's
-                        // (issue #286 review): resolveFormatSpec logged the
-                        // error; bail instead of emitting unformatted.
-                        return null;
-                    }
-                    if (propFormat != null) break;
-                }
-            }
             // @JsonFormat(shape=STRING) on accessors (issue #286): the first
             // format marker wins regardless of shape, mirroring the runtime
             // resolveShape order field-then-getter-then-setter.
@@ -760,7 +782,8 @@ public class JqMapperProcessor extends AbstractProcessor {
         List<String> pojoRequired = resolvePojoRequiredWires(classType, properties, propertyRequired,
                 pojoCreator);
         if (pojoRequired == null) return null;
-        JqOrder.Spec pojoOrder = orderSpecFor(classType);
+        JqOrder.Spec pojoOrder = orderSpecFor(classType, properties,
+                PropertyInfo::name, PropertyInfo::jsonName);
         if (!validateOrderSpec(classType, properties, PropertyInfo::jsonName, pojoOrder)) return null;
         String source = MappingCodeGenerator.generateForClass(
                 packageName, classSourceName, classQualifiedName, mappingClassName, properties,
@@ -806,8 +829,10 @@ public class JqMapperProcessor extends AbstractProcessor {
     private String resolveClassInclusion(TypeElement type) {
         JqInclude classInclude = type.getAnnotation(JqInclude.class);
         if (classInclude != null) return classInclude.value().name();
-        // Bridged @JsonInclude default (mirrors the reflection path, issue #107.2)
+        // Bridged @JsonInclude / @JsonbNillable defaults (mirror the reflection path)
         String bridged = bridgeInclusion(type);
+        if (bridged != null) return bridged;
+        bridged = jsonbClassInclusion(type);
         return bridged != null ? bridged : "ALWAYS";
     }
 
@@ -816,24 +841,23 @@ public class JqMapperProcessor extends AbstractProcessor {
      * maps 1:1 onto {@code JqInclude.Include} names; unmapped constants
      * ({@code NON_ABSENT}, {@code CUSTOM}, ...) mean "no opinion" (null),
      * mirroring the bridge. An absent {@code value} member (annotation default)
-     * also yields null.
+     * also yields null. JSON-B {@code @JsonbNillable} /
+     * {@code @JsonbProperty(nillable)} follow when Jackson has no opinion.
      */
     private static String bridgeInclusion(Element element) {
-        for (var mirror : element.getAnnotationMirrors()) {
-            if (mirror.getAnnotationType().toString()
-                    .equals("com.fasterxml.jackson.annotation.JsonInclude")) {
-                for (var entry : mirror.getElementValues().entrySet()) {
-                    if (entry.getKey().getSimpleName().contentEquals("value")) {
-                        return switch (entry.getValue().getValue().toString()) {
-                            case "ALWAYS", "NON_NULL", "NON_EMPTY", "NON_DEFAULT" ->
-                                entry.getValue().getValue().toString();
-                            default -> null;
-                        };
-                    }
-                }
+        var mirror = mirrorOf(element, "com.fasterxml.jackson.annotation.JsonInclude");
+        if (mirror != null) {
+            var value = mirrorMember(mirror, "value");
+            if (value != null) {
+                String mapped = switch (value.getValue().toString()) {
+                    case "ALWAYS", "NON_NULL", "NON_EMPTY", "NON_DEFAULT" ->
+                        value.getValue().toString();
+                    default -> null;
+                };
+                if (mapped != null) return mapped;
             }
         }
-        return null;
+        return jsonbNillable(element);
     }
 
     /**
@@ -843,6 +867,8 @@ public class JqMapperProcessor extends AbstractProcessor {
      * generated models may carry it on getters only.
      */
     private static String bridgeInclusionForRecord(RecordComponentElement rc, TypeElement enclosing) {
+        String direct = bridgeInclusion(rc);
+        if (direct != null) return direct;
         for (Element e : enclosing.getEnclosedElements()) {
             if (e.getKind() == ElementKind.FIELD && e.getSimpleName().contentEquals(rc.getSimpleName())) {
                 String inclusion = bridgeInclusion(e);
@@ -1336,6 +1362,26 @@ public class JqMapperProcessor extends AbstractProcessor {
         return samePackage;
     }
 
+    private static final String JSONB_PROPERTY =
+            "jakarta.json.bind.annotation.JsonbProperty";
+    private static final String JSONB_NILLABLE =
+            "jakarta.json.bind.annotation.JsonbNillable";
+    private static final String JSONB_TRANSIENT =
+            "jakarta.json.bind.annotation.JsonbTransient";
+    private static final String JSONB_DATE_FORMAT =
+            "jakarta.json.bind.annotation.JsonbDateFormat";
+    private static final String JSONB_PROPERTY_ORDER =
+            "jakarta.json.bind.annotation.JsonbPropertyOrder";
+    private static final String JSONB_TYPE_ADAPTER =
+            "jakarta.json.bind.annotation.JsonbTypeAdapter";
+    private static final String JSONB_NUMBER_FORMAT =
+            "jakarta.json.bind.annotation.JsonbNumberFormat";
+    private static final String JSONB_VISIBILITY =
+            "jakarta.json.bind.annotation.JsonbVisibility";
+    private static final String JSONB_TYPE_INFO =
+            "jakarta.json.bind.annotation.JsonbTypeInfo";
+    private int helperCounter;
+
     /**
      * Bridge rename for a field: {@code @JsonProperty} first, then
      * {@code @JsonbProperty} (issue #103). Mirrors the bridge precedence of
@@ -1347,8 +1393,444 @@ public class JqMapperProcessor extends AbstractProcessor {
         String name = renameFromMirrors(element.getAnnotationMirrors(),
                 "com.fasterxml.jackson.annotation.JsonProperty");
         if (name != null) return name;
-        return renameFromMirrors(element.getAnnotationMirrors(),
-                "jakarta.json.bind.annotation.JsonbProperty");
+        return renameFromMirrors(element.getAnnotationMirrors(), JSONB_PROPERTY);
+    }
+
+    /** Find one annotation mirror by fully-qualified annotation type name. */
+    private static javax.lang.model.element.AnnotationMirror mirrorOf(
+            Element element, String annotationName) {
+        if (element == null) return null;
+        for (var mirror : element.getAnnotationMirrors()) {
+            if (mirror.getAnnotationType().toString().equals(annotationName)) return mirror;
+        }
+        return null;
+    }
+
+    /** Read one member's value from a mirror, or null when not explicitly set. */
+    private static javax.lang.model.element.AnnotationValue mirrorMember(
+            javax.lang.model.element.AnnotationMirror mirror, String member) {
+        if (mirror == null) return null;
+        for (var entry : mirror.getElementValues().entrySet()) {
+            if (entry.getKey().getSimpleName().contentEquals(member)) return entry.getValue();
+        }
+        return null;
+    }
+
+    private static String mirrorString(javax.lang.model.element.AnnotationMirror mirror,
+            String member, String defaultValue) {
+        javax.lang.model.element.AnnotationValue value = mirrorMember(mirror, member);
+        if (value == null) return defaultValue;
+        Object raw = value.getValue();
+        return raw instanceof String s ? s : defaultValue;
+    }
+
+    private static Boolean mirrorBoolean(javax.lang.model.element.AnnotationMirror mirror,
+            String member, boolean defaultValue) {
+        javax.lang.model.element.AnnotationValue value = mirrorMember(mirror, member);
+        if (value == null) return defaultValue;
+        Object raw = value.getValue();
+        return raw instanceof Boolean b ? b : defaultValue;
+    }
+
+    private static List<String> mirrorStringList(javax.lang.model.element.AnnotationMirror mirror,
+            String member) {
+        javax.lang.model.element.AnnotationValue value = mirrorMember(mirror, member);
+        if (value == null) return List.of();
+        Object raw = value.getValue();
+        if (raw instanceof List<?> items) {
+            List<String> out = new ArrayList<>(items.size());
+            for (Object item : items) {
+                Object itemValue = item instanceof javax.lang.model.element.AnnotationValue av
+                        ? av.getValue() : item;
+                if (itemValue instanceof String s) out.add(s);
+            }
+            return out;
+        }
+        if (raw instanceof String s) return List.of(s);
+        return List.of();
+    }
+
+    private static List<? extends javax.lang.model.element.AnnotationMirror> mirrorNestedAnnotations(
+            javax.lang.model.element.AnnotationMirror mirror, String member) {
+        javax.lang.model.element.AnnotationValue value = mirrorMember(mirror, member);
+        if (value == null) return List.of();
+        Object raw = value.getValue();
+        if (!(raw instanceof List<?> items)) return List.of();
+        List<javax.lang.model.element.AnnotationMirror> out = new ArrayList<>(items.size());
+        for (Object item : items) {
+            Object itemValue = item instanceof javax.lang.model.element.AnnotationValue av
+                    ? av.getValue() : item;
+            if (itemValue instanceof javax.lang.model.element.AnnotationMirror am) out.add(am);
+        }
+        return out;
+    }
+
+    private static boolean hasJsonbTransient(Element element) {
+        return mirrorOf(element, JSONB_TRANSIENT) != null;
+    }
+
+    /** Bare annotations that opt a non-public accessorless field into mapping. */
+    private static boolean hasExplicitPropertyAnnotation(Element... elements) {
+        for (Element element : elements) {
+            if (element == null) continue;
+            if (mirrorOf(element, "com.fasterxml.jackson.annotation.JsonProperty") != null) return true;
+            if (mirrorOf(element, JSONB_PROPERTY) != null) return true;
+        }
+        return false;
+    }
+
+    private static Element recordBackingField(TypeElement enclosing, RecordComponentElement rc) {
+        for (Element e : enclosing.getEnclosedElements()) {
+            if (e.getKind() == ElementKind.FIELD
+                    && e.getSimpleName().contentEquals(rc.getSimpleName())) {
+                return e;
+            }
+        }
+        return null;
+    }
+
+    private static Element recordAccessorMethod(TypeElement enclosing, RecordComponentElement rc) {
+        for (Element e : enclosing.getEnclosedElements()) {
+            if (e.getKind() == ElementKind.METHOD
+                    && e.getSimpleName().contentEquals(rc.getSimpleName())
+                    && e instanceof javax.lang.model.element.ExecutableElement exec
+                    && exec.getParameters().isEmpty()) {
+                return e;
+            }
+        }
+        return null;
+    }
+
+    private static boolean hasJsonbTransientForRecord(RecordComponentElement rc,
+            TypeElement enclosing) {
+        return hasJsonbTransient(rc)
+                || hasJsonbTransient(recordBackingField(enclosing, rc));
+    }
+
+    private static boolean recordAccessorTransient(TypeElement enclosing,
+            RecordComponentElement rc) {
+        return hasJsonbTransient(recordAccessorMethod(enclosing, rc));
+    }
+
+    /** JSON-B nillable value on one element ({@code @JsonbNillable} wins over {@code @JsonbProperty}). */
+    private static String jsonbNillable(Element element) {
+        var nillable = mirrorOf(element, JSONB_NILLABLE);
+        if (nillable != null) {
+            boolean value = Boolean.TRUE.equals(mirrorBoolean(nillable, "value", true));
+            return value ? "ALWAYS" : "NON_NULL";
+        }
+        var property = mirrorOf(element, JSONB_PROPERTY);
+        if (property != null) {
+            boolean value = Boolean.TRUE.equals(mirrorBoolean(property, "nillable", false));
+            return value ? "ALWAYS" : "NON_NULL";
+        }
+        return null;
+    }
+
+    /** Class-level JSON-B nillable: nearest superclass, then package. */
+    private String jsonbClassInclusion(TypeElement type) {
+        for (TypeElement level = type; level != null; level = superclassOf(level)) {
+            String inclusion = jsonbNillable(level);
+            if (inclusion != null) return inclusion;
+        }
+        javax.lang.model.element.PackageElement pkg = processingEnv.getElementUtils()
+                .getPackageOf(type);
+        return pkg == null ? null : jsonbNillable(pkg);
+    }
+
+    private static TypeMirror jsonbTypeAdapterMirror(Element element) {
+        if (element == null) return null;
+        var mirror = mirrorOf(element, JSONB_TYPE_ADAPTER);
+        if (mirror == null) return null;
+        var value = mirrorMember(mirror, "value");
+        if (value == null) return null;
+        Object raw = value.getValue();
+        return raw instanceof TypeMirror type ? type : null;
+    }
+
+    private static String[] jsonbNumberFormatMirror(Element element) {
+        if (element == null) return null;
+        var mirror = mirrorOf(element, JSONB_NUMBER_FORMAT);
+        if (mirror == null) return null;
+        String pattern = mirrorString(mirror, "value", "");
+        if (pattern == null || pattern.equals("##default")) pattern = "";
+        String locale = mirrorString(mirror, "locale", "##default");
+        if (locale == null || locale.equals("##default")) locale = "";
+        return new String[]{pattern, locale};
+    }
+
+    private TypeMirror findTypeLevelJsonbAdapter(TypeMirror fieldType) {
+        Element element = processingEnv.getTypeUtils().asElement(fieldType);
+        if (!(element instanceof TypeElement type)) return null;
+        var seen = new java.util.HashSet<String>();
+        var queue = new java.util.ArrayDeque<TypeElement>();
+        queue.add(type);
+        // Walk the type hierarchy including supertypes/interfaces.
+        while (!queue.isEmpty()) {
+            TypeElement current = queue.removeFirst();
+            if (!seen.add(current.getQualifiedName().toString())) continue;
+            TypeMirror adapter = jsonbTypeAdapterMirror(current);
+            if (adapter != null) return adapter;
+            if (current.getSuperclass() != null
+                    && current.getSuperclass().getKind() == javax.lang.model.type.TypeKind.DECLARED) {
+                Element sup = processingEnv.getTypeUtils().asElement(current.getSuperclass());
+                if (sup instanceof TypeElement ste) queue.add(ste);
+            }
+            for (TypeMirror iface : current.getInterfaces()) {
+                Element sup = processingEnv.getTypeUtils().asElement(iface);
+                if (sup instanceof TypeElement ste) queue.add(ste);
+            }
+        }
+        javax.lang.model.element.PackageElement pkg = processingEnv.getElementUtils()
+                .getPackageOf(type);
+        return pkg == null ? null : jsonbTypeAdapterMirror(pkg);
+    }
+
+    private String[] findJsonbNumberFormatClass(TypeElement owner) {
+        for (TypeElement level = owner; level != null; level = superclassOf(level)) {
+            String[] format = jsonbNumberFormatMirror(level);
+            if (format != null) return format;
+        }
+        javax.lang.model.element.PackageElement pkg = processingEnv.getElementUtils()
+                .getPackageOf(owner);
+        return pkg == null ? null : jsonbNumberFormatMirror(pkg);
+    }
+
+    /**
+     * Resolve a bridge converter helper class (JSON-B {@code @JsonbTypeAdapter}
+     * or {@code @JsonbNumberFormat}) for a generated mapping field. Returns
+     * null when no bridge adapter/format applies; an empty string signals a
+     * diagnostic was already reported (the caller aborts generation).
+     */
+    private String resolveBridgeConverterClass(TypeElement mappingType, Element[] sources,
+            Element errorElement, TypeElement owner, TypeMirror fieldType,
+            String mappingPackage, String fieldDesc) {
+        TypeMirror adapterType = null;
+        for (Element source : sources) {
+            if (source == null) continue;
+            adapterType = jsonbTypeAdapterMirror(source);
+            if (adapterType != null) break;
+        }
+        if (adapterType == null) adapterType = findTypeLevelJsonbAdapter(fieldType);
+        if (adapterType != null) {
+            return generateJsonbAdapterHelper(mappingType, adapterType, fieldType,
+                    mappingPackage, fieldDesc, errorElement);
+        }
+        String[] format = null;
+        for (Element source : sources) {
+            if (source == null) continue;
+            format = jsonbNumberFormatMirror(source);
+            if (format != null) break;
+        }
+        String fieldTypeName = unannotatedTypeName(fieldType);
+        if (format == null && owner != null && isNumberTypeName(fieldTypeName)) {
+            format = findJsonbNumberFormatClass(owner);
+        }
+        if (format != null) {
+            if (!isNumberTypeName(fieldTypeName)) {
+                processingEnv.getMessager().printMessage(Diagnostic.Kind.ERROR,
+                        "@JsonbNumberFormat on '" + fieldDesc + "': patterns need a numeric type",
+                        errorElement);
+                return "";
+            }
+            return generateJsonbNumberFormatHelper(mappingType, fieldType, format[0], format[1],
+                    mappingPackage, fieldDesc, errorElement);
+        }
+        return null;
+    }
+
+    private String helperSimpleName(TypeElement mappingType, String tag) {
+        String qualified = mappingType.getQualifiedName().toString();
+        String pkg = enclosingPackageName(mappingType);
+        String source = !pkg.isEmpty() && qualified.startsWith(pkg + ".")
+                ? qualified.substring(pkg.length() + 1) : qualified;
+        String stem = source.replace('.', '_').replace('$', '_');
+        return stem + "_JqJsonb" + tag + (++helperCounter);
+    }
+
+    private boolean writeHelperSource(String qualifiedName, String source, Element origin) {
+        try {
+            JavaFileObject file = processingEnv.getFiler().createSourceFile(qualifiedName, origin);
+            try (PrintWriter writer = new PrintWriter(file.openWriter())) {
+                writer.print(source);
+            }
+            return true;
+        } catch (IOException e) {
+            processingEnv.getMessager().printMessage(Diagnostic.Kind.ERROR,
+                    "Failed to write JSON-B converter helper: " + e.getMessage(), origin);
+            return false;
+        }
+    }
+
+    private TypeMirror[] resolveJsonbAdapterTypes(TypeMirror adapterType, Set<String> seen) {
+        if (!(adapterType instanceof DeclaredType declared)) return null;
+        Element element = declared.asElement();
+        if (!(element instanceof TypeElement type)) return null;
+        String rawName = type.getQualifiedName().toString();
+        if (!seen.add(rawName + declared.getTypeArguments())) return null;
+        if (rawName.equals("jakarta.json.bind.adapter.JsonbAdapter")) {
+            List<? extends TypeMirror> args = declared.getTypeArguments();
+            if (args.size() != 2) return null;
+            return new TypeMirror[]{args.get(0), args.get(1)};
+        }
+        for (TypeMirror supertype : processingEnv.getTypeUtils().directSupertypes(declared)) {
+            TypeMirror[] found = resolveJsonbAdapterTypes(supertype, seen);
+            if (found != null) return found;
+        }
+        return null;
+    }
+
+    private static String escapeJavaString(String value) {
+        if (value == null) return "";
+        var sb = new StringBuilder(value.length() + 8);
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            switch (c) {
+                case '"' -> sb.append("\\\"");
+                case '\\' -> sb.append("\\\\");
+                case '\n' -> sb.append("\\n");
+                case '\r' -> sb.append("\\r");
+                case '\t' -> sb.append("\\t");
+                default -> {
+                    if (c < 0x20) sb.append(String.format("\\u%04x", (int) c));
+                    else sb.append(c);
+                }
+            }
+        }
+        return sb.toString();
+    }
+
+    private String generateJsonbAdapterHelper(TypeElement mappingType, TypeMirror adapterType,
+            TypeMirror fieldType, String mappingPackage, String fieldDesc, Element errorElement) {
+        TypeMirror[] types = resolveJsonbAdapterTypes(adapterType, new java.util.HashSet<>());
+        if (types == null) {
+            processingEnv.getMessager().printMessage(Diagnostic.Kind.ERROR,
+                    "@JsonbTypeAdapter on '" + fieldDesc + "': adapter "
+                            + unannotatedTypeName(adapterType)
+                            + " must declare concrete JsonbAdapter<Original, Adapted> type arguments",
+                    errorElement);
+            return "";
+        }
+        TypeElement adapterElement = (TypeElement) processingEnv.getTypeUtils()
+                .asElement(adapterType);
+        if (adapterElement == null) {
+            processingEnv.getMessager().printMessage(Diagnostic.Kind.ERROR,
+                    "@JsonbTypeAdapter on '" + fieldDesc + "': cannot resolve adapter type",
+                    errorElement);
+            return "";
+        }
+        // Best-effort accessibility check for the adapter class and no-arg ctor.
+        String adapterPackage = enclosingPackageName(adapterElement);
+        boolean samePackage = adapterPackage.equals(mappingPackage);
+        if (!isAccessibleFrom(adapterElement.getModifiers(), samePackage)) {
+            processingEnv.getMessager().printMessage(Diagnostic.Kind.ERROR,
+                    "@JsonbTypeAdapter on '" + fieldDesc + "': adapter "
+                            + adapterElement.getQualifiedName() + " must be public"
+                            + (samePackage ? "" : " or in " + mappingPackage),
+                    errorElement);
+            return "";
+        }
+        String adapterSource = unannotatedTypeName(adapterType);
+        String originalSource = unannotatedTypeName(types[0]);
+        String adaptedSource = unannotatedTypeName(types[1]);
+        String adaptedRaw = processingEnv.getTypeUtils().erasure(types[1]).toString();
+        String fieldBoxed = boxedName(unannotatedTypeName(fieldType));
+        if (!processingEnv.getTypeUtils().isAssignable(types[0], fieldType)
+                && !boxedName(originalSource).equals(fieldBoxed)) {
+            processingEnv.getMessager().printMessage(Diagnostic.Kind.ERROR,
+                    "@JsonbTypeAdapter on '" + fieldDesc + "': adapter Original type "
+                            + originalSource + " does not match " + fieldType,
+                    errorElement);
+            return "";
+        }
+        String simple = helperSimpleName(mappingType, "Adapter");
+        String qualified = mappingPackage.isEmpty() ? simple : mappingPackage + "." + simple;
+        String source = "package " + mappingPackage + ";\n\n"
+                + "public final class " + simple
+                + " implements io.hyperfoil.tools.jjq.mapper.ValueConverter<java.lang.Object> {\n"
+                + "    private static final " + adapterSource + " _ADAPTER = new " + adapterSource + "();\n"
+                + "    private static final java.lang.reflect.Type _ADAPTED_TYPE = "
+                + "new io.hyperfoil.tools.jjq.mapper.TypeToken<" + adaptedSource + ">(){}.getType();\n"
+                + "    private static final java.lang.Class<?> _ADAPTED_CLASS = " + adaptedRaw + ".class;\n"
+                + "    private static final io.hyperfoil.tools.jjq.mapper.TypeConverter.Kind _ADAPTED_KIND = "
+                + "io.hyperfoil.tools.jjq.mapper.TypeConverter.resolveKind(_ADAPTED_CLASS, _ADAPTED_TYPE);\n"
+                + "    @Override public java.lang.Object fromJqValue(io.hyperfoil.tools.jjq.value.JqValue value) {\n"
+                + "        return fromJqValue(value, null);\n"
+                + "    }\n"
+                + "    @Override public java.lang.Object fromJqValue(io.hyperfoil.tools.jjq.value.JqValue value, "
+                + "io.hyperfoil.tools.jjq.mapper.JqMapper mapper) {\n"
+                + "        if (value == null || value instanceof io.hyperfoil.tools.jjq.value.JqNull) return null;\n"
+                + "        java.lang.Object adapted = io.hyperfoil.tools.jjq.mapper.TypeConverter.convert("
+                + "value, _ADAPTED_KIND, _ADAPTED_CLASS, _ADAPTED_TYPE, mapper);\n"
+                + "        try {\n"
+                + "            return _ADAPTER.adaptFromJson((" + adaptedSource + ") adapted);\n"
+                + "        } catch (RuntimeException e) {\n"
+                + "            throw e;\n"
+                + "        } catch (Exception e) {\n"
+                + "            throw new io.hyperfoil.tools.jjq.mapper.JqMapperException("
+                + "\"JsonbAdapter adaptFromJson failed: \" + e.getMessage(), e);\n"
+                + "        }\n"
+                + "    }\n"
+                + "    @Override public io.hyperfoil.tools.jjq.value.JqValue toJqValue(java.lang.Object value) {\n"
+                + "        return toJqValue(value, null);\n"
+                + "    }\n"
+                + "    @Override public io.hyperfoil.tools.jjq.value.JqValue toJqValue(java.lang.Object value, "
+                + "io.hyperfoil.tools.jjq.mapper.JqMapper mapper) {\n"
+                + "        if (value == null) return io.hyperfoil.tools.jjq.value.JqNull.NULL;\n"
+                + "        try {\n"
+                + "            " + adaptedSource + " adapted = _ADAPTER.adaptToJson((" + originalSource + ") value);\n"
+                + "            return io.hyperfoil.tools.jjq.mapper.TypeConverter.toJqValue(adapted, mapper);\n"
+                + "        } catch (RuntimeException e) {\n"
+                + "            throw e;\n"
+                + "        } catch (Exception e) {\n"
+                + "            throw new io.hyperfoil.tools.jjq.mapper.JqMapperException("
+                + "\"JsonbAdapter adaptToJson failed: \" + e.getMessage(), e);\n"
+                + "        }\n"
+                + "    }\n"
+                + "}\n";
+        if (!writeHelperSource(qualified, source, errorElement)) return "";
+        return simple;
+    }
+
+    private String generateJsonbNumberFormatHelper(TypeElement mappingType, TypeMirror fieldType,
+            String pattern, String locale, String mappingPackage, String fieldDesc,
+            Element errorElement) {
+        String typeName = unannotatedTypeName(fieldType);
+        try {
+            io.hyperfoil.tools.jjq.mapper.NumberFormatConverter.validate(pattern, locale);
+        } catch (RuntimeException e) {
+            processingEnv.getMessager().printMessage(Diagnostic.Kind.ERROR,
+                    "@JsonbNumberFormat on '" + fieldDesc + "': invalid pattern or locale ("
+                            + e.getMessage() + ")",
+                    errorElement);
+            return "";
+        }
+        String simple = helperSimpleName(mappingType, "Number");
+        String qualified = mappingPackage.isEmpty() ? simple : mappingPackage + "." + simple;
+        String source = "package " + mappingPackage + ";\n\n"
+                + "public final class " + simple
+                + " implements io.hyperfoil.tools.jjq.mapper.ValueConverter<java.lang.Object> {\n"
+                + "    private final io.hyperfoil.tools.jjq.mapper.NumberFormatConverter _delegate = "
+                + "new io.hyperfoil.tools.jjq.mapper.NumberFormatConverter("
+                + typeName + ".class, \"" + escapeJavaString(pattern) + "\", \""
+                + escapeJavaString(locale) + "\");\n"
+                + "    @Override public java.lang.Object fromJqValue(io.hyperfoil.tools.jjq.value.JqValue value) {\n"
+                + "        return _delegate.fromJqValue(value);\n"
+                + "    }\n"
+                + "    @Override public java.lang.Object fromJqValue(io.hyperfoil.tools.jjq.value.JqValue value, "
+                + "io.hyperfoil.tools.jjq.mapper.JqMapper mapper) {\n"
+                + "        return _delegate.fromJqValue(value, mapper);\n"
+                + "    }\n"
+                + "    @Override public io.hyperfoil.tools.jjq.value.JqValue toJqValue(java.lang.Object value) {\n"
+                + "        return _delegate.toJqValue(value);\n"
+                + "    }\n"
+                + "    @Override public io.hyperfoil.tools.jjq.value.JqValue toJqValue(java.lang.Object value, "
+                + "io.hyperfoil.tools.jjq.mapper.JqMapper mapper) {\n"
+                + "        return _delegate.toJqValue(value, mapper);\n"
+                + "    }\n"
+                + "}\n";
+        if (!writeHelperSource(qualified, source, errorElement)) return "";
+        return simple;
     }
 
     private static final String SECURE_FIELD_ANNOTATION =
@@ -1705,37 +2187,101 @@ public class JqMapperProcessor extends AbstractProcessor {
      * handling applies. Gaps report compile errors (the caller bails when a
      * marker is present but no spec comes back).
      */
-    private JqFormat.Spec resolveFormatSpec(Element element, TypeElement enclosing, String typeName,
-                                            String fieldDesc) {
+    private JqFormat.Spec resolveFormatSpec(Element element, Element getter, Element setter,
+                                            TypeElement declaringType, TypeElement recordEnclosing,
+                                            String typeName, String fieldDesc) {
+        // Native @JqFormat wins over every bridge annotation.
+        JqFormat nativeAnn = element.getAnnotation(JqFormat.class);
+        if (nativeAnn != null && !nativeAnn.pattern().isEmpty()) {
+            return validateFormatSpec(nativeAnn.pattern(), nativeAnn.timezone(),
+                    nativeAnn.locale(), true, typeName, fieldDesc, element);
+        }
+        List<Element> sources = new ArrayList<>(4);
+        sources.add(element);
+        if (recordEnclosing != null && element instanceof RecordComponentElement rc) {
+            Element backing = recordBackingField(recordEnclosing, rc);
+            if (backing != null && backing != element) sources.add(backing);
+        }
+        if (getter != null && !sources.contains(getter)) sources.add(getter);
+        if (setter != null && !sources.contains(setter)) sources.add(setter);
+
+        // Bridge precedence matches runtime registration: all Jackson
+        // @JsonFormat placements beat every JSON-B @JsonbDateFormat placement.
         String pattern = null;
         String timezone = "";
         String locale = "";
-        boolean fromNative = false;
-        JqFormat nativeAnn = element.getAnnotation(JqFormat.class);
-        if (nativeAnn != null && !nativeAnn.pattern().isEmpty()) {
-            pattern = nativeAnn.pattern();
-            timezone = nativeAnn.timezone();
-            locale = nativeAnn.locale();
-            fromNative = true;
-        } else {
-            String bridgedPattern = null;
-            String bridgedTimezone = "";
-            String bridgedLocale = "";
-            for (Element source : formatSources(element, enclosing)) {
-                String[] bridged = bridgeFormat(source);
-                if (bridged != null) {
-                    bridgedPattern = bridged[0];
-                    bridgedTimezone = bridged[1];
-                    bridgedLocale = bridged[2];
-                    break;
-                }
-            }
-            if (bridgedPattern != null) {
-                pattern = bridgedPattern;
-                timezone = bridgedTimezone;
-                locale = bridgedLocale;
+        for (Element source : sources) {
+            String[] bridged = bridgeFormat(source);
+            if (bridged != null && bridged[0] != null && !bridged[0].isEmpty()) {
+                pattern = bridged[0];
+                timezone = bridged[1];
+                locale = bridged[2];
+                break;
             }
         }
+        boolean fromNative = false;
+        if (pattern != null) {
+            return validateFormatSpec(pattern, timezone, locale, fromNative,
+                    typeName, fieldDesc, element);
+        }
+
+        // JSON-B @JsonbDateFormat on field/accessor (field first, then
+        // accessors); an explicit "##default" stops wider-scope fallback.
+        for (Element source : sources) {
+            var mirror = mirrorOf(source, JSONB_DATE_FORMAT);
+            if (mirror == null) continue;
+            return jsonbDateFormatSpec(mirror, typeName, fieldDesc, element, false);
+        }
+        // Type- and package-level defaults apply to temporal properties only.
+        if (!isTemporalDateName(typeName)) return null;
+        TypeElement owner = declaringType;
+        if (element.getKind() == ElementKind.FIELD
+                && element.getEnclosingElement() instanceof TypeElement enclosingType) {
+            owner = enclosingType;
+        } else if (element instanceof RecordComponentElement && recordEnclosing != null) {
+            owner = recordEnclosing;
+        }
+        if (owner == null) return null;
+        for (TypeElement level = owner; level != null; level = superclassOf(level)) {
+            var mirror = mirrorOf(level, JSONB_DATE_FORMAT);
+            if (mirror != null) {
+                return jsonbDateFormatSpec(mirror, typeName, fieldDesc, element, true);
+            }
+        }
+        javax.lang.model.element.PackageElement pkg =
+                processingEnv.getElementUtils().getPackageOf(owner);
+        if (pkg != null) {
+            var mirror = mirrorOf(pkg, JSONB_DATE_FORMAT);
+            if (mirror != null) {
+                return jsonbDateFormatSpec(mirror, typeName, fieldDesc, element, true);
+            }
+        }
+        return null;
+    }
+
+    /** Resolve one JSON-B date-format mirror; time-in-millis fails the compile. */
+    private JqFormat.Spec jsonbDateFormatSpec(
+            javax.lang.model.element.AnnotationMirror mirror, String typeName,
+            String fieldDesc, Element errorElement, boolean inheritedScope) {
+        String pattern = mirrorString(mirror, "value", "##default");
+        if (pattern == null || pattern.isEmpty() || pattern.equals("##default")) {
+            return null; // explicit default ISO format
+        }
+        if (pattern.equals("##time-in-millis")) {
+            processingEnv.getMessager().printMessage(Diagnostic.Kind.ERROR,
+                    "@JsonbDateFormat(\"##time-in-millis\") on '" + fieldDesc
+                            + "' is not supported: JqFormat is string-pattern only",
+                    errorElement);
+            return null;
+        }
+        String locale = mirrorString(mirror, "locale", "##default");
+        if (locale == null || locale.equals("##default")) locale = "";
+        return validateFormatSpec(pattern, "", locale, false, typeName, fieldDesc, errorElement);
+    }
+
+    private JqFormat.Spec validateFormatSpec(String pattern, String timezone, String locale,
+                                             boolean fromNative, String typeName, String fieldDesc,
+                                             Element errorElement) {
         if (pattern == null || pattern.isEmpty()) return null;
         if (!isTemporalDateName(typeName)) {
             if (!fromNative && (isNumberTypeName(typeName) || isBooleanTypeName(typeName))) {
@@ -1747,7 +2293,7 @@ public class JqMapperProcessor extends AbstractProcessor {
                     "@JqFormat on '" + fieldDesc
                             + "': patterns need a date/time type (Instant, LocalDate/Time/DateTime,"
                             + " OffsetDateTime, ZonedDateTime)",
-                    element);
+                    errorElement);
             return null;
         }
         try {
@@ -1755,7 +2301,7 @@ public class JqMapperProcessor extends AbstractProcessor {
         } catch (IllegalArgumentException | java.time.DateTimeException e) {
             processingEnv.getMessager().printMessage(Diagnostic.Kind.ERROR,
                     "@JqFormat on '" + fieldDesc + "': invalid pattern or zone (" + e.getMessage() + ")",
-                    element);
+                    errorElement);
             return null;
         }
         return new JqFormat.Spec(pattern, timezone, locale);
@@ -1943,15 +2489,23 @@ public class JqMapperProcessor extends AbstractProcessor {
      * flag when applicable).
      */
     private static boolean hasPatternMarker(Element element) {
+        if (element == null) return false;
         JqFormat nativeAnn = element.getAnnotation(JqFormat.class);
         if (nativeAnn != null && !nativeAnn.pattern().isEmpty()) return true;
         for (var mirror : element.getAnnotationMirrors()) {
-            if (!mirror.getAnnotationType().toString()
-                    .equals("com.fasterxml.jackson.annotation.JsonFormat")) continue;
-            for (var entry : mirror.getElementValues().entrySet()) {
-                if (entry.getKey().getSimpleName().toString().equals("pattern")
-                        && entry.getValue().getValue() instanceof String s
-                        && !s.isEmpty()) {
+            String annotation = mirror.getAnnotationType().toString();
+            if (annotation.equals("com.fasterxml.jackson.annotation.JsonFormat")) {
+                for (var entry : mirror.getElementValues().entrySet()) {
+                    if (entry.getKey().getSimpleName().toString().equals("pattern")
+                            && entry.getValue().getValue() instanceof String s
+                            && !s.isEmpty()) {
+                        return true;
+                    }
+                }
+            } else if (annotation.equals(JSONB_DATE_FORMAT)) {
+                var value = mirrorMember(mirror, "value");
+                if (value != null && value.getValue() instanceof String s
+                        && !s.isEmpty() && !s.equals("##default")) {
                     return true;
                 }
             }
@@ -2145,6 +2699,13 @@ public class JqMapperProcessor extends AbstractProcessor {
             String paramType = unannotatedTypeName(param.asType());
             String converterClass = resolveConverterClass(param);
             if (converterClass != null && !validateConverter(param, mappingPackage)) return null;
+            if (converterClass == null) {
+                String bridged = resolveBridgeConverterClass(type, new Element[]{param}, param,
+                        type, param.asType(), mappingPackage,
+                        label + " parameter " + paramName);
+                if ("".equals(bridged)) return null;
+                converterClass = bridged;
+            }
             String converterField = converterClass != null
                     ? converterFieldFor(convFields, usedConvNames, converterClass) : null;
             boolean paramRequired = param.getAnnotation(JqRequired.class) != null
@@ -2550,10 +3111,14 @@ public class JqMapperProcessor extends AbstractProcessor {
 
     /**
      * Serialization order for a type: native {@code @JqOrder} first, then
-     * the bridge {@code @JsonPropertyOrder} mirror. Null when unconfigured
-     * (declaration order).
+     * Jackson {@code @JsonPropertyOrder}, then JSON-B
+     * {@code @JsonbPropertyOrder} (inherited from superclasses; its names
+     * are original Java property names and are translated to wire names via
+     * the already-resolved items). Null when unconfigured.
      */
-    private JqOrder.Spec orderSpecFor(TypeElement type) {
+    private <T> JqOrder.Spec orderSpecFor(TypeElement type, List<T> items,
+                                          java.util.function.Function<T, String> javaName,
+                                          java.util.function.Function<T, String> jsonName) {
         JqOrder nativeAnn = type.getAnnotation(JqOrder.class);
         if (nativeAnn != null) {
             return new JqOrder.Spec(java.util.List.of(nativeAnn.value()), nativeAnn.alphabetic());
@@ -2565,8 +3130,8 @@ public class JqMapperProcessor extends AbstractProcessor {
             for (var entry : mirror.getElementValues().entrySet()) {
                 String member = entry.getKey().getSimpleName().toString();
                 Object value = entry.getValue().getValue();
-                if (member.equals("value") && value instanceof java.util.List<?> items) {
-                    for (Object item : items) {
+                if (member.equals("value") && value instanceof java.util.List<?> values) {
+                    for (Object item : values) {
                         Object itemValue =
                                 item instanceof javax.lang.model.element.AnnotationValue av
                                         ? av.getValue() : item;
@@ -2577,6 +3142,21 @@ public class JqMapperProcessor extends AbstractProcessor {
                 }
             }
             return new JqOrder.Spec(explicit, alphabetic);
+        }
+        for (TypeElement level = type; level != null; level = superclassOf(level)) {
+            var mirror = mirrorOf(level, JSONB_PROPERTY_ORDER);
+            if (mirror == null) continue;
+            var wireByJava = new java.util.HashMap<String, String>();
+            for (T item : items) {
+                String java = javaName.apply(item);
+                if (java != null) wireByJava.putIfAbsent(java, jsonName.apply(item));
+            }
+            var explicit = new ArrayList<String>();
+            for (String java : mirrorStringList(mirror, "value")) {
+                if (java == null || java.isEmpty()) continue;
+                explicit.add(wireByJava.getOrDefault(java, java));
+            }
+            return new JqOrder.Spec(explicit, false);
         }
         return null;
     }
@@ -2939,12 +3519,27 @@ public class JqMapperProcessor extends AbstractProcessor {
      * change one property's wire form; a generated serializer that ignored
      * them would quote the pre-serialized fragment.
      */
-    private static String reflectionOnlyFeature(TypeElement type) {
+    private String reflectionOnlyFeature(TypeElement type) {
         // The generated mapping sees only this type's own annotations, so
         // markers on the superclass chain or on creator/factory parameters
         // must disqualify generation too (review finding 6). Reference
         // linking is included: the generator models neither direction.
+        // @JsonbVisibility selects properties through an arbitrary runtime
+        // strategy over Field/Method objects, which cannot be baked at compile time.
+        javax.lang.model.element.PackageElement pkg = processingEnv.getElementUtils()
+                .getPackageOf(type);
+        if (pkg != null && mirrorOf(pkg, JSONB_VISIBILITY) != null) {
+            return "@JsonbVisibility";
+        }
+        if (pkg != null && mirrorOf(pkg, JSONB_TYPE_ADAPTER) != null) {
+            return "@JsonbTypeAdapter";
+        }
+        if (mirrorOf(type, JSONB_TYPE_INFO) != null) {
+            return "@JsonbTypeInfo";
+        }
         for (TypeElement level = type; level != null; level = superclassOf(level)) {
+            if (mirrorOf(level, JSONB_VISIBILITY) != null) return "@JsonbVisibility";
+            if (mirrorOf(level, JSONB_TYPE_ADAPTER) != null) return "@JsonbTypeAdapter";
             for (javax.lang.model.element.Element enclosed : level.getEnclosedElements()) {
                 String reason = reflectionOnlyMarker(enclosed);
                 if (reason != null) return reason;

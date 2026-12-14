@@ -260,6 +260,12 @@ public class JjqProcessor {
     private static final int SQL_XML_ARRAY = 3019;
     private static final DotName JSON_TYPE_INFO =
             DotName.createSimple("com.fasterxml.jackson.annotation.JsonTypeInfo");
+    private static final DotName JSONB_TYPE_INFO =
+            DotName.createSimple("jakarta.json.bind.annotation.JsonbTypeInfo");
+    private static final DotName JSONB_TYPE_ADAPTER =
+            DotName.createSimple("jakarta.json.bind.annotation.JsonbTypeAdapter");
+    private static final DotName JSONB_VISIBILITY =
+            DotName.createSimple("jakarta.json.bind.annotation.JsonbVisibility");
     private static final DotName SINGLETON = DotName.createSimple(Singleton.class.getName());
 
     private static final String JSON = "application/json";
@@ -1192,7 +1198,7 @@ public class JjqProcessor {
             BuildProducer<JjqPolyFamilyBuildItem> families) {
         IndexView index = combinedIndex.getIndex();
         Set<String> seen = new LinkedHashSet<>();
-        for (DotName name : List.of(JQ_TYPE, JQ_KEYS)) {
+        for (DotName name : List.of(JQ_TYPE, JQ_KEYS, JSONB_TYPE_INFO)) {
             for (String className : annotatedClassNames(index, name)) {
                 if (seen.add(className)) {
                     families.produce(new JjqPolyFamilyBuildItem(className));
@@ -3268,7 +3274,8 @@ public class JjqProcessor {
         // them for the reflection fallback used when a generated mapping is
         // absent or the enum/creator path is not directly expressible.
         for (DotName annotationName : List.of(JQ_BUILDER, JQ_CONVERTER,
-                JSON_DESERIALIZE, TOOLS_JSON_DESERIALIZE)) {
+                JSON_DESERIALIZE, TOOLS_JSON_DESERIALIZE,
+                JSONB_TYPE_ADAPTER, JSONB_VISIBILITY)) {
             for (AnnotationInstance annotation : index.getAnnotations(annotationName)) {
                 DotName target = reflectedAnnotationClass(annotation, annotationName);
                 if (target != null && !VOID.equals(target)) {
@@ -4429,6 +4436,28 @@ public class JjqProcessor {
             return new OpenApiPoly(
                     new JjqOpenApiFilter.Poly(discriminator, mapping, subtypes),
                     subtypeClasses);
+        }
+        AnnotationInstance jsonbTypeInfo = clazz.declaredAnnotation(JSONB_TYPE_INFO);
+        if (jsonbTypeInfo != null && jsonbTypeInfo.value() != null) {
+            String discriminator = jsonbTypeInfo.value("key") != null
+                    ? jsonbTypeInfo.value("key").asString() : "@type";
+            if (discriminator == null || discriminator.isEmpty()) discriminator = "@type";
+            Map<String, String> mapping = new LinkedHashMap<>();
+            Set<String> subtypeClasses = new LinkedHashSet<>();
+            for (AnnotationInstance subtype : jsonbTypeInfo.value().asNestedArray()) {
+                AnnotationValue alias = subtype.value("alias");
+                AnnotationValue type = subtype.value("type");
+                if (alias == null || type == null) continue;
+                String subtypeClass = type.asClass().name().toString();
+                subtypeClasses.add(subtypeClass);
+                mapping.put(alias.asString(), schemaNameFor(index, subtypeClass));
+            }
+            if (!mapping.isEmpty()) {
+                List<String> subtypes = new ArrayList<>(new LinkedHashSet<>(mapping.values()));
+                return new OpenApiPoly(
+                        new JjqOpenApiFilter.Poly(discriminator, mapping, subtypes),
+                        subtypeClasses);
+            }
         }
         AnnotationInstance jqKeys = clazz.declaredAnnotation(JQ_KEYS);
         if (jqKeys != null && jqKeys.value() != null) {

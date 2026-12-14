@@ -42,13 +42,13 @@ final class ConverterMapping<T> implements Mapping<T> {
     @Override
     @SuppressWarnings("unchecked")
     public T fromJqValue(JqValue value, JqMapper mapper) {
-        return (T) ((ValueConverter<Object>) converter).fromJqValue(value);
+        return (T) ((ValueConverter<Object>) converter).fromJqValue(value, mapper);
     }
 
     @Override
     @SuppressWarnings("unchecked")
     public JqValue toJqValue(T instance, JqMapper mapper) {
-        return ((ValueConverter<Object>) converter).toJqValue(instance);
+        return ((ValueConverter<Object>) converter).toJqValue(instance, mapper);
     }
 
     @Override

@@ -63,6 +63,8 @@ public final class RestModelDiscovery {
 
     private static final DotName JSON_SUB_TYPES =
             DotName.createSimple("com.fasterxml.jackson.annotation.JsonSubTypes");
+    private static final DotName JSONB_TYPE_INFO =
+            DotName.createSimple("jakarta.json.bind.annotation.JsonbTypeInfo");
     private static final DotName JSON_ANY_SETTER =
             DotName.createSimple("com.fasterxml.jackson.annotation.JsonAnySetter");
     private static final DotName JQ_ANY_SETTER =
@@ -641,6 +643,20 @@ public final class RestModelDiscovery {
                                 entry.getClass().getMethod("value");
                         collectReflectClass((Class<?>) subtype.invoke(entry), worklist);
                     }
+                } else if (annotationName.equals(JSONB_TYPE_INFO.toString())) {
+                    java.lang.reflect.Method value =
+                            annotation.annotationType().getMethod("value");
+                    Object entries = value.invoke(annotation);
+                    if (entries instanceof Object[] array) {
+                        for (Object entry : array) {
+                            if (!(entry instanceof java.lang.annotation.Annotation subtypeAnn)) {
+                                continue;
+                            }
+                            java.lang.reflect.Method subtype =
+                                    subtypeAnn.annotationType().getMethod("type");
+                            collectReflectClass((Class<?>) subtype.invoke(subtypeAnn), worklist);
+                        }
+                    }
                 } else if (annotationName.equals(JQ_TYPE.toString())) {
                     java.lang.reflect.Method mappings =
                             annotation.annotationType().getMethod("mappings");
@@ -716,6 +732,15 @@ public final class RestModelDiscovery {
         if (jsonSubTypes != null && jsonSubTypes.value() != null) {
             for (AnnotationInstance entry : jsonSubTypes.value().asNestedArray()) {
                 AnnotationValue val = entry.value();
+                if (val != null && val.kind() == AnnotationValue.Kind.CLASS) {
+                    worklist.add(val.asClass().name());
+                }
+            }
+        }
+        AnnotationInstance jsonbTypeInfo = info.declaredAnnotation(JSONB_TYPE_INFO);
+        if (jsonbTypeInfo != null && jsonbTypeInfo.value() != null) {
+            for (AnnotationInstance entry : jsonbTypeInfo.value().asNestedArray()) {
+                AnnotationValue val = entry.value("type");
                 if (val != null && val.kind() == AnnotationValue.Kind.CLASS) {
                     worklist.add(val.asClass().name());
                 }

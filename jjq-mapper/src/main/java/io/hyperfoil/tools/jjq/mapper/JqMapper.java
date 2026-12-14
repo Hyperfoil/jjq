@@ -147,6 +147,10 @@ public final class JqMapper {
     private final java.util.Map<Class<?>, KeyPolyConfig> keyFamilies;
     /** Serialization field filter, or null for unfiltered output (issue #296). */
     private final SecureFieldFilter secureFieldFilter;
+    /** Cached bridge-declared whole-type converters (absent marker included). */
+    private final ConcurrentHashMap<Class<?>, Object> bridgedTypeConverters =
+            new ConcurrentHashMap<>();
+    private static final Object NO_BRIDGE_TYPE_CONVERTER = new Object();
     // Resolved @JsonValue/@JsonCreator handlers per enum class (empty = none present).
     private final ConcurrentHashMap<Class<?>, Optional<TypeConverter.EnumHandlers>> enumHandlers =
             new ConcurrentHashMap<>();
@@ -589,6 +593,22 @@ public final class JqMapper {
      */
     ValueConverter<?> registeredConverter(Class<?> type) {
         return registeredConverters.get(type);
+    }
+
+    /** Cached bridge-declared whole-type converter for a target type, or null. */
+    @SuppressWarnings("unchecked")
+    ValueConverter<?> bridgeTypeConverterFor(Class<?> type) {
+        Object cached = bridgedTypeConverters.get(type);
+        if (cached == NO_BRIDGE_TYPE_CONVERTER) return null;
+        if (cached != null) return (ValueConverter<?>) cached;
+        ValueConverter<?> resolved = null;
+        for (AnnotationBridge bridge : bridges) {
+            resolved = bridge.resolveTypeConverter(type);
+            if (resolved != null) break;
+        }
+        bridgedTypeConverters.put(type,
+                resolved == null ? NO_BRIDGE_TYPE_CONVERTER : resolved);
+        return resolved;
     }
 
     /**
@@ -4074,6 +4094,12 @@ public final class JqMapper {
         ValueConverter<?> registered = registeredConverters.get(type);
         if (registered != null) {
             return new ConverterMapping<>(type, registered);
+        }
+        // Bridge-declared whole-type adapter (e.g. class/package-level JSON-B
+        // @JsonbTypeAdapter): explicit mapper registrations win above.
+        ValueConverter<?> bridgedType = bridgeTypeConverterFor(type);
+        if (bridgedType != null) {
+            return new ConverterMapping<>(type, bridgedType);
         }
         Class<?> mixin = mixInFor(type);
         // Polymorphic families dispatch before anything else: a @JqType (or

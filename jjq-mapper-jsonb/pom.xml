@@ -24,7 +24,6 @@
         <dependency>
             <groupId>io.hyperfoil.tools</groupId>
             <artifactId>jjq-core</artifactId>
-            <scope>test</scope>
         </dependency>
         <dependency>
             <groupId>org.junit.jupiter</groupId>

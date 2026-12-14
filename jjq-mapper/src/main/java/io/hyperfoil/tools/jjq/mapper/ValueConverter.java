@@ -47,4 +47,29 @@ public interface ValueConverter<T> {
      * @return the JqValue representation
      */
     JqValue toJqValue(T value);
+
+    /**
+     * Mapper-aware conversion hook for converters that adapt non-scalar
+     * values (bridge adapters wrapping JSON-B {@code JsonbAdapter}). The
+     * default delegates to the mapperless method for existing converters.
+     *
+     * @param value  the JqValue to convert (may be {@code JqNull})
+     * @param mapper the active mapper for nested conversions
+     * @return the converted Java value, or null
+     */
+    default T fromJqValue(JqValue value, JqMapper mapper) {
+        return fromJqValue(value);
+    }
+
+    /**
+     * Mapper-aware serialization hook; the default delegates to the
+     * mapperless method.
+     *
+     * @param value  the Java value to convert (may be null)
+     * @param mapper the active mapper for nested conversions
+     * @return the JqValue representation
+     */
+    default JqValue toJqValue(T value, JqMapper mapper) {
+        return toJqValue(value);
+    }
 }

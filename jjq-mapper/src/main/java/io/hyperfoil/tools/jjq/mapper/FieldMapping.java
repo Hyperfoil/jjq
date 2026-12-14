@@ -169,7 +169,7 @@ final class FieldMapping {
     @SuppressWarnings("unchecked")
     Object convert(JqValue extracted, JqMapper mapper) {
         if (customConverter != null) {
-            return customConverter.fromJqValue(extracted);
+            return customConverter.fromJqValue(extracted, mapper);
         }
         if (formatter != null) {
             return TypeConverter.convertTemporal(extracted, type, formatter);
@@ -248,7 +248,7 @@ final class FieldMapping {
             return JqValues.parse(raw.toString());
         }
         if (customConverter != null) {
-            return ((ValueConverter) customConverter).toJqValue(value);
+            return ((ValueConverter) customConverter).toJqValue(value, mapper);
         }
         if (formatter != null && value != null) {
             return JqString.of(formatter.format((java.time.temporal.TemporalAccessor) value));
