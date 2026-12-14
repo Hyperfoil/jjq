@@ -6793,6 +6793,47 @@ class JqMapperProcessorTest {
         assertEquals("{\"amount\":\"12.30\"}", mapper.toJqValue(r).toJsonString());
     }
 
+    @Test
+    void generatedMapping_jsonbClassLevelAdapterGeneratesMapping() throws Exception {
+        String boxed = """
+                package test;
+
+                import io.hyperfoil.tools.jjq.mapper.JqMapped;
+                import jakarta.json.bind.annotation.JsonbTypeAdapter;
+
+                @JqMapped
+                @JsonbTypeAdapter(BoxedAdapter.class)
+                public record BoxedValue(int cents) {}
+                """;
+        String adapter = """
+                package test;
+
+                import jakarta.json.bind.adapter.JsonbAdapter;
+
+                public class BoxedAdapter implements JsonbAdapter<BoxedValue, String> {
+                    @Override public String adaptToJson(BoxedValue value) {
+                        return value.cents() + "c";
+                    }
+                    @Override public BoxedValue adaptFromJson(String text) {
+                        return new BoxedValue(Integer.parseInt(
+                                text.substring(0, text.length() - 1)));
+                    }
+                }
+                """;
+        URLClassLoader loader = compileSources(
+                new String[]{"test.BoxedValue", "test.BoxedAdapter"},
+                new String[]{boxed, adapter});
+        Class<?> boxedClass = Class.forName("test.BoxedValue", true, loader);
+        Class<?> mappingClass = Class.forName("test.BoxedValue_JqMapping", true, loader);
+        Object mapping = mappingClass.getDeclaredConstructor().newInstance();
+        JqMapper mapper = JqMapper.builder()
+                .register((io.hyperfoil.tools.jjq.mapper.GeneratedMapping<?>) mapping)
+                .build();
+        Object value = mapper.fromJqValue(JqValues.parse("\"7c\""), boxedClass);
+        assertEquals(7, boxedClass.getMethod("cents").invoke(value));
+        assertEquals("\"7c\"", mapper.toJqValue(value).toJsonString());
+    }
+
     private static java.util.Map<String, Long> linkedMap(Object... kv) {
         var m = new java.util.LinkedHashMap<String, Long>();
         for (int i = 0; i < kv.length; i += 2) {

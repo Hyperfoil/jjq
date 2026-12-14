@@ -495,6 +495,31 @@ final class ClassMapping<T> implements Mapping<T> {
                     if (bridge.isIgnored(meta)) { ignored = true; break; }
                 }
             }
+            // Bridge visibility strategy (JSON-B @JsonbVisibility) applies to
+            // record components through the backing field and accessor method.
+            if (!ignored) {
+                boolean visibilityPresent = false;
+                boolean fieldVisible = false;
+                for (AnnotationBridge bridge : bridges) {
+                    Boolean verdict = bridge.resolveFieldVisibility(type, meta);
+                    if (verdict != null) {
+                        visibilityPresent = true;
+                        fieldVisible = verdict;
+                        break;
+                    }
+                }
+                if (visibilityPresent) {
+                    boolean methodVisible = false;
+                    for (AnnotationBridge bridge : bridges) {
+                        Boolean verdict = bridge.resolveMethodVisibility(type, rc.getAccessor());
+                        if (verdict != null) {
+                            methodVisible = verdict;
+                            break;
+                        }
+                    }
+                    if (!fieldVisible && !methodVisible) ignored = true;
+                }
+            }
             // Class-level ignore sets resolved on the MAPPED type (issue
             // #285 review): a name ignored in BOTH directions of one
             // bridge is fully excluded; a one-direction residual rides the

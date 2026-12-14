@@ -576,6 +576,34 @@ class JsonbAnnotationBridgeTest {
                 mapper.toJqValue(p).toJsonString());
     }
 
+    public static class HideAllStrategy implements PropertyVisibilityStrategy {
+        @Override public boolean isVisible(Field field) { return false; }
+        @Override public boolean isVisible(Method method) { return false; }
+    }
+
+    @JsonbVisibility(FieldsOnlyStrategy.class)
+    record FieldsOnlyRecord(String value) {}
+
+    @JsonbVisibility(MethodsOnlyStrategy.class)
+    record MethodsOnlyRecord(String value) {}
+
+    @JsonbVisibility(HideAllStrategy.class)
+    record HiddenRecord(String value) {}
+
+    @Test
+    void jsonbVisibilityAppliesToRecordComponents() {
+        assertEquals(new FieldsOnlyRecord("x"), mapper.fromJqValue(
+                JqValues.parse("{\"value\":\"x\"}"), FieldsOnlyRecord.class));
+        assertEquals("{\"value\":\"x\"}",
+                mapper.toJqValue(new FieldsOnlyRecord("x")).toJsonString());
+        assertEquals(new MethodsOnlyRecord("y"), mapper.fromJqValue(
+                JqValues.parse("{\"value\":\"y\"}"), MethodsOnlyRecord.class));
+        HiddenRecord hidden = mapper.fromJqValue(
+                JqValues.parse("{\"value\":\"z\"}"), HiddenRecord.class);
+        assertNull(hidden.value());
+        assertEquals("{}", mapper.toJqValue(hidden).toJsonString());
+    }
+
     // ---- Tier 2: @JsonbNumberFormat ----
 
     record FormattedNumbers(
