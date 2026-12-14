@@ -61,6 +61,14 @@
   registration. Hibernate 7/8's Oracle OSON streaming hooks remain on the
   standard `CharSequence` path because they require Jackson
   parser/generator types.
+- `jjq-quarkus`: JSON capability declaration and SmallRye OpenAPI schema
+  integration (issue #299). The extension now provides
+  `io.quarkus.json`, `io.quarkus.rest.json`, and
+  `io.quarkus.resteasy.reactive.json`; when `quarkus-smallrye-openapi` is
+  present, a conditional OpenAPI filter applies native `@JqName`,
+  `@JqIgnore`, `@JqRequired`, `@JqNaming`, `@JqType`, and `@JqKeys` to
+  generated schemas (renames, exclusions, required properties, naming
+  strategies, and `oneOf`/discriminator mappings).
 - `jjq-quarkus`: mapper customization and configuration parity (issue #295).
   Applications can now customize the CDI mapper with `JqMapperCustomizer`
   beans (priority-ordered, run once before `build()`), or replace it

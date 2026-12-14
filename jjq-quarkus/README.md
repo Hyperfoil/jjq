@@ -262,6 +262,21 @@ The default is auto-safe:
   adapters. Set `quarkus.jjq.rest-replacement=true` to opt in anyway.
 - An explicit `true` or `false` always wins.
 
+## Capabilities and OpenAPI
+
+The extension provides `io.quarkus.json`, `io.quarkus.rest.json`, and
+`io.quarkus.resteasy.reactive.json`. Extensions that only need a JSON
+provider can check `io.quarkus.json`; `quarkus-http-problem` currently
+checks Jackson/JSON-B capabilities specifically, so it needs a corresponding
+check before it can drop those engines.
+
+When `quarkus-smallrye-openapi` is present, the extension registers a
+SmallRye OpenAPI filter that applies native `@JqName`, `@JqIgnore`,
+`@JqRequired`, `@JqNaming`, `@JqType`, and `@JqKeys` to generated schemas:
+renames, exclusions, required properties, naming strategies, and
+`oneOf`/discriminator mappings. Jackson/JSON-B annotations remain SmallRye's
+responsibility.
+
 ## Hibernate JSON/XML columns
 
 The extension registers a Hibernate `FormatMapper` for

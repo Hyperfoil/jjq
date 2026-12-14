@@ -23,7 +23,9 @@ import org.jboss.jandex.AnnotationValue;
 import org.jboss.jandex.ClassInfo;
 import org.jboss.jandex.DotName;
 import org.jboss.jandex.IndexView;
+import org.jboss.jandex.FieldInfo;
 import org.jboss.jandex.MethodInfo;
+import org.jboss.jandex.RecordComponentInfo;
 import org.jboss.jandex.Type;
 import org.jboss.logging.Logger;
 
@@ -53,6 +55,7 @@ import io.hyperfoil.tools.jjq.mapper.TypeConverter;
 import io.hyperfoil.tools.jjq.mapper.spi.AnnotationBridge;
 import io.hyperfoil.tools.jjq.quarkus.runtime.JjqFormatMapper;
 import io.hyperfoil.tools.jjq.quarkus.runtime.JjqMapperCustomizers;
+import io.hyperfoil.tools.jjq.quarkus.runtime.JjqOpenApiFilter;
 import io.hyperfoil.tools.jjq.quarkus.runtime.JqMapperCustomizer;
 import io.hyperfoil.tools.jjq.quarkus.runtime.JjqBuildTimeConfig;
 import io.hyperfoil.tools.jjq.quarkus.runtime.JjqConfigRecorder;
@@ -94,6 +97,7 @@ import io.quarkus.gizmo2.desc.ConstructorDesc;
 import io.quarkus.gizmo2.desc.FieldDesc;
 import io.quarkus.gizmo2.desc.MethodDesc;
 import io.quarkus.resteasy.reactive.common.deployment.ServerDefaultProducesHandlerBuildItem;
+import io.quarkus.smallrye.openapi.deployment.spi.AddToOpenAPIDefinitionBuildItem;
 import io.quarkus.resteasy.reactive.spi.MessageBodyReaderBuildItem;
 import io.quarkus.resteasy.reactive.spi.MessageBodyWriterBuildItem;
 import io.quarkus.resteasy.reactive.spi.ExceptionMapperBuildItem;
@@ -235,6 +239,20 @@ public class JjqProcessor {
             DotName.createSimple("tools.jackson.databind.annotation.JsonDeserialize");
     private static final DotName JDBC_TYPE_CODE =
             DotName.createSimple("org.hibernate.annotations.JdbcTypeCode");
+    private static final DotName OPENAPI_SCHEMA =
+            DotName.createSimple("org.eclipse.microprofile.openapi.annotations.media.Schema");
+    private static final DotName JQ_REQUIRED =
+            DotName.createSimple("io.hyperfoil.tools.jjq.mapper.JqRequired");
+    private static final DotName JQ_IGNORE =
+            DotName.createSimple("io.hyperfoil.tools.jjq.mapper.JqIgnore");
+    private static final DotName JQ_NAMING =
+            DotName.createSimple("io.hyperfoil.tools.jjq.mapper.JqNaming");
+    private static final DotName JQ_TYPE_ANN =
+            DotName.createSimple("io.hyperfoil.tools.jjq.mapper.JqType");
+    private static final DotName JQ_KEYS_ANN =
+            DotName.createSimple("io.hyperfoil.tools.jjq.mapper.JqKeys");
+    private static final DotName JQ_KEY =
+            DotName.createSimple("io.hyperfoil.tools.jjq.mapper.JqKey");
     private static final DotName VOID = DotName.createSimple("java.lang.Void");
     private static final int SQL_JSON = 3001;
     private static final int SQL_JSON_ARRAY = 3018;
@@ -4275,6 +4293,148 @@ public class JjqProcessor {
                         entry.javaType(), entry.reason());
             }
         }
+    }
+
+    @BuildStep
+    void registerOpenApiSchemaFilter(Capabilities capabilities,
+            CombinedIndexBuildItem combinedIndex, JjqBuildTimeConfig config,
+            List<JjqMappedTypeBuildItem> mappedTypes,
+            List<JjqPolyFamilyBuildItem> polyFamilies,
+            BuildProducer<AddToOpenAPIDefinitionBuildItem> filters) {
+        if (capabilities.isMissing(Capability.SMALLRYE_OPENAPI)) {
+            return;
+        }
+        IndexView index = combinedIndex.getIndex();
+        Map<String, JjqOpenApiFilter.Type> types = new LinkedHashMap<>();
+        for (JjqMappedTypeBuildItem mapped : mappedTypes) {
+            ClassInfo clazz = index.getClassByName(DotName.createSimple(mapped.getClassName()));
+            if (clazz == null) continue;
+            types.put(clazz.name().toString(), openApiType(clazz, config));
+        }
+        for (JjqPolyFamilyBuildItem family : polyFamilies) {
+            ClassInfo clazz = index.getClassByName(DotName.createSimple(family.getClassName()));
+            if (clazz == null) continue;
+            JjqOpenApiFilter.Poly poly = openApiPoly(clazz, index);
+            if (poly == null) continue;
+            String className = clazz.name().toString();
+            JjqOpenApiFilter.Type existing = types.get(className);
+            types.put(className, new JjqOpenApiFilter.Type(
+                    existing != null ? existing.schemaName() : openApiSchemaName(clazz),
+                    existing != null ? existing.properties() : Map.of(),
+                    existing != null ? existing.required() : List.of(),
+                    poly));
+        }
+        if (!types.isEmpty()) {
+            filters.produce(new AddToOpenAPIDefinitionBuildItem(new JjqOpenApiFilter(types)));
+        }
+    }
+
+    private static JjqOpenApiFilter.Type openApiType(ClassInfo clazz, JjqBuildTimeConfig config) {
+        JqNaming.Strategy strategy = config.propertyNamingStrategy();
+        AnnotationInstance naming = clazz.declaredAnnotation(JQ_NAMING);
+        if (naming != null && naming.value() != null) {
+            strategy = JqNaming.Strategy.valueOf(naming.value().asEnum());
+        }
+        Map<String, JjqOpenApiFilter.Property> properties = new LinkedHashMap<>();
+        List<String> required = new ArrayList<>();
+        for (FieldInfo field : clazz.fields()) {
+            if (Modifier.isStatic(field.flags()) || field.isSynthetic()) continue;
+            String name = field.name();
+            AnnotationInstance ignore = memberAnnotation(clazz, name, JQ_IGNORE);
+            AnnotationInstance rename = memberAnnotation(clazz, name, JQ_NAME);
+            String wireName = rename != null && rename.value() != null
+                    && !rename.value().asString().isEmpty()
+                    ? rename.value().asString() : strategy.transform(name);
+            properties.put(name, new JjqOpenApiFilter.Property(wireName, ignore != null));
+            if (memberAnnotation(clazz, name, JQ_REQUIRED) != null) {
+                required.add(wireName);
+            }
+        }
+        return new JjqOpenApiFilter.Type(openApiSchemaName(clazz), properties, required, null);
+    }
+
+    private static JjqOpenApiFilter.Poly openApiPoly(ClassInfo clazz, IndexView index) {
+        AnnotationInstance jqType = clazz.declaredAnnotation(JQ_TYPE_ANN);
+        if (jqType != null) {
+            String discriminator = jqType.value("discriminator") != null
+                    ? jqType.value("discriminator").asString() : "type";
+            Map<String, String> mapping = new LinkedHashMap<>();
+            AnnotationValue mappings = jqType.value("mappings");
+            if (mappings != null && mappings.asNestedArray().length > 0) {
+                for (AnnotationInstance subtype : mappings.asNestedArray()) {
+                    String wire = subtype.value("value").asString();
+                    String type = subtype.value("type").asClass().name().toString();
+                    mapping.put(wire, schemaNameFor(index, type));
+                }
+            } else {
+                for (DotName permitted : clazz.permittedSubclasses()) {
+                    ClassInfo sub = index.getClassByName(permitted);
+                    String wire = sub != null && sub.declaredAnnotation(JQ_NAME) != null
+                            ? sub.declaredAnnotation(JQ_NAME).value().asString()
+                            : (sub != null ? sub.simpleName() : permitted.local());
+                    mapping.put(wire, sub != null ? openApiSchemaName(sub) : permitted.local());
+                }
+            }
+            return new JjqOpenApiFilter.Poly(discriminator, mapping,
+                    new ArrayList<>(mapping.values()));
+        }
+        AnnotationInstance jqKeys = clazz.declaredAnnotation(JQ_KEYS_ANN);
+        if (jqKeys != null && jqKeys.value() != null) {
+            List<String> subtypes = new ArrayList<>();
+            for (AnnotationInstance key : jqKeys.value().asNestedArray()) {
+                String type = key.value("type").asClass().name().toString();
+                subtypes.add(schemaNameFor(index, type));
+            }
+            if (jqKeys.value("defaultSubtype") != null) {
+                String def = jqKeys.value("defaultSubtype").asClass().name().toString();
+                if (!def.equals("java.lang.Void")) {
+                    String name = schemaNameFor(index, def);
+                    if (!subtypes.contains(name)) subtypes.add(name);
+                }
+            }
+            return new JjqOpenApiFilter.Poly(null, Map.of(), subtypes);
+        }
+        return null;
+    }
+
+    private static String openApiSchemaName(ClassInfo clazz) {
+        AnnotationInstance schema = clazz.declaredAnnotation(OPENAPI_SCHEMA);
+        if (schema != null && schema.value("name") != null
+                && !schema.value("name").asString().isEmpty()) {
+            return schema.value("name").asString();
+        }
+        return clazz.simpleName();
+    }
+
+    private static String schemaNameFor(IndexView index, String className) {
+        ClassInfo info = index.getClassByName(DotName.createSimple(className));
+        return info != null ? openApiSchemaName(info) : className.substring(className.lastIndexOf('.') + 1);
+    }
+
+    private static AnnotationInstance memberAnnotation(ClassInfo clazz, String name,
+            DotName annotation) {
+        FieldInfo field = clazz.field(name);
+        if (field != null && field.annotation(annotation) != null) {
+            return field.annotation(annotation);
+        }
+        RecordComponentInfo component = clazz.recordComponent(name);
+        if (component != null && component.annotation(annotation) != null) {
+            return component.annotation(annotation);
+        }
+        for (MethodInfo method : clazz.methods()) {
+            if ((method.name().equals(name) || method.name().equals("get" + capitalize(name))
+                    || method.name().equals("is" + capitalize(name)))
+                    && method.parameterTypes().isEmpty()
+                    && method.annotation(annotation) != null) {
+                return method.annotation(annotation);
+            }
+        }
+        return null;
+    }
+
+    private static String capitalize(String name) {
+        return name.isEmpty() ? name
+                : Character.toUpperCase(name.charAt(0)) + name.substring(1);
     }
 
     @BuildStep

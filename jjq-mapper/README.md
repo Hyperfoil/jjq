@@ -607,13 +607,12 @@ accessors are omitted at runtime while the spec still includes them; naming,
 inclusion, access-direction, and `@JqField` programs likewise change only the
 wire shape. `@JqType` / `@JqKeys` families dispatch at runtime only.
 
-For polymorphic families, keep hand-maintaining
-`@Schema(oneOf = ..., discriminatorMapping = ...)` on the base type. That is
-a second source of truth by construction — guard it with a spec-vs-mapper
-test that binds each declared wire value/discriminator through `JqMapper`
-and fails when the annotations and the `@Schema` disagree. A SmallRye
-customizer synthesizing schemas from the resolved mapping metadata is the
-full fix and is not implemented.
+`jjq-quarkus` closes this gap when `quarkus-smallrye-openapi` is present:
+it registers an OpenAPI filter that applies native `@JqName`,
+`@JqIgnore`, `@JqRequired`, `@JqNaming`, `@JqType`, and `@JqKeys` to the
+generated schemas. Applications using `jjq-mapper` alone still need to
+hand-maintain `@Schema(oneOf = ..., discriminatorMapping = ...)` and
+renames.
 
 ## Supported Types
 

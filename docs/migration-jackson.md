@@ -90,20 +90,17 @@ JSON endpoint as served, declined (with reason), or unverifiable —
 replacement mode is explicitly disabled. Add an endpoint returning an
 unhandled type and the report tells you immediately.
 
-## 6. OpenAPI stays hand-maintained
+## 6. OpenAPI
 
-**Symptom if skipped:** generated schemas drift from wire shapes on
-polymorphic families and renames.
+`jjq-quarkus` registers a conditional SmallRye OpenAPI filter when
+`quarkus-smallrye-openapi` is present. It reflects native `@JqName`,
+`@JqIgnore`, `@JqRequired`, `@JqNaming`, `@JqType`, and `@JqKeys` (renames,
+exclusions, required properties, naming strategies, and `oneOf`/
+discriminator mappings) into the generated schemas. Jackson/JSON-B
+annotations continue to be handled by SmallRye itself.
 
-**The contract:** `@JqName` is jjq's own rename mechanism (wire names,
-discriminator values — Jackson equivalent: `@JsonProperty`), and it is
-correct for binding. But schema *generation* (SmallRye OpenAPI) reads
-Jackson/JSON-B annotations, not jjq's. So: keep `@JqName` for binding
-and add `@JsonbProperty` for renames plus
-`@Schema(oneOf/discriminatorMapping)` for poly families.
-
-**Verify:** keep an `openapi.yaml` diff gate per change; any unexpected
-hunk blocks the migration step.
+Applications using `jjq-mapper` without `jjq-quarkus` still need to
+hand-maintain renames/polymorphism in `@Schema` annotations.
 
 ## 7. http-problem no longer keeps the JSON-B engine
 
