@@ -26,14 +26,14 @@ final class JjqCustomization {
     }
 
     JqMapper serialize(JqMapper base, Type type, Method method) {
-        if (method == null) return base;
+        if (method == null || support.isEmpty()) return base;
         return support.derive(serializers.computeIfAbsent(method,
                 m -> support.resolve(true, methodKey(m), m.getDeclaringClass().getName())),
                 base, type);
     }
 
     JqMapper deserialize(JqMapper base, Type type, Method method) {
-        if (method == null) return base;
+        if (method == null || support.isEmpty()) return base;
         return support.derive(deserializers.computeIfAbsent(method,
                 m -> support.resolve(false, methodKey(m), m.getDeclaringClass().getName())),
                 base, type);

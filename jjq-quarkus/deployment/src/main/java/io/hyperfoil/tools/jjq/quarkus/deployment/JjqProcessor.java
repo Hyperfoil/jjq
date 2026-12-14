@@ -768,17 +768,26 @@ public class JjqProcessor {
             }
         }
 
-        // Propagate the effective mapper to every concrete client interface,
-        // including sub-interfaces whose HTTP methods are inherited.
-        Map<String, MethodInfo> effective = new LinkedHashMap<>();
-        for (ClassInfo clazz : index.getKnownClasses()) {
-            if (!clazz.isInterface()) continue;
-            if (clazz.declaredAnnotation(REGISTER_REST_CLIENT) == null
-                    && !RestModelDiscovery.isRestClient(index, clazz)) {
-                continue;
+        if (mapperMethods.isEmpty()) return;
+
+        // Seed from every annotated owner and all of its sub-interfaces:
+        // this covers @RegisterRestClient clients, programmatic clients with
+        // a concrete implementor, and inherited-method sub-interfaces.
+        // inheritedClientMapper starts at the candidate, so a sub-interface's
+        // own @ClientObjectMapper wins over a parent's.
+        Set<String> candidates = new LinkedHashSet<>();
+        for (String owner : mapperMethods.keySet()) {
+            candidates.add(owner);
+            for (ClassInfo sub : index.getAllKnownSubinterfaces(DotName.createSimple(owner))) {
+                candidates.add(sub.name().toString());
             }
+        }
+        Map<String, MethodInfo> effective = new LinkedHashMap<>();
+        for (String candidate : candidates) {
+            ClassInfo clazz = index.getClassByName(DotName.createSimple(candidate));
+            if (clazz == null) continue;
             MethodInfo mapper = inheritedClientMapper(clazz, mapperMethods, index);
-            if (mapper != null) effective.put(clazz.name().toString(), mapper);
+            if (mapper != null) effective.put(candidate, mapper);
         }
 
         ClassOutput output = new GeneratedBeanGizmo2Adaptor(generatedBeans);
@@ -848,8 +857,10 @@ public class JjqProcessor {
     }
 
     @BuildStep
-    ServiceProviderBuildItem registerClientListener(Capabilities capabilities) {
-        if (capabilities.isMissing(Capability.REST_CLIENT)) {
+    ServiceProviderBuildItem registerClientListener(Capabilities capabilities,
+            CurateOutcomeBuildItem curateOutcome) {
+        if (!restClientPresent(capabilities,
+                curateOutcome.getApplicationModel().getDependencies())) {
             // Server-only native builds must not register a service whose
             // interface is absent from the runtime image.
             return null;
@@ -1034,8 +1045,9 @@ public class JjqProcessor {
     private static String binaryName(Type type) {
         if (type.kind() == Type.Kind.ARRAY) {
             var array = type.asArrayType();
-            // Jandex's component() is the innermost element; constituent() is
-            // one dimension down. dimensions() carries the full rank.
+            // Jandex's constituent() is the innermost element type;
+            // component() is one dimension down. dimensions() carries the
+            // full rank.
             return "[".repeat(array.dimensions()) + elementDescriptor(array.constituent());
         }
         return type.name().toString();

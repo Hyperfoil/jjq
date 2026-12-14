@@ -41,6 +41,10 @@ final class JjqCustomizationSupport {
         this.registries = List.copyOf(list);
     }
 
+    boolean isEmpty() {
+        return registries.isEmpty();
+    }
+
     Resolved resolve(boolean serialize, String methodKey, String classKey) {
         if (registries.isEmpty() || methodKey == null) return Resolved.NONE;
         BiFunction<JqMapper, Type, JqMapper> function = function(serialize, methodKey);

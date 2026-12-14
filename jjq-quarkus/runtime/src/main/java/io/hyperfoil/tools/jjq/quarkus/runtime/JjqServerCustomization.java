@@ -27,13 +27,13 @@ final class JjqServerCustomization {
     }
 
     JqMapper serialize(JqMapper base, Type type, ResteasyReactiveResourceInfo info) {
-        if (info == null) return base;
+        if (info == null || support.isEmpty()) return base;
         return support.derive(serializers.computeIfAbsent(info,
                 i -> support.resolve(true, i.getMethodId(), resourceClass(i))), base, type);
     }
 
     JqMapper deserialize(JqMapper base, Type type, ResteasyReactiveResourceInfo info) {
-        if (info == null) return base;
+        if (info == null || support.isEmpty()) return base;
         return support.derive(deserializers.computeIfAbsent(info,
                 i -> support.resolve(false, i.getMethodId(), resourceClass(i))), base, type);
     }

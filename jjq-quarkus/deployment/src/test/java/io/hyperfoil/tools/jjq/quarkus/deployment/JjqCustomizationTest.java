@@ -245,6 +245,23 @@ class JjqCustomizationTest {
     }
 
     @Path("/custom")
+    public interface ProgrammaticClient {
+        @ClientObjectMapper
+        static JqMapper mapper(JqMapper defaultMapper) {
+            return defaultMapper.toBuilder()
+                    .namingStrategy(JqNaming.Strategy.SNAKE_CASE).build();
+        }
+
+        @GET
+        @Path("/raw-snake")
+        @Produces(MediaType.APPLICATION_JSON)
+        Body snake();
+    }
+
+    public abstract static class ProgrammaticClientImpl implements ProgrammaticClient {
+    }
+
+    @Path("/custom")
     @RegisterRestClient
     public interface NullMapperClient {
         @ClientObjectMapper
@@ -285,7 +302,8 @@ class JjqCustomizationTest {
                     SnakeClient.class, ContextClient.class, CustomMethodClient.class,
                     NullMapperClient.class, BaseSnakeClient.class, SubSnakeClient.class,
                     ParentWithMapper.class, ChildClient.class, SharedBaseClient.class,
-                    SnakeA.class, PlainB.class));
+                    SnakeA.class, PlainB.class, ProgrammaticClient.class,
+                    ProgrammaticClientImpl.class));
 
     private static <T> T client(Class<T> type) {
         return QuarkusRestClientBuilder.newBuilder()
@@ -360,6 +378,11 @@ class JjqCustomizationTest {
     void clientMappersDoNotLeakAcrossSiblings() {
         assertEquals(new Body("snake"), client(SnakeA.class).snake());
         assertEquals(new Body(null), client(PlainB.class).snake());
+    }
+
+    @Test
+    void programmaticClientWithImplementorStillGetsItsMapper() {
+        assertEquals(new Body("snake"), client(ProgrammaticClient.class).snake());
     }
 
     @Test
