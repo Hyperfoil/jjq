@@ -1,5 +1,6 @@
 package io.hyperfoil.tools.jjq.quarkus.test;
 
+import java.util.BitSet;
 import java.util.Map;
 
 import jakarta.ws.rs.GET;
@@ -22,7 +23,7 @@ public class OpenApiResource {
     @Path("/shape")
     @Produces(MediaType.APPLICATION_JSON)
     public Shape shape() {
-        return new Circle(1, Map.of(), new Point(0, 0));
+        return new Circle(1, Map.of(), new Point(0, 0), new BitSet());
     }
 
     @GET

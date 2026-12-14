@@ -66,6 +66,8 @@ class JjqOpenApiTest {
                 .body("components.schemas.Circle.properties.radius.type", is("number"))
                 .body("components.schemas.Circle.properties.labels.type", is("object"))
                 .body("components.schemas.Circle.properties.center.type", is("object"))
+                .body("components.schemas.Circle.properties.bits.type", is("array"))
+                .body("components.schemas.Circle.properties.bits.items.type", is("integer"))
                 .body("components.schemas.Square.properties.side.type", is("number"));
     }
 

@@ -4506,7 +4506,7 @@ public class JjqProcessor {
             case "java.util.List", "java.util.Set", "java.util.Collection", "java.lang.Iterable",
                     "java.util.Queue", "java.util.Deque", "java.util.ArrayList",
                     "java.util.LinkedList", "java.util.HashSet", "java.util.LinkedHashSet",
-                    "java.util.TreeSet" -> "array";
+                    "java.util.TreeSet", "java.util.BitSet" -> "array";
             case "boolean", "java.lang.Boolean",
                     "java.util.concurrent.atomic.AtomicBoolean" -> "boolean";
             case "byte", "short", "int", "long",
@@ -4525,8 +4525,8 @@ public class JjqProcessor {
                     "java.util.Locale", "java.util.Currency", "java.util.TimeZone",
                     "java.util.regex.Pattern", "java.nio.file.Path", "java.io.File",
                     "java.net.InetAddress", "java.net.Inet4Address", "java.net.Inet6Address",
-                    "java.net.InetSocketAddress", "java.lang.Class", "java.nio.ByteBuffer",
-                    "java.util.BitSet" -> "string";
+                    "java.net.InetSocketAddress", "java.lang.Class",
+                    "java.nio.ByteBuffer" -> "string";
             default -> {
                 ClassInfo info = index.getClassByName(DotName.createSimple(className));
                 yield info != null && info.isEnum() ? "string" : "object";
@@ -4535,6 +4535,10 @@ public class JjqProcessor {
     }
 
     private static String openApiItemType(Type type, IndexView index) {
+        if (type.kind() == Type.Kind.CLASS
+                && type.name().toString().equals("java.util.BitSet")) {
+            return "integer";
+        }
         if (type.kind() == Type.Kind.ARRAY) {
             return openApiSchemaType(type.asArrayType().constituent(), index);
         }
