@@ -1,0 +1,9 @@
+{
+  "resources": {
+    "includes": [
+      {
+        "pattern": "\\QMETA-INF/jjq-cli-version.properties\\E"
+      }
+    ]
+  }
+}

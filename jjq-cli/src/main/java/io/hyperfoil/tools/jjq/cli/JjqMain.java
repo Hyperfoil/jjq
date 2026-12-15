@@ -14,6 +14,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Properties;
 
 public final class JjqMain {
 
@@ -75,7 +76,7 @@ public final class JjqMain {
                     argJsonVars.put(name, json);
                 }
                 case "-h", "--help" -> { printHelp(); System.exit(0); }
-                case "--version" -> { System.out.println("jjq 0.1.0"); System.exit(0); }
+                case "-V", "--version" -> { System.out.println("jjq " + resolveVersion()); System.exit(0); }
                 default -> {
                     if (arg.startsWith("-") && !arg.equals("-")) {
                         System.err.println("Unknown option: " + arg);
@@ -396,6 +397,24 @@ public final class JjqMain {
         System.out.println("                        YAML output is block-style with --- separators;");
         System.out.println("                        -c/--tab/-j/-S have no effect on YAML output");
         System.out.println("  -h, --help              Show this help");
-        System.out.println("  --version               Show version");
+        System.out.println("  -V, --version           Show version");
+    }
+
+    static String resolveVersion() {
+        try (InputStream in = JjqMain.class.getResourceAsStream("/META-INF/jjq-cli-version.properties")) {
+            if (in != null) {
+                var props = new Properties();
+                props.load(in);
+                String v = props.getProperty("version");
+                if (v != null && !v.isBlank() && !v.contains("${")) {
+                    return v.trim();
+                }
+            }
+        } catch (IOException ignored) {
+            // Fall back to JAR manifest below.
+        }
+        Package pkg = JjqMain.class.getPackage();
+        String impl = pkg != null ? pkg.getImplementationVersion() : null;
+        return (impl != null && !impl.isBlank()) ? impl : "dev";
     }
 }

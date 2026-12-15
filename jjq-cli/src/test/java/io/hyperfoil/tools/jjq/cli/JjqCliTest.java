@@ -198,4 +198,18 @@ class JjqCliTest {
         assertEquals(0, r3.exit());
         assertEquals("[1,2,3]\n", r3.stdout());
     }
+
+    @Test
+    void versionFlagPrintsProjectVersion() throws Exception {
+        String expected = JjqMain.resolveVersion();
+        assertNotEquals("dev", expected);
+        assertNotEquals("0.1.0", expected);
+        assertFalse(expected.contains("${"), "unexpanded placeholder: " + expected);
+
+        for (String flag : new String[]{"--version", "-V"}) {
+            Result r = runCli(null, flag);
+            assertEquals(0, r.exit());
+            assertEquals("jjq " + expected + "\n", r.stdout());
+        }
+    }
 }
