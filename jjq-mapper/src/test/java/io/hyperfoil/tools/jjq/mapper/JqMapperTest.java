@@ -2412,9 +2412,11 @@ class JqMapperTest {
         JqNumber tiny = JqNumber.of(new BigDecimal("1e-100000000"));
         assertTimeoutPreemptively(java.time.Duration.ofSeconds(2), () -> {
             assertThrows(ShapeMismatchException.class,
-                    () -> mapper.fromJqValue(huge, BigIntHolder.class));
+                    () -> mapper.fromJqValue(
+                            JqObject.builder().put("v", huge).build(), BigIntHolder.class));
             assertThrows(ShapeMismatchException.class,
-                    () -> mapper.fromJqValue(tiny, BigIntHolder.class));
+                    () -> mapper.fromJqValue(
+                            JqObject.builder().put("v", tiny).build(), BigIntHolder.class));
             // Lenient parse produces the huge-scale number; coercion guards it.
             assertThrows(ShapeMismatchException.class,
                     () -> mapper.fromJson("{\"v\":1e100000000}", BigIntHolder.class));
@@ -2440,9 +2442,11 @@ class JqMapperTest {
                         literal);
             }
             assertThrows(ShapeMismatchException.class, () -> mapper.fromJqValue(
-                    JqNumber.of(new BigDecimal("1e100000000")), InstantHolder.class));
+                    JqObject.builder().put("t", JqNumber.of(new BigDecimal("1e100000000"))).build(),
+                    InstantHolder.class));
             assertThrows(ShapeMismatchException.class, () -> mapper.fromJqValue(
-                    JqNumber.of(new BigDecimal("1e-100000000")), DurationHolder.class));
+                    JqObject.builder().put("t", JqNumber.of(new BigDecimal("1e-100000000"))).build(),
+                    DurationHolder.class));
         });
     }
 

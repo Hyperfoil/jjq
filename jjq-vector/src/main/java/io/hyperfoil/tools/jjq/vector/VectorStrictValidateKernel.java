@@ -455,15 +455,10 @@ public final class VectorStrictValidateKernel implements JsonStrictValidateKerne
 
                         if (fastTokenCheck && (prevNum || prevDot || prevSign)) {
                             if (valStart < 0) return -1;
-                            int tokenEnd;
-                            if (closing) {
-                                tokenEnd = fp + stopPos;
-                            } else {
-                                long validDelims = delims & vm;
-                                tokenEnd = validDelims != 0
-                                        ? fp + Long.numberOfTrailingZeros(validDelims)
-                                        : fp + STEP;
-                            }
+                            long validDelims = delims & vm;
+                            int tokenEnd = validDelims != 0
+                                    ? fp + Long.numberOfTrailingZeros(validDelims)
+                                    : (closing ? fp + stopPos : fp + STEP);
                             if (tokenEnd - valStart > maxNumberLength) return -1;
                         }
 
