@@ -2228,6 +2228,64 @@ class JqMapperProcessorTest {
                 "quoted key byte constants should be emitted:\n" + javap);
     }
 
+    @Test
+    void generatedMapping_packedKeyWritesCoverAllLengthTiers() throws Exception {
+        String source = """
+                package test;
+
+                import io.hyperfoil.tools.jjq.mapper.JqMapped;
+                import io.hyperfoil.tools.jjq.mapper.JqName;
+
+                @JqMapped
+                public record KeyLengths(
+                        @JqName("a") String one,
+                        @JqName("abcd") String two,
+                        @JqName("abcde") String three,
+                        @JqName("abcdefghijkl") String four,
+                        @JqName("abcdefghijklm") String five,
+                        @JqName("abcdefghijklmn") String six,
+                        @JqName("x\\\"y\\\\z") String seven,
+                        @JqName("café") String eight) {}
+                """;
+        Path outDir = Files.createTempDirectory("jjq-packed-keys");
+        try {
+            assertTrue(compileSource("test.KeyLengths", source, outDir));
+            String generated = Files.readString(outDir.resolve("test/KeyLengths_JqMapping.java"));
+            assertTrue(generated.contains("private static final int KEYB_ONE_0"), generated);
+            assertTrue(generated.contains("private static final int KEYB_TWO_1"), generated);
+            assertTrue(generated.contains("private static final long KEYB_THREE_0"), generated);
+            assertTrue(generated.contains("private static final long KEYB_FOUR_1"), generated);
+            assertTrue(generated.contains("private static final int KEYFB_ONE_0"), generated);
+            assertTrue(generated.contains("private static final int KEYFB_ONE_1"), generated);
+            assertTrue(generated.contains("_out.writeKey4(KEYFB_ONE_0, KEYFB_ONE_1, 5);"), generated);
+            assertTrue(generated.contains("private static final long KEYFB_TWO_0"), generated);
+            assertTrue(generated.contains("_out.writeKey8(KEYFB_TWO_0);"), generated);
+            assertTrue(generated.contains("_out.writeKey8(KEYFB_THREE_0, KEYFB_THREE_1, 9);"), generated);
+            assertTrue(generated.contains("_out.writeKey8(KEYFB_FOUR_0, KEYFB_FOUR_1, 16);"), generated);
+            assertTrue(generated.contains("_out.writeKey(KEYFB_FIVE);"), generated);
+            assertTrue(generated.contains("_out.writeKey(KEYFB_SIX);"), generated);
+            assertTrue(generated.contains("private static final long KEYFB_SEVEN_0"), generated);
+            assertTrue(generated.contains("_out.writeKey8(KEYFB_SEVEN_0, KEYFB_SEVEN_1, 11);"), generated);
+            assertTrue(generated.contains("private static final long KEYFB_EIGHT_0"), generated);
+            assertTrue(generated.contains("_out.writeKey8(KEYFB_EIGHT_0, KEYFB_EIGHT_1, 9);"), generated);
+
+            try (var loader = new URLClassLoader(new URL[]{outDir.toUri().toURL()},
+                    this.getClass().getClassLoader())) {
+                Class<?> cls = Class.forName("test.KeyLengths", true, loader);
+                var ctor = cls.getDeclaredConstructor(String.class, String.class, String.class,
+                        String.class, String.class, String.class, String.class, String.class);
+                Object value = ctor.newInstance("1", "2", "3", "4", "5", "6", "7", "8");
+                JqMapper mapper = JqMapper.create();
+                byte[] direct = mapper.toJsonBytes(value);
+                assertEquals(mapper.toJqValue(value).toJsonString(),
+                        new String(direct, java.nio.charset.StandardCharsets.UTF_8));
+                assertEquals(value, mapper.fromJqValue(io.hyperfoil.tools.jjq.value.JqValues.parse(direct), cls));
+            }
+        } finally {
+            deleteDir(outDir);
+        }
+    }
+
     private static String javapOf(byte[] classBytes) throws Exception {
         Path tmp = Files.createTempFile("jjq-mapping", ".class");
         try {

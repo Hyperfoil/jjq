@@ -236,6 +236,7 @@ final class MappingCodeGenerator {
                     sb.append("    private static final byte[] KEYFB_").append(comp.name().toUpperCase())
                       .append(" = jsonKeyPrefixedBytes(\"").append(escapeJava(comp.jsonName()))
                       .append("\", '").append(prefix).append("');\n");
+                    emitPackedKeyFields(sb, "KEYFB_" + comp.name().toUpperCase(), comp.jsonName(), true);
                     firstKey = false;
                 }
             } else {
@@ -246,6 +247,8 @@ final class MappingCodeGenerator {
                     sb.append("    private static final byte[] KEYFB_").append(firstSerComp.name().toUpperCase())
                       .append(" = jsonKeyPrefixedBytes(\"").append(escapeJava(firstSerComp.jsonName()))
                       .append("\", '{');\n");
+                    emitPackedKeyFields(sb, "KEYFB_" + firstSerComp.name().toUpperCase(),
+                            firstSerComp.jsonName(), true);
                 }
                 for (var comp : postSeparatorFields(components)) {
                     sb.append("    private static final String KEYC_").append(comp.name().toUpperCase())
@@ -254,6 +257,7 @@ final class MappingCodeGenerator {
                     sb.append("    private static final byte[] KEYCB_").append(comp.name().toUpperCase())
                       .append(" = jsonKeyPrefixedBytes(\"").append(escapeJava(comp.jsonName()))
                       .append("\", ',');\n");
+                    emitPackedKeyFields(sb, "KEYCB_" + comp.name().toUpperCase(), comp.jsonName(), true);
                 }
             }
         }
@@ -1525,6 +1529,7 @@ final class MappingCodeGenerator {
               .append(" = jsonKey(\"").append(escapeJava(comp.jsonName())).append("\");\n");
             sb.append("    private static final byte[] KEYB_").append(comp.name().toUpperCase())
               .append(" = jsonKeyBytes(\"").append(escapeJava(comp.jsonName())).append("\");\n");
+            emitPackedKeyFields(sb, "KEYB_" + comp.name().toUpperCase(), comp.jsonName(), false);
         }
     }
 
@@ -1540,6 +1545,7 @@ final class MappingCodeGenerator {
               .append(" = jsonKey(\"").append(escapeJava(prop.jsonName())).append("\");\n");
             sb.append("    private static final byte[] KEYB_").append(prop.name().toUpperCase())
               .append(" = jsonKeyBytes(\"").append(escapeJava(prop.jsonName())).append("\");\n");
+            emitPackedKeyFields(sb, "KEYB_" + prop.name().toUpperCase(), prop.jsonName(), false);
         }
     }
 
@@ -2094,7 +2100,9 @@ final class MappingCodeGenerator {
                         sb.append("        if (_sep) _out.writeByte(',');\n");
                         appendJsonBytesField(sb, comp, false, mappedTypeNames, wires);
                     } else {
-                        sb.append("        _out.writeBytes(KEYCB_").append(comp.name().toUpperCase()).append(");\n");
+                        sb.append("        ")
+                          .append(keyWriteStmt("KEYCB_" + comp.name().toUpperCase(), comp.jsonName(), true))
+                          .append("\n");
                         appendJsonBytesValue(sb, comp, accessor, mappedTypeNames, wires);
                     }
                     definitely = true;
@@ -2114,8 +2122,10 @@ final class MappingCodeGenerator {
     private static void appendJsonBytesField(StringBuilder sb, JqMapperProcessor.ComponentInfo comp,
             boolean fused, java.util.function.Predicate<String> mappedTypeNames, EnumWires wires) {
         String accessor = "instance." + comp.name() + "()";
-        sb.append("        _out.writeBytes(").append(fused ? "KEYFB_" : "KEYB_")
-          .append(comp.name().toUpperCase()).append(");\n");
+        sb.append("        ")
+          .append(keyWriteStmt((fused ? "KEYFB_" : "KEYB_") + comp.name().toUpperCase(),
+                  comp.jsonName(), fused))
+          .append("\n");
         appendJsonBytesValue(sb, comp, accessor, mappedTypeNames, wires);
     }
 
@@ -2142,8 +2152,10 @@ final class MappingCodeGenerator {
         if ("true".equals(condition)) {
             if (!first && !definitely) sb.append("        if (_sep) _out.writeByte(',');\n");
             String keyPrefix = fuseOpen ? "KEYFB_" : (definitely ? "KEYCB_" : "KEYB_");
-            sb.append("        _out.writeBytes(").append(keyPrefix)
-              .append(comp.name().toUpperCase()).append(");\n");
+            sb.append("        ")
+              .append(keyWriteStmt(keyPrefix + comp.name().toUpperCase(), comp.jsonName(),
+                      !"KEYB_".equals(keyPrefix)))
+              .append("\n");
             appendJsonBytesValue(sb, comp, local, mappedTypeNames, wires);
             return true;
         }
@@ -2153,8 +2165,11 @@ final class MappingCodeGenerator {
         } else if (!definitely) {
             sb.append("            if (_sep) _out.writeByte(','); _sep = true;\n");
         }
-        sb.append("            _out.writeBytes(").append(definitely ? "KEYCB_" : "KEYB_")
-          .append(comp.name().toUpperCase()).append(");\n");
+        String keyPrefix = definitely ? "KEYCB_" : "KEYB_";
+        sb.append("            ")
+          .append(keyWriteStmt(keyPrefix + comp.name().toUpperCase(), comp.jsonName(),
+                  !"KEYB_".equals(keyPrefix)))
+          .append("\n");
         sb.append("    ");
         appendJsonBytesValue(sb, comp, local, mappedTypeNames, wires);
         sb.append("        }\n");
@@ -2247,6 +2262,53 @@ final class MappingCodeGenerator {
                 }
             }
         }
+    }
+
+    /** Length in UTF-8 bytes of a quoted key with colon, plus optional 1-byte prefix. */
+    private static int keyByteLength(String jsonName, boolean prefixed) {
+        io.hyperfoil.tools.jjq.value.BytOutput out =
+                new io.hyperfoil.tools.jjq.value.BytOutput(jsonName.length() * 3 + 5);
+        if (prefixed) out.writeByte('{');
+        io.hyperfoil.tools.jjq.value.JqValues.appendJsonString(out, jsonName);
+        out.writeByte(':');
+        return out.size();
+    }
+
+    /** Emit packed big-endian constant fields for a generated byte[] key constant. */
+    private static void emitPackedKeyFields(StringBuilder sb, String base, String jsonName,
+            boolean prefixed) {
+        int len = keyByteLength(jsonName, prefixed);
+        if (len >= 4 && len <= 7) {
+            sb.append("    private static final int ").append(base).append("_0 = packedKeyInt(")
+              .append(base).append(", 0);\n");
+            if (len > 4) {
+                sb.append("    private static final int ").append(base).append("_1 = packedKeyInt(")
+                  .append(base).append(", ").append(base).append(".length - 4);\n");
+            }
+        } else if (len >= 8 && len <= 16) {
+            sb.append("    private static final long ").append(base).append("_0 = packedKeyLong(")
+              .append(base).append(", 0);\n");
+            if (len > 8) {
+                sb.append("    private static final long ").append(base).append("_1 = packedKeyLong(")
+                  .append(base).append(", ").append(base).append(".length - 8);\n");
+            }
+        }
+    }
+
+    /** Byte-output statement writing one generated constant key prefix. */
+    private static String keyWriteStmt(String base, String jsonName, boolean prefixed) {
+        int len = keyByteLength(jsonName, prefixed);
+        if (len >= 4 && len <= 7) {
+            return len == 4
+                    ? "_out.writeKey4(" + base + "_0);"
+                    : "_out.writeKey4(" + base + "_0, " + base + "_1, " + len + ");";
+        }
+        if (len >= 8 && len <= 16) {
+            return len == 8
+                    ? "_out.writeKey8(" + base + "_0);"
+                    : "_out.writeKey8(" + base + "_0, " + base + "_1, " + len + ");";
+        }
+        return "_out.writeKey(" + base + ");";
     }
 
     /** Escape a string for use in a Java string literal. */
@@ -3157,6 +3219,7 @@ final class MappingCodeGenerator {
                     sb.append("    private static final byte[] KEYFB_").append(prop.name().toUpperCase())
                       .append(" = jsonKeyPrefixedBytes(\"").append(escapeJava(prop.jsonName()))
                       .append("\", '").append(prefix).append("');\n");
+                    emitPackedKeyFields(sb, "KEYFB_" + prop.name().toUpperCase(), prop.jsonName(), true);
                     firstKey = false;
                 }
             } else {
@@ -3167,6 +3230,8 @@ final class MappingCodeGenerator {
                     sb.append("    private static final byte[] KEYFB_").append(firstSerProp.name().toUpperCase())
                       .append(" = jsonKeyPrefixedBytes(\"").append(escapeJava(firstSerProp.jsonName()))
                       .append("\", '{');\n");
+                    emitPackedKeyFields(sb, "KEYFB_" + firstSerProp.name().toUpperCase(),
+                            firstSerProp.jsonName(), true);
                 }
                 for (var prop : postSeparatorFieldsForPojo(properties)) {
                     sb.append("    private static final String KEYC_").append(prop.name().toUpperCase())
@@ -3175,6 +3240,7 @@ final class MappingCodeGenerator {
                     sb.append("    private static final byte[] KEYCB_").append(prop.name().toUpperCase())
                       .append(" = jsonKeyPrefixedBytes(\"").append(escapeJava(prop.jsonName()))
                       .append("\", ',');\n");
+                    emitPackedKeyFields(sb, "KEYCB_" + prop.name().toUpperCase(), prop.jsonName(), true);
                 }
             }
         }
@@ -3559,8 +3625,10 @@ final class MappingCodeGenerator {
                 String readExpr = resolvePojoReadExpr(prop);
                 if (readExpr == null) continue;
                 if (!first && !fuseOpen) sb.append("        _out.writeByte(',');\n");
-                sb.append("        _out.writeBytes(").append(fuseOpen ? "KEYFB_" : "KEYB_")
-                  .append(prop.name().toUpperCase()).append(");\n");
+                sb.append("        ")
+                  .append(keyWriteStmt((fuseOpen ? "KEYFB_" : "KEYB_") + prop.name().toUpperCase(),
+                          prop.jsonName(), fuseOpen))
+                  .append("\n");
                 appendJsonBytesValueForPojo(sb, prop, readExpr, mappedTypeNames, wires);
                 first = false;
             }
@@ -3574,12 +3642,18 @@ final class MappingCodeGenerator {
                 if (readExpr == null) continue;
                 if ("ALWAYS".equals(prop.inclusion())) {
                     if (first) {
-                        sb.append("        _out.writeBytes(KEYFB_").append(prop.name().toUpperCase()).append(");\n");
+                        sb.append("        ")
+                          .append(keyWriteStmt("KEYFB_" + prop.name().toUpperCase(), prop.jsonName(), true))
+                          .append("\n");
                     } else if (!definitely) {
                         sb.append("        if (_sep) _out.writeByte(',');\n");
-                        sb.append("        _out.writeBytes(KEYB_").append(prop.name().toUpperCase()).append(");\n");
+                        sb.append("        ")
+                          .append(keyWriteStmt("KEYB_" + prop.name().toUpperCase(), prop.jsonName(), false))
+                          .append("\n");
                     } else {
-                        sb.append("        _out.writeBytes(KEYCB_").append(prop.name().toUpperCase()).append(");\n");
+                        sb.append("        ")
+                          .append(keyWriteStmt("KEYCB_" + prop.name().toUpperCase(), prop.jsonName(), true))
+                          .append("\n");
                     }
                     appendJsonBytesValueForPojo(sb, prop, readExpr, mappedTypeNames, wires);
                     definitely = true;
@@ -3704,8 +3778,10 @@ final class MappingCodeGenerator {
         if ("true".equals(condition)) {
             if (!first && !definitely) sb.append("        if (_sep) _out.writeByte(',');\n");
             String keyPrefix = fuseOpen ? "KEYFB_" : (definitely ? "KEYCB_" : "KEYB_");
-            sb.append("        _out.writeBytes(").append(keyPrefix)
-              .append(prop.name().toUpperCase()).append(");\n");
+            sb.append("        ")
+              .append(keyWriteStmt(keyPrefix + prop.name().toUpperCase(), prop.jsonName(),
+                      !"KEYB_".equals(keyPrefix)))
+              .append("\n");
             appendJsonBytesValueForPojo(sb, prop, local, mappedTypeNames, wires);
             return true;
         }
@@ -3715,8 +3791,11 @@ final class MappingCodeGenerator {
         } else if (!definitely) {
             sb.append("            if (_sep) _out.writeByte(','); _sep = true;\n");
         }
-        sb.append("            _out.writeBytes(").append(definitely ? "KEYCB_" : "KEYB_")
-          .append(prop.name().toUpperCase()).append(");\n");
+        String keyPrefix = definitely ? "KEYCB_" : "KEYB_";
+        sb.append("            ")
+          .append(keyWriteStmt(keyPrefix + prop.name().toUpperCase(), prop.jsonName(),
+                  !"KEYB_".equals(keyPrefix)))
+          .append("\n");
         sb.append("    ");
         appendJsonBytesValueForPojo(sb, prop, local, mappedTypeNames, wires);
         sb.append("        }\n");
@@ -4360,13 +4439,19 @@ final class MappingCodeGenerator {
             String accessor = "instance." + comp.name() + "()";
             if ("ALWAYS".equals(comp.inclusion())) {
                 if (first) {
-                    sb.append("        _out.writeBytes(KEYB_").append(comp.name().toUpperCase()).append(");\n");
+                    sb.append("        ")
+                      .append(keyWriteStmt("KEYB_" + comp.name().toUpperCase(), comp.jsonName(), false))
+                      .append("\n");
                 } else if (!definitely) {
                     sb.append("        if (_sep) _out.writeByte(',');\n");
-                    sb.append("        _out.writeBytes(KEYB_").append(comp.name().toUpperCase()).append(");\n");
+                    sb.append("        ")
+                      .append(keyWriteStmt("KEYB_" + comp.name().toUpperCase(), comp.jsonName(), false))
+                      .append("\n");
                 } else {
-                    sb.append("        _out.writeBytes(").append(commaPrefix)
-                      .append(comp.name().toUpperCase()).append(");\n");
+                    sb.append("        ")
+                      .append(keyWriteStmt(commaPrefix + comp.name().toUpperCase(), comp.jsonName(),
+                              !"KEYB_".equals(commaPrefix)))
+                      .append("\n");
                 }
                 appendJsonBytesValue(sb, comp, accessor, mappedTypeNames, wires);
                 definitely = true;
@@ -4468,13 +4553,19 @@ final class MappingCodeGenerator {
             if (readExpr == null) continue;
             if ("ALWAYS".equals(prop.inclusion())) {
                 if (first) {
-                    sb.append("        _out.writeBytes(KEYB_").append(prop.name().toUpperCase()).append(");\n");
+                    sb.append("        ")
+                      .append(keyWriteStmt("KEYB_" + prop.name().toUpperCase(), prop.jsonName(), false))
+                      .append("\n");
                 } else if (!definitely) {
                     sb.append("        if (_sep) _out.writeByte(',');\n");
-                    sb.append("        _out.writeBytes(KEYB_").append(prop.name().toUpperCase()).append(");\n");
+                    sb.append("        ")
+                      .append(keyWriteStmt("KEYB_" + prop.name().toUpperCase(), prop.jsonName(), false))
+                      .append("\n");
                 } else {
-                    sb.append("        _out.writeBytes(").append(commaPrefix)
-                      .append(prop.name().toUpperCase()).append(");\n");
+                    sb.append("        ")
+                      .append(keyWriteStmt(commaPrefix + prop.name().toUpperCase(), prop.jsonName(),
+                              !"KEYB_".equals(commaPrefix)))
+                      .append("\n");
                 }
                 appendJsonBytesValueForPojo(sb, prop, readExpr, mappedTypeNames, wires);
                 definitely = true;

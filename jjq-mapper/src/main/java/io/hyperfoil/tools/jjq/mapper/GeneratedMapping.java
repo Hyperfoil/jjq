@@ -284,6 +284,29 @@ public abstract non-sealed class GeneratedMapping<T> implements Mapping<T> {
     }
 
     /**
+     * Pack the first four key bytes into a big-endian int (constant-key
+     * emission, issue #312).
+     */
+    protected static int packedKeyInt(byte[] key, int offset) {
+        return ((key[offset] & 0xFF) << 24)
+                | ((key[offset + 1] & 0xFF) << 16)
+                | ((key[offset + 2] & 0xFF) << 8)
+                | (key[offset + 3] & 0xFF);
+    }
+
+    /**
+     * Pack eight key bytes into a big-endian long (constant-key emission,
+     * issue #312).
+     */
+    protected static long packedKeyLong(byte[] key, int offset) {
+        long v = 0;
+        for (int i = 0; i < 8; i++) {
+            v = (v << 8) | (key[offset + i] & 0xFFL);
+        }
+        return v;
+    }
+
+    /**
      * Precomputed quoted JSON key with a fused structural prefix
      * (<code>"{\"name\":"</code> for the first serialized field,
      * {@code ",\"name\":"} for the rest): the no-inclusion serialization

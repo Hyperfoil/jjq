@@ -21,6 +21,13 @@
 
 ### Changes
 
+- `jjq-core` / `jjq-mapper` / `jjq-mapper-processor`: pure-core clean-ASCII
+  scanning for long strings now uses an FFM `MemorySegment`-backed 4-char
+  SWAR scan at >=128 chars, keeping the existing table scan for short strings
+  and tails (issue #312). Generated `_JqMapping.appendJsonBytes` /
+  `appendJsonBytesBody` key writes use packed big-endian `int`/`long`
+  constants (`BytOutput.writeKey4` / `writeKey8`) instead of aliasing
+  `System.arraycopy`, with a `byte[]` fallback for keys outside 4..16 bytes.
 - `jjq-xml`: pooled hardened StAX `XMLInputFactory` via `HybridPool`, reused
   depth-indexed element frames with lazy attribute/child maps, direct
   `getTextCharacters()` whitespace detection, and shared/interned element keys

@@ -1,5 +1,7 @@
 package io.hyperfoil.tools.jjq.value;
 
+import java.lang.foreign.MemorySegment;
+import java.lang.foreign.ValueLayout;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
 import java.nio.ByteOrder;
@@ -25,6 +27,31 @@ public final class BytOutput {
     /** VarHandle for writing a 2-byte ASCII digit pair into {@code buf} in a single store. */
     private static final VarHandle SHORT_NATIVE =
             MethodHandles.byteArrayViewVarHandle(short[].class, ByteOrder.nativeOrder());
+
+    /** Big-endian views for packed constant-key writes (issue #312). */
+    private static final VarHandle INT_BE =
+            MethodHandles.byteArrayViewVarHandle(int[].class, ByteOrder.BIG_ENDIAN);
+    private static final VarHandle LONG_BE =
+            MethodHandles.byteArrayViewVarHandle(long[].class, ByteOrder.BIG_ENDIAN);
+
+    /** Native-order 64-bit load layout for the pure-core char[] clean-ASCII SWAR scan. */
+    private static final ValueLayout.OfLong LONG_NATIVE =
+            ValueLayout.JAVA_LONG_UNALIGNED.withOrder(ByteOrder.nativeOrder());
+
+    /**
+     * SWAR constants for four UTF-16 chars per 64-bit word. A lane is clean
+     * (0x20..0x7f excluding {@code "} and {@code \}) when the OR of the word
+     * and the two biased subtractions leaves no bit in {@link #CLEAN_HIGH_BITS}.
+     * The two subtractions fold the vector dirty-lane tests
+     * {@code ((c ^ 2) - 0x21) < 0x5f} and {@code c != '\\'} into one
+     * 4-lane word without per-lane branches.
+     */
+    private static final long CLEAN_HIGH_BITS = 0xFF80_FF80_FF80_FF80L;
+    private static final long CLEAN_QUOTE_XOR = 0x0002_0002_0002_0002L;
+    private static final long CLEAN_QUOTE_SUB = 0x0021_0021_0021_0021L;
+    private static final long CLEAN_BACKSLASH_XOR = 0x005C_005C_005C_005CL;
+    private static final long CLEAN_BACKSLASH_SUB = 0x0001_0001_0001_0001L;
+    private static final int CLEAN_SWAR_MIN = 128;
 
     /** Two-digit ASCII pairs {@code "00".."99"} packed in native byte order for single-store emission. */
     private static final short[] LONG_DIGIT_PAIRS = new short[100];
@@ -55,6 +82,7 @@ public final class BytOutput {
     byte[] buf;
     int pos;
     private char[] charScratch;
+    private MemorySegment charSegment;
     private final boolean parkOnFirstGrow;
     private byte[] overflowHead;
     private int overflowHeadLen;
@@ -108,6 +136,71 @@ public final class BytOutput {
 
     public void writeBytes(byte[] src) {
         writeBytes(src, 0, src.length);
+    }
+
+    // Constant-key writes (issue #312) avoid the dual-loop System.arraycopy
+    // shape C2 emits for byte[] sources whose aliasing with buf is unknown.
+    // Generated mappings pass packed big-endian int/long constants and call
+    // the fixed-width overloads below; unusual key lengths use writeKey(byte[]).
+
+    /** Write a 4-byte constant key prefix from one packed big-endian int. */
+    public void writeKey4(int value) {
+        ensureCapacity(4);
+        INT_BE.set(buf, pos, value);
+        pos += 4;
+    }
+
+    /** Write a 5..7-byte constant key with two overlapping big-endian int stores. */
+    public void writeKey4(int first, int last, int len) {
+        ensureCapacity(len);
+        int p = pos;
+        INT_BE.set(buf, p, first);
+        INT_BE.set(buf, p + len - 4, last);
+        pos = p + len;
+    }
+
+    /** Write an 8-byte constant key prefix from one packed big-endian long. */
+    public void writeKey8(long value) {
+        ensureCapacity(8);
+        LONG_BE.set(buf, pos, value);
+        pos += 8;
+    }
+
+    /** Write a 9..16-byte constant key with two overlapping big-endian long stores. */
+    public void writeKey8(long first, long last, int len) {
+        ensureCapacity(len);
+        int p = pos;
+        LONG_BE.set(buf, p, first);
+        LONG_BE.set(buf, p + len - 8, last);
+        pos = p + len;
+    }
+
+    /**
+     * Write a precomputed constant JSON key prefix of any length: a quoted
+     * name and trailing colon, optionally preceded by <code>{</code> or
+     * <code>,</code>. Keys of 4..16 bytes use overlapping big-endian
+     * {@code int}/{@code long} {@link VarHandle} views; other lengths fall
+     * back to an array copy.
+     */
+    public void writeKey(byte[] key) {
+        int len = key.length;
+        ensureCapacity(len);
+        int p = pos;
+        byte[] dst = buf;
+        if (len >= 8 && len <= 16) {
+            long first = (long) LONG_BE.get(key, 0);
+            long last = (long) LONG_BE.get(key, len - 8);
+            LONG_BE.set(dst, p, first);
+            if (len > 8) LONG_BE.set(dst, p + len - 8, last);
+        } else if (len >= 4 && len <= 7) {
+            int first = (int) INT_BE.get(key, 0);
+            int last = (int) INT_BE.get(key, len - 4);
+            INT_BE.set(dst, p, first);
+            if (len > 4) INT_BE.set(dst, p + len - 4, last);
+        } else if (len > 0) {
+            System.arraycopy(key, 0, dst, p, len);
+        }
+        pos = p + len;
     }
 
     public void writeNull() { writeBytes(NULL_BYTES); }
@@ -404,7 +497,19 @@ public final class BytOutput {
                 }
             }
             if (i < wLen) {
-                escaped |= escapeWindow(scratch, i, wLen);
+                if (!ESCAPE_KERNEL_PRESENT) {
+                    int clean = scanCleanAscii(scratch, 0, wLen);
+                    if (clean > 0) {
+                        ensureCapacity(clean);
+                        s.getBytes(off, off + clean, buf, pos);
+                        pos += clean;
+                    }
+                    if (clean < wLen) {
+                        escaped |= escapeWindow(scratch, clean, wLen);
+                    }
+                } else {
+                    escaped |= escapeWindow(scratch, i, wLen);
+                }
             }
             off = wEnd;
         }
@@ -495,7 +600,19 @@ public final class BytOutput {
                 }
             }
             if (i < wLen) {
-                escaped |= escapeWindow(scratch, i, wLen);
+                if (!ESCAPE_KERNEL_PRESENT) {
+                    int clean = scanCleanAscii(scratch, 0, wLen);
+                    if (clean > 0) {
+                        ensureCapacity(clean);
+                        s.getBytes(off, off + clean, buf, pos);
+                        pos += clean;
+                    }
+                    if (clean < wLen) {
+                        escaped |= escapeWindow(scratch, clean, wLen);
+                    }
+                } else {
+                    escaped |= escapeWindow(scratch, i, wLen);
+                }
             }
             off = wEnd;
         }
@@ -550,18 +667,49 @@ public final class BytOutput {
     }
 
     /**
-     * Scan clean printable ASCII chars starting at {@code i}. Kept in a tiny
-     * helper (&lt; MaxInlineSize = 35 B) so {@link #writeJsonString} has no
-     * fast-path loop backedges and cannot promote to C2 Tier 4 after ~300
-     * calls before {@code String.getChars}/{@code String.getBytes} warm their
-     * Tier-3 MDOs; C2 still inlines this helper back into {@code writeJsonString}.
+     * Scan clean printable ASCII chars starting at {@code i}. Short and medium
+     * strings use the tiny table loop; strings at least {@link #CLEAN_SWAR_MIN}
+     * chars long first take the 4-chars-per-long SWAR scan, then finish any
+     * tail (or locate the first bad char of the failing 4-char word) with the
+     * table loop.
      */
-    private static int scanCleanAscii(char[] scratch, int i, int len) {
+    private int scanCleanAscii(char[] scratch, int i, int len) {
+        if (len - i >= CLEAN_SWAR_MIN) {
+            i = scanCleanAsciiSwar(scratch, i, len, charSegment);
+        }
+        return scanCleanAsciiTable(scratch, i, len);
+    }
+
+    /**
+     * Tiny table scan kept below C2's MaxInlineSize so the short-string and
+     * tail paths do not add loop bytecode to {@link #writeJsonString}.
+     */
+    private static int scanCleanAsciiTable(char[] scratch, int i, int len) {
         for (; i < len; i++) {
             char c = scratch[i];
             if (CLEAN_ASCII_ID[c & 0xFF] != c) {
                 break;
             }
+        }
+        return i;
+    }
+
+    /**
+     * 64-bit SWAR clean-ASCII scan over 4 UTF-16 chars per iteration. Stops at
+     * the start of the first 4-char word containing a non-clean char; the
+     * caller's table loop finds the exact first bad char.
+     */
+    private static int scanCleanAsciiSwar(char[] scratch, int i, int len, MemorySegment segment) {
+        int limit = len - 4;
+        while (i <= limit) {
+            long w = segment.get(LONG_NATIVE, (long) i << 1);
+            long bad = w
+                    | ((w ^ CLEAN_QUOTE_XOR) - CLEAN_QUOTE_SUB)
+                    | ((w ^ CLEAN_BACKSLASH_XOR) - CLEAN_BACKSLASH_SUB);
+            if ((bad & CLEAN_HIGH_BITS) != 0L) {
+                break;
+            }
+            i += 4;
         }
         return i;
     }
@@ -623,6 +771,7 @@ public final class BytOutput {
         char[] c = charScratch;
         if (c == null) {
             charScratch = c = new char[CHAR_SCRATCH_SIZE];
+            charSegment = MemorySegment.ofArray(c);
         }
         return c;
     }
