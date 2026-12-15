@@ -1405,7 +1405,9 @@ public final class JqValues {
      * missing values, truncated input, non-canonical numbers, unknown
      * literals, or invalid string escapes. See {@link #parseStrict(String)}.
      * Malformed UTF-8 is rejected (unlike {@link #parse(byte[])}, which
-     * replaces).
+     * replaces). The returned tree may retain references to {@code bytes}
+     * through deferred strings until materialized; callers reusing or pooling
+     * the array must not mutate it until after the parsed value is consumed.
      *
      * @param bytes the UTF-8 JSON document
      * @return the parsed value ({@code null} for empty input)
@@ -1423,7 +1425,9 @@ public final class JqValues {
      * nesting depth limit, byte-order-mark policy, and raw-NUL policy.
      * Defaults match {@link #parseStrict(byte[])} (1000 levels, BOMs
      * stripped, NULs allowed); narrowing any of them only rejects more
-     * input, never more.
+     * input, never more. The returned tree may retain references to
+     * {@code bytes} through deferred strings; callers reusing or pooling the
+     * array must not mutate it until after the parsed value is consumed.
      *
      * @param bytes   the UTF-8 JSON document
      * @param options the strict-parse options (non-null)
@@ -1442,7 +1446,9 @@ public final class JqValues {
      * Strict-parse a region of a UTF-8 byte array. Same grammar, options,
      * and upfront checks as {@link #parseStrict(byte[], ParseOptions)} —
      * UTF-8 validity and the raw-NUL policy — with positions reported
-     * relative to the region.
+     * relative to the region. The returned tree may retain references to
+     * {@code bytes} through deferred strings; callers reusing or pooling the
+     * array must not mutate it until after the parsed value is consumed.
      */
     public static JqValue parseStrict(byte[] bytes, int offset, int length, ParseOptions options) {
         validateStrictInput(bytes, offset, length, options);
@@ -1472,7 +1478,10 @@ public final class JqValues {
      * instances with no hash computation and no table probes; any
      * mismatch falls back to the full interning path per key, and
      * duplicate detection runs unchanged. A null schema behaves exactly
-     * like {@link #parseStrict(byte[], ParseOptions)}.
+     * like {@link #parseStrict(byte[], ParseOptions)}. The returned tree may
+     * retain references to {@code bytes} through deferred strings; callers
+     * reusing or pooling the array must not mutate it until after the parsed
+     * value is consumed.
      *
      * @param bytes   the UTF-8 JSON document
      * @param options the strict-parse options (non-null)
@@ -3864,6 +3873,9 @@ public final class JqValues {
     /**
      * Parse a JSON value from a UTF-8 byte array.
      * Avoids constructing an intermediate String from the entire input.
+     * The returned tree may retain references to {@code bytes} through
+     * deferred strings until they are materialized; callers reusing or pooling
+     * the array must not mutate it until after the parsed value is consumed.
      */
     public static JqValue parse(byte[] bytes) {
         return parse(bytes, 0, bytes.length);
@@ -3871,6 +3883,9 @@ public final class JqValues {
 
     /**
      * Parse a JSON value from a region of a UTF-8 byte array.
+     * The returned tree may retain references to {@code bytes} through
+     * deferred strings until they are materialized; callers reusing or pooling
+     * the array must not mutate it until after the parsed value is consumed.
      */
     public static JqValue parse(byte[] bytes, int offset, int length) {
         int end = offset + length;
@@ -4035,6 +4050,9 @@ public final class JqValues {
 
     /**
      * Parse a stream of whitespace-separated JSON values from a UTF-8 byte array.
+     * Returned values may retain references to {@code bytes} through deferred
+     * strings; callers reusing or pooling the array must not mutate it until
+     * after the parsed values are consumed.
      */
     public static List<JqValue> parseAll(byte[] bytes) {
         return parseAll(bytes, 0, bytes.length);
@@ -4042,6 +4060,9 @@ public final class JqValues {
 
     /**
      * Parse a stream of whitespace-separated JSON values from a region of a UTF-8 byte array.
+     * Returned values may retain references to {@code bytes} through deferred
+     * strings; callers reusing or pooling the array must not mutate it until
+     * after the parsed values are consumed.
      */
     public static List<JqValue> parseAll(byte[] bytes, int offset, int length) {
         var results = new ArrayList<JqValue>();
@@ -4079,8 +4100,10 @@ public final class JqValues {
      * Leniently parse UTF-8 JSON bytes into a tape-backed {@link JqDocument}
      * without allocating per-node {@link JqValue} objects.
      *
-     * <p>Zero-copy over {@code bytes}: callers must not mutate the array
-     * after parsing. Ideal when executing multiple queries via
+     * <p>Zero-copy over {@code bytes}: the returned document may retain
+     * references to the array until materialized, so callers reusing or
+     * pooling the array must not mutate it after parsing. Ideal when executing
+     * multiple queries via
      * {@link io.hyperfoil.tools.jjq.JqProgram#apply(JqDocument)}.</p>
      */
     public static JqDocument parseDocument(byte[] bytes) {
@@ -4088,7 +4111,11 @@ public final class JqValues {
         return TapeParser.parseLenient(bytes, 0, bytes.length);
     }
 
-    /** Leniently parse a UTF-8 JSON byte slice into a {@link JqDocument}. */
+    /**
+     * Leniently parse a UTF-8 JSON byte slice into a {@link JqDocument}.
+     * Zero-copy over {@code bytes}: callers reusing or pooling the array must
+     * not mutate it until after the document is materialized.
+     */
     public static JqDocument parseDocument(byte[] bytes, int offset, int length) {
         java.util.Objects.requireNonNull(bytes, "bytes");
         java.util.Objects.checkFromIndexSize(offset, length, bytes.length);
@@ -4102,19 +4129,31 @@ public final class JqValues {
         return TapeParser.parseLenient(bytes, 0, bytes.length);
     }
 
-    /** Strictly parse UTF-8 JSON bytes into a {@link JqDocument} with default options. */
+    /**
+     * Strictly parse UTF-8 JSON bytes into a {@link JqDocument} with default options.
+     * Zero-copy over {@code bytes}: callers reusing or pooling the array must
+     * not mutate it until after the document is materialized.
+     */
     public static JqDocument parseDocumentStrict(byte[] bytes) {
         return parseDocumentStrict(bytes, ParseOptions.defaults());
     }
 
-    /** Strictly parse UTF-8 JSON bytes into a {@link JqDocument} with configurable options. */
+    /**
+     * Strictly parse UTF-8 JSON bytes into a {@link JqDocument} with configurable options.
+     * Zero-copy over {@code bytes}: callers reusing or pooling the array must
+     * not mutate it until after the document is materialized.
+     */
     public static JqDocument parseDocumentStrict(byte[] bytes, ParseOptions options) {
         java.util.Objects.requireNonNull(bytes, "bytes");
         java.util.Objects.requireNonNull(options, "options");
         return TapeParser.parseStrict(bytes, 0, bytes.length, options);
     }
 
-    /** Strictly parse a UTF-8 JSON byte slice into a {@link JqDocument}. */
+    /**
+     * Strictly parse a UTF-8 JSON byte slice into a {@link JqDocument}.
+     * Zero-copy over {@code bytes}: callers reusing or pooling the array must
+     * not mutate it until after the document is materialized.
+     */
     public static JqDocument parseDocumentStrict(byte[] bytes, int offset, int length,
                                                  ParseOptions options) {
         java.util.Objects.requireNonNull(bytes, "bytes");

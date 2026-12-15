@@ -1839,7 +1839,7 @@ public final class JqMapper {
         java.util.Objects.checkFromIndexSize(offset, length, json.length);
         if (length == 0) return (T) TypeConverter.missingValue(type);
         if (unwrapRootValue) {
-            return fromUnwrapped(JqValues.parseStrict(json, offset, length,
+            return fromUnwrapped(JqValues.parseStrict(copySlice(json, offset, length),
                     strictParseOptions()), type);
         }
         // Wire scalars (issue #289): same bypass as the whole-array route,
@@ -1902,7 +1902,7 @@ public final class JqMapper {
         java.util.Objects.checkFromIndexSize(offset, length, json.length);
         if (length == 0) return (T) TypeConverter.missingValue(type);
         if (unwrapRootValue) {
-            return fromUnwrapped(JqValues.parseStrict(json, offset, length,
+            return fromUnwrapped(JqValues.parseStrict(copySlice(json, offset, length),
                     strictParseOptions()), type);
         }
         if (type instanceof Class<?> raw && raw.isArray()) {

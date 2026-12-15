@@ -2,6 +2,11 @@
 
 ## [Unreleased] - 0.2.4
 
+- `jjq-mapper`: `JqMapper.fromJsonStrict(byte[], int, int, Class/Type)` now
+  copies the borrowed slice before parsing when `unwrapRootValue` is enabled,
+  so bound DTOs with `JqValue` fields cannot retain deferred strings into a
+  recycled pooled buffer (issue #310). `JqValues` byte-array parse and
+  document Javadocs now document the non-mutation/retention contract.
 - `jjq-xml`: `XmlEmitter` now validates every emitted element and attribute
   name against the XML 1.0 `Name` production, throwing `JqXmlException` for
   forged/malformed names (punctuation, whitespace, controls, invalid starts)

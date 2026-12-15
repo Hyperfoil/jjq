@@ -2,6 +2,7 @@ package io.hyperfoil.tools.jjq.mapper;
 
 import org.junit.jupiter.api.Test;
 
+import io.hyperfoil.tools.jjq.value.JqValue;
 import io.hyperfoil.tools.jjq.value.JqValues;
 
 import java.lang.reflect.ParameterizedType;
@@ -25,6 +26,9 @@ class FromJsonStrictSliceTest {
     public record UserDto(String name, int age, boolean active) {}
 
     record PlainDto(String name, int age) {}
+
+    @JqRootName("holder")
+    public record JqValueEnvelope(String name, JqValue payload) {}
 
     private static byte[] padded(String doc, int pad) {
         byte[] owned = doc.getBytes(StandardCharsets.UTF_8);
@@ -327,6 +331,32 @@ class FromJsonStrictSliceTest {
         assertArrayEquals(expectedArray, actualArray);
         assertEquals(4, arrayElement.constructorInvocations,
                 "both array decodes construct through readAt");
+    }
+
+    @Test
+    void sliceCopiesBorrowedBytesForJqValueFields() {
+        String body = "{\"name\":\"ann\",\"payload\":{\"msg\":\"hello\",\"arr\":[\"one\",\"two\"]}}";
+        String wrapped = "{\"holder\":" + body + "}";
+        JqMapper unwrapped = JqMapper.builder().unwrapRootValue(true).build();
+        for (JqMapper m : new JqMapper[]{mapper, unwrapped}) {
+            String doc = m == unwrapped ? wrapped : body;
+            byte[] owned = doc.getBytes(StandardCharsets.UTF_8);
+            for (boolean asType : new boolean[]{false, true}) {
+                byte[] buf = padded(doc, 11);
+                JqValueEnvelope bound = asType
+                        ? m.fromJsonStrict(buf, 11, owned.length, (Type) JqValueEnvelope.class)
+                        : m.fromJsonStrict(buf, 11, owned.length, JqValueEnvelope.class);
+                // Simulate Netty recycling the borrowed heap buffer.
+                java.util.Arrays.fill(buf, (byte) 'Z');
+                assertEquals("ann", bound.name());
+                JqValue payload = bound.payload();
+                assertNotNull(payload);
+                assertEquals("hello", payload.getField("msg").stringValue(),
+                        "deferred string survived mutation");
+                assertEquals("[\"one\",\"two\"]", payload.getField("arr").toJsonString(),
+                        "nested deferred strings survived mutation");
+            }
+        }
     }
 
     @Test
