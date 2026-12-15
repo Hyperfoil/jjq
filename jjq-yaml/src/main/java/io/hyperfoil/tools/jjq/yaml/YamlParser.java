@@ -1443,7 +1443,8 @@ final class YamlParser {
         var builder = JqObject.builder(4);
         Set<String> seen = options.allowDuplicateKeys() ? null : new HashSet<>();
         boolean[] merged = seen != null ? new boolean[1] : null;
-        if (!parseInlineMapEntryFast(builder, seen, merged, cs, le, keyCol, parentIndent)) {
+        if (!parseInlineMapEntryFastRange(builder, seen, merged, i, ce, ks, ke, le,
+                keyCol, parentIndent)) {
             pos = savedPos;
             line = savedLine;
             return null;
@@ -1530,11 +1531,17 @@ final class YamlParser {
         }
         int ks = cs, ke = i;
         while (ke > ks && (d[ke - 1] == ' ' || d[ke - 1] == '\t')) ke--;
+        return parseInlineMapEntryFastRange(builder, seen, merged, i, ce, ks, ke, le,
+                keyCol, parentIndent);
+    }
+
+    private boolean parseInlineMapEntryFastRange(JqObject.Builder builder,
+            Set<String> seen, boolean[] merged, int colon, int ce, int ks, int ke, int le,
+            int keyCol, int parentIndent) {
         if (ke <= ks) return false;
-        int vs = i + 1, ve = ce;
+        int vs = colon + 1, ve = ce;
         while (vs < ve && (d[vs] == ' ' || d[vs] == '\t')) vs++;
         while (ve > vs && (d[ve - 1] == ' ' || d[ve - 1] == '\t')) ve--;
-        if (hasTrailingGap(d, vs, ve)) return false;
         String key = JqValues.probeFieldName(d, ks, ke, probeHash);
         if (key == null) {
             key = admitKey(new String(d, ks, ke - ks, java.nio.charset.StandardCharsets.UTF_8),
@@ -1741,7 +1748,6 @@ final class YamlParser {
         int vs = i + 1, ve = ce;
         while (vs < ve && (d[vs] == ' ' || d[vs] == '\t')) vs++;
         while (ve > vs && (d[ve - 1] == ' ' || d[ve - 1] == '\t')) ve--;
-        if (hasTrailingGap(d, vs, ve)) return false;
         // Second-sighting admission: probe the shared table first (repeat
         // schemas hit with zero allocation, exactly as before); on a miss,
         // materialize (retained by the document regardless) and intern only

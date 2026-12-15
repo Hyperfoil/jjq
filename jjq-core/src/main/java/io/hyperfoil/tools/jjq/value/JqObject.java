@@ -397,14 +397,17 @@ public final class JqObject implements JqValue {
             values = new JqValue[keys.length];
         }
 
-        private int findIndexed(String key) {
+        /**
+         * Probe a live index. Returns the key's position when present, or the
+         * bitwise complement of the empty slot to insert into when absent.
+         */
+        private int findIndexed(String key, int hash) {
             long[] slots = index;
             int mask = slots.length - 1;
-            int hash = mix(key.hashCode());
             int slot = hash & mask;
             while (true) {
                 long entry = slots[slot];
-                if (entry == 0) return -1;
+                if (entry == 0) return ~slot;
                 int pos = (int) entry - 1;
                 if ((int) (entry >>> 32) == hash
                         && (keys[pos] == key || key.equals(keys[pos]))) {
@@ -414,16 +417,21 @@ public final class JqObject implements JqValue {
             }
         }
 
-        private static void insertIndexSlot(long[] slots, int mask, String key, int pos) {
-            int hash = mix(key.hashCode());
+        private static void insertIndexSlot(long[] slots, int mask, String key, int pos,
+                int hash) {
             int slot = hash & mask;
             while (slots[slot] != 0) slot = (slot + 1) & mask;
             slots[slot] = ((long) hash << 32) | (pos + 1);
         }
 
+        private static void insertIndexSlot(long[] slots, int mask, String key, int pos) {
+            insertIndexSlot(slots, mask, key, pos, mix(key.hashCode()));
+        }
+
         private static long[] buildIndex(String[] keys, int count) {
             int cap = INDEX_INITIAL_CAPACITY;
-            while (cap * 3 <= count * 4) cap <<= 1;
+            // The caller inserts one more key immediately after promotion.
+            while (cap * 3 <= (count + 1) * 4) cap <<= 1;
             long[] slots = new long[cap];
             int mask = cap - 1;
             for (int i = 0; i < count; i++) insertIndexSlot(slots, mask, keys[i], i);
@@ -447,22 +455,37 @@ public final class JqObject implements JqValue {
             Objects.requireNonNull(key, "key");
             if (value == null) value = JqNull.NULL;
             if (index != null) {
-                int pos = findIndexed(key);
-                if (pos >= 0) {
-                    values[pos] = value;
+                int hash = mix(key.hashCode());
+                int found = findIndexed(key, hash);
+                if (found >= 0) {
+                    values[found] = value;
                     return this;
                 }
-            } else {
-                // Scan for existing key (replace in place)
-                for (int i = 0; i < size; i++) {
-                    if (key.equals(keys[i])) {
-                        values[i] = value;
-                        return this;
-                    }
+                int emptySlot = ~found;
+                if (size >= keys.length) {
+                    keys = Arrays.copyOf(keys, keys.length * 2);
+                    values = Arrays.copyOf(values, values.length * 2);
                 }
-                if (size >= INDEX_THRESHOLD) {
-                    index = buildIndex(keys, size);
+                if ((size + 1) * 4 >= index.length * 3) {
+                    index = growIndex(index);
+                    insertIndexSlot(index, index.length - 1, key, size, hash);
+                } else {
+                    index[emptySlot] = ((long) hash << 32) | (size + 1);
                 }
+                keys[size] = key;
+                values[size] = value;
+                size++;
+                return this;
+            }
+            // Small builder: scan for existing key (replace in place)
+            for (int i = 0; i < size; i++) {
+                if (key.equals(keys[i])) {
+                    values[i] = value;
+                    return this;
+                }
+            }
+            if (size >= INDEX_THRESHOLD) {
+                index = buildIndex(keys, size);
             }
             // New key: append
             if (size >= keys.length) {
@@ -470,9 +493,6 @@ public final class JqObject implements JqValue {
                 values = Arrays.copyOf(values, values.length * 2);
             }
             if (index != null) {
-                if ((size + 1) * 4 >= index.length * 3) {
-                    index = growIndex(index);
-                }
                 insertIndexSlot(index, index.length - 1, key, size);
             }
             keys[size] = key;

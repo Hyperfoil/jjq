@@ -5326,22 +5326,6 @@ public final class JqValues {
     }
 
     /**
-     * Hash a field-name byte range with the same algorithm as
-     * {@link #internFieldName(String)} and
-     * {@link #probeFieldName(byte[], int, int, int[])}.
-     */
-    public static int hashInternFieldName(byte[] data, int start, int end) {
-        int keyLen = end - start;
-        if (keyLen < 8) {
-            return hashShortWord(packShortBytes(data, start, keyLen), keyLen);
-        }
-        long w0 = SwarUtil.loadLong(data, start);
-        long wLast = SwarUtil.loadLong(data, end - 8);
-        long w1 = keyLen > 16 ? SwarUtil.loadLong(data, start + 8) : 0L;
-        return hashKeyWords(w0, w1, wLast, keyLen);
-    }
-
-    /**
      * Look up a field name in the intern table by byte range without inserting.
      * Returns the cached instance on a hit, or null on a miss (including any
      * range containing non-ASCII bytes, which take the String interning path).

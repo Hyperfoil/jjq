@@ -1011,6 +1011,21 @@ class JqYamlTest {
     }
 
     @Test
+    void collidingEightByteKeyHashesStayUninternedOnFirstSighting() {
+        // key-1002 and key-1005 collide in the 8-byte intern word hash; the
+        // local tail fold in admitKey must keep both as first sightings so
+        // neither is interned as a false repeat.
+        JqValue v = JqYaml.parse("key-1002: 1\nkey-1005: 2\n");
+        assertEquals(1L, v.getField("key-1002").longValue());
+        assertEquals(2L, v.getField("key-1005").longValue());
+        for (String key : new String[]{"key-1002", "key-1005"}) {
+            byte[] b = key.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            assertNull(JqValues.probeFieldName(b, 0, b.length),
+                    "unique 8-byte key must stay out of the intern table: " + key);
+        }
+    }
+
+    @Test
     void quotedKeysWork() {
         // Quoted keys take the slow String path (unquoteKey never interns —
         // pre-existing scope, out of the byte-path admission gate).

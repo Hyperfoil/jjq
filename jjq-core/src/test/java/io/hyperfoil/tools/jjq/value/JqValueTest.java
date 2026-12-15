@@ -3545,7 +3545,7 @@ class JqValueTest {
     }
 
     @Test
-    void testHashInternFieldNameWithPrecomputedProbe() {
+    void testProbeFieldNameReportsHashOutOnMissAndHit() {
         String tag = Long.toHexString(System.nanoTime());
         String[] keys = {
                 "a" + tag, "name" + tag, "key-12345-" + tag,
@@ -3554,14 +3554,14 @@ class JqValueTest {
         int[] out = new int[1];
         for (String key : keys) {
             byte[] b = key.getBytes(StandardCharsets.UTF_8);
-            int hash = JqValues.hashInternFieldName(b, 0, b.length);
             assertNull(JqValues.probeFieldName(b, 0, b.length, out),
                     "uninterned key must miss: " + key);
-            assertEquals(hash, out[0], "miss must still return the intern hash: " + key);
+            int missHash = out[0];
             String interned = JqValues.internFieldName(key);
+            out[0] = 0;
             assertSame(interned, JqValues.probeFieldName(b, 0, b.length, out),
                     "interned key must hit: " + key);
-            assertEquals(hash, out[0], "probe must return the intern hash: " + key);
+            assertEquals(missHash, out[0], "miss/hit must report the same intern hash: " + key);
         }
     }
 
