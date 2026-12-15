@@ -54,8 +54,9 @@ jobs:
           cache: maven
 
       - name: Build and test
+        if: matrix.java-version != '25'
         run: ./mvnw -B verify
 
-      - name: Verify Javadoc
+      - name: Build, test, and verify Javadoc
         if: matrix.java-version == '25'
-        run: ./mvnw -B -ntp -DskipTests javadoc:javadoc
+        run: ./mvnw -B verify javadoc:javadoc
