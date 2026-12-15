@@ -951,6 +951,66 @@ class JqYamlTest {
     }
 
     @Test
+    void inlineMapContinuationFastPathPreservesValueShapes() {
+        JqValue v = JqYaml.parse("""
+                - name: item
+                  plain: hello world # comment
+                  folded: first
+                    second
+                  block: |
+                    line one
+                    line two
+                  nested:
+                    x: 1
+                  quoted: "a b"
+                  flow: [1, 2]
+                """);
+        JqValue item = v.getElement(0);
+        assertEquals("item", item.getField("name").stringValue());
+        assertEquals("hello world", item.getField("plain").stringValue());
+        assertEquals("first second", item.getField("folded").stringValue());
+        assertEquals("line one\nline two\n", item.getField("block").stringValue());
+        assertEquals(1L, item.getField("nested").getField("x").longValue());
+        assertEquals("a b", item.getField("quoted").stringValue());
+        assertEquals("[1,2]", item.getField("flow").toJsonString());
+    }
+
+    @Test
+    void inlineMapContinuationMergeAndDuplicates() {
+        JqValue merged = JqYaml.parse("""
+                defaults: &d {a: 1}
+                items:
+                  - name: one
+                    <<: *d
+                    b: 2
+                """);
+        JqValue item = merged.getField("items").getElement(0);
+        assertEquals(1L, item.getField("a").longValue());
+        assertEquals(2L, item.getField("b").longValue());
+        assertEquals("one", item.getField("name").stringValue());
+
+        JqValue lenient = JqYaml.parse("- name: a\r\n  name: b\r\n");
+        assertEquals("b", lenient.getElement(0).getField("name").stringValue());
+        assertThrows(JqYamlException.class, () ->
+                JqYaml.parse("- name: a\n  name: b\n", YamlOptions.STRICT));
+        JqValue crlf = JqYaml.parse("- name: a\r\n  value: 7\r\n");
+        assertEquals(7L, crlf.getElement(0).getField("value").longValue());
+    }
+
+    @Test
+    void inlineMapUniqueContinuationKeysStayOutOfInternTable() {
+        String tag = Long.toHexString(System.nanoTime());
+        String first = "first-" + tag;
+        String cont = "cont-" + tag;
+        JqValue v = JqYaml.parse("- " + first + ": 1\n  " + cont + ": 2\n");
+        assertEquals(1L, v.getElement(0).getField(first).longValue());
+        assertEquals(2L, v.getElement(0).getField(cont).longValue());
+        byte[] bytes = cont.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        assertNull(JqValues.probeFieldName(bytes, 0, bytes.length),
+                "unique continuation key must stay out of the global intern table");
+    }
+
+    @Test
     void quotedKeysWork() {
         // Quoted keys take the slow String path (unquoteKey never interns —
         // pre-existing scope, out of the byte-path admission gate).

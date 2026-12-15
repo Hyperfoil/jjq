@@ -2,6 +2,13 @@
 
 ## [Unreleased] - 0.2.4
 
+- `jjq-yaml` / `jjq-core`: `YamlParser` now parses plain inline map entries
+  (`- key: value` first lines and continuation entries) through byte-range
+  fast paths, avoiding line/MapEntry allocations and reusing the byte-range
+  key hash across intern probing and second-sighting admission. `JqObject.Builder`
+  replaced its large-builder `HashMap` duplicate index with a flat packed
+  open-addressing long table, eliminating lenient-map node/resize overhead
+  while preserving insertion order and last-wins replacement (issue #311).
 - `jjq-mapper`: `JqMapper.fromJsonStrict(byte[], int, int, Class/Type)` now
   copies the borrowed slice before parsing when `unwrapRootValue` is enabled,
   so bound DTOs with `JqValue` fields cannot retain deferred strings into a

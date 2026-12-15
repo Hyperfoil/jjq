@@ -5326,6 +5326,22 @@ public final class JqValues {
     }
 
     /**
+     * Hash a field-name byte range with the same algorithm as
+     * {@link #internFieldName(String)} and
+     * {@link #probeFieldName(byte[], int, int, int[])}.
+     */
+    public static int hashInternFieldName(byte[] data, int start, int end) {
+        int keyLen = end - start;
+        if (keyLen < 8) {
+            return hashShortWord(packShortBytes(data, start, keyLen), keyLen);
+        }
+        long w0 = SwarUtil.loadLong(data, start);
+        long wLast = SwarUtil.loadLong(data, end - 8);
+        long w1 = keyLen > 16 ? SwarUtil.loadLong(data, start + 8) : 0L;
+        return hashKeyWords(w0, w1, wLast, keyLen);
+    }
+
+    /**
      * Look up a field name in the intern table by byte range without inserting.
      * Returns the cached instance on a hit, or null on a miss (including any
      * range containing non-ASCII bytes, which take the String interning path).
@@ -5345,6 +5361,56 @@ public final class JqValues {
             long w1 = keyLen > 16 ? SwarUtil.loadLong(data, start + 8) : 0L;
             hash = hashKeyWords(w0, w1, wLast, keyLen);
         }
+
+        InternSlot[] l1 = internL1();
+        if (l1 != null) {
+            InternSlot cached = l1[hash & L1_MASK];
+            if (cached != null && cached.hash == hash && cached.qlen == keyLen && cached.w0 == w0
+                    && (keyLen < 8 || (cached.wLast == wLast
+                        && (keyLen <= 16 || matchMiddleLongs(cached.keyBytes, data, start, keyLen))))) {
+                return cached.key;
+            }
+        }
+        for (int probe = 0; probe < INTERN_MAX_PROBES; probe++) {
+            int s = (hash + probe) & INTERN_MASK;
+            InternSlot slot = INTERN_SLOTS[s];
+            if (slot == null) return null;
+            if (slot.hash != hash || slot.qlen != keyLen || slot.w0 != w0) continue;
+            if (keyLen >= 8) {
+                if (slot.wLast != wLast) continue;
+                if (keyLen > 16 && !matchMiddleLongs(slot.keyBytes, data, start, keyLen)) continue;
+            }
+            if (l1 != null) l1[hash & L1_MASK] = slot;
+            return slot.key;
+        }
+        return null;
+    }
+
+    /**
+     * Variant of {@link #probeFieldName(byte[], int, int)} that writes the
+     * computed intern hash to {@code hashOut[0]} on both hits and misses so
+     * callers such as the YAML parser's second-sighting admission table can
+     * reuse it without hashing the key again. Matching compares the raw bytes
+     * against interned slots' UTF-8 key bytes, so non-ASCII ranges can hit too
+     * (unlike the three-argument form, which reserves them for String
+     * interning). Callers must not mutate the key bytes between the probe and
+     * using {@code hashOut[0]}.
+     */
+    public static String probeFieldName(byte[] data, int start, int end, int[] hashOut) {
+        int keyLen = end - start;
+        long w0, wLast;
+        int hash;
+        if (keyLen < 8) {
+            w0 = packShortBytes(data, start, keyLen);
+            wLast = 0L;
+            hash = hashShortWord(w0, keyLen);
+        } else {
+            w0 = SwarUtil.loadLong(data, start);
+            wLast = SwarUtil.loadLong(data, end - 8);
+            long w1 = keyLen > 16 ? SwarUtil.loadLong(data, start + 8) : 0L;
+            hash = hashKeyWords(w0, w1, wLast, keyLen);
+        }
+        hashOut[0] = hash;
 
         InternSlot[] l1 = internL1();
         if (l1 != null) {

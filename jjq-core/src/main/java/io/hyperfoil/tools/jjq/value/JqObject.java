@@ -381,16 +381,65 @@ public final class JqObject implements JqValue {
         private String[] keys;
         private JqValue[] values;
         private int size;
-        // Duplicate-check index (key -> position), created lazily once the
-        // builder outgrows linear-scan range. Null for small builders — the
-        // common case — so they pay no allocation. Threshold mirrors the
-        // lookup cutoff: linear scan at or below 32 keys, hash above.
-        private HashMap<String, Integer> index;
+        // Duplicate-check index, created lazily once the builder outgrows
+        // linear-scan range. Null for small builders — the common case — so
+        // they pay no allocation. Threshold mirrors the lookup cutoff: linear
+        // scan at or below 32 keys, hash above. Slots pack the mixed hash in
+        // the high 32 bits and the 1-based position in the low 32 bits
+        // (0 = empty), matching the flat duplicate tables in JqValues: no
+        // per-key HashMap nodes and no resize pointer chasing.
+        private long[] index;
         private static final int INDEX_THRESHOLD = 32;
+        private static final int INDEX_INITIAL_CAPACITY = 64;
 
         Builder(int expectedSize) {
             keys = new String[Math.max(expectedSize, 4)];
             values = new JqValue[keys.length];
+        }
+
+        private int findIndexed(String key) {
+            long[] slots = index;
+            int mask = slots.length - 1;
+            int hash = mix(key.hashCode());
+            int slot = hash & mask;
+            while (true) {
+                long entry = slots[slot];
+                if (entry == 0) return -1;
+                int pos = (int) entry - 1;
+                if ((int) (entry >>> 32) == hash
+                        && (keys[pos] == key || key.equals(keys[pos]))) {
+                    return pos;
+                }
+                slot = (slot + 1) & mask;
+            }
+        }
+
+        private static void insertIndexSlot(long[] slots, int mask, String key, int pos) {
+            int hash = mix(key.hashCode());
+            int slot = hash & mask;
+            while (slots[slot] != 0) slot = (slot + 1) & mask;
+            slots[slot] = ((long) hash << 32) | (pos + 1);
+        }
+
+        private static long[] buildIndex(String[] keys, int count) {
+            int cap = INDEX_INITIAL_CAPACITY;
+            while (cap * 3 <= count * 4) cap <<= 1;
+            long[] slots = new long[cap];
+            int mask = cap - 1;
+            for (int i = 0; i < count; i++) insertIndexSlot(slots, mask, keys[i], i);
+            return slots;
+        }
+
+        private static long[] growIndex(long[] slots) {
+            long[] grown = new long[slots.length << 1];
+            int mask = grown.length - 1;
+            for (long entry : slots) {
+                if (entry == 0) continue;
+                int slot = (int) (entry >>> 32) & mask;
+                while (grown[slot] != 0) slot = (slot + 1) & mask;
+                grown[slot] = entry;
+            }
+            return grown;
         }
 
         /** Add or replace a field with a JqValue. Java {@code null} is treated as {@link JqNull#NULL}. */
@@ -398,8 +447,8 @@ public final class JqObject implements JqValue {
             Objects.requireNonNull(key, "key");
             if (value == null) value = JqNull.NULL;
             if (index != null) {
-                Integer pos = index.get(key);
-                if (pos != null) {
+                int pos = findIndexed(key);
+                if (pos >= 0) {
                     values[pos] = value;
                     return this;
                 }
@@ -412,8 +461,7 @@ public final class JqObject implements JqValue {
                     }
                 }
                 if (size >= INDEX_THRESHOLD) {
-                    index = new HashMap<>(size * 2);
-                    for (int i = 0; i < size; i++) index.put(keys[i], i);
+                    index = buildIndex(keys, size);
                 }
             }
             // New key: append
@@ -421,7 +469,12 @@ public final class JqObject implements JqValue {
                 keys = Arrays.copyOf(keys, keys.length * 2);
                 values = Arrays.copyOf(values, values.length * 2);
             }
-            if (index != null) index.put(key, size);
+            if (index != null) {
+                if ((size + 1) * 4 >= index.length * 3) {
+                    index = growIndex(index);
+                }
+                insertIndexSlot(index, index.length - 1, key, size);
+            }
             keys[size] = key;
             values[size] = value;
             size++;
@@ -457,7 +510,12 @@ public final class JqObject implements JqValue {
             }
             // The contract guarantees absence, but the index (if live) must
             // still learn the key so a later put() finds it for replace.
-            if (index != null) index.put(key, size);
+            if (index != null) {
+                if ((size + 1) * 4 >= index.length * 3) {
+                    index = growIndex(index);
+                }
+                insertIndexSlot(index, index.length - 1, key, size);
+            }
             keys[size] = key;
             values[size] = value;
             size++;

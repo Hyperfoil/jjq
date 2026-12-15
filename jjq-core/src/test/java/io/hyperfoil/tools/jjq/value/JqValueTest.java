@@ -311,6 +311,37 @@ class JqValueTest {
         assertEquals(JqNumber.of(99), obj.get("m99"));
     }
 
+    @Test
+    void testBuilderLargeFlatIndexResizesAndCollides() {
+        var b = JqObject.builder();
+        b.put("Aa", 1L).put("BB", 2L); // same String.hashCode
+        for (int i = 0; i < 5000; i++) b.put("k" + i, (long) i);
+        b.put("k2500", 7777L).put("Aa", 11L).put("BB", 22L).put("k0", 100L);
+        var obj = b.build();
+        assertEquals(5002, obj.size());
+        assertEquals(JqNumber.of(11), obj.get("Aa"));
+        assertEquals(JqNumber.of(22), obj.get("BB"));
+        assertEquals(JqNumber.of(100), obj.get("k0"));
+        assertEquals(JqNumber.of(7777), obj.get("k2500"));
+        assertEquals(JqNumber.of(4999), obj.get("k4999"));
+        assertEquals("Aa", obj.keyAt(0));
+        assertEquals("BB", obj.keyAt(1));
+        assertEquals("k4999", obj.keyAt(5001));
+    }
+
+    @Test
+    void testBuilderUncheckedLargeThenPutInterop() {
+        var b = JqObject.builder();
+        for (int i = 0; i < 500; i++) b.putUnchecked("u" + i, (long) i);
+        b.put("u250", 9999L);
+        b.put("fresh", 1L);
+        var obj = b.build();
+        assertEquals(501, obj.size());
+        assertEquals(JqNumber.of(9999), obj.get("u250"));
+        assertEquals(JqNumber.of(1), obj.get("fresh"));
+        assertEquals(JqNumber.of(499), obj.get("u499"));
+    }
+
     // ========================================================================
     //  JqObject.Builder putObject/putArray tests
     // ========================================================================
@@ -3511,6 +3542,27 @@ class JqValueTest {
         JqValues.internFieldName(k);
         byte[] b = k.getBytes(java.nio.charset.StandardCharsets.UTF_8);
         assertNull(JqValues.probeFieldName(b, 0, b.length));
+    }
+
+    @Test
+    void testHashInternFieldNameWithPrecomputedProbe() {
+        String tag = Long.toHexString(System.nanoTime());
+        String[] keys = {
+                "a" + tag, "name" + tag, "key-12345-" + tag,
+                "very-long-field-name-" + tag, "caf\u00e9-" + tag
+        };
+        int[] out = new int[1];
+        for (String key : keys) {
+            byte[] b = key.getBytes(StandardCharsets.UTF_8);
+            int hash = JqValues.hashInternFieldName(b, 0, b.length);
+            assertNull(JqValues.probeFieldName(b, 0, b.length, out),
+                    "uninterned key must miss: " + key);
+            assertEquals(hash, out[0], "miss must still return the intern hash: " + key);
+            String interned = JqValues.internFieldName(key);
+            assertSame(interned, JqValues.probeFieldName(b, 0, b.length, out),
+                    "interned key must hit: " + key);
+            assertEquals(hash, out[0], "probe must return the intern hash: " + key);
+        }
     }
 
     @Test
