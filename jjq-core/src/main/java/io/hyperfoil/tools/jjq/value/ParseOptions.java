@@ -302,4 +302,23 @@ public final class ParseOptions {
     public LoneSurrogatePolicy loneSurrogatePolicy() {
         return loneSurrogatePolicy;
     }
+
+    @Override
+    public boolean equals(Object o) {
+        if (this == o) return true;
+        if (!(o instanceof ParseOptions other)) return false;
+        return maxDepth == other.maxDepth
+                && maxNumberLength == other.maxNumberLength
+                && maxNumberScale == other.maxNumberScale
+                && bomPolicy == other.bomPolicy
+                && nulPolicy == other.nulPolicy
+                && duplicatePolicy == other.duplicatePolicy
+                && loneSurrogatePolicy == other.loneSurrogatePolicy;
+    }
+
+    @Override
+    public int hashCode() {
+        return Objects.hash(maxDepth, maxNumberLength, maxNumberScale,
+                bomPolicy, nulPolicy, duplicatePolicy, loneSurrogatePolicy);
+    }
 }

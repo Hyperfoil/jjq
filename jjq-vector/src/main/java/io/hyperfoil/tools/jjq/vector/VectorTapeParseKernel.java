@@ -565,8 +565,10 @@ public final class VectorTapeParseKernel implements JsonTapeParseKernel {
                                     } else {
                                         int len = pos - tokStart;
                                         if ((len & ~MASK_29) != 0) return false;
-                                        if (JqValues.numberLimitViolation(d, tokStart, pos,
-                                                maxNumberLength, maxNumberScale) != null) {
+                                        // SIMD numeric runs contain no exponent, so
+                                        // scale <= token length: two compares prove limits.
+                                        if ((maxNumberLength >= 0 && len > maxNumberLength)
+                                                || (maxNumberScale >= 0 && len > maxNumberScale)) {
                                             return false;
                                         }
                                         tape[ti++] = packRange(TAG_NUMBER, tokStart, len);
@@ -585,8 +587,8 @@ public final class VectorTapeParseKernel implements JsonTapeParseKernel {
                                 } else {
                                     int len = pos - tokStart;
                                     if ((len & ~MASK_29) != 0) return false;
-                                    if (JqValues.numberLimitViolation(d, tokStart, pos,
-                                            maxNumberLength, maxNumberScale) != null) {
+                                    if ((maxNumberLength >= 0 && len > maxNumberLength)
+                                            || (maxNumberScale >= 0 && len > maxNumberScale)) {
                                         return false;
                                     }
                                     tape[ti++] = packRange(TAG_NUMBER, tokStart, len);

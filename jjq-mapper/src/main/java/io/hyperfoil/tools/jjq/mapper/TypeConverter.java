@@ -1546,6 +1546,13 @@ public final class TypeConverter {
                 + enumType.getName() + " (known constants: " + known + ")");
     }
 
+    private static void requireSafeScale(BigDecimal decimal) {
+        if (Math.abs((long) decimal.scale()) > MAX_SAFE_NUMBER_SCALE) {
+            throw new ArithmeticException("Number scale " + decimal.scale()
+                    + " exceeds safe limit " + MAX_SAFE_NUMBER_SCALE);
+        }
+    }
+
     static ShapeMismatchException mismatch(JqValue.Type expectedType, String expected, JqValue actual) {
         return new ShapeMismatchException(expectedType,
                 actual == null ? JqValue.Type.NULL : actual.type(),
@@ -1895,6 +1902,7 @@ public final class TypeConverter {
      * {@code longValueExact} — both surface as shape mismatches at callers.
      */
     private static java.time.Instant epochToInstant(BigDecimal decimal) {
+        requireSafeScale(decimal);
         long seconds = decimal.setScale(0, java.math.RoundingMode.FLOOR).longValueExact();
         int nanos = decimal.subtract(BigDecimal.valueOf(seconds)).movePointRight(9).intValueExact();
         return java.time.Instant.ofEpochSecond(seconds, nanos);
@@ -2108,6 +2116,7 @@ public final class TypeConverter {
             if (n.isLongBacked()) return java.time.Duration.ofSeconds(n.longValue());
             try {
                 BigDecimal decimal = n.decimalValue();
+                requireSafeScale(decimal);
                 long seconds = decimal.setScale(0, java.math.RoundingMode.DOWN).longValueExact();
                 int nanos = decimal.subtract(BigDecimal.valueOf(seconds)).movePointRight(9).intValueExact();
                 return java.time.Duration.ofSeconds(seconds, nanos);

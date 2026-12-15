@@ -37,12 +37,19 @@ class NumberLimitTest {
         assertThrows(IllegalArgumentException.class, () -> DEFAULTS.withMaxNumberLength(0));
         assertThrows(IllegalArgumentException.class, () -> DEFAULTS.withMaxNumberLength(-1));
         assertThrows(IllegalArgumentException.class, () -> DEFAULTS.withMaxNumberScale(-1));
+
+        ParseOptions rebuilt = DEFAULTS.withMaxDepth(12)
+                .withMaxNumberLength(12)
+                .withMaxDepth(DEFAULTS.maxDepth())
+                .withMaxNumberLength(DEFAULTS.maxNumberLength());
+        assertNotSame(DEFAULTS, rebuilt);
+        assertEquals(DEFAULTS, rebuilt);
+        assertEquals(DEFAULTS.hashCode(), rebuilt.hashCode());
+        assertNotEquals(DEFAULTS, custom);
     }
 
     @Test
     void strictParsersRejectHugeExponentsFast() {
-        byte[] exponent = "1e100000000".getBytes(StandardCharsets.UTF_8);
-        byte[] negativeExponent = "1e-100000000".getBytes(StandardCharsets.UTF_8);
         assertTimeoutPreemptively(Duration.ofSeconds(2), () -> {
             for (String literal : new String[]{"1e100000000", "1e-100000000", "-1e100000000"}) {
                 byte[] bytes = literal.getBytes(StandardCharsets.UTF_8);
@@ -60,10 +67,6 @@ class NumberLimitTest {
             byte[] object = "{\"v\":1e100000000}".getBytes(StandardCharsets.UTF_8);
             assertFalse(JqValues.strictValidate(object, 0, object.length, DEFAULTS));
         });
-        assertThrows(IllegalArgumentException.class,
-                () -> JqValues.parseStrict(exponent));
-        assertThrows(IllegalArgumentException.class,
-                () -> JqValues.parseStrict(negativeExponent));
     }
 
     @Test

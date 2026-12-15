@@ -2,6 +2,12 @@
 
 ## [Unreleased] - 0.2.4
 
+- `jjq-core` / `jjq-schema` / `jjq-mapper`: bounded JSON number token length
+  and exponent/scale (issue #307). `ParseOptions` gained
+  `maxNumberLength` / `maxNumberScale` (defaults 1000 / 10000, value-based
+  equality) enforced by strict parsing, cursors, streams, validators, and
+  vector kernels; schema `multipleOf`, jq `+`/`-`, `BigInteger` binding, and
+  integral/temporal conversions fail fast on huge-scale values.
 - `jjq-mapper-jsonb` / `jjq-mapper-processor` / `jjq-quarkus`: expanded
   Jakarta JSON-B 3.0 annotation coverage (issue #306). The bridge now
   honors `@JsonbProperty(nillable)`, bare-property opt-in, directional

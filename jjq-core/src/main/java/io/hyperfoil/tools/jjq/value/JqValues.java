@@ -3203,7 +3203,7 @@ public final class JqValues {
         int maxNumberLength = -1;
         int maxNumberScale = -1;
         // Duplicate-key policy for strict objects (0=REJECT, 1=KEEP_LAST, 2=TRUST_UNIQUE).
-        // Stored as a byte rather than an enum reference to keep JsonByteReader at 64 bytes.
+        // Stored as a byte rather than an enum reference to keep the reader compact.
         private static final byte DUP_REJECT = 0;
         private static final byte DUP_KEEP_LAST = 1;
         private static final byte DUP_TRUST_UNIQUE = 2;
@@ -5497,46 +5497,6 @@ public final class JqValues {
         return null;
     }
 
-    private static String numberLimitViolationChars(char[] chars, int length,
-                                                     int maxNumberLength, int maxNumberScale) {
-        if (maxNumberLength < 0 && maxNumberScale < 0) return null;
-        if (maxNumberLength >= 0 && length > maxNumberLength) {
-            return "Number token length " + length + " exceeds maximum " + maxNumberLength;
-        }
-        if (maxNumberScale < 0) return null;
-        int p = 0;
-        if (p < length && chars[p] == '-') p++;
-        while (p < length && chars[p] >= '0' && chars[p] <= '9') p++;
-        int frac = 0;
-        if (p < length && chars[p] == '.') {
-            p++;
-            int fracStart = p;
-            while (p < length && chars[p] >= '0' && chars[p] <= '9') p++;
-            frac = p - fracStart;
-        }
-        long exp = 0;
-        boolean expNegative = false;
-        if (p < length && (chars[p] == 'e' || chars[p] == 'E')) {
-            p++;
-            if (p < length && (chars[p] == '+' || chars[p] == '-')) {
-                expNegative = chars[p] == '-';
-                p++;
-            }
-            while (p < length && chars[p] >= '0' && chars[p] <= '9') {
-                if (exp < NUMBER_EXP_SATURATION) {
-                    exp = exp * 10 + (chars[p] - '0');
-                    if (exp > NUMBER_EXP_SATURATION) exp = NUMBER_EXP_SATURATION;
-                }
-                p++;
-            }
-        }
-        long scale = (long) frac - (expNegative ? -exp : exp);
-        if (scale > maxNumberScale || scale < -maxNumberScale) {
-            return "Number scale " + scale + " exceeds maximum absolute scale " + maxNumberScale;
-        }
-        return null;
-    }
-
     static JqNumber parseNumberBytes(JsonByteReader r) {
         final byte[] d = r.data;
         final int e = r.end;
@@ -5577,8 +5537,7 @@ public final class JqValues {
                 if (negative && acc == 0) return JqNumber.of(-0.0, true);
                 return JqNumber.of(negative ? -acc : acc);
             }
-            return parseNumberFallback(d, start, p, false, negative,
-                    r.maxNumberLength, r.maxNumberScale);
+            return parseNumberFallback(d, start, p, false, negative);
         }
 
         return parseDecimalOrExpBytes(r, start, p, intStart, intDigitCount, acc, negative, sep);
@@ -5734,19 +5693,12 @@ public final class JqValues {
             }
         }
 
-        return parseNumberFallback(d, start, p, true, negative,
-                r.maxNumberLength, r.maxNumberScale);
+        return parseNumberFallback(d, start, p, true, negative);
     }
 
     /** Numeric tokens contain only ASCII; BigDecimal can parse the copied slice directly. */
     private static JqNumber parseNumberFallback(byte[] source, int start, int end,
-                                                 boolean isDecimal, boolean negative,
-                                                 int maxNumberLength, int maxNumberScale) {
-        String violation = numberLimitViolation(source, start, end,
-                maxNumberLength, maxNumberScale);
-        if (violation != null) {
-            throw new IllegalArgumentException(violation);
-        }
+                                                 boolean isDecimal, boolean negative) {
         int length = end - start;
         if (!isDecimal && length - (negative ? 1 : 0) > 19) {
             int scan = negative ? 1 : 0;
@@ -5762,8 +5714,7 @@ public final class JqValues {
         for (int i = 0; i < length; i++) {
             chars[i] = (char) (source[start + i] & 0xFF);
         }
-        return parseNumberChars(chars, length, isDecimal, negative,
-                maxNumberLength, maxNumberScale);
+        return parseNumberChars(chars, length, isDecimal, negative);
     }
 
     private static char[] numberBuffer(int length) {
@@ -5777,13 +5728,7 @@ public final class JqValues {
 
     /** Range-check integer literals before conversion: overflow is not an exceptional input. */
     private static JqNumber parseNumberChars(char[] chars, int length,
-                                             boolean isDecimal, boolean negative,
-                                             int maxNumberLength, int maxNumberScale) {
-        String violation = numberLimitViolationChars(chars, length,
-                maxNumberLength, maxNumberScale);
-        if (violation != null) {
-            throw new IllegalArgumentException(violation);
-        }
+                                             boolean isDecimal, boolean negative) {
         if (!isDecimal) {
             int first = negative ? 1 : 0;
             while (first < length && chars[first] == '0') first++;

@@ -803,17 +803,25 @@ final class TapeParser {
                 while (p < end && Integer.compareUnsigned(d[p] - '0', 9) <= 0) p++;
                 if (p == fracStart) throw strictError("Invalid number", p);
             }
+            boolean hasExponent = false;
             if (p < end && (d[p] == 'e' || d[p] == 'E')) {
+                hasExponent = true;
                 p++;
                 if (p < end && (d[p] == '+' || d[p] == '-')) p++;
                 int expStart = p;
                 while (p < end && Integer.compareUnsigned(d[p] - '0', 9) <= 0) p++;
                 if (p == expStart) throw strictError("Invalid number", p);
             }
-            String violation = JqValues.numberLimitViolation(d, start, p,
-                    maxNumberLength, maxNumberScale);
-            if (violation != null) {
-                throw strictError(violation, p);
+            // Without an exponent, scale is the fraction digit count (<= token
+            // length); only rescan when an exponent or a length threshold can fail.
+            if (hasExponent
+                    || (maxNumberLength >= 0 && p - start > maxNumberLength)
+                    || (maxNumberScale >= 0 && p - start > maxNumberScale)) {
+                String violation = JqValues.numberLimitViolation(d, start, p,
+                        maxNumberLength, maxNumberScale);
+                if (violation != null) {
+                    throw strictError(violation, p);
+                }
             }
             return p;
         }

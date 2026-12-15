@@ -327,9 +327,19 @@ public final class VectorStrictValidateKernel implements JsonStrictValidateKerne
                 boolean numeric = false; // string run until numeric content
                 int strOpen = -1, valStart = -1;
                 int fp = p;
+                // Fast-path blocks hold no exponents, so scale is the fractional
+                // digit count (<= token length). When one token-length limit
+                // implies the scale limit and a token fits inside one block
+                // (STEP <= maxNumberLength), only cross-block tokens can violate
+                // limits: track them via valStart and keep the SIMD run unthrottled.
+                // Other limit combinations fall back to capping the whole run.
+                boolean fastTokenCheck = maxNumberLength >= STEP
+                        && (maxNumberScale < 0 || maxNumberScale >= maxNumberLength);
                 long segmentLimit = Long.MAX_VALUE;
-                if (maxNumberLength >= 0) segmentLimit = maxNumberLength;
-                if (maxNumberScale >= 0) segmentLimit = Math.min(segmentLimit, maxNumberScale);
+                if (!fastTokenCheck) {
+                    if (maxNumberLength >= 0) segmentLimit = maxNumberLength;
+                    if (maxNumberScale >= 0) segmentLimit = Math.min(segmentLimit, maxNumberScale);
+                }
 
                 while (fp + STEP <= end
                         && ((long) fp + STEP - runStart) <= segmentLimit) {
@@ -442,6 +452,20 @@ public final class VectorStrictValidateKernel implements JsonStrictValidateKerne
                         if (prevValStartZero && (vm & 1L) != 0 && (num & 1L) != 0) break;
                         // V6: at most one dot per value.
                         if (!dotsUnique(dot & vm, delims & vm, dotPending, delimSinceDot)) break;
+
+                        if (fastTokenCheck && (prevNum || prevDot || prevSign)) {
+                            if (valStart < 0) return -1;
+                            int tokenEnd;
+                            if (closing) {
+                                tokenEnd = fp + stopPos;
+                            } else {
+                                long validDelims = delims & vm;
+                                tokenEnd = validDelims != 0
+                                        ? fp + Long.numberOfTrailingZeros(validDelims)
+                                        : fp + STEP;
+                            }
+                            if (tokenEnd - valStart > maxNumberLength) return -1;
+                        }
 
                         if (closing) {
                             // Only a prefix ending at a completed value (after

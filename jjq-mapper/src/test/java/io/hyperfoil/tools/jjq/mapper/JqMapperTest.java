@@ -2385,6 +2385,8 @@ class JqMapperTest {
     // ---- BigInteger / UUID / URI / URL (JDK value types) ----
 
     record BigIntHolder(java.math.BigInteger v) {}
+    record InstantHolder(java.time.Instant t) {}
+    record DurationHolder(java.time.Duration t) {}
     record UuidHolder(java.util.UUID id) {}
     record UriHolder(java.net.URI uri) {}
     record UrlHolder(java.net.URL url) {}
@@ -2423,6 +2425,24 @@ class JqMapperTest {
                     () -> mapper.fromJsonStrict("{\"v\":1e100000000}", BigIntHolder.class));
             assertThrows(IllegalArgumentException.class,
                     () -> mapper.fromJsonStrict("{\"v\":1e-100000000}", BigIntHolder.class));
+        });
+    }
+
+    @Test
+    void hugeScaleTemporalBindingFailsFast() {
+        assertTimeoutPreemptively(java.time.Duration.ofSeconds(2), () -> {
+            for (String literal : new String[]{"1e100000000", "1e-100000000"}) {
+                assertThrows(ShapeMismatchException.class,
+                        () -> mapper.fromJson("{\"t\":" + literal + "}", InstantHolder.class),
+                        literal);
+                assertThrows(ShapeMismatchException.class,
+                        () -> mapper.fromJson("{\"t\":" + literal + "}", DurationHolder.class),
+                        literal);
+            }
+            assertThrows(ShapeMismatchException.class, () -> mapper.fromJqValue(
+                    JqNumber.of(new BigDecimal("1e100000000")), InstantHolder.class));
+            assertThrows(ShapeMismatchException.class, () -> mapper.fromJqValue(
+                    JqNumber.of(new BigDecimal("1e-100000000")), DurationHolder.class));
         });
     }
 

@@ -83,6 +83,7 @@ final class NumberPlan {
         }
         java.math.BigDecimal left = instance.decimalValue();
         java.math.BigDecimal right = divisor.decimalValue();
+        if (left.signum() == 0) return true;
         // Exact remainder aligns scales and materializes up to 10^|scale|
         // digits; refuse huge-scale operands instead of hanging the thread.
         if (Math.abs((long) left.scale()) > MAX_SAFE_SCALE

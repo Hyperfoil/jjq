@@ -205,6 +205,8 @@ class JqSchemaTest {
             assertFalse(schema.isValid(huge));
             assertFalse(schema.isValid(tiny));
             assertFalse(schema.isValid(direct));
+            assertTrue(schema.isValid(JqValues.parse("0e100000000")));
+            assertTrue(schema.isValid(JqNumber.of(new java.math.BigDecimal("0e-100000000"))));
             JqArray errors = schema.validate(huge);
             assertEquals(1, errors.size());
             assertEquals("multipleOf",
