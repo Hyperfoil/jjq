@@ -104,9 +104,13 @@ final class XmlEmitter {
             if (key.equals("#text")) {
                 escapeText(sb, field.stringValue());
             } else if (field instanceof JqArray arr) {
-                for (int j = 0; j < arr.size(); j++) appendElement(sb, key, arr.getElement(j));
+                // key was validated in the pass above; avoid re-validating it
+                // for every element of a repeated child array.
+                for (int j = 0; j < arr.size(); j++) {
+                    appendElementValidated(sb, key, arr.getElement(j));
+                }
             } else {
-                appendElement(sb, key, field);
+                appendElementValidated(sb, key, field);
             }
         }
         sb.append("</").append(name).append('>');

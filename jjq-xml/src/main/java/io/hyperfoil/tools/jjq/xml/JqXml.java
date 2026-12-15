@@ -113,7 +113,9 @@ public final class JqXml {
      *
      * @param value a single-root-element object
      * @param out   the stream to write to (not closed)
-     * @throws JqXmlException when the value has no single root element
+     * @throws JqXmlException when the value has no single root element,
+     *         holds keys that are not attributes, {@code #text}, or child
+     *         elements, or contains an invalid XML element/attribute name
      * @throws IOException on write failure
      */
     public static void toXml(JqValue value, OutputStream out) throws IOException {
