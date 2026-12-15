@@ -21,7 +21,7 @@ jjq provides a complete jq filter engine with zero native dependencies, making i
 - **Jackson Module** — `jjq-jackson` (Jackson 3, `tools.jackson.*`) includes `JqValueModule` for native `JqValue` serialization in POJOs via `JsonMapper`
 - **Jackson migration compat** — `path()`, `isMissingNode()`, `asText(default)` aliases; nested builders (`putObject`/`putArray`); annotation bridges for transparent adoption
 - **Multiple JSON adapters** — Jackson, fastjson2, and byte[] adapters with lazy zero-copy conversion
-- **Java 21+** — leverages sealed classes, records, and pattern matching
+- **Java 22+** — leverages sealed classes, records, and pattern matching
 
 ## Modules
 
@@ -31,6 +31,7 @@ jjq provides a complete jq filter engine with zero native dependencies, making i
 | `jjq-jackson` | Jackson 3 integration (`tools.jackson.*`) — `JsonNode` ↔ `JqValue` conversion, `JqValueModule` for native POJO serialization |
 | `jjq-fastjson2` | fastjson2 adapter with lazy conversion and streaming APIs |
 | `jjq-jakarta` | Hibernate persistence, JPA `AttributeConverter`, JAX-RS providers, `ParamConverter`, and JSON-B serializers |
+| `jjq-quarkus` | Quarkus 4 extension — CDI `JqMapper`, Quarkus REST server/client, build-time direct readers, Hibernate JSON/XML `FormatMapper`, SmallRye OpenAPI, Qute, Vert.x, and Dev UI |
 | `jjq-mapper` | Record and POJO data binding — map `JqValue` to/from Java types with `@JqField`, `@JqName`, `@JqAccess`, `@JqVisibility`, `@JqInclude`, `@JqNaming`, `@JqConverter`, `@JqAdapter`, `@JqEnum` |
 | `jjq-mapper-processor` | Compile-time annotation processor for `jjq-mapper` — generates optimized mappings (~28x faster than Jackson 3 on pre-parsed records) |
 | `jjq-mapper-jackson` | Bridges Jackson annotations (`@JsonProperty`, `@JsonIgnore`, `@JsonInclude`) into jjq-mapper — one bridge for Jackson 2.x and 3.x |
@@ -53,28 +54,28 @@ jjq provides a complete jq filter engine with zero native dependencies, making i
 <dependency>
     <groupId>io.hyperfoil.tools</groupId>
     <artifactId>jjq-core</artifactId>
-    <version>0.1.13-SNAPSHOT</version>
+    <version>0.3.0</version>
 </dependency>
 
 <!-- For Jackson integration -->
 <dependency>
     <groupId>io.hyperfoil.tools</groupId>
     <artifactId>jjq-jackson</artifactId>
-    <version>0.1.13-SNAPSHOT</version>
+    <version>0.3.0</version>
 </dependency>
 
 <!-- For Hibernate/JAX-RS integration -->
 <dependency>
     <groupId>io.hyperfoil.tools</groupId>
     <artifactId>jjq-jakarta</artifactId>
-    <version>0.1.13-SNAPSHOT</version>
+    <version>0.3.0</version>
 </dependency>
 
 <!-- For JSONata support -->
 <dependency>
     <groupId>io.hyperfoil.tools</groupId>
     <artifactId>jjq-jsonata</artifactId>
-    <version>0.1.13-SNAPSHOT</version>
+    <version>0.3.0</version>
 </dependency>
 ```
 
@@ -863,7 +864,7 @@ All JqValue types implement `Serializable` for Hibernate second-level cache supp
 ## Building
 
 ```bash
-# Requires Java 21+
+# Requires Java 22+
 mvn clean install
 
 # Run tests only

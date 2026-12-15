@@ -46,7 +46,7 @@ public interface JsonStringValidateKernel {
      *       whole string scalar, escapes included</li>
      * </ul>
      *
-     * @param bytes the UTF-8 JSON buffer (already validated)</li>
+     * @param bytes the UTF-8 JSON buffer (already validated)
      * @param pos   the offset of the opening quote
      * @param end   one past the last byte of the range
      * @return the offset past the closing quote, -1 unterminated, or

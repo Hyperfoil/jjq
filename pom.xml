@@ -4,11 +4,11 @@
 
     <groupId>io.hyperfoil.tools</groupId>
     <artifactId>jjq-parent</artifactId>
-    <version>0.2.5-SNAPSHOT</version>
+    <version>0.3.0-SNAPSHOT</version>
     <packaging>pom</packaging>
 
     <name>jjq</name>
-    <description>High-performance Java jq implementation backed by fastjson2</description>
+    <description>High-performance pure Java jq implementation with JSON/YAML/XML parsing, data binding, schema validation, and Quarkus integration</description>
     <url>https://github.com/Hyperfoil/jjq</url>
 
     <scm>
@@ -62,7 +62,7 @@
     </modules>
 
     <properties>
-        <maven.compiler.release>21</maven.compiler.release>
+        <maven.compiler.release>22</maven.compiler.release>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <fastjson2.version>2.0.53</fastjson2.version>
         <jackson.version>2.18.2</jackson.version>
@@ -83,7 +83,7 @@
         <version.maven.javadoc>3.11.2</version.maven.javadoc>
         <version.maven.gpg>3.2.7</version.maven.gpg>
         <version.maven.antrun>3.1.0</version.maven.antrun>
-            <quarkus.version>4.0.1</quarkus.version>
+        <quarkus.version>4.0.1</quarkus.version>
     </properties>
 
     <dependencyManagement>

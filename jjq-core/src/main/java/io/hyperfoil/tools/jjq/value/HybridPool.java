@@ -18,7 +18,9 @@ import java.util.function.Supplier;
  * </ul>
  *
  * <p>Callers must pair {@link #acquire()} with {@link #release(Object)} (or
- * {@link #discard(Object)} when a buffer is oversized). Platform threads
+ * {@link #acquireExclusive()} with {@link #releaseExclusive(Object)};
+ * oversized buffers failing {@code retainable} are discarded automatically).
+ * Platform threads
  * retain one instance per thread until replaced; virtual threads pop an
  * exclusive instance from their stripe and push it back on release (fresh
  * {@code Node} per push avoids ABA).</p>

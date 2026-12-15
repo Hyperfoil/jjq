@@ -1,6 +1,25 @@
 # Changelog
 
-## [Unreleased] - 0.2.4
+## [Unreleased] - 0.3.0
+
+### Breaking Changes
+
+- `jjq-jackson`: migrated to Jackson 3 (`tools.jackson.databind.*`). Projects
+  still on Jackson 2 (`com.fasterxml.jackson.databind.*`) should stay on
+  `0.2.4` for `jjq-jackson` (note: `jjq-mapper-jackson` continues to support
+  both Jackson 2.x and 3.x annotations).
+- `jjq-quarkus`: migrated to Quarkus 4 (`4.0.1`) and dropped RESTEasy Classic
+  (`quarkus-resteasy`) support in favor of Quarkus REST (`quarkus-rest`, issue
+  #222). `quarkus.jjq.direct-readers` (#206) and `quarkus.jjq.rest-replacement`
+  (#282, when jjq is the sole JSON REST engine) now default to `true`.
+- Security hardening defaults: strict JSON parsing now caps number token length
+  and scale (`1000` / `10000`, issue #307), `YamlOptions` caps nesting depth
+  and alias expansion (`200` / `50`, issue #308), `XmlEmitter` rejects invalid
+  XML 1.0 element/attribute names (issue #309), and `jjq-mapper` enforces
+  `BitSet` size caps, IP-literal `InetAddress` parsing without DNS lookups,
+  strict binding depth, and a charset allowlist (issue #303).
+
+### Changes
 
 - `jjq-yaml` / `jjq-core`: `YamlParser` now parses plain inline map entries
   (`- key: value` first lines and continuation entries) through byte-range
@@ -9,6 +28,9 @@
   replaced its large-builder `HashMap` duplicate index with a flat packed
   open-addressing long table, eliminating lenient-map node/resize overhead
   while preserving insertion order and last-wins replacement (issue #311).
+- `jjq-core` / `jjq-vector`: eliminated `VarHandle` range checks in `Utf8`
+  bulk validation loops and added exponent fast-skip to
+  `VectorStrictValidateKernel.validateNumber`.
 - `jjq-mapper`: `JqMapper.fromJsonStrict(byte[], int, int, Class/Type)` now
   copies the borrowed slice before parsing when `unwrapRootValue` is enabled,
   so bound DTOs with `JqValue` fields cannot retain deferred strings into a
@@ -170,6 +192,28 @@
   resolved mode is computed once at augmentation and recorded as a
   singleton bean; provider constructors now take that bean instead of the
   build-time config.
+- `jjq-mapper`: broad Jackson/JDK binding parity and tree-free fast paths
+  (issues #206, #227, #228, #230, #283–#294, #303): direct byte-to-object
+  readers expanded to POJOs, nested types, collections, arrays, `Optional`,
+  and enums (enabled by default); tree-free reflection serialization and
+  deserialization; generic bean binding, map keys/`EnumMap`/queues, mix-ins
+  and `JqModule` SPI, converter registration, standard JDK types and Base64
+  `byte[]`, `@JsonValue`/visibility/superclass inheritance, `@JqUnwrapped`/
+  `@JqRootName`/`@JqRawValue`/back-references, enum defaults, mapper-wide
+  binding defaults, `updateValue`/`convertValue`, and deserialization
+  hardening.
+- `jjq-quarkus`: Quarkus 4 migration, direct pooled Netty `ByteBuf` responses
+  and zero-copy heap `ByteBuf` request slicing, REST Client providers, and
+  build-time REST model discovery with contention-free verdict caches (issues
+  #222, #266, #270–#281).
+- `jjq-core` / `jjq-vector`: path-guided on-demand extraction
+  `JqProgram.apply(byte[])` / `applyStrict(byte[])` (issue #211), tape-backed
+  `JqDocument` multi-query parser with optional JDK 27 SIMD kernels (issue
+  #218), SWAR key interning / UTF-8 validation, and `JqObject` footprint
+  reduction.
+
+## [0.2.4] - 2026-10-27
+
 - Opt-in direct byte-to-record readers for REST requests (issues
   #170-#175): Quarkus augmentation compiles one reusable reader per
   eligible flat `@JqMapped` request record (`String`/`int`/`long`/

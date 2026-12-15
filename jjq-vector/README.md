@@ -47,12 +47,12 @@ Add the dependency next to `jjq-core`:
     <dependency>
         <groupId>io.hyperfoil.tools</groupId>
         <artifactId>jjq-core</artifactId>
-        <version>0.2.5-SNAPSHOT</version>
+        <version>0.3.0-SNAPSHOT</version>
     </dependency>
     <dependency>
         <groupId>io.hyperfoil.tools</groupId>
         <artifactId>jjq-vector</artifactId>
-        <version>0.2.5-SNAPSHOT</version>
+        <version>0.3.0-SNAPSHOT</version>
     </dependency>
 </dependencies>
 ```
@@ -110,8 +110,8 @@ scalar path runs unchanged — you just don't get the speedup.
 
 ```groovy
 dependencies {
-    implementation 'io.hyperfoil.tools:jjq-core:0.2.5-SNAPSHOT'
-    implementation 'io.hyperfoil.tools:jjq-vector:0.2.5-SNAPSHOT'
+    implementation 'io.hyperfoil.tools:jjq-core:0.3.0-SNAPSHOT'
+    implementation 'io.hyperfoil.tools:jjq-vector:0.3.0-SNAPSHOT'
 }
 
 test {

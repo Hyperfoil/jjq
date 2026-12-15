@@ -55,3 +55,7 @@ jobs:
 
       - name: Build and test
         run: ./mvnw -B verify
+
+      - name: Verify Javadoc
+        if: matrix.java-version == '25'
+        run: ./mvnw -B -ntp -DskipTests javadoc:javadoc

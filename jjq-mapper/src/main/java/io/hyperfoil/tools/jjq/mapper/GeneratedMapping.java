@@ -285,13 +285,13 @@ public abstract non-sealed class GeneratedMapping<T> implements Mapping<T> {
 
     /**
      * Precomputed quoted JSON key with a fused structural prefix
-     * ({@code "{\"name\":}"} for the first serialized field,
+     * (<code>"{\"name\":"</code> for the first serialized field,
      * {@code ",\"name\":"} for the rest): the no-inclusion serialization
      * path writes one constant per field instead of separate separator and
      * key appends. Same escaping as {@link #jsonKey(String)}.
      *
      * @param key    the raw wire name
-     * @param prefix the structural byte before the key ({@code '{'} or {@code ','})
+     * @param prefix the structural byte before the key (<code>'{'</code> or {@code ','})
      * @return the prefixed quoted key with trailing colon
      */
     protected static String jsonKeyPrefixed(String key, char prefix) {
@@ -307,7 +307,7 @@ public abstract non-sealed class GeneratedMapping<T> implements Mapping<T> {
      * prefix; see {@link #jsonKeyPrefixed(String, char)}.
      *
      * @param key    the raw wire name
-     * @param prefix the structural byte before the key ({@code '{'} or {@code ','})
+     * @param prefix the structural byte before the key (<code>'{'</code> or {@code ','})
      * @return the prefixed quoted key bytes with trailing colon
      */
     protected static byte[] jsonKeyPrefixedBytes(String key, char prefix) {

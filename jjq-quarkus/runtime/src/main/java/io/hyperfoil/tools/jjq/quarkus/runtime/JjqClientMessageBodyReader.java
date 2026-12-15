@@ -25,7 +25,7 @@ import java.lang.reflect.Type;
 import java.util.List;
 
 /**
- * Quarkus REST Client {@link MessageBodyReader} for {@code @JqMapped}
+ * Quarkus REST Client {@link ClientMessageBodyReader} for {@code @JqMapped}
  * response bodies (issue #266).
  *
  * <p>Registered explicitly by the extension with {@code RuntimeType.CLIENT}

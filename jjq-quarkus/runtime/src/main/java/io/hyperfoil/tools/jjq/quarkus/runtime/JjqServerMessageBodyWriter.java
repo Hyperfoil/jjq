@@ -36,7 +36,7 @@ import java.util.concurrent.ConcurrentHashMap;
  * route: chunked-framing setup, a header-map content-length lookup,
  * AppendBuffer direct-buffer allocation, and the blocking write dance.
  * On Vert.x, this writer serializes into jjq's thread-local buffer and
- * copies once directly into a pooled direct Netty {@link ByteBuf} —
+ * copies once directly into a pooled direct Netty {@code ByteBuf} —
  * zero intermediate heap {@code byte[]} copy, no chunked framing, and
  * Vert.x sets {@code Content-Length} automatically from the buffer
  * length using its pre-hashed header constant.</p>

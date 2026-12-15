@@ -22,7 +22,7 @@ import java.lang.reflect.Type;
 import java.util.List;
 
 /**
- * Quarkus REST Client {@link MessageBodyWriter} for {@code @JqMapped}
+ * Quarkus REST Client {@link ClientMessageBodyWriter} for {@code @JqMapped}
  * request bodies (issue #266).
  *
  * <p>Registered explicitly by the extension with {@code RuntimeType.CLIENT}

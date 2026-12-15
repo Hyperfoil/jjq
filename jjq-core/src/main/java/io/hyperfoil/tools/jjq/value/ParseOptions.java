@@ -274,7 +274,7 @@ public final class ParseOptions {
     /**
      * Lone-surrogate-escape handling (opt-in; default stays rejecting).
      * Applies to every strict entry point (text and bytes), with
-     * {@link #REPLACE} decoding each unpaired escape as U+FFFD.
+     * {@link LoneSurrogatePolicy#REPLACE} decoding each unpaired escape as U+FFFD.
      *
      * @param loneSurrogatePolicy the policy (non-null)
      * @return new options with this policy
