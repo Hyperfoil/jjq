@@ -4101,9 +4101,10 @@ public final class JqValues {
      * without allocating per-node {@link JqValue} objects.
      *
      * <p>Zero-copy over {@code bytes}: the returned document may retain
-     * references to the array until materialized, so callers reusing or
-     * pooling the array must not mutate it after parsing. Ideal when executing
-     * multiple queries via
+     * references to the array, and values materialized from it may retain them
+     * too, so callers reusing or pooling the array must not mutate it until
+     * after the document and any values materialized from it are consumed.
+     * Ideal when executing multiple queries via
      * {@link io.hyperfoil.tools.jjq.JqProgram#apply(JqDocument)}.</p>
      */
     public static JqDocument parseDocument(byte[] bytes) {
@@ -4114,7 +4115,8 @@ public final class JqValues {
     /**
      * Leniently parse a UTF-8 JSON byte slice into a {@link JqDocument}.
      * Zero-copy over {@code bytes}: callers reusing or pooling the array must
-     * not mutate it until after the document is materialized.
+     * not mutate it until after the document and any values materialized from
+     * it are consumed.
      */
     public static JqDocument parseDocument(byte[] bytes, int offset, int length) {
         java.util.Objects.requireNonNull(bytes, "bytes");
@@ -4132,7 +4134,8 @@ public final class JqValues {
     /**
      * Strictly parse UTF-8 JSON bytes into a {@link JqDocument} with default options.
      * Zero-copy over {@code bytes}: callers reusing or pooling the array must
-     * not mutate it until after the document is materialized.
+     * not mutate it until after the document and any values materialized from
+     * it are consumed.
      */
     public static JqDocument parseDocumentStrict(byte[] bytes) {
         return parseDocumentStrict(bytes, ParseOptions.defaults());
@@ -4141,7 +4144,8 @@ public final class JqValues {
     /**
      * Strictly parse UTF-8 JSON bytes into a {@link JqDocument} with configurable options.
      * Zero-copy over {@code bytes}: callers reusing or pooling the array must
-     * not mutate it until after the document is materialized.
+     * not mutate it until after the document and any values materialized from
+     * it are consumed.
      */
     public static JqDocument parseDocumentStrict(byte[] bytes, ParseOptions options) {
         java.util.Objects.requireNonNull(bytes, "bytes");
@@ -4152,7 +4156,8 @@ public final class JqValues {
     /**
      * Strictly parse a UTF-8 JSON byte slice into a {@link JqDocument}.
      * Zero-copy over {@code bytes}: callers reusing or pooling the array must
-     * not mutate it until after the document is materialized.
+     * not mutate it until after the document and any values materialized from
+     * it are consumed.
      */
     public static JqDocument parseDocumentStrict(byte[] bytes, int offset, int length,
                                                  ParseOptions options) {
