@@ -2380,6 +2380,9 @@ final class YamlParser {
                 sb.append(joined, 0, scanEnd);
             } else {
                 sb.append(' ').append(joined);
+                // The folding separator space consumes any pending escape
+                // (exact parity with scanning the assembled text).
+                quoteState[2] = false;
             }
             scanFlowNesting(joined, scanEnd, maxFlowDepth, quoteState, bracketDepth);
             if (bracketDepth[0] == 0) return sb.toString();

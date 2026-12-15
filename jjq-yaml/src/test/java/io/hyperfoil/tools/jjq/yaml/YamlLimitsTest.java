@@ -121,6 +121,17 @@ class YamlLimitsTest {
     }
 
     @Test
+    void multilineFlowPendingEscapeDoesNotSwallowClosingQuote() {
+        // A trailing backslash escape at the end of a multi-line flow line
+        // must be consumed by the folding separator space, just like the
+        // previous full-text flow scan did (issue #308 review regression).
+        assertEquals("[\"foo \"]",
+                JqYaml.parse("[\"foo\\\n\"]\n").toJsonString());
+        assertEquals("[\"afoo \"]",
+                JqYaml.parse("[\"a\n  foo\\\\\n  \"]\n").toJsonString());
+    }
+
+    @Test
     void multilineFlowDepthRejectedEarly() {
         String deep = "[\n".repeat(1000) + "1" + "\n]".repeat(1000);
         assertTimeoutPreemptively(Duration.ofSeconds(2), () -> {
