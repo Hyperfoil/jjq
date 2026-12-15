@@ -2,6 +2,14 @@
 
 ## [Unreleased] - 0.2.4
 
+- `jjq-yaml`: recursion-depth and alias-expansion hardening (issue #308).
+  `YamlOptions` gained `maxDepth` (default 500, safe below JVM stack overflow)
+  and `maxAliasExpansion` / `maxAliasesForCollections` (default 50 expanded
+  collection nodes), with value-based `with*` factories and backwards-compatible
+  constructors. Block mappings/sequences and flow maps/sequences throw
+  `JqYamlException` on excessive nesting, and exponential alias-chain
+  ("billion laughs") documents are rejected at parse time before emit/traversal
+  can expand them.
 - `jjq-core` / `jjq-schema` / `jjq-mapper`: bounded JSON number token length
   and exponent/scale (issue #307). `ParseOptions` gained
   `maxNumberLength` / `maxNumberScale` (defaults 1000 / 10000, value-based

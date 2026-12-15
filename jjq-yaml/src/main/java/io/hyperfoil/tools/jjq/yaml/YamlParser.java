@@ -4,9 +4,11 @@ import io.hyperfoil.tools.jjq.value.*;
 
 import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -35,6 +37,12 @@ final class YamlParser {
     private int pos;
     private int line = 1;
     private Map<String, JqValue> anchors = new HashMap<>();
+    /** Current collection nesting depth (reset per document). */
+    private int depth;
+    /** Collection nodes materialized through aliases in the current document. */
+    private long aliasExpansionUsed;
+    /** Memoized per-collection expanded-node costs for alias budgeting. */
+    private final IdentityHashMap<JqValue, Long> aliasCostCache = new IdentityHashMap<>();
     /** `%TAG` handles defined by the current document's directives. */
     private Map<String, String> tagHandles = new HashMap<>();
     /** Custom constructors for explicitly tagged nodes (issue #165). */
@@ -147,12 +155,125 @@ final class YamlParser {
         return docs;
     }
 
+    /** Increment collection nesting depth, failing with JqYamlException when over the limit. */
+    private void enterDepth() {
+        int max = options.maxDepth();
+        if (++depth > max) {
+            depth--;
+            throw JqYamlException.depthLimit(max, line);
+        }
+    }
+
+    private void exitDepth() {
+        depth--;
+    }
+
+    /**
+     * Resolve an alias and charge its expanded collection-node cost against
+     * the document's alias budget. Returns null for an unknown anchor.
+     * Scalar aliases are free (only collection expansion is unbounded work).
+     */
+    private JqValue aliasedValue(String name, int line) {
+        JqValue aliased = anchors.get(name);
+        if (aliased == null) return null;
+        if (aliased.isArray() || aliased.isObject()) {
+            long cost = aliasCollectionCost(aliased);
+            int limit = options.maxAliasExpansion();
+            if (cost > limit - aliasExpansionUsed) {
+                throw JqYamlException.aliasLimit(limit, line);
+            }
+            aliasExpansionUsed += cost;
+        }
+        return aliased;
+    }
+
+    /**
+     * Number of collection nodes in the fully expanded subtree rooted at
+     * {@code root}, capped at {@code maxAliasExpansion + 1}. Iterative with
+     * identity memoization so shared DAG nodes are visited once and deep
+     * collections cannot recurse the Java stack during budgeting.
+     */
+    private long aliasCollectionCost(JqValue root) {
+        Long cached = aliasCostCache.get(root);
+        if (cached != null) return cached;
+        long cap = (long) options.maxAliasExpansion() + 1;
+        ArrayDeque<AliasCostFrame> stack = new ArrayDeque<>();
+        stack.push(new AliasCostFrame(root));
+        long result = 0;
+        while (!stack.isEmpty()) {
+            AliasCostFrame frame = stack.peek();
+            if (!frame.started) {
+                Long known = aliasCostCache.get(frame.value);
+                if (known != null) {
+                    stack.pop();
+                    if (stack.isEmpty()) result = known;
+                    else stack.peek().add(known, cap);
+                    continue;
+                }
+                if (!frame.value.isArray() && !frame.value.isObject()) {
+                    stack.pop();
+                    if (stack.isEmpty()) result = 0;
+                    else stack.peek().add(0, cap);
+                    continue;
+                }
+                frame.started = true;
+                frame.sum = 1;
+            }
+            int childCount;
+            JqValue child;
+            if (frame.value instanceof JqArray arr) {
+                childCount = arr.size();
+                if (frame.index >= childCount) {
+                    long value = Math.min(frame.sum, cap);
+                    aliasCostCache.put(frame.value, value);
+                    stack.pop();
+                    if (stack.isEmpty()) result = value;
+                    else stack.peek().add(value, cap);
+                    continue;
+                }
+                child = arr.elementAt(frame.index++);
+            } else {
+                JqObject obj = (JqObject) frame.value;
+                childCount = obj.size();
+                if (frame.index >= childCount) {
+                    long value = Math.min(frame.sum, cap);
+                    aliasCostCache.put(frame.value, value);
+                    stack.pop();
+                    if (stack.isEmpty()) result = value;
+                    else stack.peek().add(value, cap);
+                    continue;
+                }
+                child = obj.valueAt(frame.index++);
+            }
+            stack.push(new AliasCostFrame(child));
+        }
+        return result;
+    }
+
+    private static final class AliasCostFrame {
+        final JqValue value;
+        int index;
+        long sum;
+        boolean started;
+
+        AliasCostFrame(JqValue value) {
+            this.value = value;
+        }
+
+        void add(long cost, long cap) {
+            if (sum < cap) sum = Math.min(cap, sum + cost);
+        }
+    }
+
     // ========================================================================
     //  Documents
     // ========================================================================
 
     /** Parse one document. Returns null at clean EOF (no more documents). */
     private JqValue parseDocument(boolean firstDoc) {
+        depth = 0;
+        aliasExpansionUsed = 0;
+        aliasCostCache.clear();
         boolean sawDirectives = skipDocPreamble();
         // Directives mid-stream need a `...` footer on the previous document
         // (suite 9HCY/EB22 parity).
@@ -958,6 +1079,8 @@ final class YamlParser {
     }
 
     private JqArray parseBlockSeq(int indent, boolean nested) {
+        enterDepth();
+        try {
         var elems = new ArrayList<JqValue>();
         for (;;) {
             if (!skipBlankAndComments()) break;
@@ -1012,6 +1135,9 @@ final class YamlParser {
             }
         }
         return JqArray.of(elems.toArray(new JqValue[0]));
+        } finally {
+            exitDepth();
+        }
     }
 
     /**
@@ -1092,6 +1218,8 @@ final class YamlParser {
      * sits two further (single `- ` prefix). `- ` lines at {@code dashCol}
      * belong to this loop; only deeper ones may fold as item text. */
     private JqValue parseInlineSeq(String rest, int indent, int dashCol, boolean firstCommented) {
+        enterDepth();
+        try {
         var elems = new ArrayList<JqValue>();
         elems.add(parseSeqItemContent(rest, indent, dashCol + 2, firstCommented, dashCol));
         // Following `- ...` lines at the same dash column continue the sequence
@@ -1135,9 +1263,14 @@ final class YamlParser {
             }
         }
         return JqArray.of(elems.toArray(new JqValue[0]));
+        } finally {
+            exitDepth();
+        }
     }
 
     private JqObject parseBlockMap(int indent) {
+        enterDepth();
+        try {
         var builder = JqObject.builder(8);
         Set<String> seen = options.allowDuplicateKeys() ? null : new HashSet<>();
         // Strict duplicate tracking lives in `seen`; while no merge has
@@ -1197,6 +1330,9 @@ final class YamlParser {
                     parseMapValue(entry.value(), indent, hasTrailingComment(rawRest)));
         }
         return shareKeys((JqObject) builder.build());
+        } finally {
+            exitDepth();
+        }
     }
 
     /**
@@ -1223,6 +1359,8 @@ final class YamlParser {
      * deeper-or-equal lines join the same mapping.
      */
     private JqValue parseInlineMap(String firstLine, int keyCol, int parentIndent, boolean firstCommented) {
+        enterDepth();
+        try {
         var builder = JqObject.builder(4);
         Set<String> seen = options.allowDuplicateKeys() ? null : new HashSet<>();
         boolean[] merged = seen != null ? new boolean[1] : null;
@@ -1271,6 +1409,9 @@ final class YamlParser {
                     hasTrailingComment(rawRest2)));
         }
         return shareKeys((JqObject) builder.build());
+        } finally {
+            exitDepth();
+        }
     }
 
     /**
@@ -2299,7 +2440,7 @@ final class YamlParser {
                     throw new YamlParseException("anchor on alias", line);
                 }
                 String name = t.substring(1).split("\\s")[0];
-                JqValue aliased = anchors.get(name);
+                JqValue aliased = aliasedValue(name, line);
                 if (aliased == null) {
                     throw new YamlParseException("unknown anchor '" + name + "'", line);
                 }
@@ -2659,6 +2800,8 @@ final class YamlParser {
 
     /** Parse a `{k: v, ...}` flow mapping (complete text, possibly multi-line joined). */
     private JqValue parseFlowMap(String text) {
+        enterDepth();
+        try {
         checkFlowText(text);
         FlowCursor c = new FlowCursor(text, 1);
         var builder = JqObject.builder(4);
@@ -2703,6 +2846,9 @@ final class YamlParser {
             }
         }
         return builder.build();
+        } finally {
+            exitDepth();
+        }
     }
 
     private void mergeFlowValue(JqObject.Builder builder, boolean[] merged, JqValue value) {
@@ -2720,6 +2866,8 @@ final class YamlParser {
 
     /** Parse a `[a, b]` flow sequence (complete text, possibly multi-line joined). */
     private JqValue parseFlowSeq(String text) {
+        enterDepth();
+        try {
         checkFlowText(text);
         FlowCursor c = new FlowCursor(text, 1);
         var elems = new ArrayList<JqValue>();
@@ -2749,6 +2897,9 @@ final class YamlParser {
             }
         }
         return JqArray.of(elems.toArray(new JqValue[0]));
+        } finally {
+            exitDepth();
+        }
     }
 
     /**
@@ -2975,7 +3126,7 @@ final class YamlParser {
                 if (c == '*') {
                     i++;
                     String name = plain();
-                    JqValue aliased = anchors.get(name);
+                    JqValue aliased = aliasedValue(name, line);
                     if (aliased == null) throw new YamlParseException("unknown anchor '" + name + "'", line);
                     return aliased;
                 }
@@ -3027,6 +3178,8 @@ final class YamlParser {
         }
 
         JqValue parseFlowMapRest() {
+            enterDepth();
+            try {
             var builder = JqObject.builder(4);
             Set<String> seen = options.allowDuplicateKeys() ? null : new HashSet<>();
             boolean[] merged = seen != null ? new boolean[1] : null;
@@ -3072,9 +3225,14 @@ final class YamlParser {
                 }
             }
             return builder.build();
+            } finally {
+                exitDepth();
+            }
         }
 
         JqValue parseFlowSeqRest() {
+            enterDepth();
+            try {
             var elems = new ArrayList<JqValue>();
             skipWs();
             if (peek() == ']') {
@@ -3098,6 +3256,9 @@ final class YamlParser {
                 }
             }
             return JqArray.of(elems.toArray(new JqValue[0]));
+            } finally {
+                exitDepth();
+            }
         }
     }
 
