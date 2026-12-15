@@ -55,6 +55,22 @@ class BytOutputLongTest {
     }
 
     @Test
+    void allDigitPairsAndExactSizeParkOnGrow() {
+        for (int i = -199; i <= 199; i++) {
+            assertWrites(i, 1);
+            assertWrites(i, 8);
+            assertWrites(i * 100L + Math.abs(i % 100), 8);
+        }
+        // Exercise forExactSize park-on-first-grow mid-writeLong (positive and negative).
+        for (long v : new long[]{42L, -42L, 123456789012345L, -123456789012345L, Long.MAX_VALUE, -Long.MAX_VALUE}) {
+            BytOutput exact = BytOutput.forExactSize(4);
+            exact.writeAsciiString("id:");
+            exact.writeLong(v);
+            assertEquals("id:" + v, ascii(exact), () -> "exact-size overflow for " + v);
+        }
+    }
+
+    @Test
     void randomLongsMatchLongToString() {
         Random random = new Random(20716);
         BytOutput out = new BytOutput(4);

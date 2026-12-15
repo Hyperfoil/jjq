@@ -1,6 +1,10 @@
 package io.hyperfoil.tools.jjq.value;
 
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
+import java.nio.ByteOrder;
 import java.util.Arrays;
+import java.util.Objects;
 
 /**
  * Growable byte buffer for direct UTF-8 JSON serialization.
@@ -18,12 +22,18 @@ public final class BytOutput {
     private static final byte[] TRUE_BYTES = {'t', 'r', 'u', 'e'};
     private static final byte[] FALSE_BYTES = {'f', 'a', 'l', 's', 'e'};
 
-    /** Two-digit ASCII pairs {@code "00".."99"} for paired long emission. */
-    private static final byte[] LONG_DIGIT_PAIRS = new byte[200];
+    /** VarHandle for writing a 2-byte ASCII digit pair into {@code buf} in a single store. */
+    private static final VarHandle SHORT_NATIVE =
+            MethodHandles.byteArrayViewVarHandle(short[].class, ByteOrder.nativeOrder());
+
+    /** Two-digit ASCII pairs {@code "00".."99"} packed in native byte order for single-store emission. */
+    private static final short[] LONG_DIGIT_PAIRS = new short[100];
     static {
+        boolean le = ByteOrder.nativeOrder() == ByteOrder.LITTLE_ENDIAN;
         for (int i = 0; i < 100; i++) {
-            LONG_DIGIT_PAIRS[i * 2] = (byte) ('0' + i / 10);
-            LONG_DIGIT_PAIRS[i * 2 + 1] = (byte) ('0' + i % 10);
+            int d0 = '0' + (i / 10);
+            int d1 = '0' + (i % 10);
+            LONG_DIGIT_PAIRS[i] = (short) (le ? (d0 | (d1 << 8)) : ((d0 << 8) | d1));
         }
     }
 
@@ -189,42 +199,45 @@ public final class BytOutput {
     // --- Long to ASCII digits ---
 
     public void writeLong(long v) {
-        if (v == 0) {
-            writeByte('0');
-            return;
-        }
-        if (v == Long.MIN_VALUE) {
-            writeAsciiString("-9223372036854775808");
-            return;
-        }
-        boolean neg = v < 0;
-        if (neg) {
-            writeByte('-');
+        boolean neg = false;
+        if (v <= 0) {
+            if (v == 0) {
+                writeByte('0');
+                return;
+            }
+            if (v == Long.MIN_VALUE) {
+                writeAsciiString("-9223372036854775808");
+                return;
+            }
+            neg = true;
             v = -v;
         }
         int digits = longDigitCount(v);
-        ensureCapacity(digits);
-        int end = pos + digits;
+        int total = neg ? digits + 1 : digits;
+        ensureCapacity(total);
+        int start = pos;
+        int end = start + total;
         pos = end;
         byte[] b = buf;
-        // Paired emission, backward: one division by 100 per two digits.
+        Objects.checkFromIndexSize(start, total, b.length);
+        if (neg) {
+            b[start] = '-';
+        }
+        // Paired emission, backward: one division by 100 and one 16-bit store per two digits.
         // Long arithmetic throughout — an int cast would overflow past
         // ~2^31, and the pair remainder past ~10^11.
         while (v >= 100) {
             long q = v / 100;
             int r = (int) (v - q * 100);
             end -= 2;
-            b[end] = LONG_DIGIT_PAIRS[r * 2];
-            b[end + 1] = LONG_DIGIT_PAIRS[r * 2 + 1];
+            SHORT_NATIVE.set(b, end, LONG_DIGIT_PAIRS[r]);
             v = q;
         }
         if (v >= 10) {
             end -= 2;
-            int r = (int) v;
-            b[end] = LONG_DIGIT_PAIRS[r * 2];
-            b[end + 1] = LONG_DIGIT_PAIRS[r * 2 + 1];
+            SHORT_NATIVE.set(b, end, LONG_DIGIT_PAIRS[(int) v]);
         } else {
-            b[--end] = (byte) ('0' + v);
+            b[end - 1] = (byte) ('0' + v);
         }
     }
 
