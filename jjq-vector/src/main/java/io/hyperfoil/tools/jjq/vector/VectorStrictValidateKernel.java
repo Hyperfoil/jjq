@@ -783,16 +783,24 @@ public final class VectorStrictValidateKernel implements JsonStrictValidateKerne
             while (p < end && isDigit(d[p])) { p++; frac++; }
             if (frac == 0) return -1;
         }
+        boolean hasExponent = false;
         if (p < end && (d[p] == 'e' || d[p] == 'E')) {
+            hasExponent = true;
             p++;
             if (p < end && (d[p] == '+' || d[p] == '-')) p++;
             int exp = 0;
             while (p < end && isDigit(d[p])) { p++; exp++; }
             if (exp == 0) return -1;
         }
-        if (JqValues.numberLimitViolation(d, start, p,
-                maxNumberLength, maxNumberScale) != null) {
-            return -1;
+        // Without an exponent, scale is the fraction digit count (<= token
+        // length); only rescan when an exponent or a length threshold can fail.
+        if (hasExponent
+                || (maxNumberLength >= 0 && p - start > maxNumberLength)
+                || (maxNumberScale >= 0 && p - start > maxNumberScale)) {
+            if (JqValues.numberLimitViolation(d, start, p,
+                    maxNumberLength, maxNumberScale) != null) {
+                return -1;
+            }
         }
         return p;
     }

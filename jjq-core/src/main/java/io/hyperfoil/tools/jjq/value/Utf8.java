@@ -1,5 +1,7 @@
 package io.hyperfoil.tools.jjq.value;
 
+import java.util.Objects;
+
 /**
  * Strict UTF-8 validation for byte-based entry points.
  *
@@ -46,19 +48,22 @@ public final class Utf8 {
         int end = offset + length;
         int i = offset;
         if (length >= 64) {
-            while (i + 32 <= end) {
+            Objects.checkFromToIndex(i, end, bytes.length);
+            int limit = end - 32;
+            while (i <= limit) {
                 long w0 = SwarUtil.loadLong(bytes, i);
                 long w1 = SwarUtil.loadLong(bytes, i + 8);
                 long w2 = SwarUtil.loadLong(bytes, i + 16);
                 long w3 = SwarUtil.loadLong(bytes, i + 24);
-                long bad = (w0 | (w0 - 0x0101010101010101L))
-                         | (w1 | (w1 - 0x0101010101010101L))
-                         | (w2 | (w2 - 0x0101010101010101L))
-                         | (w3 | (w3 - 0x0101010101010101L));
+                long bad = ((w0 | (w0 - 0x0101010101010101L))
+                          | (w1 | (w1 - 0x0101010101010101L)))
+                         | ((w2 | (w2 - 0x0101010101010101L))
+                          | (w3 | (w3 - 0x0101010101010101L)));
                 if ((bad & 0x8080808080808080L) != 0) break;
                 i += 32;
             }
-            while (i + 8 <= end) {
+            int limit8 = end - 8;
+            while (i <= limit8) {
                 long w = SwarUtil.loadLong(bytes, i);
                 if (((w | (w - 0x0101010101010101L)) & 0x8080808080808080L) != 0) break;
                 i += 8;
@@ -89,6 +94,9 @@ public final class Utf8 {
     }
 
     private static int validateNoNulMixed(byte[] bytes, int i, int end) {
+        Objects.checkFromToIndex(i, end, bytes.length);
+        int limit = end - 32;
+        int limit8 = end - 8;
         while (i < end) {
             byte raw = bytes[i];
             if (raw >= 0) {
@@ -97,23 +105,23 @@ public final class Utf8 {
                     return bad >= 0 ? bad : -(i + 2);
                 }
                 i++;
-                if (i + 8 <= end) {
+                if (i <= limit8) {
                     long w = SwarUtil.loadLong(bytes, i);
                     if (((w | (w - 0x0101010101010101L)) & 0x8080808080808080L) == 0) {
                         i += 8;
-                        while (i + 32 <= end) {
+                        while (i <= limit) {
                             long w0 = SwarUtil.loadLong(bytes, i);
                             long w1 = SwarUtil.loadLong(bytes, i + 8);
                             long w2 = SwarUtil.loadLong(bytes, i + 16);
                             long w3 = SwarUtil.loadLong(bytes, i + 24);
-                            long bad = (w0 | (w0 - 0x0101010101010101L))
-                                     | (w1 | (w1 - 0x0101010101010101L))
-                                     | (w2 | (w2 - 0x0101010101010101L))
-                                     | (w3 | (w3 - 0x0101010101010101L));
+                            long bad = ((w0 | (w0 - 0x0101010101010101L))
+                                      | (w1 | (w1 - 0x0101010101010101L)))
+                                     | ((w2 | (w2 - 0x0101010101010101L))
+                                      | (w3 | (w3 - 0x0101010101010101L)));
                             if ((bad & 0x8080808080808080L) != 0) break;
                             i += 32;
                         }
-                        while (i + 8 <= end) {
+                        while (i <= limit8) {
                             long w8 = SwarUtil.loadLong(bytes, i);
                             if (((w8 | (w8 - 0x0101010101010101L)) & 0x8080808080808080L) != 0) break;
                             i += 8;
@@ -133,15 +141,18 @@ public final class Utf8 {
     }
 
     private static int validateBulk(byte[] bytes, int i, int end) {
-        while (i + 32 <= end) {
-            long w = SwarUtil.loadLong(bytes, i)
-                    | SwarUtil.loadLong(bytes, i + 8)
-                    | SwarUtil.loadLong(bytes, i + 16)
-                    | SwarUtil.loadLong(bytes, i + 24);
+        // Explicit bounds proof + precomputed limit lets C2 hoist VarHandle
+        // range checks, strip-mine the safepoint poll, and unroll the 32B loop.
+        Objects.checkFromToIndex(i, end, bytes.length);
+        int limit = end - 32;
+        while (i <= limit) {
+            long w = (SwarUtil.loadLong(bytes, i) | SwarUtil.loadLong(bytes, i + 8))
+                    | (SwarUtil.loadLong(bytes, i + 16) | SwarUtil.loadLong(bytes, i + 24));
             if (!SwarUtil.isAscii8(w)) break;
             i += 32;
         }
-        while (i + 8 <= end && SwarUtil.isAscii8(SwarUtil.loadLong(bytes, i))) {
+        int limit8 = end - 8;
+        while (i <= limit8 && SwarUtil.isAscii8(SwarUtil.loadLong(bytes, i))) {
             i += 8;
         }
         while (i < end && bytes[i] >= 0) {
@@ -152,20 +163,21 @@ public final class Utf8 {
     }
 
     private static int validateMixed(byte[] bytes, int i, int end) {
+        Objects.checkFromToIndex(i, end, bytes.length);
+        int limit = end - 32;
+        int limit8 = end - 8;
         while (i < end) {
             if (bytes[i] >= 0) {
                 i++;
-                if (i + 8 <= end && SwarUtil.isAscii8(SwarUtil.loadLong(bytes, i))) {
+                if (i <= limit8 && SwarUtil.isAscii8(SwarUtil.loadLong(bytes, i))) {
                     i += 8;
-                    while (i + 32 <= end) {
-                        long w = SwarUtil.loadLong(bytes, i)
-                                | SwarUtil.loadLong(bytes, i + 8)
-                                | SwarUtil.loadLong(bytes, i + 16)
-                                | SwarUtil.loadLong(bytes, i + 24);
+                    while (i <= limit) {
+                        long w = (SwarUtil.loadLong(bytes, i) | SwarUtil.loadLong(bytes, i + 8))
+                                | (SwarUtil.loadLong(bytes, i + 16) | SwarUtil.loadLong(bytes, i + 24));
                         if (!SwarUtil.isAscii8(w)) break;
                         i += 32;
                     }
-                    while (i + 8 <= end && SwarUtil.isAscii8(SwarUtil.loadLong(bytes, i))) {
+                    while (i <= limit8 && SwarUtil.isAscii8(SwarUtil.loadLong(bytes, i))) {
                         i += 8;
                     }
                 }
