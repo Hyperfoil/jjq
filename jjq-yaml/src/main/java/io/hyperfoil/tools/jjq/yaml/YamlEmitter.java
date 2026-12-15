@@ -2,13 +2,9 @@ package io.hyperfoil.tools.jjq.yaml;
 
 import io.hyperfoil.tools.jjq.value.JqArray;
 import io.hyperfoil.tools.jjq.value.JqBoolean;
-import io.hyperfoil.tools.jjq.value.JqNull;
 import io.hyperfoil.tools.jjq.value.JqNumber;
 import io.hyperfoil.tools.jjq.value.JqObject;
-import io.hyperfoil.tools.jjq.value.JqString;
 import io.hyperfoil.tools.jjq.value.JqValue;
-import java.util.ArrayList;
-import java.util.List;
 
 /**
  * YAML emitter for {@link JqValue} trees (no dependencies).
@@ -27,6 +23,9 @@ import java.util.List;
  */
 final class YamlEmitter {
 
+    private static final String SPACES = " ".repeat(64);
+    private static final char[] HEX_LOWER = "0123456789abcdef".toCharArray();
+
     private final int indentWidth;
     private final boolean seqFlow;
     private final boolean mapFlow;
@@ -42,7 +41,7 @@ final class YamlEmitter {
     }
 
     static String emit(JqValue value, YamlEmitOptions options) {
-        StringBuilder sb = new StringBuilder();
+        StringBuilder sb = new StringBuilder(256);
         emit(value, sb, options);
         return sb.toString();
     }
@@ -90,6 +89,10 @@ final class YamlEmitter {
     }
 
     private static void appendNumber(StringBuilder sb, JqNumber number) {
+        if (number.isLongBacked()) {
+            sb.append(number.longValue());
+            return;
+        }
         double d = number.doubleValue();
         if (Double.isNaN(d)) {
             sb.append(".nan");
@@ -98,7 +101,7 @@ final class YamlEmitter {
         } else if (d == Double.NEGATIVE_INFINITY) {
             sb.append("-.inf");
         } else {
-            sb.append(number.toJsonString());
+            number.appendTo(sb);
         }
     }
 
@@ -109,18 +112,17 @@ final class YamlEmitter {
     }
 
     private void appendMapping(StringBuilder sb, JqObject obj, int indent) {
-        if (obj.size() == 0) {
+        int size = obj.size();
+        if (size == 0) {
             sb.append("{}");
             return;
         }
-        List<String> keys = new ArrayList<>(obj.keys());
-        for (int k = 0; k < keys.size(); k++) {
+        for (int k = 0; k < size; k++) {
             // At indent 0 this is a no-op (already at line start).
             indent(sb, indent);
-            String key = keys.get(k);
-            appendScalar(sb, key);
+            appendScalar(sb, obj.keyAt(k));
             sb.append(':');
-            JqValue value = obj.getField(key);
+            JqValue value = obj.valueAt(k);
             if (isBlockCollection(value)) {
                 sb.append('\n');
                 appendValue(sb, value, indent + indentWidth, false);
@@ -133,11 +135,12 @@ final class YamlEmitter {
     }
 
     private void appendSequence(StringBuilder sb, JqArray arr, int indent) {
-        if (arr.size() == 0) {
+        int arrSize = arr.size();
+        if (arrSize == 0) {
             sb.append("[]");
             return;
         }
-        for (int i = 0; i < arr.size(); i++) {
+        for (int i = 0; i < arrSize; i++) {
             // At indent 0 this is a no-op (already at line start).
             indent(sb, indent);
             sb.append("- ");
@@ -145,17 +148,17 @@ final class YamlEmitter {
             if (item instanceof JqObject obj && obj.size() > 0 && !mapFlow) {
                 // Compact `- key: value` first pair, rest deeper (matches the
                 // inline-mapping shape the parser reads back).
-                var keys = new ArrayList<>(obj.keys());
-                appendScalar(sb, keys.get(0));
+                int objSize = obj.size();
+                appendScalar(sb, obj.keyAt(0));
                 sb.append(": ");
-                JqValue first = obj.getField(keys.get(0));
+                JqValue first = obj.valueAt(0);
                 appendInlineOrNested(sb, first, seqMapValueIndent(first, indent));
                 sb.append('\n');
-                for (int k = 1; k < keys.size(); k++) {
+                for (int k = 1; k < objSize; k++) {
                     indent(sb, indent + indentWidth);
-                    appendScalar(sb, keys.get(k));
+                    appendScalar(sb, obj.keyAt(k));
                     sb.append(": ");
-                    JqValue value = obj.getField(keys.get(k));
+                    JqValue value = obj.valueAt(k);
                     appendInlineOrNested(sb, value, seqMapValueIndent(value, indent));
                     sb.append('\n');
                 }
@@ -207,18 +210,23 @@ final class YamlEmitter {
 
     private void appendFlowMapping(StringBuilder sb, JqObject obj) {
         sb.append('{');
-        List<String> keys = new ArrayList<>(obj.keys());
-        for (int k = 0; k < keys.size(); k++) {
+        int size = obj.size();
+        for (int k = 0; k < size; k++) {
             if (k > 0) sb.append(", ");
-            appendFlowScalar(sb, keys.get(k));
+            appendFlowScalar(sb, obj.keyAt(k));
             sb.append(": ");
-            appendValue(sb, obj.getField(keys.get(k)), 0, true);
+            appendValue(sb, obj.valueAt(k), 0, true);
         }
         sb.append('}');
     }
 
     private static void indent(StringBuilder sb, int indent) {
-        for (int i = 0; i < indent; i++) sb.append(' ');
+        int rem = indent;
+        while (rem > 64) {
+            sb.append(SPACES);
+            rem -= 64;
+        }
+        if (rem > 0) sb.append(SPACES, 0, rem);
     }
 
     private static void appendScalar(StringBuilder sb, String s) {
@@ -260,37 +268,77 @@ final class YamlEmitter {
 
     private static void appendQuoted(StringBuilder sb, String s) {
         sb.append('"');
-        for (int i = 0; i < s.length(); i++) {
+        int len = s.length();
+        int last = 0;
+        for (int i = 0; i < len; i++) {
             char c = s.charAt(i);
             switch (c) {
-                case '"' -> sb.append("\\\"");
-                case '\\' -> sb.append("\\\\");
-                case '\n' -> sb.append("\\n");
-                case '\r' -> sb.append("\\r");
-                case '\t' -> sb.append("\\t");
+                case '"' -> {
+                    if (i > last) sb.append(s, last, i);
+                    sb.append("\\\"");
+                    last = i + 1;
+                }
+                case '\\' -> {
+                    if (i > last) sb.append(s, last, i);
+                    sb.append("\\\\");
+                    last = i + 1;
+                }
+                case '\n' -> {
+                    if (i > last) sb.append(s, last, i);
+                    sb.append("\\n");
+                    last = i + 1;
+                }
+                case '\r' -> {
+                    if (i > last) sb.append(s, last, i);
+                    sb.append("\\r");
+                    last = i + 1;
+                }
+                case '\t' -> {
+                    if (i > last) sb.append(s, last, i);
+                    sb.append("\\t");
+                    last = i + 1;
+                }
                 default -> {
                     if (c < 0x20 || c == 0x7f) {
-                        sb.append(String.format("\\x%02x", (int) c));
+                        if (i > last) sb.append(s, last, i);
+                        sb.append("\\x")
+                                .append(HEX_LOWER[(c >>> 4) & 0xF])
+                                .append(HEX_LOWER[c & 0xF]);
+                        last = i + 1;
                     } else if (c >= 0x80 && c <= 0x9f) {
                         // C1 controls are not printable YAML even quoted
                         // raw (NEL raw would read back as a line break),
                         // so escape them (issue #163).
-                        sb.append(String.format("\\u%04x", (int) c));
+                        if (i > last) sb.append(s, last, i);
+                        appendUnicodeEscape(sb, c);
+                        last = i + 1;
                     } else if (Character.isHighSurrogate(c)
-                            && i + 1 < s.length() && Character.isLowSurrogate(s.charAt(i + 1))) {
+                            && i + 1 < len && Character.isLowSurrogate(s.charAt(i + 1))) {
                         // Valid astral pair: raw UTF-8 round-trips, escaped form bloats.
-                        sb.append(c);
-                        sb.append(s.charAt(++i));
+                        i++;
                     } else if (Character.isSurrogate(c)) {
                         // Lone surrogate: raw output cannot survive UTF-8
                         // encoding (decodes as U+FFFD), so escape it (#138).
-                        sb.append(String.format("\\u%04x", (int) c));
-                    } else {
-                        sb.append(c);
+                        if (i > last) sb.append(s, last, i);
+                        appendUnicodeEscape(sb, c);
+                        last = i + 1;
                     }
                 }
             }
         }
+        if (last == 0) {
+            sb.append(s);
+        } else if (last < len) {
+            sb.append(s, last, len);
+        }
         sb.append('"');
+    }
+
+    private static void appendUnicodeEscape(StringBuilder sb, char c) {
+        sb.append("\\u")
+                .append(HEX_LOWER[(c >>> 12) & 0xF])
+                .append(HEX_LOWER[(c >>> 8) & 0xF])
+                .append(HEX_LOWER[(c >>> 4) & 0xF])
+                .append(HEX_LOWER[c & 0xF]);
     }
 }

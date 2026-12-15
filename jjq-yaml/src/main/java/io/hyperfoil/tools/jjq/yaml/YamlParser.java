@@ -1568,9 +1568,9 @@ final class YamlParser {
             if (vs >= ve) {
                 value = nestedBlockOrNull(keyCol, true);
             } else {
-                JqValue deferred = tryDeferPlainString(vs, ve, parentIndent,
-                        Integer.MAX_VALUE, true);
-                value = deferred != null ? deferred
+                JqValue fast = tryParsePlainScalarFast(vs, ve, parentIndent,
+                        Integer.MAX_VALUE, true, commented);
+                value = fast != null ? fast
                         : parseInlineMapValue(
                                 new String(d, vs, ve - vs, java.nio.charset.StandardCharsets.UTF_8),
                                 keyCol, parentIndent, commented);
@@ -1773,45 +1773,94 @@ final class YamlParser {
             if (seen != null && !seen.add(key)) {
                 throw new JqYamlException(key, line - 1);
             }
-            JqValue deferred = tryDeferPlainString(vs, ve, indent, Integer.MAX_VALUE, true);
-            putMapEntry(builder, merged, key, deferred != null ? deferred
-                    : parseMapValue(new String(d, vs, ve - vs, java.nio.charset.StandardCharsets.UTF_8),
-                            indent, commented));
+            JqValue value;
+            if (vs >= ve) {
+                value = nestedBlockOrNull(indent, true);
+            } else {
+                JqValue fast = tryParsePlainScalarFast(vs, ve, indent,
+                        Integer.MAX_VALUE, true, commented);
+                value = fast != null ? fast
+                        : parseMapValue(new String(d, vs, ve - vs, java.nio.charset.StandardCharsets.UTF_8),
+                                indent, commented);
+            }
+            putMapEntry(builder, merged, key, value);
         }
         return true;
     }
 
     /**
-     * A plain single-line value that needs no processing decodes lazily from
-     * the source range (jjq#96): no value substring, no conversion scans.
-     * Deferral is conservative — anything ambiguous falls through (null return)
-     * to the materializing path with identical results:
-     * <ul>
-     *   <li>first byte must be an ASCII letter outside bool initials
-     *       ({@code t,f,y,n,o} case-insensitive go the converting route),
-     *       {@code _}, {@code $}, or non-ASCII (never a keyword/number);</li>
-     *   <li>a top-level separator inside still rejects (ZCZ6 parity);</li>
-     *   <li>single-quoted doubling and backslash escapes never reach here
-     *       (only plain values qualify — the deferred path cannot unescape
-     *       YAML doubling);</li>
-     *   <li>a value that continues on following lines cannot defer (folding
-     *       would join them): sequence continuations past
-     *       {@code foldSeqIndent} count (AB8U parity; map values pass
-     *       {@code MAX_VALUE} since they never fold those).</li>
-     * </ul>
+     * Byte-range fast path for unambiguous single-line plain scalars:
+     * canonical decimal longs ({@code 0}, {@code -?[1-9][0-9]{0,17}}),
+     * canonical lowercase {@code true}/{@code false}/{@code null}/{@code ~},
+     * and clean plain strings (deferred via {@link JqString#deferredBytes}
+     * with no value substring or conversion scans).
+     *
+     * <p>Conservative by design — anything ambiguous (floats, non-canonical
+     * ints/booleans that attach source text, short bool-initial words, escapes
+     * needing JSON quoting, inline mapping colons, or multi-line continuations)
+     * returns {@code null} so the materializing path produces identical
+     * results. A trailing comment terminates plain scalars (BF9H parity), so
+     * {@code commented == true} skips the continuation lookahead.</p>
      */
-    private JqValue tryDeferPlainString(int vs, int ve, int indent, int foldSeqIndent,
-            boolean plainStrict) {
+    private JqValue tryParsePlainScalarFast(int vs, int ve, int indent, int foldSeqIndent,
+            boolean plainStrict, boolean commented) {
         if (vs >= ve) return null;
+        int len = ve - vs;
         byte c0 = d[vs];
-        if (c0 >= 0x80 || c0 == '_' || c0 == '$') {
-            // Cannot be a keyword, number, or indicator: defer.
+        // Fast path 1: canonical decimal integer (0, or -?[1-9][0-9]{0,17}).
+        if ((c0 >= '0' && c0 <= '9') || c0 == '-') {
+            if (c0 == '0') {
+                if (len != 1) return null;
+                if (!commented && valueContinues(indent, foldSeqIndent, plainStrict)) return null;
+                return JqNumber.of(0L);
+            }
+            boolean neg = c0 == '-';
+            int p = neg ? vs + 1 : vs;
+            int digits = ve - p;
+            if (digits < 1 || digits > 18) return null;
+            byte first = d[p];
+            if (first < '1' || first > '9') return null;
+            long val = first - '0';
+            for (int k = p + 1; k < ve; k++) {
+                int digit = d[k] - '0';
+                if (digit < 0 || digit > 9) return null;
+                val = val * 10 + digit;
+            }
+            if (!commented && valueContinues(indent, foldSeqIndent, plainStrict)) return null;
+            return JqNumber.of(neg ? -val : val);
+        }
+        // Fast path 2: canonical lowercase boolean / null keywords (no sourceText).
+        if (c0 == '~' && len == 1) {
+            if (!commented && valueContinues(indent, foldSeqIndent, plainStrict)) return null;
+            return JqNull.NULL;
+        }
+        if (len <= 5) {
+            if (len == 4 && c0 == 't' && d[vs + 1] == 'r' && d[vs + 2] == 'u' && d[vs + 3] == 'e') {
+                if (!commented && valueContinues(indent, foldSeqIndent, plainStrict)) return null;
+                return JqBoolean.TRUE;
+            }
+            if (len == 5 && c0 == 'f' && d[vs + 1] == 'a' && d[vs + 2] == 'l'
+                    && d[vs + 3] == 's' && d[vs + 4] == 'e') {
+                if (!commented && valueContinues(indent, foldSeqIndent, plainStrict)) return null;
+                return JqBoolean.FALSE;
+            }
+            if (len == 4 && c0 == 'n' && d[vs + 1] == 'u' && d[vs + 2] == 'l' && d[vs + 3] == 'l') {
+                if (!commented && valueContinues(indent, foldSeqIndent, plainStrict)) return null;
+                return JqNull.NULL;
+            }
+        }
+        // Fast path 3: plain deferred string. Every YAML bool/null keyword is
+        // <= 5 bytes, so longer t/f/y/n/o-initial values are unambiguously strings.
+        if (c0 < 0 || c0 == '_' || c0 == '$') {
+            // Non-ASCII UTF-8 lead byte, '_', or '$': never a keyword/number/indicator.
         } else if ((c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z')) {
-            switch (c0 | 0x20) {
-                case 't', 'f', 'y', 'n', 'o':
-                    return null;
-                default:
-                    break;
+            if (len <= 5) {
+                switch (c0 | 0x20) {
+                    case 't', 'f', 'y', 'n', 'o':
+                        return null;
+                    default:
+                        break;
+                }
             }
         } else {
             return null;
@@ -1828,7 +1877,7 @@ final class YamlParser {
             }
         }
         if (hasColon && findMappingColon(vs, ve) >= 0) return null;
-        if (valueContinues(indent, foldSeqIndent, plainStrict)) return null;
+        if (!commented && valueContinues(indent, foldSeqIndent, plainStrict)) return null;
         return JqString.deferredBytes(d, vs, ve, false);
     }
 
@@ -1853,7 +1902,7 @@ final class YamlParser {
         int ve = ce;
         while (ve > cs && (d[ve - 1] == ' ' || d[ve - 1] == '\t')) ve--;
         if (hasTrailingGap(d, cs, ve)) return null;
-        return tryDeferPlainString(cs, ve, indent, foldSeqIndent, plainStrict);
+        return tryParsePlainScalarFast(cs, ve, indent, foldSeqIndent, plainStrict, ce < le);
     }
 
     /**

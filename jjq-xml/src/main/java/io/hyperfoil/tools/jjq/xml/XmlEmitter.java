@@ -20,19 +20,33 @@ import io.hyperfoil.tools.jjq.value.JqValue;
  */
 final class XmlEmitter {
 
+    private static final boolean[] ASCII_NAME_START = new boolean[128];
+    private static final boolean[] ASCII_NAME_CHAR = new boolean[128];
+
+    static {
+        ASCII_NAME_START[':'] = true;
+        ASCII_NAME_START['_'] = true;
+        for (int c = 'A'; c <= 'Z'; c++) ASCII_NAME_START[c] = true;
+        for (int c = 'a'; c <= 'z'; c++) ASCII_NAME_START[c] = true;
+        System.arraycopy(ASCII_NAME_START, 0, ASCII_NAME_CHAR, 0, 128);
+        ASCII_NAME_CHAR['-'] = true;
+        ASCII_NAME_CHAR['.'] = true;
+        for (int c = '0'; c <= '9'; c++) ASCII_NAME_CHAR[c] = true;
+    }
+
     private XmlEmitter() {}
 
     static String toXml(JqValue value) {
         if (!(value instanceof JqObject root) || root.size() != 1) {
             throw new JqXmlException("XML needs a single root element object");
         }
-        StringBuilder sb = new StringBuilder();
+        StringBuilder sb = new StringBuilder(256);
         appendElement(sb, root.keyAt(0), root.valueAt(0));
         return sb.toString();
     }
 
     private static void appendElement(StringBuilder sb, String name, JqValue value) {
-        requireXmlName(name, "element");
+        requireXmlName(name, 0, "element");
         appendElementValidated(sb, name, value);
     }
 
@@ -44,8 +58,14 @@ final class XmlEmitter {
                 escapeText(sb, s.stringValue());
                 sb.append("</").append(name).append('>');
             }
-            case JqNumber n -> appendScalarText(sb, name, n.toJsonString());
-            case JqBoolean b -> appendScalarText(sb, name, b.toJsonString());
+            case JqNumber n -> {
+                sb.append('<').append(name).append('>');
+                n.appendTo(sb);
+                sb.append("</").append(name).append('>');
+            }
+            case JqBoolean b -> sb.append('<').append(name).append('>')
+                    .append(b.booleanValue() ? "true" : "false")
+                    .append("</").append(name).append('>');
             case JqArray arr -> {
                 for (int i = 0; i < arr.size(); i++) {
                     appendElementValidated(sb, name, arr.getElement(i));
@@ -55,27 +75,28 @@ final class XmlEmitter {
         }
     }
 
-    private static void appendScalarText(StringBuilder sb, String name, String text) {
-        sb.append('<').append(name).append('>');
-        escapeText(sb, text);
-        sb.append("</").append(name).append('>');
-    }
-
     private static void appendObject(StringBuilder sb, String name, JqObject obj) {
         sb.append('<').append(name);
-        for (int i = 0; i < obj.size(); i++) {
+        int size = obj.size();
+        int firstBody = -1;
+        for (int i = 0; i < size; i++) {
             String key = obj.keyAt(i);
             JqValue field = obj.valueAt(i);
             if (isAttribute(key, field)) {
-                String attrName = key.substring(1);
-                requireXmlName(attrName, "attribute");
-                sb.append(' ').append(attrName).append("=\"");
+                requireXmlName(key, 1, "attribute");
+                sb.append(' ').append(key, 1, key.length()).append("=\"");
                 escapeAttribute(sb, field.stringValue());
                 sb.append('"');
+            } else if (firstBody < 0) {
+                firstBody = i;
             }
         }
-        boolean hasBody = false;
-        for (int i = 0; i < obj.size(); i++) {
+        if (firstBody < 0) {
+            sb.append("/>");
+            return;
+        }
+        sb.append('>');
+        for (int i = firstBody; i < size; i++) {
             String key = obj.keyAt(i);
             JqValue field = obj.valueAt(i);
             if (isAttribute(key, field)) continue;
@@ -83,61 +104,59 @@ final class XmlEmitter {
                 if (!field.isString()) {
                     throw new JqXmlException("Non-scalar #text for <" + name + ">");
                 }
-                hasBody = true;
-                continue;
-            }
-            if (key.startsWith("@")) {
-                throw new JqXmlException("Key \"" + key + "\" is not representable in XML");
-            }
-            requireXmlName(key, "element");
-            hasBody = true;
-        }
-        if (!hasBody) {
-            sb.append("/>");
-            return;
-        }
-        sb.append('>');
-        for (int i = 0; i < obj.size(); i++) {
-            String key = obj.keyAt(i);
-            JqValue field = obj.valueAt(i);
-            if (isAttribute(key, field)) continue;
-            if (key.equals("#text")) {
                 escapeText(sb, field.stringValue());
-            } else if (field instanceof JqArray arr) {
-                // key was validated in the pass above; avoid re-validating it
-                // for every element of a repeated child array.
-                for (int j = 0; j < arr.size(); j++) {
-                    appendElementValidated(sb, key, arr.getElement(j));
-                }
+            } else if (key.startsWith("@")) {
+                throw new JqXmlException("Key \"" + key + "\" is not representable in XML");
             } else {
-                appendElementValidated(sb, key, field);
+                requireXmlName(key, 0, "element");
+                if (field instanceof JqArray arr) {
+                    for (int j = 0; j < arr.size(); j++) {
+                        appendElementValidated(sb, key, arr.getElement(j));
+                    }
+                } else {
+                    appendElementValidated(sb, key, field);
+                }
             }
         }
         sb.append("</").append(name).append('>');
     }
 
     /**
-     * Validate an XML 1.0 Name production ({@code NameStartChar (NameChar)*}).
-     * XML names cannot be escaped or quoted, so rejecting invalid names is the
-     * only safe emission behavior.
+     * Validate an XML 1.0 Name production ({@code NameStartChar (NameChar)*})
+     * starting at {@code start} in {@code name}. XML names cannot be escaped
+     * or quoted, so rejecting invalid names is the only safe emission behavior.
      */
-    private static void requireXmlName(String name, String kind) {
-        if (name == null || name.isEmpty()) {
-            throw new JqXmlException("Invalid XML " + kind + " name: \"" + name + "\"");
+    private static void requireXmlName(String name, int start, String kind) {
+        if (name == null || start >= name.length()) {
+            throw invalidName(name, start, kind);
         }
-        int i = 0;
-        int cp = name.codePointAt(0);
-        if (!isNameStartChar(cp)) {
-            throw new JqXmlException("Invalid XML " + kind + " name: \"" + name + "\"");
+        int len = name.length();
+        char c0 = name.charAt(start);
+        int i;
+        if (c0 < 128) {
+            if (!ASCII_NAME_START[c0]) throw invalidName(name, start, kind);
+            i = start + 1;
+        } else {
+            int cp = name.codePointAt(start);
+            if (!isNameStartChar(cp)) throw invalidName(name, start, kind);
+            i = start + Character.charCount(cp);
         }
-        i += Character.charCount(cp);
-        while (i < name.length()) {
-            cp = name.codePointAt(i);
-            if (!isNameChar(cp)) {
-                throw new JqXmlException("Invalid XML " + kind + " name: \"" + name + "\"");
+        while (i < len) {
+            char c = name.charAt(i);
+            if (c < 128) {
+                if (!ASCII_NAME_CHAR[c]) throw invalidName(name, start, kind);
+                i++;
+            } else {
+                int cp = name.codePointAt(i);
+                if (!isNameChar(cp)) throw invalidName(name, start, kind);
+                i += Character.charCount(cp);
             }
-            i += Character.charCount(cp);
         }
+    }
+
+    private static JqXmlException invalidName(String name, int start, String kind) {
+        String display = (name == null || start == 0) ? name : name.substring(start);
+        return new JqXmlException("Invalid XML " + kind + " name: \"" + display + "\"");
     }
 
     private static boolean isNameStartChar(int c) {
@@ -170,31 +189,51 @@ final class XmlEmitter {
     }
 
     private static boolean isAttribute(String key, JqValue field) {
-        return key.startsWith("@") && key.length() > 1 && field.isString();
+        return key.length() > 1 && key.charAt(0) == '@' && field.isString();
     }
 
     private static void escapeText(StringBuilder sb, String text) {
-        for (int i = 0; i < text.length(); i++) {
-            char c = text.charAt(i);
-            switch (c) {
-                case '&' -> sb.append("&amp;");
-                case '<' -> sb.append("&lt;");
-                case '>' -> sb.append("&gt;");
-                default -> sb.append(c);
+        int len = text.length();
+        int last = 0;
+        for (int i = 0; i < len; i++) {
+            String esc;
+            switch (text.charAt(i)) {
+                case '&' -> esc = "&amp;";
+                case '<' -> esc = "&lt;";
+                case '>' -> esc = "&gt;";
+                default -> { continue; }
             }
+            if (i > last) sb.append(text, last, i);
+            sb.append(esc);
+            last = i + 1;
+        }
+        if (last == 0) {
+            sb.append(text);
+        } else if (last < len) {
+            sb.append(text, last, len);
         }
     }
 
     private static void escapeAttribute(StringBuilder sb, String value) {
-        for (int i = 0; i < value.length(); i++) {
-            char c = value.charAt(i);
-            switch (c) {
-                case '&' -> sb.append("&amp;");
-                case '<' -> sb.append("&lt;");
-                case '>' -> sb.append("&gt;");
-                case '"' -> sb.append("&quot;");
-                default -> sb.append(c);
+        int len = value.length();
+        int last = 0;
+        for (int i = 0; i < len; i++) {
+            String esc;
+            switch (value.charAt(i)) {
+                case '&' -> esc = "&amp;";
+                case '<' -> esc = "&lt;";
+                case '>' -> esc = "&gt;";
+                case '"' -> esc = "&quot;";
+                default -> { continue; }
             }
+            if (i > last) sb.append(value, last, i);
+            sb.append(esc);
+            last = i + 1;
+        }
+        if (last == 0) {
+            sb.append(value);
+        } else if (last < len) {
+            sb.append(value, last, len);
         }
     }
 }

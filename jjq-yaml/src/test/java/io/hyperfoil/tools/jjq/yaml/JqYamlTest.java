@@ -1056,4 +1056,66 @@ class JqYamlTest {
                     "unique key " + i + " must not be interned");
         }
     }
+
+    @Test
+    void plainScalarFastPathMatchesMaterializingSemantics() {
+        String yaml = """
+                zero: 0
+                negZero: -0
+                pos: 123456789012345678
+                neg: -123456789012345678
+                nineteen: 9223372036854775807
+                octal: 007
+                hex: 0x10
+                commentedInt: 42 # inline comment
+                t: true
+                f: false
+                n: null
+                tilde: ~
+                upperTrue: True
+                longT: timeout-value
+                longF: frontend-app
+                longN: namespace-prod
+                longO: online-mode
+                longY: yellow-card
+                nonAscii: \u00e9clair
+                foldedInt: 123
+                  more
+                foldedBool: true
+                  story
+                items:
+                  - id: 7
+                    active: true
+                    note: none-yet
+                    empty: ~
+                """;
+        JqValue v = JqYaml.parse(yaml);
+        assertEquals(0L, v.getField("zero").longValue());
+        assertEquals(-0.0, v.getField("negZero").doubleValue());
+        assertEquals(123456789012345678L, v.getField("pos").longValue());
+        assertEquals(-123456789012345678L, v.getField("neg").longValue());
+        assertEquals(Long.MAX_VALUE, v.getField("nineteen").longValue());
+        assertEquals(7L, v.getField("octal").longValue());
+        assertEquals("007", ((io.hyperfoil.tools.jjq.value.JqNumber) v.getField("octal")).sourceText());
+        assertEquals(16L, v.getField("hex").longValue());
+        assertEquals(42L, v.getField("commentedInt").longValue());
+        assertEquals(io.hyperfoil.tools.jjq.value.JqBoolean.TRUE, v.getField("t"));
+        assertEquals(io.hyperfoil.tools.jjq.value.JqBoolean.FALSE, v.getField("f"));
+        assertTrue(v.getField("n").isNull());
+        assertTrue(v.getField("tilde").isNull());
+        assertEquals("True", ((io.hyperfoil.tools.jjq.value.JqBoolean) v.getField("upperTrue")).sourceText());
+        assertEquals("timeout-value", v.getField("longT").stringValue());
+        assertEquals("frontend-app", v.getField("longF").stringValue());
+        assertEquals("namespace-prod", v.getField("longN").stringValue());
+        assertEquals("online-mode", v.getField("longO").stringValue());
+        assertEquals("yellow-card", v.getField("longY").stringValue());
+        assertEquals("\u00e9clair", v.getField("nonAscii").stringValue());
+        assertEquals("123 more", v.getField("foldedInt").stringValue());
+        assertEquals("true story", v.getField("foldedBool").stringValue());
+        JqValue item = v.getField("items").getElement(0);
+        assertEquals(7L, item.getField("id").longValue());
+        assertEquals(io.hyperfoil.tools.jjq.value.JqBoolean.TRUE, item.getField("active"));
+        assertEquals("none-yet", item.getField("note").stringValue());
+        assertTrue(item.getField("empty").isNull());
+    }
 }

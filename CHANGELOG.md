@@ -21,6 +21,17 @@
 
 ### Changes
 
+- `jjq-xml`: pooled hardened StAX `XMLInputFactory` via `HybridPool`, reused
+  depth-indexed element frames with lazy attribute/child maps, direct
+  `getTextCharacters()` whitespace detection, and shared/interned element keys
+  in `XmlParser`; added ASCII name-validation table, bulk escape slices,
+  direct number emission, and 2-pass object traversal in `XmlEmitter`.
+- `jjq-yaml`: added a byte-range fast path for unambiguous plain scalars
+  (canonical longs, lowercase booleans/null, non-ASCII and >5-byte
+  `t`/`f`/`y`/`n`/`o` strings, and comment-terminated continuation skip) in
+  `YamlParser`; switched `YamlEmitter` to zero-allocation `keyAt`/`valueAt`
+  object iteration, bulk indentation/quoting slices, hex lookup escapes, and
+  direct `JqNumber.appendTo`.
 - `jjq-yaml` / `jjq-core`: `YamlParser` now parses plain inline map entries
   (`- key: value` first lines and continuation entries) through byte-range
   fast paths, avoiding line/MapEntry allocations and reusing the byte-range

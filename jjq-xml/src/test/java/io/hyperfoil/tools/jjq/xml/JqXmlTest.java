@@ -280,4 +280,45 @@ class JqXmlTest {
         String xml = "<?xml version=\"1.0\" encoding=\"UTF-16\"?><r>caf\u00e9</r>";
         assertEquals("{\"r\":\"caf\u00e9\"}", JqXml.parse(xml).toJsonString());
     }
+
+    @Test
+    void pooledFactorySurvivesFailureAndSharesRepeatedElementKeys() {
+        assertThrows(JqXmlException.class, () -> JqXml.parse("<broken>"));
+        String xml = """
+                <items>
+                  <item id="1"><name>alpha</name><count>10</count></item>
+                  <item id="2"><name>beta</name><count>20</count></item>
+                  <item id="3"><name>gamma</name><count>30</count></item>
+                </items>
+                """;
+        JqValue doc = JqXml.parse(xml, XmlOptions.COERCE_NUMBERS);
+        JqValue items = doc.getField("items").getField("item");
+        assertEquals(3, items.size());
+        assertTrue(((JqObject) items.getElement(0)).sharesKeysWith((JqObject) items.getElement(1)));
+        assertTrue(((JqObject) items.getElement(1)).sharesKeysWith((JqObject) items.getElement(2)));
+        assertEquals(10L, items.getElement(0).getField("count").longValue());
+        assertEquals("gamma", items.getElement(2).getField("name").stringValue());
+    }
+
+    @Test
+    void emitHandlesAttributesAfterChildrenNumbersBooleansAndEscapes() {
+        JqValue tree = JqObject.builder()
+                .put("root", JqObject.builder()
+                        .put("child", 42L)
+                        .put("flag", true)
+                        .put("ratio", 1.5)
+                        .put("@id", "a&\"b")
+                        .put("clean", "plain-text")
+                        .put("mixed", "x<y>z&w")
+                        .build())
+                .build();
+        assertEquals("<root id=\"a&amp;&quot;b\"><child>42</child><flag>true</flag>"
+                + "<ratio>1.5</ratio><clean>plain-text</clean><mixed>x&lt;y&gt;z&amp;w</mixed></root>",
+                JqXml.toXml(tree));
+        // Attribute-only element uses self-closing tag in one pass.
+        JqValue attrOnly = JqObject.builder()
+                .put("tag", JqObject.builder().put("@k", "v").build())
+                .build();
+        assertEquals("<tag k=\"v\"/>", JqXml.toXml(attrOnly));
+    }
 }

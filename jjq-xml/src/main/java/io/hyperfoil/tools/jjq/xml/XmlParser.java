@@ -1,23 +1,23 @@
 package io.hyperfoil.tools.jjq.xml;
 
+import io.hyperfoil.tools.jjq.value.HybridPool;
 import io.hyperfoil.tools.jjq.value.JqArray;
-import io.hyperfoil.tools.jjq.value.JqBoolean;
 import io.hyperfoil.tools.jjq.value.JqNull;
 import io.hyperfoil.tools.jjq.value.JqNumber;
 import io.hyperfoil.tools.jjq.value.JqObject;
 import io.hyperfoil.tools.jjq.value.JqString;
 import io.hyperfoil.tools.jjq.value.JqValue;
+import io.hyperfoil.tools.jjq.value.JqValues;
 
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.PushbackInputStream;
 import java.io.StringReader;
 import java.math.BigDecimal;
-import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Map;
 import javax.xml.XMLConstants;
 import javax.xml.stream.Location;
 import javax.xml.stream.XMLInputFactory;
@@ -37,6 +37,14 @@ final class XmlParser {
 
     /** Mirror of the JSON parser depth cap: nesting past this is rejected. */
     private static final int MAX_DEPTH = 10_000;
+
+    /**
+     * Pooled hardened StAX factories: ThreadLocal on platform threads (zero
+     * atomics) and bounded striped stack on virtual threads. Avoids recreating
+     * and reconfiguring XMLInputFactory on every parse.
+     */
+    private static final HybridPool<XMLInputFactory> FACTORY_POOL =
+            new HybridPool<>(XmlParser::newHardenedFactory, f -> true);
 
     private XmlParser() {}
 
@@ -62,11 +70,14 @@ final class XmlParser {
         } catch (IOException e) {
             throw new JqXmlException("Invalid XML: " + e.getMessage());
         }
+        XMLInputFactory factory = FACTORY_POOL.acquire();
         XMLStreamReader reader;
         try {
-            reader = hardenedFactory().createXMLStreamReader(pushback);
+            reader = factory.createXMLStreamReader(pushback);
         } catch (XMLStreamException e) {
             throw failure("Invalid XML", e);
+        } finally {
+            FACTORY_POOL.release(factory);
         }
         try {
             return parseEvents(reader, options);
@@ -78,11 +89,14 @@ final class XmlParser {
     private static JqValue parseReader(String xml, XmlOptions options) {
         // String content is already decoded: a Reader keeps the parser from
         // reinterpreting bytes against an encoding declaration.
+        XMLInputFactory factory = FACTORY_POOL.acquire();
         XMLStreamReader reader;
         try {
-            reader = hardenedFactory().createXMLStreamReader(new StringReader(xml));
+            reader = factory.createXMLStreamReader(new StringReader(xml));
         } catch (XMLStreamException e) {
             throw failure("Invalid XML", e);
+        } finally {
+            FACTORY_POOL.release(factory);
         }
         try {
             return parseEvents(reader, options);
@@ -97,7 +111,7 @@ final class XmlParser {
      * reports a DTD event on this JDK, so {@link #parseEvents} also rejects
      * DOCTYPE and entity references at the event level.
      */
-    private static XMLInputFactory hardenedFactory() throws XMLStreamException {
+    private static XMLInputFactory newHardenedFactory() {
         XMLInputFactory factory = XMLInputFactory.newDefaultFactory();
         factory.setProperty(XMLInputFactory.SUPPORT_DTD, false);
         factory.setProperty(XMLInputFactory.IS_SUPPORTING_EXTERNAL_ENTITIES, false);
@@ -125,77 +139,115 @@ final class XmlParser {
     }
 
     private static final class Frame {
-        final String name;
-        final Map<String, JqValue> attrs = new LinkedHashMap<>();
-        final Map<String, Object> kids = new LinkedHashMap<>();
+        String name;
+        LinkedHashMap<String, JqValue> attrs;
+        LinkedHashMap<String, Object> kids;
         final StringBuilder text = new StringBuilder();
+        boolean hasNonWhitespace;
 
-        Frame(String name) {
+        void reset(String name) {
             this.name = name;
+            if (attrs != null) attrs.clear();
+            if (kids != null) kids.clear();
+            text.setLength(0);
+            hasNonWhitespace = false;
+        }
+
+        void putAttr(String key, JqValue value) {
+            if (attrs == null) attrs = new LinkedHashMap<>(4);
+            attrs.put(key, value);
+        }
+
+        @SuppressWarnings("unchecked")
+        void addKid(String key, JqValue child) {
+            if (kids == null) kids = new LinkedHashMap<>(8);
+            Object existing = kids.get(key);
+            if (existing == null) {
+                kids.put(key, child);
+            } else if (existing instanceof List) {
+                ((List<JqValue>) existing).add(child);
+            } else {
+                List<JqValue> repeated = new ArrayList<>(4);
+                repeated.add((JqValue) existing);
+                repeated.add(child);
+                kids.put(key, repeated);
+            }
         }
     }
 
-    @SuppressWarnings("unchecked")
     private static JqValue parseEvents(XMLStreamReader reader, XmlOptions options) {
-        ArrayDeque<Frame> stack = new ArrayDeque<>();
-        JqValue root = null;
+        Frame[] stack = new Frame[16];
         int depth = 0;
+        JqValue root = null;
+        String[][] previousKeys = new String[1][];
         try {
             while (reader.hasNext()) {
                 int event = reader.next();
                 switch (event) {
                     case XMLStreamConstants.START_ELEMENT -> {
-                        if (++depth > MAX_DEPTH) {
+                        if (depth >= MAX_DEPTH) {
                             throw new JqXmlException("XML nesting past " + MAX_DEPTH, lineOf(reader),
                                     columnOf(reader));
                         }
-                        Frame frame = new Frame(qualified(reader.getPrefix(), reader.getLocalName()));
+                        if (depth == stack.length) {
+                            stack = Arrays.copyOf(stack, Math.min(stack.length * 2, MAX_DEPTH));
+                        }
+                        Frame frame = stack[depth];
+                        if (frame == null) {
+                            frame = new Frame();
+                            stack[depth] = frame;
+                        }
+                        frame.reset(internQualified(reader.getPrefix(), reader.getLocalName()));
                         int namespaces = reader.getNamespaceCount();
                         for (int i = 0; i < namespaces; i++) {
                             String prefix = reader.getNamespacePrefix(i);
-                            String key = prefix == null ? "@xmlns" : "@xmlns:" + prefix;
-                            frame.attrs.put(key, JqString.of(reader.getNamespaceURI(i)));
+                            String key = prefix == null ? "@xmlns"
+                                    : JqValues.internFieldName("@xmlns:" + prefix);
+                            frame.putAttr(key, JqString.of(reader.getNamespaceURI(i)));
                         }
                         int attrs = reader.getAttributeCount();
                         for (int i = 0; i < attrs; i++) {
-                            String key = "@" + qualified(reader.getAttributePrefix(i),
-                                    reader.getAttributeLocalName(i));
-                            frame.attrs.put(key, scalar(reader.getAttributeValue(i), options));
+                            String key = JqValues.internFieldName("@" + qualified(
+                                    reader.getAttributePrefix(i), reader.getAttributeLocalName(i)));
+                            frame.putAttr(key, scalar(reader.getAttributeValue(i), options));
                         }
-                        stack.push(frame);
+                        depth++;
                     }
                     case XMLStreamConstants.CHARACTERS, XMLStreamConstants.CDATA,
                             XMLStreamConstants.SPACE -> {
-                        if (!stack.isEmpty()) {
-                            stack.peek().text.append(reader.getText());
+                        if (depth > 0) {
+                            int len = reader.getTextLength();
+                            if (len > 0) {
+                                Frame top = stack[depth - 1];
+                                char[] chars = reader.getTextCharacters();
+                                int start = reader.getTextStart();
+                                if (!top.hasNonWhitespace) {
+                                    for (int i = start, end = start + len; i < end; i++) {
+                                        if (!Character.isWhitespace(chars[i])) {
+                                            top.hasNonWhitespace = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                top.text.append(chars, start, len);
+                            }
                         }
                     }
                     case XMLStreamConstants.END_ELEMENT -> {
-                        if (stack.isEmpty()) {
+                        if (depth == 0) {
                             throw new JqXmlException("Unbalanced end tag", lineOf(reader),
                                     columnOf(reader));
                         }
-                        Frame done = stack.pop();
-                        depth--;
-                        JqValue built = buildElement(done, options);
-                        if (stack.isEmpty()) {
+                        Frame done = stack[--depth];
+                        JqValue built = buildElement(done, options, previousKeys);
+                        if (depth == 0) {
                             if (root != null) {
                                 throw new JqXmlException("Multiple root elements", lineOf(reader),
                                         columnOf(reader));
                             }
-                            root = JqObject.builder(1).putUnchecked(done.name, built).build();
+                            root = JqObject.of(done.name, built);
                         } else {
-                            Object existing = stack.peek().kids.get(done.name);
-                            if (existing == null) {
-                                stack.peek().kids.put(done.name, built);
-                            } else if (existing instanceof List) {
-                                ((List<JqValue>) existing).add(built);
-                            } else {
-                                List<JqValue> repeated = new ArrayList<>(4);
-                                repeated.add((JqValue) existing);
-                                repeated.add(built);
-                                stack.peek().kids.put(done.name, repeated);
-                            }
+                            stack[depth - 1].addKid(done.name, built);
                         }
                     }
                     case XMLStreamConstants.DTD -> throw new JqXmlException("DOCTYPE is not supported",
@@ -211,34 +263,69 @@ final class XmlParser {
         } catch (XMLStreamException e) {
             throw failure("Invalid XML", e);
         }
-        if (!stack.isEmpty()) {
-            throw new JqXmlException("Unclosed element <" + stack.peek().name + ">", -1, -1);
+        if (depth > 0) {
+            throw new JqXmlException("Unclosed element <" + stack[depth - 1].name + ">", -1, -1);
         }
         return root == null ? JqNull.NULL : root;
     }
 
     @SuppressWarnings("unchecked")
-    private static JqValue buildElement(Frame frame, XmlOptions options) {
-        String text = frame.text.toString();
-        if (frame.kids.isEmpty() && frame.attrs.isEmpty()) {
-            return text.isEmpty() || text.isBlank() ? JqNull.NULL : scalar(text, options);
+    private static JqValue buildElement(Frame frame, XmlOptions options, String[][] previousKeys) {
+        int attrCount = frame.attrs == null ? 0 : frame.attrs.size();
+        int kidCount = frame.kids == null ? 0 : frame.kids.size();
+        if (kidCount == 0 && attrCount == 0) {
+            return frame.hasNonWhitespace ? scalar(frame.text.toString(), options) : JqNull.NULL;
         }
-        var builder = JqObject.builder(frame.attrs.size() + frame.kids.size() + 1);
-        for (var attr : frame.attrs.entrySet()) {
-            builder.putUnchecked(attr.getKey(), attr.getValue());
+        int total = attrCount + kidCount + (frame.hasNonWhitespace ? 1 : 0);
+        String[] prev = previousKeys[0];
+        String[] keys = (prev != null && prev.length == total) ? null : new String[total];
+        JqValue[] values = new JqValue[total];
+        int idx = 0;
+        if (attrCount > 0) {
+            for (var attr : frame.attrs.entrySet()) {
+                String k = attr.getKey();
+                if (keys == null && prev[idx] != k) {
+                    keys = new String[total];
+                    System.arraycopy(prev, 0, keys, 0, idx);
+                }
+                if (keys != null) keys[idx] = k;
+                values[idx++] = attr.getValue();
+            }
         }
-        for (var kid : frame.kids.entrySet()) {
-            Object value = kid.getValue();
-            builder.putUnchecked(kid.getKey(),
-                    value instanceof List ? JqArray.of((List<JqValue>) value) : (JqValue) value);
+        if (kidCount > 0) {
+            for (var kid : frame.kids.entrySet()) {
+                String k = kid.getKey();
+                if (keys == null && prev[idx] != k) {
+                    keys = new String[total];
+                    System.arraycopy(prev, 0, keys, 0, idx);
+                }
+                if (keys != null) keys[idx] = k;
+                Object value = kid.getValue();
+                values[idx++] = value instanceof List
+                        ? JqArray.of((List<JqValue>) value) : (JqValue) value;
+            }
         }
         // Whitespace-only text between child elements is formatting, not
         // data; anything else is kept verbatim (mixed content concatenates
         // in document order, order itself is not preserved).
-        if (!text.isBlank()) {
-            builder.putUnchecked("#text", scalar(text, options));
+        if (frame.hasNonWhitespace) {
+            String k = "#text";
+            if (keys == null && prev[idx] != k) {
+                keys = new String[total];
+                System.arraycopy(prev, 0, keys, 0, idx);
+            }
+            if (keys != null) keys[idx] = k;
+            values[idx++] = scalar(frame.text.toString(), options);
         }
-        return builder.build();
+        if (keys == null) {
+            return JqObject.ofArrays(prev, values, total);
+        }
+        previousKeys[0] = keys;
+        return JqObject.ofArrays(keys, values, total);
+    }
+
+    private static String internQualified(String prefix, String local) {
+        return JqValues.internFieldName(qualified(prefix, local));
     }
 
     private static String qualified(String prefix, String local) {
@@ -276,8 +363,7 @@ final class XmlParser {
         if (intEnd == intStart || i != n) return JqString.of(text);
         // Canonical-shape gate (the `001` trap): a leading zero is only
         // valid alone, and `+` never renders back.
-        String digits = text.substring(intStart, intEnd);
-        if (digits.length() > 1 && digits.charAt(0) == '0') return JqString.of(text);
+        if (intEnd - intStart > 1 && text.charAt(intStart) == '0') return JqString.of(text);
         if (text.charAt(0) == '+') return JqString.of(text);
         if (!frac && !exp) {
             try {
