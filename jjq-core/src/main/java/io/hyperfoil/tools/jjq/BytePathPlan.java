@@ -6,6 +6,8 @@ import io.hyperfoil.tools.jjq.value.JqNumber;
 import io.hyperfoil.tools.jjq.value.JqString;
 import io.hyperfoil.tools.jjq.value.JqValue;
 import io.hyperfoil.tools.jjq.value.JqValues;
+import io.hyperfoil.tools.jjq.value.OnDemandPlan;
+import io.hyperfoil.tools.jjq.value.BytOutput;
 
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -98,6 +100,25 @@ final class BytePathPlan {
     final byte[] predStringBytes;
     // Reduction op for COLLECT_REDUCE
     final int reduceOp;
+    // Composable v2 plan for direct bytes output and wider queries (issue #313).
+    private OnDemandPlan composable;
+
+    private BytePathPlan(OnDemandPlan composable) {
+        this.kind = null;
+        this.fields = null;
+        this.indices = null;
+        this.tailFields = null;
+        this.tailIndices = null;
+        this.outKeys = null;
+        this.srcFields = null;
+        this.predFields = null;
+        this.predIndices = null;
+        this.predOp = OP_NONE;
+        this.predConst = null;
+        this.predStringBytes = null;
+        this.reduceOp = REDUCE_NONE;
+        this.composable = composable;
+    }
 
     private BytePathPlan(Kind kind, byte[][] fields, int[] indices,
                          byte[][] tailFields, int[] tailIndices,
@@ -138,6 +159,7 @@ final class BytePathPlan {
 
     /** Execute this plan on raw UTF-8 JSON bytes, or return {@code null} to fall back. */
     JqValue execute(byte[] bytes, int offset, int length) {
+        if (kind == null) return null;
         return switch (kind) {
             case CHAIN -> JqValues.extractPath(bytes, offset, length, fields, indices);
             case COLLECT_FIELD -> JqValues.extractCollectField(bytes, offset, length,
@@ -163,6 +185,7 @@ final class BytePathPlan {
 
     /** Execute this plan directly over a {@link JqDocument} tape, or return {@code null} to fall back. */
     JqValue execute(JqDocument doc) {
+        if (kind == null) return null;
         return switch (kind) {
             case CHAIN -> JqValues.extractPath(doc, fields, indices);
             case COLLECT_FIELD -> JqValues.extractCollectField(doc,
@@ -187,6 +210,68 @@ final class BytePathPlan {
     }
 
     static BytePathPlan compile(JqExpr ast) {
+        BytePathPlan legacy = compileLegacy(ast);
+        OnDemandPlan onDemand = OnDemandPlan.compile(ast);
+        if (legacy == null) {
+            return onDemand == null ? null : new BytePathPlan(onDemand);
+        }
+        legacy.composable = onDemand;
+        return legacy;
+    }
+
+    boolean hasComposable() {
+        return composable != null;
+    }
+
+    int emitToBytes(byte[] json, int offset, int length, BytOutput out, boolean previousOutput) {
+        return composable == null ? -1 : composable.emitToBytes(json, offset, length, out, previousOutput);
+    }
+
+    int emitToBytes(byte[] json, int offset, int length, BytOutput out, boolean previousOutput,
+                    OnDemandPlan.Session session) {
+        return composable == null ? -1
+                : composable.emitToBytes(json, offset, length, out, previousOutput, session);
+    }
+
+    int emitToBytesStrict(byte[] json, int offset, int length, BytOutput out,
+                          boolean previousOutput,
+                          io.hyperfoil.tools.jjq.value.ParseOptions options) {
+        return composable == null ? -1
+                : composable.emitToBytesStrict(json, offset, length, out, previousOutput, options);
+    }
+
+    int emitToBytesStrict(byte[] json, int offset, int length, BytOutput out,
+                          boolean previousOutput,
+                          io.hyperfoil.tools.jjq.value.ParseOptions options,
+                          OnDemandPlan.Session session) {
+        return composable == null ? -1
+                : composable.emitToBytesStrict(json, offset, length, out, previousOutput, options, session);
+    }
+
+    int emitToBytesAndGetEnd(byte[] json, int offset, int length, BytOutput out,
+                             boolean previousOutput, OnDemandPlan.Session session, int[] endOut) {
+        return composable == null ? -1
+                : composable.emitToBytesAndGetEnd(json, offset, length, out, previousOutput, session, endOut);
+    }
+
+    int emitToBytesStrictAndGetEnd(byte[] json, int offset, int length, BytOutput out,
+                                   boolean previousOutput,
+                                   io.hyperfoil.tools.jjq.value.ParseOptions options,
+                                   OnDemandPlan.Session session, int[] endOut) {
+        return composable == null ? -1
+                : composable.emitToBytesStrictAndGetEnd(json, offset, length, out,
+                        previousOutput, options, session, endOut);
+    }
+
+    OnDemandPlan.Session newByteSession() {
+        return composable == null ? null : composable.newByteSession();
+    }
+
+    List<JqValue> emitValues(byte[] json, int offset, int length, int limit) {
+        return composable == null ? null : composable.emitValues(json, offset, length, limit);
+    }
+
+    private static BytePathPlan compileLegacy(JqExpr ast) {
         // 1. Try plain field/index chain: .user, .a.b[0].c
         StepList chain = new StepList();
         if (extractChain(ast, chain) && !chain.isEmpty()) {

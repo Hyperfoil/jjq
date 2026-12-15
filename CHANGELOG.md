@@ -11,6 +11,19 @@
   `appendJsonBytesBody` key writes use packed big-endian `int`/`long`
   constants (`BytOutput.writeKey4` / `writeKey8`) instead of aliasing
   `System.arraycopy`, with a `byte[]` fallback for keys outside 4..16 bytes.
+- `jjq-core`: added a composable on-demand query plan (`OnDemandPlan`) and
+  direct bytes-to-bytes output APIs (issue #313). Multi-output filters such
+  as `.statuses[] | {id, name: .user.name}` and compound `select(...)`
+  predicates over `has`/`not`/`and`/`or`, nested projections, comma,
+  optional `?`, array construction, literals, and `length` execute directly
+  on raw UTF-8 bytes. `JqProgram.applyAll(byte[])`, `applyToBytes`,
+  `applyStrictToBytes`, `applyStreamToBytes`/`applyStreamStrictToBytes`, and
+  `applyArrayStreamToBytes` emit compact raw slices for clean strings and
+  canonical integers without `JqValue` allocation, restore the output mark
+  on any fallback, and validate skipped syntax so malformed input matches VM
+  errors byte-for-byte; strict emission is paired with
+  `StrictByteValidator`/`jjq-vector` validation. Added differential tests
+  (`OnDemandPlanTest`) and JMH rows (`JqOnDemandBenchmark`).
 
 ## [0.3.0] - 2026-12-15
 

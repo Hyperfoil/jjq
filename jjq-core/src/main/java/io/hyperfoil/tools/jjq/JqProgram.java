@@ -14,6 +14,7 @@ import io.hyperfoil.tools.jjq.vm.VirtualMachine;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 import java.util.function.Consumer;
 import java.util.stream.Stream;
 import java.util.stream.StreamSupport;
@@ -189,12 +190,271 @@ public final class JqProgram {
         }
         BytePathPlan plan = this.bytePathPlan;
         if (plan != null) {
-            JqValue extracted = plan.execute(json, offset, length);
-            if (extracted != null) {
-                return extracted;
+            if (plan.kind != null) {
+                JqValue extracted = plan.execute(json, offset, length);
+                if (extracted != null) {
+                    return extracted;
+                }
+            }
+            if (plan.hasComposable()) {
+                List<JqValue> values = plan.emitValues(json, offset, length, 1);
+                if (values != null) {
+                    return values.isEmpty() ? JqNull.NULL : values.getFirst();
+                }
             }
         }
         return apply(JqValues.parse(json, offset, length));
+    }
+
+    /**
+     * Execute this program against UTF-8 JSON bytes and return all outputs.
+     *
+     * <p>Uses the composable on-demand plan for supported shapes, including
+     * multi-output filters such as {@code .statuses[] | {id, name: .user.name}}
+     * and compound {@code select(...)} projections, without full tree
+     * materialization. Unsupported shapes fall back to the VM.</p>
+     *
+     * @param json UTF-8 encoded JSON bytes
+     * @return list of outputs (empty when the filter produces no output)
+     */
+    public List<JqValue> applyAll(byte[] json) {
+        Objects.requireNonNull(json, "json");
+        return applyAll(json, 0, json.length);
+    }
+
+    /**
+     * Slice variant of {@link #applyAll(byte[])}.
+     *
+     * @param json   UTF-8 encoded JSON buffer
+     * @param offset start offset (inclusive)
+     * @param length slice length in bytes
+     * @return list of outputs
+     */
+    public List<JqValue> applyAll(byte[] json, int offset, int length) {
+        Objects.requireNonNull(json, "json");
+        Objects.checkFromIndexSize(offset, length, json.length);
+        if (shape == ProgramShape.IDENTITY) {
+            return List.of(JqValues.parse(json, offset, length));
+        }
+        BytePathPlan plan = this.bytePathPlan;
+        if (plan != null) {
+            if (plan.hasComposable()) {
+                List<JqValue> values = plan.emitValues(json, offset, length, 0);
+                if (values != null) {
+                    return values;
+                }
+            } else if (plan.kind != null) {
+                JqValue extracted = plan.execute(json, offset, length);
+                if (extracted != null) {
+                    return List.of(extracted);
+                }
+            }
+        }
+        return applyAll(JqValues.parse(json, offset, length));
+    }
+
+    /**
+     * Strict variant of {@link #applyAll(byte[])}.
+     *
+     * @param json    UTF-8 encoded JSON bytes
+     * @param options strict parsing options
+     * @return list of outputs
+     */
+    public List<JqValue> applyAllStrict(byte[] json, io.hyperfoil.tools.jjq.value.ParseOptions options) {
+        Objects.requireNonNull(json, "json");
+        return applyAllStrict(json, 0, json.length, options);
+    }
+
+    /**
+     * Slice variant of {@link #applyAllStrict(byte[], io.hyperfoil.tools.jjq.value.ParseOptions)}.
+     *
+     * @param json    UTF-8 encoded JSON buffer
+     * @param offset  start offset (inclusive)
+     * @param length  slice length in bytes
+     * @param options strict parsing options
+     * @return list of outputs
+     */
+    public List<JqValue> applyAllStrict(byte[] json, int offset, int length,
+                                        io.hyperfoil.tools.jjq.value.ParseOptions options) {
+        Objects.requireNonNull(json, "json");
+        Objects.requireNonNull(options, "options");
+        Objects.checkFromIndexSize(offset, length, json.length);
+        if (shape == ProgramShape.IDENTITY) {
+            return List.of(JqValues.parseStrict(json, offset, length, options));
+        }
+        BytePathPlan plan = this.bytePathPlan;
+        if (plan != null
+                && options.duplicatePolicy()
+                == io.hyperfoil.tools.jjq.value.ParseOptions.DuplicatePolicy.TRUST_UNIQUE) {
+            try {
+                List<JqValue> values = null;
+                if (plan.hasComposable()) {
+                    values = plan.emitValues(json, offset, length, 0);
+                } else if (plan.kind != null) {
+                    JqValue extracted = plan.execute(json, offset, length);
+                    if (extracted != null) values = List.of(extracted);
+                }
+                if (values != null && JqValues.strictValidate(json, offset, length, options)) {
+                    return values;
+                }
+            } catch (RuntimeException | StackOverflowError ignored) {
+                // fall through to the full strict parse below for exact errors/output
+            }
+        }
+        return applyAll(JqValues.parseStrict(json, offset, length, options));
+    }
+
+    // ========================================================================
+    //  Direct bytes-to-bytes output (issue #313)
+    // ========================================================================
+
+    /**
+     * Apply this program to UTF-8 JSON bytes and append compact outputs to
+     * {@code out}. Multiple outputs are separated by {@code '\n'}.
+     *
+     * <p>Supported composable plans emit clean strings and numbers straight
+     * from their input slices; on fallback the buffer is restored and the VM
+     * path produces the exact jq result/error.</p>
+     *
+     * @param json UTF-8 encoded JSON bytes
+     * @param out  destination byte buffer
+     */
+    public void applyToBytes(byte[] json, BytOutput out) {
+        Objects.requireNonNull(json, "json");
+        applyToBytes(json, 0, json.length, out);
+    }
+
+    /**
+     * Slice variant of {@link #applyToBytes(byte[], BytOutput)}.
+     *
+     * @param json   UTF-8 encoded JSON buffer
+     * @param offset start offset (inclusive)
+     * @param length slice length in bytes
+     * @param out    destination byte buffer
+     */
+    public void applyToBytes(byte[] json, int offset, int length, BytOutput out) {
+        Objects.requireNonNull(json, "json");
+        Objects.requireNonNull(out, "out");
+        Objects.checkFromIndexSize(offset, length, json.length);
+        BytePathPlan plan = this.bytePathPlan;
+        if (shape != ProgramShape.IDENTITY && plan != null && plan.hasComposable()) {
+            boolean previousOutput = out.size() > 0;
+            if (plan.emitToBytes(json, offset, length, out, previousOutput) >= 0) {
+                return;
+            }
+        }
+        List<JqValue> results = applyAll(JqValues.parse(json, offset, length));
+        appendResultsToBytes(out, results);
+    }
+
+    /**
+     * Convenience returning a fresh byte array with the compact outputs
+     * (newline-separated for multi-output filters).
+     *
+     * @param json UTF-8 encoded JSON bytes
+     * @return output bytes
+     */
+    public byte[] applyToBytes(byte[] json) {
+        Objects.requireNonNull(json, "json");
+        return applyToBytes(json, 0, json.length);
+    }
+
+    /**
+     * Slice variant returning a fresh output byte array.
+     *
+     * @param json   UTF-8 encoded JSON buffer
+     * @param offset start offset (inclusive)
+     * @param length slice length in bytes
+     * @return output bytes
+     */
+    public byte[] applyToBytes(byte[] json, int offset, int length) {
+        Objects.requireNonNull(json, "json");
+        Objects.checkFromIndexSize(offset, length, json.length);
+        BytOutput out = new BytOutput(Math.max(32, Math.min(length, 1 << 20)));
+        applyToBytes(json, offset, length, out);
+        return out.toByteArray();
+    }
+
+    /**
+     * Strict-mode variant of {@link #applyToBytes(byte[], BytOutput)}.
+     * Fast on-demand emission is gated by
+     * {@link io.hyperfoil.tools.jjq.value.ParseOptions.DuplicatePolicy#TRUST_UNIQUE}
+     * and whole-document strict validation; otherwise the full strict parser
+     * and VM path are used.
+     *
+     * @param json    UTF-8 encoded JSON bytes
+     * @param options strict parsing options
+     * @param out     destination byte buffer
+     */
+    public void applyStrictToBytes(byte[] json, io.hyperfoil.tools.jjq.value.ParseOptions options,
+                                   BytOutput out) {
+        Objects.requireNonNull(json, "json");
+        applyStrictToBytes(json, 0, json.length, options, out);
+    }
+
+    /**
+     * Slice variant of {@link #applyStrictToBytes(byte[], io.hyperfoil.tools.jjq.value.ParseOptions, BytOutput)}.
+     *
+     * @param json    UTF-8 encoded JSON buffer
+     * @param offset  start offset (inclusive)
+     * @param length  slice length in bytes
+     * @param options strict parsing options
+     * @param out     destination byte buffer
+     */
+    public void applyStrictToBytes(byte[] json, int offset, int length,
+                                   io.hyperfoil.tools.jjq.value.ParseOptions options,
+                                   BytOutput out) {
+        Objects.requireNonNull(json, "json");
+        Objects.requireNonNull(options, "options");
+        Objects.requireNonNull(out, "out");
+        Objects.checkFromIndexSize(offset, length, json.length);
+        BytePathPlan plan = this.bytePathPlan;
+        if (shape != ProgramShape.IDENTITY && plan != null && plan.hasComposable()) {
+            boolean previousOutput = out.size() > 0;
+            if (plan.emitToBytesStrict(json, offset, length, out, previousOutput, options) >= 0) {
+                return;
+            }
+        }
+        List<JqValue> results = applyAll(JqValues.parseStrict(json, offset, length, options));
+        appendResultsToBytes(out, results);
+    }
+
+    /**
+     * Convenience strict variant returning a fresh output byte array.
+     *
+     * @param json    UTF-8 encoded JSON bytes
+     * @param options strict parsing options
+     * @return output bytes
+     */
+    public byte[] applyStrictToBytes(byte[] json, io.hyperfoil.tools.jjq.value.ParseOptions options) {
+        Objects.requireNonNull(json, "json");
+        return applyStrictToBytes(json, 0, json.length, options);
+    }
+
+    /**
+     * Slice variant returning a fresh output byte array.
+     *
+     * @param json    UTF-8 encoded JSON buffer
+     * @param offset  start offset (inclusive)
+     * @param length  slice length in bytes
+     * @param options strict parsing options
+     * @return output bytes
+     */
+    public byte[] applyStrictToBytes(byte[] json, int offset, int length,
+                                     io.hyperfoil.tools.jjq.value.ParseOptions options) {
+        Objects.requireNonNull(json, "json");
+        Objects.requireNonNull(options, "options");
+        Objects.checkFromIndexSize(offset, length, json.length);
+        BytOutput out = new BytOutput(Math.max(32, Math.min(length, 1 << 20)));
+        applyStrictToBytes(json, offset, length, options, out);
+        return out.toByteArray();
+    }
+
+    private static void appendResultsToBytes(BytOutput out, List<JqValue> results) {
+        for (JqValue value : results) {
+            if (out.size() > 0) out.writeByte('\n');
+            value.appendToBytes(out);
+        }
     }
 
     /**
@@ -243,7 +503,16 @@ public final class JqProgram {
                 && options.duplicatePolicy()
                         == io.hyperfoil.tools.jjq.value.ParseOptions.DuplicatePolicy.TRUST_UNIQUE) {
             try {
-                JqValue extracted = bytePathPlan.execute(json, offset, length);
+                JqValue extracted = null;
+                if (bytePathPlan.kind != null) {
+                    extracted = bytePathPlan.execute(json, offset, length);
+                }
+                if (extracted == null && bytePathPlan.hasComposable()) {
+                    List<JqValue> values = bytePathPlan.emitValues(json, offset, length, 1);
+                    if (values != null) {
+                        extracted = values.isEmpty() ? JqNull.NULL : values.getFirst();
+                    }
+                }
                 if (extracted != null
                         && JqValues.strictValidate(json, offset, length, options)) {
                     return extracted;
@@ -527,17 +796,18 @@ public final class JqProgram {
     private void applyReader(io.hyperfoil.tools.jjq.value.JsonStreamReader reader,
                              io.hyperfoil.tools.jjq.value.ParseOptions strictOptions,
                              Consumer<JqValue> output) throws java.io.IOException {
-        java.util.Objects.requireNonNull(output, "output");
+        Objects.requireNonNull(output, "output");
         BytePathPlan plan = this.bytePathPlan;
-        boolean canFastLenient = strictOptions == null && shape != ProgramShape.IDENTITY && plan != null;
-        boolean canFastStrict = strictOptions != null
-                && shape != ProgramShape.IDENTITY
-                && plan != null
+        boolean legacy = shape != ProgramShape.IDENTITY && plan != null && plan.kind != null;
+        boolean composable = shape != ProgramShape.IDENTITY && plan != null && plan.hasComposable();
+        boolean fastLenient = strictOptions == null && (legacy || composable);
+        boolean fastStrict = strictOptions != null
                 && strictOptions.duplicatePolicy()
-                        == io.hyperfoil.tools.jjq.value.ParseOptions.DuplicatePolicy.TRUST_UNIQUE;
+                        == io.hyperfoil.tools.jjq.value.ParseOptions.DuplicatePolicy.TRUST_UNIQUE
+                && (legacy || composable);
         VirtualMachine vm = null;
         try {
-            if (!canFastLenient && !canFastStrict) {
+            if (!fastLenient && !fastStrict) {
                 JqValue val;
                 while ((val = reader.nextValue()) != null) {
                     if (shape == ProgramShape.IDENTITY) {
@@ -554,10 +824,19 @@ public final class JqProgram {
             byte[] raw;
             while ((raw = reader.nextRawBytes()) != null) {
                 if (strictOptions == null) {
-                    JqValue extracted = plan.execute(raw, 0, raw.length);
-                    if (extracted != null) {
-                        output.accept(extracted);
-                        continue;
+                    if (legacy) {
+                        JqValue extracted = plan.execute(raw, 0, raw.length);
+                        if (extracted != null) {
+                            output.accept(extracted);
+                            continue;
+                        }
+                    }
+                    if (composable) {
+                        List<JqValue> values = plan.emitValues(raw, 0, raw.length, 0);
+                        if (values != null) {
+                            for (JqValue v : values) output.accept(v);
+                            continue;
+                        }
                     }
                     JqValue val = JqValues.parse(raw);
                     if (vm == null) vm = vmPool.acquire();
@@ -566,11 +845,21 @@ public final class JqProgram {
                     }
                 } else {
                     try {
-                        JqValue extracted = plan.execute(raw, 0, raw.length);
-                        if (extracted != null
-                                && JqValues.strictValidate(raw, 0, raw.length, strictOptions)) {
-                            output.accept(extracted);
-                            continue;
+                        if (legacy) {
+                            JqValue extracted = plan.execute(raw, 0, raw.length);
+                            if (extracted != null
+                                    && JqValues.strictValidate(raw, 0, raw.length, strictOptions)) {
+                                output.accept(extracted);
+                                continue;
+                            }
+                        }
+                        if (composable) {
+                            List<JqValue> values = plan.emitValues(raw, 0, raw.length, 0);
+                            if (values != null
+                                    && JqValues.strictValidate(raw, 0, raw.length, strictOptions)) {
+                                for (JqValue v : values) output.accept(v);
+                                continue;
+                            }
                         }
                     } catch (RuntimeException | StackOverflowError ignored) {
                         // Fall through to full strict parse for exact error/result.
@@ -587,6 +876,212 @@ public final class JqProgram {
                 vmPool.release(vm);
             }
         }
+    }
+
+    /**
+     * Apply this program to each framed NDJSON/concatenated JSON value from
+     * {@code in}, writing compact outputs directly to {@code out}. Outputs are
+     * newline-separated; a per-document fast-path attempt restores the output
+     * mark and falls back to the VM path on any fallback condition.
+     * Does not close {@code in}.
+     *
+     * @param in  JSON input stream
+     * @param out destination byte buffer
+     * @throws java.io.IOException if reading the stream fails
+     */
+    public void applyStreamToBytes(java.io.InputStream in, BytOutput out) throws java.io.IOException {
+        Objects.requireNonNull(in, "in");
+        Objects.requireNonNull(out, "out");
+        BytePathPlan plan = this.bytePathPlan;
+        if (shape != ProgramShape.IDENTITY && plan != null && plan.hasComposable()) {
+            applyStreamToBytesFast(in, out, plan, null);
+            return;
+        }
+        applyStreamReaderBytes(JqValues.stream(in), null, out);
+    }
+
+    /**
+     * Strict variant of {@link #applyStreamToBytes(java.io.InputStream, BytOutput)}.
+     *
+     * @param in      JSON input stream
+     * @param options strict parsing options
+     * @param out     destination byte buffer
+     * @throws java.io.IOException if reading the stream fails
+     */
+    public void applyStreamStrictToBytes(java.io.InputStream in,
+                                         io.hyperfoil.tools.jjq.value.ParseOptions options,
+                                         BytOutput out) throws java.io.IOException {
+        Objects.requireNonNull(in, "in");
+        Objects.requireNonNull(options, "options");
+        Objects.requireNonNull(out, "out");
+        BytePathPlan plan = this.bytePathPlan;
+        if (shape != ProgramShape.IDENTITY && plan != null && plan.hasComposable()
+                && options.duplicatePolicy()
+                        == io.hyperfoil.tools.jjq.value.ParseOptions.DuplicatePolicy.TRUST_UNIQUE) {
+            applyStreamToBytesFast(in, out, plan, options);
+            return;
+        }
+        applyStreamReaderBytes(JqValues.streamStrict(in, options), options, out);
+    }
+
+    private static final int STREAM_BUFFER_SIZE = 64 * 1024;
+    private static final ThreadLocal<byte[]> STREAM_BUFFER =
+            ThreadLocal.withInitial(() -> new byte[STREAM_BUFFER_SIZE]);
+
+    private static int readStreamChunk(java.io.InputStream in, byte[] buf, int off, int len)
+            throws java.io.IOException {
+        while (true) {
+            int n = in.read(buf, off, len);
+            if (n != 0) return n;
+        }
+    }
+
+    private static boolean isJsonWhitespace(byte b) {
+        return b == ' ' || b == '\n' || b == '\r' || b == '\t';
+    }
+
+    /**
+     * Single-pass streaming path for composable plans: evaluates each value
+     * directly from a reusable read buffer using the plan-reported root end,
+     * avoiding a separate framing scan. Any failure/incomplete buffer hands
+     * the remaining input (buffered + underlying stream) to the framed reader
+     * for exact semantics and error reporting.
+     */
+    private void applyStreamToBytesFast(java.io.InputStream in, BytOutput out,
+                                        BytePathPlan plan,
+                                        io.hyperfoil.tools.jjq.value.ParseOptions strictOptions)
+            throws java.io.IOException {
+        io.hyperfoil.tools.jjq.value.OnDemandPlan.Session session = plan.newByteSession();
+        byte[] buf = Thread.currentThread().isVirtual()
+                ? new byte[STREAM_BUFFER_SIZE] : STREAM_BUFFER.get();
+        int pos = 0;
+        int limit = 0;
+        boolean eof = false;
+        int[] endOut = new int[1];
+        while (true) {
+            while (true) {
+                while (pos < limit && isJsonWhitespace(buf[pos])) pos++;
+                if (pos < limit) break;
+                pos = 0;
+                limit = 0;
+                if (eof) return;
+                int n = readStreamChunk(in, buf, 0, buf.length);
+                if (n < 0) {
+                    eof = true;
+                    return;
+                }
+                limit = n;
+            }
+            boolean previousOutput = out.size() > 0;
+            int count;
+            if (strictOptions == null) {
+                count = plan.emitToBytesAndGetEnd(buf, pos, limit - pos, out,
+                        previousOutput, session, endOut);
+            } else {
+                count = plan.emitToBytesStrictAndGetEnd(buf, pos, limit - pos, out,
+                        previousOutput, strictOptions, session, endOut);
+            }
+            int end = endOut[0];
+            if (count >= 0 && end > pos) {
+                pos = end;
+                continue;
+            }
+            if (eof) {
+                java.io.InputStream tail = new java.io.ByteArrayInputStream(buf, pos, limit - pos);
+                if (strictOptions == null) {
+                    applyStreamReaderBytes(JqValues.stream(tail), null, out);
+                } else {
+                    applyStreamReaderBytes(JqValues.streamStrict(tail, strictOptions), strictOptions, out);
+                }
+                return;
+            }
+            // Compact the unprocessed tail (possibly a partial record) and
+            // read more; a failure on a genuinely bad record will simply reach
+            // EOF and hand the remainder to the framed fallback above.
+            int rem = limit - pos;
+            if (pos > 0) {
+                if (rem > 0) System.arraycopy(buf, pos, buf, 0, rem);
+                pos = 0;
+                limit = rem;
+            }
+            if (limit == buf.length) {
+                int newLen = buf.length <= (Integer.MAX_VALUE - 8) / 2
+                        ? buf.length * 2 : Integer.MAX_VALUE - 8;
+                if (newLen == buf.length) {
+                    throw new IllegalStateException("JSON record exceeds maximum buffer size");
+                }
+                buf = java.util.Arrays.copyOf(buf, newLen);
+            }
+            int n = readStreamChunk(in, buf, limit, buf.length - limit);
+            if (n < 0) {
+                eof = true;
+            } else {
+                limit += n;
+            }
+        }
+    }
+
+    /**
+     * Apply this program to each element of a top-level JSON array stream from
+     * {@code in}, writing compact outputs directly to {@code out}.
+     * Does not close {@code in}.
+     *
+     * @param in  JSON array input stream
+     * @param out destination byte buffer
+     * @throws java.io.IOException if reading the stream fails
+     */
+    public void applyArrayStreamToBytes(java.io.InputStream in, BytOutput out) throws java.io.IOException {
+        Objects.requireNonNull(in, "in");
+        Objects.requireNonNull(out, "out");
+        applyStreamReaderBytes(JqValues.streamArray(in), null, out);
+    }
+
+    /**
+     * Strict variant of {@link #applyArrayStreamToBytes(java.io.InputStream, BytOutput)}.
+     *
+     * @param in      JSON array input stream
+     * @param options strict parsing options
+     * @param out     destination byte buffer
+     * @throws java.io.IOException if reading the stream fails
+     */
+    public void applyArrayStreamStrictToBytes(java.io.InputStream in,
+                                              io.hyperfoil.tools.jjq.value.ParseOptions options,
+                                              BytOutput out) throws java.io.IOException {
+        Objects.requireNonNull(in, "in");
+        Objects.requireNonNull(options, "options");
+        Objects.requireNonNull(out, "out");
+        applyStreamReaderBytes(JqValues.streamArrayStrict(in, options), options, out);
+    }
+
+    private void applyStreamReaderBytes(io.hyperfoil.tools.jjq.value.JsonStreamReader reader,
+                                        io.hyperfoil.tools.jjq.value.ParseOptions strictOptions,
+                                        BytOutput out) throws java.io.IOException {
+        Objects.requireNonNull(out, "out");
+        BytePathPlan plan = this.bytePathPlan;
+        boolean fastLenient = strictOptions == null
+                && shape != ProgramShape.IDENTITY
+                && plan != null && plan.hasComposable();
+        boolean fastStrict = strictOptions != null
+                && shape != ProgramShape.IDENTITY
+                && plan != null && plan.hasComposable()
+                && strictOptions.duplicatePolicy()
+                        == io.hyperfoil.tools.jjq.value.ParseOptions.DuplicatePolicy.TRUST_UNIQUE;
+        io.hyperfoil.tools.jjq.value.OnDemandPlan.Session session =
+                (fastLenient || fastStrict) ? plan.newByteSession() : null;
+        reader.forEachSlice((data, off, len) -> {
+            boolean previousOutput = out.size() > 0;
+            if (fastLenient) {
+                if (plan.emitToBytes(data, off, len, out, previousOutput, session) >= 0) return;
+            } else if (fastStrict) {
+                if (plan.emitToBytesStrict(data, off, len, out, previousOutput, strictOptions, session) >= 0) {
+                    return;
+                }
+            }
+            JqValue value = strictOptions == null
+                    ? JqValues.parse(data, off, len)
+                    : JqValues.parseStrict(data, off, len, strictOptions);
+            appendResultsToBytes(out, applyAll(value));
+        });
     }
 
     /**

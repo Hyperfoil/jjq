@@ -102,7 +102,7 @@ class BytePathApplyTest {
         assertFalse(JqProgram.compile("[.items[] | select(1 == 1) | .id]").hasBytePathPlan());
         assertFalse(JqProgram.compile("[.items[] | select(.a | not | not)]").hasBytePathPlan());
         assertFalse(JqProgram.compile("[.items[] | {a} | .a]").hasBytePathPlan());
-        assertFalse(JqProgram.compile("[.items[] | .a | {b}]").hasBytePathPlan());
+        assertTrue(JqProgram.compile("[.items[] | .a | {b}]").hasBytePathPlan());
         assertFalse(JqProgram.compile(".[-1]").hasBytePathPlan());
         assertFalse(JqProgram.compile("[.[] | select(. > 5) | . * 2]").hasBytePathPlan());
         assertFalse(JqProgram.compile(".items | map(.)").hasBytePathPlan());

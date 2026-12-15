@@ -48,7 +48,7 @@ final class JsonByteSkipper {
 
     /** Resolve the vector kernel for one extraction: null when absent,
      * disabled, or the scalar fallback is requested. */
-    private static JsonByteSkipKernel resolveKernel() {
+    static JsonByteSkipKernel resolveKernel() {
         JsonByteSkipKernel kernel = VECTOR_KERNEL;
         return kernel != null && kernel.isEnabled() ? kernel : null;
     }
@@ -703,9 +703,57 @@ final class JsonByteSkipper {
         return skipToContainerEndScalar(d, startPos, end);
     }
 
+    private static final long STRUCT_MASK_BYTES = 0xDFDFDFDFDFDFDFDFL;
+    private static final long OPEN_VALUE_BYTES = 0x5B5B5B5B5B5B5B5BL;
+    private static final long CLOSE_VALUE_BYTES = 0x5D5D5D5D5D5D5D5DL;
+    private static final long LOW7_BYTES = 0x7F7F7F7F7F7F7F7FL;
+
     private static int skipToContainerEndScalar(byte[] d, int startPos, int end) {
         int depth = 1;
         int p = startPos;
+        while (p + 8 <= end) {
+            long word = SwarUtil.loadLong(d, p);
+            long quotes = SwarUtil.applyPattern(word, SwarUtil.QUOTE_PATTERN);
+            // Structural bytes: openings { [ match (b & 0xDF) == 0x5B,
+            // closings } ] match (b & 0xDF) == 0x5D.
+            long openX = (word & STRUCT_MASK_BYTES) ^ OPEN_VALUE_BYTES;
+            long opensMatch = ~(((openX & LOW7_BYTES) + LOW7_BYTES) | openX | LOW7_BYTES);
+            long closeX = (word & STRUCT_MASK_BYTES) ^ CLOSE_VALUE_BYTES;
+            long closesMatch = ~(((closeX & LOW7_BYTES) + LOW7_BYTES) | closeX | LOW7_BYTES);
+            long structs = opensMatch | closesMatch;
+            int quoteIdx = -1;
+            long mask = structs;
+            if (quotes != 0) {
+                quoteIdx = SwarUtil.getIndex(quotes);
+                mask = quoteIdx == 0 ? 0 : structs & ((1L << (quoteIdx << 3)) - 1);
+            }
+            if (mask != 0) {
+                long opens = mask & opensMatch;
+                int opened = Long.bitCount(opens);
+                int closed = Long.bitCount(mask) - opened;
+                if (depth > closed && depth + opened <= JqValues.MAX_PARSE_DEPTH) {
+                    depth += opened - closed;
+                } else {
+                    long s = mask;
+                    while (s != 0) {
+                        int bit = Long.numberOfTrailingZeros(s);
+                        s &= s - 1;
+                        if ((opens & (1L << bit)) != 0) {
+                            if (++depth > JqValues.MAX_PARSE_DEPTH) return FALLBACK;
+                        } else if (--depth == 0) {
+                            return p + (bit >>> 3) + 1;
+                        }
+                    }
+                }
+            }
+            if (quotes == 0) {
+                p += 8;
+            } else {
+                int after = skipString(d, p + quoteIdx, end);
+                if (after < 0) return FALLBACK;
+                p = after;
+            }
+        }
         while (p < end) {
             byte b = d[p];
             if (b == '"') {
@@ -741,7 +789,7 @@ final class JsonByteSkipper {
         return p > start ? p : FALLBACK;
     }
 
-    private static int skipLeadingWsAndBom(byte[] d, int offset, int end) {
+    static int skipLeadingWsAndBom(byte[] d, int offset, int end) {
         int p = skipWs(d, offset, end);
         if (end - p >= 3 && (d[p] & 0xFF) == 0xEF
                 && (d[p + 1] & 0xFF) == 0xBB && (d[p + 2] & 0xFF) == 0xBF) {
@@ -750,7 +798,7 @@ final class JsonByteSkipper {
         return p;
     }
 
-    private static int skipWs(byte[] d, int p, int end) {
+    static int skipWs(byte[] d, int p, int end) {
         while (p < end) {
             byte b = d[p];
             if (b != ' ' && b != '\n' && b != '\r' && b != '\t') break;
@@ -1279,7 +1327,7 @@ final class JsonByteSkipper {
         return found >= 0 ? JqBoolean.TRUE : JqBoolean.FALSE;
     }
 
-    private static boolean isTrueLiteral(byte[] d, int p, int end) {
+    static boolean isTrueLiteral(byte[] d, int p, int end) {
         if (p + 4 > end || SwarUtil.loadInt(d, p) != SwarUtil.TRUE_INT) {
             return false;
         }
@@ -1289,7 +1337,7 @@ final class JsonByteSkipper {
                 || next == ' ' || next == '\n' || next == '\r' || next == '\t';
     }
 
-    private static boolean isFalseLiteral(byte[] d, int p, int end) {
+    static boolean isFalseLiteral(byte[] d, int p, int end) {
         if (p + 5 > end || SwarUtil.loadInt(d, p) != SwarUtil.FALS_INT || d[p + 4] != 'e') {
             return false;
         }
@@ -1299,7 +1347,7 @@ final class JsonByteSkipper {
                 || next == ' ' || next == '\n' || next == '\r' || next == '\t';
     }
 
-    private static boolean isNullLiteral(byte[] d, int p, int end) {
+    static boolean isNullLiteral(byte[] d, int p, int end) {
         if (p + 4 > end || SwarUtil.loadInt(d, p) != SwarUtil.NULL_INT) {
             return false;
         }

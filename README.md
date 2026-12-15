@@ -737,6 +737,8 @@ jjq's byte[] parser is **1.7-2.6x faster than Jackson 3** across all input types
 
 Skipped subtrees are never parsed into `JqValue` trees — only the matched values materialize. The same queries through `applyStrict(bytes, TRUST_UNIQUE)` (whole-document strict validation included) run in **~4.7–5.5 ms** on the scalar path and **~1.4–1.7 ms** with `jjq-vector` (**6–7×** over eager strict parse + apply) with the same near-zero allocation. Additional on-demand shapes (`length`, `keys`, `type`, `has("k")`, `[.arr[] | {a, b}]`, and `[.arr[] | select(...) | ...]`) achieve **10–528×** speedups over eager parse + apply on the same 14 MB document.
 
+For multi-output filters and direct bytes-to-bytes output, the composable on-demand plan (`OnDemandPlan`) drives `applyAll(byte[])`, `applyToBytes`, `applyStrictToBytes`, and the streaming `applyStreamToBytes` / `applyStreamStrictToBytes` / `applyArrayStreamToBytes` APIs. It covers `.statuses[] | {id, name: .user.name}`, compound `select(...)` predicates with `has`/`not`/`and`/`or`, nested projections, comma, optional `?`, array construction, literals, and `length`; clean strings and canonical integers are copied straight from the source slices with only per-document fallback rollback on unsupported shapes or invalid JSON. See `JqOnDemandBenchmark` for the twitter.json and NDJSON rows.
+
 ### Production Query Execution on 14MB Document
 
 Query execution on a pre-parsed 14MB production upload (351K nodes, 3,668 objects). Times via `JqProgram.apply()` — the library API path including compiled program dispatch. JMH, 3 forks, JDK 27 Temurin:

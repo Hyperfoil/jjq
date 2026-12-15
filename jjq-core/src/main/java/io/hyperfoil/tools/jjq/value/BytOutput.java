@@ -90,8 +90,8 @@ public final class BytOutput {
     private char[] charScratch;
     private MemorySegment charSegment;
     private final boolean parkOnFirstGrow;
-    private byte[] overflowHead;
-    private int overflowHeadLen;
+    byte[] overflowHead;
+    int overflowHeadLen;
 
     public BytOutput(int initialCapacity) {
         this.buf = new byte[initialCapacity];
