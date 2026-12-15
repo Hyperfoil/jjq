@@ -39,6 +39,8 @@ final class YamlParser {
     private Map<String, JqValue> anchors = new HashMap<>();
     /** Current collection nesting depth (reset per document). */
     private int depth;
+    /** parseBlockNode recursion depth (guards non-collection tag/anchor cycles). */
+    private int blockNodeDepth;
     /** Collection nodes materialized through aliases in the current document. */
     private long aliasExpansionUsed;
     /** Memoized per-collection expanded-node costs for alias budgeting. */
@@ -96,7 +98,7 @@ final class YamlParser {
         this.d = data;
         this.pos = start;
         this.end = end;
-        this.options = options;
+        this.options = options != null ? options : YamlOptions.LENIENT;
         this.constructors = constructors;
     }
 
@@ -210,42 +212,29 @@ final class YamlParser {
                     else stack.peek().add(known, cap);
                     continue;
                 }
-                if (!frame.value.isArray() && !frame.value.isObject()) {
-                    stack.pop();
-                    if (stack.isEmpty()) result = 0;
-                    else stack.peek().add(0, cap);
-                    continue;
-                }
                 frame.started = true;
                 frame.sum = 1;
             }
-            int childCount;
-            JqValue child;
-            if (frame.value instanceof JqArray arr) {
-                childCount = arr.size();
-                if (frame.index >= childCount) {
-                    long value = Math.min(frame.sum, cap);
-                    aliasCostCache.put(frame.value, value);
-                    stack.pop();
-                    if (stack.isEmpty()) result = value;
-                    else stack.peek().add(value, cap);
-                    continue;
-                }
-                child = arr.elementAt(frame.index++);
-            } else {
-                JqObject obj = (JqObject) frame.value;
-                childCount = obj.size();
-                if (frame.index >= childCount) {
-                    long value = Math.min(frame.sum, cap);
-                    aliasCostCache.put(frame.value, value);
-                    stack.pop();
-                    if (stack.isEmpty()) result = value;
-                    else stack.peek().add(value, cap);
-                    continue;
-                }
-                child = obj.valueAt(frame.index++);
+            if (frame.sum >= cap) {
+                long value = cap;
+                aliasCostCache.put(frame.value, value);
+                stack.pop();
+                if (stack.isEmpty()) result = value;
+                else stack.peek().add(value, cap);
+                continue;
             }
-            stack.push(new AliasCostFrame(child));
+            // Only collection children contribute cost > 0; skip scalar
+            // children without allocating frames, and abort once capped.
+            JqValue child = frame.nextCollectionChild();
+            if (child != null) {
+                stack.push(new AliasCostFrame(child));
+                continue;
+            }
+            long value = Math.min(frame.sum, cap);
+            aliasCostCache.put(frame.value, value);
+            stack.pop();
+            if (stack.isEmpty()) result = value;
+            else stack.peek().add(value, cap);
         }
         return result;
     }
@@ -260,6 +249,24 @@ final class YamlParser {
             this.value = value;
         }
 
+        JqValue nextCollectionChild() {
+            if (value instanceof JqArray arr) {
+                int size = arr.size();
+                while (index < size) {
+                    JqValue child = arr.elementAt(index++);
+                    if (child.isArray() || child.isObject()) return child;
+                }
+            } else {
+                JqObject obj = (JqObject) value;
+                int size = obj.size();
+                while (index < size) {
+                    JqValue child = obj.valueAt(index++);
+                    if (child.isArray() || child.isObject()) return child;
+                }
+            }
+            return null;
+        }
+
         void add(long cost, long cap) {
             if (sum < cap) sum = Math.min(cap, sum + cost);
         }
@@ -272,6 +279,7 @@ final class YamlParser {
     /** Parse one document. Returns null at clean EOF (no more documents). */
     private JqValue parseDocument(boolean firstDoc) {
         depth = 0;
+        blockNodeDepth = 0;
         aliasExpansionUsed = 0;
         aliasCostCache.clear();
         boolean sawDirectives = skipDocPreamble();
@@ -715,6 +723,12 @@ final class YamlParser {
      * (probe: `key:` + `  &a` + `sub: 1` yields `{key: null, sub: 1}`).
      */
     private JqValue parseBlockNode(int indent, boolean nested, boolean adoptRoot) {
+        long maxNodeDepth = (long) options.maxDepth() + 1;
+        if (++blockNodeDepth > maxNodeDepth) {
+            blockNodeDepth--;
+            throw JqYamlException.depthLimit(options.maxDepth(), line);
+        }
+        try {
         int eff = indent;
         boolean first = true;
         String anchorName = null;
@@ -821,6 +835,9 @@ final class YamlParser {
                     parseScalarDocument(stripped, ind, commentedFirst), anchorName);
         }
         return attachAnchor(JqNull.NULL, anchorName);
+        } finally {
+            blockNodeDepth--;
+        }
     }
 
     /** Attach a block-level anchor to a parsed node (no-op when absent). */
@@ -2280,7 +2297,11 @@ final class YamlParser {
      * Tab-indented content lines are rejected, while bracket-only tab lines
      * stay tolerated (suite Y79Y/003 vs 6CA3 parity). */
     private String gatherFlow(String first, int indent) {
-        if (flowDepth(first) == 0) return first;
+        int maxFlowDepth = options.maxDepth() - depth;
+        boolean[] quoteState = new boolean[3]; // single, double, escape
+        int[] bracketDepth = new int[1];
+        scanFlowNesting(first, first.length(), maxFlowDepth, quoteState, bracketDepth);
+        if (bracketDepth[0] == 0) return first;
         StringBuilder sb = new StringBuilder(first);
         for (;;) {
             if (pos >= end) {
@@ -2296,14 +2317,15 @@ final class YamlParser {
                 // Comment lines are skipped only at a comma/bracket boundary
                 // (probe: `[ word1` + `# c` + `, word2]` parses but
                 // `[ word1` + `# c` + `word2 ]` throws, suite CML9 vs 7TMG).
-                String soFar = sb.toString().stripTrailing();
+                int last = sb.length() - 1;
+                while (last >= 0 && (sb.charAt(last) == ' ' || sb.charAt(last) == '\t')) last--;
                 int nl = le;
                 if (nl < end && d[nl] == '\r') nl++;
                 if (nl < end && d[nl] == '\n') nl++;
                 int ne = nl;
                 while (ne < end && d[ne] != '\n' && d[ne] != '\r') ne++;
                 String nextLine = new String(d, nl, ne - nl, StandardCharsets.UTF_8).strip();
-                boolean prevOk = !soFar.isEmpty() && ",[{".indexOf(soFar.charAt(soFar.length() - 1)) >= 0;
+                boolean prevOk = last >= 0 && ",[{".indexOf(sb.charAt(last)) >= 0;
                 boolean nextOk = !nextLine.isEmpty() && ",]}".indexOf(nextLine.charAt(0)) >= 0;
                 if (!prevOk && !nextOk) {
                     throw new YamlParseException("comments are not allowed inside flow collections",
@@ -2352,13 +2374,57 @@ final class YamlParser {
                     }
                 }
             }
+            int scanEnd = joined.length();
             if (joined.endsWith("\\")) {
-                sb.append(joined, 0, joined.length() - 1);
+                scanEnd--;
+                sb.append(joined, 0, scanEnd);
             } else {
                 sb.append(' ').append(joined);
             }
-            if (flowDepth(sb.toString()) == 0) return sb.toString();
+            scanFlowNesting(joined, scanEnd, maxFlowDepth, quoteState, bracketDepth);
+            if (bracketDepth[0] == 0) return sb.toString();
         }
+    }
+
+    /**
+     * Incrementally scan a flow-text fragment for bracket nesting depth and
+     * reject early when it would exceed the remaining depth budget. Quote and
+     * escape state carries across multi-line fragments.
+     */
+    private void scanFlowNesting(String text, int end, int maxFlowDepth,
+            boolean[] quoteState, int[] bracketDepth) {
+        boolean sq = quoteState[0];
+        boolean dq = quoteState[1];
+        boolean esc = quoteState[2];
+        int fd = bracketDepth[0];
+        for (int i = 0; i < end; i++) {
+            char c = text.charAt(i);
+            if (esc) {
+                esc = false;
+                continue;
+            }
+            if (c == '\\' && dq) {
+                esc = true;
+                continue;
+            }
+            if (c == '\'' && !dq) {
+                sq = !sq;
+            } else if (c == '"' && !sq) {
+                dq = !dq;
+            } else if (!sq && !dq) {
+                if (c == '[' || c == '{') {
+                    if (++fd > maxFlowDepth) {
+                        throw JqYamlException.depthLimit(options.maxDepth(), line);
+                    }
+                } else if (c == ']' || c == '}') {
+                    fd--;
+                }
+            }
+        }
+        quoteState[0] = sq;
+        quoteState[1] = dq;
+        quoteState[2] = esc;
+        bracketDepth[0] = fd;
     }
 
     /** True when the text holds only flow brackets/commas (tab-tolerant lines). */
@@ -2400,30 +2466,6 @@ final class YamlParser {
         int k = fragStart;
         while (k < sb.length() && (sb.charAt(k) == ' ' || sb.charAt(k) == '\t')) k++;
         return k < sb.length() && (sb.charAt(k) == '\'' || sb.charAt(k) == '"');
-    }
-
-    /** Net bracket depth of flow characters, quote-aware. Negative clamps to -1 (over-close). */
-    private static int flowDepth(String text) {
-        boolean sq = false, dq = false, esc = false;
-        int depth = 0;
-        for (int i = 0; i < text.length(); i++) {
-            char c = text.charAt(i);
-            if (esc) {
-                esc = false;
-                continue;
-            }
-            if (c == '\\' && dq) {
-                esc = true;
-                continue;
-            }
-            if (c == '\'' && !dq) sq = !sq;
-            else if (c == '"' && !sq) dq = !dq;
-            else if (!sq && !dq) {
-                if (c == '[' || c == '{') depth++;
-                else if (c == ']' || c == '}') depth--;
-            }
-        }
-        return depth;
     }
 
     /** Parse a same-line value with tag/anchor/alias prefixes. {@code indent} is the enclosing context.
@@ -3108,7 +3150,13 @@ final class YamlParser {
             }
             next();
             skipWs();
-            JqValue value = flowValue();
+            enterDepth();
+            JqValue value;
+            try {
+                value = flowValue();
+            } finally {
+                exitDepth();
+            }
             // A leading `? ` is the explicit-key marker (suite CT4Q).
             String key = first.stringValue();
             if (key.startsWith("? ")) {

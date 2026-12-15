@@ -9,7 +9,7 @@ package io.hyperfoil.tools.jjq.yaml;
  * duplicate keys with a {@link JqYamlException} naming the offending key.</p>
  *
  * <p>All modes enforce a nesting depth limit ({@link #maxDepth()}, default
- * 500) and an alias-expansion budget ({@link #maxAliasExpansion()}, default
+ * 200) and an alias-expansion budget ({@link #maxAliasExpansion()}, default
  * 50 collection nodes), rejecting hostile deeply nested or "billion laughs"
  * YAML documents with {@link JqYamlException}.</p>
  *
@@ -21,14 +21,13 @@ package io.hyperfoil.tools.jjq.yaml;
  */
 public record YamlOptions(boolean allowDuplicateKeys, int maxDepth, int maxAliasExpansion) {
 
-    /** Safe default nesting depth below the JVM stack-overflow threshold. */
-    public static final int DEFAULT_MAX_DEPTH = 500;
+    /**
+     * Safe default nesting depth below the JVM stack-overflow threshold,
+     * including under constrained {@code -Xss512k} stacks.
+     */
+    public static final int DEFAULT_MAX_DEPTH = 200;
     /** SnakeYAML-style default alias-expansion budget for collection nodes. */
     public static final int DEFAULT_MAX_ALIAS_EXPANSION = 50;
-    /** Alias for {@link #DEFAULT_MAX_ALIAS_EXPANSION}. */
-    public static final int DEFAULT_MAX_ALIASES = DEFAULT_MAX_ALIAS_EXPANSION;
-    /** Alias for {@link #DEFAULT_MAX_ALIAS_EXPANSION}. */
-    public static final int DEFAULT_MAX_ALIASES_FOR_COLLECTIONS = DEFAULT_MAX_ALIAS_EXPANSION;
 
     /** Lenient defaults: duplicate keys are last-wins. */
     public static final YamlOptions LENIENT = new YamlOptions(true,
@@ -63,16 +62,6 @@ public record YamlOptions(boolean allowDuplicateKeys, int maxDepth, int maxAlias
         this(allowDuplicateKeys, maxDepth, DEFAULT_MAX_ALIAS_EXPANSION);
     }
 
-    /** Alias accessor for {@link #maxAliasExpansion()}. */
-    public int maxAliases() {
-        return maxAliasExpansion;
-    }
-
-    /** Alias accessor for {@link #maxAliasExpansion()}. */
-    public int maxAliasesForCollections() {
-        return maxAliasExpansion;
-    }
-
     public YamlOptions withAllowDuplicateKeys(boolean allowDuplicateKeys) {
         if (allowDuplicateKeys == this.allowDuplicateKeys) return this;
         return new YamlOptions(allowDuplicateKeys, maxDepth, maxAliasExpansion);
@@ -88,13 +77,4 @@ public record YamlOptions(boolean allowDuplicateKeys, int maxDepth, int maxAlias
         return new YamlOptions(allowDuplicateKeys, maxDepth, maxAliasExpansion);
     }
 
-    /** Alias for {@link #withMaxAliasExpansion(int)}. */
-    public YamlOptions withMaxAliases(int maxAliasExpansion) {
-        return withMaxAliasExpansion(maxAliasExpansion);
-    }
-
-    /** Alias for {@link #withMaxAliasExpansion(int)}. */
-    public YamlOptions withMaxAliasesForCollections(int maxAliasExpansion) {
-        return withMaxAliasExpansion(maxAliasExpansion);
-    }
 }

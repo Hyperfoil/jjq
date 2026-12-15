@@ -51,13 +51,9 @@ class YamlLimitsTest {
         assertEquals(YamlOptions.DEFAULT_MAX_DEPTH, YamlOptions.LENIENT.maxDepth());
         assertEquals(YamlOptions.DEFAULT_MAX_ALIAS_EXPANSION,
                 YamlOptions.LENIENT.maxAliasExpansion());
-        assertEquals(YamlOptions.LENIENT.maxAliasExpansion(),
-                YamlOptions.LENIENT.maxAliases());
-        assertEquals(YamlOptions.LENIENT.maxAliasExpansion(),
-                YamlOptions.LENIENT.maxAliasesForCollections());
 
         // Backwards-compatible constructors keep defaults.
-        assertEquals(500, new YamlOptions(true).maxDepth());
+        assertEquals(YamlOptions.DEFAULT_MAX_DEPTH, new YamlOptions(true).maxDepth());
         assertEquals(YamlOptions.DEFAULT_MAX_ALIAS_EXPANSION,
                 new YamlOptions(false, 7).maxAliasExpansion());
         assertEquals(7, new YamlOptions(false, 7).maxDepth());
@@ -67,15 +63,70 @@ class YamlLimitsTest {
         assertEquals(9, custom.maxAliasExpansion());
         assertSame(custom, custom.withMaxDepth(12));
         assertSame(custom, custom.withMaxAliasExpansion(9));
-        assertEquals(custom, YamlOptions.STRICT.withMaxAliasesForCollections(50)
-                .withMaxAliases(9).withMaxDepth(12));
-        assertSame(custom, custom.withMaxAliasesForCollections(9));
+        assertEquals(custom, new YamlOptions(false, 12, 9));
+        assertEquals(custom, new YamlOptions(true).withAllowDuplicateKeys(false)
+                .withMaxDepth(12).withMaxAliasExpansion(9));
+        assertSame(custom, custom.withAllowDuplicateKeys(false));
 
         assertThrows(IllegalArgumentException.class, () -> new YamlOptions(true, 0, 50));
         assertThrows(IllegalArgumentException.class, () -> new YamlOptions(true, 50, -1));
         assertThrows(IllegalArgumentException.class, () -> YamlOptions.LENIENT.withMaxDepth(0));
         assertThrows(IllegalArgumentException.class,
                 () -> YamlOptions.LENIENT.withMaxAliasExpansion(-1));
+    }
+
+    @Test
+    void nullOptionsDefaultToLenient() {
+        assertEquals("v", JqYaml.parse("k: v", (YamlOptions) null).getField("k").stringValue());
+        assertEquals("v", JqYaml.parse("k: v", (YamlOptions) null,
+                YamlTagConstructors.EMPTY).getField("k").stringValue());
+    }
+
+    @Test
+    void bareTagPrefixCyclesHitDepthLimitNotStackOverflow() {
+        YamlOptions shallow = new YamlOptions(true, 5, 50);
+        String[] docs = new String[4];
+        StringBuilder a = new StringBuilder();
+        StringBuilder b = new StringBuilder("k: !\n");
+        StringBuilder c = new StringBuilder();
+        StringBuilder d = new StringBuilder("? !\n");
+        for (int i = 0; i < 100; i++) {
+            a.append(" ".repeat(i)).append("!\n");
+            if (i > 0) b.append(" ".repeat(i)).append("!\n");
+            c.append(" ".repeat(i)).append("!foo !\n");
+            if (i > 0) d.append(" ".repeat(i)).append("!\n");
+        }
+        docs[0] = a.toString();
+        docs[1] = b.toString();
+        docs[2] = c.toString();
+        docs[3] = d.toString();
+        for (String doc : docs) {
+            JqYamlException e = assertThrows(JqYamlException.class,
+                    () -> JqYaml.parse(doc, shallow));
+            assertTrue(e.getMessage().contains("depth"), e.getMessage());
+        }
+    }
+
+    @Test
+    void implicitFlowSequenceMappingsCountTowardDepth() {
+        YamlOptions depth1 = new YamlOptions(true, 1, 50);
+        assertThrows(JqYamlException.class, () -> JqYaml.parse("[a: 1]", depth1));
+        YamlOptions depth2 = new YamlOptions(true, 2, 50);
+        assertEquals("[{\"a\":1}]", JqYaml.parse("[a: 1]", depth2).toJsonString());
+        YamlOptions depth3 = new YamlOptions(true, 3, 50);
+        assertThrows(JqYamlException.class, () -> JqYaml.parse("[a: [a: 1]]", depth3));
+        YamlOptions depth4 = new YamlOptions(true, 4, 50);
+        assertEquals("[{\"a\":[{\"a\":1}]}]",
+                JqYaml.parse("[a: [a: 1]]", depth4).toJsonString());
+    }
+
+    @Test
+    void multilineFlowDepthRejectedEarly() {
+        String deep = "[\n".repeat(1000) + "1" + "\n]".repeat(1000);
+        assertTimeoutPreemptively(Duration.ofSeconds(2), () -> {
+            JqYamlException e = assertThrows(JqYamlException.class, () -> JqYaml.parse(deep));
+            assertTrue(e.getMessage().contains("depth"), e.getMessage());
+        });
     }
 
     @Test
