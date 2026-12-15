@@ -7,6 +7,7 @@ import java.util.Arrays;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 /**
  * Pin for packed constant-key writes (issue #312): every length tier,
@@ -119,6 +120,48 @@ class BytOutputKeyWriteTest {
                 assertArrayEquals(expected, keyOut.toByteArray(),
                         "packed writer mismatch name=" + name + " prefix=" + prefixChar);
             }
+        }
+    }
+
+    @Test
+    void pairOverloadsRejectOutOfRangeLengths() {
+        var out = new BytOutput(64);
+        for (int len : new int[]{Integer.MIN_VALUE, -1, 0, 1, 2, 3, 9, 16, Integer.MAX_VALUE}) {
+            assertThrows(IllegalArgumentException.class, () -> out.writeKey4(0, 0, len),
+                    "writeKey4 len=" + len);
+        }
+        for (int len : new int[]{Integer.MIN_VALUE, -1, 0, 1, 7, 17, Integer.MAX_VALUE}) {
+            assertThrows(IllegalArgumentException.class, () -> out.writeKey8(0L, 0L, len),
+                    "writeKey8 len=" + len);
+        }
+        assertEquals(0, out.size(), "rejected writes must not advance the buffer");
+    }
+
+    @Test
+    void pairOverloadsHandleBoundaryLengths() {
+        for (int len : new int[]{4, 5, 6, 7, 8}) {
+            byte[] key = key(len);
+            var expected = new BytOutput(64);
+            expected.writeKey(key);
+            var actual = new BytOutput(64);
+            if (len == 4) {
+                actual.writeKey4(packInt(key, 0));
+            } else {
+                actual.writeKey4(packInt(key, 0), packInt(key, len - 4), len);
+            }
+            assertArrayEquals(expected.toByteArray(), actual.toByteArray(), "int pair len=" + len);
+        }
+        for (int len : new int[]{8, 9, 10, 15, 16}) {
+            byte[] key = key(len);
+            var expected = new BytOutput(64);
+            expected.writeKey(key);
+            var actual = new BytOutput(64);
+            if (len == 8) {
+                actual.writeKey8(packLong(key, 0));
+            } else {
+                actual.writeKey8(packLong(key, 0), packLong(key, len - 8), len);
+            }
+            assertArrayEquals(expected.toByteArray(), actual.toByteArray(), "long pair len=" + len);
         }
     }
 

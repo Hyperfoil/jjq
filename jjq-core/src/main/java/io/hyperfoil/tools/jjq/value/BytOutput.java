@@ -34,6 +34,12 @@ public final class BytOutput {
     private static final VarHandle LONG_BE =
             MethodHandles.byteArrayViewVarHandle(long[].class, ByteOrder.BIG_ENDIAN);
 
+    /** Native-order views for copying constant-key bytes without byte swaps. */
+    private static final VarHandle INT_NATIVE_VIEW =
+            MethodHandles.byteArrayViewVarHandle(int[].class, ByteOrder.nativeOrder());
+    private static final VarHandle LONG_NATIVE_VIEW =
+            MethodHandles.byteArrayViewVarHandle(long[].class, ByteOrder.nativeOrder());
+
     /** Native-order 64-bit load layout for the pure-core char[] clean-ASCII SWAR scan. */
     private static final ValueLayout.OfLong LONG_NATIVE =
             ValueLayout.JAVA_LONG_UNALIGNED.withOrder(ByteOrder.nativeOrder());
@@ -150,8 +156,14 @@ public final class BytOutput {
         pos += 4;
     }
 
-    /** Write a 5..7-byte constant key with two overlapping big-endian int stores. */
+    /**
+     * Write a 4..8-byte constant key with two overlapping big-endian int
+     * stores (generated mappings use 5..7-byte lengths).
+     */
     public void writeKey4(int first, int last, int len) {
+        if (len < 4 || len > 8) {
+            throw new IllegalArgumentException("Key length must be 4..8: " + len);
+        }
         ensureCapacity(len);
         int p = pos;
         INT_BE.set(buf, p, first);
@@ -166,8 +178,14 @@ public final class BytOutput {
         pos += 8;
     }
 
-    /** Write a 9..16-byte constant key with two overlapping big-endian long stores. */
+    /**
+     * Write an 8..16-byte constant key with two overlapping big-endian long
+     * stores (generated mappings use 9..16-byte lengths).
+     */
     public void writeKey8(long first, long last, int len) {
+        if (len < 8 || len > 16) {
+            throw new IllegalArgumentException("Key length must be 8..16: " + len);
+        }
         ensureCapacity(len);
         int p = pos;
         LONG_BE.set(buf, p, first);
@@ -178,7 +196,7 @@ public final class BytOutput {
     /**
      * Write a precomputed constant JSON key prefix of any length: a quoted
      * name and trailing colon, optionally preceded by <code>{</code> or
-     * <code>,</code>. Keys of 4..16 bytes use overlapping big-endian
+     * <code>,</code>. Keys of 4..16 bytes use overlapping native-order
      * {@code int}/{@code long} {@link VarHandle} views; other lengths fall
      * back to an array copy.
      */
@@ -188,15 +206,19 @@ public final class BytOutput {
         int p = pos;
         byte[] dst = buf;
         if (len >= 8 && len <= 16) {
-            long first = (long) LONG_BE.get(key, 0);
-            long last = (long) LONG_BE.get(key, len - 8);
-            LONG_BE.set(dst, p, first);
-            if (len > 8) LONG_BE.set(dst, p + len - 8, last);
+            long first = (long) LONG_NATIVE_VIEW.get(key, 0);
+            LONG_NATIVE_VIEW.set(dst, p, first);
+            if (len > 8) {
+                long last = (long) LONG_NATIVE_VIEW.get(key, len - 8);
+                LONG_NATIVE_VIEW.set(dst, p + len - 8, last);
+            }
         } else if (len >= 4 && len <= 7) {
-            int first = (int) INT_BE.get(key, 0);
-            int last = (int) INT_BE.get(key, len - 4);
-            INT_BE.set(dst, p, first);
-            if (len > 4) INT_BE.set(dst, p + len - 4, last);
+            int first = (int) INT_NATIVE_VIEW.get(key, 0);
+            INT_NATIVE_VIEW.set(dst, p, first);
+            if (len > 4) {
+                int last = (int) INT_NATIVE_VIEW.get(key, len - 4);
+                INT_NATIVE_VIEW.set(dst, p + len - 4, last);
+            }
         } else if (len > 0) {
             System.arraycopy(key, 0, dst, p, len);
         }
@@ -497,7 +519,7 @@ public final class BytOutput {
                 }
             }
             if (i < wLen) {
-                if (!ESCAPE_KERNEL_PRESENT) {
+                if (!ESCAPE_KERNEL_PRESENT || !ESCAPE_KERNEL.isEnabled()) {
                     int clean = scanCleanAscii(scratch, 0, wLen);
                     if (clean > 0) {
                         ensureCapacity(clean);
@@ -600,7 +622,7 @@ public final class BytOutput {
                 }
             }
             if (i < wLen) {
-                if (!ESCAPE_KERNEL_PRESENT) {
+                if (!ESCAPE_KERNEL_PRESENT || !ESCAPE_KERNEL.isEnabled()) {
                     int clean = scanCleanAscii(scratch, 0, wLen);
                     if (clean > 0) {
                         ensureCapacity(clean);
@@ -675,7 +697,7 @@ public final class BytOutput {
      */
     private int scanCleanAscii(char[] scratch, int i, int len) {
         if (len - i >= CLEAN_SWAR_MIN) {
-            i = scanCleanAsciiSwar(scratch, i, len, charSegment);
+            i = scanCleanAsciiSwar(i, len, charSegment);
         }
         return scanCleanAsciiTable(scratch, i, len);
     }
@@ -699,7 +721,7 @@ public final class BytOutput {
      * the start of the first 4-char word containing a non-clean char; the
      * caller's table loop finds the exact first bad char.
      */
-    private static int scanCleanAsciiSwar(char[] scratch, int i, int len, MemorySegment segment) {
+    private static int scanCleanAsciiSwar(int i, int len, MemorySegment segment) {
         int limit = len - 4;
         while (i <= limit) {
             long w = segment.get(LONG_NATIVE, (long) i << 1);

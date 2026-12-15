@@ -413,6 +413,42 @@ class VectorEscapeCopyKernelTest {
             assertArrayEquals(scalarCheck.toByteArray(), actual, () -> "mismatch on: " + s);
         }
     }
+    @Test
+    void disabledKernelMultiWindowMatchesEnabledOutput() throws Exception {
+        bytOutputDiscoversTheKernel();
+        String[] cases = {
+                "a".repeat(12000),
+                "a".repeat(237) + "\"" + "b".repeat(12000),
+                "a".repeat(8192) + "\u0001\u0001\u0001\u0001" + "c".repeat(4000),
+                "é".repeat(10000),
+                "x".repeat(8191) + "\uD83D\uDE00" + "y".repeat(5000),
+        };
+        for (String s : cases) {
+            BytOutput enabled = new BytOutput(64);
+            enabled.writeJsonString(s);
+            byte[] enabledQuoted = enabled.toByteArray();
+            BytOutput enabledBody = new BytOutput(64);
+            enabledBody.escapeJsonToBytes(s);
+            byte[] enabledBodyBytes = enabledBody.toByteArray();
+
+            System.setProperty("jjq.vector.enabled", "false");
+            VectorKernels.refreshEnabled();
+            try {
+                BytOutput disabled = new BytOutput(64);
+                disabled.writeJsonString(s);
+                assertArrayEquals(enabledQuoted, disabled.toByteArray(),
+                        () -> "quoted mismatch at length " + s.length());
+                BytOutput disabledBody = new BytOutput(64);
+                disabledBody.escapeJsonToBytes(s);
+                assertArrayEquals(enabledBodyBytes, disabledBody.toByteArray(),
+                        () -> "body mismatch at length " + s.length());
+            } finally {
+                System.clearProperty("jjq.vector.enabled");
+                VectorKernels.refreshEnabled();
+            }
+        }
+    }
+
     // ------------------------------------------------------------------
     // End-to-end through BytOutput with the kernel on the classpath
     // ------------------------------------------------------------------
