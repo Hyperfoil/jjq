@@ -1,6 +1,8 @@
 package io.hyperfoil.tools.jjq.xml;
 
 import io.hyperfoil.tools.jjq.JqProgram;
+import io.hyperfoil.tools.jjq.value.JqNull;
+import io.hyperfoil.tools.jjq.value.JqObject;
 import io.hyperfoil.tools.jjq.value.JqValue;
 import io.hyperfoil.tools.jjq.value.JqValues;
 import org.junit.jupiter.api.Test;
@@ -193,6 +195,52 @@ class JqXmlTest {
     void emitEscapesTextAndAttributes() {
         JqValue tree = JqValues.parseStrict("{\"a\":{\"@x\":\"a\\\"b&c\",\"#text\":\"1<2>3&4\"}}");
         assertEquals("<a x=\"a&quot;b&amp;c\">1&lt;2&gt;3&amp;4</a>", JqXml.toXml(tree));
+    }
+
+    @Test
+    void emitRejectsForgedElementAndAttributeNames() {
+        // Null-valued key must not forge sibling elements.
+        assertThrows(JqXmlException.class, () -> JqXml.toXml(JqValues.parseStrict(
+                "{\"a/><admin>true</admin><b/><c\":null}")));
+        // String-valued @ key must not inject extra attributes.
+        assertThrows(JqXmlException.class, () -> JqXml.toXml(JqValues.parseStrict(
+                "{\"root\":{\"@x=\\\"1\\\" admin=\\\"true\\\" y\":\"z\"}}")));
+        // Whitespace, control characters, XML punctuation, empty and leading
+        // digit/dash/dot names are rejected.
+        String[] invalid = {
+                "", "a b", "a\tb", "a\nb", "a\u0000b", "a<b", "a>b", "a/b",
+                "a'b", "a=b", "a&b", "1abc", "-abc", ".abc", "a\uD800b"
+        };
+        for (String name : invalid) {
+            JqValue tree = JqObject.builder().put(name, JqNull.NULL).build();
+            assertThrows(JqXmlException.class, () -> JqXml.toXml(tree), "element name: " + name);
+        }
+        for (String attr : new String[]{"", "a b", "a=b", "a/b", "a<b", "1a", "-a", ".a"}) {
+            JqValue nested = JqObject.builder()
+                    .put("r", JqObject.builder()
+                            .put("@" + attr, "v").build())
+                    .build();
+            assertThrows(JqXmlException.class, () -> JqXml.toXml(nested), "attr name: " + attr);
+        }
+    }
+
+    @Test
+    void emitAcceptsValidXmlNames() {
+        JqValue tree = JqObject.builder()
+                .put("ns:elem", JqObject.builder()
+                        .put("@xmlns:ns", "urn:test")
+                        .put("@a-b.c", "v")
+                        .put("_child", "text")
+                        .put("a.b-c_0", "ok")
+                        .put("\u00e9\u4e2d", "unicode")
+                        .put("\uD800\uDC00", "supplementary")
+                        .build())
+                .build();
+        String xml = JqXml.toXml(tree);
+        assertEquals("<ns:elem xmlns:ns=\"urn:test\" a-b.c=\"v\">"
+                + "<_child>text</_child><a.b-c_0>ok</a.b-c_0>"
+                + "<\u00e9\u4e2d>unicode</\u00e9\u4e2d>"
+                + "<\uD800\uDC00>supplementary</\uD800\uDC00></ns:elem>", xml);
     }
 
     @Test

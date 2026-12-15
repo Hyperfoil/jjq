@@ -2,6 +2,10 @@
 
 ## [Unreleased] - 0.2.4
 
+- `jjq-xml`: `XmlEmitter` now validates every emitted element and attribute
+  name against the XML 1.0 `Name` production, throwing `JqXmlException` for
+  forged/malformed names (punctuation, whitespace, controls, invalid starts)
+  while preserving namespace prefixes and Unicode names (issue #309).
 - `jjq-yaml`: recursion-depth and alias-expansion hardening (issue #308).
   `YamlOptions` gained `maxDepth` (default 200, safely below JVM stack
   overflow even with `-Xss512k`) and `maxAliasExpansion` (default 50 expanded

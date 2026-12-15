@@ -100,9 +100,9 @@ public final class JqXml {
      *
      * @param value a single-root-element object ({@code {"a": ...}})
      * @return the XML document (no XML declaration)
-     * @throws JqXmlException when the value has no single root element, or
+     * @throws JqXmlException when the value has no single root element,
      *         holds keys that are not attributes, {@code #text}, or child
-     *         elements
+     *         elements, or contains an invalid XML element/attribute name
      */
     public static String toXml(JqValue value) {
         return XmlEmitter.toXml(value);
