@@ -30,9 +30,12 @@ public final class OnDemandPlan {
     private static final int C_FALSE = 0;
     private static final int C_TRUE = 1;
     private static final int NO_VIEW = -2;
+    /** Returned by the stream get-end variants when more input may complete the value. */
+    public static final int INCOMPLETE = -2;
 
     private static final Fallback FALLBACK = new Fallback();
     private static final NavType NAV_TYPE = new NavType();
+    private static final IncompleteSignal INCOMPLETE_SIGNAL = new IncompleteSignal();
     private static final StopEmission STOP = new StopEmission();
 
     private final Node root;
@@ -91,7 +94,7 @@ public final class OnDemandPlan {
         byte[] markHead = out.overflowHead;
         int markHeadLen = out.overflowHeadLen;
         try {
-            return emitBytesInternal(data, offset, length, out, previousOutput, session);
+            return emitBytesInternal(data, offset, length, out, previousOutput, session, false);
         } catch (RuntimeException | StackOverflowError ignored) {
             restore(out, markBuf, markPos, markHead, markHeadLen);
             return -1;
@@ -102,10 +105,14 @@ public final class OnDemandPlan {
      * Session variant that also reports the absolute end offset of the parsed
      * root value in {@code endOut[0]}. Used by the direct streaming path to
      * avoid a separate framing scan; {@code endOut[0] == -1} means the end was
-     * not established and the caller must use a framed fallback.
+     * not established and the caller must use a framed fallback. When
+     * {@code requireTerminator} is true, a root primitive that reaches the end
+     * of the supplied slice returns {@link #INCOMPLETE} (rolled back) because
+     * more buffered input may extend the token.
      */
     public int emitToBytesAndGetEnd(byte[] data, int offset, int length, BytOutput out,
-                                    boolean previousOutput, Session session, int[] endOut) {
+                                    boolean previousOutput, Session session,
+                                    boolean requireTerminator, int[] endOut) {
         Objects.requireNonNull(data, "data");
         Objects.requireNonNull(out, "out");
         Objects.requireNonNull(session, "session");
@@ -115,9 +122,14 @@ public final class OnDemandPlan {
         byte[] markHead = out.overflowHead;
         int markHeadLen = out.overflowHeadLen;
         try {
-            int count = emitBytesInternal(data, offset, length, out, previousOutput, session);
+            int count = emitBytesInternal(data, offset, length, out, previousOutput, session,
+                    requireTerminator);
             endOut[0] = count >= 0 ? session.eval.consumedEnd : -1;
             return count;
+        } catch (IncompleteSignal ignored) {
+            restore(out, markBuf, markPos, markHead, markHeadLen);
+            endOut[0] = -1;
+            return INCOMPLETE;
         } catch (RuntimeException | StackOverflowError ignored) {
             restore(out, markBuf, markPos, markHead, markHeadLen);
             endOut[0] = -1;
@@ -150,7 +162,7 @@ public final class OnDemandPlan {
         byte[] markHead = out.overflowHead;
         int markHeadLen = out.overflowHeadLen;
         try {
-            int count = emitBytesInternal(data, offset, length, out, previousOutput, session);
+            int count = emitBytesInternal(data, offset, length, out, previousOutput, session, false);
             if (count >= 0 && JqValues.strictValidate(data, offset, length, options)) {
                 return count;
             }
@@ -161,10 +173,15 @@ public final class OnDemandPlan {
         return -1;
     }
 
-    /** Strict session variant that also reports the consumed root end offset. */
+    /**
+     * Strict session variant that also reports the consumed root end offset;
+     * see {@link #emitToBytesAndGetEnd} for {@code requireTerminator} and
+     * {@link #INCOMPLETE} semantics.
+     */
     public int emitToBytesStrictAndGetEnd(byte[] data, int offset, int length, BytOutput out,
                                           boolean previousOutput, ParseOptions options,
-                                          Session session, int[] endOut) {
+                                          Session session, boolean requireTerminator,
+                                          int[] endOut) {
         Objects.requireNonNull(data, "data");
         Objects.requireNonNull(out, "out");
         Objects.requireNonNull(options, "options");
@@ -179,13 +196,18 @@ public final class OnDemandPlan {
         byte[] markHead = out.overflowHead;
         int markHeadLen = out.overflowHeadLen;
         try {
-            int count = emitBytesInternal(data, offset, length, out, previousOutput, session);
+            int count = emitBytesInternal(data, offset, length, out, previousOutput, session,
+                    requireTerminator);
             int end = count >= 0 ? session.eval.consumedEnd : -1;
             if (count >= 0 && end > offset
                     && JqValues.strictValidate(data, offset, end - offset, options)) {
                 endOut[0] = end;
                 return count;
             }
+        } catch (IncompleteSignal ignored) {
+            restore(out, markBuf, markPos, markHead, markHeadLen);
+            endOut[0] = -1;
+            return INCOMPLETE;
         } catch (RuntimeException | StackOverflowError ignored) {
             // fall through to exact full strict fallback
         }
@@ -211,12 +233,17 @@ public final class OnDemandPlan {
         }
         if (start >= end) return null;
         ValueSink sink = new ValueSink(data, end, limit);
+        Eval eval = new Eval(data, end, false);
         try {
-            Eval eval = new Eval(data, end, JsonByteSkipper.resolveKernel());
             emitRoot(eval, start, sink);
             return sink.results;
         } catch (StopEmission stop) {
-            return sink.results;
+            try {
+                validateRoot(eval, start);
+                return sink.results;
+            } catch (RuntimeException | StackOverflowError ignored) {
+                return null;
+            }
         } catch (RuntimeException | StackOverflowError ignored) {
             return null;
         }
@@ -230,21 +257,21 @@ public final class OnDemandPlan {
     }
 
     private int emitBytesInternal(byte[] data, int offset, int length, BytOutput out,
-                                  boolean previousOutput, Session session) {
+                                  boolean previousOutput, Session session,
+                                  boolean requireTerminator) {
         int end = offset + length;
         int start = JsonByteSkipper.skipLeadingWsAndBom(data, offset, end);
         if (start >= end) return -1;
-        JsonByteSkipKernel kernel = JsonByteSkipper.resolveKernel();
         Eval eval;
         ByteSink sink;
         if (session == null) {
-            eval = new Eval(data, end, kernel);
-            sink = new ByteSink(data, end, kernel, out, previousOutput);
+            eval = new Eval(data, end, requireTerminator);
+            sink = new ByteSink(data, end, out, previousOutput);
         } else {
             eval = session.eval;
-            eval.reset(data, end, kernel);
+            eval.reset(data, end, requireTerminator);
             sink = session.sink;
-            sink.reset(data, end, kernel, out, previousOutput);
+            sink.reset(data, end, out, previousOutput);
         }
         emitRoot(eval, start, sink);
         return sink.emitted;
@@ -267,24 +294,45 @@ public final class OnDemandPlan {
         // malformed trailing members (e.g. trailing commas) fall back instead
         // of being masked by an early match. Also expose the consumed end for
         // zero-frame streaming (issue #313).
-        if (start >= 0 && start < eval.end) {
-            if (eval.data[start] == '{') {
-                eval.consumedEnd = eval.finishCachedContainer(start);
-                if (eval.consumedEnd < 0) eval.consumedEnd = eval.lookupConsumed(start);
-                if (eval.consumedEnd < 0) {
-                    int validated = validateValue(eval.data, start, eval.end, 0);
-                    if (validated < 0) throw FALLBACK;
-                    eval.consumedEnd = validated;
-                }
-            } else {
-                int validated = eval.lookupConsumed(start);
-                if (validated < 0) {
-                    validated = validateValue(eval.data, start, eval.end, 0);
-                    if (validated < 0) throw FALLBACK;
-                }
-                eval.consumedEnd = validated;
+        validateRoot(eval, start);
+    }
+
+    private static void validateRoot(Eval eval, int start) {
+        if (start < 0 || start >= eval.end) return;
+        byte[] data = eval.data;
+        int validated;
+        if (data[start] == '{') {
+            validated = eval.finishCachedContainer(start);
+            if (validated < 0) validated = eval.lookupConsumed(start);
+            if (validated < 0) {
+                validated = validateValue(data, start, eval.end, 0);
+                if (validated < 0) throw FALLBACK;
+            }
+        } else {
+            validated = eval.lookupConsumed(start);
+            if (validated < 0) {
+                validated = validateValue(data, start, eval.end, 0);
+                if (validated < 0) throw FALLBACK;
             }
         }
+        if (isRootPrimitive(data[start])) {
+            if (validated < eval.end) {
+                if (!isScalarDelimiter(data[validated])) throw FALLBACK;
+            } else if (eval.requireTerminator) {
+                throw INCOMPLETE_SIGNAL;
+            }
+        }
+        eval.consumedEnd = validated;
+    }
+
+    private static boolean isRootPrimitive(byte b) {
+        return b != '{' && b != '[' && b != '"';
+    }
+
+    private static boolean isScalarDelimiter(byte b) {
+        return b == ' ' || b == '\n' || b == '\r' || b == '\t'
+                || b == '{' || b == '}' || b == '[' || b == ']'
+                || b == '"' || b == ',' || b == ':';
     }
 
     private static void emitAny(Eval eval, Node node, int pos, Sink sink) {
@@ -443,6 +491,9 @@ public final class OnDemandPlan {
         if (expr instanceof JqExpr.ComparisonExpr cmp) {
             return compileComparison(cmp);
         }
+        if (expr instanceof JqExpr.LiteralExpr lit) {
+            return new ConstCond(lit.value().isTruthy());
+        }
         if (expr instanceof JqExpr.NotExpr not) {
             Cond inner = compileCond(not.expr());
             return inner == null ? null : new NotCond(inner);
@@ -468,12 +519,6 @@ public final class OnDemandPlan {
         if (expr instanceof JqExpr.FuncCallExpr call) {
             if ("not".equals(call.name()) && call.args().isEmpty()) {
                 return new NotCond(new TruthyCond(IdentityView.INSTANCE));
-            }
-            if ("true".equals(call.name()) && call.args().isEmpty()) {
-                return new ConstCond(true);
-            }
-            if ("false".equals(call.name()) && call.args().isEmpty()) {
-                return new ConstCond(false);
             }
             if ("has".equals(call.name()) && call.args().size() == 1
                     && call.args().getFirst() instanceof JqExpr.LiteralExpr lit) {
@@ -1291,6 +1336,7 @@ public final class OnDemandPlan {
         }
         if (d[p] == '0') {
             p++;
+            if (p < end && d[p] >= '0' && d[p] <= '9') return -1;
         } else if (d[p] >= '1' && d[p] <= '9') {
             do { p++; } while (p < end && d[p] >= '0' && d[p] <= '9');
         } else {
@@ -1393,7 +1439,6 @@ public final class OnDemandPlan {
 
         byte[] data;
         int end;
-        JsonByteSkipKernel kernel;
         BytOutput out;
         boolean hasOutput;
         int emitted;
@@ -1402,16 +1447,13 @@ public final class OnDemandPlan {
 
         ByteSink() { }
 
-        ByteSink(byte[] data, int end, JsonByteSkipKernel kernel, BytOutput out,
-                 boolean previousOutput) {
-            reset(data, end, kernel, out, previousOutput);
+        ByteSink(byte[] data, int end, BytOutput out, boolean previousOutput) {
+            reset(data, end, out, previousOutput);
         }
 
-        void reset(byte[] data, int end, JsonByteSkipKernel kernel, BytOutput out,
-                   boolean previousOutput) {
+        void reset(byte[] data, int end, BytOutput out, boolean previousOutput) {
             this.data = data;
             this.end = end;
-            this.kernel = kernel;
             this.out = out;
             this.hasOutput = previousOutput;
             this.emitted = 0;
@@ -1446,7 +1488,7 @@ public final class OnDemandPlan {
             if (pos < 0) {
                 out.writeNull();
             } else {
-                writeValueAt(data, pos, end, out, kernel);
+                writeValueAt(data, pos, end, out);
             }
         }
 
@@ -1632,8 +1674,7 @@ public final class OnDemandPlan {
      * their raw input slices without allocating; escaped strings and unusual
      * numbers use the single-value parser/serializer for byte-exact parity.
      */
-    private static int writeValueAt(byte[] d, int pos, int end, BytOutput out,
-                                    JsonByteSkipKernel kernel) {
+    private static int writeValueAt(byte[] d, int pos, int end, BytOutput out) {
         if (pos < 0) {
             out.writeNull();
             return pos;
@@ -1643,25 +1684,16 @@ public final class OnDemandPlan {
         switch (d[p]) {
             case '"': {
                 int after = JsonByteSkipper.skipUnescapedKey(d, p, end);
-                if (after >= 0) {
+                if (after >= 0 && isRawCopySafe(d, p + 1, after - 1)) {
                     out.writeBytes(d, p, after - p);
                     return after;
                 }
-                try {
-                    var reader = new JqValues.JsonByteReader(d, p, end);
-                    reader.strict = false;
-                    JqValue v = JqValues.parseValueBytes(reader, 0);
-                    if (!(v instanceof JqString)) throw FALLBACK;
-                    v.appendToBytes(out);
-                    return reader.pos;
-                } catch (RuntimeException ex) {
-                    throw FALLBACK;
-                }
+                return writeCanonicalStringAt(d, p, end, out);
             }
             case '{':
-                return writeObjectAt(d, p, end, out, kernel);
+                return writeObjectAt(d, p, end, out);
             case '[':
-                return writeArrayAt(d, p, end, out, kernel);
+                return writeArrayAt(d, p, end, out);
             case 't':
                 if (JsonByteSkipper.isTrueLiteral(d, p, end)) {
                     out.writeTrue();
@@ -1685,6 +1717,55 @@ public final class OnDemandPlan {
             default:
                 throw FALLBACK;
         }
+    }
+
+    private static int writeCanonicalStringAt(byte[] d, int pos, int end, BytOutput out) {
+        try {
+            var reader = new JqValues.JsonByteReader(d, pos, end);
+            reader.strict = false;
+            JqValue v = JqValues.parseValueBytes(reader, 0);
+            if (!(v instanceof JqString s)) throw FALLBACK;
+            // Force materialization so deferred raw control bytes and invalid
+            // UTF-8 are escaped/replaced exactly like canonical JSON output.
+            s.stringValue();
+            s.appendToBytes(out);
+            return reader.pos;
+        } catch (RuntimeException ex) {
+            throw FALLBACK;
+        }
+    }
+
+    private static final long SWAR_HIGH_BITS = 0x8080808080808080L;
+    private static final long SWAR_LOW20 = 0x2020202020202020L;
+
+    /**
+     * True when the raw UTF-8 string content has no JSON control bytes,
+     * no unescaped quote/backslash, and is valid UTF-8, so it can be copied
+     * verbatim into JSON output. Invalid/control content falls back to the
+     * VM path (which escapes or replacements exactly as the jq evaluator).
+     */
+    private static boolean isRawCopySafe(byte[] d, int start, int end) {
+        int p = start;
+        while (p + 8 <= end) {
+            long word = SwarUtil.loadLong(d, p);
+            if ((word & SWAR_HIGH_BITS) != 0) return isRawCopySafeSlow(d, start, end);
+            if (((word - SWAR_LOW20) & ~word & SWAR_HIGH_BITS) != 0) return false;
+            p += 8;
+        }
+        while (p < end) {
+            int b = d[p] & 0xFF;
+            if (b < 0x20) return false;
+            if (b >= 0x80) return isRawCopySafeSlow(d, start, end);
+            p++;
+        }
+        return true;
+    }
+
+    private static boolean isRawCopySafeSlow(byte[] d, int start, int end) {
+        for (int i = start; i < end; i++) {
+            if ((d[i] & 0xFF) < 0x20) return false;
+        }
+        return Utf8.validate(d, start, end - start) < 0;
     }
 
     private static int writeNumberAt(byte[] d, int pos, int end, BytOutput out) {
@@ -1729,8 +1810,7 @@ public final class OnDemandPlan {
         return tokenEnd;
     }
 
-    private static int writeObjectAt(byte[] d, int pos, int end, BytOutput out,
-                                     JsonByteSkipKernel kernel) {
+    private static int writeObjectAt(byte[] d, int pos, int end, BytOutput out) {
         out.writeByte('{');
         int p = JsonByteSkipper.skipWs(d, pos + 1, end);
         if (p >= end) throw FALLBACK;
@@ -1744,27 +1824,18 @@ public final class OnDemandPlan {
             first = false;
             if (d[p] != '"') throw FALLBACK;
             int afterKey = JsonByteSkipper.skipUnescapedKey(d, p, end);
-            if (afterKey >= 0) {
+            if (afterKey >= 0 && isRawCopySafe(d, p + 1, afterKey - 1)) {
                 out.writeBytes(d, p, afterKey - p);
                 p = afterKey;
             } else {
-                try {
-                    var reader = new JqValues.JsonByteReader(d, p, end);
-                    reader.strict = false;
-                    JqValue key = JqValues.parseValueBytes(reader, 0);
-                    if (!(key instanceof JqString)) throw FALLBACK;
-                    key.appendToBytes(out);
-                    p = reader.pos;
-                } catch (RuntimeException ex) {
-                    throw FALLBACK;
-                }
+                p = writeCanonicalStringAt(d, p, end, out);
             }
             p = JsonByteSkipper.skipWs(d, p, end);
             if (p >= end || d[p] != ':') throw FALLBACK;
             out.writeByte(':');
             p = JsonByteSkipper.skipWs(d, p + 1, end);
             if (p >= end) throw FALLBACK;
-            p = writeValueAt(d, p, end, out, kernel);
+            p = writeValueAt(d, p, end, out);
             p = JsonByteSkipper.skipWs(d, p, end);
             if (p >= end) throw FALLBACK;
             byte sep = d[p];
@@ -1778,8 +1849,7 @@ public final class OnDemandPlan {
         }
     }
 
-    private static int writeArrayAt(byte[] d, int pos, int end, BytOutput out,
-                                    JsonByteSkipKernel kernel) {
+    private static int writeArrayAt(byte[] d, int pos, int end, BytOutput out) {
         out.writeByte('[');
         int p = JsonByteSkipper.skipWs(d, pos + 1, end);
         if (p >= end) throw FALLBACK;
@@ -1791,7 +1861,7 @@ public final class OnDemandPlan {
         while (true) {
             if (!first) out.writeByte(',');
             first = false;
-            p = writeValueAt(d, p, end, out, kernel);
+            p = writeValueAt(d, p, end, out);
             p = JsonByteSkipper.skipWs(d, p, end);
             if (p >= end) throw FALLBACK;
             byte sep = d[p];
@@ -1811,31 +1881,32 @@ public final class OnDemandPlan {
 
     private static final class Eval {
         static final int NO_FIELD = Integer.MIN_VALUE;
+        static final int CONSUMED_SLOTS = 16;
         byte[] data;
         int end;
-        JsonByteSkipKernel kernel;
+        boolean requireTerminator;
         final ProbeConsumer probe = new ProbeConsumer();
         final FieldCache[] cache = new FieldCache[4];
         final FieldCache rootCache = new FieldCache();
         int rootStart = -1;
         int cacheNext;
         int consumedEnd = -1;
-        int[] consumedStarts = new int[8];
-        int[] consumedEnds = new int[8];
+        final int[] consumedStarts = new int[CONSUMED_SLOTS];
+        final int[] consumedEnds = new int[CONSUMED_SLOTS];
         int consumedCount;
 
         Eval() { }
 
-        Eval(byte[] data, int end, JsonByteSkipKernel kernel) {
+        Eval(byte[] data, int end, boolean requireTerminator) {
             this.data = data;
             this.end = end;
-            this.kernel = kernel;
+            this.requireTerminator = requireTerminator;
         }
 
-        void reset(byte[] data, int end, JsonByteSkipKernel kernel) {
+        void reset(byte[] data, int end, boolean requireTerminator) {
             this.data = data;
             this.end = end;
-            this.kernel = kernel;
+            this.requireTerminator = requireTerminator;
             for (int i = 0; i < cache.length; i++) {
                 FieldCache c = cache[i];
                 if (c != null) c.objectPos = -1;
@@ -1885,18 +1956,17 @@ public final class OnDemandPlan {
         }
 
         void recordConsumed(int start, int end) {
-            if (consumedCount == consumedStarts.length) {
-                consumedStarts = Arrays.copyOf(consumedStarts, consumedCount * 2);
-                consumedEnds = Arrays.copyOf(consumedEnds, consumedCount * 2);
-            }
-            consumedStarts[consumedCount] = start;
-            consumedEnds[consumedCount] = end;
+            int idx = consumedCount & (CONSUMED_SLOTS - 1);
+            consumedStarts[idx] = start;
+            consumedEnds[idx] = end;
             consumedCount++;
         }
 
         int lookupConsumed(int start) {
-            for (int i = consumedCount - 1; i >= 0; i--) {
-                if (consumedStarts[i] == start) return consumedEnds[i];
+            int n = Math.min(consumedCount, CONSUMED_SLOTS);
+            for (int i = 0; i < n; i++) {
+                int idx = (consumedCount - 1 - i) & (CONSUMED_SLOTS - 1);
+                if (consumedStarts[idx] == start) return consumedEnds[idx];
             }
             return -1;
         }
@@ -2003,7 +2073,6 @@ public final class OnDemandPlan {
                 if (complete) return;
                 byte[] data = eval.data;
                 int end = eval.end;
-                JsonByteSkipKernel kernel = eval.kernel;
                 if (needSkip) {
                     int after = eval.lookupConsumed(statePos);
                     if (after < 0) after = eval.skipValidatedValue(statePos);
@@ -2073,6 +2142,10 @@ public final class OnDemandPlan {
 
     private static final class Fallback extends RuntimeException {
         Fallback() { super(null, null, false, false); }
+    }
+
+    private static final class IncompleteSignal extends RuntimeException {
+        IncompleteSignal() { super(null, null, false, false); }
     }
 
     private static final class NavType extends RuntimeException {

@@ -249,18 +249,21 @@ final class BytePathPlan {
     }
 
     int emitToBytesAndGetEnd(byte[] json, int offset, int length, BytOutput out,
-                             boolean previousOutput, OnDemandPlan.Session session, int[] endOut) {
+                             boolean previousOutput, OnDemandPlan.Session session,
+                             boolean requireTerminator, int[] endOut) {
         return composable == null ? -1
-                : composable.emitToBytesAndGetEnd(json, offset, length, out, previousOutput, session, endOut);
+                : composable.emitToBytesAndGetEnd(json, offset, length, out, previousOutput,
+                        session, requireTerminator, endOut);
     }
 
     int emitToBytesStrictAndGetEnd(byte[] json, int offset, int length, BytOutput out,
                                    boolean previousOutput,
                                    io.hyperfoil.tools.jjq.value.ParseOptions options,
-                                   OnDemandPlan.Session session, int[] endOut) {
+                                   OnDemandPlan.Session session, boolean requireTerminator,
+                                   int[] endOut) {
         return composable == null ? -1
                 : composable.emitToBytesStrictAndGetEnd(json, offset, length, out,
-                        previousOutput, options, session, endOut);
+                        previousOutput, options, session, requireTerminator, endOut);
     }
 
     OnDemandPlan.Session newByteSession() {

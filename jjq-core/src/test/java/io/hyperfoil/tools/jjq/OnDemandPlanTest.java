@@ -97,6 +97,42 @@ class OnDemandPlanTest {
         assertEquals(0, out.size(), "failed applyToBytes must not retain output for " + expr);
     }
 
+    private static void assertStreamBytesParity(JqProgram program, byte[] bytes, int chunk,
+                                                ParseOptions strictOptions) throws IOException {
+        List<JqValue> expectedValues = new ArrayList<>();
+        RuntimeException expectedErr = null;
+        try {
+            if (strictOptions == null) {
+                program.applyStream(new ChunkedInputStream(bytes, chunk), expectedValues::add);
+            } else {
+                program.applyStreamStrict(new ChunkedInputStream(bytes, chunk), strictOptions, expectedValues::add);
+            }
+        } catch (RuntimeException ex) {
+            expectedErr = ex;
+        }
+        BytOutput out = new BytOutput(64);
+        RuntimeException actualErr = null;
+        try {
+            if (strictOptions == null) {
+                program.applyStreamToBytes(new ChunkedInputStream(bytes, chunk), out);
+            } else {
+                program.applyStreamStrictToBytes(new ChunkedInputStream(bytes, chunk), strictOptions, out);
+            }
+        } catch (RuntimeException ex) {
+            actualErr = ex;
+        }
+        if (expectedErr != null) {
+            assertNotNull(actualErr, "expected stream error for chunk=" + chunk);
+            assertEquals(expectedErr.getClass(), actualErr.getClass(), "stream error class");
+            assertEquals(expectedErr.getMessage(), actualErr.getMessage(), "stream error message");
+        } else {
+            assertNull(actualErr, "unexpected stream error");
+            assertEquals(serializeAll(expectedValues),
+                    new String(out.toByteArray(), StandardCharsets.UTF_8),
+                    "stream bytes mismatch chunk=" + chunk);
+        }
+    }
+
     private static String twitterText() throws IOException {
         try (InputStream in = OnDemandPlanTest.class.getClassLoader()
                 .getResourceAsStream("benchmark-data/twitter.json")) {
@@ -120,6 +156,7 @@ class OnDemandPlanTest {
                 ".a, .b",
                 "[.a, .b]",
                 "select(.a > 1 and .b == \"x\") | {a, b}",
+                "select(true or .a?) | .a",
         };
         for (String expr : supported) {
             assertTrue(JqProgram.compile(expr).supportsOnDemandBytes(), "expected plan for: " + expr);
@@ -297,7 +334,7 @@ class OnDemandPlanTest {
         assertErrorParity(".a | .x", errJson);
         assertErrorParity(".a[]", "{\"a\":1}");
         assertErrorParity(".a | length", "{\"a\":true}");
-        assertErrorParity("select(has(\"a\")) | .a", "{\"a\":1,\"b\":2,\"c\":3}".replace("{\"a\":1,\"b\":2,\"c\":3}", "42"));
+        assertErrorParity("select(has(\"a\")) | .a", "42");
         assertErrorParity(".items[] | .a", errJson);
     }
 
@@ -322,6 +359,7 @@ class OnDemandPlanTest {
                 ".a", ".a.b", ".items[] | .a", ".items[] | {a}",
                 ".items[] | {id, name: .user.name}", ".o | {a, b}",
                 ".[]", "length", ".items | length", "1", "empty",
+                "{x: .a}", ".a, .b",
         };
         for (String json : malformed) {
             for (String expr : exprs) {
@@ -518,6 +556,214 @@ class OnDemandPlanTest {
                 .withDuplicatePolicy(ParseOptions.DuplicatePolicy.TRUST_UNIQUE);
         program.applyStrictToBytes(buffer, prefix.length(), json.length(), tu, strictOut);
         assertEquals("1\n2", new String(strictOut.toByteArray(), StandardCharsets.UTF_8));
+    }
+
+    @Test
+    void streamChunkBoundariesDoNotSplitNumbersOrAcceptAdjacentPrimitives() throws Exception {
+        ParseOptions trustUnique = ParseOptions.defaults()
+                .withDuplicatePolicy(ParseOptions.DuplicatePolicy.TRUST_UNIQUE);
+        JqProgram wrap = JqProgram.compile("{v: .}");
+        for (int chunk : new int[]{1, 3, 7, 100}) {
+            byte[] num = utf8("123456\n");
+            for (ParseOptions opts : new ParseOptions[]{null, trustUnique}) {
+                assertStreamBytesParity(wrap, num, chunk, opts);
+            }
+            BytOutput out = new BytOutput(32);
+            wrap.applyStreamToBytes(new ChunkedInputStream(num, chunk), out);
+            assertEquals("{\"v\":123456}", new String(out.toByteArray(), StandardCharsets.UTF_8));
+            byte[] exp = utf8("1e10\n");
+            for (ParseOptions opts : new ParseOptions[]{null, trustUnique}) {
+                assertStreamBytesParity(wrap, exp, chunk, opts);
+            }
+            BytOutput expOut = new BytOutput(32);
+            wrap.applyStreamToBytes(new ChunkedInputStream(exp, chunk), expOut);
+            assertEquals("{\"v\":10000000000}", new String(expOut.toByteArray(), StandardCharsets.UTF_8));
+        }
+        JqProgram literal = JqProgram.compile("1");
+        for (String input : new String[]{"01\n", "truefalse\n", "123true\n"}) {
+            byte[] bytes = utf8(input);
+            for (int chunk : new int[]{1, 2, 100}) {
+                assertStreamBytesParity(literal, bytes, chunk, null);
+                assertStreamBytesParity(literal, bytes, chunk, trustUnique);
+            }
+            BytOutput lenientOut = new BytOutput(16);
+            literal.applyStreamToBytes(new ChunkedInputStream(bytes, 1), lenientOut);
+            assertEquals("1", new String(lenientOut.toByteArray(), StandardCharsets.UTF_8), input);
+            BytOutput strictOut = new BytOutput(16);
+            assertThrows(IllegalArgumentException.class,
+                    () -> literal.applyStreamStrictToBytes(new ChunkedInputStream(bytes, 1),
+                            trustUnique, strictOut));
+            assertEquals(0, strictOut.size());
+        }
+    }
+
+    @Test
+    void streamFallbackRecordDoesNotBufferRemainingInput() throws Exception {
+        StringBuilder sb = new StringBuilder("{\"a\":}\n");
+        for (int i = 0; i < 2000; i++) sb.append("{\"a\":1}\n");
+        byte[] all = utf8(sb.toString());
+        ParseOptions trustUnique = ParseOptions.defaults()
+                .withDuplicatePolicy(ParseOptions.DuplicatePolicy.TRUST_UNIQUE);
+        JqProgram p = JqProgram.compile(".a");
+        ChunkedInputStream in = new ChunkedInputStream(all, 16);
+        BytOutput out = new BytOutput(64);
+        RuntimeException err = assertThrows(IllegalArgumentException.class,
+                () -> p.applyStreamStrictToBytes(in, trustUnique, out));
+        assertEquals("Invalid number at line 1, column 6", err.getMessage());
+        assertTrue(in.pos <= 32,
+                "malformed record must fail without consuming the remaining stream, read=" + in.pos);
+        assertEquals(0, out.size());
+
+        StringBuilder valid = new StringBuilder("{\"\\u0061\":1}\n");
+        for (int i = 0; i < 200; i++) valid.append("{\"a\":").append(i).append("}\n");
+        byte[] validBytes = utf8(valid.toString());
+        ChunkedInputStream validIn = new ChunkedInputStream(validBytes, 16);
+        BytOutput validOut = new BytOutput(64);
+        p.applyStreamToBytes(validIn, validOut);
+        String expected = "1\n" + joinRange(0, 200);
+        assertEquals(expected, new String(validOut.toByteArray(), StandardCharsets.UTF_8));
+    }
+
+    private static String joinRange(int from, int to) {
+        StringBuilder b = new StringBuilder();
+        for (int i = from; i < to; i++) {
+            if (i > from) b.append('\n');
+            b.append(i);
+        }
+        return b.toString();
+    }
+
+    @Test
+    void streamEscapedKeyFallbackResumesFastPath() throws Exception {
+        StringBuilder sb = new StringBuilder("{\"\\u0061\":1}\n");
+        for (int i = 0; i < 100; i++) sb.append("{\"a\":").append(i).append("}\n");
+        byte[] bytes = utf8(sb.toString());
+        ParseOptions trustUnique = ParseOptions.defaults()
+                .withDuplicatePolicy(ParseOptions.DuplicatePolicy.TRUST_UNIQUE);
+        JqProgram p = JqProgram.compile(".a");
+        for (int chunk : new int[]{7, 33, 4096}) {
+            assertStreamBytesParity(p, bytes, chunk, null);
+            assertStreamBytesParity(p, bytes, chunk, trustUnique);
+        }
+    }
+
+    @Test
+    void consumedRangeRingStaysCorrectForManyItems() {
+        StringBuilder sb = new StringBuilder("{\"items\":[");
+        for (int i = 0; i < 120; i++) {
+            if (i > 0) sb.append(',');
+            sb.append("{\"a\":[").append(i).append("],\"b\":").append(i);
+            for (int j = 0; j < 15; j++) sb.append(",\"f").append(j).append("\":").append(j);
+            sb.append('}');
+        }
+        sb.append("]}");
+        assertBytesParity(".items[] | {x: .a[0], y: .b}", sb.toString());
+    }
+
+    @Test
+    void rawControlAndInvalidUtf8StringsAreCanonical() {
+        byte[] ctrlKey = concatBytes(utf8("{\"x\":{\"a"), new byte[]{0x0A}, utf8("b\":1}}"));
+        JqProgram project = JqProgram.compile("{x: .x}");
+        assertArrayEquals(utf8("{\"x\":{\"a\\nb\":1}}"),
+                project.applyToBytes(ctrlKey), "raw newline key must be escaped");
+        ParseOptions trustUnique = ParseOptions.defaults()
+                .withDuplicatePolicy(ParseOptions.DuplicatePolicy.TRUST_UNIQUE);
+        assertArrayEquals(utf8("{\"x\":{\"a\\nb\":1}}"),
+                project.applyStrictToBytes(ctrlKey, trustUnique), "strict raw newline key");
+
+        byte[] ctrlTab = concatBytes(utf8("{\"a\":\"x"), new byte[]{0x09}, utf8("y\"}"));
+        JqProgram field = JqProgram.compile(".a");
+        assertArrayEquals(utf8("\"x\\ty\""), field.applyToBytes(ctrlTab),
+                "raw tab must be escaped");
+        assertArrayEquals(utf8("\"x\\ty\""),
+                field.applyStrictToBytes(ctrlTab, trustUnique), "strict raw tab");
+
+        byte[] ctrlNl = concatBytes(utf8("{\"a\":\"x"), new byte[]{0x0A}, utf8("y\"}"));
+        JqProgram selectExpr = JqProgram.compile("select(.a == \"x\\ny\") | .a");
+        assertArrayEquals(utf8("\"x\\ny\""), selectExpr.applyToBytes(ctrlNl));
+
+        byte[] invalidUtf8 = concatBytes(utf8("{\"a\":\""), new byte[]{(byte) 0xFF}, utf8("\"}"));
+        assertArrayEquals(new byte[]{'"', (byte) 0xEF, (byte) 0xBF, (byte) 0xBD, '"'},
+                field.applyToBytes(invalidUtf8), "invalid UTF-8 must be replaced");
+        RuntimeException eagerStrict = assertThrows(RuntimeException.class,
+                () -> JqValues.parseStrict(invalidUtf8, trustUnique));
+        RuntimeException bytesStrict = assertThrows(RuntimeException.class,
+                () -> field.applyStrictToBytes(invalidUtf8, trustUnique));
+        assertEquals(eagerStrict.getClass(), bytesStrict.getClass());
+        assertEquals(eagerStrict.getMessage(), bytesStrict.getMessage());
+    }
+
+    @Test
+    void streamBomHandlingMatchesFramedReader() throws Exception {
+        ParseOptions trustUnique = ParseOptions.defaults()
+                .withDuplicatePolicy(ParseOptions.DuplicatePolicy.TRUST_UNIQUE);
+        byte[] midBom = concatBytes(utf8("{\"a\":1}\n"),
+                new byte[]{(byte) 0xEF, (byte) 0xBB, (byte) 0xBF}, utf8("{\"a\":2}\n"));
+        JqProgram field = JqProgram.compile(".a");
+        for (ParseOptions opts : new ParseOptions[]{null, trustUnique}) {
+            for (int chunk : new int[]{1, 2, 3, 5, 100}) {
+                assertStreamBytesParity(field, midBom, chunk, opts);
+            }
+        }
+        BytOutput out = new BytOutput(32);
+        field.applyStreamToBytes(new ChunkedInputStream(midBom, 1), out);
+        assertEquals("1\nnull\n2", new String(out.toByteArray(), StandardCharsets.UTF_8));
+
+        byte[] leadingBom = concatBytes(new byte[]{(byte) 0xEF, (byte) 0xBB, (byte) 0xBF},
+                utf8("{\"a\":1}\n{\"a\":2}\n"));
+        for (ParseOptions opts : new ParseOptions[]{null, trustUnique}) {
+            for (int chunk : new int[]{1, 2, 3, 5, 100}) {
+                assertStreamBytesParity(field, leadingBom, chunk, opts);
+            }
+        }
+    }
+
+    @Test
+    void applyEarlyStopStillValidatesComposableInputs() {
+        byte[] garbage = utf8("{GARBAGE");
+        JqProgram literal = JqProgram.compile("1");
+        RuntimeException eager1 = assertThrows(RuntimeException.class,
+                () -> literal.apply(JqValues.parse(garbage)));
+        RuntimeException fast1 = assertThrows(RuntimeException.class,
+                () -> literal.apply(garbage));
+        assertEquals(eager1.getClass(), fast1.getClass());
+        assertEquals(eager1.getMessage(), fast1.getMessage());
+
+        byte[] malformed = utf8("{\"a\":1, GARBAGE");
+        JqProgram comma = JqProgram.compile(".a, .b");
+        RuntimeException eager2 = assertThrows(RuntimeException.class,
+                () -> comma.apply(JqValues.parse(malformed)));
+        RuntimeException fast2 = assertThrows(RuntimeException.class,
+                () -> comma.apply(malformed));
+        assertEquals(eager2.getClass(), fast2.getClass());
+        assertEquals(eager2.getMessage(), fast2.getMessage());
+
+        JqProgram renamed = JqProgram.compile("{x: .a}");
+        RuntimeException eager3 = assertThrows(RuntimeException.class,
+                () -> renamed.apply(JqValues.parse(malformed)));
+        RuntimeException fast3 = assertThrows(RuntimeException.class,
+                () -> renamed.apply(malformed));
+        assertEquals(eager3.getClass(), fast3.getClass());
+        assertEquals(eager3.getMessage(), fast3.getMessage());
+    }
+
+    @Test
+    void trueFalseConditionalLiteralsCompileAndMatch() {
+        String json = "{\"items\":[{\"a\":1},{\"a\":2}]}";
+        assertBytesParity("select(true or .a?) | .a", json);
+        assertBytesParity("select(false and .a?) | .a", json);
+    }
+
+    private static byte[] concatBytes(byte[]... parts) {
+        int total = 0;
+        for (byte[] p : parts) total += p.length;
+        byte[] result = new byte[total];
+        int offset = 0;
+        for (byte[] p : parts) {
+            System.arraycopy(p, 0, result, offset, p.length);
+            offset += p.length;
+        }
+        return result;
     }
 
     @Test

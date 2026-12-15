@@ -940,12 +940,84 @@ public final class JqProgram {
         return b == ' ' || b == '\n' || b == '\r' || b == '\t';
     }
 
+    private static final int FRAME_NEED_MORE = -1;
+
+    private static boolean isStreamScalarDelimiter(byte b) {
+        return b == ' ' || b == '\n' || b == '\r' || b == '\t'
+                || b == '{' || b == '}' || b == '[' || b == ']'
+                || b == '"' || b == ',' || b == ':';
+    }
+
+    /**
+     * Mirror {@link io.hyperfoil.tools.jjq.value.JsonStreamReader} framing on
+     * the currently buffered bytes: return the end offset of one complete
+     * record, or {@link #FRAME_NEED_MORE} when the buffer ends mid-record.
+     * Only used on the slow fallback/boundary path, never on the fast path.
+     */
+    private static int findStreamRecordEnd(byte[] b, int pos, int limit) {
+        byte lead = b[pos];
+        if (lead == '{' || lead == '[') {
+            int depth = 1;
+            boolean inString = false;
+            boolean escaped = false;
+            for (int p = pos + 1; p < limit; p++) {
+                byte c = b[p];
+                if (inString) {
+                    if (escaped) {
+                        escaped = false;
+                    } else if (c == '\\') {
+                        escaped = true;
+                    } else if (c == '"') {
+                        inString = false;
+                    }
+                } else if (c == '"') {
+                    inString = true;
+                } else if (c == '{' || c == '[') {
+                    depth++;
+                } else if (c == '}' || c == ']') {
+                    if (--depth == 0) return p + 1;
+                }
+            }
+            return FRAME_NEED_MORE;
+        }
+        if (lead == '"') {
+            boolean escaped = false;
+            for (int p = pos + 1; p < limit; p++) {
+                byte c = b[p];
+                if (escaped) {
+                    escaped = false;
+                } else if (c == '\\') {
+                    escaped = true;
+                } else if (c == '"') {
+                    return p + 1;
+                }
+            }
+            return FRAME_NEED_MORE;
+        }
+        if (lead == '}' || lead == ']' || lead == ',' || lead == ':') {
+            throw new IllegalArgumentException(
+                    "Invalid JSON value: unexpected '" + (char) (lead & 0xFF) + "' in stream");
+        }
+        for (int p = pos + 1; p < limit; p++) {
+            if (isStreamScalarDelimiter(b[p])) return p;
+        }
+        return FRAME_NEED_MORE;
+    }
+
+    private void processStreamFallbackRecord(byte[] buf, int pos, int end, BytOutput out,
+                                             io.hyperfoil.tools.jjq.value.ParseOptions strictOptions) {
+        JqValue value = strictOptions == null
+                ? JqValues.parse(buf, pos, end - pos)
+                : JqValues.parseStrict(buf, pos, end - pos, strictOptions);
+        appendResultsToBytes(out, applyAll(value));
+    }
+
     /**
      * Single-pass streaming path for composable plans: evaluates each value
      * directly from a reusable read buffer using the plan-reported root end,
-     * avoiding a separate framing scan. Any failure/incomplete buffer hands
-     * the remaining input (buffered + underlying stream) to the framed reader
-     * for exact semantics and error reporting.
+     * avoiding a separate framing scan. Genuine fallbacks process only the
+     * affected framed record (VM semantics) and resume the fast path; only a
+     * record genuinely cut by the buffer boundary is compacted/retried.
      */
     private void applyStreamToBytesFast(java.io.InputStream in, BytOutput out,
                                         BytePathPlan plan,
@@ -957,6 +1029,7 @@ public final class JqProgram {
         int pos = 0;
         int limit = 0;
         boolean eof = false;
+        boolean atStart = true;
         int[] endOut = new int[1];
         while (true) {
             while (true) {
@@ -972,22 +1045,11 @@ public final class JqProgram {
                 }
                 limit = n;
             }
-            boolean previousOutput = out.size() > 0;
-            int count;
-            if (strictOptions == null) {
-                count = plan.emitToBytesAndGetEnd(buf, pos, limit - pos, out,
-                        previousOutput, session, endOut);
-            } else {
-                count = plan.emitToBytesStrictAndGetEnd(buf, pos, limit - pos, out,
-                        previousOutput, strictOptions, session, endOut);
-            }
-            int end = endOut[0];
-            if (count >= 0 && end > pos) {
-                pos = end;
-                continue;
-            }
-            if (eof) {
-                java.io.InputStream tail = new java.io.ByteArrayInputStream(buf, pos, limit - pos);
+            if (atStart && buf[pos] == (byte) 0xEF) {
+                // Leading BOM (possibly split across reads): let the framed
+                // reader preserve exact BOM policy handling.
+                java.io.InputStream tail = new java.io.SequenceInputStream(
+                        new java.io.ByteArrayInputStream(buf, pos, limit - pos), in);
                 if (strictOptions == null) {
                     applyStreamReaderBytes(JqValues.stream(tail), null, out);
                 } else {
@@ -995,29 +1057,78 @@ public final class JqProgram {
                 }
                 return;
             }
-            // Compact the unprocessed tail (possibly a partial record) and
-            // read more; a failure on a genuinely bad record will simply reach
-            // EOF and hand the remainder to the framed fallback above.
-            int rem = limit - pos;
-            if (pos > 0) {
-                if (rem > 0) System.arraycopy(buf, pos, buf, 0, rem);
-                pos = 0;
-                limit = rem;
-            }
-            if (limit == buf.length) {
-                int newLen = buf.length <= (Integer.MAX_VALUE - 8) / 2
-                        ? buf.length * 2 : Integer.MAX_VALUE - 8;
-                if (newLen == buf.length) {
-                    throw new IllegalStateException("JSON record exceeds maximum buffer size");
+            boolean midBom = !atStart && buf[pos] == (byte) 0xEF;
+            boolean needMore = false;
+            if (!midBom) {
+                boolean previousOutput = out.size() > 0;
+                int count;
+                if (strictOptions == null) {
+                    count = plan.emitToBytesAndGetEnd(buf, pos, limit - pos, out,
+                            previousOutput, session, !eof, endOut);
+                } else {
+                    count = plan.emitToBytesStrictAndGetEnd(buf, pos, limit - pos, out,
+                            previousOutput, strictOptions, session, !eof, endOut);
                 }
-                buf = java.util.Arrays.copyOf(buf, newLen);
+                if (count >= 0) {
+                    int end = endOut[0];
+                    if (end > pos && end <= limit) {
+                        pos = end;
+                        atStart = false;
+                        continue;
+                    }
+                } else if (count == io.hyperfoil.tools.jjq.value.OnDemandPlan.INCOMPLETE) {
+                    needMore = true;
+                }
             }
-            int n = readStreamChunk(in, buf, limit, buf.length - limit);
-            if (n < 0) {
-                eof = true;
-            } else {
-                limit += n;
+            int recordEnd = -1;
+            if (!needMore) {
+                if (eof) {
+                    java.io.InputStream tail = new java.io.ByteArrayInputStream(buf, pos, limit - pos);
+                    if (strictOptions == null) {
+                        applyStreamReaderBytes(JqValues.stream(tail), null, out);
+                    } else {
+                        applyStreamReaderBytes(JqValues.streamStrict(tail, strictOptions), strictOptions, out);
+                    }
+                    return;
+                }
+                recordEnd = findStreamRecordEnd(buf, pos, limit);
+                if (recordEnd == FRAME_NEED_MORE) needMore = true;
             }
+            if (needMore) {
+                if (eof) {
+                    java.io.InputStream tail = new java.io.ByteArrayInputStream(buf, pos, limit - pos);
+                    if (strictOptions == null) {
+                        applyStreamReaderBytes(JqValues.stream(tail), null, out);
+                    } else {
+                        applyStreamReaderBytes(JqValues.streamStrict(tail, strictOptions), strictOptions, out);
+                    }
+                    return;
+                }
+                int rem = limit - pos;
+                if (pos > 0) {
+                    if (rem > 0) System.arraycopy(buf, pos, buf, 0, rem);
+                    pos = 0;
+                    limit = rem;
+                }
+                if (limit == buf.length) {
+                    int newLen = buf.length <= (Integer.MAX_VALUE - 8) / 2
+                            ? buf.length * 2 : Integer.MAX_VALUE - 8;
+                    if (newLen == buf.length) {
+                        throw new IllegalStateException("JSON record exceeds maximum buffer size");
+                    }
+                    buf = java.util.Arrays.copyOf(buf, newLen);
+                }
+                int n = readStreamChunk(in, buf, limit, buf.length - limit);
+                if (n < 0) {
+                    eof = true;
+                } else {
+                    limit += n;
+                }
+                continue;
+            }
+            processStreamFallbackRecord(buf, pos, recordEnd, out, strictOptions);
+            pos = recordEnd;
+            atStart = false;
         }
     }
 

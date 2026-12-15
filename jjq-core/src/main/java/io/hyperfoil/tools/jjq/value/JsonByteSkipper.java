@@ -48,7 +48,7 @@ final class JsonByteSkipper {
 
     /** Resolve the vector kernel for one extraction: null when absent,
      * disabled, or the scalar fallback is requested. */
-    static JsonByteSkipKernel resolveKernel() {
+    private static JsonByteSkipKernel resolveKernel() {
         JsonByteSkipKernel kernel = VECTOR_KERNEL;
         return kernel != null && kernel.isEnabled() ? kernel : null;
     }
@@ -455,6 +455,7 @@ final class JsonByteSkipper {
                     }
                 }
                 if (remaining == 0) {
+                    if (!canStopObjectScan(d, reader.pos, end)) return null;
                     return JqObject.ofArrays(outKeys, values, n);
                 }
                 p = reader.pos;
@@ -475,6 +476,22 @@ final class JsonByteSkipper {
             if (sep != ',') return null;
             p = skipWs(d, p + 1, end);
         }
+    }
+
+    /**
+     * Guard the early-stop path after all requested fields matched: keep the
+     * documented tolerant stop for a truncated remainder (end or a quoted next
+     * key), but decline malformed immediate continuations (e.g. {@code ", GARBAGE"}
+     * or a trailing comma before {@code }}) so the fallback reports the VM error.
+     */
+    private static boolean canStopObjectScan(byte[] d, int p, int end) {
+        int t = skipWs(d, p, end);
+        if (t >= end) return true;
+        byte sep = d[t];
+        if (sep == '}') return true;
+        if (sep != ',') return false;
+        int next = skipWs(d, t + 1, end);
+        return next < end && d[next] == '"';
     }
 
     /**

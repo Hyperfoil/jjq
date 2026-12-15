@@ -22,7 +22,10 @@
   canonical integers without `JqValue` allocation, restore the output mark
   on any fallback, and validate skipped syntax so malformed input matches VM
   errors byte-for-byte; strict emission is paired with
-  `StrictByteValidator`/`jjq-vector` validation. Added differential tests
+  `StrictByteValidator`/`jjq-vector` validation. Streaming keeps split
+  number/literal records intact, handles fallback records without buffering
+  the remaining stream, preserves leading-only BOM semantics, and canonicalizes
+  raw control/invalid-UTF-8 slices before output. Added differential tests
   (`OnDemandPlanTest`) and JMH rows (`JqOnDemandBenchmark`).
 
 ## [0.3.0] - 2026-12-15
