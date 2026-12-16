@@ -169,7 +169,7 @@ public final class JqDocument {
             return switch (subTag) {
                 case TAG_STRING_CLEAN -> JqString.deferredBytes(data, start, start + len, false);
                 case TAG_STRING_ESC -> JqString.deferredBytes(data, start, start + len, true, loneReplace);
-                case TAG_NUMBER -> materializeNumber(lazyReader(), start, len);
+                case TAG_NUMBER -> materializeLazyNumber(start, len);
                 default -> JqNull.NULL;
             };
         }
@@ -190,7 +190,7 @@ public final class JqDocument {
             case TAG_NUMBER -> {
                 int start = (int) ((w >>> 29) & MASK_31);
                 int len = (int) (w & MASK_29);
-                yield materializeNumber(lazyReader(), start, len);
+                yield materializeLazyNumber(start, len);
             }
             case TAG_OBJECT -> {
                 int count = (int) ((w >>> 30) & MASK_30);
@@ -208,6 +208,40 @@ public final class JqDocument {
 
     private JqValues.JsonByteReader lazyReader() {
         return new JqValues.JsonByteReader(data, sourceOffset, sourceOffset + sourceLength);
+    }
+
+    /**
+     * Materialize a deferred number, avoiding a per-value {@link
+     * JqValues.JsonByteReader} allocation for plain canonical integers.
+     */
+    private JqNumber materializeLazyNumber(int start, int len) {
+        long plain = tryParsePlainLong(data, start, len);
+        if (plain != Long.MIN_VALUE) return JqNumber.of(plain);
+        return materializeNumber(lazyReader(), start, len);
+    }
+
+    /** Parse a canonical plain integer of <= 18 digits, or return {@code Long.MIN_VALUE}. */
+    private static long tryParsePlainLong(byte[] d, int start, int len) {
+        if (len == 0 || len > 18) return Long.MIN_VALUE;
+        int p = start;
+        int end = start + len;
+        boolean neg = false;
+        if (d[p] == '-') {
+            neg = true;
+            p++;
+            if (p >= end) return Long.MIN_VALUE;
+        }
+        if (d[p] == '0') {
+            return !neg && p + 1 == end ? 0L : Long.MIN_VALUE;
+        }
+        if (d[p] < '1' || d[p] > '9') return Long.MIN_VALUE;
+        long acc = 0;
+        while (p < end) {
+            int digit = d[p++] - '0';
+            if (digit < 0 || digit > 9) return Long.MIN_VALUE;
+            acc = acc * 10 + digit;
+        }
+        return neg ? -acc : acc;
     }
 
     /** Serialize the value/subtree at {@code idx} directly from the tape. */
@@ -313,14 +347,25 @@ public final class JqDocument {
             start = (int) ((kw >>> 29) & MASK_31);
             len = (int) (kw & MASK_29);
         }
-        out.writeByte('"');
-        if (tag == TAG_STRING_CLEAN) {
+        if (tag == TAG_STRING_CLEAN && isCleanCopyableKey(start, len)) {
+            out.writeByte('"');
             out.writeBytes(data, start, len);
-        } else {
-            String raw = new String(data, start, len, StandardCharsets.UTF_8);
-            out.escapeJsonToBytes(JqString.unescapeJson(raw, 0, raw.length()));
+            out.writeByte('"');
+            return;
         }
-        out.writeByte('"');
+        // Escaped, control-bearing, or invalid-UTF-8 keys canonicalize through
+        // the intern/unescape path so byte output matches eager JqObject
+        // serialization (and lazy.toJsonString()).
+        out.writeJsonString(internKeyAt(keyIdx));
+    }
+
+    private boolean isCleanCopyableKey(int start, int len) {
+        final byte[] d = data;
+        for (int i = start; i < start + len; i++) {
+            int b = d[i] & 0xFF;
+            if (b < 0x20 || b == '"' || b == '\\') return false;
+        }
+        return Utf8.validate(d, start, len) < 0;
     }
 
     // ==================================================================

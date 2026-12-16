@@ -74,6 +74,7 @@ public final class JqArray implements JqValue, Iterable<JqValue> {
             if (index < 0 || index >= count) {
                 throw new IndexOutOfBoundsException("Index " + index + " out of bounds for length " + count);
             }
+            if (index == 0) return doc.materializeLazyAt(arrIdx + 1);
             return doc.materializeLazyAt(offsets()[index]);
         }
 

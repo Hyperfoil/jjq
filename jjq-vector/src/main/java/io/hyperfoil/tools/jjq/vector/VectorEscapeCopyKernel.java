@@ -26,9 +26,10 @@ import jdk.incubator.vector.VectorSpecies;
  * {@code String.getBytes(UTF_8)} substitutes for lone surrogates. Any
  * 0x3F in the input — replaced surrogate or genuine question mark —
  * makes the encode unverifiable, and the kernel returns {@code -1} so
- * the caller reroutes to the char-based path, which preserves the
- * CESU-8 lone-surrogate form. The scan for it continues past the
- * first slow byte (loads only) and exits early on a hit.</p>
+ * the caller reroutes to the char-based path. Unpaired surrogates encode
+ * as {@code '?'}, matching Java's UTF-8 encoder and {@code BytOutput}. The
+ * scan for {@code '?'} continues past the first slow byte (loads only) and
+ * exits early on a hit.</p>
  */
 public final class VectorEscapeCopyKernel implements JsonEscapeCopyKernel {
 
@@ -189,8 +190,10 @@ public final class VectorEscapeCopyKernel implements JsonEscapeCopyKernel {
                 } else if (c < 0x800) {
                     dst[p++] = (byte) (0xC0 | (c >> 6));
                     dst[p++] = (byte) (0x80 | (c & 0x3F));
+                } else if (Character.isSurrogate(c)) {
+                    // Unpaired surrogate: Java's UTF-8 encoder writes '?'.
+                    dst[p++] = '?';
                 } else {
-                    // Includes lone surrogates: the CESU-8 3-byte form.
                     dst[p++] = (byte) (0xE0 | (c >> 12));
                     dst[p++] = (byte) (0x80 | ((c >> 6) & 0x3F));
                     dst[p++] = (byte) (0x80 | (c & 0x3F));
@@ -422,8 +425,10 @@ public final class VectorEscapeCopyKernel implements JsonEscapeCopyKernel {
         if (c < 0x800) {
             dst[p++] = (byte) (0xC0 | (c >> 6));
             dst[p++] = (byte) (0x80 | (c & 0x3F));
+        } else if (Character.isSurrogate(c)) {
+            // Unpaired surrogate: Java's UTF-8 encoder writes '?'.
+            dst[p++] = '?';
         } else {
-            // Includes lone surrogates: CESU-8 3-byte form matching BytOutput.
             dst[p++] = (byte) (0xE0 | (c >> 12));
             dst[p++] = (byte) (0x80 | ((c >> 6) & 0x3F));
             dst[p++] = (byte) (0x80 | (c & 0x3F));

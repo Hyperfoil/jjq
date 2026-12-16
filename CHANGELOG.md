@@ -16,9 +16,15 @@
   `JqDocumentGeneralQueryBenchmark` (twitter.json, numbers-1mb.json,
   production-upload-14mb.json), lazy-value differential tests, and `JqDocument`
   variants of the conformance/upstream suites. On the 5-query benchmark mix:
-  twitter 0.21 ms vs 1.10 ms old fallback (5.3x), numbers-1mb 8.25 vs 12.95 ms
-  (1.57x), production-14mb 0.224 vs 29.28 ms (131x); representative pre-parsed
-  `JqValue` VM benchmarks show no regression beyond noise.
+  twitter 0.12 ms vs 1.11 ms old fallback (9.5x), numbers-1mb 7.68 vs 13.30 ms
+  (1.73x), production-14mb 0.190 vs 31.52 ms (166x); representative pre-parsed
+  `JqValue` VM benchmarks show no regression beyond noise. Follow-up review
+  fixes: lazy tape key offsets/hash index (adaptive for wide objects) remove
+  quadratic `equals`/`compareTo`/`keyAt`/`valueAt` cliffs, unclean keys
+  canonicalize for byte serialization, unpaired surrogates emit valid `?` in
+  byte escape paths (including the vector kernel), plain-integer lazy numbers
+  skip per-value `JsonByteReader`, `TapeList.get(0)` avoids offset-array scans,
+  and lazy caches are volatile for shared views.
 - `jjq-core` / `jjq-mapper` / `jjq-mapper-processor`: pure-core clean-ASCII
   scanning for long strings now uses an FFM `MemorySegment`-backed 4-char
   SWAR scan at >=128 chars, keeping the existing table scan for short strings

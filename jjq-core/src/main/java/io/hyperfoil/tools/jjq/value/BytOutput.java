@@ -550,8 +550,9 @@ public final class BytOutput {
      * Copies the string through a bounded scratch buffer with
      * {@code getChars} (an intrinsic, no per-call-site coder profile) and
      * runs the segment scan/encode over the array (issue #157 experiment).
-     * Semantics match the previous charAt loop exactly, including lone
-     * surrogates (3-byte form) and window-boundary behavior.
+     * Unpaired surrogates encode as {@code '?'} (matching Java's UTF-8
+     * encoder and {@link #writeUTF8}), matching valid-pair and
+     * window-boundary behavior.
      *
      * @return true when any escape sequence was emitted (lets callers fuse
      *         the cleanliness memo into the escape run instead of
@@ -879,6 +880,9 @@ public final class BytOutput {
                 dst[p++] = (byte) (0x80 | ((cp >> 12) & 0x3F));
                 dst[p++] = (byte) (0x80 | ((cp >> 6) & 0x3F));
                 dst[p++] = (byte) (0x80 | (cp & 0x3F));
+            } else if (Character.isSurrogate(c)) {
+                // Unpaired surrogate: Java's UTF-8 encoder writes '?'.
+                dst[p++] = '?';
             } else {
                 dst[p++] = (byte) (0xE0 | (c >> 12));
                 dst[p++] = (byte) (0x80 | ((c >> 6) & 0x3F));

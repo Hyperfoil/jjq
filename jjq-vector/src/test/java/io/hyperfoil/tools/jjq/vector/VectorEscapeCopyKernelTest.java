@@ -616,8 +616,7 @@ class VectorEscapeCopyKernelTest {
     /**
      * Hand-rolled JSON string-body oracle over UTF-16 code units —
      * the same shape as the exhaustive test in jjq-core: escapes for
-     * the slow set, CESU-8 3-byte form for lone surrogates, 4-byte
-     * form for pairs.
+     * the slow set, '?' for lone surrogates, 4-byte form for pairs.
      */
     private static byte[] oracleEscape(char[] a, int start, int end) {
         ByteArrayOutputStream out = new ByteArrayOutputStream(end - start + 8);
@@ -646,6 +645,9 @@ class VectorEscapeCopyKernelTest {
                         out.write(0x80 | ((cp >> 12) & 0x3F));
                         out.write(0x80 | ((cp >> 6) & 0x3F));
                         out.write(0x80 | (cp & 0x3F));
+                    } else if (Character.isSurrogate(c)) {
+                        // Unpaired surrogate: Java's UTF-8 encoder writes '?'.
+                        out.write('?');
                     } else if (c < 0x80) {
                         out.write(c);
                     } else if (c < 0x800) {

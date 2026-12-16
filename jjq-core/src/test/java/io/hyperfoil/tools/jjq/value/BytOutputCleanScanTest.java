@@ -52,6 +52,9 @@ class BytOutputCleanScanTest {
                         out.write(0x80 | ((cp >> 12) & 0x3F));
                         out.write(0x80 | ((cp >> 6) & 0x3F));
                         out.write(0x80 | (cp & 0x3F));
+                    } else if (Character.isSurrogate(c)) {
+                        // Unpaired surrogate: Java's UTF-8 encoder writes '?'.
+                        out.write('?');
                     } else if (c < 0x80) {
                         out.write(c);
                     } else if (c < 0x800) {

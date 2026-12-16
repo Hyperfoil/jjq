@@ -3,6 +3,7 @@ package io.hyperfoil.tools.jjq.value;
 import org.junit.jupiter.api.Test;
 
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
@@ -219,6 +220,70 @@ class JqDocumentLazyValueTest {
             assertLazyMatches(json, tu);
             assertLazyMatches(json, kl);
         }
+    }
+
+    @Test
+    void uncleanKeysSerializeLikeEagerMaterializationAndToJsonString() {
+        byte[][] lenientInputs = {
+                {'{', '"', 'a', '\n', 'b', '"', ':', '1', '}'},
+                {'{', '"', 'a', '\t', 'b', '"', ':', '1', '}'},
+                {'{', '"', 'a', (byte) 0xFF, 'b', '"', ':', '1', '}'},
+                "{\"\\uD800\":1}".getBytes(StandardCharsets.UTF_8),
+                "{\"\\u0061\\n\":1}".getBytes(StandardCharsets.UTF_8)
+        };
+        for (byte[] input : lenientInputs) {
+            JqValue materialized = JqValues.parseDocument(input).toJqValue();
+            JqValue lazy = JqValues.parseDocument(input).toLazyJqValue();
+            byte[] expected = JqValues.serializeToBytes(materialized);
+            assertArrayEquals(expected, JqValues.serializeToBytes(lazy),
+                    "lazy bytes mismatch for " + Arrays.toString(input));
+            assertArrayEquals(lazy.toJsonString().getBytes(StandardCharsets.UTF_8), expected,
+                    "lazy JSON string mismatch for " + Arrays.toString(input));
+            assertArrayEquals(expected, JqValues.parseDocument(input).toJsonBytes());
+        }
+        ParseOptions trustUnique = ParseOptions.defaults()
+                .withDuplicatePolicy(ParseOptions.DuplicatePolicy.TRUST_UNIQUE);
+        for (byte[] input : new byte[][]{
+                {'{', '"', 'a', '\n', 'b', '"', ':', '1', '}'},
+                {'{', '"', 'a', '\t', 'b', '"', ':', '1', '}'}}) {
+            JqValue materialized = JqValues.parseDocumentStrict(input, trustUnique).toJqValue();
+            JqValue lazy = JqValues.parseDocumentStrict(input, trustUnique).toLazyJqValue();
+            assertArrayEquals(JqValues.serializeToBytes(materialized),
+                    JqValues.serializeToBytes(lazy));
+        }
+    }
+
+    @Test
+    void wideTapeObjectUsesIndexedLookupsAndPreservesEagerSemantics() {
+        StringBuilder sb = new StringBuilder("{");
+        for (int i = 0; i < 1_000; i++) {
+            if (i > 0) sb.append(',');
+            sb.append("\"key_").append(i).append("\":").append(i);
+        }
+        sb.append('}');
+        byte[] bytes = utf8(sb.toString());
+        JqValue eager = JqValues.parse(bytes);
+        JqValue lazy = JqValues.parseDocument(bytes).toLazyJqValue();
+        assertEquals(eager, lazy);
+        assertEquals(lazy, eager);
+        assertEquals(0, eager.compareTo(lazy));
+        assertEquals(0, lazy.compareTo(eager));
+        assertEquals(eager.hashCode(), lazy.hashCode());
+        JqObject eo = (JqObject) eager;
+        JqObject lo = (JqObject) lazy;
+        for (int i = 0; i < 1_000; i++) {
+            String key = "key_" + i;
+            assertEquals(i, lo.get(key).asInt(-1));
+            assertTrue(lo.has(key));
+            assertEquals(i, lo.indexOfKey(key));
+            assertEquals(i, lo.tryGet(key).orElseThrow().asInt(-1));
+            assertEquals(key, lo.keyAt(i));
+            assertEquals(eo.valueAt(i), lo.valueAt(i));
+        }
+        assertFalse(lo.has("missing"));
+        assertTrue(lo.tryGet("missing").isEmpty());
+        assertEquals(-1, lo.indexOfKey("missing"));
+        assertArrayEquals(JqValues.serializeToBytes(eager), JqValues.serializeToBytes(lazy));
     }
 
     @Test

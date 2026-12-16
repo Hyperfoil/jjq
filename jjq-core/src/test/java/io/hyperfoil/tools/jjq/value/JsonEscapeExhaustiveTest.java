@@ -20,9 +20,9 @@ class JsonEscapeExhaustiveTest {
     private static final int SCRATCH = 8192;
 
     /**
-     * Independent oracle: hand-rolled JSON string-body encoding. Lone
-     * surrogates use the CESU-8 3-byte form, matching
-     * {@code writeSegmentChars}.
+     * Independent oracle: hand-rolled JSON string-body encoding. Unpaired
+     * surrogates use '?', matching Java's UTF-8 encoder, {@code writeUTF8},
+     * and {@code writeSegmentChars}.
      */
     private static byte[] oracle(String s) {
         var out = new ByteArrayOutputStream(s.length() + 8);
@@ -51,6 +51,9 @@ class JsonEscapeExhaustiveTest {
                         out.write(0x80 | ((cp >> 12) & 0x3F));
                         out.write(0x80 | ((cp >> 6) & 0x3F));
                         out.write(0x80 | (cp & 0x3F));
+                    } else if (Character.isSurrogate(c)) {
+                        // Unpaired surrogate: Java's UTF-8 encoder writes '?'.
+                        out.write('?');
                     } else if (c < 0x80) {
                         out.write(c);
                     } else if (c < 0x800) {

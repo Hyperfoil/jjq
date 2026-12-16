@@ -37,6 +37,15 @@ public final class JqObject implements JqValue {
      */
     static final int HASH_THRESHOLD = 32;
 
+    /**
+     * Number of field lookups on a wide tape object before building the lazy
+     * offset/hash index. Keeps single-field queries on wide objects (e.g.
+     * extracting one metric from 127-key time-series entries) on an early-stop
+     * tape scan, while repeated lookups/compare/equality become O(1) after the
+     * index is built.
+     */
+    private static final int TAPE_INDEX_THRESHOLD = 3;
+
     // Open-addressing hash index for O(1) key lookup on large objects (> HASH_THRESHOLD).
     // hashSlots[hash & (hashSlots.length - 1)] = key index into keys[]/values[], or -1 if empty.
     // Always power-of-2 length; collisions use linear probing.
@@ -53,9 +62,14 @@ public final class JqObject implements JqValue {
         final int tapeIdx;
         final int tapeCount;
         final int tapeEnd;
-        String[] sortedKeysCache;
-        JqArray cachedKeysArray; // lazy, sorted JqArray of JqString keys for `keys` builtin
-        Map<String, JqValue> mapView;
+        // Lazy tape lookup caches (issue #315 review): entry offsets in insertion
+        // order and an open-addressing ordinal index for wide objects (>32 keys).
+        volatile int[] tapeKeyOffsets;
+        volatile int[] tapeHashSlots;
+        volatile int tapeLookups;
+        volatile String[] sortedKeysCache;
+        volatile JqArray cachedKeysArray; // lazy, sorted JqArray of JqString keys for `keys` builtin
+        volatile Map<String, JqValue> mapView;
         // Source byte length — set by JqValues.parse() on root values for cache weighing.
         // 0 = not set (Java default), getter returns 1 for unset values.
         int sourceLengthBytes;
@@ -112,31 +126,104 @@ public final class JqObject implements JqValue {
         ColdState c = this.cold;
         JqDocument doc = c.tapeDoc;
         long[] tape = doc.tape;
-        String[] ks = new String[c.tapeCount];
-        JqValue[] vs = new JqValue[c.tapeCount];
+        int[] keyOffsets = tapeKeyOffsets(c);
+        int n = keyOffsets.length;
+        String[] ks = new String[n];
+        JqValue[] vs = new JqValue[n];
+        for (int i = 0; i < n; i++) {
+            int keyIdx = keyOffsets[i];
+            ks[i] = doc.internKeyAt(keyIdx);
+            vs[i] = doc.materializeLazyAt(JqDocument.skip(tape, keyIdx));
+        }
+        return JqObject.ofArrays(ks, vs, n);
+    }
+
+    /** Resolve live tape key offsets once (TAG_SKIP entries excluded). */
+    private int[] tapeKeyOffsets(ColdState c) {
+        int[] offs = c.tapeKeyOffsets;
+        if (offs != null) return offs;
+        JqDocument doc = c.tapeDoc;
+        long[] tape = doc.tape;
         int end = c.tapeEnd;
+        int[] tmp = new int[c.tapeCount];
         int out = 0;
         int i = c.tapeIdx + 1;
-        while (i < end && out < ks.length) {
+        while (i < end && out < tmp.length) {
             long kw = tape[i];
             if (JqDocument.tagOf(kw) == JqDocument.TAG_SKIP) {
                 i = (int) (kw & JqDocument.MASK_30);
                 continue;
             }
-            ks[out] = doc.internKeyAt(i);
+            tmp[out++] = i;
             int valIdx = JqDocument.skip(tape, i);
-            vs[out] = doc.materializeLazyAt(valIdx);
-            out++;
             i = JqDocument.skip(tape, valIdx);
         }
-        if (out != ks.length) {
-            ks = Arrays.copyOf(ks, out);
-            vs = Arrays.copyOf(vs, out);
-        }
-        return JqObject.ofArrays(ks, vs, out);
+        if (out != tmp.length) tmp = Arrays.copyOf(tmp, out);
+        c.tapeKeyOffsets = tmp;
+        return tmp;
     }
 
-    private int findTapeValueIdx(String key, ColdState c) {
+    /**
+     * Compare a tape key against {@code key}. Clean ASCII keys are matched
+     * directly against source UTF-8 bytes so skipped keys are never interned
+     * or decoded; escaped or non-ASCII keys use the canonical intern path so
+     * replacement/unescape behavior matches eager materialization.
+     */
+    private static boolean tapeKeyEquals(JqDocument doc, int keyIdx, String key) {
+        long[] tape = doc.tape;
+        long kw = tape[keyIdx];
+        int tag = (int) (kw >>> 60);
+        int start, len;
+        if (tag == JqDocument.TAG_LONG_RANGE) {
+            tag = (int) ((kw >>> 30) & JqDocument.MASK_30);
+            start = (int) (tape[keyIdx + 1] >>> 32);
+            len = (int) (tape[keyIdx + 1] & JqDocument.MASK_32);
+        } else {
+            start = (int) ((kw >>> 29) & JqDocument.MASK_31);
+            len = (int) (kw & JqDocument.MASK_29);
+        }
+        if (tag == JqDocument.TAG_STRING_CLEAN) {
+            int klen = key.length();
+            boolean ascii = true;
+            for (int j = 0; j < klen; j++) {
+                if (key.charAt(j) >= 0x80) {
+                    ascii = false;
+                    break;
+                }
+            }
+            if (ascii) {
+                if (klen != len) return false;
+                byte[] d = doc.data;
+                for (int j = 0; j < klen; j++) {
+                    if ((byte) key.charAt(j) != d[start + j]) return false;
+                }
+                return true;
+            }
+        }
+        String k = doc.internKeyAt(keyIdx);
+        return key == k || key.equals(k);
+    }
+
+    private int[] tapeHashSlots(ColdState c, int[] keyOffsets) {
+        int[] slots = c.tapeHashSlots;
+        if (slots != null) return slots;
+        int count = keyOffsets.length;
+        int capacity = Integer.highestOneBit(count * 2 - 1) << 1;
+        int mask = capacity - 1;
+        int[] tmp = new int[capacity];
+        Arrays.fill(tmp, -1);
+        JqDocument doc = c.tapeDoc;
+        for (int ord = 0; ord < count; ord++) {
+            String k = doc.internKeyAt(keyOffsets[ord]);
+            int slot = mix(k.hashCode()) & mask;
+            while (tmp[slot] >= 0) slot = (slot + 1) & mask;
+            tmp[slot] = ord;
+        }
+        c.tapeHashSlots = tmp;
+        return tmp;
+    }
+
+    private int findTapeKeyIdxLinear(String key, ColdState c) {
         JqDocument doc = c.tapeDoc;
         long[] tape = doc.tape;
         int end = c.tapeEnd;
@@ -147,14 +234,83 @@ public final class JqObject implements JqValue {
                 i = (int) (kw & JqDocument.MASK_30);
                 continue;
             }
-            String k = doc.internKeyAt(i);
-            if (key == k || key.equals(k)) {
-                return JqDocument.skip(tape, i);
-            }
+            if (tapeKeyEquals(doc, i, key)) return i;
             int valIdx = JqDocument.skip(tape, i);
             i = JqDocument.skip(tape, valIdx);
         }
         return -1;
+    }
+
+    private int findTapeOrdinalLinear(String key, ColdState c) {
+        JqDocument doc = c.tapeDoc;
+        long[] tape = doc.tape;
+        int end = c.tapeEnd;
+        int i = c.tapeIdx + 1;
+        int ord = 0;
+        while (i < end) {
+            long kw = tape[i];
+            if (JqDocument.tagOf(kw) == JqDocument.TAG_SKIP) {
+                i = (int) (kw & JqDocument.MASK_30);
+                continue;
+            }
+            if (tapeKeyEquals(doc, i, key)) return ord;
+            int valIdx = JqDocument.skip(tape, i);
+            i = JqDocument.skip(tape, valIdx);
+            ord++;
+        }
+        return -1;
+    }
+
+    private int findTapeKeyIdxIndexed(String key, ColdState c, int[] keyOffsets, int[] slots) {
+        int mask = slots.length - 1;
+        int slot = mix(key.hashCode()) & mask;
+        while (true) {
+            int ord = slots[slot];
+            if (ord < 0) return -1;
+            int keyIdx = keyOffsets[ord];
+            if (tapeKeyEquals(c.tapeDoc, keyIdx, key)) return keyIdx;
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    private int findTapeKeyIdx(String key, ColdState c) {
+        if (c.tapeCount <= HASH_THRESHOLD) return findTapeKeyIdxLinear(key, c);
+        if (c.tapeHashSlots == null) {
+            int lookups = c.tapeLookups;
+            if (lookups < TAPE_INDEX_THRESHOLD) {
+                c.tapeLookups = lookups + 1;
+                return findTapeKeyIdxLinear(key, c);
+            }
+        }
+        int[] keyOffsets = tapeKeyOffsets(c);
+        int[] slots = tapeHashSlots(c, keyOffsets);
+        return findTapeKeyIdxIndexed(key, c, keyOffsets, slots);
+    }
+
+    private int findTapeOrdinal(String key, ColdState c) {
+        if (c.tapeCount <= HASH_THRESHOLD) return findTapeOrdinalLinear(key, c);
+        if (c.tapeHashSlots == null) {
+            int lookups = c.tapeLookups;
+            if (lookups < TAPE_INDEX_THRESHOLD) {
+                c.tapeLookups = lookups + 1;
+                return findTapeOrdinalLinear(key, c);
+            }
+        }
+        int[] keyOffsets = tapeKeyOffsets(c);
+        int[] slots = tapeHashSlots(c, keyOffsets);
+        int mask = slots.length - 1;
+        int slot = mix(key.hashCode()) & mask;
+        while (true) {
+            int ord = slots[slot];
+            if (ord < 0) return -1;
+            if (tapeKeyEquals(c.tapeDoc, keyOffsets[ord], key)) return ord;
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    private int findTapeValueIdx(String key, ColdState c) {
+        int keyIdx = findTapeKeyIdx(key, c);
+        return keyIdx < 0 ? -1 : JqDocument.skip(c.tapeDoc.tape, keyIdx);
     }
 
     private JqValue tapeGet(String key, ColdState c) {
@@ -163,44 +319,9 @@ public final class JqObject implements JqValue {
     }
 
     private int findTapeEntryIndex(String key, ColdState c) {
-        JqDocument doc = c.tapeDoc;
-        long[] tape = doc.tape;
-        int end = c.tapeEnd;
-        int i = c.tapeIdx + 1;
-        int ordinal = 0;
-        while (i < end) {
-            long kw = tape[i];
-            if (JqDocument.tagOf(kw) == JqDocument.TAG_SKIP) {
-                i = (int) (kw & JqDocument.MASK_30);
-                continue;
-            }
-            String k = doc.internKeyAt(i);
-            if (key == k || key.equals(k)) return ordinal;
-            int valIdx = JqDocument.skip(tape, i);
-            i = JqDocument.skip(tape, valIdx);
-            ordinal++;
-        }
-        return -1;
+        return findTapeOrdinal(key, c);
     }
 
-    private int tapeEntryIdxAt(ColdState c, int targetOrdinal) {
-        long[] tape = c.tapeDoc.tape;
-        int end = c.tapeEnd;
-        int i = c.tapeIdx + 1;
-        int ordinal = 0;
-        while (i < end) {
-            long kw = tape[i];
-            if (JqDocument.tagOf(kw) == JqDocument.TAG_SKIP) {
-                i = (int) (kw & JqDocument.MASK_30);
-                continue;
-            }
-            if (ordinal == targetOrdinal) return i;
-            int valIdx = JqDocument.skip(tape, i);
-            i = JqDocument.skip(tape, valIdx);
-            ordinal++;
-        }
-        return -1;
-    }
     private ColdState ensureCold() {
         ColdState c = this.cold;
         if (c == null) {
@@ -780,9 +901,9 @@ public final class JqObject implements JqValue {
         if (keys != null) return keys[index];
         ColdState c = cold;
         if (c.tapeDoc != null) {
-            int keyIdx = tapeEntryIdxAt(c, index);
-            if (keyIdx < 0) throw new IndexOutOfBoundsException(index);
-            return c.tapeDoc.internKeyAt(keyIdx);
+            int[] keyOffsets = tapeKeyOffsets(c);
+            if (index < 0 || index >= keyOffsets.length) throw new IndexOutOfBoundsException(index);
+            return c.tapeDoc.internKeyAt(keyOffsets[index]);
         }
         // Map-backed: iterate to index (rare path — only for adapter-wrapped objects)
         int i = 0;
@@ -804,10 +925,10 @@ public final class JqObject implements JqValue {
         if (values != null) return values[index];
         ColdState c = cold;
         if (c.tapeDoc != null) {
-            int keyIdx = tapeEntryIdxAt(c, index);
-            if (keyIdx < 0) throw new IndexOutOfBoundsException(index);
+            int[] keyOffsets = tapeKeyOffsets(c);
+            if (index < 0 || index >= keyOffsets.length) throw new IndexOutOfBoundsException(index);
             long[] tape = c.tapeDoc.tape;
-            return c.tapeDoc.materializeLazyAt(JqDocument.skip(tape, keyIdx));
+            return c.tapeDoc.materializeLazyAt(JqDocument.skip(tape, keyOffsets[index]));
         }
         // Map-backed: iterate to index (rare path — only for adapter-wrapped objects)
         int i = 0;
@@ -837,18 +958,9 @@ public final class JqObject implements JqValue {
             if (c.tapeDoc != null) {
                 JqDocument doc = c.tapeDoc;
                 long[] tape = doc.tape;
-                int end = c.tapeEnd;
-                int i = c.tapeIdx + 1;
-                while (i < end) {
-                    long kw = tape[i];
-                    if (JqDocument.tagOf(kw) == JqDocument.TAG_SKIP) {
-                        i = (int) (kw & JqDocument.MASK_30);
-                        continue;
-                    }
-                    String key = doc.internKeyAt(i);
-                    int valIdx = JqDocument.skip(tape, i);
-                    action.accept(key, doc.materializeLazyAt(valIdx));
-                    i = JqDocument.skip(tape, valIdx);
+                for (int keyIdx : tapeKeyOffsets(c)) {
+                    String key = doc.internKeyAt(keyIdx);
+                    action.accept(key, doc.materializeLazyAt(JqDocument.skip(tape, keyIdx)));
                 }
             } else {
                 c.externalMap.forEach(action);
@@ -874,20 +986,12 @@ public final class JqObject implements JqValue {
         if (keys == null) {
             ColdState c = cold;
             if (c.tapeDoc != null) {
-                var list = new java.util.ArrayList<JqValue>(c.tapeCount);
+                int[] keyOffsets = tapeKeyOffsets(c);
+                var list = new java.util.ArrayList<JqValue>(keyOffsets.length);
                 JqDocument doc = c.tapeDoc;
                 long[] tape = doc.tape;
-                int end = c.tapeEnd;
-                int i = c.tapeIdx + 1;
-                while (i < end) {
-                    long kw = tape[i];
-                    if (JqDocument.tagOf(kw) == JqDocument.TAG_SKIP) {
-                        i = (int) (kw & JqDocument.MASK_30);
-                        continue;
-                    }
-                    int valIdx = JqDocument.skip(tape, i);
-                    list.add(doc.materializeLazyAt(valIdx));
-                    i = JqDocument.skip(tape, valIdx);
+                for (int keyIdx : keyOffsets) {
+                    list.add(doc.materializeLazyAt(JqDocument.skip(tape, keyIdx)));
                 }
                 return list;
             }
@@ -1275,23 +1379,12 @@ public final class JqObject implements JqValue {
             if (keys == null) {
                 ColdState tc = this.cold;
                 if (tc != null && tc.tapeDoc != null) {
-                    String[] arr = new String[tc.tapeCount];
+                    int[] keyOffsets = tapeKeyOffsets(tc);
+                    String[] arr = new String[keyOffsets.length];
                     JqDocument doc = tc.tapeDoc;
-                    long[] tape = doc.tape;
-                    int end = tc.tapeEnd;
-                    int out = 0;
-                    int i = tc.tapeIdx + 1;
-                    while (i < end && out < arr.length) {
-                        long kw = tape[i];
-                        if (JqDocument.tagOf(kw) == JqDocument.TAG_SKIP) {
-                            i = (int) (kw & JqDocument.MASK_30);
-                            continue;
-                        }
-                        arr[out++] = doc.internKeyAt(i);
-                        int valIdx = JqDocument.skip(tape, i);
-                        i = JqDocument.skip(tape, valIdx);
+                    for (int k = 0; k < keyOffsets.length; k++) {
+                        arr[k] = doc.internKeyAt(keyOffsets[k]);
                     }
-                    if (out != arr.length) arr = java.util.Arrays.copyOf(arr, out);
                     cached = arr;
                 } else {
                     cached = c.externalMap.keySet().toArray(new String[0]);

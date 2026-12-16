@@ -76,8 +76,8 @@ public interface JsonEscapeCopyKernel {
      * <p>Input is the UTF-16LE encoding of the string (two bytes per
      * char, little-endian), which is lossless for every char including
      * lone surrogates — no verification round-trip is needed, and lone
-     * surrogates emit the same CESU-8 3-byte form as the char-based
-     * route. Processing runs one vector of chars per iteration: vectors
+     * surrogates emit the same {@code '?'} replacement as Java's UTF-8
+     * encoder and the char-based route. Processing runs one vector of chars per iteration: vectors
      * whose chars are all clean ASCII ([0x20, 0x7F) minus quote and
      * backslash) compress-store their low bytes in one
      * {@code Vector.compress}; dirty vectors transcode their chars
@@ -153,7 +153,8 @@ public interface JsonEscapeCopyKernel {
      * </ul>
      *
      * <p>Never writes past {@code dstOff + written}, never reads past
-     * {@code end}, and preserves exact CESU-8 / surrogate-pair semantics.
+     * {@code end}, and preserves exact UTF-8 pair / {@code '?'}
+     * lone-surrogate semantics.
      * Callers advance their input and output offsets by the returned counts
      * and finish any remaining {@code [start + consumed .. end)} via the
      * scalar path (e.g., on dense non-ASCII, short tails, or capacity limit).</p>
