@@ -145,10 +145,20 @@ final class CliFormatter {
             out.writeBytes(OBJECT_OPEN);
             if (sortKeys) {
                 String[] keys = new String[size];
-                for (int i = 0; i < size; i++) keys[i] = obj.keyAt(i);
-                Arrays.sort(keys);
+                JqValue[] values = new JqValue[size];
+                int[] order = new int[size];
                 for (int i = 0; i < size; i++) {
-                    appendPrettyEntry(keys[i], obj.get(keys[i]), out, depth, i < size - 1);
+                    keys[i] = obj.keyAt(i);
+                    values[i] = obj.valueAt(i);
+                    order[i] = i;
+                }
+                if (size > 1) {
+                    int[] aux = new int[size];
+                    sortIndices(order, aux, keys, 0, size);
+                }
+                for (int i = 0; i < size; i++) {
+                    int idx = order[i];
+                    appendPrettyEntry(keys[idx], values[idx], out, depth, i < size - 1);
                 }
             } else {
                 for (int i = 0; i < size; i++) {
@@ -166,6 +176,24 @@ final class CliFormatter {
         } else {
             value.appendToBytes(out);
         }
+    }
+
+    private static void sortIndices(int[] order, int[] aux, String[] keys, int from, int to) {
+        if (to - from <= 1) return;
+        int mid = (from + to) >>> 1;
+        sortIndices(order, aux, keys, from, mid);
+        sortIndices(order, aux, keys, mid, to);
+        if (keys[order[mid - 1]].compareTo(keys[order[mid]]) <= 0) return;
+        int i = from;
+        int j = mid;
+        int k = from;
+        while (i < mid && j < to) {
+            if (keys[order[i]].compareTo(keys[order[j]]) <= 0) aux[k++] = order[i++];
+            else aux[k++] = order[j++];
+        }
+        while (i < mid) aux[k++] = order[i++];
+        while (j < to) aux[k++] = order[j++];
+        System.arraycopy(aux, from, order, from, to - from);
     }
 
     private void appendPrettyEntry(String key, JqValue value,

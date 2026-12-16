@@ -19,7 +19,12 @@
   newline chunks, ordered bounded-window output, safe sequential fallback on
   multi-line cuts/parse/runtime errors), `--unbuffered`, and `xml` support in
   `--input-format`/`--output-format` via `jjq-xml` (issue #314). Also added
-  `JqString.appendRawToBytes` for direct raw string output.
+  `JqString.appendRawToBytes` for direct raw string output. Follow-up review
+  fixes: `-S` preserves duplicate keys without `O(N^2)` lookups, whitespace +
+  mid-stream BOM chunk boundaries stay sequential-equivalent, `writeUTF8`
+  emits valid `?` for unpaired surrogates, `debug`/`stderr` filters stay
+  sequential, large `--argjson` hash-index publication is volatile, and
+  single-chunk files stream sequentially without copying.
 - `jjq-core`: added a composable on-demand query plan (`OnDemandPlan`) and
   direct bytes-to-bytes output APIs (issue #313). Multi-output filters such
   as `.statuses[] | {id, name: .user.name}` and compound `select(...)`

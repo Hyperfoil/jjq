@@ -4936,6 +4936,15 @@ class JqValueTest {
         out.reset();
         JqString.of("é\"x").appendRawToBytes(out);
         assertArrayEquals("é\"x".getBytes(StandardCharsets.UTF_8), out.toByteArray());
+
+        // writeUTF8 must emit valid UTF-8 for unpaired surrogates (matches
+        // String.getBytes(UTF_8): '?' replacement) while preserving pairs.
+        out.reset();
+        out.writeUTF8("a\uD800b");
+        assertArrayEquals("a?b".getBytes(StandardCharsets.UTF_8), out.toByteArray());
+        out.reset();
+        out.writeUTF8("\uD83D\uDE00");
+        assertArrayEquals("\uD83D\uDE00".getBytes(StandardCharsets.UTF_8), out.toByteArray());
     }
 
     @Test

@@ -56,7 +56,7 @@ final class ParallelNdjson {
                     CliFormatter formatter, CliOutput output, boolean[] anyOutput) throws IOException {
         long[] starts = planChunks(path, fileSize, threads);
         int chunkCount = starts.length - 1;
-        if (chunkCount <= 0) return fileSize;
+        if (chunkCount <= 1) return 0;
         int workerCount = Math.min(threads, chunkCount);
         workerCount = (int) Math.min(workerCount, Math.max(1L, fileSize >> 19));
         int window = Math.max(1, workerCount * 4);
@@ -105,7 +105,9 @@ final class ParallelNdjson {
                     }
                     if (result.anyOutput()) anyOutput[0] = true;
                     output.writeRaw(result.data(), 0, result.length());
-                    outputPool.offer(result.data());
+                    if (result.data().length <= MAX_CHUNK * 2) {
+                        outputPool.offer(result.data());
+                    }
                 }
                 next = batchEnd;
             }
@@ -168,11 +170,11 @@ final class ParallelNdjson {
                 // Never start a chunk at a mid-stream UTF-8 BOM: a fresh
                 // JsonStreamReader would treat it as a leading BOM and strip it,
                 // while the sequential stream treats it as a scalar record.
-                boolean bomStart = true;
-                while (bomStart && pos < fileSize && hasBomAt(channel, pos, fileSize)) {
-                    long next = findNewline(channel, pos, fileSize, buf);
+                while (pos < fileSize) {
+                    long bomPos = findBomAfterWhitespace(channel, pos, fileSize, buf);
+                    if (bomPos < 0) break;
+                    long next = findNewline(channel, bomPos, fileSize, buf);
                     if (next < 0) {
-                        bomStart = false;
                         pos = fileSize;
                         break;
                     }
@@ -186,15 +188,44 @@ final class ParallelNdjson {
         return result;
     }
 
-    private static boolean hasBomAt(FileChannel channel, long pos, long fileSize) throws IOException {
-        if (pos + 3 > fileSize) return false;
-        ByteBuffer bom = ByteBuffer.allocate(3);
-        while (bom.hasRemaining()) {
-            int n = channel.read(bom, pos + bom.position());
-            if (n <= 0) return false;
+    /**
+     * Return the first non-whitespace byte position if it starts a UTF-8 BOM,
+     * or -1. Mirrors {@code JsonStreamReader.frameNext()}, which skips JSON
+     * whitespace before treating a BOM at a chunk start as a leading BOM.
+     */
+    private static long findBomAfterWhitespace(FileChannel channel, long from, long fileSize,
+                                               ByteBuffer buf) throws IOException {
+        long pos = from;
+        while (pos < fileSize) {
+            int want = (int) Math.min(Math.min(buf.capacity(), 256), fileSize - pos);
+            buf.clear();
+            buf.limit(want);
+            int filled = 0;
+            while (filled < want) {
+                int n = channel.read(buf, pos + filled);
+                if (n < 0) break;
+                if (n > 0) filled += n;
+            }
+            if (filled == 0) return -1;
+            byte[] array = buf.array();
+            for (int i = 0; i < filled; i++) {
+                byte b = array[i];
+                if (b == ' ' || b == '\n' || b == '\r' || b == '\t') continue;
+                long at = pos + i;
+                if (b != (byte) 0xEF) return -1;
+                if (at + 3 > fileSize) return -1;
+                ByteBuffer bom = ByteBuffer.allocate(3);
+                while (bom.hasRemaining()) {
+                    int n = channel.read(bom, at + bom.position());
+                    if (n <= 0) return -1;
+                }
+                byte[] bytes = bom.array();
+                return (bytes[0] & 0xFF) == 0xEF && (bytes[1] & 0xFF) == 0xBB
+                        && (bytes[2] & 0xFF) == 0xBF ? at : -1;
+            }
+            pos += filled;
         }
-        byte[] b = bom.array();
-        return (b[0] & 0xFF) == 0xEF && (b[1] & 0xFF) == 0xBB && (b[2] & 0xFF) == 0xBF;
+        return -1;
     }
 
     private static long findNewline(FileChannel channel, long from, long fileSize,

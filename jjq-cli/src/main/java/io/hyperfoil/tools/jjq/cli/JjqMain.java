@@ -211,7 +211,9 @@ public final class JjqMain {
                 // True streaming JSON path: O(single-record) memory, zero double
                 // UTF-8 encode/decode, live flushing on pipes, and per-record
                 // BytePathPlan on-demand skipping when no --arg/--argjson vars.
-                boolean parallelJson = workerThreads > 1 && outputFormat.equals("json");
+                boolean parallelJson = workerThreads > 1 && outputFormat.equals("json")
+                        && !program.referencesBuiltin("debug")
+                        && !program.referencesBuiltin("stderr");
                 if (files.isEmpty()) {
                     streamJson(program, System.in, hasEnv, env, output, anyOutput, firstOutput);
                 } else {
@@ -250,16 +252,23 @@ public final class JjqMain {
 
             exitCode = (exitStatus && !anyOutput[0]) ? 4 : 0;
         } catch (Exception e) {
-            System.err.println("jjq: error: " + e.getMessage());
+            System.err.println("jjq: error: " + errorMessage(e));
             exitCode = 5;
         }
         try {
             output.close();
         } catch (IOException e) {
-            System.err.println("jjq: error: " + e.getMessage());
+            System.err.println("jjq: error: " + errorMessage(e));
             if (exitCode == 0) exitCode = 5;
         }
         return exitCode;
+    }
+
+    private static String errorMessage(Throwable error) {
+        if (error instanceof UncheckedIOException && error.getCause() != null) {
+            error = error.getCause();
+        }
+        return error.getMessage() != null ? error.getMessage() : error.toString();
     }
 
     private void streamJson(JqProgram program, InputStream in, boolean hasEnv, Environment env,

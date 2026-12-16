@@ -37,7 +37,7 @@ public final class JqObject implements JqValue {
     // Open-addressing hash index for O(1) key lookup on large objects (> HASH_THRESHOLD).
     // hashSlots[hash & (hashSlots.length - 1)] = key index into keys[]/values[], or -1 if empty.
     // Always power-of-2 length; collisions use linear probing.
-    private transient int[] hashSlots;
+    private transient volatile int[] hashSlots;
 
     // Cold/lazy state (externalMap for map-backed adapters, sorted key caches, mapView,
     // sourceLengthBytes). Null on nearly every parsed object to keep JqObject at 32 B.

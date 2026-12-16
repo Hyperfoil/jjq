@@ -272,6 +272,13 @@ class JjqCliTest {
         assertTrue(indent4.stdout().contains("\n    \"b\": ["), indent4.stdout());
         Result joined = runStdin("{\"s\":\"a\"}\n{\"s\":\"b\"}\n", "-r", "-j", ".s");
         assertEquals("ab", joined.stdout());
+
+        Result duplicateKeys = runStdin("{\"b\":1,\"a\":2,\"a\":3}\n", "-S", ".");
+        assertEquals("{\n  \"a\": 2,\n  \"a\": 3,\n  \"b\": 1\n}\n",
+                duplicateKeys.stdout());
+
+        Result loneSurrogate = runStdin("{\"s\":\"\\uD800\"}\n", "-r", ".s");
+        assertEquals("?\n", loneSurrogate.stdout());
     }
 
     private static Path writeLargeNdjson(Path dir, int count) throws IOException {
@@ -319,6 +326,70 @@ class JjqCliTest {
         Result par4 = runCli(null, "--threads", "2", "--arg", "want", "user12345",
                 "-r", ".user.screen_name | select(. == $want)", path);
         assertSameResult(seq4, par4, "parallel with --arg");
+    }
+
+    @Test
+    void parallelFallbackMatchesSequentialOnSingleLineMinifiedFile(@TempDir Path dir) throws Exception {
+        Path file = dir.resolve("minified.json");
+        StringBuilder sb = new StringBuilder(1_100_000);
+        sb.append("{\"items\":[");
+        for (int i = 0; i < 120_000; i++) {
+            if (i > 0) sb.append(',');
+            sb.append("{\"id\":").append(i).append(",\"v\":").append(i & 7).append('}');
+        }
+        sb.append("]}");
+        Files.writeString(file, sb);
+        assertTrue(Files.size(file) >= ParallelNdjson.MIN_FILE_SIZE);
+        Result seq = runCli(null, "--threads", "1", "-c", ".items | length", file.toString());
+        assertEquals(0, seq.exit(), seq.stderr());
+        assertEquals("120000\n", seq.stdout());
+        Result par = runCli(null, "-P", "-c", ".items | length", file.toString());
+        assertSameResult(seq, par, "single-line minified file single-chunk fallback");
+    }
+
+    @Test
+    void parallelBomAfterWhitespaceMatchesSequential(@TempDir Path dir) throws Exception {
+        Path file = dir.resolve("bom-ws.ndjson");
+        String normal = "{\"id\":1,\"pad\":\"" + "a".repeat(82) + "\"}\n";
+        StringBuilder sb = new StringBuilder(1_200_000);
+        while (true) {
+            sb.append(normal);
+            if (sb.length() - 1 >= 262_144) break;
+        }
+        sb.append(" \uFEFF{\"id\":999}\n");
+        String rest = "{\"id\":2,\"pad\":\"" + "b".repeat(82) + "\"}\n";
+        while (sb.length() < 1_150_000) sb.append(rest);
+        Files.writeString(file, sb);
+        assertTrue(Files.size(file) >= ParallelNdjson.MIN_FILE_SIZE);
+        assertTrue(Files.size(file) < 2 * ParallelNdjson.MIN_FILE_SIZE);
+
+        Result seq = runCli(null, "--threads", "1", "-c", ".id", file.toString());
+        assertEquals(0, seq.exit(), seq.stderr());
+        assertTrue(seq.stdout().contains("\nnull\n999\n"), "BOM record not parsed as stream scalar");
+        Result par = runCli(null, "--threads", "2", "-c", ".id", file.toString());
+        assertSameResult(seq, par, "whitespace + mid-stream BOM chunk boundary");
+    }
+
+    @Test
+    void parallelSkipsBuiltinsWithSideEffectsAndSupportsLargeArgJson(@TempDir Path dir) throws Exception {
+        Path file = writeLargeNdjson(dir, 16_000);
+        String sideEffects = "if .id < 4 then (stderr | debug | empty) else empty end";
+        Result seqSide = runCli(null, "--threads", "1", "-c", sideEffects, file.toString());
+        Result parSide = runCli(null, "-P", "-c", sideEffects, file.toString());
+        assertSameResult(seqSide, parSide, "stderr/debug parallel gating");
+
+        StringBuilder bigObject = new StringBuilder("{");
+        for (int i = 0; i < 40; i++) {
+            if (i > 0) bigObject.append(',');
+            bigObject.append("\"k").append(i).append("\":").append(i);
+        }
+        bigObject.append('}');
+        Result seqArg = runCli(null, "--threads", "1", "--argjson", "cfg", bigObject.toString(),
+                "-c", "$cfg.k39", file.toString());
+        Result parArg = runCli(null, "--threads", "4", "--argjson", "cfg", bigObject.toString(),
+                "-c", "$cfg.k39", file.toString());
+        assertSameResult(seqArg, parArg, "large --argjson shared across workers");
+        assertEquals(0, parArg.exit());
     }
 
     @Test

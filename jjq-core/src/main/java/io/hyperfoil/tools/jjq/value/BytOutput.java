@@ -413,6 +413,9 @@ public final class BytOutput {
                     dst[p++] = (byte) (0x80 | ((cp >> 12) & 0x3F));
                     dst[p++] = (byte) (0x80 | ((cp >> 6) & 0x3F));
                     dst[p++] = (byte) (0x80 | (cp & 0x3F));
+                } else if (Character.isSurrogate(c)) {
+                    // Unpaired surrogate: Java's UTF-8 encoder replaces it with '?'.
+                    dst[p++] = '?';
                 } else {
                     dst[p++] = (byte) (0xE0 | (c >> 12));
                     dst[p++] = (byte) (0x80 | ((c >> 6) & 0x3F));
