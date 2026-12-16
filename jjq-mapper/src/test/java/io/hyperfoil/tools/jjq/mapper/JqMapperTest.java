@@ -3596,6 +3596,38 @@ class JqMapperTest {
         public NamedPojo() {}
     }
 
+    static class PrivateNamedPojo {
+        @JqName("host-routes")
+        private Object hostRoutes;
+        @JqName("label")
+        private String label;
+        @JqName("")
+        private String implicit = "init";
+        private String unannotated = "default";
+
+        public PrivateNamedPojo() {}
+
+        Object hostRoutes() { return hostRoutes; }
+        String label() { return label; }
+        String implicit() { return implicit; }
+    }
+
+    @Test
+    void privateJqNameFieldsOptInWithoutPublicAccessors() {
+        JqValue json = JqValues.parse("{\"host-routes\":{\"a\":1},"
+                + "\"label\":\"x\",\"implicit\":\"changed\",\"unannotated\":\"bad\"}");
+        PrivateNamedPojo p = mapper.fromJqValue(json, PrivateNamedPojo.class);
+        assertEquals(Map.of("a", 1L), p.hostRoutes());
+        assertEquals("x", p.label());
+        assertEquals("changed", p.implicit());
+        assertEquals("default", p.unannotated);
+        String out = mapper.toJqValue(p).toJsonString();
+        assertTrue(out.contains("\"host-routes\":{\"a\":1}"), out);
+        assertTrue(out.contains("\"label\":\"x\""), out);
+        assertTrue(out.contains("\"implicit\":\"changed\""), out);
+        assertFalse(out.contains("unannotated"), out);
+    }
+
     @Test
     void fromJqValue_jqNamePojo() {
         JqValue json = JqValues.parse("{\"host-paths\":[\"/a\"],\"name\":\"t\"}");

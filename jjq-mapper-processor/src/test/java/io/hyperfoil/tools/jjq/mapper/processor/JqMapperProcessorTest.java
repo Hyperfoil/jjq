@@ -3979,6 +3979,68 @@ class JqMapperProcessorTest {
     }
 
     @Test
+    void generatedMapping_jqNamePrivateFieldsWithoutAccessorsOptIn() throws Exception {
+        String source = """
+                package test;
+
+                import io.hyperfoil.tools.jjq.mapper.JqMapped;
+                import io.hyperfoil.tools.jjq.mapper.JqName;
+
+                @JqMapped
+                public class NamedPrivate {
+                    @JqName("host-routes")
+                    private Object hostRoutes;
+                    @JqName("label")
+                    private String label;
+                    @JqName("")
+                    private String implicit = "init";
+                    @JqName("with-accessors")
+                    private Object withAccessors;
+                    private String secret = "default";
+
+                    public NamedPrivate() {}
+
+                    public Object getWithAccessors() { return withAccessors; }
+                    public void setWithAccessors(Object v) { withAccessors = v; }
+                    Object hostRoutes() { return hostRoutes; }
+                    String label() { return label; }
+                    String implicit() { return implicit; }
+                }
+                """;
+        Class<?> pojoClass = compileAndLoad("test.NamedPrivate", source);
+        var hostRoutes = pojoClass.getDeclaredField("hostRoutes");
+        hostRoutes.setAccessible(true);
+        var label = pojoClass.getDeclaredField("label");
+        label.setAccessible(true);
+        var implicit = pojoClass.getDeclaredField("implicit");
+        implicit.setAccessible(true);
+        var withAccessors = pojoClass.getDeclaredField("withAccessors");
+        withAccessors.setAccessible(true);
+        var secret = pojoClass.getDeclaredField("secret");
+        secret.setAccessible(true);
+
+        JqMapper generated = JqMapper.create();
+        JqMapper reflection = JqMapper.builder().generatedMappingsEnabled(false).build();
+        for (JqMapper mapper : List.of(generated, reflection)) {
+            String json = "{\"host-routes\":{\"a\":1},\"label\":\"x\","
+                    + "\"implicit\":\"changed\",\"with-accessors\":[1],"
+                    + "\"secret\":\"leaked\"}";
+            Object p = mapper.fromJqValue(JqValues.parse(json), pojoClass);
+            assertEquals(Map.of("a", 1L), hostRoutes.get(p));
+            assertEquals("x", label.get(p));
+            assertEquals("changed", implicit.get(p));
+            assertEquals(List.of(1L), withAccessors.get(p));
+            assertEquals("default", secret.get(p));
+            String out = mapper.toJqValue(p).toJsonString();
+            assertTrue(out.contains("\"host-routes\":{\"a\":1}"), out);
+            assertTrue(out.contains("\"label\":\"x\""), out);
+            assertTrue(out.contains("\"implicit\":\"changed\""), out);
+            assertTrue(out.contains("\"with-accessors\":[1]"), out);
+            assertFalse(out.contains("secret"), out);
+        }
+    }
+
+    @Test
     void generatedMapping_jqNameConflictsWithJqField() throws Exception {
         javax.tools.JavaFileObject source = com.google.testing.compile.JavaFileObjects
                 .forSourceString("test.Conflicting", """

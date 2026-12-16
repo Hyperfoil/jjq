@@ -26,7 +26,9 @@ import java.lang.annotation.Target;
  *
  * <p>Precedence: an explicit name wins over the naming strategy and over
  * bridge renames (e.g. Jackson {@code @JsonProperty}). An empty value means
- * "no rename", mirroring the bridges.</p>
+ * "no rename", mirroring the bridges. Like {@code @JsonProperty}, the
+ * annotation explicitly opts a non-public field with no accessors into
+ * mapping (bound through reflection handles).</p>
  *
  * <p>Also names enum constants: a {@code @JqName("api-key")} on a constant is
  * used as its wire form in both directions (strict — unknown wire values

@@ -4,6 +4,12 @@
 
 ### Changes
 
+- `jjq-mapper` / `jjq-mapper-processor`: `@JqName` on a non-public field
+  with no public accessors now explicitly opts the field into mapping
+  (issue #318), matching `@JsonProperty` behavior on both the generated and
+  reflection paths. An empty `@JqName("")` still opts the field in under its
+  default wire name without renaming; unannotated private accessorless
+  fields remain excluded.
 - `jjq-jsonb` / `jjq-quarkus`: Jakarta JSON-B 3.0 provider and Quarkus
   drop-in integration (issue #317). New `jjq-jsonb` module implements
   `JsonbProvider`, `JsonbBuilder`, and `Jsonb` backed by `JqMapper` +

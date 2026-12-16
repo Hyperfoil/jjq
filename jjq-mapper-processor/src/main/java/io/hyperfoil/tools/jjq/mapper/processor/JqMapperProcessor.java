@@ -608,8 +608,8 @@ public class JqMapperProcessor extends AbstractProcessor {
             // Jackson parity (runtime #95.2 mirror, issue #286 review): a
             // non-public field with neither a public getter nor a public
             // setter (the runtime resolves accessors via Class.getMethod,
-            // public-only) and no explicit opt-in (@JqField, or a bridge
-            // rename on the field or an accessor) is not a property —
+            // public-only) and no explicit opt-in (@JqField, @JqName, or a
+            // bridge rename on the field or an accessor) is not a property —
             // ClassMapping.forClass skips it silently, so binding or
             // serializing it through a reflection handle would diverge from
             // reflection (and previously crashed mapping init with
@@ -618,7 +618,7 @@ public class JqMapperProcessor extends AbstractProcessor {
             // the runtime binds them: public accessors, or the opt-in, plus
             // the F_ handle walk for reads/writes.
             if (!isPublic && annGetter == null && annSetter == null
-                    && jqField == null && bridgedRename == null
+                    && jqField == null && jqNameAnn == null && bridgedRename == null
                     && !hasExplicitPropertyAnnotation(field, annGetter, annSetter)) {
                 continue;
             }

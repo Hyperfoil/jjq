@@ -1148,10 +1148,10 @@ final class ClassMapping<T> implements Mapping<T> {
             // Last resort: setAccessible on the field itself, unless Jackson
             // parity applies (issue #95.2): a non-public field with neither a
             // getter nor a setter method is not a property unless explicitly
-            // named (@JqField or a bridge rename such as @JsonProperty —
-            // including bare @JsonProperty, which returns the field name as
-            // its "rename"). Setter-backed fields stay bound (explicit
-            // field-visibility configs rely on them). The @JsonAutoDetect
+            // named (@JqField, @JqName, or a bridge rename such as
+            // @JsonProperty — including bare @JsonProperty, which returns the
+            // field name as its "rename"). Setter-backed fields stay bound
+            // (explicit field-visibility configs rely on them). The @JsonAutoDetect
             // fieldVisibility = ANY/NON_PRIVATE gate (issue #290)
             // opts all fields into detection regardless of accessors.
             // Per-field visibility check (issue #290 review, finding 2):
@@ -1188,7 +1188,7 @@ final class ClassMapping<T> implements Mapping<T> {
                 if (backRefName != null && managedRefName != null) break;
             }
             if (!isPublic && !fieldAutoDetected && getter == null && setter == null
-                    && jqFieldAnnotation == null
+                    && jqFieldAnnotation == null && jqNameAnnotation == null
                     && resolveBridgeFieldName(meta, bridges) == null
                     && !explicitlyAnnotated && !rawValue && unwrapped == null
                     && backRefName == null && managedRefName == null) {
