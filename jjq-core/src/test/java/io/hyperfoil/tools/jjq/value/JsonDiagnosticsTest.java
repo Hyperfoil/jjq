@@ -219,6 +219,93 @@ class JsonDiagnosticsTest {
     }
 
     @Test
+    void replacePolicyRejectsLoneSurrogateInEscapedKeyLikeTape() {
+        ParseOptions replace = ParseOptions.defaults()
+                .withLoneSurrogatePolicy(ParseOptions.LoneSurrogatePolicy.REPLACE);
+        byte[] doc = utf8("{\"\\uD800\\u0041\":1}");
+        IllegalArgumentException tree = assertThrows(IllegalArgumentException.class,
+                () -> JqValues.parseStrict(doc, replace));
+        IllegalArgumentException tape = assertThrows(IllegalArgumentException.class,
+                () -> JqValues.parseDocumentStrict(doc, replace));
+        assertEquals(tree.getMessage(), tape.getMessage());
+        assertTrue(tree.getMessage().contains("at line 1, column 4"), tree.getMessage());
+        assertTrue(tree.getMessage().contains("Unpaired surrogate"), tree.getMessage());
+    }
+
+    @Test
+    void streamReaderPositionsStayAbsoluteAcrossCrlfAndInvalidUtf8Splits() throws Exception {
+        byte[] crlf = utf8("{\"id\":12345678}\r\n:");
+        for (int bufSize : new int[]{16, 64}) {
+            try (var reader = new JsonStreamReader(new ByteArrayInputStream(crlf),
+                    ParseOptions.defaults(), false, bufSize)) {
+                assertEquals(12345678, reader.nextValue().getField("id").intValue());
+                IllegalArgumentException e = assertThrows(IllegalArgumentException.class,
+                        reader::nextValue);
+                assertTrue(e.getMessage().contains("at line 2, column 1"),
+                        "buf=" + bufSize + ": " + e.getMessage());
+                assertTrue(e.getMessage().contains("found ':'"), e.getMessage());
+            }
+        }
+
+        // Orphan continuation bytes count as one column each, matching
+        // JsonDiagnostics stepping, even when the previous buffer is discarded.
+        byte[] invalidUtf8 = new byte[17];
+        invalidUtf8[0] = '"';
+        for (int i = 1; i <= 13; i++) invalidUtf8[i] = 'a';
+        invalidUtf8[14] = (byte) 0x80;
+        invalidUtf8[15] = '"';
+        invalidUtf8[16] = ':';
+        for (int bufSize : new int[]{16, 64}) {
+            try (var reader = new JsonStreamReader(new ByteArrayInputStream(invalidUtf8),
+                    null, false, bufSize)) {
+                assertNotNull(reader.nextValue());
+                IllegalArgumentException e = assertThrows(IllegalArgumentException.class,
+                        reader::nextValue);
+                assertTrue(e.getMessage().contains("at line 1, column 17"),
+                        "buf=" + bufSize + ": " + e.getMessage());
+                assertTrue(e.getMessage().contains("found ':'"), e.getMessage());
+            }
+        }
+    }
+
+    @Test
+    void streamRecordBodyErrorsUseStreamAbsoluteCoordinates() throws Exception {
+        String body = "{\"a\":1}\n{\"a\":2}\n{\"a\":01}\n";
+        for (int bufSize : new int[]{16, JsonStreamReader.DEFAULT_BUFFER_SIZE}) {
+            try (var reader = new JsonStreamReader(new ByteArrayInputStream(utf8(body)),
+                    ParseOptions.defaults(), false, bufSize)) {
+                assertNotNull(reader.nextValue());
+                assertNotNull(reader.nextValue());
+                IllegalArgumentException e = assertThrows(IllegalArgumentException.class,
+                        reader::nextValue);
+                assertTrue(e.getMessage().contains("at line 3, column 7"),
+                        "buf=" + bufSize + ": " + e.getMessage());
+                assertTrue(e.getMessage().contains("expected a valid JSON number"), e.getMessage());
+                assertTrue(e.getMessage().contains("found '1'"), e.getMessage());
+            }
+            try (var reader = new JsonStreamReader(new ByteArrayInputStream(utf8(body)),
+                    ParseOptions.defaults(), false, bufSize)) {
+                assertNotNull(reader.nextDocument());
+                assertNotNull(reader.nextDocument());
+                IllegalArgumentException e = assertThrows(IllegalArgumentException.class,
+                        reader::nextDocument);
+                assertTrue(e.getMessage().contains("at line 3, column 7"),
+                        "buf=" + bufSize + ": " + e.getMessage());
+            }
+        }
+
+        // Record starting on line 2: local line 3 maps to stream line 4.
+        String multi = "{\"a\":1}\n{\n  \"é\": 1,\n  \"x\": 01\n}\n";
+        try (var reader = JqValues.streamStrict(new ByteArrayInputStream(utf8(multi)))) {
+            assertNotNull(reader.nextValue());
+            IllegalArgumentException e = assertThrows(IllegalArgumentException.class,
+                    reader::nextValue);
+            assertTrue(e.getMessage().contains("at line 4, column 9"), e.getMessage());
+            assertTrue(e.getMessage().contains("found '1'"), e.getMessage());
+        }
+    }
+
+    @Test
     void fromJsonJqExceptionPreservesDiagnostics() {
         JqProgram fromjson = JqProgram.compile("fromjson");
         JqException e = assertThrows(JqException.class,

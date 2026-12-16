@@ -15,7 +15,15 @@
   duplicates, truncated containers/strings, multiline/UTF-8 inputs, and
   vector-kernel scalar fallbacks carry consistent coordinates. Added
   `JsonDiagnosticsTest`, `VectorParseDiagnosticsTest`, and a CLI stderr
-  diagnostic test.
+  diagnostic test. Follow-up review fixes: `applyStreamToBytes` /
+  `applyStreamStrictToBytes` now match `applyStream` diagnostics on framing
+  and record-body errors (buffer-origin tracking across resets/compactions,
+  seeded fallback tail reader), `JsonStreamReader` tracks split `\r\n` across
+  refills and shares UTF-8 stepping with `JsonDiagnostics`, record parse
+  errors are rebased to stream-absolute line/column, and strict
+  `LoneSurrogatePolicy.REPLACE` rejects unpaired surrogate escapes in keys in
+  the tree parser like the tape parser. `jjq-cli` parallel NDJSON fallback
+  rebases diagnostics from the resumed chunk to file-absolute coordinates.
 - `jjq-core`: general jq queries on `JqProgram.apply(JqDocument)` /
   `applyAll(JqDocument)` no longer fall back to full `doc.toJqValue()`
   materialization (issue #315). `JqDocument` adds `toLazyJqValue()`, returning

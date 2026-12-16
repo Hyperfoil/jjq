@@ -598,6 +598,45 @@ class OnDemandPlanTest {
     }
 
     @Test
+    void streamBytesDiagnosticsMatchConsumerStreamOnFramingAndRecordErrors() throws Exception {
+        JqProgram field = JqProgram.compile(".a");
+        ParseOptions trustUnique = ParseOptions.defaults()
+                .withDuplicatePolicy(ParseOptions.DuplicatePolicy.TRUST_UNIQUE);
+        String framing = "{\"a\":1}\n:\n{\"a\":2}\n";
+        for (ParseOptions opts : new ParseOptions[]{null, trustUnique}) {
+            for (int chunk : new int[]{1, 3, 7, 64}) {
+                assertStreamBytesParity(field, utf8(framing), chunk, opts);
+            }
+        }
+        // EOF fallback tail keeps the stream's absolute position.
+        String incomplete = "{\"a\":1}\n{\"a\":";
+        for (ParseOptions opts : new ParseOptions[]{null, trustUnique}) {
+            for (int chunk : new int[]{1, 3, 7, 64}) {
+                assertStreamBytesParity(field, utf8(incomplete), chunk, opts);
+            }
+        }
+        // Record-body parse errors carry stream-absolute line/column on both routes.
+        String body = "{\"a\":1}\n{\"a\":2}\n{\"a\":01}\n";
+        for (int chunk : new int[]{1, 3, 7, 64}) {
+            assertStreamBytesParity(field, utf8(body), chunk, trustUnique);
+        }
+        assertStreamBytesParity(JqProgram.compile(".a | tostring"), utf8(body), 64, trustUnique);
+        assertStreamBytesParity(JqProgram.compile("."), utf8(body), 64, trustUnique);
+        BytOutput out = new BytOutput(16);
+        IllegalArgumentException err = assertThrows(IllegalArgumentException.class,
+                () -> field.applyStreamStrictToBytes(new ChunkedInputStream(utf8(body), 64),
+                        trustUnique, out));
+        assertTrue(err.getMessage().contains("at line 3, column 7"), err.getMessage());
+        // CRLF split across reads keeps line/column on the bytes fast path.
+        String crlfFraming = "{\"a\":1}\r\n:\n";
+        for (ParseOptions opts : new ParseOptions[]{null, trustUnique}) {
+            for (int chunk : new int[]{1, 2, 3, 7, 64}) {
+                assertStreamBytesParity(field, utf8(crlfFraming), chunk, opts);
+            }
+        }
+    }
+
+    @Test
     void streamFallbackRecordDoesNotBufferRemainingInput() throws Exception {
         StringBuilder sb = new StringBuilder("{\"a\":}\n");
         for (int i = 0; i < 2000; i++) sb.append("{\"a\":1}\n");

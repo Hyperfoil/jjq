@@ -69,8 +69,7 @@ public final class JsonStreamReader implements AutoCloseable {
     private boolean closed;
     // 1-based line/code-point column at buf[0]; advanced only when a buffer
     // prefix is discarded (cold diagnostics helper; see issue #316).
-    private int bufLine = 1;
-    private int bufColumn = 1;
+    private JsonDiagnostics.Position bufPosition = JsonDiagnostics.Position.START;
 
     // Bounds of the most recently framed record inside buf
     private int frameStart;
@@ -80,11 +79,33 @@ public final class JsonStreamReader implements AutoCloseable {
     private JqValues.JsonByteReader parseReader;
 
     JsonStreamReader(InputStream in, ParseOptions strictOptions, boolean arrayMode, int initialBufferSize) {
+        this(in, strictOptions, arrayMode, initialBufferSize, JsonDiagnostics.Position.START);
+    }
+
+    JsonStreamReader(InputStream in, ParseOptions strictOptions, boolean arrayMode, int initialBufferSize,
+                     JsonDiagnostics.Position startPosition) {
         this.in = Objects.requireNonNull(in, "in");
         this.strictOptions = strictOptions;
         this.arrayMode = arrayMode;
         this.maxDepth = strictOptions != null ? strictOptions.maxDepth() : DEFAULT_MAX_DEPTH;
         this.buf = new byte[Math.max(16, initialBufferSize)];
+        this.bufPosition = Objects.requireNonNull(startPosition, "startPosition");
+    }
+
+    /**
+     * Creates a reader whose diagnostic coordinates start at {@code startPosition}
+     * (the stream position of the first byte delivered by {@code in}). Intended
+     * for callers such as {@code JqProgram}'s streaming fast path that hand over
+     * a buffered tail so subsequent parse errors remain stream-absolute.
+     *
+     * @param in            JSON input stream
+     * @param strictOptions strict options, or {@code null} for lenient parsing
+     * @param arrayMode     true to frame one top-level JSON array's elements
+     * @param startPosition 1-based stream position of the first byte of {@code in}
+     */
+    public JsonStreamReader(InputStream in, ParseOptions strictOptions, boolean arrayMode,
+                            JsonDiagnostics.Position startPosition) {
+        this(in, strictOptions, arrayMode, DEFAULT_BUFFER_SIZE, startPosition);
     }
 
     /**
@@ -99,9 +120,13 @@ public final class JsonStreamReader implements AutoCloseable {
             r = JqValues.newStreamRecordReader(strictOptions);
             parseReader = r;
         }
-        return strictOptions != null
-                ? JqValues.parseStreamRecordStrict(r, record, strictOptions)
-                : JqValues.parseStreamRecordLenient(r, record);
+        try {
+            return strictOptions != null
+                    ? JqValues.parseStreamRecordStrict(r, record, strictOptions)
+                    : JqValues.parseStreamRecordLenient(r, record);
+        } catch (IllegalArgumentException e) {
+            throw rebaseCurrentRecordError(e);
+        }
     }
 
     /** Visible for tests: number of KeyShapes currently promoted on the reused parser state. */
@@ -116,9 +141,27 @@ public final class JsonStreamReader implements AutoCloseable {
     public JqDocument nextDocument() throws IOException {
         if (!frameNext()) return null;
         byte[] record = Arrays.copyOfRange(buf, frameStart, frameEnd);
-        return strictOptions != null
-                ? JqValues.parseDocumentStrict(record, strictOptions)
-                : JqValues.parseDocument(record);
+        try {
+            return strictOptions != null
+                    ? JqValues.parseDocumentStrict(record, strictOptions)
+                    : JqValues.parseDocument(record);
+        } catch (IllegalArgumentException e) {
+            throw rebaseCurrentRecordError(e);
+        }
+    }
+
+    /**
+     * Re-express a record-relative parse error from the most recently framed
+     * record using stream-absolute line and column coordinates. Messages
+     * without a diagnostic position suffix are returned unchanged.
+     *
+     * @param error parse error produced from the current record's bytes
+     * @return an error with stream-absolute coordinates
+     */
+    public IllegalArgumentException rebaseCurrentRecordError(IllegalArgumentException error) {
+        JsonDiagnostics.Position recordStart =
+                JsonDiagnostics.advance(buf, 0, frameStart, bufPosition);
+        return JsonDiagnostics.rebase(error, recordStart);
     }
 
     /**
@@ -316,34 +359,12 @@ public final class JsonStreamReader implements AutoCloseable {
     }
 
     private IllegalArgumentException streamError(int pos, String message, String expected) {
-        return JsonDiagnostics.error(buf, 0, limit, pos, message, expected, bufLine, bufColumn);
+        return JsonDiagnostics.error(buf, 0, limit, pos, message, expected, bufPosition);
     }
 
     /** Advance the buffer-origin line/column past a discarded prefix. */
     private void advancePosition(int to) {
-        byte[] b = buf;
-        int line = bufLine;
-        int column = bufColumn;
-        for (int i = 0; i < to; ) {
-            int c = b[i] & 0xFF;
-            if (c == '\n') {
-                line++;
-                column = 1;
-                i++;
-            } else if (c == '\r') {
-                line++;
-                column = 1;
-                i++;
-                if (i < to && b[i] == '\n') i++;
-            } else if ((c & 0xC0) != 0x80) {
-                column++;
-                i++;
-            } else {
-                i++;
-            }
-        }
-        bufLine = line;
-        bufColumn = column;
+        bufPosition = JsonDiagnostics.advance(buf, 0, to, bufPosition);
     }
 
     private void handleLeadingBom() throws IOException {
@@ -385,7 +406,7 @@ public final class JsonStreamReader implements AutoCloseable {
                 return;
             }
             // Buffer fully consumed; reset to 0 and refill
-            advancePosition(p);
+            if (p > 0) advancePosition(p);
             this.pos = 0;
             this.limit = 0;
             int n = in.read(b, 0, b.length);

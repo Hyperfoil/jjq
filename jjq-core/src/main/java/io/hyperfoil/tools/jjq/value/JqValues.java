@@ -1702,7 +1702,7 @@ public final class JqValues {
                     }
                     int low = HexNibbles.hex4(r.data, lowHexStart);
                     if (low < 0xDC00 || low > 0xDFFF) {
-                        if (r.loneReplace) {
+                        if (r.loneReplace && !forKey) {
                             r.pos = hexStart + 3;
                             break; // not a pair; decode as U+FFFD later
                         }

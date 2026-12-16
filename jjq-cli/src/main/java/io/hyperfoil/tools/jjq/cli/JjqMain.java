@@ -8,6 +8,7 @@ import io.hyperfoil.tools.jjq.yaml.JqYaml;
 import io.hyperfoil.tools.jjq.yaml.YamlEmitOptions;
 
 import java.io.*;
+import java.nio.ByteBuffer;
 import java.nio.channels.Channels;
 import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
@@ -301,8 +302,70 @@ public final class JjqMain {
         try (FileChannel channel = FileChannel.open(path, StandardOpenOption.READ)) {
             channel.position(offset);
             InputStream in = Channels.newInputStream(channel);
-            streamJson(program, in, hasEnv, env, output, anyOutput, firstOutput);
+            try {
+                streamJson(program, in, hasEnv, env, output, anyOutput, firstOutput);
+            } catch (IllegalArgumentException e) {
+                if (offset > 0) {
+                    // Parallel NDJSON resumes at a failed chunk boundary; rebase
+                    // the tail-relative diagnostic to file-absolute coordinates.
+                    throw JsonDiagnostics.rebase(e, streamPositionAt(path, offset));
+                }
+                throw e;
+            }
         }
+    }
+
+    /** Line/code-point column at a file byte offset (cold fallback error path). */
+    private static JsonDiagnostics.Position streamPositionAt(Path path, long offset) throws IOException {
+        if (offset <= 0) return JsonDiagnostics.Position.START;
+        try (FileChannel channel = FileChannel.open(path, StandardOpenOption.READ)) {
+            byte[] buf = new byte[64 * 1024];
+            JsonDiagnostics.Position position = JsonDiagnostics.Position.START;
+            long pos = 0;
+            while (pos < offset) {
+                int want = (int) Math.min(buf.length, offset - pos);
+                ByteBuffer target = ByteBuffer.wrap(buf, 0, want);
+                while (target.hasRemaining()) {
+                    int n = channel.read(target, pos + target.position());
+                    if (n < 0) break;
+                }
+                int read = target.position();
+                if (read == 0) break;
+                boolean finalChunk = pos + read >= offset;
+                int end = finalChunk ? read : completeUtf8Prefix(buf, read);
+                if (end <= 0) end = read;
+                position = JsonDiagnostics.advance(buf, 0, end, position);
+                pos += end;
+            }
+            return position;
+        }
+    }
+
+    /** Largest prefix ending on a UTF-8 boundary, holding back a split sequence. */
+    private static int completeUtf8Prefix(byte[] buf, int length) {
+        int min = Math.max(0, length - 3);
+        for (int i = min; i < length; i++) {
+            int b = buf[i] & 0xFF;
+            int expected;
+            if (b < 0xC2) continue;
+            if (b < 0xE0) expected = 2;
+            else if (b < 0xF0) expected = 3;
+            else if (b <= 0xF4) expected = 4;
+            else continue;
+            int have = length - i;
+            if (have >= expected) continue;
+            if (have >= 2) {
+                int b1 = buf[i + 1] & 0xFF;
+                if ((b1 & 0xC0) != 0x80) continue;
+                if ((b == 0xE0 && b1 < 0xA0) || (b == 0xED && b1 > 0x9F)
+                        || (b == 0xF0 && b1 < 0x90) || (b == 0xF4 && b1 > 0x8F)) {
+                    continue;
+                }
+            }
+            if (have >= 3 && (buf[i + 2] & 0xC0) != 0x80) continue;
+            return i;
+        }
+        return length;
     }
 
     private List<JqValue> readInputs() throws IOException {

@@ -10,10 +10,21 @@ package io.hyperfoil.tools.jjq.value;
  * expected/offending token. Token snippets are capped so diagnostics on huge
  * single-line inputs stay constant-size.</p>
  */
-final class JsonDiagnostics {
+public final class JsonDiagnostics {
 
     /** Maximum number of ASCII bytes shown for an offending token. */
     static final int MAX_TOKEN_BYTES = 24;
+
+    /**
+     * 1-based line and UTF-8 code-point column at a byte offset, plus whether
+     * the previous consumed byte was a lone {@code '\r'} (so an immediately
+     * following {@code '\n'} belongs to the same CRLF line break and must not
+     * advance the line again).
+     */
+    public record Position(int line, int column, boolean afterCr) {
+        /** The start of a document. */
+        public static final Position START = new Position(1, 1, false);
+    }
 
     private JsonDiagnostics() {}
 
@@ -23,15 +34,26 @@ final class JsonDiagnostics {
 
     static IllegalArgumentException error(byte[] data, int base, int end, int pos,
                                           String message, String expected) {
-        return error(data, base, end, pos, message, expected, 1, 1);
+        return error(data, base, end, pos, message, expected, Position.START);
     }
 
     static IllegalArgumentException error(byte[] data, int base, int end, int pos,
                                           String message, String expected,
                                           int baseLine, int baseColumn) {
+        return error(data, base, end, pos, message, expected,
+                new Position(baseLine, baseColumn, false));
+    }
+
+    /**
+     * Build a positioned parse error. Public so streaming wrappers outside
+     * this package can share the exact message format and coordinate scan.
+     */
+    public static IllegalArgumentException error(byte[] data, int base, int end, int pos,
+                                                  String message, String expected,
+                                                  Position basePosition) {
         StringBuilder sb = new StringBuilder(message.length() + 80);
         sb.append(message);
-        appendPosition(sb, data, base, end, pos, baseLine, baseColumn);
+        appendPosition(sb, data, base, end, pos, basePosition);
         if (expected != null) {
             sb.append(": expected ").append(expected).append(" but found ");
             appendFoundToken(sb, data, end, pos);
@@ -41,19 +63,49 @@ final class JsonDiagnostics {
 
     /** Append {@code " at line L, column C"} using 1-based code-point columns. */
     static void appendPosition(StringBuilder sb, byte[] data, int base, int end, int pos) {
-        appendPosition(sb, data, base, end, pos, 1, 1);
+        appendPosition(sb, data, base, end, pos, Position.START);
     }
 
     static void appendPosition(StringBuilder sb, byte[] data, int base, int end, int pos,
                                int baseLine, int baseColumn) {
+        appendPosition(sb, data, base, end, pos,
+                new Position(baseLine, baseColumn, false));
+    }
+
+    static void appendPosition(StringBuilder sb, byte[] data, int base, int end, int pos,
+                               Position basePosition) {
         int len = data == null ? 0 : data.length;
         int scanStart = Math.max(0, Math.min(base, len));
         int limit = Math.max(scanStart, Math.min(end, len));
         int stop = Math.max(scanStart, Math.min(pos, limit));
-        int line = baseLine;
-        int column = baseColumn;
-        for (int i = scanStart; i < stop; ) {
+        Position position = advance(data, scanStart, stop, basePosition);
+        sb.append(" at line ").append(position.line())
+                .append(", column ").append(position.column());
+    }
+
+    /**
+     * Advance a position over {@code data[from, to)} using the shared newline
+     * (LF, CR, CRLF including a split CR/LF pair) and UTF-8 code-point
+     * stepping rules. Public so streaming readers and the byte streaming fast
+     * path track absolute positions identically.
+     */
+    public static Position advance(byte[] data, int from, int to, Position start) {
+        int len = data == null ? 0 : data.length;
+        int i = Math.max(0, Math.min(from, len));
+        int limit = Math.max(i, Math.min(to, len));
+        Position base = start == null ? Position.START : start;
+        int line = base.line();
+        int column = base.column();
+        boolean afterCr = base.afterCr();
+        while (i < limit) {
             int b = data[i] & 0xFF;
+            if (afterCr) {
+                afterCr = false;
+                if (b == '\n') {
+                    i++;
+                    continue;
+                }
+            }
             if (b == '\n') {
                 line++;
                 column = 1;
@@ -61,14 +113,14 @@ final class JsonDiagnostics {
             } else if (b == '\r') {
                 line++;
                 column = 1;
+                afterCr = true;
                 i++;
-                if (i < limit && data[i] == '\n') i++;
             } else if (b < 0x80) {
                 column++;
                 i++;
             } else {
-                int next = Utf8.sequenceEnd(data, i, stop);
-                if (next > i && next <= stop) {
+                int next = Utf8.sequenceEnd(data, i, limit);
+                if (next > i && next <= limit) {
                     column++;
                     i = next;
                 } else {
@@ -77,7 +129,57 @@ final class JsonDiagnostics {
                 }
             }
         }
-        sb.append(" at line ").append(line).append(", column ").append(column);
+        return new Position(line, column, afterCr);
+    }
+
+    /**
+     * Re-express a record-relative diagnostic message with stream-absolute
+     * coordinates. The local line/column in the message is relative to
+     * {@code recordStart}; messages without this helper's position suffix are
+     * returned unchanged.
+     */
+    public static IllegalArgumentException rebase(IllegalArgumentException error,
+                                                   Position recordStart) {
+        if (error == null || recordStart == null) return error;
+        String message = error.getMessage();
+        if (message == null) return error;
+        int marker = message.lastIndexOf(" at line ");
+        if (marker < 0) return error;
+        int p = marker + " at line ".length();
+        int lineStart = p;
+        while (p < message.length() && isDigit(message.charAt(p))) p++;
+        if (p == lineStart || p >= message.length() || message.charAt(p) != ',') return error;
+        int localLine;
+        try {
+            localLine = Integer.parseInt(message.substring(lineStart, p));
+        } catch (NumberFormatException ignored) {
+            return error;
+        }
+        p++;
+        if (!message.startsWith(" column ", p)) return error;
+        p += " column ".length();
+        int colStart = p;
+        while (p < message.length() && isDigit(message.charAt(p))) p++;
+        if (p == colStart) return error;
+        int localColumn;
+        try {
+            localColumn = Integer.parseInt(message.substring(colStart, p));
+        } catch (NumberFormatException ignored) {
+            return error;
+        }
+        if (p < message.length() && message.charAt(p) != ':') return error;
+        int line = recordStart.line() + localLine - 1;
+        int column = localLine == 1
+                ? recordStart.column() + localColumn - 1
+                : localColumn;
+        String rebased = message.substring(0, marker)
+                + " at line " + line + ", column " + column
+                + message.substring(p);
+        return new IllegalArgumentException(rebased, error);
+    }
+
+    private static boolean isDigit(char c) {
+        return c >= '0' && c <= '9';
     }
 
     /** Append a display form of the token starting at {@code pos}. */
