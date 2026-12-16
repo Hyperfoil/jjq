@@ -198,7 +198,7 @@ record CreatorSpec(MethodHandle spreader, FieldMapping[] params, boolean delegat
         }
         if (converter == null) {
             for (AnnotationBridge bridge : bridges) {
-                converter = bridge.resolveTypeConverter(paramType);
+                converter = bridge.resolveTypeConverter(genericType);
                 if (converter != null) break;
             }
         }

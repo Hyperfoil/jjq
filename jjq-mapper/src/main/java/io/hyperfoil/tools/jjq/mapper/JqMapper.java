@@ -150,6 +150,12 @@ public final class JqMapper {
     /** Cached bridge-declared whole-type converters (absent marker included). */
     private final ConcurrentHashMap<Class<?>, Object> bridgedTypeConverters =
             new ConcurrentHashMap<>();
+    /** Type-argument-aware bridge converters for parameterized declared types. */
+    private final ConcurrentHashMap<java.lang.reflect.Type, Object> bridgedParameterizedTypeConverters =
+            new ConcurrentHashMap<>();
+    /** Structural mappings used when a one-sided bridge converter declines a direction. */
+    private final ConcurrentHashMap<Class<?>, Mapping<?>> unbridgedMappings =
+            new ConcurrentHashMap<>();
     private final boolean hasBridgeTypeConverters;
     private final boolean detectCircularReferences;
     private final ThreadLocal<java.util.IdentityHashMap<Object, Boolean>> serializationStack;
@@ -611,9 +617,13 @@ public final class JqMapper {
         return hasBridgeTypeConverters;
     }
 
+    /** True when bridge configuration requires serialization cycle detection. */
+    boolean detectsCircularReferences() {
+        return detectCircularReferences;
+    }
+
     /** True when any bridge requires public no-arg instantiation for {@code type}. */
     boolean requiresPublicConstruction(Class<?> type) {
-        if (!hasBridgeTypeConverters) return false;
         for (AnnotationBridge bridge : bridges) {
             if (bridge.requirePublicConstruction(type)) return true;
         }
@@ -634,6 +644,41 @@ public final class JqMapper {
         bridgedTypeConverters.put(type,
                 resolved == null ? NO_BRIDGE_TYPE_CONVERTER : resolved);
         return resolved;
+    }
+
+    /**
+     * Bridge converter lookup for a declared generic type. Parameterized
+     * declared types consult the bridge's type-argument-aware hook so an
+     * adapter for {@code List<String>} never matches {@code List<Integer>}.
+     * Everything else keeps the exact-class fast path.
+     */
+    @SuppressWarnings("unchecked")
+    ValueConverter<?> bridgeTypeConverterFor(java.lang.reflect.Type declaredType, Class<?> raw) {
+        if (!(declaredType instanceof java.lang.reflect.ParameterizedType)) {
+            return bridgeTypeConverterFor(raw);
+        }
+        Object cached = bridgedParameterizedTypeConverters.get(declaredType);
+        if (cached == NO_BRIDGE_TYPE_CONVERTER) return null;
+        if (cached != null) return (ValueConverter<?>) cached;
+        ValueConverter<?> resolved = null;
+        for (AnnotationBridge bridge : bridges) {
+            resolved = bridge.resolveTypeConverter(declaredType);
+            if (resolved != null) break;
+        }
+        bridgedParameterizedTypeConverters.put(declaredType,
+                resolved == null ? NO_BRIDGE_TYPE_CONVERTER : resolved);
+        return resolved;
+    }
+
+    /**
+     * Structural mapping for {@code type}, ignoring any bridge-declared
+     * whole-type converter. Used as the default-binding fallback of a
+     * one-sided directional converter.
+     */
+    @SuppressWarnings("unchecked")
+    <T> Mapping<T> mappingWithoutBridgeConverter(Class<T> type) {
+        return (Mapping<T>) unbridgedMappings.computeIfAbsent(type,
+                t -> createStructuralMapping((Class<Object>) t));
     }
 
     /**
@@ -2623,26 +2668,38 @@ public final class JqMapper {
      */
     @SuppressWarnings("unchecked")
     public JqValue toJqValue(Object value) {
-        if (detectCircularReferences && value != null && tracksCycle(value)) {
-            java.util.IdentityHashMap<Object, Boolean> stack = serializationStack.get();
-            boolean owner = stack == null;
-            if (owner) {
-                stack = new java.util.IdentityHashMap<>();
-                serializationStack.set(stack);
-            }
-            if (stack.containsKey(value)) {
-                throw new JqMapperException("Circular reference detected while serializing "
-                        + value.getClass().getName());
-            }
-            stack.put(value, Boolean.TRUE);
-            try {
-                return toJqValueScoped(value);
-            } finally {
-                stack.remove(value);
-                if (owner) serializationStack.remove();
-            }
+        boolean tracked = pushSerializationCycle(value);
+        try {
+            return toJqValueScoped(value);
+        } finally {
+            popSerializationCycle(value, tracked);
         }
-        return toJqValueScoped(value);
+    }
+
+    /**
+     * Push a container/object serialization onto the per-thread cycle stack.
+     * Returns false when cycle tracking is disabled or the value is scalar.
+     */
+    boolean pushSerializationCycle(Object value) {
+        if (!detectCircularReferences || value == null || !tracksCycle(value)) return false;
+        java.util.IdentityHashMap<Object, Boolean> stack = serializationStack.get();
+        if (stack == null) {
+            stack = new java.util.IdentityHashMap<>(16);
+            serializationStack.set(stack);
+        }
+        if (stack.containsKey(value)) {
+            throw new JqMapperException("Circular reference detected while serializing "
+                    + value.getClass().getName());
+        }
+        stack.put(value, Boolean.TRUE);
+        return true;
+    }
+
+    /** Pop a value previously pushed by {@link #pushSerializationCycle(Object)}. */
+    void popSerializationCycle(Object value, boolean tracked) {
+        if (!tracked) return;
+        java.util.IdentityHashMap<Object, Boolean> stack = serializationStack.get();
+        if (stack != null) stack.remove(value);
     }
 
     private static boolean tracksCycle(Object value) {
@@ -2681,6 +2738,105 @@ public final class JqMapper {
         }
         Mapping<Object> mapping = (Mapping<Object>) getMapping(value.getClass());
         return mapping.toJqValue(value, this);
+    }
+
+    /**
+     * Serialize {@code value} using a declared supertype (or parameterized
+     * type) when supplied. A declared superclass restricts output to that
+     * class's mapped properties (JSON-B {@code toJson(object, runtimeType)}).
+     * Parameterized declared types consult type-argument-aware bridge
+     * converters (for example a JSON-B adapter for {@code List<String>}).
+     *
+     * @param value       the value to serialize
+     * @param declaredType the declared type, or null to use the runtime class
+     * @return the JSON tree
+     */
+    @SuppressWarnings("unchecked")
+    public JqValue toJqValue(Object value, java.lang.reflect.Type declaredType) {
+        if (value == null || declaredType == null || declaredType == Object.class) {
+            return toJqValue(value);
+        }
+        if (declaredType instanceof java.lang.reflect.ParameterizedType pt) {
+            Class<?> raw = TypeConverter.rawClass(pt);
+            if (raw != null) {
+                ValueConverter<?> converter = bridgeTypeConverterFor(pt, raw);
+                if (converter != null && converter.supportsSerialization()) {
+                    boolean tracked = pushSerializationCycle(value);
+                    try {
+                        return ((ValueConverter<Object>) converter).toJqValue(value, this);
+                    } finally {
+                        popSerializationCycle(value, tracked);
+                    }
+                }
+            }
+            return toJqValue(value);
+        }
+        if (declaredType instanceof Class<?> raw && raw != Object.class
+                && raw != value.getClass() && raw.isAssignableFrom(value.getClass())
+                && !raw.isPrimitive() && !raw.isArray() && !raw.isInterface()
+                && TypeConverter.routesThroughMapping(raw)) {
+            boolean tracked = pushSerializationCycle(value);
+            try {
+                IdentityScope scope = IdentityScope.enterOwned();
+                try {
+                    Mapping<Object> mapping = (Mapping<Object>) getMapping(raw);
+                    return mapping.toJqValue(value, this);
+                } finally {
+                    if (scope != null) scope.close();
+                }
+            } finally {
+                popSerializationCycle(value, tracked);
+            }
+        }
+        return toJqValue(value);
+    }
+
+    /**
+     * Render a value as compact JSON using a declared supertype/parameterized
+     * type when supplied.
+     *
+     * @param value        the value to serialize
+     * @param declaredType the declared type, or null for the runtime class
+     * @return the compact JSON document
+     */
+    public String toJson(Object value, java.lang.reflect.Type declaredType) {
+        if (declaredType == null || declaredType == Object.class || value == null
+                || (declaredType instanceof Class<?> cls && cls == value.getClass())) {
+            return toJson(value);
+        }
+        JqValue tree = toJqValue(value, declaredType);
+        StringBuilder sb = JqValues.acquireSerializerBuffer();
+        try {
+            tree.appendTo(sb);
+        } catch (Throwable t) {
+            JqValues.discardSerializerBuffer(sb);
+            throw t;
+        }
+        return JqValues.releaseSerializerBuffer(sb);
+    }
+
+    /**
+     * Render a value as UTF-8 JSON bytes using a declared supertype or
+     * parameterized type when supplied.
+     *
+     * @param value        the value to serialize
+     * @param declaredType the declared type, or null for the runtime class
+     * @return the UTF-8 JSON bytes
+     */
+    public byte[] toJsonBytes(Object value, java.lang.reflect.Type declaredType) {
+        if (declaredType == null || declaredType == Object.class || value == null
+                || (declaredType instanceof Class<?> cls && cls == value.getClass())) {
+            return toJsonBytes(value);
+        }
+        JqValue tree = toJqValue(value, declaredType);
+        BytOutput out = JqValues.acquireByteBuffer();
+        try {
+            tree.appendToBytes(out);
+            return JqValues.releaseByteBuffer(out);
+        } catch (Throwable t) {
+            JqValues.discardByteBuffer(out);
+            throw t;
+        }
     }
 
     /**
@@ -2761,12 +2917,17 @@ public final class JqMapper {
 
     /** Compact document without the root envelope or pretty formatting. */
     private String toCompactJson(Object value) {
-        IdentityScope scope = IdentityScope.enterOwned();
-        if (scope == null) return toJsonInner(value);
+        boolean tracked = pushSerializationCycle(value);
         try {
-            return toJsonInner(value);
+            IdentityScope scope = IdentityScope.enterOwned();
+            if (scope == null) return toJsonInner(value);
+            try {
+                return toJsonInner(value);
+            } finally {
+                scope.close();
+            }
         } finally {
-            scope.close();
+            popSerializationCycle(value, tracked);
         }
     }
 
@@ -2860,15 +3021,20 @@ public final class JqMapper {
      * @param out        the target byte buffer
      */
     public void appendJsonArrayBytes(java.util.Collection<?> collection, BytOutput out) {
-        IdentityScope scope = IdentityScope.enterOwned();
-        if (scope == null) {
-            appendJsonArrayBytesInner(collection, out);
-            return;
-        }
+        boolean tracked = pushSerializationCycle(collection);
         try {
-            appendJsonArrayBytesInner(collection, out);
+            IdentityScope scope = IdentityScope.enterOwned();
+            if (scope == null) {
+                appendJsonArrayBytesInner(collection, out);
+                return;
+            }
+            try {
+                appendJsonArrayBytesInner(collection, out);
+            } finally {
+                scope.close();
+            }
         } finally {
-            scope.close();
+            popSerializationCycle(collection, tracked);
         }
     }
 
@@ -2964,15 +3130,20 @@ public final class JqMapper {
      * @param out the target byte buffer
      */
     public void appendJsonMapBytes(java.util.Map<?, ?> map, BytOutput out) {
-        IdentityScope scope = IdentityScope.enterOwned();
-        if (scope == null) {
-            appendJsonMapBytesInner(map, out);
-            return;
-        }
+        boolean tracked = pushSerializationCycle(map);
         try {
-            appendJsonMapBytesInner(map, out);
+            IdentityScope scope = IdentityScope.enterOwned();
+            if (scope == null) {
+                appendJsonMapBytesInner(map, out);
+                return;
+            }
+            try {
+                appendJsonMapBytesInner(map, out);
+            } finally {
+                scope.close();
+            }
         } finally {
-            scope.close();
+            popSerializationCycle(map, tracked);
         }
     }
 
@@ -3071,15 +3242,20 @@ public final class JqMapper {
      * @param out   the target byte buffer
      */
     public void appendJsonArrayBytes(Object[] array, BytOutput out) {
-        IdentityScope scope = IdentityScope.enterOwned();
-        if (scope == null) {
-            appendJsonArrayBytesInner(array, out);
-            return;
-        }
+        boolean tracked = pushSerializationCycle(array);
         try {
-            appendJsonArrayBytesInner(array, out);
+            IdentityScope scope = IdentityScope.enterOwned();
+            if (scope == null) {
+                appendJsonArrayBytesInner(array, out);
+                return;
+            }
+            try {
+                appendJsonArrayBytesInner(array, out);
+            } finally {
+                scope.close();
+            }
         } finally {
-            scope.close();
+            popSerializationCycle(array, tracked);
         }
     }
 
@@ -3141,15 +3317,20 @@ public final class JqMapper {
      * @param out        the target char buffer
      */
     public void appendJsonArray(java.util.Collection<?> collection, CharOutput out) {
-        IdentityScope scope = IdentityScope.enterOwned();
-        if (scope == null) {
-            appendJsonArrayInner(collection, out);
-            return;
-        }
+        boolean tracked = pushSerializationCycle(collection);
         try {
-            appendJsonArrayInner(collection, out);
+            IdentityScope scope = IdentityScope.enterOwned();
+            if (scope == null) {
+                appendJsonArrayInner(collection, out);
+                return;
+            }
+            try {
+                appendJsonArrayInner(collection, out);
+            } finally {
+                scope.close();
+            }
         } finally {
-            scope.close();
+            popSerializationCycle(collection, tracked);
         }
     }
 
@@ -3244,15 +3425,20 @@ public final class JqMapper {
      * @param out the target char buffer
      */
     public void appendJsonMap(java.util.Map<?, ?> map, CharOutput out) {
-        IdentityScope scope = IdentityScope.enterOwned();
-        if (scope == null) {
-            appendJsonMapInner(map, out);
-            return;
-        }
+        boolean tracked = pushSerializationCycle(map);
         try {
-            appendJsonMapInner(map, out);
+            IdentityScope scope = IdentityScope.enterOwned();
+            if (scope == null) {
+                appendJsonMapInner(map, out);
+                return;
+            }
+            try {
+                appendJsonMapInner(map, out);
+            } finally {
+                scope.close();
+            }
         } finally {
-            scope.close();
+            popSerializationCycle(map, tracked);
         }
     }
 
@@ -3350,15 +3536,20 @@ public final class JqMapper {
      * @param out   the target char buffer
      */
     public void appendJsonArray(Object[] array, CharOutput out) {
-        IdentityScope scope = IdentityScope.enterOwned();
-        if (scope == null) {
-            appendJsonArrayInner(array, out);
-            return;
-        }
+        boolean tracked = pushSerializationCycle(array);
         try {
-            appendJsonArrayInner(array, out);
+            IdentityScope scope = IdentityScope.enterOwned();
+            if (scope == null) {
+                appendJsonArrayInner(array, out);
+                return;
+            }
+            try {
+                appendJsonArrayInner(array, out);
+            } finally {
+                scope.close();
+            }
         } finally {
-            scope.close();
+            popSerializationCycle(array, tracked);
         }
     }
 
@@ -4028,15 +4219,20 @@ public final class JqMapper {
      */
     @SuppressWarnings("unchecked")
     public void appendJson(Object value, StringBuilder sb) {
-        IdentityScope scope = IdentityScope.enterOwned();
-        if (scope == null) {
-            appendJsonInner(value, sb);
-            return;
-        }
+        boolean tracked = pushSerializationCycle(value);
         try {
-            appendJsonInner(value, sb);
+            IdentityScope scope = IdentityScope.enterOwned();
+            if (scope == null) {
+                appendJsonInner(value, sb);
+                return;
+            }
+            try {
+                appendJsonInner(value, sb);
+            } finally {
+                scope.close();
+            }
         } finally {
-            scope.close();
+            popSerializationCycle(value, tracked);
         }
     }
 
@@ -4067,15 +4263,20 @@ public final class JqMapper {
      */
     @SuppressWarnings("unchecked")
     public void appendJsonBytes(Object value, BytOutput out) {
-        IdentityScope scope = IdentityScope.enterOwned();
-        if (scope == null) {
-            appendJsonBytesInner(value, out);
-            return;
-        }
+        boolean tracked = pushSerializationCycle(value);
         try {
-            appendJsonBytesInner(value, out);
+            IdentityScope scope = IdentityScope.enterOwned();
+            if (scope == null) {
+                appendJsonBytesInner(value, out);
+                return;
+            }
+            try {
+                appendJsonBytesInner(value, out);
+            } finally {
+                scope.close();
+            }
         } finally {
-            scope.close();
+            popSerializationCycle(value, tracked);
         }
     }
 
@@ -4155,8 +4356,16 @@ public final class JqMapper {
         // @JsonbTypeAdapter): explicit mapper registrations win above.
         ValueConverter<?> bridgedType = bridgeTypeConverterFor(type);
         if (bridgedType != null) {
-            return new ConverterMapping<>(type, bridgedType);
+            if (bridgedType.supportsSerialization() && bridgedType.supportsDeserialization()) {
+                return new ConverterMapping<>(type, bridgedType);
+            }
+            return new ConverterMapping<>(type, bridgedType, true);
         }
+        return createStructuralMapping(type);
+    }
+
+    @SuppressWarnings("unchecked")
+    private <T> Mapping<T> createStructuralMapping(Class<T> type) {
         Class<?> mixin = mixInFor(type);
         // Polymorphic families dispatch before anything else: a @JqType (or
         // bridge-declared) base and a @JqKeys base never bind directly.

@@ -40,19 +40,31 @@ public final class JqNumber implements JqValue {
     // (JSON-B float/double/BigDecimal scale preservation). Null for parsed
     // and computed values so jq rendering rules stay unchanged.
     private final String wireText;
+    // Decimal scale of a parser-fast-path literal (answer to decimalValue())
+    // when no BigDecimal was retained. Metadata only: ignored by rendering,
+    // equality, and arithmetic. UNKNOWN_SCALE means the default value-derived
+    // scale applies.
+    private static final byte UNKNOWN_SCALE = Byte.MAX_VALUE;
+    private final byte parsedScale;
 
     private JqNumber(long longVal, BigDecimal decimalVal, double rawDouble, boolean isLong,
                      String sourceText, boolean floatLexed) {
-        this(longVal, decimalVal, rawDouble, isLong, sourceText, floatLexed, null, null);
+        this(longVal, decimalVal, rawDouble, isLong, sourceText, floatLexed, null, null, UNKNOWN_SCALE);
     }
 
     private JqNumber(long longVal, BigDecimal decimalVal, double rawDouble, boolean isLong,
                      String sourceText, boolean floatLexed, String deferredDigits) {
-        this(longVal, decimalVal, rawDouble, isLong, sourceText, floatLexed, deferredDigits, null);
+        this(longVal, decimalVal, rawDouble, isLong, sourceText, floatLexed, deferredDigits, null, UNKNOWN_SCALE);
     }
 
     private JqNumber(long longVal, BigDecimal decimalVal, double rawDouble, boolean isLong,
                      String sourceText, boolean floatLexed, String deferredDigits, String wireText) {
+        this(longVal, decimalVal, rawDouble, isLong, sourceText, floatLexed, deferredDigits, wireText, UNKNOWN_SCALE);
+    }
+
+    private JqNumber(long longVal, BigDecimal decimalVal, double rawDouble, boolean isLong,
+                     String sourceText, boolean floatLexed, String deferredDigits, String wireText,
+                     int parsedScale) {
         this.longVal = longVal;
         this.decimalVal = decimalVal;
         this.rawDouble = rawDouble;
@@ -61,6 +73,8 @@ public final class JqNumber implements JqValue {
         this.floatLexed = floatLexed;
         this.deferredDigits = deferredDigits;
         this.wireText = wireText;
+        this.parsedScale = parsedScale >= Byte.MIN_VALUE && parsedScale < UNKNOWN_SCALE
+                ? (byte) parsedScale : UNKNOWN_SCALE;
     }
 
     /**
@@ -85,7 +99,7 @@ public final class JqNumber implements JqValue {
      */
     public JqNumber withSourceText(String sourceText) {
         if (sourceText == this.sourceText) return this;
-        return new JqNumber(longVal, decimalVal, rawDouble, isLong, sourceText, floatLexed, deferredDigits, wireText);
+        return new JqNumber(longVal, decimalVal, rawDouble, isLong, sourceText, floatLexed, deferredDigits, wireText, parsedScale);
     }
 
     @Override
@@ -137,8 +151,8 @@ public final class JqNumber implements JqValue {
      * float literals ({@code expValue == 0 && fracPart != 0} with {@code <= 15}
      * total digits), bypassing {@code ofDouble}'s NaN/Infinity/-0.0/floor checks.
      */
-    static JqNumber ofParsedFiniteDouble(double value) {
-        return new JqNumber(0, null, value, false, null, true);
+    static JqNumber ofParsedFiniteDouble(double value, int scale) {
+        return new JqNumber(0, null, value, false, null, true, null, null, scale);
     }
 
     /**
@@ -147,8 +161,33 @@ public final class JqNumber implements JqValue {
      * {@code long}), preserving {@code floatLexed = true} without FP division
      * or classification.
      */
-    static JqNumber ofParsedFloatLong(long value) {
-        return new JqNumber(value, null, 0, true, null, true);
+    static JqNumber ofParsedFloatLong(long value, int scale) {
+        return new JqNumber(value, null, 0, true, null, true, null, null, scale);
+    }
+
+    /**
+     * Fast-path constructor for parser-proven float literals with a non-zero
+     * exponent: mirrors {@link #ofDouble(double, boolean)} folding/negative-zero
+     * rules while retaining the literal decimal scale.
+     */
+    static JqNumber ofParsedDouble(double value, int scale) {
+        if (value == 0.0 && Double.doubleToRawLongBits(value) == Long.MIN_VALUE) {
+            return new JqNumber(0, null, value, false, null, true, null, null, scale);
+        }
+        if (value == Math.floor(value) && value >= Long.MIN_VALUE && value <= Long.MAX_VALUE) {
+            return new JqNumber((long) value, null, 0, true, null, true, null, null, scale);
+        }
+        return new JqNumber(0, null, value, false, null, true, null, null, scale);
+    }
+
+    /**
+     * True when this value retains the decimal scale of its parsed literal, so
+     * {@link #decimalValue()} preserves trailing zeros and exponents exactly.
+     *
+     * @return true when parsed scale metadata is present
+     */
+    public boolean preservesDecimalScale() {
+        return parsedScale != UNKNOWN_SCALE;
     }
 
     /**
@@ -323,7 +362,7 @@ public final class JqNumber implements JqValue {
             if (fitsInLong(value, scale)) {
                 long folded = value.longValueExact(); // guaranteed no exception
                 if (!floatLexed) return of(folded);
-                return new JqNumber(folded, null, 0, true, null, true);
+                return new JqNumber(folded, null, 0, true, null, true, null, null, scale);
             }
             // Too large for long — keep as BigDecimal
             return new JqNumber(0, value, value.doubleValue(), false, null, floatLexed);
@@ -335,7 +374,7 @@ public final class JqNumber implements JqValue {
         if (strippedScale <= 0 && fitsInLong(stripped, strippedScale)) {
             long folded = stripped.longValueExact(); // guaranteed no exception
             if (!floatLexed) return of(folded);
-            return new JqNumber(folded, null, 0, true, null, true);
+            return new JqNumber(folded, null, 0, true, null, true, null, null, scale);
         }
         // Genuinely non-integer — store as BigDecimal
         return new JqNumber(0, value, value.doubleValue(), false, null, floatLexed);
@@ -429,6 +468,9 @@ public final class JqNumber implements JqValue {
             BigDecimal cached = cachedDecimal;
             if (cached == null) {
                 cached = BigDecimal.valueOf(longVal);
+                if (parsedScale != UNKNOWN_SCALE && cached.scale() != parsedScale) {
+                    cached = cached.setScale(parsedScale);
+                }
                 cachedDecimal = cached;
             }
             return cached;
@@ -439,6 +481,9 @@ public final class JqNumber implements JqValue {
         BigDecimal cached = cachedDecimal;
         if (cached == null) {
             cached = BigDecimal.valueOf(rawDouble);
+            if (parsedScale != UNKNOWN_SCALE && cached.scale() != parsedScale) {
+                cached = cached.setScale(parsedScale);
+            }
             cachedDecimal = cached;
         }
         return cached;

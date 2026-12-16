@@ -5802,11 +5802,11 @@ public final class JqValues {
                         // is guaranteed finite, non-zero, and strictly non-integral.
                         long n = acc * POW10_LONG[fracCount] + fracPart;
                         double value = (double) n / POW10[fracCount];
-                        return JqNumber.ofParsedFiniteDouble(negative ? -value : value);
+                        return JqNumber.ofParsedFiniteDouble(negative ? -value : value, fracCount);
                     }
                     // Integral decimal (e.g. 0.0, -0.0, 100.0, 42e0): avoid FP divide and classification.
-                    if (negative && acc == 0) return JqNumber.of(-0.0, true);
-                    return JqNumber.ofParsedFloatLong(negative ? -acc : acc);
+                    if (negative && acc == 0) return JqNumber.ofParsedDouble(-0.0, fracCount);
+                    return JqNumber.ofParsedFloatLong(negative ? -acc : acc, fracCount);
                 }
                 int scale = fracCount - expValue; // value = N / 10^scale
                 if (scale >= -22 && scale <= 22) {
@@ -5814,7 +5814,7 @@ public final class JqValues {
                     double value = scale >= 0
                             ? (double) n / POW10[scale]
                             : (double) n * POW10[-scale];
-                    return JqNumber.of(negative ? -value : value, true);
+                    return JqNumber.ofParsedDouble(negative ? -value : value, scale);
                 }
             }
         }

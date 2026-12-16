@@ -41,6 +41,8 @@ final class ClassMapping<T> implements Mapping<T> {
     private final Class<T> type;
     private final FieldMapping[] fields;
     private final MethodHandle constructor; // canonical constructor MethodHandle
+    /** Precomputed whether a no-arg constructor is public/protected (bridge rule). */
+    private final boolean publicNoArgConstructor;
     // Pre-cached spreader: accepts Object[] and spreads to positional args.
     // Avoids per-call asSpreader/MethodType allocation in invokeWithArguments.
     private final MethodHandle spreadConstructor;
@@ -186,6 +188,15 @@ final class ClassMapping<T> implements Mapping<T> {
         this.type = type;
         this.fields = fields;
         this.constructor = constructor;
+        boolean visibleNoArg = false;
+        for (Constructor<?> c : type.getDeclaredConstructors()) {
+            if (c.getParameterCount() == 0) {
+                int mods = c.getModifiers();
+                visibleNoArg = Modifier.isPublic(mods) || Modifier.isProtected(mods);
+                break;
+            }
+        }
+        this.publicNoArgConstructor = visibleNoArg;
         this.spreadConstructor = spreadConstructor;
         this.nameToIndex = nameToIndex;
         // Positional fast path cannot gather affixed unwrapped keys.
@@ -325,7 +336,18 @@ final class ClassMapping<T> implements Mapping<T> {
         // Any-setters capture unknown keys, so they disqualify; a lone
         // any-getter only affects serialization and stays eligible.
         boolean pojoPath = spreadConstructor == null;
-        boolean directReadEligible = !bridgeBuiltinConverters
+        boolean bridgeConvertedField = false;
+        if (bridgeBuiltinConverters) {
+            for (FieldMapping field : deserFields) {
+                if (field.isIgnored() || field.skipDeserialize()) continue;
+                if (hasBridgeConverter(field.genericType() != null
+                        ? field.genericType() : field.type(), field.type(), bridges)) {
+                    bridgeConvertedField = true;
+                    break;
+                }
+            }
+        }
+        boolean directReadEligible = !bridgeConvertedField
                 && (anyHandlers == null || anyHandlers.setter() == null)
                 && idInfo == null && builder == null && polySer == null
                 && backRefFields.length == 0 && !hasManagedRefs
@@ -909,7 +931,6 @@ final class ClassMapping<T> implements Mapping<T> {
         java.util.List<FieldMapping> backRefs = null;
         boolean managedRefSeen = false;
         java.util.Set<String> allDeclaredFieldNames = new java.util.HashSet<>();
-        int hierarchyDepth = 0;
         for (Class<?> level = type; level != null && level != Object.class; level = level.getSuperclass()) {
             for (Field f : level.getDeclaredFields()) {
                 if (!f.isSynthetic()) allDeclaredFieldNames.add(f.getName());
@@ -1300,8 +1321,10 @@ final class ClassMapping<T> implements Mapping<T> {
                 if (getterM != null && setterM != null
                         && !setterM.getParameterTypes()[0].equals(propType)
                         && !boxedType(setterM.getParameterTypes()[0]).equals(boxedType(propType))) {
-                    // Mismatched accessor pair: skip the incompatible side.
-                    if (getterM == null) continue;
+                    // Mismatched accessor pair: keep the getter's type and
+                    // skip the incompatible setter instead of binding with
+                    // mismatched signatures.
+                    setterM = null;
                 }
                 AnnotatedElement meta;
                 if (getterM != null && setterM != null) {
@@ -1324,11 +1347,13 @@ final class ClassMapping<T> implements Mapping<T> {
                 }
                 if (setterM != null) {
                     FieldMapping fm = createSyntheticAccessorMapping(type, prop, jsonName, propType,
-                            genericType, getterM, setterM, meta, classInclusion, bridges, lookupFor);
+                            genericType, getterM, setterM, meta, classInclusion, bridges, lookupFor,
+                            effectiveDefaults);
                     if (fm != null) fieldMappings.add(fm);
                 } else {
                     FieldMapping fm = createSyntheticAccessorMapping(type, prop, jsonName, propType,
-                            genericType, getterM, null, meta, classInclusion, bridges, lookupFor);
+                            genericType, getterM, null, meta, classInclusion, bridges, lookupFor,
+                            effectiveDefaults);
                     if (fm != null) fieldMappings.add(fm);
                 }
             }
@@ -2695,17 +2720,9 @@ final class ClassMapping<T> implements Mapping<T> {
                 throw new JqMapperException("POJO " + type.getName() + " requires a no-arg constructor"
                         + " (or a @JqCreator/@JsonCreator creator, or a @JqBuilder builder)");
             }
-            if (mapper.requiresPublicConstruction(type)) {
-                try {
-                    int ctorMods = type.getDeclaredConstructor().getModifiers();
-                    if (!Modifier.isPublic(ctorMods) && !Modifier.isProtected(ctorMods)) {
-                        throw new JqMapperException("POJO " + type.getName()
-                                + " requires a public no-arg constructor");
-                    }
-                } catch (NoSuchMethodException e) {
-                    throw new JqMapperException("POJO " + type.getName()
-                            + " requires a public no-arg constructor", e);
-                }
+            if (!publicNoArgConstructor && mapper.requiresPublicConstruction(type)) {
+                throw new JqMapperException("POJO " + type.getName()
+                        + " requires a public no-arg constructor");
             }
             try {
                 instance = (T) constructor.invoke();
@@ -2739,7 +2756,7 @@ final class ClassMapping<T> implements Mapping<T> {
             Class<?> view = mapper.activeView();
             boolean defaultViewInclusion = mapper.isDefaultViewInclusion();
             FieldMapping[] bindFields = bindDocumentOrder && value instanceof JqObject obj
-                    ? orderFieldsByDocument(fields, obj) : fields;
+                    ? orderFieldsByDocument(fields, obj, nameToIndex) : fields;
             for (FieldMapping field : bindFields) {
                 if (field.isIgnored() || field.skipDeserialize() || !field.hasSetter()) continue;
                 if (view != null && !field.visibleFor(view, defaultViewInclusion)) continue;
@@ -2928,10 +2945,31 @@ final class ClassMapping<T> implements Mapping<T> {
     private boolean computeDirectSerializeEligible() {
         // Identity and polymorphism need scope/discriminator machinery; any-getter
         // entries append after mapped fields and win collisions — tree path only.
+        // Bridge converters are handled per field in appendFieldJson* (custom
+        // converter fallback / bridgeTypeConverterFor checks) rather than
+        // disabling direct streaming for the whole class.
         return idInfo == null && polySer == null
-                && !bridgeBuiltinConverters
                 && (anyHandlers == null || anyHandlers.getter() == null)
                 && !hasUnwrappedSer(fields);
+    }
+
+    /** True when a bridge supplies a whole-type converter for the type or its type arguments. */
+    private static boolean hasBridgeConverter(Type type, Class<?> raw,
+            List<AnnotationBridge> bridges) {
+        if (raw == null || bridges == null || bridges.isEmpty()) return false;
+        for (AnnotationBridge bridge : bridges) {
+            if (bridge.resolveTypeConverter(raw) != null) return true;
+        }
+        if (type instanceof java.lang.reflect.ParameterizedType pt) {
+            for (Type arg : pt.getActualTypeArguments()) {
+                Class<?> argClass = TypeConverter.rawClass(arg);
+                if (hasBridgeConverter(arg, argClass, bridges)) return true;
+            }
+        } else if (raw.isArray()) {
+            Class<?> component = raw.getComponentType();
+            if (hasBridgeConverter(component, component, bridges)) return true;
+        }
+        return false;
     }
 
     private void appendFieldJsonBytes(BytOutput out, JqMapper mapper, FieldMapping field, Object value) {
@@ -3206,7 +3244,25 @@ final class ClassMapping<T> implements Mapping<T> {
         }
     }
 
-    private static FieldMapping[] orderFieldsByDocument(FieldMapping[] fields, JqObject obj) {
+    private static FieldMapping[] orderFieldsByDocument(FieldMapping[] fields, JqObject obj,
+            Map<String, Integer> nameToIndex) {
+        // Allocation-free fast path: when document keys already arrive in
+        // field-index order, binding fields in declaration order visits the
+        // present setters in the same sequence (absent fields are skipped).
+        if (nameToIndex != null) {
+            int last = -1;
+            boolean ordered = true;
+            for (int i = 0; i < obj.size(); i++) {
+                Integer idx = nameToIndex.get(obj.keyAt(i));
+                if (idx == null) continue; // unknown key: never bound
+                if (idx <= last) {
+                    ordered = false;
+                    break;
+                }
+                last = idx;
+            }
+            if (ordered) return fields;
+        }
         FieldMapping[] ordered = new FieldMapping[fields.length];
         boolean[] used = new boolean[fields.length];
         int count = 0;
@@ -3260,7 +3316,8 @@ final class ClassMapping<T> implements Mapping<T> {
             String jsonName, Class<?> propType, java.lang.reflect.Type genericType,
             Method getterM, Method setterM, AnnotatedElement meta,
             JqInclude.Include classInclusion, List<AnnotationBridge> bridges,
-            java.util.function.Function<Class<?>, MethodHandles.Lookup> lookupFor) {
+            java.util.function.Function<Class<?>, MethodHandles.Lookup> lookupFor,
+            MappingDefaults effectiveDefaults) {
         MethodHandle getter = null;
         MethodHandle setter = null;
         try {
@@ -3289,7 +3346,8 @@ final class ClassMapping<T> implements Mapping<T> {
             JqInclude.Include bridgeInclusion = bridge.resolveInclusion(meta);
             if (bridgeInclusion != null) { inclusion = bridgeInclusion; break; }
         }
-        ValueConverter<?> converter = resolveFieldConverter(meta, propType, type, propName, bridges);
+        ValueConverter<?> converter = resolveFieldConverter(meta, propType, genericType, type,
+                propName, bridges);
         String[] aliases = resolveAliases(meta, bridges);
         Class<?>[] views = resolveViews(meta, bridges);
         String[] secureRoles = resolveSecureRoles(meta, getterM, bridges);
@@ -3303,7 +3361,7 @@ final class ClassMapping<T> implements Mapping<T> {
                 skipSer, skipDeser, aliases,
                 (ignored || converter != null) ? null
                         : resolveFormatter(propType, meta, "'" + propName + "' of " + type.getName(),
-                                bridges, MappingDefaults.DEFAULTS.defaultTimeZone()),
+                                bridges, effectiveDefaults.defaultTimeZone()),
                 ignored ? false : resolveShape(propType, meta, "'" + propName + "' of " + type.getName(),
                         bridges),
                 false, null, views, secureRoles, depth);
@@ -3634,7 +3692,7 @@ final class ClassMapping<T> implements Mapping<T> {
                 || genericType instanceof java.lang.reflect.WildcardType;
         if (!genericField) {
             for (AnnotationBridge bridge : bridges) {
-                converter = bridge.resolveTypeConverter(fieldType);
+                converter = bridge.resolveTypeConverter(genericType != null ? genericType : fieldType);
                 if (converter != null) return converter;
             }
         }

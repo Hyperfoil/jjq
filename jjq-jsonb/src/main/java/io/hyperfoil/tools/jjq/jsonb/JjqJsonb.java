@@ -30,12 +30,16 @@ public final class JjqJsonb implements Jsonb {
 
     private final JqMapper mapper;
     private final JsonbConfig config;
+    private final Charset charset;
     private final boolean strictIJSON;
     private final boolean formatting;
 
     JjqJsonb(JsonbConfig config, JsonProvider provider) {
         this.config = config != null ? config : new JsonbConfig();
         Map<String, Object> properties = this.config.getAsMap();
+        Object encoding = properties.get(JsonbConfig.ENCODING);
+        this.charset = encoding instanceof String name
+                ? Charset.forName(name) : StandardCharsets.UTF_8;
         this.strictIJSON = Boolean.TRUE.equals(properties.get(JsonbConfig.STRICT_IJSON));
         this.formatting = Boolean.TRUE.equals(properties.get(JsonbConfig.FORMATTING));
         JjqJsonbBridge bridge = new JjqJsonbBridge(this.config, provider);
@@ -69,7 +73,14 @@ public final class JjqJsonb implements Jsonb {
     }
 
     private <T> T fromJsonBytes(byte[] bytes, Type type, Charset charset) {
-        return fromJson(new String(bytes, charset), type);
+        try {
+            if (StandardCharsets.UTF_8.equals(charset)) {
+                return mapper.fromJson(bytes, type);
+            }
+            return mapper.fromJson(new String(bytes, charset), type);
+        } catch (RuntimeException e) {
+            throw failure("deserialize " + typeName(type), e);
+        }
     }
 
     private static String typeName(Type type) {
@@ -77,20 +88,46 @@ public final class JjqJsonb implements Jsonb {
     }
 
     private String serialize(Object object) {
-        JqValue tree;
+        return serialize(object, null);
+    }
+
+    private String serialize(Object object, Type runtimeType) {
         try {
-            tree = mapper.toJqValue(object);
+            if (strictIJSON) {
+                JqValue tree = runtimeType == null
+                        ? mapper.toJqValue(object) : mapper.toJqValue(object, runtimeType);
+                if (!(tree instanceof JqObject) && !(tree instanceof JqArray)) {
+                    throw new JsonbException("Strict I-JSON restricts top-level JSON texts "
+                            + "to objects and arrays");
+                }
+                if (formatting) {
+                    return JqValues.toPrettyJsonString(tree, PrettyPrintOptions.JACKSON);
+                }
+                return tree.toJsonString();
+            }
+            if (formatting) {
+                JqValue tree = runtimeType == null
+                        ? mapper.toJqValue(object) : mapper.toJqValue(object, runtimeType);
+                return JqValues.toPrettyJsonString(tree, PrettyPrintOptions.JACKSON);
+            }
+            return runtimeType == null ? mapper.toJson(object) : mapper.toJson(object, runtimeType);
+        } catch (JsonbException e) {
+            throw e;
         } catch (RuntimeException e) {
             throw failure("serialize object", e);
         }
-        if (strictIJSON && !(tree instanceof JqObject) && !(tree instanceof JqArray)) {
-            throw new JsonbException("Strict I-JSON restricts top-level JSON texts "
-                    + "to objects and arrays");
+    }
+
+    private byte[] serializeBytes(Object object, Type runtimeType) {
+        if (!strictIJSON && !formatting && StandardCharsets.UTF_8.equals(charset)) {
+            try {
+                return runtimeType == null
+                        ? mapper.toJsonBytes(object) : mapper.toJsonBytes(object, runtimeType);
+            } catch (RuntimeException e) {
+                throw failure("serialize object", e);
+            }
         }
-        if (formatting) {
-            return JqValues.toPrettyJsonString(tree, PrettyPrintOptions.JACKSON);
-        }
-        return tree.toJsonString();
+        return serialize(object, runtimeType).getBytes(charset);
     }
 
     @Override
@@ -139,33 +176,28 @@ public final class JjqJsonb implements Jsonb {
         Objects.requireNonNull(stream, "stream");
         Objects.requireNonNull(runtimeType, "runtimeType");
         try {
-            return fromJsonBytes(stream.readAllBytes(), runtimeType, charset());
+            return fromJsonBytes(stream.readAllBytes(), runtimeType, charset);
         } catch (IOException e) {
             throw failure("read JSON stream for " + typeName(runtimeType), e);
         }
     }
 
-    private Charset charset() {
-        Object encoding = config.getProperty(JsonbConfig.ENCODING).orElse(null);
-        return encoding instanceof String name ? Charset.forName(name) : StandardCharsets.UTF_8;
-    }
-
     @Override
     public String toJson(Object object) throws JsonbException {
-        return serialize(object);
+        return serialize(object, null);
     }
 
     @Override
     public String toJson(Object object, Type runtimeType) throws JsonbException {
         Objects.requireNonNull(runtimeType, "runtimeType");
-        return serialize(object);
+        return serialize(object, runtimeType);
     }
 
     @Override
     public void toJson(Object object, Writer writer) throws JsonbException {
         Objects.requireNonNull(writer, "writer");
         try {
-            writer.write(serialize(object));
+            writer.write(serialize(object, null));
             writer.flush();
         } catch (IOException e) {
             throw failure("write JSON writer", e);
@@ -187,7 +219,7 @@ public final class JjqJsonb implements Jsonb {
     public void toJson(Object object, OutputStream stream) throws JsonbException {
         Objects.requireNonNull(stream, "stream");
         try {
-            stream.write(serialize(object).getBytes(charset()));
+            stream.write(serializeBytes(object, null));
             stream.flush();
         } catch (IOException e) {
             throw failure("write JSON stream", e);
@@ -198,7 +230,7 @@ public final class JjqJsonb implements Jsonb {
     public void toJson(Object object, Type runtimeType, OutputStream stream) throws JsonbException {
         Objects.requireNonNull(stream, "stream");
         try {
-            stream.write(toJson(object, runtimeType).getBytes(charset()));
+            stream.write(serializeBytes(object, runtimeType));
             stream.flush();
         } catch (IOException e) {
             throw failure("write JSON stream", e);

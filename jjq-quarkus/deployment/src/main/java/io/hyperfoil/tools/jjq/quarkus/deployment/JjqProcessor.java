@@ -4895,6 +4895,13 @@ public class JjqProcessor {
         // singleton scope and receive @Inject dependencies from ArC.
         DotName singleton = DotName.createSimple(Singleton.class.getName());
         autoScopes.produce(io.quarkus.arc.deployment.AutoAddScopeBuildItem.builder()
+                .implementsInterface(JSONB_ADAPTER)
+                .requiresContainerServices()
+                .defaultScope(singleton)
+                .unremovable()
+                .reason("jjq JSON-B adapter CDI component")
+                .build());
+        autoScopes.produce(io.quarkus.arc.deployment.AutoAddScopeBuildItem.builder()
                 .implementsInterface(JSONB_SERIALIZER)
                 .requiresContainerServices()
                 .defaultScope(singleton)
@@ -4924,7 +4931,10 @@ public class JjqProcessor {
      * Collect plain dependency classes injected into JSON-B components
      * (adapters, serializers, deserializers, and classes referenced from
      * their annotations), recursively, so ArC can satisfy those injection
-     * points. Classes already discovered as beans are harmless in this set.
+     * points. Interfaces, abstract types, producer-supplied types, and
+     * classes without a no-arg or {@code @Inject} constructor are skipped:
+     * registering those would duplicate user producers or create invalid
+     * beans. Existing CDI beans and JSON-B components keep their own scopes.
      */
     static Set<String> collectJsonbInjectedBeans(IndexView index) {
         Set<DotName> components = new LinkedHashSet<>();
@@ -4946,11 +4956,12 @@ public class JjqProcessor {
                 }
             }
         }
+        Set<DotName> producedTypes = collectProducedTypes(index);
         Set<String> beans = new LinkedHashSet<>();
         ArrayDeque<DotName> queue = new ArrayDeque<>(components);
         Set<DotName> seen = new LinkedHashSet<>();
         while (!queue.isEmpty()) {
-            DotName current = queue.poll();
+            DotName current = queue.removeFirst();
             if (!seen.add(current)) continue;
             ClassInfo info = index.getClassByName(current);
             if (info == null) continue;
@@ -4965,11 +4976,60 @@ public class JjqProcessor {
                 if (!seen.contains(type)) {
                     queue.add(type);
                 }
-                if (!componentImplementors.contains(type) && beans.add(name)) {
-                    // plain dependency: needs an explicit bean with default scope
+                if (componentImplementors.contains(type) || producedTypes.contains(type)) {
+                    continue;
                 }
+                ClassInfo dependency = index.getClassByName(type);
+                if (dependency == null || dependency.isInterface() || dependency.isAnnotation()
+                        || Modifier.isAbstract(dependency.flags())
+                        || !hasInjectableConstructor(dependency)) {
+                    continue;
+                }
+                beans.add(name);
             }
         }
         return beans;
     }
+
+    /** Whether the class exposes a no-arg or {@code @Inject}-annotated constructor. */
+    private static boolean hasInjectableConstructor(ClassInfo info) {
+        if (info.hasNoArgsConstructor()) return true;
+        for (org.jboss.jandex.MethodInfo constructor : info.constructors()) {
+            if (constructor.hasAnnotation(JAKARTA_INJECT)) return true;
+        }
+        return false;
+    }
+
+    /** Types supplied by any {@code @Produces} method/field (including supertypes). */
+    private static Set<DotName> collectProducedTypes(IndexView index) {
+        Set<DotName> out = new LinkedHashSet<>();
+        for (AnnotationInstance produces : index.getAnnotations(PRODUCES)) {
+            DotName produced = null;
+            if (produces.target().kind() == AnnotationTarget.Kind.METHOD) {
+                produced = produces.target().asMethod().returnType().name();
+            } else if (produces.target().kind() == AnnotationTarget.Kind.FIELD) {
+                produced = produces.target().asField().type().name();
+            }
+            if (produced != null) {
+                collectTypeHierarchy(produced, index, out, new LinkedHashSet<>());
+            }
+        }
+        return out;
+    }
+
+    private static void collectTypeHierarchy(DotName name, IndexView index,
+            Set<DotName> out, Set<DotName> visited) {
+        if (name == null || name.equals(DotName.createSimple("java.lang.Object"))
+                || !visited.add(name)) {
+            return;
+        }
+        out.add(name);
+        ClassInfo info = index.getClassByName(name);
+        if (info == null) return;
+        collectTypeHierarchy(info.superName(), index, out, visited);
+        for (DotName iface : info.interfaceNames()) {
+            collectTypeHierarchy(iface, index, out, visited);
+        }
+    }
+
 }

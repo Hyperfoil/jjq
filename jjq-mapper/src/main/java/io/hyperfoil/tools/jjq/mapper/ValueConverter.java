@@ -72,4 +72,25 @@ public interface ValueConverter<T> {
     default JqValue toJqValue(T value, JqMapper mapper) {
         return toJqValue(value);
     }
+
+    /**
+     * Whether this converter supplies a serialization direction. One-sided
+     * converters (for example a JSON-B serializer registered without a
+     * deserializer) return {@code false} so callers use the default mapping
+     * for the other direction instead of re-entering this converter.
+     *
+     * @return true when {@link #toJqValue(Object, JqMapper)} is usable
+     */
+    default boolean supportsSerialization() {
+        return true;
+    }
+
+    /**
+     * Whether this converter supplies a deserialization direction.
+     *
+     * @return true when {@link #fromJqValue(JqValue, JqMapper)} is usable
+     */
+    default boolean supportsDeserialization() {
+        return true;
+    }
 }

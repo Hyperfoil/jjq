@@ -68,6 +68,7 @@ import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.text.DecimalFormat;
 import java.text.ParsePosition;
+import java.time.DateTimeException;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
@@ -118,19 +119,22 @@ public final class JjqJsonbBridge extends JsonbAnnotationBridge {
     private final PropertyNamingStrategy namingStrategy;
     private final String orderStrategy;
     private final PropertyVisibilityStrategy configuredVisibility;
-    private final String configuredDateFormat;
+    private final DateFormatSpec configuredDateSpec;
     private final Locale configuredLocale;
     private final String binaryStrategy;
     private final boolean strictIJSON;
     private final boolean creatorParametersRequired;
 
     private final Map<Class<?>, JsonbAdapter<?, ?>> configAdapters = new LinkedHashMap<>();
+    private final Map<Type, JsonbAdapter<?, ?>> configParameterizedAdapters = new LinkedHashMap<>();
     private final Map<Class<?>, JsonbSerializer<?>> configSerializers = new LinkedHashMap<>();
     private final Map<Class<?>, JsonbDeserializer<?>> configDeserializers = new LinkedHashMap<>();
 
     private final ConcurrentHashMap<Class<?>, Object> instances = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Class<?>, Object> converterCache = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<Type, Object> typeConverterCache = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Class<?>, ValueConverter<?>> adapterConverters = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<Type, ValueConverter<?>> typeAdapterConverters = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Class<?>, ValueConverter<?>> serializerConverters = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Class<?>, Object> numberFormatCache = new ConcurrentHashMap<>();
     private static final Object NO_CONVERTER = new Object();
@@ -185,10 +189,11 @@ public final class JjqJsonbBridge extends JsonbAnnotationBridge {
                 : PropertyOrderStrategy.LEXICOGRAPHICAL;
         Object vis = properties.get(JsonbConfig.PROPERTY_VISIBILITY_STRATEGY);
         this.configuredVisibility = vis instanceof PropertyVisibilityStrategy strategy ? strategy : null;
-        Object df = properties.get(JsonbConfig.DATE_FORMAT);
-        this.configuredDateFormat = df instanceof String s ? s : null;
         Object loc = properties.get(JsonbConfig.LOCALE);
         this.configuredLocale = loc instanceof Locale l ? l : Locale.getDefault();
+        Object df = properties.get(JsonbConfig.DATE_FORMAT);
+        this.configuredDateSpec = parseConfiguredDateFormat(
+                df instanceof String s ? s : null, configuredLocale);
         this.strictIJSON = Boolean.TRUE.equals(properties.get(JsonbConfig.STRICT_IJSON));
         this.creatorParametersRequired = Boolean.TRUE.equals(
                 properties.get(JsonbConfig.CREATOR_PARAMETERS_REQUIRED));
@@ -274,8 +279,15 @@ public final class JjqJsonbBridge extends JsonbAnnotationBridge {
         if (value instanceof Object[] arr) {
             for (Object o : arr) {
                 if (!(o instanceof JsonbAdapter<?, ?> adapter)) continue;
-                Class<?> original = adapterOriginalClass(adapter.getClass());
-                if (original != null) configAdapters.putIfAbsent(original, adapter);
+                Type[] args = resolveAdapterTypeArguments(adapter.getClass());
+                if (args == null) continue;
+                Type originalType = args[0];
+                if (originalType instanceof ParameterizedType) {
+                    configParameterizedAdapters.putIfAbsent(originalType, adapter);
+                } else {
+                    Class<?> original = rawClass(originalType);
+                    if (original != null) configAdapters.putIfAbsent(original, adapter);
+                }
             }
         }
     }
@@ -300,11 +312,6 @@ public final class JjqJsonbBridge extends JsonbAnnotationBridge {
                 if (raw != null) configDeserializers.putIfAbsent(raw, deserializer);
             }
         }
-    }
-
-    private static Class<?> adapterOriginalClass(Class<?> adapterClass) {
-        Type[] args = resolveAdapterTypeArguments(adapterClass);
-        return args == null ? null : rawClass(args[0]);
     }
 
     private static PropertyNamingStrategy parseNamingStrategy(Object value) {
@@ -760,8 +767,12 @@ public final class JjqJsonbBridge extends JsonbAnnotationBridge {
                         ? new NumberFormatConverter(type, serSpec.pattern(), serSpec.locale()) : null;
                 NumberFormatConverter deserConv = deserSpec != null
                         ? new NumberFormatConverter(type, deserSpec.pattern(), deserSpec.locale()) : null;
-                return new DirectionalNumberFormatConverter(serConv, deserConv);
+                return new DirectionalNumberFormatConverter(type, serConv, deserConv);
             }
+        }
+
+        if (type != null && isJavaTimeTemporal(type) && configuredDateSpec.hasCustomFormat()) {
+            return new JavaTimeValueConverter(type, element, this);
         }
         return null;
     }
@@ -821,12 +832,25 @@ public final class JjqJsonbBridge extends JsonbAnnotationBridge {
     }
 
     private static final class DirectionalNumberFormatConverter implements ValueConverter<Object> {
+        private final Class<?> targetType;
         private final NumberFormatConverter ser;
         private final NumberFormatConverter deser;
 
-        DirectionalNumberFormatConverter(NumberFormatConverter ser, NumberFormatConverter deser) {
+        DirectionalNumberFormatConverter(Class<?> targetType, NumberFormatConverter ser,
+                NumberFormatConverter deser) {
+            this.targetType = targetType;
             this.ser = ser;
             this.deser = deser;
+        }
+
+        @Override
+        public boolean supportsSerialization() {
+            return ser != null;
+        }
+
+        @Override
+        public boolean supportsDeserialization() {
+            return deser != null;
         }
 
         @Override
@@ -836,8 +860,9 @@ public final class JjqJsonbBridge extends JsonbAnnotationBridge {
 
         @Override
         public Object fromJqValue(JqValue value, JqMapper mapper) {
-            if (deser == null) throw new JqMapperException("No deserialization number format configured");
-            return deser.fromJqValue(value);
+            if (deser != null) return deser.fromJqValue(value);
+            TypeConverter.Kind kind = TypeConverter.resolveKind(targetType, targetType);
+            return TypeConverter.convert(value, kind, targetType, targetType, mapper);
         }
 
         @Override
@@ -847,8 +872,8 @@ public final class JjqJsonbBridge extends JsonbAnnotationBridge {
 
         @Override
         public JqValue toJqValue(Object value, JqMapper mapper) {
-            if (ser == null) throw new JqMapperException("No serialization number format configured");
-            return ser.toJqValue(value);
+            if (ser != null) return ser.toJqValue(value);
+            return TypeConverter.toJqValue(value, mapper);
         }
     }
 
@@ -870,30 +895,72 @@ public final class JjqJsonbBridge extends JsonbAnnotationBridge {
         return created;
     }
 
+    @Override
+    public ValueConverter<?> resolveTypeConverter(Type type) {
+        if (type instanceof ParameterizedType pt) {
+            Object cached = typeConverterCache.get(pt);
+            if (cached != null) {
+                return cached == NO_CONVERTER ? null : (ValueConverter<?>) cached;
+            }
+            Class<?> raw = rawClass(pt);
+            ValueConverter<?> resolved = raw == null ? null : configAdapterFor(pt, raw);
+            if (resolved == null && raw != null) {
+                resolved = resolveTypeConverter(raw);
+            }
+            typeConverterCache.put(pt, resolved == null ? NO_CONVERTER : resolved);
+            return resolved;
+        }
+        if (type instanceof Class<?> cls) {
+            return resolveTypeConverter(cls);
+        }
+        return null;
+    }
+
     private ValueConverter<?> createTypeConverter(Class<?> type) {
-        // 1. Programmatic config adapters (exact or assignable base type).
+        // 1. Programmatic config adapters (class-keyed; parameterized originals
+        // are matched by resolveTypeConverter(Type)).
         ValueConverter<?> adapter = configAdapterFor(type);
         if (adapter != null) return adapter;
 
-        // 2. Programmatic config serializers / deserializers.
-        ValueConverter<?> serializer = configSerializerFor(type);
-        if (serializer != null) return serializer;
+        // 2. Programmatic config serializers / deserializers, per direction.
+        ValueConverter<?> customSer = configSerializerFor(type);
+        ValueConverter<?> customDeser = configDeserializerFor(type);
 
-        // 3. Annotation type/package adapter.
-        ValueConverter<?> annotated = super.resolveTypeConverter(type);
-        if (annotated != null) return annotated;
-
-        // 4. Annotation class/package serializer/deserializer.
-        JsonbTypeSerializer serTypeAnn = findTypeAnnotation(type, JsonbTypeSerializer.class);
-        JsonbTypeDeserializer deserTypeAnn = findTypeAnnotation(type, JsonbTypeDeserializer.class);
-        Class<? extends JsonbSerializer> serClass = serTypeAnn != null ? serTypeAnn.value() : null;
-        Class<? extends JsonbDeserializer> deserClass = deserTypeAnn != null ? deserTypeAnn.value() : null;
-        if (serClass != null || deserClass != null) {
-            return compositeSerializerConverter(serClass, deserClass, type,
-                    "type serializer/deserializer on " + type.getName());
+        // 3. Annotation type/package adapter fills any missing direction.
+        if (customSer == null || customDeser == null) {
+            ValueConverter<?> annotated = super.resolveTypeConverter(type);
+            if (annotated != null) {
+                if (customSer == null) customSer = annotated;
+                if (customDeser == null) customDeser = annotated;
+            }
         }
 
-        // 5. JSON-B built-in conversions.
+        // 4. Annotation class/package serializer/deserializer fills missing directions.
+        if (customSer == null || customDeser == null) {
+            JsonbTypeSerializer serTypeAnn = findTypeAnnotation(type, JsonbTypeSerializer.class);
+            JsonbTypeDeserializer deserTypeAnn = findTypeAnnotation(type, JsonbTypeDeserializer.class);
+            if (customSer == null && serTypeAnn != null) {
+                JsonbSerializer<?> serializer = (JsonbSerializer<?>) instantiate(
+                        (Class<?>) serTypeAnn.value(), "type serializer on " + type.getName());
+                customSer = serializerConverter(serializer, type,
+                        "type serializer on " + type.getName());
+            }
+            if (customDeser == null && deserTypeAnn != null) {
+                JsonbDeserializer<?> deserializer = (JsonbDeserializer<?>) instantiate(
+                        (Class<?>) deserTypeAnn.value(), "type deserializer on " + type.getName());
+                customDeser = deserializerConverter(deserializer, type,
+                        "type deserializer on " + type.getName());
+            }
+        }
+
+        ValueConverter<?> builtin = createBuiltinTypeConverter(type);
+        return combineConverters(customSer, customDeser, builtin, type);
+    }
+
+    private ValueConverter<?> createBuiltinTypeConverter(Class<?> type) {
+        if (!strictIJSON && configuredDateSpec.hasCustomFormat() && isJavaTimeTemporal(type)) {
+            return new JavaTimeValueConverter(type, null, this);
+        }
         if (Date.class.isAssignableFrom(type) || Calendar.class.isAssignableFrom(type)) {
             return new DateValueConverter(type, null, this);
         }
@@ -927,6 +994,65 @@ public final class JjqJsonbBridge extends JsonbAnnotationBridge {
             return new StrictDurationConverter();
         }
         return null;
+    }
+
+    private static ValueConverter<?> combineConverters(ValueConverter<?> customSer,
+            ValueConverter<?> customDeser, ValueConverter<?> builtin, Class<?> type) {
+        if (customSer == null && customDeser == null) return builtin;
+        ValueConverter<?> ser = customSer != null ? customSer : builtin;
+        ValueConverter<?> deser = customDeser != null ? customDeser : builtin;
+        if (ser == deser) return ser;
+        if (ser == null) return deser;
+        if (deser == null) return ser;
+        return new CompositeValueConverter(ser, deser, type.getName());
+    }
+
+    private static final class CompositeValueConverter implements ValueConverter<Object> {
+        private final ValueConverter<?> ser;
+        private final ValueConverter<?> deser;
+        private final String where;
+
+        CompositeValueConverter(ValueConverter<?> ser, ValueConverter<?> deser, String where) {
+            this.ser = ser;
+            this.deser = deser;
+            this.where = where;
+        }
+
+        @Override
+        public boolean supportsSerialization() {
+            return ser != null && ser.supportsSerialization();
+        }
+
+        @Override
+        public boolean supportsDeserialization() {
+            return deser != null && deser.supportsDeserialization();
+        }
+
+        @Override
+        public Object fromJqValue(JqValue value) {
+            return fromJqValue(value, null);
+        }
+
+        @Override
+        public Object fromJqValue(JqValue value, JqMapper mapper) {
+            if (!supportsDeserialization()) {
+                throw new JqMapperException(where + ": no JsonbDeserializer configured");
+            }
+            return ((ValueConverter<Object>) deser).fromJqValue(value, mapper);
+        }
+
+        @Override
+        public JqValue toJqValue(Object value) {
+            return toJqValue(value, null);
+        }
+
+        @Override
+        public JqValue toJqValue(Object value, JqMapper mapper) {
+            if (!supportsSerialization()) {
+                throw new JqMapperException(where + ": no JsonbSerializer configured");
+            }
+            return ((ValueConverter<Object>) ser).toJqValue(value, mapper);
+        }
     }
 
     private static <A extends Annotation> A findTypeAnnotation(Class<?> type, Class<A> annotation) {
@@ -977,11 +1103,73 @@ public final class JjqJsonbBridge extends JsonbAnnotationBridge {
         return null;
     }
 
+    private ValueConverter<?> configAdapterFor(Type declaredType, Class<?> raw) {
+        if (declaredType instanceof ParameterizedType && !configParameterizedAdapters.isEmpty()) {
+            for (Map.Entry<Type, JsonbAdapter<?, ?>> entry : configParameterizedAdapters.entrySet()) {
+                if (!adapterTypeMatches(entry.getKey(), declaredType)) continue;
+                ValueConverter<?> conv = typeAdapterConverters.get(entry.getKey());
+                if (conv == null) {
+                    conv = createAdapterConverter(entry.getValue(), entry.getValue().getClass(),
+                            rawClass(entry.getKey()), "JsonbConfig adapter "
+                                    + entry.getValue().getClass().getName(), true);
+                    if (conv != null) typeAdapterConverters.put(entry.getKey(), conv);
+                }
+                if (conv != null) return conv;
+            }
+        }
+        return raw == null ? null : configAdapterFor(raw);
+    }
+
+    private static boolean adapterTypeMatches(Type adapterOriginal, Type declaredType) {
+        if (!(adapterOriginal instanceof ParameterizedType expected)
+                || !(declaredType instanceof ParameterizedType actual)) {
+            return false;
+        }
+        if (rawClass(expected) != rawClass(actual)) return false;
+        Type[] ea = expected.getActualTypeArguments();
+        Type[] aa = actual.getActualTypeArguments();
+        if (ea.length != aa.length) return false;
+        for (int i = 0; i < ea.length; i++) {
+            if (!typeArgumentEquals(ea[i], aa[i])) return false;
+        }
+        return true;
+    }
+
+    private static boolean typeArgumentEquals(Type expected, Type actual) {
+        if (expected instanceof Class<?> ec && actual instanceof Class<?> ac) {
+            return ec.equals(ac);
+        }
+        if (expected instanceof ParameterizedType ep && actual instanceof ParameterizedType ap) {
+            return rawClass(ep) == rawClass(ap)
+                    && ep.getActualTypeArguments().length == ap.getActualTypeArguments().length
+                    && typesEqual(ep.getActualTypeArguments(), ap.getActualTypeArguments());
+        }
+        if (expected instanceof java.lang.reflect.GenericArrayType eg
+                && actual instanceof java.lang.reflect.GenericArrayType ag) {
+            return typeArgumentEquals(eg.getGenericComponentType(), ag.getGenericComponentType());
+        }
+        if (expected instanceof java.lang.reflect.GenericArrayType eg) {
+            Class<?> ac = rawClass(actual);
+            Class<?> ec = rawClass(eg.getGenericComponentType());
+            return ac != null && ec != null && ac.isArray() && ac.getComponentType().equals(ec);
+        }
+        if (expected instanceof WildcardType ew && actual instanceof WildcardType aw) {
+            return Arrays.equals(ew.getUpperBounds(), aw.getUpperBounds())
+                    && Arrays.equals(ew.getLowerBounds(), aw.getLowerBounds());
+        }
+        return expected.equals(actual);
+    }
+
+    private static boolean typesEqual(Type[] a, Type[] b) {
+        for (int i = 0; i < a.length; i++) {
+            if (!typeArgumentEquals(a[i], b[i])) return false;
+        }
+        return true;
+    }
+
     private ValueConverter<?> configSerializerFor(Class<?> type) {
         Class<?> serKey = null;
         JsonbSerializer<?> serializer = null;
-        Class<?> deserKey = null;
-        JsonbDeserializer<?> deserializer = null;
         for (Map.Entry<Class<?>, JsonbSerializer<?>> entry : configSerializers.entrySet()) {
             if (entry.getKey() == type || entry.getKey().isAssignableFrom(type)) {
                 if (serKey == null || serKey.isAssignableFrom(entry.getKey())) {
@@ -990,6 +1178,14 @@ public final class JjqJsonbBridge extends JsonbAnnotationBridge {
                 }
             }
         }
+        if (serializer == null) return null;
+        return serializerConverter(serializer, serKey,
+                "JsonbConfig serializer for " + serKey.getName());
+    }
+
+    private ValueConverter<?> configDeserializerFor(Class<?> type) {
+        Class<?> deserKey = null;
+        JsonbDeserializer<?> deserializer = null;
         for (Map.Entry<Class<?>, JsonbDeserializer<?>> entry : configDeserializers.entrySet()) {
             if (entry.getKey() == type || entry.getKey().isAssignableFrom(type)) {
                 if (deserKey == null || deserKey.isAssignableFrom(entry.getKey())) {
@@ -998,26 +1194,39 @@ public final class JjqJsonbBridge extends JsonbAnnotationBridge {
                 }
             }
         }
-        if (serializer == null && deserializer == null) return null;
-        Class<?> key = serKey != null ? serKey : deserKey;
-        return serializerConverter(serializer, deserializer, key,
-                "JsonbConfig serializer/deserializer for " + key.getName());
+        if (deserializer == null) return null;
+        return deserializerConverter(deserializer, deserKey,
+                "JsonbConfig deserializer for " + deserKey.getName());
     }
 
     private ValueConverter<?> compositeSerializerConverter(
             Class<? extends JsonbSerializer> serClass,
             Class<? extends JsonbDeserializer> deserClass,
             Class<?> handledType, String where) {
-        JsonbSerializer<?> serializer = serClass == null ? null
-                : (JsonbSerializer<?>) instantiate((Class<?>) serClass, where);
-        JsonbDeserializer<?> deserializer = deserClass == null ? null
-                : (JsonbDeserializer<?>) instantiate((Class<?>) deserClass, where);
-        return serializerConverter(serializer, deserializer, handledType, where);
+        ValueConverter<?> serializer = serClass == null ? null
+                : serializerConverter((JsonbSerializer<?>) instantiate(
+                        (Class<?>) serClass, where), handledType, where);
+        ValueConverter<?> deserializer = deserClass == null ? null
+                : deserializerConverter((JsonbDeserializer<?>) instantiate(
+                        (Class<?>) deserClass, where), handledType, where);
+        if (serializer == null) return deserializer;
+        if (deserializer == null) return serializer;
+        return new CompositeValueConverter(serializer, deserializer, where);
     }
 
     private ValueConverter<?> serializerConverter(JsonbSerializer<?> serializer,
-            JsonbDeserializer<?> deserializer, Type handledType, String where) {
+            Type handledType, String where) {
         return new ValueConverter<Object>() {
+            @Override
+            public boolean supportsSerialization() {
+                return true;
+            }
+
+            @Override
+            public boolean supportsDeserialization() {
+                return false;
+            }
+
             @Override
             public Object fromJqValue(JqValue value) {
                 return fromJqValue(value, null);
@@ -1025,13 +1234,50 @@ public final class JjqJsonbBridge extends JsonbAnnotationBridge {
 
             @Override
             public Object fromJqValue(JqValue value, JqMapper mapper) {
-                if (deserializer == null) {
-                    if (value == null || value instanceof JqNull) return null;
-                    if (handledType != null && mapper != null) {
-                        return mapper.fromJqValue(value, handledType);
-                    }
-                    throw new JqMapperException(where + ": no JsonbDeserializer configured");
+                throw new JqMapperException(where + ": no JsonbDeserializer configured");
+            }
+
+            @Override
+            public JqValue toJqValue(Object value) {
+                return toJqValue(value, null);
+            }
+
+            @Override
+            public JqValue toJqValue(Object value, JqMapper mapper) {
+                TreeJsonGenerator generator = new TreeJsonGenerator();
+                SerializationContext ctx = serializationContext(mapper);
+                try {
+                    ((JsonbSerializer<Object>) serializer).serialize(value, generator, ctx);
+                } catch (JsonbException e) {
+                    throw e;
+                } catch (RuntimeException e) {
+                    throw new JqMapperException(where + ": serializer failed (" + e.getMessage() + ")", e);
                 }
+                return generator.toJqValue();
+            }
+        };
+    }
+
+    private ValueConverter<?> deserializerConverter(JsonbDeserializer<?> deserializer,
+            Type handledType, String where) {
+        return new ValueConverter<Object>() {
+            @Override
+            public boolean supportsSerialization() {
+                return false;
+            }
+
+            @Override
+            public boolean supportsDeserialization() {
+                return true;
+            }
+
+            @Override
+            public Object fromJqValue(JqValue value) {
+                return fromJqValue(value, null);
+            }
+
+            @Override
+            public Object fromJqValue(JqValue value, JqMapper mapper) {
                 JsonProvider provider = provider();
                 TreeJsonParser parser = new TreeJsonParser(value, provider);
                 DeserializationContext ctx = deserializationContext(mapper, provider);
@@ -1051,20 +1297,7 @@ public final class JjqJsonbBridge extends JsonbAnnotationBridge {
 
             @Override
             public JqValue toJqValue(Object value, JqMapper mapper) {
-                if (serializer == null) {
-                    if (value == null) return JqNull.NULL;
-                    return TypeConverter.toJqValue(value, mapper);
-                }
-                TreeJsonGenerator generator = new TreeJsonGenerator();
-                SerializationContext ctx = serializationContext(mapper);
-                try {
-                    ((JsonbSerializer<Object>) serializer).serialize(value, generator, ctx);
-                } catch (JsonbException e) {
-                    throw e;
-                } catch (RuntimeException e) {
-                    throw new JqMapperException(where + ": serializer failed (" + e.getMessage() + ")", e);
-                }
-                return generator.toJqValue();
+                throw new JqMapperException(where + ": no JsonbSerializer configured");
             }
         };
     }
@@ -1124,7 +1357,22 @@ public final class JjqJsonbBridge extends JsonbAnnotationBridge {
 
     // ---- date/time conversion ----
 
-    private record DateFormatSpec(String pattern, Locale locale, boolean timeInMillis) {}
+    private record DateFormatSpec(String pattern, Locale locale, boolean timeInMillis) {
+        boolean hasCustomFormat() {
+            return pattern != null || timeInMillis;
+        }
+    }
+
+    private static DateFormatSpec parseConfiguredDateFormat(String value, Locale locale) {
+        Locale effectiveLocale = locale != null ? locale : Locale.getDefault();
+        if (value == null || value.isEmpty() || JsonbDateFormat.DEFAULT_FORMAT.equals(value)) {
+            return new DateFormatSpec(null, effectiveLocale, false);
+        }
+        if (JsonbDateFormat.TIME_IN_MILLIS.equals(value)) {
+            return new DateFormatSpec(null, effectiveLocale, true);
+        }
+        return new DateFormatSpec(value, effectiveLocale, false);
+    }
 
     private DateFormatSpec effectiveDateFormat(AnnotatedElement element, Direction direction, Class<?> targetType) {
         if (element != null) {
@@ -1150,10 +1398,7 @@ public final class JjqJsonbBridge extends JsonbAnnotationBridge {
                 }
             }
         }
-        if (configuredDateFormat != null) {
-            return new DateFormatSpec(configuredDateFormat, configuredLocale, false);
-        }
-        return new DateFormatSpec(null, configuredLocale, false);
+        return configuredDateSpec;
     }
 
     private DateFormatSpec parseDateFormat(JsonbDateFormat fmt) {
@@ -1175,12 +1420,107 @@ public final class JjqJsonbBridge extends JsonbAnnotationBridge {
         return Locale.forLanguageTag(normalized);
     }
 
+    private static final DateTimeFormatter STRICT_IJSON_DATE =
+            DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss");
+
+    private static final class JavaTimeValueConverter implements ValueConverter<Object> {
+        private final Class<?> targetType;
+        private final DateFormatSpec ser;
+        private final DateFormatSpec deser;
+        private final DateTimeFormatter serFormatter;
+        private final DateTimeFormatter deserFormatter;
+
+        JavaTimeValueConverter(Class<?> targetType, AnnotatedElement element, JjqJsonbBridge bridge) {
+            this.targetType = targetType;
+            this.ser = bridge.effectiveDateFormat(element, Direction.SERIALIZE, targetType);
+            this.deser = bridge.effectiveDateFormat(element, Direction.DESERIALIZE, targetType);
+            this.serFormatter = ser.pattern() == null ? null
+                    : DateTimeFormatter.ofPattern(ser.pattern(), ser.locale()).withZone(ZoneOffset.UTC);
+            this.deserFormatter = deser.pattern() == null ? null
+                    : DateTimeFormatter.ofPattern(deser.pattern(), deser.locale()).withZone(ZoneOffset.UTC);
+        }
+
+        @Override
+        public Object fromJqValue(JqValue value) {
+            return fromJqValue(value, null);
+        }
+
+        @Override
+        public Object fromJqValue(JqValue value, JqMapper mapper) {
+            if (value == null || value instanceof JqNull) return null;
+            if (deser.timeInMillis()) {
+                long millis;
+                if (value instanceof JqNumber n) {
+                    millis = n.longValue();
+                } else if (value instanceof JqString s) {
+                    try {
+                        millis = Long.parseLong(s.stringValue().trim());
+                    } catch (NumberFormatException e) {
+                        throw new JqMapperException("Cannot parse '" + s.stringValue()
+                                + "' as epoch milliseconds", e);
+                    }
+                } else {
+                    throw new JqMapperException("Expected epoch milliseconds for "
+                            + targetType.getSimpleName());
+                }
+                Instant instant = Instant.ofEpochMilli(millis);
+                return switch (targetType.getName()) {
+                    case "java.time.Instant" -> instant;
+                    case "java.time.LocalDate" -> instant.atZone(ZoneOffset.UTC).toLocalDate();
+                    case "java.time.LocalTime" -> instant.atZone(ZoneOffset.UTC).toLocalTime();
+                    case "java.time.LocalDateTime" -> instant.atZone(ZoneOffset.UTC).toLocalDateTime();
+                    case "java.time.OffsetDateTime" -> instant.atOffset(ZoneOffset.UTC);
+                    case "java.time.ZonedDateTime" -> instant.atZone(ZoneOffset.UTC);
+                    default -> throw new JqMapperException("Unsupported java.time type "
+                            + targetType.getName());
+                };
+            }
+            if (deser.pattern() != null) {
+                return TypeConverter.convertTemporal(value, targetType, deserFormatter);
+            }
+            return TypeConverter.convert(value, TypeConverter.resolveKind(targetType, targetType),
+                    targetType, targetType, null);
+        }
+
+        @Override
+        public JqValue toJqValue(Object value) {
+            return toJqValue(value, null);
+        }
+
+        @Override
+        public JqValue toJqValue(Object value, JqMapper mapper) {
+            if (value == null) return JqNull.NULL;
+            if (ser.timeInMillis()) return JqNumber.of(epochMillis(value));
+            if (ser.pattern() != null) {
+                return JqString.of(serFormatter.format((TemporalAccessor) value));
+            }
+            return JqString.of(value.toString());
+        }
+
+        private static long epochMillis(Object value) {
+            if (value instanceof Instant i) return i.toEpochMilli();
+            if (value instanceof LocalDate d) {
+                return d.atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli();
+            }
+            if (value instanceof LocalTime t) {
+                return LocalDateTime.of(LocalDate.of(1970, 1, 1), t)
+                        .toInstant(ZoneOffset.UTC).toEpochMilli();
+            }
+            if (value instanceof LocalDateTime dt) return dt.toInstant(ZoneOffset.UTC).toEpochMilli();
+            if (value instanceof OffsetDateTime odt) return odt.toInstant().toEpochMilli();
+            if (value instanceof ZonedDateTime zdt) return zdt.toInstant().toEpochMilli();
+            throw new JqMapperException("Unsupported java.time value " + value.getClass().getName());
+        }
+    }
+
     private static final class DateValueConverter implements ValueConverter<Object> {
         private final Class<?> targetType;
         private final DateFormatSpec ser;
         private final DateFormatSpec deser;
         private final JjqJsonbBridge bridge;
         private final boolean strict;
+        private final DateTimeFormatter serFormatter;
+        private final DateTimeFormatter deserFormatter;
 
         DateValueConverter(Class<?> targetType, AnnotatedElement element, JjqJsonbBridge bridge) {
             this.targetType = targetType;
@@ -1188,6 +1528,10 @@ public final class JjqJsonbBridge extends JsonbAnnotationBridge {
             this.strict = bridge.strictIJSON;
             this.ser = bridge.effectiveDateFormat(element, Direction.SERIALIZE, targetType);
             this.deser = bridge.effectiveDateFormat(element, Direction.DESERIALIZE, targetType);
+            this.serFormatter = ser.pattern() == null ? null
+                    : DateTimeFormatter.ofPattern(ser.pattern(), ser.locale());
+            this.deserFormatter = deser.pattern() == null ? null
+                    : DateTimeFormatter.ofPattern(deser.pattern(), deser.locale());
         }
 
         @Override
@@ -1211,14 +1555,13 @@ public final class JjqJsonbBridge extends JsonbAnnotationBridge {
                     throw new JqMapperException("Cannot parse '" + text + "' as epoch milliseconds", e);
                 }
             }
-            if (deser.pattern() != null) {
-                DateTimeFormatter fmt = DateTimeFormatter.ofPattern(deser.pattern(), deser.locale());
+            if (deserFormatter != null) {
                 try {
-                    ZonedDateTime zdt = ZonedDateTime.parse(text, fmt);
+                    ZonedDateTime zdt = ZonedDateTime.parse(text, deserFormatter);
                     return buildDate(zdt.toInstant().toEpochMilli(), zdt.getZone(), true);
                 } catch (DateTimeParseException ignored) {
                     try {
-                        TemporalAccessor ta = fmt.parse(text);
+                        TemporalAccessor ta = deserFormatter.parse(text);
                         LocalDateTime ldt = LocalDateTime.from(ta);
                         ZoneId zone = ta.query(TemporalQueries.zone());
                         if (zone == null) zone = ZoneId.of("UTC");
@@ -1226,7 +1569,7 @@ public final class JjqJsonbBridge extends JsonbAnnotationBridge {
                         return buildDate(millis, zone, true);
                     } catch (RuntimeException e) {
                         try {
-                            LocalDate ld = LocalDate.parse(text, fmt);
+                            LocalDate ld = LocalDate.parse(text, deserFormatter);
                             return buildDate(ld.atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli(),
                                     ZoneOffset.UTC, false);
                         } catch (RuntimeException e2) {
@@ -1295,11 +1638,11 @@ public final class JjqJsonbBridge extends JsonbAnnotationBridge {
             if (value == null) return JqNull.NULL;
             long millis = value instanceof Date d ? d.getTime() : ((Calendar) value).getTimeInMillis();
             if (ser.timeInMillis()) return JqNumber.of(millis);
-            if (ser.pattern() != null) {
-                DateTimeFormatter fmt = DateTimeFormatter.ofPattern(ser.pattern(), ser.locale())
-                        .withZone(ZoneId.of("UTC"));
-                ZonedDateTime zdt = Instant.ofEpochMilli(millis).atZone(ZoneId.of("UTC"));
-                return JqString.of(fmt.format(zdt));
+            if (serFormatter != null) {
+                ZonedDateTime zdt = value instanceof Calendar calendar
+                        ? toZoned(calendar)
+                        : Instant.ofEpochMilli(millis).atZone(ZoneId.of("UTC"));
+                return JqString.of(serFormatter.format(zdt));
             }
             if (strict) {
                 return JqString.of(strictFormat(millis, value));
@@ -1338,12 +1681,11 @@ public final class JjqJsonbBridge extends JsonbAnnotationBridge {
     }
 
     private static String strictIjsonString(LocalDateTime ldt, ZoneOffset offset) {
-        DateTimeFormatter fmt = DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss");
         int totalMinutes = offset.getTotalSeconds() / 60;
         int hours = Math.abs(totalMinutes) / 60;
         int mins = Math.abs(totalMinutes) % 60;
         String sign = totalMinutes < 0 ? "-" : "+";
-        return fmt.format(ldt) + "Z" + sign + String.format("%02d:%02d", hours, mins);
+        return STRICT_IJSON_DATE.format(ldt) + "Z" + sign + String.format("%02d:%02d", hours, mins);
     }
 
     private static final class StrictTemporalConverter implements ValueConverter<Object> {
@@ -1361,16 +1703,26 @@ public final class JjqJsonbBridge extends JsonbAnnotationBridge {
             }
             String text = s.stringValue();
             String local = text;
+            ZoneOffset offset = ZoneOffset.UTC;
             int z = text.indexOf('Z');
-            if (z >= 0) local = text.substring(0, z);
+            if (z >= 0) {
+                local = text.substring(0, z);
+                if (z + 1 < text.length()) {
+                    try {
+                        offset = ZoneOffset.of(text.substring(z + 1));
+                    } catch (DateTimeException ignored) {
+                        offset = ZoneOffset.UTC;
+                    }
+                }
+            }
             try {
                 LocalDateTime ldt = LocalDateTime.parse(local);
                 if (type == LocalDateTime.class) return ldt;
                 if (type == LocalDate.class) return ldt.toLocalDate();
                 if (type == LocalTime.class) return ldt.toLocalTime();
-                if (type == Instant.class) return ldt.toInstant(ZoneOffset.UTC);
-                if (type == OffsetDateTime.class) return ldt.atOffset(ZoneOffset.UTC);
-                if (type == ZonedDateTime.class) return ldt.atZone(ZoneOffset.UTC);
+                if (type == Instant.class) return ldt.toInstant(offset);
+                if (type == OffsetDateTime.class) return ldt.atOffset(offset);
+                if (type == ZonedDateTime.class) return ldt.atZone(offset);
             } catch (RuntimeException ignored) {
                 // fall through
             }
@@ -1407,7 +1759,16 @@ public final class JjqJsonbBridge extends JsonbAnnotationBridge {
         @Override
         public Object fromJqValue(JqValue value) {
             if (value == null || value instanceof JqNull) return null;
-            if (value instanceof JqString s) return Duration.parse(s.stringValue());
+            if (value instanceof JqString s) {
+                String text = s.stringValue();
+                try {
+                    return Duration.parse(text);
+                } catch (DateTimeParseException e) {
+                    Duration signed = parseRfc3339Duration(text);
+                    if (signed != null) return signed;
+                    throw e;
+                }
+            }
             throw new JqMapperException("Expected duration string");
         }
 
@@ -1415,18 +1776,88 @@ public final class JjqJsonbBridge extends JsonbAnnotationBridge {
         public JqValue toJqValue(Object value) {
             if (value == null) return JqNull.NULL;
             Duration d = (Duration) value;
-            long total = d.getSeconds();
-            boolean negative = total < 0;
-            total = Math.abs(total);
-            long hours = total / 3600;
-            long minutes = (total % 3600) / 60;
-            long seconds = total % 60;
+            boolean negative = d.isNegative();
+            Duration magnitude = negative ? d.negated() : d;
+            long totalSeconds = magnitude.getSeconds();
+            long hours = totalSeconds / 3600;
+            long minutes = (totalSeconds % 3600) / 60;
+            long seconds = totalSeconds % 60;
+            int nanos = magnitude.getNano();
             StringBuilder sb = new StringBuilder("PT");
-            if (negative) sb.insert(0, '-');
-            if (hours > 0) sb.append(hours).append('H');
-            if (minutes > 0) sb.append(minutes).append('M');
-            if (seconds > 0 || (hours == 0 && minutes == 0)) sb.append(seconds).append('S');
+            if (hours > 0) {
+                if (negative) sb.append('-');
+                sb.append(hours).append('H');
+            }
+            if (minutes > 0) {
+                if (negative) sb.append('-');
+                sb.append(minutes).append('M');
+            }
+            if (seconds > 0 || nanos > 0 || (hours == 0 && minutes == 0)) {
+                if (negative) sb.append('-');
+                sb.append(seconds);
+                if (nanos > 0) {
+                    String fraction = String.format(Locale.ROOT, "%09d", nanos);
+                    int end = fraction.length();
+                    while (end > 0 && fraction.charAt(end - 1) == '0') end--;
+                    sb.append('.').append(fraction, 0, end);
+                }
+                sb.append('S');
+            }
             return JqString.of(sb.toString());
+        }
+
+        /** Parse the component-signed RFC 3339 Appendix A form emitted above (e.g. PT-0.5S). */
+        private static Duration parseRfc3339Duration(String text) {
+            int p = 0;
+            boolean negative = false;
+            if (text.startsWith("-P")) {
+                negative = true;
+                p = 2;
+            } else if (text.startsWith("P")) {
+                p = 1;
+            } else {
+                return null;
+            }
+            boolean inTime = false;
+            boolean any = false;
+            java.math.BigDecimal totalSeconds = java.math.BigDecimal.ZERO;
+            while (p < text.length()) {
+                char c = text.charAt(p);
+                if (c == 'T') {
+                    inTime = true;
+                    p++;
+                    continue;
+                }
+                int start = p;
+                if (c == '+' || c == '-') p++;
+                while (p < text.length() && (Character.isDigit(text.charAt(p))
+                        || text.charAt(p) == '.')) {
+                    p++;
+                }
+                if (p == start || p >= text.length()) return null;
+                String num = text.substring(start, p);
+                char unit = text.charAt(p++);
+                try {
+                    java.math.BigDecimal value = new java.math.BigDecimal(num);
+                    if (unit == 'H') totalSeconds = totalSeconds.add(value.multiply(java.math.BigDecimal.valueOf(3600)));
+                    else if (unit == 'M' && inTime) totalSeconds = totalSeconds.add(value.multiply(java.math.BigDecimal.valueOf(60)));
+                    else if (unit == 'S') totalSeconds = totalSeconds.add(value);
+                    else return null;
+                    any = true;
+                } catch (NumberFormatException e) {
+                    return null;
+                }
+            }
+            if (!any) return null;
+            if (negative) totalSeconds = totalSeconds.negate();
+            try {
+                long whole = totalSeconds.longValue();
+                long nanos = totalSeconds.subtract(java.math.BigDecimal.valueOf(whole))
+                        .movePointRight(9).longValue();
+                return Duration.ofSeconds(whole, nanos);
+            } catch (ArithmeticException e) {
+                return null;
+            }
         }
     }
 
@@ -1545,7 +1976,7 @@ public final class JjqJsonbBridge extends JsonbAnnotationBridge {
                         throw new JqMapperException("Binary byte array element " + i + " is not a number");
                     }
                     int b = n.intValue();
-                    if (b < 0 || b > 255) {
+                    if (b < Byte.MIN_VALUE || b > Byte.MAX_VALUE) {
                         throw new JqMapperException("Binary byte out of range at index " + i + ": " + b);
                     }
                     out[i] = (byte) b;
@@ -1561,7 +1992,7 @@ public final class JjqJsonbBridge extends JsonbAnnotationBridge {
             byte[] bytes = (byte[]) value;
             if (BinaryDataStrategy.BYTE.equals(strategy)) {
                 JqValue[] out = new JqValue[bytes.length];
-                for (int i = 0; i < bytes.length; i++) out[i] = JqNumber.of(bytes[i] & 0xFF);
+                for (int i = 0; i < bytes.length; i++) out[i] = JqNumber.of((long) bytes[i]);
                 return JqArray.ofTrusted(out);
             }
             if (BinaryDataStrategy.BASE_64_URL.equals(strategy)) {
@@ -1591,7 +2022,7 @@ public final class JjqJsonbBridge extends JsonbAnnotationBridge {
         public Object fromJqValue(JqValue value, JqMapper mapper) {
             if (value == null) return null;
             if (value instanceof JqNull) {
-                return JsonValue.NULL;
+                return targetType == JsonValue.class ? JsonValue.NULL : null;
             }
             JsonValue json = JsonpValues.toJsonValue(value, bridge.provider());
             if (targetType == JsonValue.class || targetType.isInstance(json)) {
@@ -1630,6 +2061,13 @@ public final class JjqJsonbBridge extends JsonbAnnotationBridge {
 
     // ---- numeric conversions ----
 
+    private static BigDecimal decimalFromJqNumber(JqNumber n) {
+        if (n.isFloatLexed() && n.isLongBacked() && !n.preservesDecimalScale()) {
+            return BigDecimal.valueOf(n.doubleValue());
+        }
+        return n.decimalValue();
+    }
+
     private static final class FloatingConverter implements ValueConverter<Object> {
         private final Class<?> type;
 
@@ -1646,11 +2084,7 @@ public final class JjqJsonbBridge extends JsonbAnnotationBridge {
             }
             BigDecimal decimal;
             if (value instanceof JqNumber n) {
-                if (type == BigDecimal.class && n.isFloatLexed()) {
-                    decimal = BigDecimal.valueOf(n.doubleValue());
-                } else {
-                    decimal = n.decimalValue();
-                }
+                decimal = type == BigDecimal.class ? decimalFromJqNumber(n) : n.decimalValue();
             } else if (value instanceof JqString s) {
                 try { decimal = new BigDecimal(s.stringValue().trim()); }
                 catch (NumberFormatException e) { throw new JqMapperException("Invalid number: " + s.stringValue(), e); }
@@ -1707,8 +2141,7 @@ public final class JjqJsonbBridge extends JsonbAnnotationBridge {
         public Object fromJqValue(JqValue value) {
             if (value == null || value instanceof JqNull) return null;
             if (value instanceof JqNumber n) {
-                if (n.isFloatLexed()) return BigDecimal.valueOf(n.doubleValue());
-                return n.decimalValue();
+                return decimalFromJqNumber(n);
             }
             if (value instanceof JqString s) {
                 try { return new BigDecimal(s.stringValue().trim()); }
@@ -1740,8 +2173,7 @@ public final class JjqJsonbBridge extends JsonbAnnotationBridge {
             if (value instanceof JqBoolean b) return b.booleanValue();
             if (value instanceof JqString s) return s.stringValue();
             if (value instanceof JqNumber n) {
-                if (n.isFloatLexed()) return BigDecimal.valueOf(n.doubleValue());
-                return n.decimalValue();
+                return decimalFromJqNumber(n);
             }
             if (value instanceof JqArray arr) {
                 List<Object> list = new ArrayList<>(arr.size());

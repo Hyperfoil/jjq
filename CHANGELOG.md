@@ -22,6 +22,34 @@
   adapter/serializer/deserializer components (CDI creator SPI), and
   registers provider/component services for native image. Added
   `JsonbProviderBenchmark` (jjq-jsonb vs Yasson 3 vs Jackson 3).
+  Follow-up review fixes: directional `JsonbSerializer`/`JsonbDeserializer`
+  handling (one-sided converters use default binding for the missing
+  direction, and config/annotation serializer/deserializer pairs merge per
+  direction via `ValueConverter.supportsSerialization/Deserialization` and
+  structural fallback mappings); full `BigDecimal`/`Number`/`Object`
+  precision and scale preservation (`JqNumber` parsed-decimal scale metadata,
+  including `1.20` and `1e400`); `JjqJsonb.toJson(object, runtimeType)`
+  declared-type serialization and parameterized adapter matching (an
+  adapter for `List<String>` no longer matches `List<Integer>`); JSON-P
+  `TreeJsonParser` `getObject`/`getArray`/`getValue` advancement, `null`
+  binding for non-`JsonValue` JSON-P targets, signed `BinaryDataStrategy.BYTE`
+  bytes, container cycle detection (`List`/`Map`/`Object[]`), and directional
+  `@JsonbNumberFormat` fallback; date/time fixes for config
+  `##time-in-millis` and pattern formats on `java.time.*`, `Calendar` pattern
+  timezone preservation, cached formatters, strict temporal offset parsing,
+  and RFC 3339 signed/nano durations; serialization/deserialization
+  performance work (direct `JqMapper` JSON/bytes streaming in `JjqJsonb`,
+  cached encoding charset, direct UTF-8 stream paths, per-field direct
+  read/serialize eligibility, precomputed constructor visibility, document
+  order fast path, reusable cycle-detection map). Quarkus JSON-B CDI now
+  relies on Quarkus's ordered `@All List<JsonbConfigCustomizer>` config
+  producer, marks the jjq `Jsonb` producer `@Reserve @Priority(1)` so user
+  `Jsonb`/`JsonbConfig` producers win, auto-scopes adapters as well as
+  serializers/deserializers, and only auto-registers concrete injected
+  dependencies with a valid constructor (skipping produced types and
+  interfaces). Added review regression suites `JjqJsonbReviewTest`,
+  `ParsedDecimalScaleTest`, `JjqJsonbCdiEdgeTest`, and
+  `JjqJsonbUserOverrideTest`.
 - `jjq-core`: cold-path parse error diagnostics (issue #316). Added a
   throw-only `JsonDiagnostics` helper that rescans the input prefix for 1-based
   line and UTF-8 code-point column plus a capped expected/offending token

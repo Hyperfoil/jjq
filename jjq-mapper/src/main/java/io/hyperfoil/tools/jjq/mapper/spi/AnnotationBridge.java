@@ -579,6 +579,26 @@ public interface AnnotationBridge {
     }
 
     /**
+     * Type-argument-aware whole-type converter lookup. Defaults to the raw
+     * class lookup so existing bridges keep their behavior; bridges that
+     * match parameterized originals (e.g. JSON-B {@code JsonbAdapter<List<String>, ?>})
+     * override this to reject incompatible type arguments.
+     *
+     * @param type the declared generic type
+     * @return the converter, or null when absent
+     */
+    default io.hyperfoil.tools.jjq.mapper.ValueConverter<?> resolveTypeConverter(
+            java.lang.reflect.Type type) {
+        if (type == null) return null;
+        if (type instanceof Class<?> cls) return resolveTypeConverter(cls);
+        if (type instanceof java.lang.reflect.ParameterizedType pt
+                && pt.getRawType() instanceof Class<?> raw) {
+            return resolveTypeConverter(raw);
+        }
+        return null;
+    }
+
+    /**
      * Whether this bridge can provide whole-type converters through
      * {@link #resolveTypeConverter(Class)}. Mappers use this cheap flag to
      * skip per-value bridge converter lookups on hot conversion paths when

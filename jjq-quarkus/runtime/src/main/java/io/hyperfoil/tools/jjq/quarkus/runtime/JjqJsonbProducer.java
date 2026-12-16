@@ -1,11 +1,10 @@
 package io.hyperfoil.tools.jjq.quarkus.runtime;
 
 import io.hyperfoil.tools.jjq.jsonb.JjqJsonbProvider;
-import io.quarkus.jsonb.JsonbConfigCustomizer;
 import io.quarkus.jsonp.JsonProviderHolder;
-import jakarta.enterprise.context.Dependent;
-import jakarta.enterprise.inject.Instance;
+import jakarta.annotation.Priority;
 import jakarta.enterprise.inject.Produces;
+import jakarta.enterprise.inject.Reserve;
 import jakarta.inject.Singleton;
 import jakarta.json.bind.Jsonb;
 import jakarta.json.bind.JsonbConfig;
@@ -13,8 +12,9 @@ import jakarta.json.bind.JsonbConfig;
 /**
  * Drop-in JSON-B CDI producer for Quarkus applications. Replaces the
  * default Quarkus/Yasson producer when the JSON-B capability is present,
- * honoring all {@link JsonbConfigCustomizer} beans and building a
- * jjq-jsonb provider instance backed by jjq-mapper.
+ * honoring every {@code JsonbConfigCustomizer} through Quarkus's own
+ * {@code JsonbConfig} producer (which preserves {@code @Priority} ordering
+ * and user-supplied {@code @Produces JsonbConfig}/ {@code Jsonb} overrides).
  */
 @Singleton
 public class JjqJsonbProducer {
@@ -24,31 +24,18 @@ public class JjqJsonbProducer {
     }
 
     /**
-     * Build the {@link JsonbConfig} from all CDI customizers.
-     *
-     * @param customizers the customizer beans, in CDI order
-     * @return the customized configuration
-     */
-    @Produces
-    @Dependent
-    public JsonbConfig jsonbConfig(Instance<JsonbConfigCustomizer> customizers) {
-        JsonbConfig config = new JsonbConfig();
-        for (JsonbConfigCustomizer customizer : customizers) {
-            customizer.customize(config);
-        }
-        return config;
-    }
-
-    /**
      * Build the singleton {@link Jsonb} backed by jjq-jsonb. The provider is
      * selected explicitly by class name so a co-installed Yasson service
-     * registration cannot take precedence.
+     * registration cannot take precedence. {@code @Reserve} lets an
+     * application-supplied {@code Jsonb} producer win without ambiguity.
      *
      * @param config the customized configuration
      * @return a configured jjq JSON-B instance
      */
     @Produces
     @Singleton
+    @Reserve
+    @Priority(1)
     public Jsonb jsonb(JsonbConfig config) {
         return new JjqJsonbProvider().create()
                 .withProvider(JsonProviderHolder.jsonProvider())

@@ -186,7 +186,7 @@ final class FieldMapping {
     /** Convert the extracted JqValue to the target Java type. */
     @SuppressWarnings("unchecked")
     Object convert(JqValue extracted, JqMapper mapper) {
-        if (customConverter != null) {
+        if (customConverter != null && customConverter.supportsDeserialization()) {
             return customConverter.fromJqValue(extracted, mapper);
         }
         if (formatter != null) {
@@ -273,7 +273,7 @@ final class FieldMapping {
             // text); the JSON writers emit the original text verbatim.
             return JqValues.parse(raw.toString());
         }
-        if (customConverter != null) {
+        if (customConverter != null && customConverter.supportsSerialization()) {
             return ((ValueConverter) customConverter).toJqValue(value, mapper);
         }
         if (formatter != null && value != null) {

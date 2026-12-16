@@ -87,7 +87,8 @@ final class TreeJsonGenerator implements JsonGenerator {
 
     JqValue toJqValue() {
         if (stack.size() != 1) {
-            throw new JsonbException("JSON generator is not finished (unclosed " + stack.size() + " containers)");
+            throw new JsonbException("JSON generator is not finished (unclosed "
+                    + (stack.size() - 1) + " containers)");
         }
         Frame root = stack.peek();
         return root.root == null ? JqNull.NULL : root.root;
@@ -176,7 +177,8 @@ final class TreeJsonGenerator implements JsonGenerator {
 
     @Override
     public JsonGenerator write(String name, double value) {
-        writeKeyed(name, number(value) == null ? JqNull.NULL : number(value));
+        JqNumber n = number(value);
+        writeKeyed(name, n == null ? JqNull.NULL : n);
         return this;
     }
 

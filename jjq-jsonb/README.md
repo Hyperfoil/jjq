@@ -32,6 +32,14 @@ binary strategies, strict I-JSON, creator parameter requirements, adapters,
 serializers/deserializers, JSON-P values, legacy dates/calendars/time zones,
 `java.time` types, optionals, and polymorphic `@JsonbTypeInfo` chains.
 
+Serialization/deserialization stream methods use UTF-8 byte paths directly
+(with the configured encoding cached at build time), declared-type
+`toJson(object, runtimeType)` serialization restricts output to the declared
+supertype, and parameterized adapters only match compatible type arguments.
+One-sided serializers/deserializers fall back to standard mapping for the
+missing direction, and circular references in objects and containers fail
+with `JsonbException`.
+
 ## Official TCK
 
 The module runs `jakarta.json.bind:jakarta.json.bind-tck:3.0.4` directly via
@@ -54,5 +62,7 @@ to ArC) and its deployment tests.
 
 `jjq-quarkus` includes this provider and registers a CDI `Jsonb` producer
 that overrides Quarkus's default Yasson producer when the JSON-B capability
-is present, honoring `io.quarkus.jsonb.JsonbConfigCustomizer` beans and
-resolving adapters/serializers/deserializers through ArC.
+is present. It delegates `JsonbConfig` creation to Quarkus's ordered
+`@All List<JsonbConfigCustomizer>` producer, lets application `Jsonb`/
+`JsonbConfig` producers win (`@Reserve @Priority(1)`), and resolves
+adapters/serializers/deserializers through ArC.

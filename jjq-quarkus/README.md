@@ -268,13 +268,20 @@ The default is auto-safe:
 extension (`quarkus-rest-jsonb` / `quarkus-resteasy-jsonb`, which provides
 the `io.quarkus.jsonb` capability), the extension registers a non-default
 `Jsonb` producer backed by `JjqJsonbProvider`, replacing Quarkus's default
-Yasson producer. The producer honors every `JsonbConfigCustomizer` CDI bean
-and injects the Quarkus `JsonProvider`.
+Yasson producer. It delegates `JsonbConfig` creation to Quarkus's own
+`@All List<JsonbConfigCustomizer>` producer (preserving `@Priority` ordering
+and user `JsonbConfig` producers) and is itself annotated
+`@Reserve @Priority(1)`, so an application-supplied `@Produces Jsonb` wins
+without ambiguity.
 
 JSON-B components referenced by annotations (adapters, serializers,
 deserializers, visibility strategies) are resolved through ArC so `@Inject`
-fields work as in the JSON-B CDI integration tests; classes that are not
-CDI beans fall back to reflective construction. The provider and the
+fields work as in the JSON-B CDI integration tests; adapter/serializer/
+deserializer interfaces are auto-scoped as singletons. Plain injected
+dependencies are registered only when they are concrete classes with a
+no-arg or `@Inject` constructor and are not supplied by a `@Produces`
+method/field (interfaces and abstract types are skipped), while classes that
+are not CDI beans fall back to reflective construction. The provider and the
 `JjqJsonbComponentCreator` service are registered for native image, while
 the CDI `JqMapper` bean and its generated mappings/direct readers stay on
 their existing fast path for `@JqMapped` types.

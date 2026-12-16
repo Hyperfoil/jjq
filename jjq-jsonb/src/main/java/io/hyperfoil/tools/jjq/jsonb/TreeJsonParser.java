@@ -175,17 +175,45 @@ final class TreeJsonParser implements JsonParser {
 
     @Override
     public JsonObject getObject() {
-        return (JsonObject) JsonpValues.toJsonValue(currentNode(), provider);
+        if (currentEvent != Event.START_OBJECT) {
+            throw new IllegalStateException("getObject() requires START_OBJECT, was "
+                    + currentEvent);
+        }
+        JqValue node = currentNode();
+        int end = currentMatchingEnd();
+        JsonObject object = (JsonObject) JsonpValues.toJsonValue(node, provider);
+        jumpTo(end);
+        return object;
     }
 
     @Override
     public JsonValue getValue() {
+        if (currentEvent == Event.START_OBJECT || currentEvent == Event.START_ARRAY) {
+            JqValue node = currentNode();
+            int end = currentMatchingEnd();
+            JsonValue value = JsonpValues.toJsonValue(node, provider);
+            jumpTo(end);
+            return value;
+        }
+        if (currentEvent == null || currentEvent == Event.KEY_NAME
+                || currentEvent == Event.END_OBJECT || currentEvent == Event.END_ARRAY) {
+            throw new IllegalStateException("getValue() requires a value event, was "
+                    + currentEvent);
+        }
         return JsonpValues.toJsonValue(currentNode(), provider);
     }
 
     @Override
     public JsonArray getArray() {
-        return (JsonArray) JsonpValues.toJsonValue(currentNode(), provider);
+        if (currentEvent != Event.START_ARRAY) {
+            throw new IllegalStateException("getArray() requires START_ARRAY, was "
+                    + currentEvent);
+        }
+        JqValue node = currentNode();
+        int end = currentMatchingEnd();
+        JsonArray array = (JsonArray) JsonpValues.toJsonValue(node, provider);
+        jumpTo(end);
+        return array;
     }
 
     @Override

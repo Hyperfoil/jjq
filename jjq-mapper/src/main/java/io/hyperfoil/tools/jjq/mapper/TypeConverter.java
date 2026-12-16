@@ -330,8 +330,8 @@ public final class TypeConverter {
             }
         }
         if (mapper != null && mapper.hasBridgeTypeConverters()) {
-            ValueConverter<?> bridged = mapper.bridgeTypeConverterFor(targetType);
-            if (bridged != null) {
+            ValueConverter<?> bridged = mapper.bridgeTypeConverterFor(genericType, targetType);
+            if (bridged != null && bridged.supportsDeserialization()) {
                 return ((ValueConverter) bridged).fromJqValue(
                         value == null ? JqNull.NULL : value, mapper);
             }
@@ -1424,8 +1424,8 @@ public final class TypeConverter {
         }
         Kind kind = resolveKind(targetType, genericType);
         if (mapper != null && mapper.hasBridgeTypeConverters()) {
-            ValueConverter<?> bridged = mapper.bridgeTypeConverterFor(targetType);
-            if (bridged != null) {
+            ValueConverter<?> bridged = mapper.bridgeTypeConverterFor(genericType, targetType);
+            if (bridged != null && bridged.supportsDeserialization()) {
                 return ((ValueConverter) bridged).fromJqValue(
                         value == null ? JqNull.NULL : value, mapper);
             }
@@ -2496,7 +2496,7 @@ public final class TypeConverter {
         if (mapper != null && mapper.hasBridgeTypeConverters()
                 && !key.getClass().isArray() && !isJdkClass(key.getClass())) {
             ValueConverter<?> bridged = mapper.bridgeTypeConverterFor(key.getClass());
-            if (bridged != null) {
+            if (bridged != null && bridged.supportsSerialization()) {
                 JqValue wire = ((ValueConverter) bridged).toJqValue(key, mapper);
                 return wire instanceof JqString s ? s.stringValue() : wire.toJsonString();
             }
@@ -2608,7 +2608,7 @@ public final class TypeConverter {
         }
         if (mapper != null && mapper.hasBridgeTypeConverters()) {
             ValueConverter<?> bridged = mapper.bridgeTypeConverterFor(value.getClass());
-            if (bridged != null) {
+            if (bridged != null && bridged.supportsSerialization()) {
                 return ((ValueConverter) bridged).toJqValue(value, mapper);
             }
         }
@@ -2630,7 +2630,7 @@ public final class TypeConverter {
         if (mapper != null && mapper.hasBridgeTypeConverters()
                 && !value.getClass().isArray() && !isJdkClass(value.getClass())) {
             ValueConverter<?> bridged = mapper.bridgeTypeConverterFor(value.getClass());
-            if (bridged != null) {
+            if (bridged != null && bridged.supportsSerialization()) {
                 return ((ValueConverter) bridged).toJqValue(value, mapper);
             }
         }
@@ -2680,7 +2680,7 @@ public final class TypeConverter {
         if (value instanceof java.time.ZoneOffset zo) return JqString.of(zo.toString());
         if (value instanceof java.time.ZoneId z) return JqString.of(z.toString());
         if (value instanceof java.util.concurrent.atomic.AtomicReference<?> atomic) {
-            return atomic.get() == null ? JqNull.NULL : toJqValue(atomic.get(), mapper);
+            return atomic.get() == null ? JqNull.NULL : childToJqValue(atomic.get(), mapper);
         }
         if (value instanceof java.nio.ByteBuffer buffer) {
             java.nio.ByteBuffer duplicate = buffer.duplicate();
@@ -2746,7 +2746,7 @@ public final class TypeConverter {
             return JqBoolean.of(atomic.get());
         }
         if (value instanceof Optional<?> opt) {
-            return opt.map(v -> toJqValue(v, mapper)).orElse(JqNull.NULL);
+            return opt.map(v -> childToJqValue(v, mapper)).orElse(JqNull.NULL);
         }
         // Records and @JqMapped types serialize through their mappings even
         // when they also implement Collection/Iterable (issue #284 review):
@@ -2766,8 +2766,14 @@ public final class TypeConverter {
             // path and emitted toString() text like "[a, b]".
             JqValue[] elements = new JqValue[collection.size()];
             int i = 0;
-            for (Object element : collection) {
-                elements[i++] = toJqValue(element, mapper);
+            if (mapper != null && mapper.detectsCircularReferences()) {
+                for (Object element : collection) {
+                    elements[i++] = mapper.toJqValue(element);
+                }
+            } else {
+                for (Object element : collection) {
+                    elements[i++] = toJqValue(element, mapper);
+                }
             }
             return JqArray.ofTrusted(elements);
         }
@@ -2776,29 +2782,45 @@ public final class TypeConverter {
             // same array shape as Jackson — reached only for values that
             // are nothing BUT iterable (records handled above).
             java.util.List<JqValue> elements = new ArrayList<>();
-            for (Object element : iterable) {
-                elements.add(toJqValue(element, mapper));
+            if (mapper != null && mapper.detectsCircularReferences()) {
+                for (Object element : iterable) {
+                    elements.add(mapper.toJqValue(element));
+                }
+            } else {
+                for (Object element : iterable) {
+                    elements.add(toJqValue(element, mapper));
+                }
             }
             return JqArray.ofTrusted(elements.toArray(new JqValue[0]));
         }
         if (value.getClass().isArray()) {
             int len = java.lang.reflect.Array.getLength(value);
             JqValue[] elements = new JqValue[len];
-            for (int i = 0; i < len; i++) {
-                elements[i] = toJqValue(java.lang.reflect.Array.get(value, i), mapper);
+            if (mapper != null && mapper.detectsCircularReferences()) {
+                for (int i = 0; i < len; i++) {
+                    elements[i] = mapper.toJqValue(java.lang.reflect.Array.get(value, i));
+                }
+            } else {
+                for (int i = 0; i < len; i++) {
+                    elements[i] = toJqValue(java.lang.reflect.Array.get(value, i), mapper);
+                }
             }
             return JqArray.ofTrusted(elements);
         }
         if (value instanceof Map<?, ?> map) {
             var builder = JqObject.builder(map.size());
+            boolean detectCycles = mapper != null && mapper.detectsCircularReferences();
             if (mapper != null && mapper.isOrderMapEntriesByKeys()) {
                 for (WireEntry entry : sortedMapEntries(map, mapper)) {
-                    builder.put(entry.key(), toJqValue(entry.value(), mapper));
+                    builder.put(entry.key(), detectCycles
+                            ? mapper.toJqValue(entry.value())
+                            : toJqValue(entry.value(), mapper));
                 }
             } else {
                 for (var entry : map.entrySet()) {
                     builder.put(mapWireKey(entry.getKey(), mapper),
-                            toJqValue(entry.getValue(), mapper));
+                            detectCycles ? mapper.toJqValue(entry.getValue())
+                                    : toJqValue(entry.getValue(), mapper));
                 }
             }
             return builder.build();
@@ -2820,6 +2842,14 @@ public final class TypeConverter {
         }
         if (value instanceof CharSequence cs) return JqString.of(cs.toString());
         return JqValues.fromJavaObject(value);
+    }
+
+    /** Recurse into a child value, routing through the mapper when cycles must be detected. */
+    private static JqValue childToJqValue(Object value, JqMapper mapper) {
+        if (mapper != null && mapper.detectsCircularReferences()) {
+            return mapper.toJqValue(value);
+        }
+        return toJqValue(value, mapper);
     }
 
     /**
