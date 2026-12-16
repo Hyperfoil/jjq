@@ -49,7 +49,16 @@
   dependencies with a valid constructor (skipping produced types and
   interfaces). Added review regression suites `JjqJsonbReviewTest`,
   `ParsedDecimalScaleTest`, `JjqJsonbCdiEdgeTest`, and
-  `JjqJsonbUserOverrideTest`.
+  `JjqJsonbUserOverrideTest`. Second review fixes: the parser's negative-
+  scale `double` fast path now requires the scaled integer to fit the
+  15-digit exact range (`totalDigits - scale <= 15`), eliminating
+  `ArithmeticException: Rounding necessary` and IEEE-754 rounding on large
+  positive-exponent literals (with a non-throwing `setScale` guard in
+  `JqNumber.decimalValue`); `JavaTimeValueConverter` preserves
+  `ZonedDateTime`/`OffsetDateTime` zones/offsets under config date patterns
+  (using UTC only for zone-less temporals/`Instant`); Quarkus injected-bean
+  auto-registration ignores private constructors; and `ClassMapping`'s
+  direct-read eligibility honors bridge `requirePublicConstruction`.
 - `jjq-core`: cold-path parse error diagnostics (issue #316). Added a
   throw-only `JsonDiagnostics` helper that rescans the input prefix for 1-based
   line and UTF-8 code-point column plus a capped expected/offending token

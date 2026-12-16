@@ -5809,7 +5809,12 @@ public final class JqValues {
                     return JqNumber.ofParsedFloatLong(negative ? -acc : acc, fracCount);
                 }
                 int scale = fracCount - expValue; // value = N / 10^scale
-                if (scale >= -22 && scale <= 22) {
+                // Negative scales multiply the coefficient by 10^(-scale): only
+                // take the double fast path when the resulting integer still
+                // fits in the 15-digit exact range (< 2^53). Wider values take
+                // the BigDecimal fallback so decimalValue() keeps exact digits.
+                if (scale >= -22 && scale <= 22
+                        && (scale >= 0 || totalDigits - scale <= 15)) {
                     long n = fracCount > 0 ? acc * POW10_LONG[fracCount] + fracPart : acc;
                     double value = scale >= 0
                             ? (double) n / POW10[scale]

@@ -12,6 +12,9 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.OffsetDateTime;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
+import java.time.ZonedDateTime;
 import java.util.ArrayList;
 import java.util.Calendar;
 import java.util.LinkedHashMap;
@@ -476,6 +479,12 @@ class JjqJsonbReviewTest {
             assertEquals(new BigDecimal("12345678901234567890.123456789"), number);
             assertEquals(new BigDecimal("1.20"), jsonb.fromJson("1.20", Object.class));
             assertEquals(new BigDecimal("1.20"), jsonb.fromJson("1.20", Number.class));
+            for (String literal : new String[] {
+                    "402007409597525e3", "-988218126361813e2",
+                    "-263755324232.969e7", "-834079907.307e9"}) {
+                assertEquals(new BigDecimal(literal),
+                        jsonb.fromJson(literal, BigDecimal.class), literal);
+            }
         }
     }
 
@@ -693,6 +702,19 @@ class JjqJsonbReviewTest {
             local.value = LocalDate.of(2026, 12, 16);
             assertEquals("{\"value\":1797379200000}", jsonb.toJson(local));
             assertEquals("1797379200000", jsonb.toJson(LocalDate.of(2026, 12, 16)));
+        }
+    }
+
+    @Test
+    void javaTimeConfigPatternPreservesZonedAndOffsetValuesZone() throws Exception {
+        try (Jsonb jsonb = JsonbBuilder.create(new JsonbConfig()
+                .withDateFormat("yyyy-MM-dd HH:mm Z", Locale.ENGLISH))) {
+            ZonedDateTime zoned = ZonedDateTime.of(2026, 12, 16, 10, 0, 0, 0,
+                    ZoneId.of("America/New_York"));
+            assertEquals("\"2026-12-16 10:00 -0500\"", jsonb.toJson(zoned));
+            OffsetDateTime offset = OffsetDateTime.of(2026, 12, 16, 10, 0, 0, 0,
+                    ZoneOffset.ofHours(2));
+            assertEquals("\"2026-12-16 10:00 +0200\"", jsonb.toJson(offset));
         }
     }
 

@@ -1428,14 +1428,17 @@ public final class JjqJsonbBridge extends JsonbAnnotationBridge {
         private final DateFormatSpec ser;
         private final DateFormatSpec deser;
         private final DateTimeFormatter serFormatter;
+        private final DateTimeFormatter serFormatterUtc;
         private final DateTimeFormatter deserFormatter;
 
         JavaTimeValueConverter(Class<?> targetType, AnnotatedElement element, JjqJsonbBridge bridge) {
             this.targetType = targetType;
             this.ser = bridge.effectiveDateFormat(element, Direction.SERIALIZE, targetType);
             this.deser = bridge.effectiveDateFormat(element, Direction.DESERIALIZE, targetType);
-            this.serFormatter = ser.pattern() == null ? null
-                    : DateTimeFormatter.ofPattern(ser.pattern(), ser.locale()).withZone(ZoneOffset.UTC);
+            DateTimeFormatter fmt = ser.pattern() == null ? null
+                    : DateTimeFormatter.ofPattern(ser.pattern(), ser.locale());
+            this.serFormatter = fmt;
+            this.serFormatterUtc = fmt == null ? null : fmt.withZone(ZoneOffset.UTC);
             this.deserFormatter = deser.pattern() == null ? null
                     : DateTimeFormatter.ofPattern(deser.pattern(), deser.locale()).withZone(ZoneOffset.UTC);
         }
@@ -1492,7 +1495,13 @@ public final class JjqJsonbBridge extends JsonbAnnotationBridge {
             if (value == null) return JqNull.NULL;
             if (ser.timeInMillis()) return JqNumber.of(epochMillis(value));
             if (ser.pattern() != null) {
-                return JqString.of(serFormatter.format((TemporalAccessor) value));
+                // ZonedDateTime/OffsetDateTime carry their own zone/offset; only
+                // zone-less temporals and Instant borrow the UTC default so a
+                // pattern with zone fields still formats them deterministically.
+                DateTimeFormatter formatter = value instanceof ZonedDateTime
+                        || value instanceof OffsetDateTime
+                        ? serFormatter : serFormatterUtc;
+                return JqString.of(formatter.format((TemporalAccessor) value));
             }
             return JqString.of(value.toString());
         }

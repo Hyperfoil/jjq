@@ -43,6 +43,8 @@ final class ClassMapping<T> implements Mapping<T> {
     private final MethodHandle constructor; // canonical constructor MethodHandle
     /** Precomputed whether a no-arg constructor is public/protected (bridge rule). */
     private final boolean publicNoArgConstructor;
+    /** Precomputed whether any bridge requires public no-arg construction. */
+    private final boolean requirePublicConstruction;
     // Pre-cached spreader: accepts Object[] and spreads to positional args.
     // Avoids per-call asSpreader/MethodType allocation in invokeWithArguments.
     private final MethodHandle spreadConstructor;
@@ -197,6 +199,16 @@ final class ClassMapping<T> implements Mapping<T> {
             }
         }
         this.publicNoArgConstructor = visibleNoArg;
+        boolean requirePublic = false;
+        if (bridges != null) {
+            for (AnnotationBridge bridge : bridges) {
+                if (bridge.requirePublicConstruction(type)) {
+                    requirePublic = true;
+                    break;
+                }
+            }
+        }
+        this.requirePublicConstruction = requirePublic;
         this.spreadConstructor = spreadConstructor;
         this.nameToIndex = nameToIndex;
         // Positional fast path cannot gather affixed unwrapped keys.
@@ -348,6 +360,7 @@ final class ClassMapping<T> implements Mapping<T> {
             }
         }
         boolean directReadEligible = !bridgeConvertedField
+                && (!requirePublicConstruction || publicNoArgConstructor)
                 && (anyHandlers == null || anyHandlers.setter() == null)
                 && idInfo == null && builder == null && polySer == null
                 && backRefFields.length == 0 && !hasManagedRefs
@@ -2720,7 +2733,7 @@ final class ClassMapping<T> implements Mapping<T> {
                 throw new JqMapperException("POJO " + type.getName() + " requires a no-arg constructor"
                         + " (or a @JqCreator/@JsonCreator creator, or a @JqBuilder builder)");
             }
-            if (!publicNoArgConstructor && mapper.requiresPublicConstruction(type)) {
+            if (!publicNoArgConstructor && requirePublicConstruction) {
                 throw new JqMapperException("POJO " + type.getName()
                         + " requires a public no-arg constructor");
             }

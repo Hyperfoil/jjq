@@ -467,10 +467,7 @@ public final class JqNumber implements JqValue {
         if (isLong) {
             BigDecimal cached = cachedDecimal;
             if (cached == null) {
-                cached = BigDecimal.valueOf(longVal);
-                if (parsedScale != UNKNOWN_SCALE && cached.scale() != parsedScale) {
-                    cached = cached.setScale(parsedScale);
-                }
+                cached = withParsedScale(BigDecimal.valueOf(longVal), parsedScale);
                 cachedDecimal = cached;
             }
             return cached;
@@ -480,13 +477,20 @@ public final class JqNumber implements JqValue {
         // Double-backed (specials already rejected above): lazy construct.
         BigDecimal cached = cachedDecimal;
         if (cached == null) {
-            cached = BigDecimal.valueOf(rawDouble);
-            if (parsedScale != UNKNOWN_SCALE && cached.scale() != parsedScale) {
-                cached = cached.setScale(parsedScale);
-            }
+            cached = withParsedScale(BigDecimal.valueOf(rawDouble), parsedScale);
             cachedDecimal = cached;
         }
         return cached;
+    }
+
+    /** Apply parser scale metadata when exact; rounded fast-path values keep their value-derived scale. */
+    private static BigDecimal withParsedScale(BigDecimal value, byte parsedScale) {
+        if (parsedScale == UNKNOWN_SCALE || value.scale() == parsedScale) return value;
+        try {
+            return value.setScale(parsedScale);
+        } catch (ArithmeticException roundingNecessary) {
+            return value;
+        }
     }
 
     @Override

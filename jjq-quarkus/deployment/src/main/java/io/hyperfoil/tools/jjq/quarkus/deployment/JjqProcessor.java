@@ -4991,11 +4991,14 @@ public class JjqProcessor {
         return beans;
     }
 
-    /** Whether the class exposes a no-arg or {@code @Inject}-annotated constructor. */
+    /** Whether the class exposes a non-private no-arg or {@code @Inject}-annotated constructor. */
     private static boolean hasInjectableConstructor(ClassInfo info) {
-        if (info.hasNoArgsConstructor()) return true;
         for (org.jboss.jandex.MethodInfo constructor : info.constructors()) {
-            if (constructor.hasAnnotation(JAKARTA_INJECT)) return true;
+            if (Modifier.isPrivate(constructor.flags())) continue;
+            if (constructor.parametersCount() == 0
+                    || constructor.hasAnnotation(JAKARTA_INJECT)) {
+                return true;
+            }
         }
         return false;
     }

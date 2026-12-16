@@ -27,6 +27,20 @@ class ParsedDecimalScaleTest {
     }
 
     @Test
+    void largePositiveExponentFastPathFallsBackWithoutRoundingCrash() {
+        String[] literals = {
+                "402007409597525e3",
+                "-988218126361813e2",
+                "-263755324232.969e7",
+                "-834079907.307e9"
+        };
+        for (String literal : literals) {
+            assertEquals(new BigDecimal(literal), parse(literal).decimalValue(), literal);
+            assertEquals(new BigDecimal(literal).precision(), parse(literal).decimalValue().precision(), literal);
+        }
+    }
+
+    @Test
     void jqRenderingStillNormalizesParsedDecimals() {
         assertEquals("10", parse("10.00").toJsonString());
         assertEquals("1.2", parse("1.20").toJsonString());
