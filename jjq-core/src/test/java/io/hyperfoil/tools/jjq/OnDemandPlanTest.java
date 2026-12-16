@@ -637,6 +637,33 @@ class OnDemandPlanTest {
     }
 
     @Test
+    void streamConsumerIllegalArgumentExceptionIsNotRebased() throws Exception {
+        byte[] ndjson = utf8("{\"a\":1}\n{\"a\":2}\n{\"a\":3}\n");
+        ParseOptions trustUnique = ParseOptions.defaults()
+                .withDuplicatePolicy(ParseOptions.DuplicatePolicy.TRUST_UNIQUE);
+        for (String expr : new String[]{".", ".a"}) {
+            JqProgram program = JqProgram.compile(expr);
+            for (ParseOptions opts : new ParseOptions[]{null, trustUnique}) {
+                IllegalArgumentException downstream =
+                        new IllegalArgumentException("downstream error at line 1, column 1");
+                int[] seen = {0};
+                IllegalArgumentException thrown = assertThrows(IllegalArgumentException.class, () -> {
+                    var consumer = (java.util.function.Consumer<JqValue>) value -> {
+                        if (++seen[0] == 3) throw downstream;
+                    };
+                    if (opts == null) {
+                        program.applyStream(new ByteArrayInputStream(ndjson), consumer);
+                    } else {
+                        program.applyStreamStrict(new ByteArrayInputStream(ndjson), opts, consumer);
+                    }
+                });
+                assertSame(downstream, thrown, expr + " opts=" + (opts != null));
+                assertEquals("downstream error at line 1, column 1", thrown.getMessage());
+            }
+        }
+    }
+
+    @Test
     void streamFallbackRecordDoesNotBufferRemainingInput() throws Exception {
         StringBuilder sb = new StringBuilder("{\"a\":}\n");
         for (int i = 0; i < 2000; i++) sb.append("{\"a\":1}\n");

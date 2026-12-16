@@ -97,39 +97,133 @@ public final class JsonDiagnostics {
         int line = base.line();
         int column = base.column();
         boolean afterCr = base.afterCr();
+        if (i >= limit) return new Position(line, column, afterCr);
+
+        int scanStart = i;
+        if (afterCr) {
+            afterCr = false;
+            if (data[i] == '\n') {
+                i++;
+                scanStart = i;
+                if (i >= limit) return new Position(line, column, false);
+            }
+        }
+
+        // '\n' and '\r' cannot occur inside a multi-byte UTF-8 sequence, so
+        // line-break scanning does not need UTF-8 decoding. Count LF matches
+        // 8/32 bytes at a time, falling back to scalar only for a block that
+        // contains CR (CR/CRLF needs the afterCr lookahead).
+        int tailStart = scanStart;
+        boolean hasBreak = false;
+        while (i + 32 <= limit) {
+            long w0 = SwarUtil.loadLong(data, i);
+            long w1 = SwarUtil.loadLong(data, i + 8);
+            long w2 = SwarUtil.loadLong(data, i + 16);
+            long w3 = SwarUtil.loadLong(data, i + 24);
+            if ((SwarUtil.applyPattern(w0, SwarUtil.CR_PATTERN)
+                    | SwarUtil.applyPattern(w1, SwarUtil.CR_PATTERN)
+                    | SwarUtil.applyPattern(w2, SwarUtil.CR_PATTERN)
+                    | SwarUtil.applyPattern(w3, SwarUtil.CR_PATTERN)) != 0) {
+                break;
+            }
+            long lf0 = SwarUtil.applyPattern(w0, SwarUtil.NEWLINE_PATTERN);
+            long lf1 = SwarUtil.applyPattern(w1, SwarUtil.NEWLINE_PATTERN);
+            long lf2 = SwarUtil.applyPattern(w2, SwarUtil.NEWLINE_PATTERN);
+            long lf3 = SwarUtil.applyPattern(w3, SwarUtil.NEWLINE_PATTERN);
+            if ((lf0 | lf1 | lf2 | lf3) != 0) {
+                hasBreak = true;
+                if (lf0 != 0) {
+                    line += Long.bitCount(lf0);
+                    tailStart = i + lastMatchIndex(lf0) + 1;
+                }
+                if (lf1 != 0) {
+                    line += Long.bitCount(lf1);
+                    tailStart = i + 8 + lastMatchIndex(lf1) + 1;
+                }
+                if (lf2 != 0) {
+                    line += Long.bitCount(lf2);
+                    tailStart = i + 16 + lastMatchIndex(lf2) + 1;
+                }
+                if (lf3 != 0) {
+                    line += Long.bitCount(lf3);
+                    tailStart = i + 24 + lastMatchIndex(lf3) + 1;
+                }
+            }
+            i += 32;
+        }
+        while (i + 8 <= limit) {
+            long word = SwarUtil.loadLong(data, i);
+            if (SwarUtil.applyPattern(word, SwarUtil.CR_PATTERN) != 0) break;
+            long lf = SwarUtil.applyPattern(word, SwarUtil.NEWLINE_PATTERN);
+            if (lf != 0) {
+                hasBreak = true;
+                line += Long.bitCount(lf);
+                tailStart = i + lastMatchIndex(lf) + 1;
+            }
+            i += 8;
+        }
         while (i < limit) {
             int b = data[i] & 0xFF;
             if (afterCr) {
                 afterCr = false;
                 if (b == '\n') {
+                    tailStart = i + 1;
                     i++;
                     continue;
                 }
             }
             if (b == '\n') {
                 line++;
-                column = 1;
+                hasBreak = true;
+                tailStart = i + 1;
                 i++;
             } else if (b == '\r') {
                 line++;
-                column = 1;
+                hasBreak = true;
+                tailStart = i + 1;
                 afterCr = true;
                 i++;
-            } else if (b < 0x80) {
-                column++;
+            } else {
+                i++;
+            }
+        }
+
+        int finalColumn = hasBreak
+                ? 1 + countCodePoints(data, tailStart, limit)
+                : column + countCodePoints(data, scanStart, limit);
+        return new Position(line, finalColumn, afterCr);
+    }
+
+    private static int lastMatchIndex(long hits) {
+        return (63 - Long.numberOfLeadingZeros(hits)) >>> 3;
+    }
+
+    /** Count UTF-8 code points in a newline-free range (8-byte ASCII fast path). */
+    private static int countCodePoints(byte[] data, int i, int end) {
+        int count = 0;
+        while (i + 8 <= end) {
+            long word = SwarUtil.loadLong(data, i);
+            if ((word & 0x8080808080808080L) != 0) break;
+            count += 8;
+            i += 8;
+        }
+        while (i < end) {
+            int b = data[i] & 0xFF;
+            if (b < 0x80) {
+                count++;
                 i++;
             } else {
-                int next = Utf8.sequenceEnd(data, i, limit);
-                if (next > i && next <= limit) {
-                    column++;
+                int next = Utf8.sequenceEnd(data, i, end);
+                if (next > i && next <= end) {
+                    count++;
                     i = next;
                 } else {
-                    column++;
+                    count++;
                     i++;
                 }
             }
         }
-        return new Position(line, column, afterCr);
+        return count;
     }
 
     /**

@@ -826,56 +826,80 @@ public final class JqProgram {
             }
             byte[] raw;
             while ((raw = reader.nextRawBytes()) != null) {
-                try {
-                    if (strictOptions == null) {
-                        if (legacy) {
-                            JqValue extracted = plan.execute(raw, 0, raw.length);
-                            if (extracted != null) {
-                                output.accept(extracted);
-                                continue;
-                            }
-                        }
-                        if (composable) {
-                            List<JqValue> values = plan.emitValues(raw, 0, raw.length, 0);
-                            if (values != null) {
-                                for (JqValue v : values) output.accept(v);
-                                continue;
-                            }
-                        }
-                        JqValue val = JqValues.parse(raw);
-                        if (vm == null) vm = vmPool.acquire();
-                        for (JqValue v : vm.execute(val)) {
-                            output.accept(v);
-                        }
-                    } else {
+                if (strictOptions == null) {
+                    if (legacy) {
+                        JqValue extracted;
                         try {
-                            if (legacy) {
-                                JqValue extracted = plan.execute(raw, 0, raw.length);
-                                if (extracted != null
-                                        && JqValues.strictValidate(raw, 0, raw.length, strictOptions)) {
-                                    output.accept(extracted);
-                                    continue;
-                                }
-                            }
-                            if (composable) {
-                                List<JqValue> values = plan.emitValues(raw, 0, raw.length, 0);
-                                if (values != null
-                                        && JqValues.strictValidate(raw, 0, raw.length, strictOptions)) {
-                                    for (JqValue v : values) output.accept(v);
-                                    continue;
-                                }
-                            }
-                        } catch (RuntimeException | StackOverflowError ignored) {
-                            // Fall through to full strict parse for exact error/result.
+                            extracted = plan.execute(raw, 0, raw.length);
+                        } catch (IllegalArgumentException e) {
+                            throw reader.rebaseCurrentRecordError(e);
                         }
-                        JqValue val = JqValues.parseStrict(raw, strictOptions);
-                        if (vm == null) vm = vmPool.acquire();
-                        for (JqValue v : vm.execute(val)) {
-                            output.accept(v);
+                        if (extracted != null) {
+                            output.accept(extracted);
+                            continue;
                         }
                     }
-                } catch (IllegalArgumentException e) {
-                    throw reader.rebaseCurrentRecordError(e);
+                    if (composable) {
+                        List<JqValue> values;
+                        try {
+                            values = plan.emitValues(raw, 0, raw.length, 0);
+                        } catch (IllegalArgumentException e) {
+                            throw reader.rebaseCurrentRecordError(e);
+                        }
+                        if (values != null) {
+                            for (JqValue v : values) output.accept(v);
+                            continue;
+                        }
+                    }
+                    JqValue val;
+                    try {
+                        val = JqValues.parse(raw);
+                    } catch (IllegalArgumentException e) {
+                        throw reader.rebaseCurrentRecordError(e);
+                    }
+                    if (vm == null) vm = vmPool.acquire();
+                    for (JqValue v : vm.execute(val)) {
+                        output.accept(v);
+                    }
+                } else {
+                    JqValue extracted = null;
+                    List<JqValue> values = null;
+                    try {
+                        if (legacy) {
+                            JqValue candidate = plan.execute(raw, 0, raw.length);
+                            if (candidate != null
+                                    && JqValues.strictValidate(raw, 0, raw.length, strictOptions)) {
+                                extracted = candidate;
+                            }
+                        }
+                        if (extracted == null && composable) {
+                            List<JqValue> candidate = plan.emitValues(raw, 0, raw.length, 0);
+                            if (candidate != null
+                                    && JqValues.strictValidate(raw, 0, raw.length, strictOptions)) {
+                                values = candidate;
+                            }
+                        }
+                    } catch (RuntimeException | StackOverflowError ignored) {
+                        // Fall through to full strict parse for exact error/result.
+                    }
+                    if (extracted != null) {
+                        output.accept(extracted);
+                        continue;
+                    }
+                    if (values != null) {
+                        for (JqValue v : values) output.accept(v);
+                        continue;
+                    }
+                    JqValue val;
+                    try {
+                        val = JqValues.parseStrict(raw, strictOptions);
+                    } catch (IllegalArgumentException e) {
+                        throw reader.rebaseCurrentRecordError(e);
+                    }
+                    if (vm == null) vm = vmPool.acquire();
+                    for (JqValue v : vm.execute(val)) {
+                        output.accept(v);
+                    }
                 }
             }
         } finally {
@@ -1205,22 +1229,28 @@ public final class JqProgram {
         io.hyperfoil.tools.jjq.value.OnDemandPlan.Session session =
                 (fastLenient || fastStrict) ? plan.newByteSession() : null;
         reader.forEachSlice((data, off, len) -> {
-            try {
-                boolean previousOutput = out.size() > 0;
-                if (fastLenient) {
-                    if (plan.emitToBytes(data, off, len, out, previousOutput, session) >= 0) return;
-                } else if (fastStrict) {
-                    if (plan.emitToBytesStrict(data, off, len, out, previousOutput, strictOptions, session) >= 0) {
-                        return;
-                    }
+            boolean previousOutput = out.size() > 0;
+            if (fastLenient || fastStrict) {
+                int emitted;
+                try {
+                    emitted = fastLenient
+                            ? plan.emitToBytes(data, off, len, out, previousOutput, session)
+                            : plan.emitToBytesStrict(data, off, len, out, previousOutput,
+                                    strictOptions, session);
+                } catch (IllegalArgumentException e) {
+                    throw reader.rebaseCurrentRecordError(e);
                 }
-                JqValue value = strictOptions == null
+                if (emitted >= 0) return;
+            }
+            JqValue value;
+            try {
+                value = strictOptions == null
                         ? JqValues.parse(data, off, len)
                         : JqValues.parseStrict(data, off, len, strictOptions);
-                appendResultsToBytes(out, applyAll(value));
             } catch (IllegalArgumentException e) {
                 throw reader.rebaseCurrentRecordError(e);
             }
+            appendResultsToBytes(out, applyAll(value));
         });
     }
 

@@ -8,6 +8,7 @@ import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
+import java.util.Random;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -302,6 +303,71 @@ class JsonDiagnosticsTest {
                     reader::nextValue);
             assertTrue(e.getMessage().contains("at line 4, column 9"), e.getMessage());
             assertTrue(e.getMessage().contains("found '1'"), e.getMessage());
+        }
+    }
+
+    private static JsonDiagnostics.Position referenceAdvance(byte[] data, int from, int to,
+                                                              JsonDiagnostics.Position start) {
+        int len = data == null ? 0 : data.length;
+        int i = Math.max(0, Math.min(from, len));
+        int limit = Math.max(i, Math.min(to, len));
+        int line = start.line();
+        int column = start.column();
+        boolean afterCr = start.afterCr();
+        while (i < limit) {
+            int b = data[i] & 0xFF;
+            if (afterCr) {
+                afterCr = false;
+                if (b == '\n') {
+                    i++;
+                    continue;
+                }
+            }
+            if (b == '\n') {
+                line++;
+                column = 1;
+                i++;
+            } else if (b == '\r') {
+                line++;
+                column = 1;
+                afterCr = true;
+                i++;
+            } else if (b < 0x80) {
+                column++;
+                i++;
+            } else {
+                int next = Utf8.sequenceEnd(data, i, limit);
+                if (next > i && next <= limit) {
+                    column++;
+                    i = next;
+                } else {
+                    column++;
+                    i++;
+                }
+            }
+        }
+        return new JsonDiagnostics.Position(line, column, afterCr);
+    }
+
+    @Test
+    void swarAdvanceMatchesScalarReference() {
+        Random rnd = new Random(316);
+        byte[] alphabet = {
+                '\n', '\r', 'a', '{', '}', ':', ',', ' ', '0', '1',
+                (byte) 0xC3, (byte) 0xA9, (byte) 0xE2, (byte) 0x82, (byte) 0xAC,
+                (byte) 0xF0, (byte) 0x9F, (byte) 0x98, (byte) 0x80, (byte) 0x80, (byte) 0xFF
+        };
+        for (int t = 0; t < 5_000; t++) {
+            int n = rnd.nextInt(160);
+            byte[] data = new byte[n];
+            for (int i = 0; i < n; i++) data[i] = alphabet[rnd.nextInt(alphabet.length)];
+            int from = rnd.nextInt(n + 5) - 2;
+            int to = rnd.nextInt(n + 5) - 2;
+            JsonDiagnostics.Position start = new JsonDiagnostics.Position(
+                    1 + rnd.nextInt(5), 1 + rnd.nextInt(10), rnd.nextBoolean());
+            assertEquals(referenceAdvance(data, from, to, start),
+                    JsonDiagnostics.advance(data, from, to, start),
+                    "advance mismatch at case " + t);
         }
     }
 

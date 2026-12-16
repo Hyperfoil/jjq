@@ -24,6 +24,12 @@
   `LoneSurrogatePolicy.REPLACE` rejects unpaired surrogate escapes in keys in
   the tree parser like the tape parser. `jjq-cli` parallel NDJSON fallback
   rebases diagnostics from the resumed chunk to file-absolute coordinates.
+  Second review pass: `JsonDiagnostics.advance` now uses 32-byte/8-byte SWAR
+  LF-counting (scalar fallback only on blocks with CR) plus 8-byte ASCII
+  code-point tail counting to cut streaming position-tracking overhead, and
+  `JqProgram` stream parse rebase catches are narrowed to parsing/byte-plan
+  extraction so consumer and VM `IllegalArgumentException`s propagate
+  untouched.
 - `jjq-core`: general jq queries on `JqProgram.apply(JqDocument)` /
   `applyAll(JqDocument)` no longer fall back to full `doc.toJqValue()`
   materialization (issue #315). `JqDocument` adds `toLazyJqValue()`, returning
