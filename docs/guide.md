@@ -134,6 +134,23 @@ strings. Scalar resolution follows the YAML 1.1-style table in the
 queries see typed values, and the tree keeps no comments, styles, tags, or
 anchor names. Malformed input fails with an error, never a hang.
 
+`--input-format xml` / `--output-format xml` use the `jjq-xml` mapping:
+attributes become `@name` keys, text becomes `#text`, repeated siblings become
+arrays, and output expects a single-root object (`{"root": ...}`). Examples:
+
+```bash
+echo '<root><item x="1">hello</item></root>' | jjq --input-format xml -c '.root.item'
+# {"@x":"1","#text":"hello"}
+echo '{"root":{"item":"hello"}}' | jjq --output-format xml '.'
+# <root><item>hello</item></root>
+```
+
+Large regular NDJSON files (>= 1 MiB) can be filtered in parallel with `-P`
+(available CPUs, up to 32) or `--threads N` (`0` = every CPU, `1` =
+sequential). Chunks are split on newline boundaries; output remains
+byte-identical to sequential mode, and multi-line JSON, malformed records, or
+runtime errors fall back sequentially from the first failed chunk.
+
 ### Options Reference
 
 | Option | Description |
@@ -153,8 +170,11 @@ anchor names. Malformed input fails with an error, never a hang.
 | `--argjson NAME JSON` | Set `$NAME` to a parsed JSON value |
 | `--tab` | Use tab characters for indentation |
 | `--indent N` | Use N spaces for indentation (default: 2) |
-| `--input-format FMT` | Input format: `json` or `yaml` (default: `json`) |
-| `--output-format FMT` | Output format: `json` or `yaml` (default: `json`) |
+| `--unbuffered` | Flush after each input (live streaming) |
+| `-P, --parallel` | Filter large regular NDJSON files on multiple threads (CPUs, up to 32) |
+| `--threads N` | Worker threads for large files (`1` sequential, `0` every CPU) |
+| `--input-format FMT` | Input format: `json`, `yaml` or `xml` (default: `json`) |
+| `--output-format FMT` | Output format: `json`, `yaml` or `xml` (default: `json`) |
 
 ### CLI Examples
 

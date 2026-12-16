@@ -3,13 +3,17 @@ package io.hyperfoil.tools.jjq.cli;
 import io.hyperfoil.tools.jjq.JqProgram;
 import io.hyperfoil.tools.jjq.evaluator.Environment;
 import io.hyperfoil.tools.jjq.value.*;
+import io.hyperfoil.tools.jjq.xml.JqXml;
 import io.hyperfoil.tools.jjq.yaml.JqYaml;
 import io.hyperfoil.tools.jjq.yaml.YamlEmitOptions;
 
 import java.io.*;
+import java.nio.channels.Channels;
+import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -29,6 +33,9 @@ public final class JjqMain {
     private boolean joinOutput = false;
     private boolean colorOutput = false;
     private boolean monochromeOutput = false;
+    private boolean parallel = false;
+    private boolean unbuffered = false;
+    private int threads = 0;
     private int indent = 2;
     private String filter = null;
     private String fromFile = null;
@@ -57,6 +64,16 @@ public final class JjqMain {
                 case "-n", "--null-input" -> nullInput = true;
                 case "-e", "--exit-status" -> exitStatus = true;
                 case "-S", "--sort-keys" -> sortKeys = true;
+                case "-P", "--parallel" -> parallel = true;
+                case "--unbuffered" -> unbuffered = true;
+                case "--threads" -> {
+                    if (i + 1 >= args.length) {
+                        System.err.println("jjq: --threads takes a number");
+                        System.exit(2);
+                    }
+                    i++;
+                    threads = parseThreads(args[i]);
+                }
                 case "--tab" -> { tab = true; indent = 1; }
                 case "--indent" -> { i++; indent = Integer.parseInt(args[i]); }
                 case "--input-format" -> { i++; inputFormat = parseFormat(args[i], "--input-format"); }
@@ -109,9 +126,22 @@ public final class JjqMain {
         }
     }
 
+    private static int parseThreads(String value) {
+        try {
+            int n = Integer.parseInt(value);
+            if (n < 0) throw new NumberFormatException();
+            if (n == 0) return Math.max(1, Runtime.getRuntime().availableProcessors());
+            return n;
+        } catch (NumberFormatException e) {
+            System.err.println("jjq: --threads takes a number (0: every CPU), was: " + value);
+            System.exit(2);
+            throw new AssertionError("unreachable");
+        }
+    }
+
     private static String parseFormat(String value, String flag) {
-        if (value.equals("json") || value.equals("yaml")) return value;
-        System.err.println("jjq: " + flag + " must be json or yaml, was: " + value);
+        if (value.equals("json") || value.equals("yaml") || value.equals("xml")) return value;
+        System.err.println("jjq: " + flag + " must be json, yaml or xml, was: " + value);
         System.exit(2);
         throw new AssertionError("unreachable");
     }
@@ -119,6 +149,10 @@ public final class JjqMain {
     private boolean yamlInput() { return inputFormat.equals("yaml"); }
 
     private boolean yamlOutput() { return outputFormat.equals("yaml"); }
+
+    private boolean xmlInput() { return inputFormat.equals("xml"); }
+
+    private boolean xmlOutput() { return outputFormat.equals("xml"); }
 
     /**
      * Emitter options for YAML output (issue #182): the CLI default indent
@@ -143,34 +177,63 @@ public final class JjqMain {
     }
 
     private int run() {
+        int workerThreads = threads > 0 ? threads
+                : (parallel ? Math.min(Math.max(1, Runtime.getRuntime().availableProcessors()), 32) : 1);
+        CliFormatter formatter = new CliFormatter(compactOutput, rawOutput, joinOutput,
+                sortKeys, tab, useColor(), yamlOutput(), xmlOutput(), indent, yamlOptions());
+        boolean streamingJson = !nullInput && !slurp && !rawInput && !yamlInput() && !xmlInput();
+        boolean stdinInput = files.isEmpty() || files.contains("-");
+        boolean flushPerRecord = unbuffered || joinOutput || System.console() != null
+                || (streamingJson && stdinInput);
+        CliOutput output = new CliOutput(System.out, formatter, flushPerRecord);
+        int exitCode;
         try {
             JqProgram program = JqProgram.compile(filter);
 
             boolean hasEnv = !argVars.isEmpty() || !argJsonVars.isEmpty();
             Environment env = new Environment();
+            Map<String, JqValue> initialVars = new LinkedHashMap<>();
             for (var entry : argVars.entrySet()) {
-                env.setVariable(entry.getKey(), JqString.of(entry.getValue()));
+                JqValue value = JqString.of(entry.getValue());
+                env.setVariable(entry.getKey(), value);
+                initialVars.put(entry.getKey(), value);
             }
             for (var entry : argJsonVars.entrySet()) {
-                env.setVariable(entry.getKey(), JqValues.parse(entry.getValue()));
+                JqValue value = JqValues.parse(entry.getValue());
+                env.setVariable(entry.getKey(), value);
+                initialVars.put(entry.getKey(), value);
             }
 
             boolean[] anyOutput = {false};
             boolean[] firstOutput = {true};
 
-            if (!nullInput && !slurp && !rawInput && !yamlInput()) {
+            if (streamingJson) {
                 // True streaming JSON path: O(single-record) memory, zero double
                 // UTF-8 encode/decode, live flushing on pipes, and per-record
                 // BytePathPlan on-demand skipping when no --arg/--argjson vars.
+                boolean parallelJson = workerThreads > 1 && outputFormat.equals("json");
                 if (files.isEmpty()) {
-                    streamJson(program, System.in, hasEnv, env, anyOutput, firstOutput);
+                    streamJson(program, System.in, hasEnv, env, output, anyOutput, firstOutput);
                 } else {
                     for (String file : files) {
                         if (file.equals("-")) {
-                            streamJson(program, System.in, hasEnv, env, anyOutput, firstOutput);
+                            streamJson(program, System.in, hasEnv, env, output, anyOutput, firstOutput);
                         } else {
-                            try (InputStream in = Files.newInputStream(Path.of(file))) {
-                                streamJson(program, in, hasEnv, env, anyOutput, firstOutput);
+                            Path path = Path.of(file);
+                            if (parallelJson && Files.isRegularFile(path)) {
+                                long size = Files.size(path);
+                                if (size >= ParallelNdjson.MIN_FILE_SIZE) {
+                                    long resume = ParallelNdjson.run(path, size, workerThreads,
+                                            program, hasEnv, initialVars, formatter, output, anyOutput);
+                                    if (resume < size) {
+                                        streamFileFrom(program, path, resume, hasEnv, env,
+                                                output, anyOutput, firstOutput);
+                                    }
+                                    continue;
+                                }
+                            }
+                            try (InputStream in = Files.newInputStream(path)) {
+                                streamJson(program, in, hasEnv, env, output, anyOutput, firstOutput);
                             }
                         }
                     }
@@ -180,27 +243,36 @@ public final class JjqMain {
                 List<JqValue> results = program.applyAll(inputs, env);
                 for (JqValue result : results) {
                     anyOutput[0] = true;
-                    printValue(result, firstOutput[0]);
+                    output.writeValue(result, firstOutput[0]);
                     firstOutput[0] = false;
                 }
             }
 
-            if (exitStatus && !anyOutput[0]) return 4;
-            return 0;
+            exitCode = (exitStatus && !anyOutput[0]) ? 4 : 0;
         } catch (Exception e) {
             System.err.println("jjq: error: " + e.getMessage());
-            return 5;
+            exitCode = 5;
         }
+        try {
+            output.close();
+        } catch (IOException e) {
+            System.err.println("jjq: error: " + e.getMessage());
+            if (exitCode == 0) exitCode = 5;
+        }
+        return exitCode;
     }
 
     private void streamJson(JqProgram program, InputStream in, boolean hasEnv, Environment env,
-                            boolean[] anyOutput, boolean[] firstOutput) throws IOException {
+                            CliOutput output, boolean[] anyOutput, boolean[] firstOutput) throws IOException {
         if (!hasEnv) {
             program.applyStream(in, result -> {
                 anyOutput[0] = true;
-                printValue(result, firstOutput[0]);
+                try {
+                    output.writeValue(result, firstOutput[0]);
+                } catch (IOException e) {
+                    throw new UncheckedIOException(e);
+                }
                 firstOutput[0] = false;
-                if (joinOutput) System.out.flush();
             });
             return;
         }
@@ -209,10 +281,18 @@ public final class JjqMain {
         while ((input = reader.nextValue()) != null) {
             for (JqValue result : program.applyAll(input, env)) {
                 anyOutput[0] = true;
-                printValue(result, firstOutput[0]);
+                output.writeValue(result, firstOutput[0]);
                 firstOutput[0] = false;
-                if (joinOutput) System.out.flush();
             }
+        }
+    }
+
+    private void streamFileFrom(JqProgram program, Path path, long offset, boolean hasEnv, Environment env,
+                                CliOutput output, boolean[] anyOutput, boolean[] firstOutput) throws IOException {
+        try (FileChannel channel = FileChannel.open(path, StandardOpenOption.READ)) {
+            channel.position(offset);
+            InputStream in = Channels.newInputStream(channel);
+            streamJson(program, in, hasEnv, env, output, anyOutput, firstOutput);
         }
     }
 
@@ -229,18 +309,21 @@ public final class JjqMain {
             for (String file : files) {
                 if (file.equals("-")) {
                     inputs.addAll(readValuesFromStream(System.in));
-                } else if (!rawInput && !yamlInput()) {
+                } else if (!rawInput && !yamlInput() && !xmlInput()) {
                     try (InputStream in = Files.newInputStream(Path.of(file))) {
                         inputs.addAll(JqValues.parseAll(in));
                     }
-                } else {
+                } else if (rawInput) {
                     String content = Files.readString(Path.of(file), StandardCharsets.UTF_8);
-                    if (rawInput) {
-                        for (String line : content.split("\n", -1)) {
-                            inputs.add(JqString.of(line));
-                        }
-                    } else {
-                        inputs.addAll(JqYaml.parseAll(content));
+                    for (String line : content.split("\n", -1)) {
+                        inputs.add(JqString.of(line));
+                    }
+                } else if (yamlInput()) {
+                    String content = Files.readString(Path.of(file), StandardCharsets.UTF_8);
+                    inputs.addAll(JqYaml.parseAll(content));
+                } else {
+                    try (InputStream in = Files.newInputStream(Path.of(file))) {
+                        inputs.add(JqXml.parse(in));
                     }
                 }
             }
@@ -254,121 +337,22 @@ public final class JjqMain {
     }
 
     private List<JqValue> readValuesFromStream(InputStream in) throws IOException {
-        if (!rawInput && !yamlInput()) {
-            return JqValues.parseAll(in);
-        }
-        String content = new String(in.readAllBytes(), StandardCharsets.UTF_8);
         if (rawInput) {
+            String content = new String(in.readAllBytes(), StandardCharsets.UTF_8);
             var result = new ArrayList<JqValue>();
             for (String line : content.split("\n", -1)) {
                 result.add(JqString.of(line));
             }
             return result;
         }
-        return JqYaml.parseAll(content);
-    }
-
-    private void printValue(JqValue value, boolean firstOutput) {
-        // YAML output is always block-style, newline-terminated, with
-        // `---` between documents. Raw strings still print unwrapped;
-        // JSON-only modes (compact, tab, join, sort, color) do not apply.
-        if (yamlOutput() && !(rawOutput && value instanceof JqString)) {
-            if (!firstOutput) {
-                System.out.println("---");
-            }
-            System.out.print(JqYaml.toYaml(value, yamlOptions()));
-            return;
+        if (xmlInput()) {
+            return List.of(JqXml.parse(in));
         }
-        String text;
-        if (rawOutput && value instanceof JqString s) {
-            text = s.stringValue();
-        } else if (compactOutput) {
-            text = useColor() ? colorize(value.toJsonString(), value) : value.toJsonString();
-        } else {
-            text = prettyPrint(value, 0, useColor());
+        if (yamlInput()) {
+            String content = new String(in.readAllBytes(), StandardCharsets.UTF_8);
+            return JqYaml.parseAll(content);
         }
-
-        if (joinOutput) {
-            System.out.print(text);
-        } else {
-            System.out.println(text);
-        }
-    }
-
-    // ANSI color codes for JSON syntax highlighting
-    private static final String RESET   = "\033[0m";
-    private static final String DIM     = "\033[2m";      // null → grey/dim
-    private static final String YELLOW  = "\033[33m";     // booleans
-    private static final String CYAN    = "\033[36m";     // numbers
-    private static final String GREEN   = "\033[32m";     // strings
-    private static final String BLUE_BOLD = "\033[1;34m"; // keys
-    // brackets/braces use default (no color)
-
-    private String colorizeScalar(JqValue value) {
-        String json = value.toJsonString();
-        return switch (value) {
-            case JqNull ignored   -> DIM + json + RESET;
-            case JqBoolean ignored -> YELLOW + json + RESET;
-            case JqNumber ignored  -> CYAN + json + RESET;
-            case JqString ignored  -> GREEN + json + RESET;
-            default -> json;
-        };
-    }
-
-    /**
-     * Simple colorization for compact output of a single scalar value.
-     */
-    private String colorize(String json, JqValue value) {
-        // For scalars, wrap the whole thing
-        if (value instanceof JqNull || value instanceof JqBoolean
-                || value instanceof JqNumber || value instanceof JqString) {
-            return colorizeScalar(value);
-        }
-        // For arrays/objects in compact mode, fall back to uncolored
-        return json;
-    }
-
-    private String prettyPrint(JqValue value, int depth, boolean color) {
-        String indentStr = tab ? "\t".repeat(depth) : " ".repeat(depth * indent);
-        String childIndent = tab ? "\t".repeat(depth + 1) : " ".repeat((depth + 1) * indent);
-
-        return switch (value) {
-            case JqArray arr -> {
-                if (arr.arrayValue().isEmpty()) yield "[]";
-                var sb = new StringBuilder("[\n");
-                var items = arr.arrayValue();
-                for (int i = 0; i < items.size(); i++) {
-                    sb.append(childIndent).append(prettyPrint(items.get(i), depth + 1, color));
-                    if (i < items.size() - 1) sb.append(",");
-                    sb.append("\n");
-                }
-                sb.append(indentStr).append("]");
-                yield sb.toString();
-            }
-            case JqObject obj -> {
-                if (obj.objectValue().isEmpty()) yield "{}";
-                var sb = new StringBuilder("{\n");
-                var entries = sortKeys
-                        ? obj.objectValue().entrySet().stream()
-                                .sorted(java.util.Map.Entry.comparingByKey())
-                                .toList()
-                        : new ArrayList<>(obj.objectValue().entrySet());
-                for (int i = 0; i < entries.size(); i++) {
-                    var entry = entries.get(i);
-                    String keyStr = JqString.of(entry.getKey()).toJsonString();
-                    if (color) keyStr = BLUE_BOLD + keyStr + RESET;
-                    sb.append(childIndent)
-                      .append(keyStr)
-                      .append(": ")
-                      .append(prettyPrint(entry.getValue(), depth + 1, color));
-                    if (i < entries.size() - 1) sb.append(",");
-                    sb.append("\n");
-                }
-                sb.append(indentStr).append("}");
-                yield sb.toString();
-            }
-            default -> color ? colorizeScalar(value) : value.toJsonString();
-        };
+        return JqValues.parseAll(in);
     }
 
     private void printHelp() {
@@ -392,10 +376,13 @@ public final class JjqMain {
         System.out.println("  --argjson NAME JSON     Set $NAME to parsed JSON value");
         System.out.println("  --tab                   Use tab for indentation");
         System.out.println("  --indent N              Use N spaces for indentation");
-        System.out.println("  --input-format FMT    Input format: json or yaml (default: json)");
-        System.out.println("  --output-format FMT   Output format: json or yaml (default: json)");
-        System.out.println("                        YAML output is block-style with --- separators;");
-        System.out.println("                        -c/--tab/-j/-S have no effect on YAML output");
+        System.out.println("  --unbuffered            Flush after each input");
+        System.out.println("  -P, --parallel          Filter large NDJSON files on several threads (CPUs, up to 32)");
+        System.out.println("  --threads N             Worker threads for large files (1: sequential, 0: every CPU)");
+        System.out.println("  --input-format FMT      Input format: json, yaml or xml (default: json)");
+        System.out.println("  --output-format FMT     Output format: json, yaml or xml (default: json)");
+        System.out.println("                          YAML output is block-style with --- separators;");
+        System.out.println("                          -c/--tab/-j/-S have no effect on YAML/XML output");
         System.out.println("  -h, --help              Show this help");
         System.out.println("  -V, --version           Show version");
     }

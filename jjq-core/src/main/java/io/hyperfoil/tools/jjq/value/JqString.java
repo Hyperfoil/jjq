@@ -636,6 +636,30 @@ public final class JqString implements JqValue {
         out.append('"');
     }
 
+    /**
+     * Append the unescaped UTF-8 string content (without surrounding JSON
+     * quotes) to {@code out}. Deferred clean byte slices are validated and
+     * copied directly without materializing a Java String; escaped, eager, or
+     * invalid-UTF-8 strings materialize and encode through {@link #stringValue()}.
+     */
+    public void appendRawToBytes(BytOutput out) {
+        String v = value;
+        if (v != null) {
+            out.writeUTF8(v);
+            return;
+        }
+        byte[] src = source;
+        if (src != null && (hasEscapes & FLAG_HAS_ESCAPES) == 0) {
+            int len = end - start;
+            if (len == 0) return;
+            if (Utf8.validate(src, start, len) < 0) {
+                out.writeBytes(src, start, len);
+                return;
+            }
+        }
+        out.writeUTF8(stringValue());
+    }
+
     @Override
     public void appendToBytes(BytOutput out) {
         out.writeByte('"');

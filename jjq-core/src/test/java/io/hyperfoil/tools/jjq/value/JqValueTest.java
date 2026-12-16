@@ -4920,6 +4920,25 @@ class JqValueTest {
     }
 
     @Test
+    void appendRawToBytesHandlesDeferredEscapedAndEagerStrings() {
+        byte[] unicode = "café".getBytes(StandardCharsets.UTF_8);
+        JqString clean = JqString.deferredBytes(unicode, 0, unicode.length, false);
+        BytOutput out = new BytOutput(32);
+        clean.appendRawToBytes(out);
+        assertArrayEquals(unicode, out.toByteArray());
+
+        byte[] escaped = "a\\nb".getBytes(StandardCharsets.UTF_8);
+        JqString escapedString = JqString.deferredBytes(escaped, 0, escaped.length, true);
+        out.reset();
+        escapedString.appendRawToBytes(out);
+        assertArrayEquals("a\nb".getBytes(StandardCharsets.UTF_8), out.toByteArray());
+
+        out.reset();
+        JqString.of("é\"x").appendRawToBytes(out);
+        assertArrayEquals("é\"x".getBytes(StandardCharsets.UTF_8), out.toByteArray());
+    }
+
+    @Test
     void aNameWithAnUnpairedSurrogateIsNotReturnedForItsReplacementBytes() {
         JqValues.internFieldName("\uD800-lone");
         JqObject parsed = (JqObject) JqValues.parse("{\"?-lone\":1}".getBytes(StandardCharsets.UTF_8));

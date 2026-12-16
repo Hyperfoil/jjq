@@ -11,6 +11,15 @@
   `appendJsonBytesBody` key writes use packed big-endian `int`/`long`
   constants (`BytOutput.writeKey4` / `writeKey8`) instead of aliasing
   `System.arraycopy`, with a `byte[]` fallback for keys outside 4..16 bytes.
+- `jjq-cli`: direct byte-buffered output writer (`CliFormatter`/`CliOutput`,
+  1 MiB flush cadence, per-record live flush for stdin/interactive/`--unbuffered`)
+  avoiding per-value `String` conversion for compact/raw/pretty JSON, with
+  byte-based pretty printing (`-S`, `--indent`/`--tab`, `-C`). Added opt-in
+  parallel NDJSON processing (`-P`/`--parallel`, `--threads N`, 256 KiB-1 MiB
+  newline chunks, ordered bounded-window output, safe sequential fallback on
+  multi-line cuts/parse/runtime errors), `--unbuffered`, and `xml` support in
+  `--input-format`/`--output-format` via `jjq-xml` (issue #314). Also added
+  `JqString.appendRawToBytes` for direct raw string output.
 - `jjq-core`: added a composable on-demand query plan (`OnDemandPlan`) and
   direct bytes-to-bytes output APIs (issue #313). Multi-output filters such
   as `.statuses[] | {id, name: .user.name}` and compound `select(...)`

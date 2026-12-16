@@ -1,0 +1,200 @@
+package io.hyperfoil.tools.jjq.cli;
+
+import io.hyperfoil.tools.jjq.value.BytOutput;
+import io.hyperfoil.tools.jjq.value.JqArray;
+import io.hyperfoil.tools.jjq.value.JqBoolean;
+import io.hyperfoil.tools.jjq.value.JqNull;
+import io.hyperfoil.tools.jjq.value.JqNumber;
+import io.hyperfoil.tools.jjq.value.JqObject;
+import io.hyperfoil.tools.jjq.value.JqString;
+import io.hyperfoil.tools.jjq.value.JqValue;
+import io.hyperfoil.tools.jjq.value.JqValues;
+import io.hyperfoil.tools.jjq.xml.JqXml;
+import io.hyperfoil.tools.jjq.yaml.JqYaml;
+import io.hyperfoil.tools.jjq.yaml.YamlEmitOptions;
+
+import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
+
+/**
+ * Byte-oriented CLI result formatter. Writes compact, raw, pretty, colorized,
+ * YAML, and XML outputs directly into a {@link BytOutput} without building
+ * intermediate per-value {@code String} trees for JSON output.
+ */
+final class CliFormatter {
+
+    private static final byte[] RESET = bytes("\033[0m");
+    private static final byte[] DIM = bytes("\033[2m");
+    private static final byte[] YELLOW = bytes("\033[33m");
+    private static final byte[] CYAN = bytes("\033[36m");
+    private static final byte[] GREEN = bytes("\033[32m");
+    private static final byte[] BLUE_BOLD = bytes("\033[1;34m");
+    private static final byte[] YAML_DOC_SEPARATOR = bytes("---\n");
+    private static final byte[] ARRAY_OPEN = bytes("[\n");
+    private static final byte[] OBJECT_OPEN = bytes("{\n");
+    private static final byte[] EMPTY_ARRAY = bytes("[]");
+    private static final byte[] EMPTY_OBJECT = bytes("{}");
+    private static final byte[] COLON_SPACE = bytes(": ");
+    private static final byte[] SPACES = new byte[64];
+
+    static {
+        Arrays.fill(SPACES, (byte) ' ');
+    }
+
+    private final boolean compactOutput;
+    private final boolean rawOutput;
+    private final boolean joinOutput;
+    private final boolean sortKeys;
+    private final boolean tab;
+    private final boolean colorOutput;
+    private final boolean yamlOutput;
+    private final boolean xmlOutput;
+    private final int indent;
+    private final YamlEmitOptions yamlOptions;
+
+    CliFormatter(boolean compactOutput, boolean rawOutput, boolean joinOutput,
+                 boolean sortKeys, boolean tab, boolean colorOutput,
+                 boolean yamlOutput, boolean xmlOutput, int indent,
+                 YamlEmitOptions yamlOptions) {
+        this.compactOutput = compactOutput;
+        this.rawOutput = rawOutput;
+        this.joinOutput = joinOutput;
+        this.sortKeys = sortKeys;
+        this.tab = tab;
+        this.colorOutput = colorOutput;
+        this.yamlOutput = yamlOutput;
+        this.xmlOutput = xmlOutput;
+        this.indent = indent;
+        this.yamlOptions = yamlOptions;
+    }
+
+    /**
+     * Append one CLI result. {@code firstOutput} suppresses the YAML document
+     * separator before the first result (matching the historical CLI output).
+     */
+    void appendValue(JqValue value, boolean firstOutput, BytOutput out) {
+        if (yamlOutput && !(rawOutput && value instanceof JqString)) {
+            if (!firstOutput) out.writeBytes(YAML_DOC_SEPARATOR);
+            out.writeUTF8(JqYaml.toYaml(value, yamlOptions));
+            return;
+        }
+        if (xmlOutput && !(rawOutput && value instanceof JqString)) {
+            out.writeUTF8(JqXml.toXml(value));
+            out.writeByte('\n');
+            return;
+        }
+        if (rawOutput && value instanceof JqString s) {
+            s.appendRawToBytes(out);
+        } else if (compactOutput) {
+            appendCompact(value, out);
+        } else {
+            appendPretty(value, out, 0);
+        }
+        if (!joinOutput) out.writeByte('\n');
+    }
+
+    private void appendCompact(JqValue value, BytOutput out) {
+        if (colorOutput && isScalar(value)) {
+            writeColorPrefix(value, out);
+            value.appendToBytes(out);
+            out.writeBytes(RESET);
+        } else {
+            value.appendToBytes(out);
+        }
+    }
+
+    private static boolean isScalar(JqValue value) {
+        return value instanceof JqNull || value instanceof JqBoolean
+                || value instanceof JqNumber || value instanceof JqString;
+    }
+
+    private static void writeColorPrefix(JqValue value, BytOutput out) {
+        byte[] color;
+        if (value instanceof JqNull) color = DIM;
+        else if (value instanceof JqBoolean) color = YELLOW;
+        else if (value instanceof JqNumber) color = CYAN;
+        else if (value instanceof JqString) color = GREEN;
+        else return;
+        out.writeBytes(color);
+    }
+
+    private void appendPretty(JqValue value, BytOutput out, int depth) {
+        if (value instanceof JqArray arr) {
+            int size = arr.size();
+            if (size == 0) {
+                out.writeBytes(EMPTY_ARRAY);
+                return;
+            }
+            out.writeBytes(ARRAY_OPEN);
+            for (int i = 0; i < size; i++) {
+                writeIndent(out, depth + 1);
+                appendPretty(arr.elementAt(i), out, depth + 1);
+                if (i < size - 1) out.writeByte(',');
+                out.writeByte('\n');
+            }
+            writeIndent(out, depth);
+            out.writeByte(']');
+            return;
+        }
+        if (value instanceof JqObject obj) {
+            int size = obj.size();
+            if (size == 0) {
+                out.writeBytes(EMPTY_OBJECT);
+                return;
+            }
+            out.writeBytes(OBJECT_OPEN);
+            if (sortKeys) {
+                String[] keys = new String[size];
+                for (int i = 0; i < size; i++) keys[i] = obj.keyAt(i);
+                Arrays.sort(keys);
+                for (int i = 0; i < size; i++) {
+                    appendPrettyEntry(keys[i], obj.get(keys[i]), out, depth, i < size - 1);
+                }
+            } else {
+                for (int i = 0; i < size; i++) {
+                    appendPrettyEntry(obj.keyAt(i), obj.valueAt(i), out, depth, i < size - 1);
+                }
+            }
+            writeIndent(out, depth);
+            out.writeByte('}');
+            return;
+        }
+        if (colorOutput) {
+            writeColorPrefix(value, out);
+            value.appendToBytes(out);
+            out.writeBytes(RESET);
+        } else {
+            value.appendToBytes(out);
+        }
+    }
+
+    private void appendPrettyEntry(String key, JqValue value,
+                                   BytOutput out, int depth, boolean comma) {
+        writeIndent(out, depth + 1);
+        if (colorOutput) out.writeBytes(BLUE_BOLD);
+        JqValues.appendJsonString(out, key);
+        if (colorOutput) out.writeBytes(RESET);
+        out.writeBytes(COLON_SPACE);
+        appendPretty(value, out, depth + 1);
+        if (comma) out.writeByte(',');
+        out.writeByte('\n');
+    }
+
+    private void writeIndent(BytOutput out, int depth) {
+        if (depth <= 0) return;
+        if (tab) {
+            for (int i = 0; i < depth; i++) out.writeByte('\t');
+            return;
+        }
+        int spaces = depth * indent;
+        while (spaces > 0) {
+            int n = Math.min(spaces, SPACES.length);
+            out.writeBytes(SPACES, 0, n);
+            spaces -= n;
+        }
+    }
+
+    private static byte[] bytes(String s) {
+        return s.getBytes(StandardCharsets.US_ASCII);
+    }
+}

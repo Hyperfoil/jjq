@@ -130,9 +130,10 @@ class JjqCliTest {
 
     @Test
     void unknownFormatRejected() throws Exception {
-        Result r = runStdin("{\"a\":1}\n", "--input-format", "xml", ".");
+        Result r = runStdin("{\"a\":1}\n", "--input-format", "toml", ".");
         assertEquals(2, r.exit());
         assertTrue(r.stderr().contains("--input-format"));
+        assertTrue(r.stderr().contains("json, yaml or xml"), r.stderr());
     }
 
     @Test
@@ -197,6 +198,201 @@ class JjqCliTest {
         Result r3 = runCli(null, "-s", "-c", "map(.id)", f1.toString(), f2.toString());
         assertEquals(0, r3.exit());
         assertEquals("[1,2,3]\n", r3.stdout());
+    }
+
+    @Test
+    void xmlInputAndOutputFormatsWork() throws Exception {
+        Result input = runStdin("<root><item x=\"1\">a</item><item x=\"2\">b</item></root>\n",
+                "--input-format", "xml", "-c", ".root.item[0]");
+        assertEquals(0, input.exit());
+        assertEquals("{\"@x\":\"1\",\"#text\":\"a\"}\n", input.stdout());
+
+        Result rawText = runStdin("<root><item x=\"1\">hello</item></root>\n",
+                "--input-format", "xml", "-r", ".root.item[\"#text\"]");
+        assertEquals(0, rawText.exit());
+        assertEquals("hello\n", rawText.stdout());
+
+        Result output = runStdin(
+                "{\"root\":{\"item\":[{\"@x\":\"1\",\"#text\":\"a\"},{\"@x\":\"2\",\"#text\":\"b\"}]}}\n",
+                "--output-format", "xml", ".");
+        assertEquals(0, output.exit());
+        assertEquals("<root><item x=\"1\">a</item><item x=\"2\">b</item></root>\n",
+                output.stdout());
+
+        Result invalid = runStdin("<a>", "--input-format", "xml", ".");
+        assertNotEquals(0, invalid.exit());
+    }
+
+    @Test
+    void xmlFileRoundTripUpdate(@TempDir Path dir) throws Exception {
+        Path file = dir.resolve("deployment.xml");
+        Files.writeString(file, "<deployment><replicas>2</replicas></deployment>");
+        Result r = runCli(null, "--input-format", "xml", "--output-format", "xml",
+                ".deployment.replicas = \"3\"", file.toString());
+        assertEquals(0, r.exit(), r.stderr());
+        assertEquals("<deployment><replicas>3</replicas></deployment>\n", r.stdout());
+
+        Result slurp = runCli(null, "--input-format", "xml", "-s", "-c", "length", file.toString());
+        assertEquals(0, slurp.exit());
+        assertEquals("1\n", slurp.stdout());
+    }
+
+    @Test
+    void rawUnicodeAndPrettyFormattingDirectBytes() throws Exception {
+        Result raw = runStdin("{\"msg\":\"caf\\u00e9 \\\"x\\\"\"}\n", "-r", ".msg");
+        assertEquals(0, raw.exit());
+        assertEquals("caf\u00e9 \"x\"\n", raw.stdout());
+
+        String input = "{\"b\":[1,2],\"a\":{\"y\":null,\"x\":true}}\n";
+        Result compact = runStdin(input, "-c", ".");
+        assertEquals("{\"b\":[1,2],\"a\":{\"y\":null,\"x\":true}}\n", compact.stdout());
+        Result sorted = runStdin(input, "-S", ".");
+        assertEquals("{\n"
+                + "  \"a\": {\n"
+                + "    \"x\": true,\n"
+                + "    \"y\": null\n"
+                + "  },\n"
+                + "  \"b\": [\n"
+                + "    1,\n"
+                + "    2\n"
+                + "  ]\n"
+                + "}\n", sorted.stdout());
+        Result tabbed = runStdin(input, "-S", "--tab", ".");
+        assertEquals("{\n"
+                + "\t\"a\": {\n"
+                + "\t\t\"x\": true,\n"
+                + "\t\t\"y\": null\n"
+                + "\t},\n"
+                + "\t\"b\": [\n"
+                + "\t\t1,\n"
+                + "\t\t2\n"
+                + "\t]\n"
+                + "}\n", tabbed.stdout());
+        Result indent4 = runStdin(input, "--indent", "4", ".");
+        assertTrue(indent4.stdout().contains("\n    \"b\": ["), indent4.stdout());
+        Result joined = runStdin("{\"s\":\"a\"}\n{\"s\":\"b\"}\n", "-r", "-j", ".s");
+        assertEquals("ab", joined.stdout());
+    }
+
+    private static Path writeLargeNdjson(Path dir, int count) throws IOException {
+        Path file = dir.resolve("large.ndjson");
+        StringBuilder sb = new StringBuilder(count * 80);
+        for (int i = 0; i < count; i++) {
+            sb.append("{\"id\":").append(i)
+              .append(",\"user\":{\"screen_name\":\"user").append(i)
+              .append("\"},\"retweet_count\":").append(i % 200)
+              .append(",\"lang\":\"").append((i & 1) == 0 ? "ja" : "en")
+              .append("\"}\n");
+        }
+        Files.writeString(file, sb);
+        assertTrue(Files.size(file) >= ParallelNdjson.MIN_FILE_SIZE,
+                "test fixture too small: " + Files.size(file));
+        return file;
+    }
+
+    private static void assertSameResult(Result expected, Result actual, String label) {
+        assertEquals(expected.exit(), actual.exit(), label + " exit; stderr=" + actual.stderr());
+        assertEquals(expected.stdout(), actual.stdout(), label + " stdout");
+        assertEquals(expected.stderr(), actual.stderr(), label + " stderr");
+    }
+
+    @Test
+    void parallelNdjsonMatchesSequentialForFilters(@TempDir Path dir) throws Exception {
+        Path file = writeLargeNdjson(dir, 16_000);
+        String path = file.toString();
+
+        Result seq1 = runCli(null, "--threads", "1", "-c", ".", path);
+        Result par1 = runCli(null, "-P", "-c", ".", path);
+        assertSameResult(seq1, par1, "compact identity -P");
+
+        Result seq2 = runCli(null, "--threads", "1", "-r", ".user.screen_name", path);
+        Result par2 = runCli(null, "--threads", "4", "-r", ".user.screen_name", path);
+        assertSameResult(seq2, par2, "raw extraction --threads 4");
+
+        String filter = "select(.retweet_count > 100 and .lang == \"en\") | {id, user: .user.screen_name}";
+        Result seq3 = runCli(null, "--threads", "1", "-c", filter, path);
+        Result par3 = runCli(null, "--threads", "3", "-c", filter, path);
+        assertSameResult(seq3, par3, "compound select projection");
+
+        Result seq4 = runCli(null, "--threads", "1", "--arg", "want", "user12345",
+                "-r", ".user.screen_name | select(. == $want)", path);
+        Result par4 = runCli(null, "--threads", "2", "--arg", "want", "user12345",
+                "-r", ".user.screen_name | select(. == $want)", path);
+        assertSameResult(seq4, par4, "parallel with --arg");
+    }
+
+    @Test
+    void parallelFallbackMatchesSequentialOnMultiLineJson(@TempDir Path dir) throws Exception {
+        Path file = dir.resolve("pretty.json");
+        StringBuilder sb = new StringBuilder("{\n  \"items\": [\n");
+        for (int i = 0; i < 24_000; i++) {
+            if (i > 0) sb.append(",\n");
+            sb.append("    {\n      \"id\": ").append(i)
+              .append(",\n      \"name\": \"user").append(i)
+              .append("\"\n    }");
+        }
+        sb.append("\n  ]\n}\n");
+        Files.writeString(file, sb);
+        assertTrue(Files.size(file) >= ParallelNdjson.MIN_FILE_SIZE);
+
+        Result seq = runCli(null, "--threads", "1", "-c", ".items | length", file.toString());
+        assertEquals(0, seq.exit(), seq.stderr());
+        assertEquals("24000\n", seq.stdout());
+        Result par = runCli(null, "-P", "-c", ".items | length", file.toString());
+        assertSameResult(seq, par, "multi-line single document fallback");
+    }
+
+    @Test
+    void parallelFallbackMatchesSequentialOnMalformedNdjson(@TempDir Path dir) throws Exception {
+        Path file = dir.resolve("bad.ndjson");
+        StringBuilder sb = new StringBuilder(1_400_000);
+        int badAt = 12_000;
+        for (int i = 0; i < 24_000; i++) {
+            if (i == badAt) {
+                sb.append("{\"id\":1,}\n");
+            } else {
+                sb.append("{\"id\":").append(i)
+                  .append(",\"user\":{\"screen_name\":\"user").append(i)
+                  .append("\"}}\n");
+            }
+        }
+        Files.writeString(file, sb);
+        assertTrue(Files.size(file) >= ParallelNdjson.MIN_FILE_SIZE);
+
+        Result seq = runCli(null, "--threads", "1", "-c", ".", file.toString());
+        assertNotEquals(0, seq.exit());
+        Result par = runCli(null, "--threads", "4", "-c", ".", file.toString());
+        assertSameResult(seq, par, "malformed NDJSON fallback");
+
+        String runtimeError = "if .id == 15000 then error(\"stop\") else .id end";
+        Result seqRuntime = runCli(null, "--threads", "1", "-c", runtimeError, file.toString());
+        assertNotEquals(0, seqRuntime.exit());
+        Result parRuntime = runCli(null, "-P", "-c", runtimeError, file.toString());
+        // The malformed record at 12000 already stops both before the runtime error.
+        assertSameResult(seqRuntime, parRuntime, "runtime error fallback");
+
+        Result seqExit = runCli(null, "--threads", "1", "-e", "empty", file.toString());
+        Result parExit = runCli(null, "-P", "-e", "empty", file.toString());
+        assertSameResult(seqExit, parExit, "exit-status with empty output");
+    }
+
+    @Test
+    void parallelFallbackMatchesSequentialOnRuntimeError(@TempDir Path dir) throws Exception {
+        Path file = writeLargeNdjson(dir, 16_000);
+        String filter = "if .id == 12_000 then error(\"stop\") else .id end";
+        Result seq = runCli(null, "--threads", "1", "-c", filter, file.toString());
+        assertNotEquals(0, seq.exit());
+        Result par = runCli(null, "--threads", "4", "-c", filter, file.toString());
+        assertSameResult(seq, par, "runtime error mid-stream");
+    }
+
+    @Test
+    void invalidThreadsArgumentRejected() throws Exception {
+        Result r = runCli(null, "--threads", "nope", ".");
+        assertEquals(2, r.exit());
+        assertTrue(r.stderr().contains("--threads"), r.stderr());
+        Result negative = runCli(null, "--threads", "-1", ".");
+        assertEquals(2, negative.exit());
     }
 
     @Test

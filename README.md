@@ -661,11 +661,19 @@ jjq [OPTIONS] FILTER [FILE...]
 | `--argjson NAME JSON` | Set `$NAME` to parsed JSON value |
 | `--tab` | Use tab for indentation |
 | `--indent N` | Use N spaces for indentation (default: 2) |
-| `--input-format FMT` | Input format: `json` or `yaml` (default: `json`) |
-| `--output-format FMT` | Output format: `json` or `yaml` (default: `json`) |
+| `--unbuffered` | Flush after each input (live streaming) |
+| `-P, --parallel` | Filter large regular NDJSON files on multiple threads (CPUs, up to 32) |
+| `--threads N` | Worker threads for large files (`1` sequential, `0` every CPU) |
+| `--input-format FMT` | Input format: `json`, `yaml` or `xml` (default: `json`) |
+| `--output-format FMT` | Output format: `json`, `yaml` or `xml` (default: `json`) |
 
-YAML output is block-style with `---` between documents. `-c`/`--tab`/`-j`/`-S`
+YAML output is block-style with `---` between documents; XML uses the
+`jjq-xml` mapping (`@attributes`, `#text`, repeated sibling arrays). `-c`/`--tab`/`-j`/`-S`
 apply to JSON output only; `--indent N` sets the YAML indent width (1-10).
+`-P`/`--threads` only engage for regular JSON files >= 1 MiB (not slurp, raw
+input, null input, YAML/XML, or stdin); output is byte-identical to sequential
+mode and falls back sequentially from the first failed chunk on multi-line
+JSON, malformed records, or runtime errors.
 
 ### Examples
 
@@ -704,6 +712,15 @@ printf 'spec:\n  replicas: 2\n' | jjq --input-format yaml --output-format yaml '
 echo '{"spec":{"replicas":2}}' | jjq --output-format yaml '.'
 # spec:
 #   replicas: 2
+
+# Query XML and emit XML
+echo '<root><item x="1">hello</item></root>' | jjq --input-format xml -c '.root.item'
+# {"@x":"1","#text":"hello"}
+echo '{"root":{"item":"hello"}}' | jjq --output-format xml '.'
+# <root><item>hello</item></root>
+
+# Filter a large NDJSON file in parallel
+jjq -P -c 'select(.retweet_count > 100) | {id, user: .user.screen_name}' tweets.ndjson
 ```
 
 ## Performance
@@ -804,6 +821,25 @@ GraalVM native-image comparison on the 14MB production file (hyperfine, best of 
 | **Identity round-trip** (parse + serialize) | 245 ms | **213 ms** | **jjq 15% faster** |
 
 For CLI one-shot usage, jq 1.8.1's C parser is ~36% faster on parse-dominated workloads. jjq wins on full round-trips (parse + serialize) due to faster serialization. The native-image binary is 15 MB vs jq's 36 KB.
+
+### CLI NDJSON Throughput (Issue #314)
+
+Temurin 27.0.0+35, Ryzen 7 7800X3D (16 logical CPUs), 1.07 GiB NDJSON
+(240,000 repeated twitter status records), hyperfine 1 warmup + 5 runs,
+output to `/dev/null`. `old` is the pre-#314 String/`println` CLI; `new-seq`
+is `--threads 1`; `new-par` is `-P` (default available CPUs up to 32).
+
+| Query | Old CLI | New sequential | New `-P` | New seq vs old | `-P` vs old |
+|---|---:|---:|---:|---:|---:|
+| `-c .` | 4.144 s | 2.534 s | **0.785 s** | **1.64×** | **5.28×** |
+| `-r .user.screen_name` | 1.117 s | 1.136 s | **0.341 s** | 0.98× | **3.27×** |
+| `-c 'select(.retweet_count > 100 and .lang == "ja") \| {id, user: .user.screen_name}'` | 1.452 s | 1.411 s | **0.438 s** | 1.03× | **3.31×** |
+
+The byte-buffered writer mainly accelerates output-heavy workloads (`-c .`);
+extraction/select rows are parse-bound and tie sequentially, while `-P`
+parallelizes them ~3.2× over the old CLI with byte-identical output. Fixture
+generated from the 100 `twitter.json` statuses repeated 2,400 times; raw JSON
+results recorded in the issue #314 benchmark log.
 
 **jjq's strength is the library use case** — parse once, query many times. A 14MB upload is parsed once and queried with dozens of jq expressions. The interning, zero-allocation queries, and pre-compiled bytecode VM amortize across all queries, achieving 3 ns field access with zero garbage. This is not measurable in CLI one-shot benchmarks where parse time dominates.
 
