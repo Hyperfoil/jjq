@@ -29,6 +29,7 @@ import java.util.Objects;
 public final class JjqJsonb implements Jsonb {
 
     private final JqMapper mapper;
+    private final JjqJsonbBridge bridge;
     private final JsonbConfig config;
     private final Charset charset;
     private final boolean strictIJSON;
@@ -42,10 +43,10 @@ public final class JjqJsonb implements Jsonb {
                 ? Charset.forName(name) : StandardCharsets.UTF_8;
         this.strictIJSON = Boolean.TRUE.equals(properties.get(JsonbConfig.STRICT_IJSON));
         this.formatting = Boolean.TRUE.equals(properties.get(JsonbConfig.FORMATTING));
-        JjqJsonbBridge bridge = new JjqJsonbBridge(this.config, provider);
+        this.bridge = new JjqJsonbBridge(this.config, provider);
 
         JqMapper.Builder builder = JqMapper.builder()
-                .bridge(bridge)
+                .bridge(this.bridge)
                 .generatedMappingsEnabled(false);
 
         boolean nullValues = booleanProperty(properties, JsonbConfig.NULL_VALUES, false);
@@ -239,6 +240,6 @@ public final class JjqJsonb implements Jsonb {
 
     @Override
     public void close() {
-        // No resources held.
+        bridge.close();
     }
 }

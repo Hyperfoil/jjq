@@ -137,7 +137,20 @@ public final class JjqJsonbBridge extends JsonbAnnotationBridge {
     private final ConcurrentHashMap<Type, ValueConverter<?>> typeAdapterConverters = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Class<?>, ValueConverter<?>> serializerConverters = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Class<?>, Object> numberFormatCache = new ConcurrentHashMap<>();
+    private final java.util.concurrent.ConcurrentLinkedQueue<JjqJsonbComponentCreator.ComponentHandle<?>> managedHandles =
+            new java.util.concurrent.ConcurrentLinkedQueue<>();
     private static final Object NO_CONVERTER = new Object();
+    private static final boolean CDI_AVAILABLE = isCdiAvailable();
+
+    private static boolean isCdiAvailable() {
+        try {
+            Class.forName("jakarta.enterprise.inject.spi.CDI", false,
+                    JjqJsonbBridge.class.getClassLoader());
+            return true;
+        } catch (ClassNotFoundException | LinkageError e) {
+            return false;
+        }
+    }
 
     private static final class ComponentCreators {
         static final List<JjqJsonbComponentCreator> LIST = load();
@@ -160,16 +173,44 @@ public final class JjqJsonbBridge extends JsonbAnnotationBridge {
     protected Object instantiate(Class<?> type, String where) {
         Object cached = instances.get(type);
         if (cached != null) return cached;
+        JjqJsonbComponentCreator.ComponentHandle<?> handle = null;
         for (JjqJsonbComponentCreator creator : ComponentCreators.LIST) {
-            Object created = creator.getOrCreateComponent(type);
-            if (created != null) {
-                Object previous = instances.putIfAbsent(type, created);
-                return previous != null ? previous : created;
+            handle = creator.createComponent(type);
+            if (handle != null) break;
+        }
+        if (handle == null && CDI_AVAILABLE) {
+            handle = CdiComponentCreator.create(type);
+        }
+        if (handle != null) {
+            Object created = handle.instance();
+            Object previous = instances.putIfAbsent(type, created);
+            if (previous != null) {
+                closeQuietly(handle);
+                return previous;
             }
+            managedHandles.add(handle);
+            return created;
         }
         Object created = super.instantiate(type, where);
-        instances.putIfAbsent(type, created);
-        return created;
+        Object previous = instances.putIfAbsent(type, created);
+        return previous != null ? previous : created;
+    }
+
+    /** Release any container-managed components created for this JSON-B instance. */
+    void close() {
+        JjqJsonbComponentCreator.ComponentHandle<?> handle;
+        while ((handle = managedHandles.poll()) != null) {
+            closeQuietly(handle);
+        }
+        instances.clear();
+    }
+
+    private static void closeQuietly(JjqJsonbComponentCreator.ComponentHandle<?> handle) {
+        try {
+            handle.close();
+        } catch (Exception ignored) {
+            // Continue releasing remaining managed components.
+        }
     }
 
     /**

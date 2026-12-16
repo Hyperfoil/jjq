@@ -29,4 +29,28 @@ public final class JjqQuarkusJsonbComponentCreator implements JjqJsonbComponentC
         }
         return null;
     }
+
+    @Override
+    public <T> ComponentHandle<T> createComponent(Class<T> type) {
+        ArcContainer container = Arc.container();
+        if (container == null) {
+            return null;
+        }
+        InstanceHandle<T> handle = container.instance(type);
+        if (!handle.isAvailable()) {
+            return null;
+        }
+        T instance = handle.get();
+        return new ComponentHandle<>() {
+            @Override
+            public T instance() {
+                return instance;
+            }
+
+            @Override
+            public void close() {
+                handle.close();
+            }
+        };
+    }
 }

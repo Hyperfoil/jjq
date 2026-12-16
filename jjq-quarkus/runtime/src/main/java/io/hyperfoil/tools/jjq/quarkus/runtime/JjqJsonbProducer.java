@@ -3,6 +3,7 @@ package io.hyperfoil.tools.jjq.quarkus.runtime;
 import io.hyperfoil.tools.jjq.jsonb.JjqJsonbProvider;
 import io.quarkus.jsonp.JsonProviderHolder;
 import jakarta.annotation.Priority;
+import jakarta.enterprise.inject.Disposes;
 import jakarta.enterprise.inject.Produces;
 import jakarta.enterprise.inject.Reserve;
 import jakarta.inject.Singleton;
@@ -41,5 +42,19 @@ public class JjqJsonbProducer {
                 .withProvider(JsonProviderHolder.jsonProvider())
                 .withConfig(config)
                 .build();
+    }
+
+    /**
+     * Close the managed {@link Jsonb} instance when the container shuts down
+     * so any dependent component handles are released cleanly.
+     *
+     * @param jsonb the produced instance to close
+     */
+    public void closeJsonb(@Disposes Jsonb jsonb) {
+        try {
+            jsonb.close();
+        } catch (Exception ignored) {
+            // Shutdown cleanup.
+        }
     }
 }

@@ -42,21 +42,30 @@ with `JsonbException`.
 
 ## Official TCK
 
-The module runs `jakarta.json.bind:jakarta.json.bind-tck:3.0.4` directly via
-Surefire `dependenciesToScan`:
+The module runs **all 42 test classes** of `jakarta.json.bind:jakarta.json.bind-tck:3.0.4`
+with zero exclusions:
+
+- **Surefire (`mvn -pl jjq-jsonb test`)**: 39 core TCK classes + both CDI TCK
+  classes (`AdaptersCustomizationCDITest`, `SerializersCustomizationCDITest`,
+  backed by Weld SE in test scope) — **294 tests run, 288 passed, 6 skipped**
+  (the six skips are upstream TCK `@Disabled` cases for Jakarta JSON-B API /
+  Platform TCK issues `#180`, `#102`, `#103`, `#347`).
+- **Failsafe (`mvn -pl jjq-jsonb verify`)**: runs `JSONBSigTest` against
+  `jakarta.json.bind.sig_3.0.0` (both static and reflection modes for all six
+  `jakarta.json.bind.*` API packages) — **1 test run, 1 passed**.
 
 ```bash
-mvn -pl jjq-jsonb test
+./mvnw -pl jjq-jsonb -am verify
 ```
 
-Current result: **292 tests run, 0 failures, 0 errors, 6 skipped** (the six
-skips are TCK `@Disabled` cases for upstream JSON-B API issues). The TCK's
-four CDI/EE integration tests (two `cdi.customizedmapping` tests using a
-CDI SE container) and the signature test are excluded from the standalone
-runner (`**/cdi/**`, `**/signaturetest/**`) because they require a CDI
-container rather than a plain JSON-B provider. CDI component creation is
-covered by the `jjq-quarkus` integration (`JjqJsonbComponentCreator` wired
-to ArC) and its deployment tests.
+Combined TCK result: **42 / 42 classes, 295 tests run, 0 failures, 0 errors,
+6 upstream skips**. CI runs `./mvnw -B verify` on JDK 23 and JDK 25, so the
+complete TCK executes automatically on every build.
+
+Standard Jakarta CDI support (`CDI.current().getBeanManager()`, with
+`CreationalContext` cleanup on `Jsonb.close()`) is loaded only when
+`jakarta.enterprise.inject.spi.CDI` is present on the classpath, keeping
+`jjq-jsonb` free of any runtime CDI dependency in standalone applications.
 
 ## Quarkus drop-in
 
@@ -64,5 +73,6 @@ to ArC) and its deployment tests.
 that overrides Quarkus's default Yasson producer when the JSON-B capability
 is present. It delegates `JsonbConfig` creation to Quarkus's ordered
 `@All List<JsonbConfigCustomizer>` producer, lets application `Jsonb`/
-`JsonbConfig` producers win (`@Reserve @Priority(1)`), and resolves
-adapters/serializers/deserializers through ArC.
+`JsonbConfig` producers win (`@Reserve @Priority(1)`), resolves
+adapters/serializers/deserializers through ArC, and releases dependent
+component handles when `Jsonb.close()` runs.
