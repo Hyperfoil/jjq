@@ -62,6 +62,14 @@ List<JqValue> names = JqProgram.compile(".[].metadata.name").applyAll((JqValue) 
 - **Flow and block styles** — both supported (`{a: 1}` and `a: 1`)
 - **Round-trip to JSON** — parse YAML, then `toJsonString()` for JSON output
 
+## Plain-scalar quotes
+
+YAML 1.2 treats `'` and `"` as indicators only at the start of a scalar.
+Inside a plain scalar they are ordinary characters, so `: ` still starts a
+mapping value and ` #` still starts a comment. Quote the whole scalar or use
+a block scalar (`- |`) when a shell command or message contains those
+sequences literally.
+
 ## Emitting YAML
 
 ```java

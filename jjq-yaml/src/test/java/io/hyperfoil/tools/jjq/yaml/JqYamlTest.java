@@ -1118,4 +1118,33 @@ class JqYamlTest {
         assertEquals("none-yet", item.getField("note").stringValue());
         assertTrue(item.getField("empty").isNull());
     }
+
+    @Test
+    void quotesInsidePlainScalarsAreOrdinaryCharacters() {
+        // Issue #319: a quote is an indicator only as the first character of a
+        // scalar; quotes mid plain scalar must not hide a following `: ` or
+        // comment indicator.
+        JqValue sed = JqYaml.parse("- sed -n 's/^Main-Class: x//p' f\n");
+        assertEquals(1, sed.size());
+        assertEquals("x//p' f", sed.getElement(0)
+                .getField("sed -n 's/^Main-Class").stringValue());
+
+        JqValue say = JqYaml.parse("- say \"a: b\" now\n");
+        assertEquals("b\" now", say.getElement(0).getField("say \"a").stringValue());
+
+        JqValue echo = JqYaml.parse("- echo a: b\n");
+        assertEquals("b", echo.getElement(0).getField("echo a").stringValue());
+
+        // Malformed plain-scalar mappings stay errors.
+        assertThrows(YamlParseException.class,
+                () -> JqYaml.parse("- sed -n 's/^Main-Class: *//p' f\n"));
+        assertThrows(YamlParseException.class,
+                () -> JqYaml.parse("k: it's a: b, isn't it\n"));
+
+        // The same rule applies to trailing comments after a mid-scalar quote.
+        assertEquals("it's a",
+                JqYaml.parse("k: it's a # comment\n").getField("k").stringValue());
+        assertEquals("say \"a",
+                JqYaml.parse("k: say \"a # b\" now\n").getField("k").stringValue());
+    }
 }

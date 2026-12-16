@@ -120,7 +120,13 @@ class YamlDifferentialTest {
                 "a: 1.5\nb: -2.25\nc: .5\nd: 1.\ne: 1e5\nf: 1E+5\n",
                 "a: .inf\nb: -.Inf\nc: .NAN\n",
                 // lookalikes that stay strings
-                "a: 1_000\nb: 1:20\nc: hello world\nd: 12abc\n"
+                "a: 1_000\nb: 1:20\nc: hello world\nd: 12abc\n",
+                // issue #319: quotes mid plain scalar are ordinary characters
+                "- sed -n 's/^Main-Class: x//p' f\n",
+                "- say \"a: b\" now\n",
+                "- echo a: b\n",
+                "k: it's a # comment\n",
+                "k: say \"a # b\" now\n"
         );
     }
 
@@ -281,7 +287,10 @@ class YamlDifferentialTest {
                 // alignment ("mapping values are not allowed here")
                 "a: 1\n  b: 2\n",
                 "- name: x\n    sub: 1\n",
-                "key: a\n  continued: x\n"
+                "key: a\n  continued: x\n",
+                // issue #319: malformed plain-scalar mappings
+                "- sed -n 's/^Main-Class: *//p' f\n",
+                "k: it's a: b, isn't it\n"
                 // NOTE: `? complex` keys parse in SnakeYAML but are rejected here
                 // (documented limitation, matching today's effective behavior)
         };

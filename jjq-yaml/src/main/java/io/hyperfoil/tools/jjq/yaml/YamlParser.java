@@ -627,22 +627,7 @@ final class YamlParser {
                 || first.startsWith("... ") || first.startsWith("...\t")) {
             return LINE_MARKER;
         }
-        boolean sq = false, dq = false;
-        int depth = 0;
-        for (int i = 0; i < first.length(); i++) {
-            char c = first.charAt(i);
-            if (c == '\'' && !dq) sq = !sq;
-            else if (c == '"' && !sq) dq = !dq;
-            else if ((c == '[' || c == '{') && !sq && !dq) depth++;
-            else if ((c == ']' || c == '}') && !sq && !dq && depth > 0) depth--;
-            else if (c == ':' && !sq && !dq && depth == 0) {
-                if (i + 1 >= first.length() || first.charAt(i + 1) == ' '
-                        || first.charAt(i + 1) == '\t') {
-                    return LINE_MAP;
-                }
-            }
-        }
-        return LINE_PLAIN;
+        return findMappingColon(first) >= 0 ? LINE_MAP : LINE_PLAIN;
     }
 
     /** True when `---`/`...` opens at p with a space/tab/EOL boundary at e. */
@@ -690,19 +675,106 @@ final class YamlParser {
             }
             return line;
         }
+        int start = commentStart(line);
+        return start < 0 ? line : line.substring(0, start).stripTrailing();
+    }
+
+    /**
+     * Index of a trailing ` #comment` in a line, or -1. YAML 1.2: a quote
+     * opens a quoted scalar only at the start of a scalar node (after
+     * indentation, `- `/`? `/`: ` indicators, mapping colon, flow
+     * delimiters, or tag/anchor properties); inside a plain scalar quotes are
+     * ordinary characters and do not suspend the comment rule.
+     */
+    private static int commentStart(String line) {
         boolean sq = false, dq = false, esc = false;
+        boolean nodeStart = true, inPlain = false, inProperty = false;
+        int flowDepth = 0;
         for (int i = 0; i < line.length(); i++) {
             char c = line.charAt(i);
-            if (esc) esc = false;
-            else if (c == '\\' && dq) esc = true;
-            else if (c == '\'' && !dq) sq = !sq;
-            else if (c == '"' && !sq) dq = !dq;
-            else if (c == '#' && !sq && !dq && i > 0
+            if (sq) {
+                if (c == '\'') {
+                    if (i + 1 < line.length() && line.charAt(i + 1) == '\'') {
+                        i++;
+                    } else {
+                        sq = false;
+                    }
+                }
+                continue;
+            }
+            if (dq) {
+                if (esc) esc = false;
+                else if (c == '\\') esc = true;
+                else if (c == '"') dq = false;
+                continue;
+            }
+            if (c == '#' && i > 0
                     && (line.charAt(i - 1) == ' ' || line.charAt(i - 1) == '\t')) {
-                return line.substring(0, i).stripTrailing();
+                return i;
+            }
+            if (c == ' ' || c == '\t') {
+                if (inProperty) {
+                    inProperty = false;
+                    nodeStart = true;
+                }
+                continue;
+            }
+            if (inProperty) continue;
+            if (nodeStart) {
+                if (c == '\'' || c == '"') {
+                    if (c == '\'') sq = true;
+                    else dq = true;
+                    nodeStart = false;
+                    inPlain = false;
+                    continue;
+                }
+                if (c == '!' || c == '&') {
+                    inProperty = true;
+                    nodeStart = false;
+                    continue;
+                }
+                if ((c == '-' || c == '?') && isSpaceCharAt(line, i + 1)) {
+                    continue; // sequence/explicit-key indicator keeps node start
+                }
+                if (c == ':' && isSpaceCharAt(line, i + 1)) {
+                    continue; // empty key / value position keeps node start
+                }
+                if (c == '[' || c == '{') {
+                    flowDepth++;
+                    continue;
+                }
+                nodeStart = false;
+                inPlain = true;
+                continue;
+            }
+            boolean colonDelimiter = c == ':'
+                    && (flowDepth > 0 || isSpaceCharAt(line, i + 1));
+            if (colonDelimiter) {
+                nodeStart = true;
+                inPlain = false;
+                continue;
+            }
+            if (flowDepth > 0) {
+                if (c == ',') {
+                    nodeStart = true;
+                    inPlain = false;
+                } else if (c == '[' || c == '{') {
+                    flowDepth++;
+                    nodeStart = true;
+                    inPlain = false;
+                } else if (c == ']' || c == '}') {
+                    flowDepth--;
+                    nodeStart = false;
+                    inPlain = flowDepth == 0;
+                }
             }
         }
-        return line;
+        return -1;
+    }
+
+    private static boolean isSpaceCharAt(String text, int index) {
+        return index >= text.length() || text.charAt(index) == ' '
+                || text.charAt(index) == '\t';
     }
 
     // ========================================================================
@@ -1027,21 +1099,64 @@ final class YamlParser {
                 start = j;
             }
         }
+        // YAML 1.2: a quote is an indicator only at the start of a scalar.
+        // Inside a plain scalar it is an ordinary character, so quotes that
+        // appear after the first plain-scalar character must not suspend the
+        // top-level `: ` mapping-separator rule. Skip leading whitespace and
+        // any tag/anchor property tokens to find the actual scalar start.
+        int scalarStart = start;
+        if (trackQuotes) {
+            while (scalarStart < e
+                    && (d[scalarStart] == ' ' || d[scalarStart] == '\t')) scalarStart++;
+            for (;;) {
+                if (scalarStart >= e) break;
+                byte c = d[scalarStart];
+                if (c != '&' && c != '!') break;
+                while (scalarStart < e && d[scalarStart] != ' ' && d[scalarStart] != '\t') {
+                    scalarStart++;
+                }
+                while (scalarStart < e
+                        && (d[scalarStart] == ' ' || d[scalarStart] == '\t')) scalarStart++;
+            }
+        }
         for (int i = start; i < e; i++) {
             byte c = d[i];
             if (trackQuotes) {
-                if (esc) esc = false;
-                else if (c == '\\' && dq) esc = true;
-                else if (c == '\'' && !dq) sq = !sq;
-                else if (c == '"' && !sq) dq = !dq;
-            }
-            if (!sq && !dq) {
-                if (c == '[' || c == '{') depth++;
-                else if ((c == ']' || c == '}') && depth > 0) depth--;
-                else if (c == ':' && depth == 0) {
-                    if (i + 1 >= e || d[i + 1] == ' ' || d[i + 1] == '\t') {
-                        return i;
+                if (esc) {
+                    esc = false;
+                    continue;
+                }
+                if (sq) {
+                    if (c == '\'') {
+                        if (i + 1 < e && d[i + 1] == '\'') {
+                            i++;
+                        } else {
+                            sq = false;
+                        }
                     }
+                    continue;
+                }
+                if (dq) {
+                    if (c == '\\') esc = true;
+                    else if (c == '"') dq = false;
+                    continue;
+                }
+                if (c == '\'' || c == '"') {
+                    // A quote opens a quoted scalar only at scalar start (or
+                    // anywhere inside a flow collection, preserving existing
+                    // flow bracket tracking).
+                    if (i == scalarStart || depth > 0) {
+                        if (c == '\'') sq = true;
+                        else dq = true;
+                        continue;
+                    }
+                }
+            }
+            if (c == '[' || c == '{') depth++;
+            else if ((c == ']' || c == '}') && depth > 0) depth--;
+            else if (c == ':' && depth == 0) {
+                if (i + 1 >= e || d[i + 1] == ' ' || d[i + 1] == '\t') {
+                    return i;
                 }
             }
         }
@@ -1074,22 +1189,62 @@ final class YamlParser {
                 start = j;
             }
         }
+        int scalarStart = start;
+        if (trackQuotes) {
+            while (scalarStart < text.length()
+                    && (text.charAt(scalarStart) == ' ' || text.charAt(scalarStart) == '\t')) {
+                scalarStart++;
+            }
+            for (;;) {
+                if (scalarStart >= text.length()) break;
+                char c = text.charAt(scalarStart);
+                if (c != '&' && c != '!') break;
+                while (scalarStart < text.length() && text.charAt(scalarStart) != ' '
+                        && text.charAt(scalarStart) != '\t') {
+                    scalarStart++;
+                }
+                while (scalarStart < text.length()
+                        && (text.charAt(scalarStart) == ' ' || text.charAt(scalarStart) == '\t')) {
+                    scalarStart++;
+                }
+            }
+        }
         for (int i = start; i < text.length(); i++) {
             char c = text.charAt(i);
             if (trackQuotes) {
-                if (esc) esc = false;
-                else if (c == '\\' && dq) esc = true;
-                else if (c == '\'' && !dq) sq = !sq;
-                else if (c == '"' && !sq) dq = !dq;
-            }
-            if (!sq && !dq) {
-                if (c == '[' || c == '{') depth++;
-                else if ((c == ']' || c == '}') && depth > 0) depth--;
-                else if (c == ':' && depth == 0) {
-                    if (i + 1 >= text.length() || text.charAt(i + 1) == ' '
-                            || text.charAt(i + 1) == '\t') {
-                        return i;
+                if (esc) {
+                    esc = false;
+                    continue;
+                }
+                if (sq) {
+                    if (c == '\'') {
+                        if (i + 1 < text.length() && text.charAt(i + 1) == '\'') {
+                            i++;
+                        } else {
+                            sq = false;
+                        }
                     }
+                    continue;
+                }
+                if (dq) {
+                    if (c == '\\') esc = true;
+                    else if (c == '"') dq = false;
+                    continue;
+                }
+                if (c == '\'' || c == '"') {
+                    if (i == scalarStart || depth > 0) {
+                        if (c == '\'') sq = true;
+                        else dq = true;
+                        continue;
+                    }
+                }
+            }
+            if (c == '[' || c == '{') depth++;
+            else if ((c == ']' || c == '}') && depth > 0) depth--;
+            else if (c == ':' && depth == 0) {
+                if (i + 1 >= text.length() || text.charAt(i + 1) == ' '
+                        || text.charAt(i + 1) == '\t') {
+                    return i;
                 }
             }
         }
@@ -1698,18 +1853,92 @@ final class YamlParser {
      */
     private static int commentStart(byte[] d, int s, int e) {
         boolean sq = false, dq = false, esc = false;
+        boolean nodeStart = true, inPlain = false, inProperty = false;
+        int flowDepth = 0;
         for (int i = s; i < e; i++) {
             byte c = d[i];
-            if (esc) esc = false;
-            else if (c == '\\' && dq) esc = true;
-            else if (c == '\'' && !dq) sq = !sq;
-            else if (c == '"' && !sq) dq = !dq;
-            else if (c == '#' && !sq && !dq && i > s
+            if (sq) {
+                if (c == '\'') {
+                    if (i + 1 < e && d[i + 1] == '\'') {
+                        i++;
+                    } else {
+                        sq = false;
+                    }
+                }
+                continue;
+            }
+            if (dq) {
+                if (esc) esc = false;
+                else if (c == '\\') esc = true;
+                else if (c == '"') dq = false;
+                continue;
+            }
+            if (c == '#' && i > s
                     && (d[i - 1] == ' ' || d[i - 1] == '\t')) {
                 return i;
             }
+            if (c == ' ' || c == '\t') {
+                if (inProperty) {
+                    inProperty = false;
+                    nodeStart = true;
+                }
+                continue;
+            }
+            if (inProperty) continue;
+            if (nodeStart) {
+                if (c == '\'' || c == '"') {
+                    if (c == '\'') sq = true;
+                    else dq = true;
+                    nodeStart = false;
+                    inPlain = false;
+                    continue;
+                }
+                if (c == '!' || c == '&') {
+                    inProperty = true;
+                    nodeStart = false;
+                    continue;
+                }
+                if ((c == '-' || c == '?') && isSpaceByteAt(d, i + 1, e)) {
+                    continue;
+                }
+                if (c == ':' && isSpaceByteAt(d, i + 1, e)) {
+                    continue;
+                }
+                if (c == '[' || c == '{') {
+                    flowDepth++;
+                    continue;
+                }
+                nodeStart = false;
+                inPlain = true;
+                continue;
+            }
+            boolean colonDelimiter = c == ':'
+                    && (flowDepth > 0 || isSpaceByteAt(d, i + 1, e));
+            if (colonDelimiter) {
+                nodeStart = true;
+                inPlain = false;
+                continue;
+            }
+            if (flowDepth > 0) {
+                if (c == ',') {
+                    nodeStart = true;
+                    inPlain = false;
+                } else if (c == '[' || c == '{') {
+                    flowDepth++;
+                    nodeStart = true;
+                    inPlain = false;
+                } else if (c == ']' || c == '}') {
+                    flowDepth--;
+                    nodeStart = false;
+                    inPlain = flowDepth == 0;
+                }
+            }
         }
         return e;
+    }
+
+    private static boolean isSpaceByteAt(byte[] d, int index, int e) {
+        return index >= e || d[index] == ' ' || d[index] == '\t';
     }
 
     /** True when a trailing odd-backslash + tab gap needs the String path (DE56). */

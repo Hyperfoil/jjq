@@ -4,6 +4,15 @@
 
 ### Changes
 
+- `jjq-yaml`: YAML 1.2 plain-scalar quote handling (issue #319). A `'` or
+  `"` inside a plain scalar is now an ordinary character and no longer
+  suppresses the `: ` mapping-separator or ` #` comment rules. Inputs such as
+  `- sed -n 's/^Main-Class: x//p' f` now parse as mappings and malformed forms
+  such as `k: it's a: b, isn't it` are rejected, matching PyYAML/SnakeYAML
+  (including comment boundaries after mid-scalar quotes). **Compatibility
+  note:** previously accepted unquoted shell-command scalars can change shape
+  or become errors; quote the whole scalar or use a block scalar (`- |`) for
+  literal text.
 - `jjq-mapper` / `jjq-mapper-processor`: `@JqName` on a non-public field
   with no public accessors now explicitly opts the field into mapping
   (issue #318), matching `@JsonProperty` behavior on both the generated and
