@@ -591,6 +591,114 @@ public interface AnnotationBridge {
     }
 
     /**
+     * Whether this bridge supplies type converters for built-in scalar/JDK
+     * kinds (date, calendar, timezone, byte[], numbers, JSON-P values, ...).
+     * Bridges whose {@link #resolveTypeConverter(Class)} participates in
+     * built-in conversion override this so mapper hot-path kind switches do
+     * not skip them.
+     *
+     * @return true when bridge converters replace built-in scalar handling
+     */
+    default boolean convertsBuiltinTypes() {
+        return false;
+    }
+
+    /**
+     * Whether POJO deserialization should invoke setters in JSON document
+     * key order rather than reflection field order (JSON-B spec ordering).
+     *
+     * @param type the mapped POJO type
+     * @return true to bind present properties in document order
+     */
+    default boolean bindInDocumentOrder(Class<?> type) {
+        return false;
+    }
+
+    /**
+     * Whether constructing {@code type} must use a public no-arg constructor
+     * (JSON-B default instantiation rules) and reject interfaces/abstract
+     * types without a polymorphic mapping.
+     *
+     * @param type the target type
+     * @return true to enforce public construction
+     */
+    default boolean requirePublicConstruction(Class<?> type) {
+        return false;
+    }
+
+    /**
+     * Whether all non-delegating creator parameters are implicitly required
+     * (JSON-B {@code JsonbConfig.withCreatorParametersRequired(true)}).
+     *
+     * @return true to require every creator parameter
+     */
+    default boolean requireAllCreatorParameters() {
+        return false;
+    }
+
+    /**
+     * Whether duplicate wire property names must be rejected at mapping time
+     * (JSON-B property uniqueness rule).
+     *
+     * @return true to reject duplicate serialized property names
+     */
+    default boolean rejectDuplicatePropertyNames() {
+        return false;
+    }
+
+    /**
+     * Whether to discover properties backed solely by public accessor methods
+     * with no matching field (JSON-B accessor-only properties).
+     *
+     * @return true to synthesize accessor-only field mappings
+     */
+    default boolean discoverAccessorProperties() {
+        return false;
+    }
+
+    /**
+     * Whether JSON-B style chained polymorphic type-info annotations along a
+     * single superclass/interface lineage are supported and unrelated
+     * polymorphic ancestors are rejected.
+     *
+     * @return true to resolve full type-info chains
+     */
+    default boolean supportsTypeInfoChain() {
+        return false;
+    }
+
+    /**
+     * Whether this bridge requires circular-reference detection during
+     * serialization (JSON-B spec: fail with a clear exception instead of
+     * overflowing the stack on self-referential object graphs).
+     *
+     * @return true to detect serialization cycles
+     */
+    default boolean detectCircularReferences() {
+        return false;
+    }
+
+    /**
+     * Metadata passed to a bridge-supplied property comparator: the Java
+     * property name, final wire name, and inheritance depth (0 = mapped
+     * class, 1 = superclass, ...).
+     */
+    record PropertyOrderKey(String javaName, String jsonName, int declaringDepth) {}
+
+    /**
+     * Mapper-level serialization property ordering when the type has no
+     * explicit native or bridge {@code @JqOrder}/{@code @JsonPropertyOrder}
+     * annotation. Null keeps the mapper's existing declaration/alphabetical
+     * ordering.
+     *
+     * @param type the mapped type
+     * @return comparator over property keys, or null for no bridge ordering
+     */
+    default java.util.Comparator<PropertyOrderKey> propertyOrder(Class<?> type) {
+        return null;
+    }
+
+    /**
      * Whether a bridge visibility strategy governs the mapped type. Used by
      * direct-reader eligibility to keep strategy-driven access on the
      * reflective path.

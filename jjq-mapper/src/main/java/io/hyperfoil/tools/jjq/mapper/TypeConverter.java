@@ -329,8 +329,7 @@ public final class TypeConverter {
                         value == null ? JqNull.NULL : value, mapper);
             }
         }
-        if (mapper != null && mapper.hasBridgeTypeConverters()
-                && mayHaveBridgeTypeConverter(targetType, kind)) {
+        if (mapper != null && mapper.hasBridgeTypeConverters()) {
             ValueConverter<?> bridged = mapper.bridgeTypeConverterFor(targetType);
             if (bridged != null) {
                 return ((ValueConverter) bridged).fromJqValue(
@@ -1424,8 +1423,7 @@ public final class TypeConverter {
             }
         }
         Kind kind = resolveKind(targetType, genericType);
-        if (mapper != null && mapper.hasBridgeTypeConverters()
-                && mayHaveBridgeTypeConverter(targetType, kind)) {
+        if (mapper != null && mapper.hasBridgeTypeConverters()) {
             ValueConverter<?> bridged = mapper.bridgeTypeConverterFor(targetType);
             if (bridged != null) {
                 return ((ValueConverter) bridged).fromJqValue(
@@ -1444,6 +1442,10 @@ public final class TypeConverter {
                     || KeyPolyMapping.resolveKeyConfig(targetType) != null
                     || PolyMapping.resolvePolyConfig(targetType, mapper.bridges()) != null) {
                 return mapper.fromJqValue(value, targetType);
+            }
+            if (mapper.requiresPublicConstruction(targetType)) {
+                throw new JqMapperException("Cannot instantiate interface or abstract type "
+                        + targetType.getName());
             }
         }
         // True fallback — unknown type
@@ -2383,6 +2385,7 @@ public final class TypeConverter {
     @SuppressWarnings({"unchecked", "rawtypes"})
     private static java.util.Collection<Object> newListFor(Class<?> targetType, int size) {
         if (targetType == java.util.LinkedList.class) return new java.util.LinkedList<>();
+        if (targetType == java.util.PriorityQueue.class) return new java.util.PriorityQueue<>(Math.max(size, 1));
         if (targetType == java.util.Queue.class || targetType == java.util.Deque.class
                 || targetType == java.util.ArrayDeque.class
                 || (java.util.Queue.class.isAssignableFrom(targetType)

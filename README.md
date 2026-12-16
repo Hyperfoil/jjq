@@ -18,6 +18,7 @@ jjq provides a complete jq filter engine with zero native dependencies, making i
 - **Structural diff** — `jjq-core` computes strict RFC 6902 patches over `JqValue` (plus apply, lenient comparison reports, and jq-style rendering)
 - **Record and POJO data binding** — `jjq-mapper` maps `JqValue` to/from Java types with `@JqName`, `@JqAccess`, `@JqVisibility`, `@JqInclude`, `@JqNaming`, `@JqConverter`, `@JqAdapter`, `@JqEnum`, and Jackson/JSON-B annotation bridges
 - **Jakarta EE integration** — `jjq-jakarta` module provides Hibernate persistence (BYTEA + JSONB), JPA `AttributeConverter`, JAX-RS body/param providers, and JSON-B serializers
+- **Jakarta JSON-B 3.0 provider** — `jjq-jsonb` implements the JSON-B SPI and passes the standalone JSON-B 3.0 TCK (292 tests, 0 failures/errors; 6 upstream-disabled skips); drop-in Quarkus CDI `Jsonb` support honors `JsonbConfigCustomizer` and ArC-injected components
 - **Jackson Module** — `jjq-jackson` (Jackson 3, `tools.jackson.*`) includes `JqValueModule` for native `JqValue` serialization in POJOs via `JsonMapper`
 - **Jackson migration compat** — `path()`, `isMissingNode()`, `asText(default)` aliases; nested builders (`putObject`/`putArray`); annotation bridges for transparent adoption
 - **Multiple JSON adapters** — Jackson, fastjson2, and byte[] adapters with lazy zero-copy conversion
@@ -36,6 +37,7 @@ jjq provides a complete jq filter engine with zero native dependencies, making i
 | `jjq-mapper-processor` | Compile-time annotation processor for `jjq-mapper` — generates optimized mappings (~28x faster than Jackson 3 on pre-parsed records) |
 | `jjq-mapper-jackson` | Bridges Jackson annotations (`@JsonProperty`, `@JsonIgnore`, `@JsonInclude`) into jjq-mapper — one bridge for Jackson 2.x and 3.x |
 | `jjq-mapper-jsonb` | Bridges JSON-B annotations (`@JsonbProperty`, `@JsonbTransient`, `@JsonbNillable`, `@JsonbTypeInfo`, `@JsonbPropertyOrder`, `@JsonbDateFormat`, `@JsonbTypeAdapter`, `@JsonbVisibility`, `@JsonbNumberFormat`, and more) into jjq-mapper |
+| `jjq-jsonb` | Jakarta JSON-B 3.0 provider (`JsonbProvider`/`JsonbBuilder`/`Jsonb`) backed by jjq-mapper — TCK-compliant standalone and Quarkus drop-in |
 | `jjq-yaml` | Dependency-free native YAML parsing into `JqValue` trees plus block-style emission — enables jq queries over YAML documents |
 | `jjq-xml` | Dependency-free JDK-StAX XML parsing into `JqValue` trees plus emission — enables jq queries over XML documents |
 | `jjq-schema` | Zero-dependency JSON Schema validation (2020-12 subset, draft-07 compatible) — compile once, validate across documents and threads |
@@ -592,13 +594,12 @@ public Response search(@QueryParam("filter") JqValue filter) {  // ParamConverte
 }
 ```
 
-**JSON-B support** — for environments using JSON-B instead of Jackson:
+**JSON-B support** — use the `jjq-jsonb` provider or the `JqValue` serializers:
 
 ```java
-JsonbConfig config = new JsonbConfig()
+Jsonb jsonb = JsonbBuilder.create(new JsonbConfig()
     .withSerializers(new JqValueJsonbSerializer())
-    .withDeserializers(new JqValueJsonbDeserializer());
-Jsonb jsonb = JsonbBuilder.create(config);
+    .withDeserializers(new JqValueJsonbDeserializer()));
 ```
 
 See the [jjq-jakarta README](jjq-jakarta/README.md) for full setup details, including

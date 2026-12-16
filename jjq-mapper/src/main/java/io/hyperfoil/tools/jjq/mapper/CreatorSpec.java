@@ -102,9 +102,15 @@ record CreatorSpec(MethodHandle spreader, FieldMapping[] params, boolean delegat
                         && explicitName(parameters[0], bridges) == null);
         FieldMapping[] params = new FieldMapping[parameters.length];
         java.util.Set<String> required = new java.util.LinkedHashSet<>();
+        boolean requireAll = false;
+        if (!delegating) {
+            for (AnnotationBridge bridge : bridges) {
+                if (bridge.requireAllCreatorParameters()) { requireAll = true; break; }
+            }
+        }
         for (int i = 0; i < parameters.length; i++) {
             params[i] = creatorParam(type, label, e, parameters[i], i, bridges, delegating);
-            if (!delegating && TypeConverter.isRequired(parameters[i], bridges)) {
+            if (!delegating && (requireAll || TypeConverter.isRequired(parameters[i], bridges))) {
                 required.add(params[i].jsonName());
             }
         }

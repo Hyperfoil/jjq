@@ -151,6 +151,8 @@ public final class JqMapper {
     private final ConcurrentHashMap<Class<?>, Object> bridgedTypeConverters =
             new ConcurrentHashMap<>();
     private final boolean hasBridgeTypeConverters;
+    private final boolean detectCircularReferences;
+    private final ThreadLocal<java.util.IdentityHashMap<Object, Boolean>> serializationStack;
     private static final Object NO_BRIDGE_TYPE_CONVERTER = new Object();
     // Resolved @JsonValue/@JsonCreator handlers per enum class (empty = none present).
     private final ConcurrentHashMap<Class<?>, Optional<TypeConverter.EnumHandlers>> enumHandlers =
@@ -254,6 +256,9 @@ public final class JqMapper {
         this.hasRegisteredConverters = !registeredConverters.isEmpty();
         this.hasBridgeTypeConverters = bridges != null
                 && bridges.stream().anyMatch(AnnotationBridge::supportsTypeConverters);
+        this.detectCircularReferences = bridges != null
+                && bridges.stream().anyMatch(AnnotationBridge::detectCircularReferences);
+        this.serializationStack = detectCircularReferences ? new ThreadLocal<>() : null;
         this.mixins = mixins;
         this.hasMixIns = !mixins.isEmpty();
         this.registeredMappings = List.copyOf(registeredMappings);
@@ -295,6 +300,8 @@ public final class JqMapper {
         this.registeredConverters = base.registeredConverters;
         this.hasRegisteredConverters = base.hasRegisteredConverters;
         this.hasBridgeTypeConverters = base.hasBridgeTypeConverters;
+        this.detectCircularReferences = base.detectCircularReferences;
+        this.serializationStack = base.serializationStack;
         this.mixins = base.mixins;
         this.hasMixIns = base.hasMixIns;
         this.registeredMappings = base.registeredMappings;
@@ -602,6 +609,15 @@ public final class JqMapper {
     /** Cheap guard: true when any bridge can supply whole-type converters. */
     boolean hasBridgeTypeConverters() {
         return hasBridgeTypeConverters;
+    }
+
+    /** True when any bridge requires public no-arg instantiation for {@code type}. */
+    boolean requiresPublicConstruction(Class<?> type) {
+        if (!hasBridgeTypeConverters) return false;
+        for (AnnotationBridge bridge : bridges) {
+            if (bridge.requirePublicConstruction(type)) return true;
+        }
+        return false;
     }
 
     /** Cached bridge-declared whole-type converter for a target type, or null. */
@@ -2607,6 +2623,36 @@ public final class JqMapper {
      */
     @SuppressWarnings("unchecked")
     public JqValue toJqValue(Object value) {
+        if (detectCircularReferences && value != null && tracksCycle(value)) {
+            java.util.IdentityHashMap<Object, Boolean> stack = serializationStack.get();
+            boolean owner = stack == null;
+            if (owner) {
+                stack = new java.util.IdentityHashMap<>();
+                serializationStack.set(stack);
+            }
+            if (stack.containsKey(value)) {
+                throw new JqMapperException("Circular reference detected while serializing "
+                        + value.getClass().getName());
+            }
+            stack.put(value, Boolean.TRUE);
+            try {
+                return toJqValueScoped(value);
+            } finally {
+                stack.remove(value);
+                if (owner) serializationStack.remove();
+            }
+        }
+        return toJqValueScoped(value);
+    }
+
+    private static boolean tracksCycle(Object value) {
+        return !(value instanceof String || value instanceof Number || value instanceof Boolean
+                || value instanceof Character || value instanceof Enum<?>
+                || value instanceof Class<?> || value instanceof JqValue);
+    }
+
+    @SuppressWarnings("unchecked")
+    private JqValue toJqValueScoped(Object value) {
         IdentityScope scope = IdentityScope.enterOwned();
         if (scope == null) return toJqValueInner(value);
         try {

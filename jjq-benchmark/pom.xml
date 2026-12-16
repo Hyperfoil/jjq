@@ -51,6 +51,18 @@
         </dependency>
         <dependency>
             <groupId>io.hyperfoil.tools</groupId>
+            <artifactId>jjq-jsonb</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.eclipse.yasson</groupId>
+            <artifactId>yasson</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.eclipse.parsson</groupId>
+            <artifactId>parsson</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>io.hyperfoil.tools</groupId>
             <artifactId>jjq-yaml</artifactId>
         </dependency>
         <dependency>

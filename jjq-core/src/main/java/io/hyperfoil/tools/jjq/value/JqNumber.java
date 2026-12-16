@@ -36,14 +36,23 @@ public final class JqNumber implements JqValue {
     // every numeric query materializes the identical BigDecimal the eager
     // constructor would have built, so behavior matches exactly.
     private final String deferredDigits;
+    // Explicit wire rendering for externally formatted numeric values
+    // (JSON-B float/double/BigDecimal scale preservation). Null for parsed
+    // and computed values so jq rendering rules stay unchanged.
+    private final String wireText;
 
     private JqNumber(long longVal, BigDecimal decimalVal, double rawDouble, boolean isLong,
                      String sourceText, boolean floatLexed) {
-        this(longVal, decimalVal, rawDouble, isLong, sourceText, floatLexed, null);
+        this(longVal, decimalVal, rawDouble, isLong, sourceText, floatLexed, null, null);
     }
 
     private JqNumber(long longVal, BigDecimal decimalVal, double rawDouble, boolean isLong,
                      String sourceText, boolean floatLexed, String deferredDigits) {
+        this(longVal, decimalVal, rawDouble, isLong, sourceText, floatLexed, deferredDigits, null);
+    }
+
+    private JqNumber(long longVal, BigDecimal decimalVal, double rawDouble, boolean isLong,
+                     String sourceText, boolean floatLexed, String deferredDigits, String wireText) {
         this.longVal = longVal;
         this.decimalVal = decimalVal;
         this.rawDouble = rawDouble;
@@ -51,6 +60,21 @@ public final class JqNumber implements JqValue {
         this.sourceText = sourceText;
         this.floatLexed = floatLexed;
         this.deferredDigits = deferredDigits;
+        this.wireText = wireText;
+    }
+
+    /**
+     * Create a numeric value with an explicit JSON wire spelling, preserving
+     * scale/trailing zeros (e.g. JSON-B renders {@code 0.0} as {@code 0.0}).
+     * Numeric semantics come from {@code value}; only JSON serialization uses
+     * {@code wireText}.
+     *
+     * @param value    the numeric value
+     * @param wireText the exact JSON number spelling
+     * @return a JqNumber carrying that spelling
+     */
+    public static JqNumber ofWire(BigDecimal value, String wireText) {
+        return new JqNumber(0, value, value.doubleValue(), false, null, true, null, wireText);
     }
 
     /**
@@ -61,7 +85,7 @@ public final class JqNumber implements JqValue {
      */
     public JqNumber withSourceText(String sourceText) {
         if (sourceText == this.sourceText) return this;
-        return new JqNumber(longVal, decimalVal, rawDouble, isLong, sourceText, floatLexed, deferredDigits);
+        return new JqNumber(longVal, decimalVal, rawDouble, isLong, sourceText, floatLexed, deferredDigits, wireText);
     }
 
     @Override
@@ -422,6 +446,7 @@ public final class JqNumber implements JqValue {
 
     @Override
     public String toJsonString() {
+        if (wireText != null) return wireText;
         if (isLong) return Long.toString(longVal);
         if (isSpecial()) {
             return "null"; // JSON: NaN and Infinity -> null
@@ -475,6 +500,10 @@ public final class JqNumber implements JqValue {
 
     @Override
     public void appendTo(StringBuilder sb) {
+        if (wireText != null) {
+            sb.append(wireText);
+            return;
+        }
         if (isLong) {
             sb.append(longVal);
             return;
@@ -507,6 +536,10 @@ public final class JqNumber implements JqValue {
 
     @Override
     public void appendTo(CharOutput out) {
+        if (wireText != null) {
+            out.append(wireText);
+            return;
+        }
         if (isLong) {
             out.append(longVal);
             return;
@@ -539,6 +572,10 @@ public final class JqNumber implements JqValue {
 
     @Override
     public void appendToBytes(BytOutput out) {
+        if (wireText != null) {
+            out.writeAsciiString(wireText);
+            return;
+        }
         if (isLong) {
             out.writeLong(longVal);
             return;

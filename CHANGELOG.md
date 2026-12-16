@@ -4,6 +4,24 @@
 
 ### Changes
 
+- `jjq-jsonb` / `jjq-quarkus`: Jakarta JSON-B 3.0 provider and Quarkus
+  drop-in integration (issue #317). New `jjq-jsonb` module implements
+  `JsonbProvider`, `JsonbBuilder`, and `Jsonb` backed by `JqMapper` +
+  `JsonbAnnotationBridge`: JSON-B 3.0 config defaults/options, naming and
+  ordering strategies, JSON-B visibility/accessor rules, date/calendar/time
+  zone and number formatting, binary strategies, strict I-JSON, adapters,
+  serializers/deserializers via JSON-P API-only tree adapters, JSON-P value
+  binding, optionals, generics, polymorphic type-info chains, and validation
+  rules (transient conflicts, duplicate names, creator constraints). The
+  official `jakarta.json.bind:jakarta.json.bind-tck:3.0.4` runs via Surefire
+  `dependenciesToScan` at **292 tests, 0 failures, 0 errors, 6 upstream
+  `@Disabled` skips**; CDI-only TCK tests and signature tests are excluded
+  from the standalone runner and documented in `jjq-jsonb/README.md`.
+  `jjq-quarkus` now ships the provider, registers a non-default CDI `Jsonb`
+  producer honoring `JsonbConfigCustomizer` beans, wires ArC injection for
+  adapter/serializer/deserializer components (CDI creator SPI), and
+  registers provider/component services for native image. Added
+  `JsonbProviderBenchmark` (jjq-jsonb vs Yasson 3 vs Jackson 3).
 - `jjq-core`: cold-path parse error diagnostics (issue #316). Added a
   throw-only `JsonDiagnostics` helper that rescans the input prefix for 1-based
   line and UTF-8 code-point column plus a capped expected/offending token

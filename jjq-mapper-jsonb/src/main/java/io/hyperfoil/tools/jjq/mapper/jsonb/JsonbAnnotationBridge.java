@@ -337,7 +337,7 @@ public class JsonbAnnotationBridge implements AnnotationBridge {
                 || type == java.time.ZonedDateTime.class;
     }
 
-    private static Class<?> elementType(AnnotatedElement element) {
+    protected static Class<?> elementType(AnnotatedElement element) {
         if (element instanceof MixedProperty mix && !mix.propertyElements().isEmpty()) {
             return elementType(mix.propertyElements().get(0));
         }
@@ -351,7 +351,7 @@ public class JsonbAnnotationBridge implements AnnotationBridge {
         return null;
     }
 
-    private static <A extends Annotation> A inheritedAnnotation(Class<?> type, Class<A> annotationType) {
+    protected static <A extends Annotation> A inheritedAnnotation(Class<?> type, Class<A> annotationType) {
         for (Class<?> level = type; level != null && level != Object.class;
                 level = level.getSuperclass()) {
             A ann = level.getAnnotation(annotationType);
@@ -406,7 +406,7 @@ public class JsonbAnnotationBridge implements AnnotationBridge {
      * conventional accessors (getter before setter). Mix-ins flatten their
      * property element lists in order.
      */
-    private static List<AnnotatedElement> selfThenAccessors(AnnotatedElement element) {
+    protected static List<AnnotatedElement> selfThenAccessors(AnnotatedElement element) {
         if (element instanceof MixedProperty mix) {
             var flattened = new ArrayList<AnnotatedElement>(8);
             for (AnnotatedElement raw : mix.propertyElements()) {
@@ -481,7 +481,7 @@ public class JsonbAnnotationBridge implements AnnotationBridge {
         return null;
     }
 
-    private static Class<?> getDeclaringClass(AnnotatedElement element) {
+    protected static Class<?> getDeclaringClass(AnnotatedElement element) {
         if (element instanceof MixedProperty mix) {
             for (AnnotatedElement raw : mix.propertyElements()) {
                 Class<?> declaring = getDeclaringClass(raw);
@@ -499,7 +499,7 @@ public class JsonbAnnotationBridge implements AnnotationBridge {
         return null;
     }
 
-    private static String getFieldName(AnnotatedElement element) {
+    protected static String getFieldName(AnnotatedElement element) {
         if (element instanceof MixedProperty mix) {
             for (AnnotatedElement raw : mix.propertyElements()) {
                 String name = getFieldName(raw);
@@ -597,7 +597,7 @@ public class JsonbAnnotationBridge implements AnnotationBridge {
                 "@JsonbTypeAdapter on " + type.getName(), packageLevel);
     }
 
-    private static List<Class<?>> allInterfaces(Class<?> type) {
+    protected static List<Class<?>> allInterfaces(Class<?> type) {
         Set<Class<?>> seen = new LinkedHashSet<>();
         List<Class<?>> queue = new ArrayList<>();
         for (Class<?> level = type; level != null && level != Object.class;
@@ -639,6 +639,18 @@ public class JsonbAnnotationBridge implements AnnotationBridge {
         if (adapterClass == null) {
             throw new JqMapperException(where + ": missing adapter class");
         }
+        JsonbAdapter adapter = (JsonbAdapter) instantiate(adapterClass, where);
+        return createAdapterConverter(adapter, adapterClass, expectedOriginal, where, allowMismatch);
+    }
+
+    /**
+     * Wrap an already-instantiated {@link JsonbAdapter} as a jjq mapper
+     * converter. Exposed for subclasses (e.g. the JSON-B provider bridge)
+     * adding programmatic config adapters alongside annotations.
+     */
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    protected ValueConverter<?> createAdapterConverter(JsonbAdapter adapter, Class<?> adapterClass,
+            Class<?> expectedOriginal, String where, boolean allowMismatch) {
         Type[] typeArgs = resolveAdapterTypeArguments(adapterClass);
         if (typeArgs == null) {
             throw new JqMapperException(where + ": adapter " + adapterClass.getName()
@@ -654,7 +666,6 @@ public class JsonbAnnotationBridge implements AnnotationBridge {
             throw new JqMapperException(where + ": adapter Original type "
                     + originalClass.getName() + " does not match " + expectedOriginal.getName());
         }
-        JsonbAdapter adapter = (JsonbAdapter) instantiate(adapterClass, where);
         TypeConverter.Kind adaptedKind = TypeConverter.resolveKind(adaptedClass, adaptedType);
         String adapterName = adapterClass.getName();
         return new ValueConverter<Object>() {
@@ -700,7 +711,7 @@ public class JsonbAnnotationBridge implements AnnotationBridge {
         };
     }
 
-    private Object instantiate(Class<?> type, String where) {
+    protected Object instantiate(Class<?> type, String where) {
         Object cached = instances.get(type);
         if (cached != null) return cached;
         try {
@@ -718,7 +729,7 @@ public class JsonbAnnotationBridge implements AnnotationBridge {
         }
     }
 
-    private static Type[] resolveAdapterTypeArguments(Class<?> adapterClass) {
+    protected static Type[] resolveAdapterTypeArguments(Class<?> adapterClass) {
         Map<TypeVariable<?>, Type> env = new HashMap<>();
         Type found = findJsonbAdapterType(adapterClass, env);
         if (!(found instanceof ParameterizedType pt)) return null;
@@ -835,7 +846,7 @@ public class JsonbAnnotationBridge implements AnnotationBridge {
         @Override public Type getOwnerType() { return null; }
     }
 
-    private static Class<?> rawClass(Type type) {
+    protected static Class<?> rawClass(Type type) {
         if (type instanceof Class<?> c) return c;
         if (type instanceof ParameterizedType pt && pt.getRawType() instanceof Class<?> c) return c;
         if (type instanceof WildcardType wildcard && wildcard.getUpperBounds().length > 0) {
@@ -851,7 +862,7 @@ public class JsonbAnnotationBridge implements AnnotationBridge {
         return null;
     }
 
-    private static Class<?> boxed(Class<?> type) {
+    protected static Class<?> boxed(Class<?> type) {
         if (!type.isPrimitive()) return type;
         if (type == boolean.class) return Boolean.class;
         if (type == byte.class) return Byte.class;
@@ -901,7 +912,7 @@ public class JsonbAnnotationBridge implements AnnotationBridge {
         return null;
     }
 
-    private static boolean isNumericType(Class<?> type) {
+    protected static boolean isNumericType(Class<?> type) {
         return type == byte.class || type == Byte.class
                 || type == short.class || type == Short.class
                 || type == int.class || type == Integer.class
@@ -929,7 +940,7 @@ public class JsonbAnnotationBridge implements AnnotationBridge {
         return strategy.isVisible(method);
     }
 
-    private static Field fieldOf(AnnotatedElement element) {
+    protected static Field fieldOf(AnnotatedElement element) {
         if (element instanceof Field f) return f;
         if (element instanceof RecordComponent rc) {
             AnnotatedElement resolved = resolveToField(rc);
@@ -944,7 +955,7 @@ public class JsonbAnnotationBridge implements AnnotationBridge {
         return null;
     }
 
-    private static Method methodOf(AnnotatedElement element) {
+    protected static Method methodOf(AnnotatedElement element) {
         if (element instanceof Method m) return m;
         if (element instanceof MixedProperty mix) {
             for (AnnotatedElement raw : mix.propertyElements()) {

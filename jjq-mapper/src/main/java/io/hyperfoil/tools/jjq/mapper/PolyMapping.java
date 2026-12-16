@@ -192,6 +192,11 @@ public final class PolyMapping<T> implements Mapping<T> {
      * families sharing a leaf are a documented limitation.</p>
      */
     static PolySerInfo resolvePolyMember(Class<?> type, List<AnnotationBridge> bridges) {
+        boolean chainMode = false;
+        for (AnnotationBridge bridge : bridges) {
+            if (bridge.supportsTypeInfoChain()) { chainMode = true; break; }
+        }
+        if (chainMode) return resolveChain(type, bridges);
         // Superclass chain, nearest first (covers POJO inheritance).
         List<Class<?>> chain = new ArrayList<>();
         for (Class<?> c = type.getSuperclass(); c != null && c != Object.class; c = c.getSuperclass()) {
@@ -213,6 +218,71 @@ public final class PolyMapping<T> implements Mapping<T> {
             queue.addAll(List.of(iface.getInterfaces()));
         }
         return null;
+    }
+
+    /**
+     * JSON-B style chain resolution: collect every type-info ancestor
+     * (superclasses and interfaces), reject unrelated polymorphic ancestors
+     * (multi-inheritance is unsupported), order base-most first, and map
+     * each ancestor to the most general listed subtype assignable from the
+     * concrete type.
+     */
+    private static PolySerInfo resolveChain(Class<?> type, List<AnnotationBridge> bridges) {
+        Set<Class<?>> ancestors = new LinkedHashSet<>();
+        for (Class<?> c = type.getSuperclass(); c != null && c != Object.class; c = c.getSuperclass()) {
+            ancestors.add(c);
+        }
+        List<Class<?>> queue = new ArrayList<>();
+        queue.addAll(List.of(type.getInterfaces()));
+        for (Class<?> c : new ArrayList<>(ancestors)) {
+            queue.addAll(List.of(c.getInterfaces()));
+        }
+        for (int i = 0; i < queue.size(); i++) {
+            Class<?> iface = queue.get(i);
+            if (!ancestors.add(iface)) continue;
+            queue.addAll(List.of(iface.getInterfaces()));
+        }
+        record Node(Class<?> ancestor, PolyConfig config) {}
+        List<Node> nodes = new ArrayList<>();
+        for (Class<?> ancestor : ancestors) {
+            PolyConfig config = resolvePolyConfig(ancestor, bridges);
+            if (config != null) nodes.add(new Node(ancestor, config));
+        }
+        if (nodes.isEmpty()) return null;
+        for (int i = 0; i < nodes.size(); i++) {
+            for (int j = i + 1; j < nodes.size(); j++) {
+                Class<?> a = nodes.get(i).ancestor();
+                Class<?> b = nodes.get(j).ancestor();
+                if (!a.isAssignableFrom(b) && !b.isAssignableFrom(a)) {
+                    throw new JqMapperException("Multiple unrelated polymorphic type-info "
+                            + "ancestors for " + type.getName() + ": " + a.getName()
+                            + " and " + b.getName() + " (multi inheritance is not supported)");
+                }
+            }
+        }
+        nodes.sort((x, y) -> {
+            if (x.ancestor() == y.ancestor()) return 0;
+            return x.ancestor().isAssignableFrom(y.ancestor()) ? -1 : 1;
+        });
+        List<PolySerInfo.Entry> entries = new ArrayList<>();
+        for (Node node : nodes) {
+            PolyConfig config = node.config();
+            if (config.existingProperty()) continue;
+            Class<?> selected = null;
+            String wire = null;
+            for (var entry : config.subtypes().entrySet()) {
+                Class<?> sub = entry.getValue();
+                if (sub.isAssignableFrom(type)) {
+                    // Prefer the most specific listed supertype of the concrete type.
+                    if (selected == null || selected.isAssignableFrom(sub)) {
+                        selected = sub;
+                        wire = entry.getKey();
+                    }
+                }
+            }
+            if (wire != null) entries.add(new PolySerInfo.Entry(config.property(), wire));
+        }
+        return entries.isEmpty() ? null : new PolySerInfo(entries, true);
     }
 
     /**

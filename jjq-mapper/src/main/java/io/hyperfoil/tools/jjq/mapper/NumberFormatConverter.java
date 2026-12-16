@@ -87,10 +87,19 @@ public final class NumberFormatConverter implements ValueConverter<Object> {
         if (value instanceof JqString s) {
             String text = s.stringValue();
             DecimalFormat formatter = formatters.get();
-            ParsePosition position = new ParsePosition(0);
-            Number parsed = formatter.parse(text, position);
-            if (parsed == null || position.getErrorIndex() >= 0
-                    || position.getIndex() != text.length()) {
+            Number parsed = parseFully(formatter, text);
+            if (parsed == null) {
+                // Grouping separators differ across CLDR versions / locales
+                // (NBSP vs narrow NBSP vs plain space): retry with all
+                // space-like separators normalized.
+                String normalized = text.replace('\u00a0', ' ').replace('\u202f', ' ');
+                DecimalFormat fallback = (DecimalFormat) formatter.clone();
+                DecimalFormatSymbols symbols = (DecimalFormatSymbols) fallback.getDecimalFormatSymbols().clone();
+                symbols.setGroupingSeparator(' ');
+                fallback.setDecimalFormatSymbols(symbols);
+                parsed = parseFully(fallback, normalized);
+            }
+            if (parsed == null) {
                 throw TypeConverter.mismatch(JqValue.Type.STRING,
                         "formatted number for " + targetType.getSimpleName(), value);
             }
@@ -104,6 +113,16 @@ public final class NumberFormatConverter implements ValueConverter<Object> {
         }
         throw TypeConverter.mismatch(JqValue.Type.STRING,
                 "formatted number for " + targetType.getSimpleName(), value);
+    }
+
+    private static Number parseFully(DecimalFormat formatter, String text) {
+        ParsePosition position = new ParsePosition(0);
+        Number parsed = formatter.parse(text, position);
+        if (parsed == null || position.getErrorIndex() >= 0
+                || position.getIndex() != text.length()) {
+            return null;
+        }
+        return parsed;
     }
 
     @Override

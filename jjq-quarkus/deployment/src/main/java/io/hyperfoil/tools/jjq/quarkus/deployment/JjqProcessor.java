@@ -267,6 +267,18 @@ public class JjqProcessor {
             DotName.createSimple("jakarta.json.bind.annotation.JsonbTypeAdapter");
     private static final DotName JSONB_VISIBILITY =
             DotName.createSimple("jakarta.json.bind.annotation.JsonbVisibility");
+    private static final DotName JSONB_TYPE_SERIALIZER =
+            DotName.createSimple("jakarta.json.bind.annotation.JsonbTypeSerializer");
+    private static final DotName JSONB_TYPE_DESERIALIZER =
+            DotName.createSimple("jakarta.json.bind.annotation.JsonbTypeDeserializer");
+    private static final DotName JSONB_ADAPTER =
+            DotName.createSimple("jakarta.json.bind.adapter.JsonbAdapter");
+    private static final DotName JSONB_SERIALIZER =
+            DotName.createSimple("jakarta.json.bind.serializer.JsonbSerializer");
+    private static final DotName JSONB_DESERIALIZER =
+            DotName.createSimple("jakarta.json.bind.serializer.JsonbDeserializer");
+    private static final DotName JAKARTA_INJECT =
+            DotName.createSimple("jakarta.inject.Inject");
     private static final DotName SINGLETON = DotName.createSimple(Singleton.class.getName());
 
     private static final String JSON = "application/json";
@@ -3318,7 +3330,8 @@ public class JjqProcessor {
         // absent or the enum/creator path is not directly expressible.
         for (DotName annotationName : List.of(JQ_BUILDER, JQ_CONVERTER,
                 JSON_DESERIALIZE, TOOLS_JSON_DESERIALIZE,
-                JSONB_TYPE_ADAPTER, JSONB_VISIBILITY)) {
+                JSONB_TYPE_ADAPTER, JSONB_VISIBILITY,
+                JSONB_TYPE_SERIALIZER, JSONB_TYPE_DESERIALIZER)) {
             for (AnnotationInstance annotation : index.getAnnotations(annotationName)) {
                 DotName target = reflectedAnnotationClass(annotation, annotationName);
                 if (target != null && !VOID.equals(target)) {
@@ -4827,5 +4840,136 @@ public class JjqProcessor {
                 .setDefaultScope(SINGLETON)
                 .setUnremovable()
                 .build());
+    }
+
+    private static final String JJQ_JSONB_PRODUCER_CLASS =
+            "io.hyperfoil.tools.jjq.quarkus.runtime.JjqJsonbProducer";
+    private static final String JJQ_JSONB_COMPONENT_CREATOR_CLASS =
+            "io.hyperfoil.tools.jjq.quarkus.runtime.JjqQuarkusJsonbComponentCreator";
+    private static final String JJQ_JSONB_CREATOR_SPI =
+            "io.hyperfoil.tools.jjq.jsonb.JjqJsonbComponentCreator";
+    private static final String JJQ_JSONB_PROVIDER_CLASS =
+            "io.hyperfoil.tools.jjq.jsonb.JjqJsonbProvider";
+
+    /**
+     * Drop-in JSON-B integration (issue #317): when a JSON-B capability is
+     * present, register a jjq-backed {@code Jsonb} producer that honors
+     * {@code JsonbConfigCustomizer} beans, expose the ArC component creator
+     * for injected adapters/serializers/deserializers, and make those
+     * components unremovable CDI beans with their injected dependencies.
+     */
+    @BuildStep
+    void registerJsonbIntegration(Capabilities capabilities,
+            CombinedIndexBuildItem combinedIndex,
+            BuildProducer<AdditionalBeanBuildItem> additionalBeans,
+            BuildProducer<io.quarkus.arc.deployment.AutoAddScopeBuildItem> autoScopes,
+            BuildProducer<io.quarkus.deployment.builditem.nativeimage.ServiceProviderBuildItem> serviceProviders,
+            BuildProducer<ReflectiveClassBuildItem> reflective) {
+        if (capabilities.isMissing(Capability.JSONB)) {
+            return;
+        }
+        // Our producer is a non-default bean, so it replaces the
+        // quarkus-jsonb @DefaultBean producer without removing Yasson's
+        // classes from the classpath (users can exclude Yasson separately).
+        additionalBeans.produce(AdditionalBeanBuildItem.builder()
+                .addBeanClass(JJQ_JSONB_PRODUCER_CLASS)
+                .setUnremovable()
+                .build());
+        serviceProviders.produce(new ServiceProviderBuildItem(
+                JJQ_JSONB_CREATOR_SPI, JJQ_JSONB_COMPONENT_CREATOR_CLASS));
+        serviceProviders.produce(new ServiceProviderBuildItem(
+                "jakarta.json.bind.spi.JsonbProvider", JJQ_JSONB_PROVIDER_CLASS));
+        reflective.produce(ReflectiveClassBuildItem.builder(
+                "io.hyperfoil.tools.jjq.jsonb.JjqJsonbProvider",
+                "io.hyperfoil.tools.jjq.jsonb.JjqJsonbBuilder",
+                "io.hyperfoil.tools.jjq.jsonb.JjqJsonb",
+                "io.hyperfoil.tools.jjq.jsonb.JjqJsonbBridge",
+                "io.hyperfoil.tools.jjq.jsonb.JjqJsonbComponentCreator",
+                JJQ_JSONB_PRODUCER_CLASS,
+                JJQ_JSONB_COMPONENT_CREATOR_CLASS)
+                .constructors().methods().fields()
+                .reason("jjq: JSON-B provider reflection paths")
+                .build());
+
+        // Adapter/serializer/deserializer classes become CDI beans with a
+        // singleton scope and receive @Inject dependencies from ArC.
+        DotName singleton = DotName.createSimple(Singleton.class.getName());
+        autoScopes.produce(io.quarkus.arc.deployment.AutoAddScopeBuildItem.builder()
+                .implementsInterface(JSONB_SERIALIZER)
+                .requiresContainerServices()
+                .defaultScope(singleton)
+                .unremovable()
+                .reason("jjq JSON-B serializer CDI component")
+                .build());
+        autoScopes.produce(io.quarkus.arc.deployment.AutoAddScopeBuildItem.builder()
+                .implementsInterface(JSONB_DESERIALIZER)
+                .requiresContainerServices()
+                .defaultScope(singleton)
+                .unremovable()
+                .reason("jjq JSON-B deserializer CDI component")
+                .build());
+
+        IndexView index = combinedIndex.getIndex();
+        Set<String> dependencyBeans = collectJsonbInjectedBeans(index);
+        if (!dependencyBeans.isEmpty()) {
+            additionalBeans.produce(AdditionalBeanBuildItem.builder()
+                    .addBeanClasses(dependencyBeans)
+                    .setDefaultScope(singleton)
+                    .setUnremovable()
+                    .build());
+        }
+    }
+
+    /**
+     * Collect plain dependency classes injected into JSON-B components
+     * (adapters, serializers, deserializers, and classes referenced from
+     * their annotations), recursively, so ArC can satisfy those injection
+     * points. Classes already discovered as beans are harmless in this set.
+     */
+    static Set<String> collectJsonbInjectedBeans(IndexView index) {
+        Set<DotName> components = new LinkedHashSet<>();
+        Set<DotName> componentImplementors = new LinkedHashSet<>();
+        for (DotName iface : List.of(JSONB_ADAPTER, JSONB_SERIALIZER, JSONB_DESERIALIZER)) {
+            for (ClassInfo info : index.getAllKnownImplementors(iface)) {
+                if (!info.isInterface() && !Modifier.isAbstract(info.flags())) {
+                    components.add(info.name());
+                    componentImplementors.add(info.name());
+                }
+            }
+        }
+        for (DotName ann : List.of(JSONB_TYPE_ADAPTER, JSONB_TYPE_SERIALIZER,
+                JSONB_TYPE_DESERIALIZER)) {
+            for (AnnotationInstance instance : index.getAnnotations(ann)) {
+                DotName target = reflectedAnnotationClass(instance, ann);
+                if (target != null && !VOID.equals(target)) {
+                    components.add(target);
+                }
+            }
+        }
+        Set<String> beans = new LinkedHashSet<>();
+        ArrayDeque<DotName> queue = new ArrayDeque<>(components);
+        Set<DotName> seen = new LinkedHashSet<>();
+        while (!queue.isEmpty()) {
+            DotName current = queue.poll();
+            if (!seen.add(current)) continue;
+            ClassInfo info = index.getClassByName(current);
+            if (info == null) continue;
+            for (FieldInfo field : info.fields()) {
+                if (field.annotation(JAKARTA_INJECT) == null) continue;
+                DotName type = field.type().name();
+                String name = type.toString();
+                if (name.startsWith("java.") || name.startsWith("jakarta.")
+                        || name.startsWith("javax.")) {
+                    continue;
+                }
+                if (!seen.contains(type)) {
+                    queue.add(type);
+                }
+                if (!componentImplementors.contains(type) && beans.add(name)) {
+                    // plain dependency: needs an explicit bean with default scope
+                }
+            }
+        }
+        return beans;
     }
 }

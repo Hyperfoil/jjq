@@ -51,6 +51,7 @@ final class FieldMapping {
     private final io.hyperfoil.tools.jjq.mapper.spi.UnwrappedSpec unwrapped; // flatten config (#291)
     private final Class<?>[] views; // @JqView / @JsonView markers, null when undeclared (#297)
     private final String[] secureRoles; // @SecureField roles, null when unguarded (#296)
+    private final int hierarchyDepth; // 0 = mapped class, 1 = superclass, ...
 
     /** Constructor for record components (positional constructor, no setter). */
     FieldMapping(String name, String directFieldName, JqProgram program,
@@ -69,6 +70,23 @@ final class FieldMapping {
                  boolean rawValue,
                  io.hyperfoil.tools.jjq.mapper.spi.UnwrappedSpec unwrapped,
                  Class<?>[] views, String[] secureRoles) {
+        this(name, jsonName, directFieldName, program, type, genericType, getter, setter,
+                constructorIndex, ignored, inclusion, customConverter, skipSerialize,
+                skipDeserialize, aliases, formatter, stringShaped, rawValue, unwrapped,
+                views, secureRoles, 0);
+    }
+
+    /** Full constructor carrying inheritance depth for bridge ordering. */
+    FieldMapping(String name, String jsonName, String directFieldName, JqProgram program,
+                 Class<?> type, Type genericType,
+                 MethodHandle getter, MethodHandle setter, int constructorIndex,
+                 boolean ignored, JqInclude.Include inclusion, ValueConverter<?> customConverter,
+                 boolean skipSerialize, boolean skipDeserialize, String[] aliases,
+                 java.time.format.DateTimeFormatter formatter, boolean stringShaped,
+                 boolean rawValue,
+                 io.hyperfoil.tools.jjq.mapper.spi.UnwrappedSpec unwrapped,
+                 Class<?>[] views, String[] secureRoles, int hierarchyDepth) {
+        this.hierarchyDepth = hierarchyDepth;
         this.name = name;
         this.jsonName = jsonName.intern();
         this.directFieldName = directFieldName != null ? directFieldName.intern() : null;
@@ -217,10 +235,18 @@ final class FieldMapping {
      * @param value the Java value read from the field (may be null)
      * @return true if the value should be included in the serialized output
      */
+    private static boolean isAbsentOptional(Object value) {
+        if (value instanceof java.util.Optional<?> opt) return opt.isEmpty();
+        if (value instanceof java.util.OptionalInt opt) return opt.isEmpty();
+        if (value instanceof java.util.OptionalLong opt) return opt.isEmpty();
+        if (value instanceof java.util.OptionalDouble opt) return opt.isEmpty();
+        return false;
+    }
+
     boolean shouldInclude(Object value) {
         return switch (inclusion) {
             case ALWAYS -> true;
-            case NON_NULL -> value != null;
+            case NON_NULL -> value != null && !isAbsentOptional(value);
             case NON_EMPTY -> {
                 if (value == null) yield false;
                 if (value instanceof String s && s.isEmpty()) yield false;
@@ -270,6 +296,17 @@ final class FieldMapping {
     Class<?>[] views() {
         return views != null ? views.clone() : null;
     }
+
+    /** Copy carrying the given inheritance depth for bridge ordering. */
+    FieldMapping withHierarchyDepth(int depth) {
+        if (depth == hierarchyDepth) return this;
+        return new FieldMapping(name, jsonName, directFieldName, program, type, genericType,
+                getter, setter, constructorIndex, ignored, inclusion, customConverter,
+                skipSerialize, skipDeserialize, aliases, formatter, stringShaped, rawValue,
+                unwrapped, views, secureRoles, depth);
+    }
+
+    int hierarchyDepth() { return hierarchyDepth; }
 
     /** Copy carrying the given view markers (creator metadata merge). */
     FieldMapping withViews(Class<?>[] newViews) {

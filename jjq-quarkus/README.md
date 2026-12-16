@@ -262,6 +262,23 @@ The default is auto-safe:
   adapters. Set `quarkus.jjq.rest-replacement=true` to opt in anyway.
 - An explicit `true` or `false` always wins.
 
+## JSON-B drop-in provider
+
+`jjq-quarkus` bundles `jjq-jsonb`. When the application uses a JSON-B REST
+extension (`quarkus-rest-jsonb` / `quarkus-resteasy-jsonb`, which provides
+the `io.quarkus.jsonb` capability), the extension registers a non-default
+`Jsonb` producer backed by `JjqJsonbProvider`, replacing Quarkus's default
+Yasson producer. The producer honors every `JsonbConfigCustomizer` CDI bean
+and injects the Quarkus `JsonProvider`.
+
+JSON-B components referenced by annotations (adapters, serializers,
+deserializers, visibility strategies) are resolved through ArC so `@Inject`
+fields work as in the JSON-B CDI integration tests; classes that are not
+CDI beans fall back to reflective construction. The provider and the
+`JjqJsonbComponentCreator` service are registered for native image, while
+the CDI `JqMapper` bean and its generated mappings/direct readers stay on
+their existing fast path for `@JqMapped` types.
+
 ## Capabilities and OpenAPI
 
 The extension provides `io.quarkus.json`, `io.quarkus.rest.json`, and
