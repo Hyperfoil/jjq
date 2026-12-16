@@ -86,9 +86,12 @@ public final class JqDocument {
     }
 
     /**
-     * Materialize the full document as a {@link JqValue} tree. Container sizes
-     * are known from the tape, so arrays and objects allocate exact-sized
-     * backing arrays once; strings remain deferred over the source bytes.
+     * Materialize the full document eagerly as a {@link JqValue} tree.
+     * Container sizes are known from the tape, so arrays and objects allocate
+     * exact-sized backing arrays once; strings remain deferred over the source
+     * bytes. For query execution that only needs touched subtrees, use
+     * {@link #toLazyJqValue()} (used by
+     * {@link io.hyperfoil.tools.jjq.JqProgram#apply(JqDocument)}).
      */
     public JqValue toJqValue() {
         var reader = new JqValues.JsonByteReader(data, sourceOffset, sourceOffset + sourceLength);
@@ -130,6 +133,87 @@ public final class JqDocument {
         var reader = new JqValues.JsonByteReader(data, sourceOffset, sourceOffset + sourceLength);
         appendTapeToBytes(buf, reader, 0);
         out.write(buf.buf, 0, buf.pos);
+    }
+
+    /**
+     * Materialize this document as a {@link JqValue} tree whose object and
+     * array containers are lazily backed by the tape (issue #315). Only the
+     * containers and scalars actually touched by a query are allocated;
+     * untouched subtrees remain tape indices. The returned containers are
+     * ordinary {@link JqObject}/{@link JqArray} instances, so all query
+     * semantics, serialization, equality, and error behavior match
+     * {@link #toJqValue()} exactly.
+     */
+    public JqValue toLazyJqValue() {
+        JqValue root = materializeLazyAt(0);
+        if (root instanceof JqObject obj && obj != JqObject.EMPTY) {
+            obj.setSourceLengthBytes(sourceLength);
+        } else if (root instanceof JqArray arr && arr != JqArray.EMPTY) {
+            arr.setSourceLengthBytes(sourceLength);
+        }
+        return root;
+    }
+
+    /**
+     * Materialize a single value at tape index {@code idx}, creating lazy
+     * tape-backed containers for non-empty objects/arrays.
+     */
+    JqValue materializeLazyAt(int idx) {
+        int resolved = deref(tape, idx);
+        long w = tape[resolved];
+        int tag = (int) (w >>> 60);
+        if (tag == TAG_LONG_RANGE) {
+            int subTag = (int) ((w >>> 30) & MASK_30);
+            int start = (int) (tape[resolved + 1] >>> 32);
+            int len = (int) (tape[resolved + 1] & MASK_32);
+            return switch (subTag) {
+                case TAG_STRING_CLEAN -> JqString.deferredBytes(data, start, start + len, false);
+                case TAG_STRING_ESC -> JqString.deferredBytes(data, start, start + len, true, loneReplace);
+                case TAG_NUMBER -> materializeNumber(lazyReader(), start, len);
+                default -> JqNull.NULL;
+            };
+        }
+        return switch (tag) {
+            case TAG_NULL -> JqNull.NULL;
+            case TAG_FALSE -> JqBoolean.FALSE;
+            case TAG_TRUE -> JqBoolean.TRUE;
+            case TAG_STRING_CLEAN -> {
+                int start = (int) ((w >>> 29) & MASK_31);
+                int len = (int) (w & MASK_29);
+                yield JqString.deferredBytes(data, start, start + len, false);
+            }
+            case TAG_STRING_ESC -> {
+                int start = (int) ((w >>> 29) & MASK_31);
+                int len = (int) (w & MASK_29);
+                yield JqString.deferredBytes(data, start, start + len, true, loneReplace);
+            }
+            case TAG_NUMBER -> {
+                int start = (int) ((w >>> 29) & MASK_31);
+                int len = (int) (w & MASK_29);
+                yield materializeNumber(lazyReader(), start, len);
+            }
+            case TAG_OBJECT -> {
+                int count = (int) ((w >>> 30) & MASK_30);
+                if (count == 0) yield JqObject.EMPTY;
+                yield JqObject.fromTape(this, resolved, count, (int) (w & MASK_30));
+            }
+            case TAG_ARRAY -> {
+                int count = (int) ((w >>> 30) & MASK_30);
+                if (count == 0) yield JqArray.EMPTY;
+                yield JqArray.fromTape(this, resolved, count);
+            }
+            default -> JqNull.NULL;
+        };
+    }
+
+    private JqValues.JsonByteReader lazyReader() {
+        return new JqValues.JsonByteReader(data, sourceOffset, sourceOffset + sourceLength);
+    }
+
+    /** Serialize the value/subtree at {@code idx} directly from the tape. */
+    void appendValueToBytes(BytOutput out, int idx) {
+        var reader = lazyReader();
+        appendTapeToBytes(out, reader, idx);
     }
 
     private void appendTapeToBytes(BytOutput out, JqValues.JsonByteReader reader, int idx) {

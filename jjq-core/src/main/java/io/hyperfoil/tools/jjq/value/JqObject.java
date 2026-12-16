@@ -9,6 +9,9 @@ import java.util.*;
  *       + {@code JqValue[] values} arrays for cache-friendly access and low allocation.</li>
  *   <li><b>Map-backed</b> (lazy adapter wrappers): external {@code Map<String, JqValue>}
  *       preserves lazy conversion benefit from Jackson/fastjson2 adapters.</li>
+ *   <li><b>Tape-backed</b> (lazy {@link JqDocument} views): a tape index
+ *       ({@code (doc, tapeIdx)} in cold state) materializes fields on demand
+ *       without allocating eager arrays for untouched document nodes.</li>
  * </ul>
  */
 public final class JqObject implements JqValue {
@@ -45,6 +48,11 @@ public final class JqObject implements JqValue {
 
     private static final class ColdState {
         final Map<String, JqValue> externalMap;
+        // Tape-backed lazy view state (issue #315); null for normal/map-backed objects.
+        final JqDocument tapeDoc;
+        final int tapeIdx;
+        final int tapeCount;
+        final int tapeEnd;
         String[] sortedKeysCache;
         JqArray cachedKeysArray; // lazy, sorted JqArray of JqString keys for `keys` builtin
         Map<String, JqValue> mapView;
@@ -54,6 +62,18 @@ public final class JqObject implements JqValue {
 
         ColdState(Map<String, JqValue> externalMap) {
             this.externalMap = externalMap;
+            this.tapeDoc = null;
+            this.tapeIdx = 0;
+            this.tapeCount = 0;
+            this.tapeEnd = 0;
+        }
+
+        ColdState(JqDocument tapeDoc, int tapeIdx, int tapeCount, int tapeEnd) {
+            this.externalMap = null;
+            this.tapeDoc = tapeDoc;
+            this.tapeIdx = tapeIdx;
+            this.tapeCount = tapeCount;
+            this.tapeEnd = tapeEnd;
         }
     }
 
@@ -70,6 +90,117 @@ public final class JqObject implements JqValue {
         this.cold = new ColdState(externalMap);
     }
 
+    private JqObject(JqDocument doc, int resolvedIdx, int count, int endIdx) {
+        this.keys = null;
+        this.values = null;
+        this.size = count;
+        this.cold = new ColdState(doc, resolvedIdx, count, endIdx);
+    }
+
+    /** Create a tape-backed lazy object view (issue #315). */
+    static JqObject fromTape(JqDocument doc, int resolvedIdx, int count, int endIdx) {
+        if (count == 0) return EMPTY;
+        return new JqObject(doc, resolvedIdx, count, endIdx);
+    }
+
+    private boolean isTapeBacked() {
+        return keys == null && cold != null && cold.tapeDoc != null;
+    }
+
+    /** Convert a tape-backed lazy object to a one-level array-backed object. */
+    private JqObject toArrayBacked() {
+        ColdState c = this.cold;
+        JqDocument doc = c.tapeDoc;
+        long[] tape = doc.tape;
+        String[] ks = new String[c.tapeCount];
+        JqValue[] vs = new JqValue[c.tapeCount];
+        int end = c.tapeEnd;
+        int out = 0;
+        int i = c.tapeIdx + 1;
+        while (i < end && out < ks.length) {
+            long kw = tape[i];
+            if (JqDocument.tagOf(kw) == JqDocument.TAG_SKIP) {
+                i = (int) (kw & JqDocument.MASK_30);
+                continue;
+            }
+            ks[out] = doc.internKeyAt(i);
+            int valIdx = JqDocument.skip(tape, i);
+            vs[out] = doc.materializeLazyAt(valIdx);
+            out++;
+            i = JqDocument.skip(tape, valIdx);
+        }
+        if (out != ks.length) {
+            ks = Arrays.copyOf(ks, out);
+            vs = Arrays.copyOf(vs, out);
+        }
+        return JqObject.ofArrays(ks, vs, out);
+    }
+
+    private int findTapeValueIdx(String key, ColdState c) {
+        JqDocument doc = c.tapeDoc;
+        long[] tape = doc.tape;
+        int end = c.tapeEnd;
+        int i = c.tapeIdx + 1;
+        while (i < end) {
+            long kw = tape[i];
+            if (JqDocument.tagOf(kw) == JqDocument.TAG_SKIP) {
+                i = (int) (kw & JqDocument.MASK_30);
+                continue;
+            }
+            String k = doc.internKeyAt(i);
+            if (key == k || key.equals(k)) {
+                return JqDocument.skip(tape, i);
+            }
+            int valIdx = JqDocument.skip(tape, i);
+            i = JqDocument.skip(tape, valIdx);
+        }
+        return -1;
+    }
+
+    private JqValue tapeGet(String key, ColdState c) {
+        int idx = findTapeValueIdx(key, c);
+        return idx >= 0 ? c.tapeDoc.materializeLazyAt(idx) : JqNull.NULL;
+    }
+
+    private int findTapeEntryIndex(String key, ColdState c) {
+        JqDocument doc = c.tapeDoc;
+        long[] tape = doc.tape;
+        int end = c.tapeEnd;
+        int i = c.tapeIdx + 1;
+        int ordinal = 0;
+        while (i < end) {
+            long kw = tape[i];
+            if (JqDocument.tagOf(kw) == JqDocument.TAG_SKIP) {
+                i = (int) (kw & JqDocument.MASK_30);
+                continue;
+            }
+            String k = doc.internKeyAt(i);
+            if (key == k || key.equals(k)) return ordinal;
+            int valIdx = JqDocument.skip(tape, i);
+            i = JqDocument.skip(tape, valIdx);
+            ordinal++;
+        }
+        return -1;
+    }
+
+    private int tapeEntryIdxAt(ColdState c, int targetOrdinal) {
+        long[] tape = c.tapeDoc.tape;
+        int end = c.tapeEnd;
+        int i = c.tapeIdx + 1;
+        int ordinal = 0;
+        while (i < end) {
+            long kw = tape[i];
+            if (JqDocument.tagOf(kw) == JqDocument.TAG_SKIP) {
+                i = (int) (kw & JqDocument.MASK_30);
+                continue;
+            }
+            if (ordinal == targetOrdinal) return i;
+            int valIdx = JqDocument.skip(tape, i);
+            i = JqDocument.skip(tape, valIdx);
+            ordinal++;
+        }
+        return -1;
+    }
     private ColdState ensureCold() {
         ColdState c = this.cold;
         if (c == null) {
@@ -263,6 +394,7 @@ public final class JqObject implements JqValue {
     public JqObject with(String key, JqValue value) {
         Objects.requireNonNull(key, "key");
         Objects.requireNonNull(value, "value");
+        if (isTapeBacked()) return toArrayBacked().with(key, value);
         if (keys == null) {
             var map = new LinkedHashMap<>(cold.externalMap);
             map.put(key, value);
@@ -294,6 +426,7 @@ public final class JqObject implements JqValue {
      */
     public JqObject without(String key) {
         Objects.requireNonNull(key, "key");
+        if (isTapeBacked()) return toArrayBacked().without(key);
         if (keys == null) {
             Map<String, JqValue> ext = cold.externalMap;
             if (!ext.containsKey(key)) return this;
@@ -331,6 +464,8 @@ public final class JqObject implements JqValue {
      * ({@link JqValue#multiply}).</p>
      */
     public JqObject merge(JqObject other) {
+        if (isTapeBacked()) return toArrayBacked().merge(other);
+        if (other.isTapeBacked()) other = other.toArrayBacked();
         if (other.keys != null ? other.size == 0 : other.cold.externalMap.isEmpty()) return this;
         if (this.keys != null ? this.size == 0 : this.cold.externalMap.isEmpty()) return other;
 
@@ -628,7 +763,11 @@ public final class JqObject implements JqValue {
 
     /** Return the number of fields. */
     @Override
-    public int size() { return keys == null ? cold.externalMap.size() : size; }
+    public int size() {
+        if (keys != null) return size;
+        ColdState c = cold;
+        return c.tapeDoc != null ? c.tapeCount : c.externalMap.size();
+    }
 
     /**
      * Return the key at the given index (insertion order).
@@ -639,9 +778,15 @@ public final class JqObject implements JqValue {
      */
     public String keyAt(int index) {
         if (keys != null) return keys[index];
+        ColdState c = cold;
+        if (c.tapeDoc != null) {
+            int keyIdx = tapeEntryIdxAt(c, index);
+            if (keyIdx < 0) throw new IndexOutOfBoundsException(index);
+            return c.tapeDoc.internKeyAt(keyIdx);
+        }
         // Map-backed: iterate to index (rare path — only for adapter-wrapped objects)
         int i = 0;
-        for (String key : cold.externalMap.keySet()) {
+        for (String key : c.externalMap.keySet()) {
             if (i == index) return key;
             i++;
         }
@@ -657,9 +802,16 @@ public final class JqObject implements JqValue {
      */
     public JqValue valueAt(int index) {
         if (values != null) return values[index];
+        ColdState c = cold;
+        if (c.tapeDoc != null) {
+            int keyIdx = tapeEntryIdxAt(c, index);
+            if (keyIdx < 0) throw new IndexOutOfBoundsException(index);
+            long[] tape = c.tapeDoc.tape;
+            return c.tapeDoc.materializeLazyAt(JqDocument.skip(tape, keyIdx));
+        }
         // Map-backed: iterate to index (rare path — only for adapter-wrapped objects)
         int i = 0;
-        for (JqValue value : cold.externalMap.values()) {
+        for (JqValue value : c.externalMap.values()) {
             if (i == index) return value;
             i++;
         }
@@ -681,7 +833,26 @@ public final class JqObject implements JqValue {
      */
     public void forEach(java.util.function.BiConsumer<String, JqValue> action) {
         if (keys == null) {
-            cold.externalMap.forEach(action);
+            ColdState c = cold;
+            if (c.tapeDoc != null) {
+                JqDocument doc = c.tapeDoc;
+                long[] tape = doc.tape;
+                int end = c.tapeEnd;
+                int i = c.tapeIdx + 1;
+                while (i < end) {
+                    long kw = tape[i];
+                    if (JqDocument.tagOf(kw) == JqDocument.TAG_SKIP) {
+                        i = (int) (kw & JqDocument.MASK_30);
+                        continue;
+                    }
+                    String key = doc.internKeyAt(i);
+                    int valIdx = JqDocument.skip(tape, i);
+                    action.accept(key, doc.materializeLazyAt(valIdx));
+                    i = JqDocument.skip(tape, valIdx);
+                }
+            } else {
+                c.externalMap.forEach(action);
+            }
         } else {
             for (int i = 0; i < size; i++) action.accept(keys[i], values[i]);
         }
@@ -701,7 +872,26 @@ public final class JqObject implements JqValue {
      */
     public java.util.List<JqValue> valuesAsList() {
         if (keys == null) {
-            return new java.util.ArrayList<>(cold.externalMap.values());
+            ColdState c = cold;
+            if (c.tapeDoc != null) {
+                var list = new java.util.ArrayList<JqValue>(c.tapeCount);
+                JqDocument doc = c.tapeDoc;
+                long[] tape = doc.tape;
+                int end = c.tapeEnd;
+                int i = c.tapeIdx + 1;
+                while (i < end) {
+                    long kw = tape[i];
+                    if (JqDocument.tagOf(kw) == JqDocument.TAG_SKIP) {
+                        i = (int) (kw & JqDocument.MASK_30);
+                        continue;
+                    }
+                    int valIdx = JqDocument.skip(tape, i);
+                    list.add(doc.materializeLazyAt(valIdx));
+                    i = JqDocument.skip(tape, valIdx);
+                }
+                return list;
+            }
+            return new java.util.ArrayList<>(c.externalMap.values());
         }
         if (size == 0) return java.util.List.of();
         return java.util.Arrays.asList(values).subList(0, size);
@@ -712,7 +902,17 @@ public final class JqObject implements JqValue {
 
     @Override
     public Map<String, JqValue> objectValue() {
-        if (keys == null) return cold.externalMap;
+        if (keys == null) {
+            ColdState c = cold;
+            if (c.tapeDoc != null) {
+                Map<String, JqValue> mv = c.mapView;
+                if (mv != null) return mv;
+                mv = new TapeBackedMap();
+                c.mapView = mv;
+                return mv;
+            }
+            return c.externalMap;
+        }
         ColdState c = this.cold;
         if (c != null) {
             Map<String, JqValue> mv = c.mapView;
@@ -751,7 +951,9 @@ public final class JqObject implements JqValue {
     public JqValue get(String key) {
         String[] ks = this.keys;
         if (ks == null) {
-            JqValue v = cold.externalMap.get(key);
+            ColdState c = cold;
+            if (c.tapeDoc != null) return tapeGet(key, c);
+            JqValue v = c.externalMap.get(key);
             return v != null ? v : JqNull.NULL;
         }
         if (size == 0) return JqNull.NULL;
@@ -784,9 +986,14 @@ public final class JqObject implements JqValue {
     public Optional<JqValue> tryGet(String key) {
         String[] ks = this.keys;
         if (ks == null) {
+            ColdState c = cold;
+            if (c.tapeDoc != null) {
+                int idx = findTapeValueIdx(key, c);
+                return idx >= 0 ? Optional.of(c.tapeDoc.materializeLazyAt(idx)) : Optional.empty();
+            }
             // External maps (lazy adapters) never store Java null — JqNull.NULL is used instead.
             // If get() returns null, the key does not exist.
-            JqValue v = cold.externalMap.get(key);
+            JqValue v = c.externalMap.get(key);
             return v != null ? Optional.of(v) : Optional.empty();
         }
         if (size == 0) return Optional.empty();
@@ -798,7 +1005,11 @@ public final class JqObject implements JqValue {
 
     public boolean has(String key) {
         String[] ks = this.keys;
-        if (ks == null) return cold.externalMap.containsKey(key);
+        if (ks == null) {
+            ColdState c = cold;
+            if (c.tapeDoc != null) return findTapeValueIdx(key, c) >= 0;
+            return c.externalMap.containsKey(key);
+        }
         if (size == 0) return false;
         if (size == 1) return key == ks[0] || key.equals(ks[0]);
         return (size <= HASH_THRESHOLD ? linearScan(key) : hashLookup(key)) >= 0;
@@ -866,8 +1077,10 @@ public final class JqObject implements JqValue {
     public int indexOfKey(String key) {
         String[] ks = this.keys;
         if (ks == null) {
+            ColdState c = cold;
+            if (c.tapeDoc != null) return findTapeEntryIndex(key, c);
             int i = 0;
-            for (String k : cold.externalMap.keySet()) {
+            for (String k : c.externalMap.keySet()) {
                 if (key == k || key.equals(k)) return i;
                 i++;
             }
@@ -947,6 +1160,8 @@ public final class JqObject implements JqValue {
             if (depth + frames.size() > JqValue.MAX_MERGE_DEPTH) {
                 throw new JqTypeError("Object merge too deep");
             }
+            if (left.isTapeBacked()) left = left.toArrayBacked();
+            if (right.isTapeBacked()) right = right.toArrayBacked();
             if (right.keys != null ? right.size == 0 : right.cold.externalMap.isEmpty()) break;
             if (left.keys != null ? left.size == 0 : left.cold.externalMap.isEmpty()) { left = right; break; }
 
@@ -1058,7 +1273,29 @@ public final class JqObject implements JqValue {
         String[] cached = c.sortedKeysCache;
         if (cached == null) {
             if (keys == null) {
-                cached = c.externalMap.keySet().toArray(new String[0]);
+                ColdState tc = this.cold;
+                if (tc != null && tc.tapeDoc != null) {
+                    String[] arr = new String[tc.tapeCount];
+                    JqDocument doc = tc.tapeDoc;
+                    long[] tape = doc.tape;
+                    int end = tc.tapeEnd;
+                    int out = 0;
+                    int i = tc.tapeIdx + 1;
+                    while (i < end && out < arr.length) {
+                        long kw = tape[i];
+                        if (JqDocument.tagOf(kw) == JqDocument.TAG_SKIP) {
+                            i = (int) (kw & JqDocument.MASK_30);
+                            continue;
+                        }
+                        arr[out++] = doc.internKeyAt(i);
+                        int valIdx = JqDocument.skip(tape, i);
+                        i = JqDocument.skip(tape, valIdx);
+                    }
+                    if (out != arr.length) arr = java.util.Arrays.copyOf(arr, out);
+                    cached = arr;
+                } else {
+                    cached = c.externalMap.keySet().toArray(new String[0]);
+                }
             } else {
                 cached = java.util.Arrays.copyOf(keys, size);
             }
@@ -1074,14 +1311,20 @@ public final class JqObject implements JqValue {
 
     @Override
     public String toJsonString() {
-        if (keys != null ? size == 0 : cold.externalMap.isEmpty()) return "{}";
+        if (keys != null ? size == 0
+                : (cold.tapeDoc != null ? cold.tapeCount == 0 : cold.externalMap.isEmpty())) return "{}";
         return JqValues.serialize(this);
     }
 
     @Override
     public void appendTo(StringBuilder sb) {
         if (keys == null) {
-            appendFromMap(sb);
+            ColdState c = cold;
+            if (c.tapeDoc != null) {
+                appendTapeTo(sb, c);
+            } else {
+                appendFromMap(sb);
+            }
             return;
         }
         if (size == 0) { sb.append("{}"); return; }
@@ -1113,7 +1356,12 @@ public final class JqObject implements JqValue {
     @Override
     public void appendToBytes(BytOutput out) {
         if (keys == null) {
-            appendFromMapBytes(out);
+            ColdState c = cold;
+            if (c.tapeDoc != null) {
+                c.tapeDoc.appendValueToBytes(out, c.tapeIdx);
+            } else {
+                appendFromMapBytes(out);
+            }
             return;
         }
         if (size == 0) { out.writeByte('{'); out.writeByte('}'); return; }
@@ -1139,6 +1387,37 @@ public final class JqObject implements JqValue {
             else v.appendToBytes(out);
         }
         out.writeByte('}');
+    }
+
+    private void appendTapeTo(StringBuilder sb, ColdState c) {
+        sb.append('{');
+        JqDocument doc = c.tapeDoc;
+        long[] tape = doc.tape;
+        int end = c.tapeEnd;
+        boolean first = true;
+        int i = c.tapeIdx + 1;
+        while (i < end) {
+            long kw = tape[i];
+            if (JqDocument.tagOf(kw) == JqDocument.TAG_SKIP) {
+                i = (int) (kw & JqDocument.MASK_30);
+                continue;
+            }
+            if (!first) sb.append(',');
+            first = false;
+            String key = doc.internKeyAt(i);
+            String jsonKey = JqValues.internedJsonKey(key);
+            if (jsonKey != null) {
+                sb.append(jsonKey);
+            } else {
+                sb.append('"');
+                JqString.escapeJson(key, sb);
+                sb.append("\":");
+            }
+            int valIdx = JqDocument.skip(tape, i);
+            doc.materializeLazyAt(valIdx).appendTo(sb);
+            i = JqDocument.skip(tape, valIdx);
+        }
+        sb.append('}');
     }
 
     private void appendFromMapBytes(BytOutput out) {
@@ -1202,8 +1481,8 @@ public final class JqObject implements JqValue {
             if (depth > JqValue.MAX_MERGE_DEPTH) {
                 throw new JqTypeError("Equality check too deep");
             }
-            int aSize = a.keys == null ? a.cold.externalMap.size() : a.size;
-            int bSize = b.keys == null ? b.cold.externalMap.size() : b.size;
+            int aSize = a.size();
+            int bSize = b.size();
             if (aSize != bSize) return false;
             if (aSize == 0) return true;
 
@@ -1273,13 +1552,155 @@ public final class JqObject implements JqValue {
 
     @Override
     public int hashCode() {
-        if (keys == null) return cold.externalMap.hashCode();
+        if (keys == null) {
+            ColdState c = cold;
+            return c.tapeDoc != null ? objectValue().hashCode() : c.externalMap.hashCode();
+        }
         // Match AbstractMap.hashCode(): sum of (key.hashCode() ^ value.hashCode())
         int h = 0;
         for (int i = 0; i < size; i++) {
             h += keys[i].hashCode() ^ values[i].hashCode();
         }
         return h;
+    }
+
+    // ========================================================================
+    //  TapeBackedMap: Map view over a lazy tape-backed object
+    // ========================================================================
+
+    private final class TapeBackedMap extends AbstractMap<String, JqValue> {
+        @Override
+        public JqValue get(Object key) {
+            if (key instanceof String k) {
+                int idx = findTapeValueIdx(k, cold);
+                if (idx >= 0) return cold.tapeDoc.materializeLazyAt(idx);
+            }
+            return null; // Map contract: null for missing, not JqNull
+        }
+
+        @Override
+        public boolean containsKey(Object key) {
+            return key instanceof String k && findTapeValueIdx(k, cold) >= 0;
+        }
+
+        @Override
+        public int size() { return cold.tapeCount; }
+
+        @Override
+        public boolean isEmpty() { return cold.tapeCount == 0; }
+
+        @Override
+        public Set<Entry<String, JqValue>> entrySet() {
+            return new AbstractSet<>() {
+                @Override
+                public Iterator<Entry<String, JqValue>> iterator() {
+                    return new Iterator<>() {
+                        final JqDocument doc = cold.tapeDoc;
+                        final long[] tape = doc.tape;
+                        final int end = cold.tapeEnd;
+                        int pos = cold.tapeIdx + 1;
+
+                        private void skipDead() {
+                            while (pos < end && JqDocument.tagOf(tape[pos]) == JqDocument.TAG_SKIP) {
+                                pos = (int) (tape[pos] & JqDocument.MASK_30);
+                            }
+                        }
+
+                        @Override public boolean hasNext() {
+                            skipDead();
+                            return pos < end;
+                        }
+
+                        @Override public Entry<String, JqValue> next() {
+                            skipDead();
+                            if (pos >= end) throw new java.util.NoSuchElementException();
+                            String key = doc.internKeyAt(pos);
+                            int valIdx = JqDocument.skip(tape, pos);
+                            JqValue value = doc.materializeLazyAt(valIdx);
+                            pos = JqDocument.skip(tape, valIdx);
+                            return Map.entry(key, value);
+                        }
+                    };
+                }
+
+                @Override public int size() { return cold.tapeCount; }
+            };
+        }
+
+        @Override
+        public Set<String> keySet() {
+            return new AbstractSet<>() {
+                @Override
+                public Iterator<String> iterator() {
+                    return new Iterator<>() {
+                        final JqDocument doc = cold.tapeDoc;
+                        final long[] tape = doc.tape;
+                        final int end = cold.tapeEnd;
+                        int pos = cold.tapeIdx + 1;
+
+                        private void skipDead() {
+                            while (pos < end && JqDocument.tagOf(tape[pos]) == JqDocument.TAG_SKIP) {
+                                pos = (int) (tape[pos] & JqDocument.MASK_30);
+                            }
+                        }
+
+                        @Override public boolean hasNext() {
+                            skipDead();
+                            return pos < end;
+                        }
+
+                        @Override public String next() {
+                            skipDead();
+                            if (pos >= end) throw new java.util.NoSuchElementException();
+                            String key = doc.internKeyAt(pos);
+                            int valIdx = JqDocument.skip(tape, pos);
+                            pos = JqDocument.skip(tape, valIdx);
+                            return key;
+                        }
+                    };
+                }
+
+                @Override public int size() { return cold.tapeCount; }
+                @Override public boolean contains(Object o) { return o instanceof String k && findTapeValueIdx(k, cold) >= 0; }
+            };
+        }
+
+        @Override
+        public Collection<JqValue> values() {
+            return new AbstractCollection<>() {
+                @Override
+                public Iterator<JqValue> iterator() {
+                    return new Iterator<>() {
+                        final JqDocument doc = cold.tapeDoc;
+                        final long[] tape = doc.tape;
+                        final int end = cold.tapeEnd;
+                        int pos = cold.tapeIdx + 1;
+
+                        private void skipDead() {
+                            while (pos < end && JqDocument.tagOf(tape[pos]) == JqDocument.TAG_SKIP) {
+                                pos = (int) (tape[pos] & JqDocument.MASK_30);
+                            }
+                        }
+
+                        @Override public boolean hasNext() {
+                            skipDead();
+                            return pos < end;
+                        }
+
+                        @Override public JqValue next() {
+                            skipDead();
+                            if (pos >= end) throw new java.util.NoSuchElementException();
+                            int valIdx = JqDocument.skip(tape, pos);
+                            JqValue value = doc.materializeLazyAt(valIdx);
+                            pos = JqDocument.skip(tape, valIdx);
+                            return value;
+                        }
+                    };
+                }
+
+                @Override public int size() { return cold.tapeCount; }
+            };
+        }
     }
 
     // ========================================================================
@@ -1371,8 +1792,17 @@ public final class JqObject implements JqValue {
      */
     private Object writeReplace() {
         if (keys == null) {
+            ColdState c = cold;
+            if (c.tapeDoc != null) {
+                JqObject arr = toArrayBacked();
+                int n = arr.size;
+                return new SerializedForm(
+                        java.util.Arrays.copyOf(arr.keys, n),
+                        java.util.Arrays.copyOf(arr.values, n),
+                        n);
+            }
             // Convert map-backed to array-backed for serialization
-            Map<String, JqValue> ext = cold.externalMap;
+            Map<String, JqValue> ext = c.externalMap;
             int n = ext.size();
             String[] k = new String[n];
             JqValue[] v = new JqValue[n];

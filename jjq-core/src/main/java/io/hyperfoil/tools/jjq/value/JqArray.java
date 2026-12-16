@@ -30,6 +30,59 @@ public final class JqArray implements JqValue, Iterable<JqValue> {
         this.externalList = externalList;
     }
 
+    /** Create a tape-backed lazy array view (issue #315). */
+    static JqArray fromTape(JqDocument doc, int resolvedIdx, int count) {
+        if (count == 0) return EMPTY;
+        return new JqArray(null, new TapeList(doc, resolvedIdx, count));
+    }
+
+    /**
+     * Lazy list view over a tape array. Element tape offsets are resolved on
+     * first random access and cached, so sequential iteration is O(N) with one
+     * lazy child materialization per element and no full subtree build.
+     */
+    private static final class TapeList extends AbstractList<JqValue> implements RandomAccess {
+        private final JqDocument doc;
+        private final int arrIdx;
+        private final int count;
+        private volatile int[] offsets;
+
+        TapeList(JqDocument doc, int arrIdx, int count) {
+            this.doc = doc;
+            this.arrIdx = arrIdx;
+            this.count = count;
+        }
+
+        private int[] offsets() {
+            int[] o = offsets;
+            if (o == null) {
+                int[] tmp = new int[count];
+                long[] tape = doc.tape;
+                int i = arrIdx + 1;
+                for (int k = 0; k < count; k++) {
+                    tmp[k] = i;
+                    i = JqDocument.skip(tape, i);
+                }
+                offsets = tmp;
+                o = tmp;
+            }
+            return o;
+        }
+
+        @Override
+        public JqValue get(int index) {
+            if (index < 0 || index >= count) {
+                throw new IndexOutOfBoundsException("Index " + index + " out of bounds for length " + count);
+            }
+            return doc.materializeLazyAt(offsets()[index]);
+        }
+
+        @Override
+        public int size() {
+            return count;
+        }
+    }
+
     public static JqArray of(List<JqValue> elements) {
         if (elements.isEmpty()) return EMPTY;
         return new JqArray(elements.toArray(), null);
@@ -305,6 +358,10 @@ public final class JqArray implements JqValue, Iterable<JqValue> {
 
     @Override
     public void appendToBytes(BytOutput out) {
+        if (externalList instanceof TapeList tl) {
+            tl.doc.appendValueToBytes(out, tl.arrIdx);
+            return;
+        }
         int len = size();
         if (len == 0) { out.writeByte('['); out.writeByte(']'); return; }
         out.writeByte('[');

@@ -156,6 +156,48 @@ class JqDocumentQueryTest {
     }
 
     @Test
+    void generalQueriesMatchEagerOnLenientAndStrictDocuments() {
+        String json = "{\"statuses\":["
+                + "{\"id\":1,\"user\":{\"screen_name\":\"alice\",\"lang\":\"en\",\"followers_count\":10},\"retweet_count\":3,\"score\":1.5},"
+                + "{\"id\":2,\"user\":{\"screen_name\":\"bob\",\"lang\":\"ja\",\"followers_count\":30},\"retweet_count\":0,\"score\":-2},"
+                + "{\"id\":3,\"user\":{\"screen_name\":\"carol\",\"lang\":\"en\",\"followers_count\":20},\"retweet_count\":7,\"score\":4},"
+                + "{\"id\":4,\"user\":{\"screen_name\":\"dave\",\"lang\":\"ja\",\"followers_count\":5},\"retweet_count\":2,\"score\":-0.5}"
+                + "],\"meta\":{\"count\":4,\"ok\":true,\"flag\":null}}";
+        String[] exprs = {
+                ".statuses | group_by(.user.lang) | map({lang: .[0].user.lang, n: length})",
+                ".statuses | map(.retweet_count + 1) | add",
+                ".statuses | map(.score * 2 - 1) | add",
+                ".statuses | map(\"\\(.user.screen_name): \\(.retweet_count)\")",
+                ".statuses | sort_by(.user.followers_count) | map(.id)",
+                ".statuses | sort_by(.score) | map(.user.screen_name)",
+                ".statuses[] | select(.user.lang == \"en\" and .retweet_count > 0) | {id, lang: .user.lang}",
+                ".statuses[] | select(.retweet_count > 0 and .score < 5) | .id",
+                "select(.meta.ok and .meta.count == 4) | {count: .meta.count, first: .statuses[0].user.screen_name}",
+                "{n: (.statuses | length), langs: (.statuses | group_by(.user.lang) | map(.[0].user.lang))}",
+                ".statuses | map(.user.lang) | unique",
+                ".statuses | map(.user) | map({name: .screen_name, followers: .followers_count})",
+                ".meta | to_entries | map(\"\\(.key)=\\(.value)\") | sort",
+                ".statuses | map(.id) | length"
+        };
+        ParseOptions strict = ParseOptions.defaults();
+        for (String expr : exprs) {
+            JqProgram prog = JqProgram.compile(expr);
+            JqValue expected = prog.apply(JqValues.parse(utf8(json)));
+            JqValue actual = prog.apply(JqValues.parseDocument(utf8(json)));
+            assertEquals(expected, actual, "Lenient lazy doc mismatch for: " + expr);
+            assertEquals(expected.toJsonString(), actual.toJsonString(), "Lenient lazy doc JSON mismatch for: " + expr);
+            JqValue expectedStrict = prog.apply(JqValues.parseStrict(utf8(json), strict));
+            JqValue actualStrict = prog.apply(JqValues.parseDocumentStrict(utf8(json), strict));
+            assertEquals(expectedStrict, actualStrict, "Strict lazy doc mismatch for: " + expr);
+            assertEquals(expectedStrict.toJsonString(), actualStrict.toJsonString(), "Strict lazy doc JSON mismatch for: " + expr);
+        }
+        // Error parity for lazy general queries
+        assertErrorMatchesEager("group_by(.user.lang)", json);
+        assertErrorMatchesEager("map(.retweet_count + 1)", json);
+        assertErrorMatchesEager(".statuses | map(.retweet_count) | add | .[]", json);
+    }
+
+    @Test
     void benchmarkFixturesQueryParity() throws Exception {
         Path bd = Path.of("../jjq-benchmark/src/main/resources/benchmark-data");
         ParseOptions tu = ParseOptions.defaults()
@@ -179,7 +221,13 @@ class JqDocumentQueryTest {
                     ".autobench_workload.data[0].pcp_time_series | type",
                     ".rhivos_config | has(\"kernel\")",
                     ".autobench_workload.data[0].pcp_time_series | has(100)",
-                    "[.autobench_workload.data[0].pcp_time_series[] | select(.[\"mem.util.used\"] == \"0\") | .timestamp]"
+                    "[.autobench_workload.data[0].pcp_time_series[] | select(.[\"mem.util.used\"] == \"0\") | .timestamp]",
+                    ".autobench_workload.data[0].pcp_time_series | group_by(.[\"hinv.ncpu\"]) | map({k: .[0][\"hinv.ncpu\"], n: length})",
+                    ".autobench_workload.data[0].pcp_time_series | map(.[\"mem.util.used\"] | tonumber? // 0) | add",
+                    ".stressng_workload.data | map({id: .sample_uuid, n: (.pcp_time_series | length), label: \"job-\\(.sample_uuid)\"})",
+                    ".autobench_workload.data[0].pcp_time_series | sort_by(.Time) | .[0].Time",
+                    "select(.user != null and .run_id == \"benchmark-run\" and (.description | length) > 0) | {user, run_id}",
+                    ".rhivos_config | {model, kernel, arch: .architecture, n: (.installed_rpms | length)}"
             };
             for (String expr : prodExprs) {
                 JqProgram p = JqProgram.compile(expr);
@@ -196,7 +244,13 @@ class JqDocumentQueryTest {
                     ".search_metadata.count",
                     ".statuses | length",
                     "[.statuses[] | select(.metadata.iso_language_code == \"ja\") | .id]",
-                    "[.statuses[] | select(.retweet_count > 0) | {id, retweet_count}]"
+                    "[.statuses[] | select(.retweet_count > 0) | {id, retweet_count}]",
+                    ".statuses | group_by(.user.lang) | map({lang: .[0].user.lang, n: length})",
+                    ".statuses | map(.retweet_count + 1) | add",
+                    ".statuses | map(\"\\(.user.screen_name): \\(.retweet_count)\") | .[0:2]",
+                    ".statuses | sort_by(.user.followers_count) | .[0:3] | map(.id)",
+                    ".statuses[] | select(.user.lang == \"en\" and .retweet_count > 0) | {id, lang: .user.lang}",
+                    "{count: (.statuses | length), first: .statuses[0].user.screen_name}"
             };
             for (String expr : twExprs) {
                 JqProgram p = JqProgram.compile(expr);

@@ -532,10 +532,13 @@ public final class JqProgram {
      * array field collection, object projections, filtered {@code select}
      * collections, {@code length}, {@code keys}, {@code type}, and {@code has}),
      * executes directly on the primitive {@code long[]} tape with O(1)
-     * subtree skips and materializes only matched values. Unsupported shapes
-     * or escaped wire keys fall back transparently to
-     * {@code apply(doc.toJqValue())}, guaranteeing identical results and
-     * exceptions.</p>
+     * subtree skips and materializes only matched values. Other queries
+     * (e.g. {@code group_by}, {@code map}, arithmetic, interpolation,
+     * {@code sort_by}, and compound {@code select}) execute against a lazy
+     * {@link JqDocument#toLazyJqValue() tape-backed container tree} so only
+     * accessed fields and values are materialized instead of the entire
+     * document. Results and exceptions match {@code apply(doc.toJqValue())}
+     * exactly.</p>
      *
      * @param doc the parsed tape document
      * @return the first result (or {@link JqNull#NULL} if no output)
@@ -543,7 +546,7 @@ public final class JqProgram {
     public JqValue apply(JqDocument doc) {
         java.util.Objects.requireNonNull(doc, "doc");
         if (shape == ProgramShape.IDENTITY) {
-            return doc.toJqValue();
+            return doc.toLazyJqValue();
         }
         BytePathPlan plan = this.bytePathPlan;
         if (plan != null) {
@@ -552,7 +555,7 @@ public final class JqProgram {
                 return extracted;
             }
         }
-        return apply(doc.toJqValue());
+        return apply(doc.toLazyJqValue());
     }
 
     /**
@@ -564,7 +567,7 @@ public final class JqProgram {
     public List<JqValue> applyAll(JqDocument doc) {
         java.util.Objects.requireNonNull(doc, "doc");
         if (shape == ProgramShape.IDENTITY) {
-            return List.of(doc.toJqValue());
+            return List.of(doc.toLazyJqValue());
         }
         BytePathPlan plan = this.bytePathPlan;
         if (plan != null) {
@@ -573,7 +576,7 @@ public final class JqProgram {
                 return List.of(extracted);
             }
         }
-        return applyAll(doc.toJqValue());
+        return applyAll(doc.toLazyJqValue());
     }
 
     /**

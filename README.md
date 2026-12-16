@@ -344,16 +344,22 @@ JqDocument strictDoc = JqValues.parseDocumentStrict(jsonBytes, options);
 JqValue user = JqProgram.compile(".user").apply(doc);
 JqValue len = JqProgram.compile(".items | length").apply(doc);
 
-// Direct tape-to-bytes serialization or full tree materialization when needed
+// General queries run on tape-backed lazy containers — only touched fields
+// materialize (no full doc.toJqValue() tree build)
+JqValue groups = JqProgram.compile(
+        ".items | group_by(.kind) | map({kind: .[0].kind, n: length})").apply(doc);
+
+// Direct tape-to-bytes serialization, eager tree, or lazy tape-backed view
 byte[] compact = doc.toJsonBytes();
 JqValue tree = doc.toJqValue();
+JqValue lazyView = doc.toLazyJqValue();
 ```
 
 **Choosing the right parsing path:**
 - **1 sparse query per payload** → `JqProgram.apply(byte[])` / `applyStrict(byte[], ParseOptions)` (no parse tree, near-zero allocation)
-- **Many queries or cached read-only documents** → `JqDocument` (`JqValues.parseDocument*` + `JqProgram.apply(JqDocument)`): on the 14 MB production upload, parsing + 10 queries runs in **4.9 ms** pure scalar (**2.8–2.9 ms** with `jjq-vector`) vs **9.8 ms** eager tree and **7.1 ms** repeated scalar `apply(byte[])`, with 1 primitive array and 0 GC object references
+- **Many queries or cached read-only documents** → `JqDocument` (`JqValues.parseDocument*` + `JqProgram.apply(JqDocument)`): on the 14 MB production upload, parsing + 10 queries runs in **4.9 ms** pure scalar (**2.8–2.9 ms** with `jjq-vector`) vs **9.8 ms** eager tree and **7.1 ms** repeated scalar `apply(byte[])`, with 1 primitive array and 0 GC object references. General queries use tape-backed lazy containers: on a 5-query mix (`group_by`, `map` + arithmetic, string interpolation, `sort_by`, multi-condition `select`), `apply(JqDocument)` takes **0.22 ms** vs **29.3 ms** for the old full-materialization fallback on the 14 MB upload, **8.3 ms** vs **12.9 ms** on the 1 MB numbers fixture, and **0.21 ms** vs **1.10 ms** on `twitter.json`
 - **Large NDJSON streams or huge top-level JSON arrays (`InputStream`)** → `JsonStreamReader` (`JqValues.stream*` / `streamArray*`) or `JqProgram.applyStream*` / `applyArrayStream*` (bounded O(single-record) memory, no `readAllBytes()`)
-- **Tree mutation, programmatic building, or heavy general jq transforms** → `JqValue` (`JqValues.parse` / `parseStrict`)
+- **Tree mutation, programmatic building, or queries that need an eager `JqValue` tree** → `JqValue` (`JqValues.parse` / `parseStrict`)
 
 ### Streaming from InputStream (NDJSON & large arrays)
 

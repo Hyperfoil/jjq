@@ -4,6 +4,21 @@
 
 ### Changes
 
+- `jjq-core`: general jq queries on `JqProgram.apply(JqDocument)` /
+  `applyAll(JqDocument)` no longer fall back to full `doc.toJqValue()`
+  materialization (issue #315). `JqDocument` adds `toLazyJqValue()`, returning
+  ordinary `JqObject`/`JqArray` instances with embedded tape-backed lazy
+  object/array views, so `JqValue`'s sealed hierarchy and array-backed hot
+  paths stay unchanged. Queries such as `group_by`, `map`, arithmetic, string
+  interpolation, `sort_by`, and compound `select` materialize only touched
+  fields/subtrees while preserving eager serialization, equality, hashing,
+  mutation helpers, and error parity. Added
+  `JqDocumentGeneralQueryBenchmark` (twitter.json, numbers-1mb.json,
+  production-upload-14mb.json), lazy-value differential tests, and `JqDocument`
+  variants of the conformance/upstream suites. On the 5-query benchmark mix:
+  twitter 0.21 ms vs 1.10 ms old fallback (5.3x), numbers-1mb 8.25 vs 12.95 ms
+  (1.57x), production-14mb 0.224 vs 29.28 ms (131x); representative pre-parsed
+  `JqValue` VM benchmarks show no regression beyond noise.
 - `jjq-core` / `jjq-mapper` / `jjq-mapper-processor`: pure-core clean-ASCII
   scanning for long strings now uses an FFM `MemorySegment`-backed 4-char
   SWAR scan at >=128 chars, keeping the existing table scan for short strings
