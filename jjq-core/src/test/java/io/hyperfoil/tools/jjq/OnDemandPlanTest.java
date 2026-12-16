@@ -609,7 +609,7 @@ class OnDemandPlanTest {
         BytOutput out = new BytOutput(64);
         RuntimeException err = assertThrows(IllegalArgumentException.class,
                 () -> p.applyStreamStrictToBytes(in, trustUnique, out));
-        assertEquals("Invalid number at line 1, column 6", err.getMessage());
+        assertEquals("Invalid number at line 1, column 6: expected a valid JSON number but found '}'", err.getMessage());
         assertTrue(in.pos <= 32,
                 "malformed record must fail without consuming the remaining stream, read=" + in.pos);
         assertEquals(0, out.size());

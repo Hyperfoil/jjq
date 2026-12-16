@@ -241,9 +241,19 @@ final class TapeParser {
         }
 
         private IllegalArgumentException strictError(String msg, int pos) {
-            StringBuilder sb = new StringBuilder(msg);
-            JqValues.appendPosition(sb, d, base, Math.min(pos, end));
-            return new IllegalArgumentException(sb.toString());
+            return parseError(msg, pos);
+        }
+
+        private IllegalArgumentException strictError(String msg, int pos, String expected) {
+            return parseError(msg, pos, expected);
+        }
+
+        private IllegalArgumentException parseError(String msg, int pos) {
+            return JsonDiagnostics.error(d, baseOffset, end, Math.min(pos, end), msg);
+        }
+
+        private IllegalArgumentException parseError(String msg, int pos, String expected) {
+            return JsonDiagnostics.error(d, baseOffset, end, Math.min(pos, end), msg, expected);
         }
 
         private int emitRange(long[] t, int curTi, int tag, int start, int len, int curP) {
@@ -268,9 +278,8 @@ final class TapeParser {
             if (end - p >= 3 && (d[p] & 0xFF) == 0xEF
                     && (d[p + 1] & 0xFF) == 0xBB && (d[p + 2] & 0xFF) == 0xBF) {
                 if (strict && bomPolicy == ParseOptions.BomPolicy.REJECT) {
-                    StringBuilder sb = new StringBuilder("Byte-order mark (BOM) rejected");
-                    JqValues.appendPosition(sb, d, baseOffset, p);
-                    throw new IllegalArgumentException(sb.toString());
+                    throw JsonDiagnostics.error(d, baseOffset, end, p,
+                            "Byte-order mark (BOM) rejected", null);
                 }
                 p = skipWs(d, p + 3, end);
                 if (p >= end) {
@@ -284,10 +293,8 @@ final class TapeParser {
             if (strict) {
                 int tail = skipWs(d, this.p, end);
                 if (tail < end) {
-                    String input = new String(d, baseOffset, sourceLength, StandardCharsets.UTF_8).trim();
-                    throw new IllegalArgumentException(
-                            "Invalid numeric literal at EOF at line 1, column " + input.length()
-                                    + " (while parsing '" + input + "')");
+                    throw JsonDiagnostics.error(d, baseOffset, end, tail,
+                            "Unexpected trailing content after JSON value", "end of input");
                 }
             }
             return new JqDocument(d, baseOffset, sourceLength, tape, ti, loneReplace, strict);
@@ -324,7 +331,7 @@ final class TapeParser {
                     tape = this.tape;
                     p = escClose + 1;
                 } else {
-                    throw new IllegalArgumentException("Unterminated string");
+                    throw parseError("Unterminated string", end);
                 }
             } else if (b == 't') {
                 p = expectTrue(p);
@@ -342,7 +349,7 @@ final class TapeParser {
                     tape[ti++] = (long) TAG_NULL << 60;
                 }
             } else if (b == '\'' && !strict) {
-                throw JqValues.singleQuoteError();
+                throw JqValues.singleQuoteError(d, baseOffset, end, p);
             } else {
                 int numEnd = scanNumber(p);
                 ti = emitRange(tape, ti, TAG_NUMBER, p, numEnd - p, p);
@@ -354,7 +361,7 @@ final class TapeParser {
         }
 
         private void parseObject(int depth) {
-            if (depth > maxDepth) throw new IllegalArgumentException("Exceeds depth limit for parsing");
+            if (depth > maxDepth) throw parseError("Exceeds depth limit for parsing", this.p);
             final byte[] d = this.d;
             final int end = this.end;
             final boolean strict = this.strict;
@@ -389,7 +396,7 @@ final class TapeParser {
             while (true) {
                 if (p < end && d[p] <= ' ') p = skipWs(d, p, end);
                 if (p >= end || d[p] != '"') {
-                    throw new IllegalArgumentException("Expected '\"' for object key");
+                    throw parseError("Expected '\"' for object key", p);
                 }
                 if (ti + 4 > tape.length) tape = grow(tape, p);
                 int keyByteStart = p;
@@ -406,7 +413,7 @@ final class TapeParser {
                     tape = this.tape;
                     p = escClose + 1;
                 } else {
-                    throw new IllegalArgumentException("Unterminated string");
+                    throw parseError("Unterminated string", end);
                 }
 
                 // Duplicate detection (strict REJECT / KEEP_LAST only)
@@ -512,7 +519,7 @@ final class TapeParser {
                         tape = this.tape;
                         p = escClose + 1;
                     } else {
-                        throw new IllegalArgumentException("Unterminated string");
+                        throw parseError("Unterminated string", end);
                     }
                 } else if ((vb >= '0' && vb <= '9') || vb == '-') {
                     int numEnd = scanNumber(p);
@@ -543,7 +550,7 @@ final class TapeParser {
                         tape[ti++] = (long) TAG_NULL << 60;
                     }
                 } else if (vb == '\'' && !strict) {
-                    throw JqValues.singleQuoteError();
+                    throw JqValues.singleQuoteError(d, baseOffset, end, p);
                 } else {
                     int numEnd = scanNumber(p);
                     ti = emitRange(tape, ti, TAG_NUMBER, p, numEnd - p, p);
@@ -583,7 +590,7 @@ final class TapeParser {
         }
 
         private void parseArray(int depth) {
-            if (depth > maxDepth) throw new IllegalArgumentException("Exceeds depth limit for parsing");
+            if (depth > maxDepth) throw parseError("Exceeds depth limit for parsing", this.p);
             final byte[] d = this.d;
             final int end = this.end;
             final boolean strict = this.strict;
@@ -640,7 +647,7 @@ final class TapeParser {
                             tape = this.tape;
                             p = escClose + 1;
                         } else {
-                            throw new IllegalArgumentException("Unterminated string");
+                            throw parseError("Unterminated string", end);
                         }
                     } else if ((vb >= '0' && vb <= '9') || vb == '-') {
                         int numEnd = scanNumber(p);
@@ -663,7 +670,7 @@ final class TapeParser {
                             tape[ti++] = (long) TAG_NULL << 60;
                         }
                     } else if (vb == '\'' && !strict) {
-                        throw JqValues.singleQuoteError();
+                        throw JqValues.singleQuoteError(d, baseOffset, end, p);
                     } else {
                         int numEnd = scanNumber(p);
                         ti = emitRange(tape, ti, TAG_NUMBER, p, numEnd - p, p);
@@ -689,7 +696,8 @@ final class TapeParser {
                 p++; // skip ','
                 if (strict) {
                     if (p < end && d[p] <= ' ') p = skipWs(d, p, end);
-                    if (p >= end || d[p] == ']') throw strictError("Unexpected end of input", p);
+                    if (p >= end) throw strictError("Unexpected end of input", p);
+                    if (d[p] == ']') throw strictError("Invalid number", p);
                 }
             }
             tape[headerIdx] = packContainer(TAG_ARRAY, count, ti);
@@ -709,7 +717,7 @@ final class TapeParser {
                     p++;
                     if (p >= end) {
                         if (strict) throw strictError("Unterminated escape sequence", p);
-                        throw new IllegalArgumentException("Unterminated string");
+                        throw parseError("Unterminated string", p);
                     }
                     if (strict) {
                         p = validateEscape(p, forKey);
@@ -719,7 +727,7 @@ final class TapeParser {
                 }
                 p++;
             }
-            throw new IllegalArgumentException("Unterminated string");
+            throw parseError("Unterminated string", p);
         }
 
         private int validateEscape(int p, boolean forKey) {
@@ -728,25 +736,47 @@ final class TapeParser {
                 case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
                     return p + 1;
                 case 'u': {
-                    if (p + 5 > end) throw strictError("Incomplete unicode escape", p);
-                    int unit = HexNibbles.hex4(d, p + 1);
-                    if (unit < 0) throw strictError("Invalid hex digit in unicode escape", p + 1);
+                    int hexStart = p + 1;
+                    if (hexStart + 4 > end) {
+                        throw JsonDiagnostics.error(d, baseOffset, end, end,
+                                "Invalid \\u escape sequence");
+                    }
+                    int badHex = HexNibbles.firstBadHex(d, hexStart, hexStart + 4);
+                    if (badHex >= 0) {
+                        throw JsonDiagnostics.error(d, baseOffset, end, badHex,
+                                "Invalid \\u escape sequence");
+                    }
+                    int unit = HexNibbles.hex4(d, hexStart);
                     if (unit >= 0xD800 && unit <= 0xDBFF) {
-                        if (p + 6 < end && d[p + 5] == '\\' && d[p + 6] == 'u') {
-                            if (p + 11 > end) throw strictError("Incomplete unicode escape", p + 6);
-                            int low = HexNibbles.hex4(d, p + 7);
-                            if (low < 0) throw strictError("Invalid hex digit in unicode escape", p + 7);
+                        int lowBackslash = hexStart + 4;
+                        if (lowBackslash + 2 <= end && d[lowBackslash] == '\\'
+                                && d[lowBackslash + 1] == 'u') {
+                            int lowHexStart = lowBackslash + 2;
+                            if (lowHexStart + 4 > end) {
+                                throw JsonDiagnostics.error(d, baseOffset, end, end,
+                                        "Invalid \\u escape sequence");
+                            }
+                            int badLow = HexNibbles.firstBadHex(d, lowHexStart, lowHexStart + 4);
+                            if (badLow >= 0) {
+                                throw JsonDiagnostics.error(d, baseOffset, end, badLow,
+                                        "Invalid \\u escape sequence");
+                            }
+                            int low = HexNibbles.hex4(d, lowHexStart);
                             if (low >= 0xDC00 && low <= 0xDFFF) {
                                 return p + 11;
                             }
-                            if (!loneReplace || forKey) throw strictError("Unpaired surrogate escape", p);
-                            return p + 5;
                         }
-                        if (!loneReplace || forKey) throw strictError("Unpaired surrogate escape", p);
+                        if (!loneReplace || forKey) {
+                            throw JsonDiagnostics.error(d, baseOffset, end, p,
+                                    "Unpaired surrogate escape");
+                        }
                         return p + 5;
                     }
                     if (unit >= 0xDC00 && unit <= 0xDFFF) {
-                        if (!loneReplace || forKey) throw strictError("Unpaired surrogate escape", p);
+                        if (!loneReplace || forKey) {
+                            throw JsonDiagnostics.error(d, baseOffset, end, p,
+                                    "Unpaired surrogate escape");
+                        }
                     }
                     return p + 5;
                 }
@@ -757,21 +787,21 @@ final class TapeParser {
 
         private int expectTrue(int p) {
             if (strict && (p + 4 > end || SwarUtil.loadInt(d, p) != SwarUtil.TRUE_INT)) {
-                throw strictError("Invalid literal, expected 'true'", p);
+                throw strictError("Invalid literal", p, "'true'");
             }
             return p + 4;
         }
 
         private int expectFalse(int p) {
             if (strict && (p + 5 > end || SwarUtil.loadInt(d, p + 1) != SwarUtil.ALSE_INT)) {
-                throw strictError("Invalid literal, expected 'false'", p);
+                throw strictError("Invalid literal", p, "'false'");
             }
             return p + 5;
         }
 
         private int expectNull(int p) {
             if (strict && (p + 4 > end || SwarUtil.loadInt(d, p) != SwarUtil.NULL_INT)) {
-                throw strictError("Invalid literal, expected 'null'", p);
+                throw strictError("Invalid literal", p, "'null'");
             }
             return p + 4;
         }
@@ -1035,8 +1065,8 @@ final class TapeParser {
             StringBuilder sb = new StringBuilder("Duplicate key \"");
             sb.append(key.replace("\\", "\\\\").replace("\"", "\\\""));
             sb.append('"');
-            JqValues.appendPosition(sb, d, base, Math.min(keyByteStart, end));
-            return new IllegalArgumentException(sb.toString());
+            return JsonDiagnostics.error(d, baseOffset, end, Math.min(keyByteStart, end),
+                    sb.toString(), null);
         }
 
         /**

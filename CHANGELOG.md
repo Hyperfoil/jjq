@@ -4,6 +4,18 @@
 
 ### Changes
 
+- `jjq-core`: cold-path parse error diagnostics (issue #316). Added a
+  throw-only `JsonDiagnostics` helper that rescans the input prefix for 1-based
+  line and UTF-8 code-point column plus a capped expected/offending token
+  snippet (`... at line L, column C: expected X but found Y`), with zero state
+  added to fast parse/validation loops. Wired into byte-based strict/lenient
+  tree and tape parsers and `JsonStreamReader` framing/stream errors;
+  trailing tokens now report their real position/token instead of the legacy
+  flat EOF message, and invalid escapes, numbers, UTF-8, NUL/BOM policies,
+  duplicates, truncated containers/strings, multiline/UTF-8 inputs, and
+  vector-kernel scalar fallbacks carry consistent coordinates. Added
+  `JsonDiagnosticsTest`, `VectorParseDiagnosticsTest`, and a CLI stderr
+  diagnostic test.
 - `jjq-core`: general jq queries on `JqProgram.apply(JqDocument)` /
   `applyAll(JqDocument)` no longer fall back to full `doc.toJqValue()`
   materialization (issue #315). `JqDocument` adds `toLazyJqValue()`, returning

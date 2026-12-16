@@ -1,0 +1,230 @@
+package io.hyperfoil.tools.jjq.value;
+
+import io.hyperfoil.tools.jjq.JqProgram;
+import io.hyperfoil.tools.jjq.evaluator.JqException;
+import org.junit.jupiter.api.Test;
+
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.util.List;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+/**
+ * Targeted cold-path parse diagnostics tests (issue #316): exact 1-based
+ * line/code-point column, expected/offending token, capped snippets, and
+ * stream/fromjson/CLI-style message propagation.
+ */
+class JsonDiagnosticsTest {
+
+    private static byte[] utf8(String s) {
+        return s.getBytes(StandardCharsets.UTF_8);
+    }
+
+    private static IllegalArgumentException strictFail(String json) {
+        return assertThrows(IllegalArgumentException.class, () -> JqValues.parseStrict(utf8(json)));
+    }
+
+    private static IllegalArgumentException tapeStrictFail(String json) {
+        return assertThrows(IllegalArgumentException.class,
+                () -> JqValues.parseDocumentStrict(utf8(json)));
+    }
+
+    @Test
+    void multilineAndUtf8ColumnsUseCodePoints() {
+        IllegalArgumentException multiline = strictFail("[\n  \"é😀\",\n  @\n]");
+        assertTrue(multiline.getMessage().contains("at line 3, column 3"), multiline.getMessage());
+        assertTrue(multiline.getMessage().contains("expected a valid JSON number"), multiline.getMessage());
+        assertTrue(multiline.getMessage().contains("found '@'"), multiline.getMessage());
+
+        IllegalArgumentException multi = strictFail("{\n  \"a\": [1, 2}\n}");
+        assertTrue(multi.getMessage().contains("at line 2, column 13"), multi.getMessage());
+        assertTrue(multi.getMessage().contains("expected ',' or ']'"), multi.getMessage());
+        assertTrue(multi.getMessage().contains("found '}'"), multi.getMessage());
+
+        // é + 😀 are 1 code point each; byte columns would be 4 larger.
+        IllegalArgumentException utf8 = strictFail("{\"a\":\"é😀\", \"x\": }");
+        assertTrue(utf8.getMessage().contains("at line 1, column 17"), utf8.getMessage());
+        assertTrue(utf8.getMessage().contains("found '}'"), utf8.getMessage());
+
+        IllegalArgumentException literal = strictFail("{\"café\": 1,\n \"x\": tru\n}");
+        assertTrue(literal.getMessage().contains("at line 2, column 7"), literal.getMessage());
+        assertTrue(literal.getMessage().contains("expected 'true'"), literal.getMessage());
+        assertTrue(literal.getMessage().contains("found 'tru'"), literal.getMessage());
+    }
+
+    @Test
+    void truncatedTrailingAndHugeInputsAreAccurateAndCapped() {
+        IllegalArgumentException array = strictFail("[1, 2");
+        assertEquals("Unterminated array at line 1, column 6: expected ']' but found end of input",
+                array.getMessage());
+
+        IllegalArgumentException string = strictFail("\"unterminated");
+        assertEquals("Unterminated string at line 1, column 14: expected '\"' but found end of input",
+                string.getMessage());
+
+        IllegalArgumentException trailing = strictFail("{}\n trailing");
+        assertEquals("Unexpected trailing content after JSON value at line 2, column 2: "
+                + "expected end of input but found 'trailing'", trailing.getMessage());
+
+        IllegalArgumentException crlf = strictFail("{}\r\n  extra");
+        assertTrue(crlf.getMessage().contains("at line 2, column 3"), crlf.getMessage());
+        assertTrue(crlf.getMessage().contains("found 'extra'"), crlf.getMessage());
+
+        // Huge single-line input: exact column, constant-size token snippet.
+        String huge = "[" + "1,".repeat(50_000) + "@";
+        IllegalArgumentException big = strictFail(huge);
+        assertTrue(big.getMessage().contains("at line 1, column 100002"), big.getMessage());
+        assertTrue(big.getMessage().contains("found '@'"), big.getMessage());
+        assertTrue(big.getMessage().length() < 200, "message length=" + big.getMessage().length());
+
+        String hugeToken = "x".repeat(10_000);
+        IllegalArgumentException capped = strictFail(hugeToken);
+        assertTrue(capped.getMessage().contains("found 'xxxxxxxxxxxxxxxxxxxxxxxx...'"),
+                capped.getMessage());
+        assertTrue(capped.getMessage().length() < 200, "message length=" + capped.getMessage().length());
+        assertFalse(capped.getMessage().contains("x".repeat(100)), "token snippet not capped");
+    }
+
+    @Test
+    void invalidEscapesNumbersAndLiteralsDescribeExpectedAndFound() {
+        assertTrue(strictFail("\"bad\\q\"").getMessage()
+                .equals("Invalid escape '\\q' at line 1, column 6: "
+                        + "expected a valid escape sequence but found 'q'"));
+        assertTrue(strictFail("{\"a\":\"\\uZZZZ\"}").getMessage()
+                .contains("at line 1, column 9: expected four hexadecimal digits but found 'ZZZZ'"));
+        assertTrue(strictFail("{\"a\":\"\\uD800\"}").getMessage()
+                .contains("at line 1, column 8: expected a paired surrogate escape but found 'uD800'"));
+        assertTrue(strictFail("01").getMessage()
+                .equals("Invalid number at line 1, column 2: "
+                        + "expected a valid JSON number but found '1'"));
+        assertTrue(strictFail("1.").getMessage()
+                .equals("Invalid number at line 1, column 3: "
+                        + "expected a valid JSON number but found end of input"));
+        assertTrue(strictFail("[-]").getMessage().contains("at line 1, column 3"));
+        assertTrue(strictFail("tru").getMessage()
+                .equals("Invalid literal at line 1, column 1: expected 'true' but found 'tru'"));
+        assertTrue(strictFail("[1,]").getMessage()
+                .contains("at line 1, column 4: expected a valid JSON number but found ']'"));
+        assertTrue(strictFail("{\"a\":1,}").getMessage()
+                .contains("at line 1, column 8: expected '\"' but found '}'"));
+    }
+
+    @Test
+    void strictAndDocumentStrictReportIdenticalDiagnostics() {
+        String[] docs = {
+                "[1,2}", "{\"a\":1]", "{\"a\":\"\\uZZZZ\"}", "{\"a\":\"\\uD800\"}",
+                "{\"a\":1,\"a\":2}", "[\n  \"é😀\",\n  @\n]", "{\"a\":1}\n trailing",
+                "01", "1.", "[1,]", "{\"a\":1,}", "{\"a\":\":"};
+        for (String doc : docs) {
+            IllegalArgumentException tree = strictFail(doc);
+            IllegalArgumentException tape = tapeStrictFail(doc);
+            assertEquals(tree.getMessage(), tape.getMessage(), "diagnostic mismatch for: " + doc);
+        }
+    }
+
+    @Test
+    void lenientByteParsersAlsoReportPositionsAndTokens() {
+        IllegalArgumentException lenientString = assertThrows(IllegalArgumentException.class,
+                () -> JqValues.parse(utf8("\"unterminated")));
+        assertTrue(lenientString.getMessage().contains("at line 1, column 14"), lenientString.getMessage());
+        assertTrue(lenientString.getMessage().contains("expected '\"' but found end of input"),
+                lenientString.getMessage());
+
+        IllegalArgumentException tapeString = assertThrows(IllegalArgumentException.class,
+                () -> JqValues.parseDocument(utf8("\"unterminated")));
+        assertTrue(tapeString.getMessage().contains("at line 1, column 14"), tapeString.getMessage());
+
+        IllegalArgumentException singleQuote = assertThrows(IllegalArgumentException.class,
+                () -> JqValues.parse("['x']"));
+        assertTrue(singleQuote.getMessage().contains("Single-quoted"), singleQuote.getMessage());
+        assertTrue(singleQuote.getMessage().contains("at line 1, column 2"), singleQuote.getMessage());
+        assertTrue(singleQuote.getMessage().contains("expected '\"'"), singleQuote.getMessage());
+        assertTrue(singleQuote.getMessage().contains("found '\\''"), singleQuote.getMessage());
+
+        IllegalArgumentException objectKey = assertThrows(IllegalArgumentException.class,
+                () -> JqValues.parse("{\n  \"a\":1,\n}"));
+        assertTrue(objectKey.getMessage().contains("at line 3, column 1"), objectKey.getMessage());
+        assertTrue(objectKey.getMessage().contains("found '}'"), objectKey.getMessage());
+    }
+
+    @Test
+    void policyErrorsAndSliceRelativePositions() {
+        ParseOptions rejectBom = ParseOptions.defaults()
+                .withBomPolicy(ParseOptions.BomPolicy.REJECT);
+        byte[] bom = utf8("\uFEFF[]");
+        IllegalArgumentException e = assertThrows(IllegalArgumentException.class,
+                () -> JqValues.parseStrict(bom, rejectBom));
+        assertTrue(e.getMessage().contains("Byte-order mark (BOM) rejected"), e.getMessage());
+        assertTrue(e.getMessage().contains("at line 1, column 1"), e.getMessage());
+
+        byte[] sliced = utf8("xx{\n  \"a\": 1,\n  \"b\": }\n");
+        IllegalArgumentException slice = assertThrows(IllegalArgumentException.class,
+                () -> JqValues.parseStrict(sliced, 2, sliced.length - 2, ParseOptions.defaults()));
+        assertTrue(slice.getMessage().contains("at line 3, column 8"), slice.getMessage());
+        assertTrue(slice.getMessage().contains("found '}'"), slice.getMessage());
+
+        byte[] badUtf8 = utf8("{\n  \"é\": \"");
+        byte[] bad = new byte[badUtf8.length + 1];
+        System.arraycopy(badUtf8, 0, bad, 0, badUtf8.length);
+        bad[badUtf8.length] = (byte) 0xFF;
+        IllegalArgumentException utf = assertThrows(IllegalArgumentException.class,
+                () -> JqValues.parseStrict(bad));
+        assertTrue(utf.getMessage().contains("Invalid UTF-8"), utf.getMessage());
+        assertTrue(utf.getMessage().contains("at line 2, column 9"), utf.getMessage());
+        assertTrue(utf.getMessage().contains("found 0xFF"), utf.getMessage());
+
+        byte[] nul = utf8("{\n  \"a\": 1,\n  \"b\": \"x\u0000y\"\n}");
+        IllegalArgumentException nulErr = assertThrows(IllegalArgumentException.class,
+                () -> JqValues.parseStrict(nul, ParseOptions.defaults()
+                        .withNulPolicy(ParseOptions.NulPolicy.REJECT)));
+        assertTrue(nulErr.getMessage().contains("NUL byte rejected"), nulErr.getMessage());
+        assertTrue(nulErr.getMessage().contains("at line 3, column 10"), nulErr.getMessage());
+        assertTrue(nulErr.getMessage().contains("found 0x00"), nulErr.getMessage());
+    }
+
+    @Test
+    void parseAllAndStreamingDiagnosticsCarryLineAndColumn() throws Exception {
+        IllegalArgumentException noProgress = assertThrows(IllegalArgumentException.class,
+                () -> JqValues.parseAll(utf8(":")));
+        assertEquals("Invalid JSON value at line 1, column 1: expected a JSON value but found ':'",
+                noProgress.getMessage());
+
+        try (var reader = JqValues.streamStrict(new ByteArrayInputStream(utf8("{\"a\":1}\n:")))) {
+            assertEquals(1, reader.nextValue().getField("a").intValue());
+            IllegalArgumentException e = assertThrows(IllegalArgumentException.class, reader::nextValue);
+            assertTrue(e.getMessage().contains("at line 2, column 1"), e.getMessage());
+            assertTrue(e.getMessage().contains("expected a JSON value"), e.getMessage());
+            assertTrue(e.getMessage().contains("found ':'"), e.getMessage());
+        }
+
+        // Small sliding buffer forces compaction between records; positions stay absolute.
+        String lines = "{\"id\":0}\n{\"id\":1}\n:";
+        try (var reader = new JsonStreamReader(new ByteArrayInputStream(utf8(lines)),
+                ParseOptions.defaults(), false, 16)) {
+            assertNotNull(reader.nextValue());
+            assertNotNull(reader.nextValue());
+            IllegalArgumentException e = assertThrows(IllegalArgumentException.class, reader::nextValue);
+            assertTrue(e.getMessage().contains("at line 3, column 1"), e.getMessage());
+            assertTrue(e.getMessage().contains("found ':'"), e.getMessage());
+        }
+
+        try (var reader = JqValues.stream(new ByteArrayInputStream(utf8("{\"a\":1")))) {
+            IllegalArgumentException e = assertThrows(IllegalArgumentException.class, reader::nextValue);
+            assertTrue(e.getMessage().contains("Unterminated JSON container"), e.getMessage());
+            assertTrue(e.getMessage().contains("at line 1, column 7"), e.getMessage());
+            assertTrue(e.getMessage().contains("found end of input"), e.getMessage());
+        }
+    }
+
+    @Test
+    void fromJsonJqExceptionPreservesDiagnostics() {
+        JqProgram fromjson = JqProgram.compile("fromjson");
+        JqException e = assertThrows(JqException.class,
+                () -> fromjson.apply(JqString.of("{\n  \"a\": }")));
+        assertTrue(e.getMessage().contains("at line 2, column 8"), e.getMessage());
+        assertTrue(e.getMessage().contains("expected a valid JSON number"), e.getMessage());
+        assertTrue(e.getMessage().contains("found '}'"), e.getMessage());
+    }
+}

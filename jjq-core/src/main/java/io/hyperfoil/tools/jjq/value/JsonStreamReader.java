@@ -67,6 +67,10 @@ public final class JsonStreamReader implements AutoCloseable {
     private boolean arrayDone;
     private boolean needArraySep;
     private boolean closed;
+    // 1-based line/code-point column at buf[0]; advanced only when a buffer
+    // prefix is discarded (cold diagnostics helper; see issue #316).
+    private int bufLine = 1;
+    private int bufColumn = 1;
 
     // Bounds of the most recently framed record inside buf
     private int frameStart;
@@ -251,10 +255,10 @@ public final class JsonStreamReader implements AutoCloseable {
             skipWs();
             if (arrayMode) {
                 if (pos >= limit) {
-                    throw new IllegalArgumentException("Empty input for JSON array stream");
+                    throw streamError(pos, "Empty input for JSON array stream", null);
                 }
                 if (buf[pos] != '[') {
-                    throw new IllegalArgumentException("Expected '[' for JSON array stream");
+                    throw streamError(pos, "Expected '[' for JSON array stream", "'['");
                 }
                 pos++;
                 skipWs();
@@ -265,14 +269,14 @@ public final class JsonStreamReader implements AutoCloseable {
                     return false;
                 }
                 if (pos >= limit) {
-                    throw new IllegalArgumentException("Unterminated JSON array stream");
+                    throw streamError(pos, "Unterminated JSON array stream", "']'");
                 }
             }
         } else if (arrayMode && needArraySep) {
             needArraySep = false;
             skipWs();
             if (pos >= limit) {
-                throw new IllegalArgumentException("Unterminated JSON array stream");
+                throw streamError(pos, "Unterminated JSON array stream", "']'");
             }
             byte sep = buf[pos];
             if (sep == ']') {
@@ -282,16 +286,16 @@ public final class JsonStreamReader implements AutoCloseable {
                 return false;
             }
             if (sep != ',') {
-                throw new IllegalArgumentException("Expected ',' or ']' in JSON array stream");
+                throw streamError(pos, "Expected ',' or ']' in JSON array stream", "',' or ']'");
             }
             pos++;
             skipWs();
             if (pos >= limit) {
-                throw new IllegalArgumentException("Unterminated JSON array stream");
+                throw streamError(pos, "Unterminated JSON array stream", "']'");
             }
             if (buf[pos] == ']') {
                 if (strictOptions != null) {
-                    throw new IllegalArgumentException("Trailing comma in JSON array stream");
+                    throw streamError(pos, "Trailing comma in JSON array stream", "a JSON value");
                 }
                 pos++;
                 arrayDone = true;
@@ -311,6 +315,37 @@ public final class JsonStreamReader implements AutoCloseable {
         return true;
     }
 
+    private IllegalArgumentException streamError(int pos, String message, String expected) {
+        return JsonDiagnostics.error(buf, 0, limit, pos, message, expected, bufLine, bufColumn);
+    }
+
+    /** Advance the buffer-origin line/column past a discarded prefix. */
+    private void advancePosition(int to) {
+        byte[] b = buf;
+        int line = bufLine;
+        int column = bufColumn;
+        for (int i = 0; i < to; ) {
+            int c = b[i] & 0xFF;
+            if (c == '\n') {
+                line++;
+                column = 1;
+                i++;
+            } else if (c == '\r') {
+                line++;
+                column = 1;
+                i++;
+                if (i < to && b[i] == '\n') i++;
+            } else if ((c & 0xC0) != 0x80) {
+                column++;
+                i++;
+            } else {
+                i++;
+            }
+        }
+        bufLine = line;
+        bufColumn = column;
+    }
+
     private void handleLeadingBom() throws IOException {
         // Ensure up to 3 bytes are available if the first byte might begin EF BB BF
         if (pos >= limit) return;
@@ -323,7 +358,7 @@ public final class JsonStreamReader implements AutoCloseable {
                 && (buf[pos + 1] & 0xFF) == 0xBB
                 && (buf[pos + 2] & 0xFF) == 0xBF) {
             if (strictOptions != null && strictOptions.bomPolicy() == ParseOptions.BomPolicy.REJECT) {
-                throw new IllegalArgumentException("Byte-order mark (BOM) rejected at line 1, column 1");
+                throw streamError(pos, "Byte-order mark (BOM) rejected", null);
             }
             pos += 3;
         }
@@ -333,7 +368,7 @@ public final class JsonStreamReader implements AutoCloseable {
         if (strictOptions == null) return;
         skipWs();
         if (pos < limit) {
-            throw new IllegalArgumentException("Unexpected trailing content after JSON array");
+            throw streamError(pos, "Unexpected trailing content after JSON array", "end of input");
         }
     }
 
@@ -350,6 +385,7 @@ public final class JsonStreamReader implements AutoCloseable {
                 return;
             }
             // Buffer fully consumed; reset to 0 and refill
+            advancePosition(p);
             this.pos = 0;
             this.limit = 0;
             int n = in.read(b, 0, b.length);
@@ -370,7 +406,7 @@ public final class JsonStreamReader implements AutoCloseable {
         } else if (lead == '"') {
             frameString();
         } else if (lead == '}' || lead == ']' || lead == ',' || lead == ':') {
-            throw new IllegalArgumentException("Invalid JSON value: unexpected '" + (char) (lead & 0xFF) + "' in stream");
+            throw streamError(pos, "Invalid JSON value", "a JSON value");
         } else {
             frameScalar();
         }
@@ -437,7 +473,8 @@ public final class JsonStreamReader implements AutoCloseable {
                         break;
                     } else if (c == '{' || c == '[') {
                         if (++depth > maxDepth) {
-                            throw new IllegalArgumentException("Exceeds depth limit for parsing");
+                            throw streamError(scan - 1, "Exceeds depth limit for parsing",
+                                    "nesting depth within the configured limit");
                         }
                     } else if (c == '}' || c == ']') {
                         if (--depth == 0) {
@@ -453,7 +490,8 @@ public final class JsonStreamReader implements AutoCloseable {
             // Need more bytes while preserving buf[pos .. scan)
             int relScan = scan - pos;
             if (!refill(pos)) {
-                throw new IllegalArgumentException("Unterminated JSON container at EOF");
+                throw streamError(limit, "Unterminated JSON container at EOF",
+                        "a closing '}' or ']'");
             }
             b = this.buf;
             lim = this.limit;
@@ -515,7 +553,7 @@ public final class JsonStreamReader implements AutoCloseable {
             }
             int relScan = scan - pos;
             if (!refill(pos)) {
-                throw new IllegalArgumentException("Unterminated JSON string at EOF");
+                throw streamError(limit, "Unterminated JSON string at EOF", "'\"'");
             }
             b = this.buf;
             lim = this.limit;
@@ -558,6 +596,7 @@ public final class JsonStreamReader implements AutoCloseable {
         if (eof) return false;
         int live = limit - keepFrom;
         if (keepFrom > 0) {
+            advancePosition(keepFrom);
             if (live > 0) System.arraycopy(buf, keepFrom, buf, 0, live);
             pos -= keepFrom;
             limit = live;

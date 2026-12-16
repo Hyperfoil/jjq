@@ -129,6 +129,16 @@ class JjqCliTest {
     }
 
     @Test
+    void malformedInputReportsLineColumnAndToken() throws Exception {
+        Result r = runStdin("{\n  \"a\": 'x'\n}\n", ".");
+        assertNotEquals(0, r.exit());
+        assertTrue(r.stderr().contains("at line 2, column 8"), "stderr was: " + r.stderr());
+        assertTrue(r.stderr().contains("expected"), "stderr was: " + r.stderr());
+        assertTrue(r.stderr().contains("found"), "stderr was: " + r.stderr());
+        assertTrue(r.stderr().contains("Single-quoted"), "stderr was: " + r.stderr());
+    }
+
+    @Test
     void unknownFormatRejected() throws Exception {
         Result r = runStdin("{\"a\":1}\n", "--input-format", "toml", ".");
         assertEquals(2, r.exit());

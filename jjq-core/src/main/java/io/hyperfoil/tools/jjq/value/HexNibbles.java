@@ -53,6 +53,17 @@ final class HexNibbles {
     }
 
     /**
+     * Return the index of the first non-hex byte in {@code [pos, end)}, or -1.
+     * Used only by cold parse diagnostics to point at the exact bad digit.
+     */
+    static int firstBadHex(byte[] bytes, int pos, int end) {
+        for (int i = pos; i < end; i++) {
+            if (HEX_NIBBLES[bytes[i] & 0xFF] < 0) return i;
+        }
+        return -1;
+    }
+
+    /**
      * Bounds-checked variant of {@link #hex4(byte[], int)}.
      *
      * @param bytes source bytes

@@ -1392,7 +1392,8 @@ public final class JqValues {
         if (options.nulPolicy() == ParseOptions.NulPolicy.REJECT) {
             int nul = json.indexOf('\0');
             if (nul >= 0) {
-                throw new IllegalArgumentException("NUL character rejected" + lineColOf(json, nul));
+                throw new IllegalArgumentException("NUL character rejected" + lineColOf(json, nul)
+                        + ": expected no raw NUL character but found 0x00");
             }
         }
         byte[] bytes = json.getBytes(StandardCharsets.UTF_8);
@@ -1463,13 +1464,12 @@ public final class JqValues {
         if (options.nulPolicy() == ParseOptions.NulPolicy.REJECT) {
             int res = Utf8.validateNoNul(bytes, offset, length);
             if (res == -1) return;
-            if (res >= 0) throw utf8Error(bytes, offset, res);
-            StringBuilder sb = new StringBuilder("NUL byte rejected");
-            appendPosition(sb, bytes, offset, -res - 2);
-            throw new IllegalArgumentException(sb.toString());
+            if (res >= 0) throw utf8Error(bytes, offset, offset + length, res);
+            throw JsonDiagnostics.error(bytes, offset, offset + length, -res - 2,
+                    "NUL byte rejected", "no raw NUL character");
         }
         int bad = Utf8.validate(bytes, offset, length);
-        if (bad >= 0) throw utf8Error(bytes, offset, bad);
+        if (bad >= 0) throw utf8Error(bytes, offset, offset + length, bad);
     }
 
     /**
@@ -1500,21 +1500,13 @@ public final class JqValues {
     }
 
     /** Malformed-UTF-8 error with line/column for a byte offset (cold path). */
-    static IllegalArgumentException utf8Error(byte[] bytes, int base, int badOffset) {
-        StringBuilder sb = new StringBuilder("Invalid UTF-8");
-        appendPosition(sb, bytes, base, badOffset);
-        return new IllegalArgumentException(sb.toString());
+    static IllegalArgumentException utf8Error(byte[] bytes, int base, int end, int badOffset) {
+        return JsonDiagnostics.error(bytes, base, end, badOffset, "Invalid UTF-8", "valid UTF-8");
     }
 
     /** Append ` at line L, column C` for a byte offset into a helper buffer. */
     static void appendPosition(StringBuilder sb, byte[] data, int base, int pos) {
-        int line = 1;
-        int lineStart = Math.max(base, 0);
-        int stop = Math.min(pos, data.length);
-        for (int i = lineStart; i < stop; i++) {
-            if (data[i] == '\n') { line++; lineStart = i + 1; }
-        }
-        sb.append(" at line ").append(line).append(", column ").append(stop - lineStart + 1);
+        JsonDiagnostics.appendPosition(sb, data, base, data.length, pos);
     }
 
     /** Byte-based strict parse with trailing content validation. */
@@ -1528,9 +1520,8 @@ public final class JqValues {
         if (end - offset >= 3 && (bytes[offset] & 0xFF) == 0xEF
                 && (bytes[offset + 1] & 0xFF) == 0xBB && (bytes[offset + 2] & 0xFF) == 0xBF) {
             if (options.bomPolicy() == ParseOptions.BomPolicy.REJECT) {
-                StringBuilder sb = new StringBuilder("Byte-order mark (BOM) rejected");
-                appendPosition(sb, bytes, docStart, offset);
-                throw new IllegalArgumentException(sb.toString());
+                throw JsonDiagnostics.error(bytes, docStart, end, offset,
+                        "Byte-order mark (BOM) rejected", null);
             }
             offset += 3;
             while (offset < end && isWsByte(bytes[offset])) offset++;
@@ -1538,7 +1529,7 @@ public final class JqValues {
         if (offset >= end) return JqNull.NULL;
         var reader = new JsonByteReader(bytes, offset, end);
         reader.strict = true;
-        reader.base = offset;
+        reader.base = docStart;
         reader.maxDepth = options.maxDepth();
         reader.maxNumberLength = options.maxNumberLength();
         reader.maxNumberScale = options.maxNumberScale();
@@ -1551,62 +1542,67 @@ public final class JqValues {
         JqValue result = parseValueBytes(reader, 0);
         reader.skipWs();
         if (reader.pos < reader.end) {
-            String input = originalForError != null ? originalForError.trim() : new String(bytes, docStart, length, StandardCharsets.UTF_8).trim();
-            throw new IllegalArgumentException(
-                    "Invalid numeric literal at EOF at line 1, column " + input.length()
-                            + " (while parsing '" + input + "')");
+            throw JsonDiagnostics.error(bytes, docStart, end, reader.pos,
+                    "Unexpected trailing content after JSON value", "end of input");
         }
         setSourceLength(result, length);
         return result;
     }
 
     /**
-     * Build a strict-mode parse error with line/column position.
-     * Cold path only (throwing already allocates); the backward newline
-     * scan costs nothing measurable next to exception construction.
+     * Build a strict-mode parse error with line/column position and expected /
+     * offending token diagnostics (cold path only; throwing already allocates).
      */
     private static IllegalArgumentException strictError(JsonByteReader r, String msg) {
-        StringBuilder sb = new StringBuilder(msg);
-        appendPosition(sb, r, r.pos);
-        return new IllegalArgumentException(sb.toString());
+        return JsonDiagnostics.error(r.data, r.base, r.end, r.pos, msg);
+    }
+
+    private static IllegalArgumentException strictError(JsonByteReader r, String msg, String expected) {
+        return JsonDiagnostics.error(r.data, r.base, r.end, r.pos, msg, expected);
+    }
+
+    private static IllegalArgumentException readerError(JsonByteReader r, String msg) {
+        return JsonDiagnostics.error(r.data, r.base, r.end, r.pos, msg);
     }
 
     /** Append ` at line L, column C` for a byte offset (cold error paths only). */
     private static void appendPosition(StringBuilder sb, JsonByteReader r, int pos) {
-        appendPosition(sb, r.data, r.base, Math.min(pos, r.end));
+        JsonDiagnostics.appendPosition(sb, r.data, r.base, r.end, pos);
     }
 
-    /**
-     * Cold constructor for the single-quote rejection (issue #166): kept
-     * out of line so both value dispatches pay only a call-sized arm
-     * against the hot-inline budget.
-     */
-    static IllegalArgumentException singleQuoteError() {
-        return new IllegalArgumentException(
-                "Single-quoted strings are not valid JSON; use double quotes");
+    static IllegalArgumentException singleQuoteError(JsonByteReader r) {
+        return JsonDiagnostics.error(r.data, r.base, r.end, r.pos,
+                "Single-quoted strings are not valid JSON; use double quotes", "'\"'");
     }
 
-    /**
-     * Cold constructor for the no-progress rejection (issue #182): a value
-     * dispatch that consumes no input would loop forever appending junk
-     * values until the heap is exhausted (e.g. {@code :}). Kept out of
-     * line like {@link #singleQuoteError} so the dispatch loops pay only
-     * a compare-sized guard on the hot path.
-     */
-    private static IllegalArgumentException noProgressError(int offset) {
-        return new IllegalArgumentException(
-                "Invalid JSON value at offset " + offset);
+    static IllegalArgumentException singleQuoteError(byte[] data, int base, int end, int pos) {
+        return JsonDiagnostics.error(data, base, end, pos,
+                "Single-quoted strings are not valid JSON; use double quotes", "'\"'");
     }
 
     /** ` at line L, column C` for a char index (cold error paths only). */
     private static String lineColOf(String text, int index) {
         int line = 1;
-        int lineStart = 0;
+        int column = 1;
         int stop = Math.min(index, text.length());
-        for (int i = 0; i < stop; i++) {
-            if (text.charAt(i) == '\n') { line++; lineStart = i + 1; }
+        for (int i = 0; i < stop; ) {
+            char c = text.charAt(i);
+            if (c == '\n') {
+                line++;
+                column = 1;
+                i++;
+            } else if (c == '\r') {
+                line++;
+                column = 1;
+                i++;
+                if (i < stop && text.charAt(i) == '\n') i++;
+            } else {
+                int cp = text.codePointAt(i);
+                i += Character.charCount(cp);
+                column++;
+            }
         }
-        return " at line " + line + ", column " + (stop - lineStart + 1);
+        return " at line " + line + ", column " + column;
     }
 
     /** Duplicate-key error naming the key and its position (strict mode). */
@@ -1625,7 +1621,7 @@ public final class JqValues {
             r.pos = p + 4;
             return;
         }
-        throw strictError(r, "Invalid literal, expected 'true'");
+        throw strictError(r, "Invalid literal", "'true'");
     }
 
     private static void expectFalse(JsonByteReader r) {
@@ -1635,7 +1631,7 @@ public final class JqValues {
             r.pos = p + 5;
             return;
         }
-        throw strictError(r, "Invalid literal, expected 'false'");
+        throw strictError(r, "Invalid literal", "'false'");
     }
 
     private static void expectNull(JsonByteReader r) {
@@ -1644,7 +1640,7 @@ public final class JqValues {
             r.pos = p + 4;
             return;
         }
-        throw strictError(r, "Invalid literal, expected 'null'");
+        throw strictError(r, "Invalid literal", "'null'");
     }
 
     /**
@@ -1662,38 +1658,66 @@ public final class JqValues {
         int e = r.data[r.pos] & 0xFF;
         // Simple escapes: validate only. The caller advances past the escape
         // character with its shared increment (mirrors the lenient landing).
+        int escapePos = r.pos;
         switch (e) {
             case '"', '\\', '/', 'b', 'f', 'n', 'r', 't' -> { }
             case 'u' -> {
-                if (r.pos + 5 > r.end) {
-                    throw strictError(r, "Invalid \\u escape sequence");
+                int hexStart = escapePos + 1;
+                if (hexStart + 4 > r.end) {
+                    throw JsonDiagnostics.error(r.data, r.base, r.end, r.end,
+                            "Invalid \\u escape sequence");
                 }
-                int unit = HexNibbles.hex4(r.data, r.pos + 1);
-                if (unit < 0) {
-                    throw strictError(r, "Invalid \\u escape sequence");
+                int badHex = HexNibbles.firstBadHex(r.data, hexStart, hexStart + 4);
+                if (badHex >= 0) {
+                    throw JsonDiagnostics.error(r.data, r.base, r.end, badHex,
+                            "Invalid \\u escape sequence");
                 }
-                r.pos += 4;
+                int unit = HexNibbles.hex4(r.data, hexStart);
                 if (unit >= 0xD800 && unit <= 0xDBFF) {
                     // High surrogate: the low half must follow immediately
                     // (a missing follower is unpaired just as surely as a
                     // truncated document is). It is consumed inline, so a
                     // low escape standing alone below is by definition
                     // unpaired — no cross-call state.
-                    if (r.pos + 2 >= r.end
-                            || (r.data[r.pos + 1] & 0xFF) != '\\'
-                            || (r.data[r.pos + 2] & 0xFF) != 'u') {
-                        if (r.loneReplace && !forKey) break; // decode as U+FFFD later
-                        throw strictError(r, "Unpaired surrogate escape");
+                    int lowBackslash = hexStart + 4;
+                    if (lowBackslash + 2 > r.end
+                            || (r.data[lowBackslash] & 0xFF) != '\\'
+                            || (r.data[lowBackslash + 1] & 0xFF) != 'u') {
+                        if (r.loneReplace && !forKey) {
+                            r.pos = hexStart + 3;
+                            break; // decode as U+FFFD later
+                        }
+                        throw JsonDiagnostics.error(r.data, r.base, r.end, escapePos,
+                                "Unpaired surrogate escape");
                     }
-                    int low = HexNibbles.hex4(r.data, r.pos + 3, r.end);
-                    if (low < 0) throw strictError(r, "Invalid \\u escape sequence");
+                    int lowHexStart = lowBackslash + 2;
+                    if (lowHexStart + 4 > r.end) {
+                        throw JsonDiagnostics.error(r.data, r.base, r.end, r.end,
+                                "Invalid \\u escape sequence");
+                    }
+                    int badLow = HexNibbles.firstBadHex(r.data, lowHexStart, lowHexStart + 4);
+                    if (badLow >= 0) {
+                        throw JsonDiagnostics.error(r.data, r.base, r.end, badLow,
+                                "Invalid \\u escape sequence");
+                    }
+                    int low = HexNibbles.hex4(r.data, lowHexStart);
                     if (low < 0xDC00 || low > 0xDFFF) {
-                        if (r.loneReplace) break; // not a pair; decode as U+FFFD later
-                        throw strictError(r, "Unpaired surrogate escape");
+                        if (r.loneReplace) {
+                            r.pos = hexStart + 3;
+                            break; // not a pair; decode as U+FFFD later
+                        }
+                        throw JsonDiagnostics.error(r.data, r.base, r.end, escapePos,
+                                "Unpaired surrogate escape");
                     }
-                    r.pos += 6;
+                    r.pos = lowHexStart + 3;
                 } else if (unit >= 0xDC00 && unit <= 0xDFFF) {
-                    if (!r.loneReplace || forKey) throw strictError(r, "Unpaired surrogate escape");
+                    if (!r.loneReplace || forKey) {
+                        throw JsonDiagnostics.error(r.data, r.base, r.end, escapePos,
+                                "Unpaired surrogate escape");
+                    }
+                    r.pos = hexStart + 3;
+                } else {
+                    r.pos = hexStart + 3;
                 }
             }
             default -> throw strictError(r, "Invalid escape '\\" + (char) e + "'");
@@ -1985,16 +2009,14 @@ public final class JqValues {
             if (e - p >= 3 && (d[p] & 0xFF) == 0xEF
                     && (d[p + 1] & 0xFF) == 0xBB && (d[p + 2] & 0xFF) == 0xBF) {
                 if (options.bomPolicy() == ParseOptions.BomPolicy.REJECT) {
-                    StringBuilder sb = new StringBuilder("Byte-order mark (BOM) rejected");
-                    appendPosition(sb, d, docStart, p);
-                    throw new IllegalArgumentException(sb.toString());
+                    throw JsonDiagnostics.error(d, docStart, e, p,
+                            "Byte-order mark (BOM) rejected", null);
                 }
                 p += 3;
                 while (p < e && isWsByte(d[p])) p++;
                 if (p >= e) return false;
             }
             r.pos = p;
-            r.base = p;
             return true;
         }
 
@@ -3889,6 +3911,7 @@ public final class JqValues {
      */
     public static JqValue parse(byte[] bytes, int offset, int length) {
         int end = offset + length;
+        int docStart = offset;
         // Skip leading whitespace
         while (offset < end && isWsByte(bytes[offset])) offset++;
         // Skip UTF-8 BOM (EF BB BF) if present
@@ -3899,6 +3922,7 @@ public final class JqValues {
         // Skip whitespace after BOM
         while (offset < end && isWsByte(bytes[offset])) offset++;
         var reader = new JsonByteReader(bytes, offset, end);
+        reader.base = docStart;
         JqValue result = parseValueBytes(reader, 0);
         setSourceLength(result, length);
         return result;
@@ -3927,6 +3951,7 @@ public final class JqValues {
             while (offset < end && isWsByte(bytes[offset])) offset++;
         }
         reader.reset(bytes, offset, end);
+        reader.base = 0;
         try {
             JqValue result = parseValueBytes(reader, 0);
             setSourceLength(result, bytes.length);
@@ -3952,23 +3977,21 @@ public final class JqValues {
         if (end - offset >= 3 && (bytes[offset] & 0xFF) == 0xEF
                 && (bytes[offset + 1] & 0xFF) == 0xBB && (bytes[offset + 2] & 0xFF) == 0xBF) {
             if (options.bomPolicy() == ParseOptions.BomPolicy.REJECT) {
-                StringBuilder sb = new StringBuilder("Byte-order mark (BOM) rejected");
-                appendPosition(sb, bytes, docStart, offset);
-                throw new IllegalArgumentException(sb.toString());
+                throw JsonDiagnostics.error(bytes, docStart, end, offset,
+                        "Byte-order mark (BOM) rejected", null);
             }
             offset += 3;
             while (offset < end && isWsByte(bytes[offset])) offset++;
         }
         if (offset >= end) return JqNull.NULL;
         reader.reset(bytes, offset, end);
+        reader.base = 0;
         try {
             JqValue result = parseValueBytes(reader, 0);
             reader.skipWs();
             if (reader.pos < reader.end) {
-                String input = new String(bytes, StandardCharsets.UTF_8).trim();
-                throw new IllegalArgumentException(
-                        "Invalid numeric literal at EOF at line 1, column " + input.length()
-                                + " (while parsing '" + input + "')");
+                throw JsonDiagnostics.error(bytes, 0, end, reader.pos,
+                        "Unexpected trailing content after JSON value", "end of input");
             }
             setSourceLength(result, bytes.length);
             return result;
@@ -4068,12 +4091,16 @@ public final class JqValues {
         var results = new ArrayList<JqValue>();
         int end = offset + length;
         var reader = new JsonByteReader(bytes, offset, end);
+        reader.base = offset;
         while (true) {
             reader.skipWs();
             if (reader.pos >= reader.end) break;
             int startPos = reader.pos;
             JqValue value = parseValueBytes(reader, 0);
-            if (reader.pos == startPos) throw noProgressError(startPos);
+            if (reader.pos == startPos) {
+                throw JsonDiagnostics.error(bytes, offset, end, startPos,
+                        "Invalid JSON value", "a JSON value");
+            }
             setSourceLength(value, reader.pos - startPos);
             results.add(value);
         }
@@ -4174,7 +4201,8 @@ public final class JqValues {
         if (options.nulPolicy() == ParseOptions.NulPolicy.REJECT) {
             int nul = json.indexOf('\0');
             if (nul >= 0) {
-                throw new IllegalArgumentException("NUL character rejected" + lineColOf(json, nul));
+                throw new IllegalArgumentException("NUL character rejected" + lineColOf(json, nul)
+                        + ": expected no raw NUL character but found 0x00");
             }
         }
         byte[] bytes = json.getBytes(StandardCharsets.UTF_8);
@@ -4382,7 +4410,7 @@ public final class JqValues {
             // falls into parseNumberBytes, which yields 0 consuming nothing,
             // and the lenient array loop chews the string char-by-char into
             // garbage (issue #166). Other junk keeps lenient tolerance.
-            case '\'' -> throw singleQuoteError();
+            case '\'' -> throw singleQuoteError(r);
             default -> parseNumberBytes(r);
         };
     }
@@ -4412,7 +4440,7 @@ public final class JqValues {
 
     private static JqValue parseArrayBytes(JsonByteReader r, int depth) {
         depth++;
-        if (depth > r.maxDepth) throw new IllegalArgumentException("Exceeds depth limit for parsing");
+        if (depth > r.maxDepth) throw readerError(r, "Exceeds depth limit for parsing");
         r.pos++; // skip '['
         r.skipWs();
 
@@ -4484,7 +4512,7 @@ public final class JqValues {
 
         while (r.pos < r.end && r.data[r.pos] == '[') {
             depth++;
-            if (depth > r.maxDepth) throw new IllegalArgumentException("Exceeds depth limit for parsing");
+            if (depth > r.maxDepth) throw readerError(r, "Exceeds depth limit for parsing");
             r.pos++;
             r.skipWs();
 
@@ -4577,7 +4605,7 @@ public final class JqValues {
     }
 
     private static JqObject parseObjectBytes(JsonByteReader r, int depth) {
-        if (depth > r.maxDepth) throw new IllegalArgumentException("Exceeds depth limit for parsing");
+        if (depth > r.maxDepth) throw readerError(r, "Exceeds depth limit for parsing");
         r.pos++;
         r.skipWs();
         if (r.pos < r.end && (r.data[r.pos] & 0xFF) == '}') { r.pos++; return JqObject.EMPTY; }
@@ -4605,7 +4633,7 @@ public final class JqValues {
         final int e = r.end;
         int p = r.pos;
         if (p >= e || d[p] != '"') {
-            throw new IllegalArgumentException("Expected '\"' for object key");
+            throw readerError(r, "Expected '\"' for object key");
         }
         boolean colonConsumed = false;
         int tl0 = predicted.totalLens[0];
@@ -4685,7 +4713,7 @@ public final class JqValues {
                     }
                     // Fallback for >13-byte keys, whitespace before ':', or tail < 8 bytes
                     if (p >= e || d[p] != '"') {
-                        throw new IllegalArgumentException("Expected '\"' for object key");
+                        throw readerError(r, "Expected '\"' for object key");
                     }
                     byte[] exp = raw[count];
                     int start = p + 1;
@@ -4699,7 +4727,7 @@ public final class JqValues {
                 }
             }
             if (p >= e || d[p] != '"') {
-                throw new IllegalArgumentException("Expected '\"' for object key");
+                throw readerError(r, "Expected '\"' for object key");
             }
             if (count == 1 && predicted.sharedKey0) {
                 return parseObjectAfterKey1Mismatch(r, depth, predicted, values);
@@ -4787,7 +4815,7 @@ public final class JqValues {
                         }
                     }
                     if (p >= e || d[p] != '"') {
-                        throw new IllegalArgumentException("Expected '\"' for object key");
+                        throw readerError(r, "Expected '\"' for object key");
                     }
                     byte[] exp = raw[count];
                     int start = p + 1;
@@ -4801,7 +4829,7 @@ public final class JqValues {
                 }
             }
             if (p >= e || d[p] != '"') {
-                throw new IllegalArgumentException("Expected '\"' for object key");
+                throw readerError(r, "Expected '\"' for object key");
             }
             return parseObjectBytesGeneral(r, depth, alt.keys, target, count);
         }
@@ -4858,7 +4886,7 @@ public final class JqValues {
         while (true) {
             r.skipWs();
             if (r.pos >= r.end || (r.data[r.pos] & 0xFF) != '"') {
-                throw new IllegalArgumentException("Expected '\"' for object key");
+                throw readerError(r, "Expected '\"' for object key");
             }
             if (count >= keys.length) {
                 // Large object: continue in per-depth scratch buffers, no doubling garbage
@@ -4960,6 +4988,10 @@ public final class JqValues {
             }
             r.skipWs();
             if (r.strict && (r.pos >= r.end || (r.data[r.pos] & 0xFF) != ':')) {
+                if (r.pos > r.end) {
+                    r.pos = r.end;
+                    throw readerError(r, "Unterminated string");
+                }
                 throw strictError(r, "Expected ':' in object");
             }
             r.pos++; // skip :
@@ -5048,7 +5080,7 @@ public final class JqValues {
             p++;
         }
         r.pos = p;
-        throw new IllegalArgumentException("Unterminated string");
+        throw readerError(r, "Unterminated string");
     }
 
     private static JqString parseDeferredWithEscapesBytes(JsonByteReader r, int contentStart) {
@@ -5110,7 +5142,7 @@ public final class JqValues {
             }
             r.pos++;
         }
-        throw new IllegalArgumentException("Unterminated string");
+        throw readerError(r, "Unterminated string");
     }
 
     /**
@@ -5624,6 +5656,7 @@ public final class JqValues {
         if (sep != '.' && sep != 'e' && sep != 'E') {
             r.pos = p;
             if (r.strict && (intDigitCount == 0 || (intDigitCount > 1 && d[intStart] == '0'))) {
+                if (intDigitCount > 1 && d[intStart] == '0') r.pos = intStart + 1;
                 throw strictError(r, "Invalid number");
             }
             checkNumberTokenLength(r, start, p);
@@ -5675,6 +5708,10 @@ public final class JqValues {
         final int e = r.end;
         // Reaching here guarantees sep is '.', 'e', or 'E' (plain integers
         // already returned above), so the literal is always float-lexed.
+        if (r.strict && (intDigitCount == 0 || (intDigitCount > 1 && d[intStart] == '0'))) {
+            r.pos = intDigitCount == 0 ? intStart : intStart + 1;
+            throw strictError(r, "Invalid number");
+        }
         long fracPart = 0;
         int fracCount = 0;
         if (sep == '.') {
@@ -5737,11 +5774,6 @@ public final class JqValues {
         }
 
         r.pos = p;
-
-        // Single branch when off: canonical numbers short-circuit before any load.
-        if (r.strict && (intDigitCount == 0 || (intDigitCount > 1 && d[intStart] == '0'))) {
-            throw strictError(r, "Invalid number");
-        }
 
         checkNumberTokenLength(r, start, p);
         long signedExp = expNegative ? -expMagnitude : expMagnitude;
