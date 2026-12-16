@@ -741,12 +741,12 @@ final class TapeParser {
                         throw JsonDiagnostics.error(d, baseOffset, end, end,
                                 "Invalid \\u escape sequence");
                     }
-                    int badHex = HexNibbles.firstBadHex(d, hexStart, hexStart + 4);
-                    if (badHex >= 0) {
+                    int unit = HexNibbles.hex4(d, hexStart);
+                    if (unit < 0) {
+                        int badHex = HexNibbles.firstBadHex(d, hexStart, hexStart + 4);
                         throw JsonDiagnostics.error(d, baseOffset, end, badHex,
                                 "Invalid \\u escape sequence");
                     }
-                    int unit = HexNibbles.hex4(d, hexStart);
                     if (unit >= 0xD800 && unit <= 0xDBFF) {
                         int lowBackslash = hexStart + 4;
                         if (lowBackslash + 2 <= end && d[lowBackslash] == '\\'
@@ -756,12 +756,12 @@ final class TapeParser {
                                 throw JsonDiagnostics.error(d, baseOffset, end, end,
                                         "Invalid \\u escape sequence");
                             }
-                            int badLow = HexNibbles.firstBadHex(d, lowHexStart, lowHexStart + 4);
-                            if (badLow >= 0) {
+                            int low = HexNibbles.hex4(d, lowHexStart);
+                            if (low < 0) {
+                                int badLow = HexNibbles.firstBadHex(d, lowHexStart, lowHexStart + 4);
                                 throw JsonDiagnostics.error(d, baseOffset, end, badLow,
                                         "Invalid \\u escape sequence");
                             }
-                            int low = HexNibbles.hex4(d, lowHexStart);
                             if (low >= 0xDC00 && low <= 0xDFFF) {
                                 return p + 11;
                             }

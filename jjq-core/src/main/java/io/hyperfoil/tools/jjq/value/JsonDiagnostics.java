@@ -110,9 +110,9 @@ public final class JsonDiagnostics {
         }
 
         // '\n' and '\r' cannot occur inside a multi-byte UTF-8 sequence, so
-        // line-break scanning does not need UTF-8 decoding. Count LF matches
-        // 8/32 bytes at a time, falling back to scalar only for a block that
-        // contains CR (CR/CRLF needs the afterCr lookahead).
+        // line-break scanning does not need UTF-8 decoding. Handle LF, CR, and
+        // CRLF (including pairs split across 8/32-byte word boundaries) directly
+        // in SWAR without dropping to scalar on CR-bearing inputs.
         int tailStart = scanStart;
         boolean hasBreak = false;
         while (i + 32 <= limit) {
@@ -120,46 +120,61 @@ public final class JsonDiagnostics {
             long w1 = SwarUtil.loadLong(data, i + 8);
             long w2 = SwarUtil.loadLong(data, i + 16);
             long w3 = SwarUtil.loadLong(data, i + 24);
-            if ((SwarUtil.applyPattern(w0, SwarUtil.CR_PATTERN)
-                    | SwarUtil.applyPattern(w1, SwarUtil.CR_PATTERN)
-                    | SwarUtil.applyPattern(w2, SwarUtil.CR_PATTERN)
-                    | SwarUtil.applyPattern(w3, SwarUtil.CR_PATTERN)) != 0) {
-                break;
-            }
+            long cr0 = SwarUtil.applyPattern(w0, SwarUtil.CR_PATTERN);
+            long cr1 = SwarUtil.applyPattern(w1, SwarUtil.CR_PATTERN);
+            long cr2 = SwarUtil.applyPattern(w2, SwarUtil.CR_PATTERN);
+            long cr3 = SwarUtil.applyPattern(w3, SwarUtil.CR_PATTERN);
             long lf0 = SwarUtil.applyPattern(w0, SwarUtil.NEWLINE_PATTERN);
             long lf1 = SwarUtil.applyPattern(w1, SwarUtil.NEWLINE_PATTERN);
             long lf2 = SwarUtil.applyPattern(w2, SwarUtil.NEWLINE_PATTERN);
             long lf3 = SwarUtil.applyPattern(w3, SwarUtil.NEWLINE_PATTERN);
-            if ((lf0 | lf1 | lf2 | lf3) != 0) {
+            long all0 = cr0 | lf0;
+            long all1 = cr1 | lf1;
+            long all2 = cr2 | lf2;
+            long all3 = cr3 | lf3;
+            if ((all0 | all1 | all2 | all3) != 0) {
                 hasBreak = true;
-                if (lf0 != 0) {
-                    line += Long.bitCount(lf0);
-                    tailStart = i + lastMatchIndex(lf0) + 1;
+                if (all0 != 0) {
+                    long prevCr = (cr0 << 8) | (afterCr ? 0x80L : 0L);
+                    line += Long.bitCount(cr0 | (lf0 & ~prevCr));
+                    tailStart = i + lastMatchIndex(all0) + 1;
                 }
-                if (lf1 != 0) {
-                    line += Long.bitCount(lf1);
-                    tailStart = i + 8 + lastMatchIndex(lf1) + 1;
+                afterCr = cr0 < 0;
+                if (all1 != 0) {
+                    long prevCr = (cr1 << 8) | (afterCr ? 0x80L : 0L);
+                    line += Long.bitCount(cr1 | (lf1 & ~prevCr));
+                    tailStart = i + 8 + lastMatchIndex(all1) + 1;
                 }
-                if (lf2 != 0) {
-                    line += Long.bitCount(lf2);
-                    tailStart = i + 16 + lastMatchIndex(lf2) + 1;
+                afterCr = cr1 < 0;
+                if (all2 != 0) {
+                    long prevCr = (cr2 << 8) | (afterCr ? 0x80L : 0L);
+                    line += Long.bitCount(cr2 | (lf2 & ~prevCr));
+                    tailStart = i + 16 + lastMatchIndex(all2) + 1;
                 }
-                if (lf3 != 0) {
-                    line += Long.bitCount(lf3);
-                    tailStart = i + 24 + lastMatchIndex(lf3) + 1;
+                afterCr = cr2 < 0;
+                if (all3 != 0) {
+                    long prevCr = (cr3 << 8) | (afterCr ? 0x80L : 0L);
+                    line += Long.bitCount(cr3 | (lf3 & ~prevCr));
+                    tailStart = i + 24 + lastMatchIndex(all3) + 1;
                 }
+                afterCr = cr3 < 0;
+            } else {
+                afterCr = false;
             }
             i += 32;
         }
         while (i + 8 <= limit) {
             long word = SwarUtil.loadLong(data, i);
-            if (SwarUtil.applyPattern(word, SwarUtil.CR_PATTERN) != 0) break;
+            long cr = SwarUtil.applyPattern(word, SwarUtil.CR_PATTERN);
             long lf = SwarUtil.applyPattern(word, SwarUtil.NEWLINE_PATTERN);
-            if (lf != 0) {
+            long all = cr | lf;
+            if (all != 0) {
                 hasBreak = true;
-                line += Long.bitCount(lf);
-                tailStart = i + lastMatchIndex(lf) + 1;
+                long prevCr = (cr << 8) | (afterCr ? 0x80L : 0L);
+                line += Long.bitCount(cr | (lf & ~prevCr));
+                tailStart = i + lastMatchIndex(all) + 1;
             }
+            afterCr = cr < 0;
             i += 8;
         }
         while (i < limit) {

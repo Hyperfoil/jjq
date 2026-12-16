@@ -369,6 +369,33 @@ class JsonDiagnosticsTest {
                     JsonDiagnostics.advance(data, from, to, start),
                     "advance mismatch at case " + t);
         }
+        // Exhaustive CRLF/CR/LF boundary checks across every 8/32-byte lane
+        // (including split CR/LF pairs, consecutive CRs, and CR followed by a
+        // break-free word before an LF in the next word).
+        String[] boundaryCases = {
+                "a".repeat(7) + "\r\n" + "b".repeat(30),
+                "a".repeat(15) + "\r\n" + "b".repeat(30),
+                "a".repeat(23) + "\r\n" + "b".repeat(30),
+                "a".repeat(31) + "\r\n" + "b".repeat(30),
+                "a".repeat(31) + "\r\n" + "b".repeat(31) + "\r\n",
+                "a".repeat(31) + "\r" + "b".repeat(32) + "\n" + "c".repeat(10),
+                "a".repeat(7) + "\r" + "b".repeat(8) + "\n" + "c".repeat(20),
+                "a".repeat(31) + "\r\r\n" + "b".repeat(33),
+                "\r\n".repeat(40),
+                "\r".repeat(45),
+                "a".repeat(39) + "\r\n" + "b".repeat(5),
+                "a".repeat(31) + "\r",
+                "a".repeat(39) + "\r"
+        };
+        for (String s : boundaryCases) {
+            byte[] b = utf8(s);
+            for (boolean afterCr : new boolean[]{false, true}) {
+                JsonDiagnostics.Position start = new JsonDiagnostics.Position(3, 7, afterCr);
+                assertEquals(referenceAdvance(b, 0, b.length, start),
+                        JsonDiagnostics.advance(b, 0, b.length, start),
+                        "boundary mismatch (afterCr=" + afterCr + ") for len=" + b.length);
+            }
+        }
     }
 
     @Test

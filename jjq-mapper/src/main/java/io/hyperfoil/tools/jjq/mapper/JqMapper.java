@@ -157,6 +157,7 @@ public final class JqMapper {
     private final ConcurrentHashMap<Class<?>, Mapping<?>> unbridgedMappings =
             new ConcurrentHashMap<>();
     private final boolean hasBridgeTypeConverters;
+    private final boolean bridgeConvertsBuiltinTypes;
     private final boolean detectCircularReferences;
     private final ThreadLocal<java.util.IdentityHashMap<Object, Boolean>> serializationStack;
     private static final Object NO_BRIDGE_TYPE_CONVERTER = new Object();
@@ -260,8 +261,11 @@ public final class JqMapper {
                 && !this.mappingDefaults.hasOverrides();
         this.registeredConverters = registeredConverters;
         this.hasRegisteredConverters = !registeredConverters.isEmpty();
-        this.hasBridgeTypeConverters = bridges != null
-                && bridges.stream().anyMatch(AnnotationBridge::supportsTypeConverters);
+        this.bridgeConvertsBuiltinTypes = bridges != null
+                && bridges.stream().anyMatch(AnnotationBridge::convertsBuiltinTypes);
+        this.hasBridgeTypeConverters = this.bridgeConvertsBuiltinTypes
+                || (bridges != null
+                        && bridges.stream().anyMatch(AnnotationBridge::supportsTypeConverters));
         this.detectCircularReferences = bridges != null
                 && bridges.stream().anyMatch(AnnotationBridge::detectCircularReferences);
         this.serializationStack = detectCircularReferences ? new ThreadLocal<>() : null;
@@ -306,6 +310,7 @@ public final class JqMapper {
         this.registeredConverters = base.registeredConverters;
         this.hasRegisteredConverters = base.hasRegisteredConverters;
         this.hasBridgeTypeConverters = base.hasBridgeTypeConverters;
+        this.bridgeConvertsBuiltinTypes = base.bridgeConvertsBuiltinTypes;
         this.detectCircularReferences = base.detectCircularReferences;
         this.serializationStack = base.serializationStack;
         this.mixins = base.mixins;
@@ -615,6 +620,11 @@ public final class JqMapper {
     /** Cheap guard: true when any bridge can supply whole-type converters. */
     boolean hasBridgeTypeConverters() {
         return hasBridgeTypeConverters;
+    }
+
+    /** Cheap guard: true when any bridge supplies type converters for built-in types. */
+    boolean bridgeConvertsBuiltinTypes() {
+        return bridgeConvertsBuiltinTypes;
     }
 
     /** True when bridge configuration requires serialization cycle detection. */
@@ -1516,13 +1526,14 @@ public final class JqMapper {
      */
     @SuppressWarnings("unchecked")
     public <T> DirectReader<T> directReaderFor(Class<T> type) {
-        if (!fastPathsAllowed) return null;
+        if (!fastPathsAllowed || type == null) return null;
+        DirectReader<T> reader = (DirectReader<T>) directReaders.get(type);
         // Registry/mix-in gate (issues #288): registered-converter and
         // mixed-in types must not bind through a raw-bytes reader on any
         // path — the strict routes fall back to the tree, which resolves
         // ConverterMapping or the mix-in-aware ClassMapping.
-        if (gatedType(type)) return null;
-        return (DirectReader<T>) directReaders.get(type);
+        if (reader == null || gatedType(type)) return null;
+        return reader;
     }
 
     /**
@@ -1547,8 +1558,10 @@ public final class JqMapper {
      */
     @SuppressWarnings("unchecked")
     public <E> DirectReader<List<E>> directListReaderFor(Class<E> elementType) {
-        if (!fastPathsAllowed || gatedType(elementType)) return null;
-        return (DirectReader<List<E>>) directListReaders.get(elementType);
+        if (!fastPathsAllowed || elementType == null) return null;
+        DirectReader<List<E>> reader = (DirectReader<List<E>>) directListReaders.get(elementType);
+        if (reader == null || gatedType(elementType)) return null;
+        return reader;
     }
 
     /**
@@ -1562,8 +1575,10 @@ public final class JqMapper {
      */
     @SuppressWarnings("unchecked")
     public <E> DirectReader<E[]> directArrayReaderFor(Class<E> elementType) {
-        if (!fastPathsAllowed || gatedType(elementType)) return null;
-        return (DirectReader<E[]>) directArrayReaders.get(elementType);
+        if (!fastPathsAllowed || elementType == null) return null;
+        DirectReader<E[]> reader = (DirectReader<E[]>) directArrayReaders.get(elementType);
+        if (reader == null || gatedType(elementType)) return null;
+        return reader;
     }
 
     /**

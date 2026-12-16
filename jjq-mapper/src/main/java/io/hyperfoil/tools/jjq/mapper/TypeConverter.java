@@ -65,11 +65,11 @@ public final class TypeConverter {
         /** Target is {@link java.util.Optional}. */
         OPTIONAL,
         /** Target is {@link java.util.List}. */
-        LIST,
+        LIST(true),
         /** Target is {@link java.util.Set} (incl. sorted and enum sets). */
-        SET,
+        SET(true),
         /** Target is {@link java.util.Map}. */
-        MAP,
+        MAP(true),
         /** Target is a Java array (reference or primitive component). */
         ARRAY,
         /** Target is {@link java.time.Instant} (ISO string, or epoch seconds). */
@@ -101,9 +101,9 @@ public final class TypeConverter {
         /** Target is {@link java.time.ZoneOffset} (offset text, or {@code Z}). */
         ZONE_OFFSET,
         /** Target is an {@code enum} type. */
-        ENUM,
+        ENUM(true),
         /** Target is a record or {@code @JqMapped} POJO. */
-        RECORD,
+        RECORD(true),
         /** Target is {@link io.hyperfoil.tools.jjq.value.JqValue} subtype. */
         JQ_VALUE,
         /** Target is {@code byte[]}: Base64 string (legacy number arrays accepted on deserialization). */
@@ -139,7 +139,23 @@ public final class TypeConverter {
         /** Target is one of the string-coded JDK value types: Path, File, Locale, Currency, TimeZone, InetAddress(+4/6), InetSocketAddress, Pattern, Class, CharSequence, StringBuilder, StringBuffer. */
         STRING_VALUE,
         /** Fallback for unrecognized types. */
-        DEFAULT
+        DEFAULT(true);
+
+        /**
+         * True when a target of this kind may be a non-JDK class carrying
+         * class/package-level bridge converter annotations (e.g.
+         * {@code @JsonbTypeAdapter}). Built-in scalar/JDK kinds are false so
+         * hot conversion paths skip bridge lookup with a single field load.
+         */
+        final boolean mayHaveBridgeConverter;
+
+        Kind() {
+            this(false);
+        }
+
+        Kind(boolean mayHaveBridgeConverter) {
+            this.mayHaveBridgeConverter = mayHaveBridgeConverter;
+        }
     }
 
     private TypeConverter() {}
@@ -317,25 +333,44 @@ public final class TypeConverter {
      */
     @SuppressWarnings({"unchecked", "rawtypes"})
     public static Object convert(JqValue value, Kind kind, Class<?> targetType, Type genericType, JqMapper mapper) {
+        ValueConverter<?> override = resolveDeserConverter(targetType, genericType, kind, mapper);
+        if (override != null) {
+            return ((ValueConverter) override).fromJqValue(
+                    value == null ? JqNull.NULL : value, mapper);
+        }
+        return convertNoOverride(value, kind, targetType, genericType, mapper);
+    }
+
+    /**
+     * Resolve a mapper-registered or bridge-declared deserialization converter
+     * for {@code (targetType, genericType)}, or null when built-in conversion
+     * applies. Hoisted out of collection/map/array element loops so element
+     * types pay at most one lookup per container.
+     */
+    private static ValueConverter<?> resolveDeserConverter(
+            Class<?> targetType, Type genericType, Kind kind, JqMapper mapper) {
+        if (mapper == null) return null;
         // Mapper-registered converters (issue #288) intercept before every
         // built-in kind: field values, collection elements and map keys
         // resolve through the registry with their declared target type.
-        // Nulls normalize to JqNull — the converter owns its null contract
-        // (same as field-level @JqConverter).
-        if (mapper != null && mapper.hasRegisteredConverters()) {
+        if (mapper.hasRegisteredConverters()) {
             ValueConverter<?> registered = mapper.registeredConverter(targetType);
-            if (registered != null) {
-                return ((ValueConverter) registered).fromJqValue(
-                        value == null ? JqNull.NULL : value, mapper);
-            }
+            if (registered != null) return registered;
         }
-        if (mapper != null && mapper.hasBridgeTypeConverters()) {
+        if (mapper.hasBridgeTypeConverters()
+                && (mapper.bridgeConvertsBuiltinTypes()
+                        || mayHaveBridgeTypeConverter(targetType, kind))) {
             ValueConverter<?> bridged = mapper.bridgeTypeConverterFor(genericType, targetType);
             if (bridged != null && bridged.supportsDeserialization()) {
-                return ((ValueConverter) bridged).fromJqValue(
-                        value == null ? JqNull.NULL : value, mapper);
+                return bridged;
             }
         }
+        return null;
+    }
+
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    private static Object convertNoOverride(JqValue value, Kind kind, Class<?> targetType,
+            Type genericType, JqMapper mapper) {
         return switch (kind) {
             case OPTIONAL -> {
                 if (value == null || value instanceof JqNull) yield Optional.empty();
@@ -458,13 +493,28 @@ public final class TypeConverter {
                 if (!(value instanceof JqArray arr)) {
                     throw mismatch(JqValue.Type.ARRAY, "array for " + listTarget(targetType, genericType), value);
                 }
+                int n = arr.size();
+                java.util.Collection<Object> out = newListFor(targetType, n);
+                if (n == 0) yield out;
                 Kind innerKind = resolveKind(elementClass, elementType);
-                java.util.Collection<Object> out = newListFor(targetType, arr.size());
-                for (int i = 0; i < arr.size(); i++) {
-                    try {
-                        out.add(convert(arr.get(i), innerKind, elementClass, elementType, mapper));
-                    } catch (JqMapperException e) {
-                        throw e.prependPath(i);
+                ValueConverter<?> elemConv = resolveDeserConverter(elementClass, elementType, innerKind, mapper);
+                if (elemConv != null) {
+                    for (int i = 0; i < n; i++) {
+                        try {
+                            JqValue elem = arr.get(i);
+                            out.add(((ValueConverter) elemConv).fromJqValue(
+                                    elem == null ? JqNull.NULL : elem, mapper));
+                        } catch (JqMapperException e) {
+                            throw e.prependPath(i);
+                        }
+                    }
+                } else {
+                    for (int i = 0; i < n; i++) {
+                        try {
+                            out.add(convertNoOverride(arr.get(i), innerKind, elementClass, elementType, mapper));
+                        } catch (JqMapperException e) {
+                            throw e.prependPath(i);
+                        }
                     }
                 }
                 yield out;
@@ -486,13 +536,28 @@ public final class TypeConverter {
                 if (!(value instanceof JqArray arr)) {
                     throw mismatch(JqValue.Type.ARRAY, "array for " + setTarget(targetType, genericType), value);
                 }
+                int n = arr.size();
+                java.util.Set<Object> set = newSetFor(targetType, elementClass, n);
+                if (n == 0) yield set;
                 Kind innerKind = resolveKind(elementClass, elementType);
-                java.util.Set<Object> set = newSetFor(targetType, elementClass, arr.size());
-                for (int i = 0; i < arr.size(); i++) {
-                    try {
-                        set.add(convert(arr.get(i), innerKind, elementClass, elementType, mapper));
-                    } catch (JqMapperException e) {
-                        throw e.prependPath(i);
+                ValueConverter<?> elemConv = resolveDeserConverter(elementClass, elementType, innerKind, mapper);
+                if (elemConv != null) {
+                    for (int i = 0; i < n; i++) {
+                        try {
+                            JqValue elem = arr.get(i);
+                            set.add(((ValueConverter) elemConv).fromJqValue(
+                                    elem == null ? JqNull.NULL : elem, mapper));
+                        } catch (JqMapperException e) {
+                            throw e.prependPath(i);
+                        }
+                    }
+                } else {
+                    for (int i = 0; i < n; i++) {
+                        try {
+                            set.add(convertNoOverride(arr.get(i), innerKind, elementClass, elementType, mapper));
+                        } catch (JqMapperException e) {
+                            throw e.prependPath(i);
+                        }
                     }
                 }
                 yield set;
@@ -509,6 +574,9 @@ public final class TypeConverter {
                 // resolve through the same wire-name-first path as values.
                 Type keyType = extractTypeArgument(genericType, 0);
                 Class<?> keyClass = rawClass(keyType);
+                int n = obj.size();
+                Map<Object, Object> map = newMapFor(targetType, keyClass, n);
+                if (n == 0) yield map;
                 Kind keyKind = resolveKind(keyClass, keyType);
                 Type valueType = extractTypeArgument(genericType, 1);
                 Class<?> valueClass = rawClass(valueType);
@@ -516,13 +584,25 @@ public final class TypeConverter {
                 // Raw Map/Object keys stay in their wire (String) form
                 // without JqString boxing (issue #284 review).
                 boolean stringKeys = keyClass == String.class || keyClass == Object.class;
-                int n = obj.size();
-                Map<Object, Object> map = newMapFor(targetType, keyClass, n);
+                ValueConverter<?> keyConv = stringKeys ? null
+                        : resolveDeserConverter(keyClass, keyType, keyKind, mapper);
+                ValueConverter<?> valConv = resolveDeserConverter(valueClass, valueType, innerKind, mapper);
                 for (int i = 0; i < n; i++) {
                     try {
-                        Object mapKey = stringKeys ? obj.keyAt(i)
-                                : convert(JqString.of(obj.keyAt(i)), keyKind, keyClass, keyType, mapper);
-                        map.put(mapKey, convert(obj.valueAt(i), innerKind, valueClass, valueType, mapper));
+                        Object mapKey;
+                        if (stringKeys) {
+                            mapKey = obj.keyAt(i);
+                        } else if (keyConv != null) {
+                            mapKey = ((ValueConverter) keyConv).fromJqValue(JqString.of(obj.keyAt(i)), mapper);
+                        } else {
+                            mapKey = convertNoOverride(JqString.of(obj.keyAt(i)), keyKind, keyClass, keyType, mapper);
+                        }
+                        JqValue rawVal = obj.valueAt(i);
+                        Object mapVal = valConv != null
+                                ? ((ValueConverter) valConv).fromJqValue(
+                                        rawVal == null ? JqNull.NULL : rawVal, mapper)
+                                : convertNoOverride(rawVal, innerKind, valueClass, valueType, mapper);
+                        map.put(mapKey, mapVal);
                     } catch (JqMapperException e) {
                         throw e.prependPath(obj.keyAt(i));
                     }
@@ -550,21 +630,27 @@ public final class TypeConverter {
                 if (!(value instanceof JqArray arr)) {
                     throw mismatch(JqValue.Type.ARRAY, "array for " + targetType.getSimpleName(), value);
                 }
+                int n = arr.size();
+                Object result = java.lang.reflect.Array.newInstance(component, n);
+                if (n == 0) yield result;
                 // Generic array components keep their type arguments (issue
                 // #283): Page<Order>[] elements bind T=Order instead of
                 // erasing through the raw component class.
                 Kind innerKind = resolveKind(component, componentType);
-                int n = arr.size();
-                Object result = java.lang.reflect.Array.newInstance(component, n);
+                ValueConverter<?> elemConv = resolveDeserConverter(component, componentType, innerKind, mapper);
+                boolean rejectPrimNull = mapper.isFailOnNullForPrimitives() && component.isPrimitive();
                 for (int i = 0; i < n; i++) {
                     try {
-                        if (mapper.isFailOnNullForPrimitives() && component.isPrimitive()
-                                && arr.get(i) instanceof JqNull) {
+                        JqValue elem = arr.get(i);
+                        if (rejectPrimNull && elem instanceof JqNull) {
                             throw new JqMapperException(
                                     "Cannot bind null to primitive array element");
                         }
-                        java.lang.reflect.Array.set(result, i,
-                                convert(arr.get(i), innerKind, component, componentType, mapper));
+                        Object converted = elemConv != null
+                                ? ((ValueConverter) elemConv).fromJqValue(
+                                        elem == null ? JqNull.NULL : elem, mapper)
+                                : convertNoOverride(elem, innerKind, component, componentType, mapper);
+                        java.lang.reflect.Array.set(result, i, converted);
                     } catch (JqMapperException e) {
                         throw e.prependPath(i);
                     }
@@ -932,7 +1018,7 @@ public final class TypeConverter {
                 }
                 yield fromStringWire(s.stringValue(), targetType);
             }
-            case DEFAULT -> toJava(value, targetType, genericType, mapper);
+            case DEFAULT -> convertDefault(value, targetType, genericType, mapper);
         };
     }
 
@@ -1408,31 +1494,11 @@ public final class TypeConverter {
      * @param mapper      the mapper for nested record conversions
      * @return the converted Java value
      */
-    @SuppressWarnings("unchecked")
     public static Object toJava(JqValue value, Class<?> targetType, Type genericType, JqMapper mapper) {
-        // Mapper-registered converters (issue #288) win before kind
-        // resolution: registration overrides built-in coercion, mirroring
-        // Jackson module semantics. Structural entry points that call
-        // toJava directly (generic and scalar bean binds) honor the
-        // registry here rather than binding the POJO shape.
-        if (mapper != null && mapper.hasRegisteredConverters()) {
-            ValueConverter<?> registered = mapper.registeredConverter(targetType);
-            if (registered != null) {
-                return ((ValueConverter) registered).fromJqValue(
-                        value == null ? JqNull.NULL : value, mapper);
-            }
-        }
-        Kind kind = resolveKind(targetType, genericType);
-        if (mapper != null && mapper.hasBridgeTypeConverters()) {
-            ValueConverter<?> bridged = mapper.bridgeTypeConverterFor(genericType, targetType);
-            if (bridged != null && bridged.supportsDeserialization()) {
-                return ((ValueConverter) bridged).fromJqValue(
-                        value == null ? JqNull.NULL : value, mapper);
-            }
-        }
-        if (kind != Kind.DEFAULT) {
-            return convert(value, kind, targetType, genericType, mapper);
-        }
+        return convert(value, resolveKind(targetType, genericType), targetType, genericType, mapper);
+    }
+
+    private static Object convertDefault(JqValue value, Class<?> targetType, Type genericType, JqMapper mapper) {
         // Polymorphic abstract/interface targets dispatch through the
         // pre-registered family mapping when present (native images keep
         // baked tables, not sealed permits), else resolve reflectively;
@@ -2606,7 +2672,7 @@ public final class TypeConverter {
                 return ((ValueConverter) registered).toJqValue(value, mapper);
             }
         }
-        if (mapper != null && mapper.hasBridgeTypeConverters()) {
+        if (mapper != null && mapper.bridgeConvertsBuiltinTypes()) {
             ValueConverter<?> bridged = mapper.bridgeTypeConverterFor(value.getClass());
             if (bridged != null && bridged.supportsSerialization()) {
                 return ((ValueConverter) bridged).toJqValue(value, mapper);
@@ -2628,6 +2694,7 @@ public final class TypeConverter {
         if (value instanceof Boolean b) return JqBoolean.of(b);
         if (value instanceof Character c) return JqString.of(String.valueOf(c));
         if (mapper != null && mapper.hasBridgeTypeConverters()
+                && !mapper.bridgeConvertsBuiltinTypes()
                 && !value.getClass().isArray() && !isJdkClass(value.getClass())) {
             ValueConverter<?> bridged = mapper.bridgeTypeConverterFor(value.getClass());
             if (bridged != null && bridged.supportsSerialization()) {
@@ -2894,19 +2961,9 @@ public final class TypeConverter {
      * and container paths skip the bridge lookup map entirely.
      */
     private static boolean mayHaveBridgeTypeConverter(Class<?> type, Kind kind) {
-        if (type == null || type.isPrimitive() || type.isArray()) return false;
-        return switch (kind) {
-            case ENUM, RECORD, DEFAULT -> true;
-            case STRING, INT, LONG, DOUBLE, FLOAT, BOOLEAN, SHORT, BYTE, CHAR,
-                 BIG_DECIMAL, BIG_INTEGER, UUID, URI, URL, OPTIONAL, LIST, SET, MAP,
-                 INSTANT, LOCAL_DATE, LOCAL_TIME, LOCAL_DATE_TIME,
-                 OFFSET_DATE_TIME, ZONED_DATE_TIME, DURATION, PERIOD, YEAR,
-                 YEAR_MONTH, MONTH_DAY, OFFSET_TIME, ZONE_ID, ZONE_OFFSET,
-                 JQ_VALUE, ARRAY, BYTE_ARRAY, CHAR_ARRAY, UTIL_DATE, SQL_DATE,
-                 SQL_TIME, CALENDAR, OPT_INT, OPT_LONG, OPT_DOUBLE,
-                 ATOMIC_BOOLEAN, ATOMIC_INT, ATOMIC_LONG, ATOMIC_REFERENCE,
-                 BYTE_BUFFER, BIT_SET, STRING_VALUE -> false;
-        };
+        return kind.mayHaveBridgeConverter
+                && type != null && !type.isPrimitive() && !type.isArray()
+                && !isJdkClass(type);
     }
 
     private static boolean isJdkClass(Class<?> type) {

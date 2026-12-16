@@ -1667,12 +1667,12 @@ public final class JqValues {
                     throw JsonDiagnostics.error(r.data, r.base, r.end, r.end,
                             "Invalid \\u escape sequence");
                 }
-                int badHex = HexNibbles.firstBadHex(r.data, hexStart, hexStart + 4);
-                if (badHex >= 0) {
+                int unit = HexNibbles.hex4(r.data, hexStart);
+                if (unit < 0) {
+                    int badHex = HexNibbles.firstBadHex(r.data, hexStart, hexStart + 4);
                     throw JsonDiagnostics.error(r.data, r.base, r.end, badHex,
                             "Invalid \\u escape sequence");
                 }
-                int unit = HexNibbles.hex4(r.data, hexStart);
                 if (unit >= 0xD800 && unit <= 0xDBFF) {
                     // High surrogate: the low half must follow immediately
                     // (a missing follower is unpaired just as surely as a
@@ -1695,12 +1695,12 @@ public final class JqValues {
                         throw JsonDiagnostics.error(r.data, r.base, r.end, r.end,
                                 "Invalid \\u escape sequence");
                     }
-                    int badLow = HexNibbles.firstBadHex(r.data, lowHexStart, lowHexStart + 4);
-                    if (badLow >= 0) {
+                    int low = HexNibbles.hex4(r.data, lowHexStart);
+                    if (low < 0) {
+                        int badLow = HexNibbles.firstBadHex(r.data, lowHexStart, lowHexStart + 4);
                         throw JsonDiagnostics.error(r.data, r.base, r.end, badLow,
                                 "Invalid \\u escape sequence");
                     }
-                    int low = HexNibbles.hex4(r.data, lowHexStart);
                     if (low < 0xDC00 || low > 0xDFFF) {
                         if (r.loneReplace && !forKey) {
                             r.pos = hexStart + 3;

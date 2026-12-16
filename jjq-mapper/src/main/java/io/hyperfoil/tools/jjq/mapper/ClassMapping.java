@@ -2997,7 +2997,7 @@ final class ClassMapping<T> implements Mapping<T> {
                 || field.isStringShaped() || field.conversionKind() == TypeConverter.Kind.ENUM
                 || (mapper.hasRegisteredConverters()
                         && mapper.registeredConverter(field.type()) != null)
-                || (mapper.hasBridgeTypeConverters()
+                || (field.isGeneric() && mapper.hasBridgeTypeConverters()
                         && mapper.bridgeTypeConverterFor(field.type()) != null)) {
             // Converter / formatter / shaped / enum wire machinery: the tree
             // path's per-value dispatch is the single source of truth.
@@ -3081,7 +3081,7 @@ final class ClassMapping<T> implements Mapping<T> {
                 || field.isStringShaped() || field.conversionKind() == TypeConverter.Kind.ENUM
                 || (mapper.hasRegisteredConverters()
                         && mapper.registeredConverter(field.type()) != null)
-                || (mapper.hasBridgeTypeConverters()
+                || (field.isGeneric() && mapper.hasBridgeTypeConverters()
                         && mapper.bridgeTypeConverterFor(field.type()) != null)) {
             field.toJqValue(value, mapper).appendTo(sb);
             return;

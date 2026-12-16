@@ -7,74 +7,85 @@ import java.math.MathContext;
 public final class JqNumber implements JqValue {
     private static final long serialVersionUID = 1L;
 
+    private static final byte UNKNOWN_SCALE = Byte.MAX_VALUE;
     private static final int CACHE_LOW = -128;
     private static final int CACHE_HIGH = 1023;
     private static final JqNumber[] CACHE = new JqNumber[CACHE_HIGH - CACHE_LOW + 1];
     static {
         for (int i = 0; i < CACHE.length; i++) {
-            CACHE[i] = new JqNumber(i + CACHE_LOW, null, 0, true, null, false);
+            CACHE[i] = new JqNumber(i + CACHE_LOW, null, true, false, null, UNKNOWN_SCALE);
         }
     }
 
-    private final long longVal;
+    // Holds longVal when isLong == true, or raw IEEE-754 bits of rawDouble when
+    // !isLong && decimalVal == null. Long and double backing are mutually
+    // exclusive, so sharing one 8-byte slot keeps JqNumber at 40 bytes.
+    private final long bits;
     private final BigDecimal decimalVal;
-    private final double rawDouble; // used for NaN/Infinity
     private final boolean isLong;
-    private transient BigDecimal cachedDecimal; // lazy cache for long-backed numbers
-    // Original source text when it differs from the typed rendering (e.g. YAML
-    // `0022` resolving to 18). Null for canonical values. Used only for String
-    // binding; ignored by serialization, equality, and queries.
-    private final String sourceText;
+    private transient BigDecimal cachedDecimal; // lazy cache for long/double-backed numbers
     // True when the literal was spelled as a float (`.`/`e`/`E`, or negative
     // zero which binds as float). Metadata only: ignored by serialization,
     // equality, hashCode, and toJavaObject — adapters branch on it for
     // int-vs-float typing.
     private final boolean floatLexed;
-    // Normalized beyond-long integer literal (optional '-' plus significant
-    // digits, never empty, never zero) with conversion deferred until first
-    // numeric access. Null for all other numbers. Rendering uses it directly;
-    // every numeric query materializes the identical BigDecimal the eager
-    // constructor would have built, so behavior matches exactly.
-    private final String deferredDigits;
-    // Explicit wire rendering for externally formatted numeric values
-    // (JSON-B float/double/BigDecimal scale preservation). Null for parsed
-    // and computed values so jq rendering rules stay unchanged.
-    private final String wireText;
     // Decimal scale of a parser-fast-path literal (answer to decimalValue())
     // when no BigDecimal was retained. Metadata only: ignored by rendering,
     // equality, and arithmetic. UNKNOWN_SCALE means the default value-derived
     // scale applies.
-    private static final byte UNKNOWN_SCALE = Byte.MAX_VALUE;
     private final byte parsedScale;
+    // Rarely-populated text metadata (sourceText, deferredDigits, wireText).
+    // Null for >99% of numbers so common instances do not carry three null slots.
+    private final ColdText cold;
 
-    private JqNumber(long longVal, BigDecimal decimalVal, double rawDouble, boolean isLong,
-                     String sourceText, boolean floatLexed) {
-        this(longVal, decimalVal, rawDouble, isLong, sourceText, floatLexed, null, null, UNKNOWN_SCALE);
+    private static final class ColdText implements java.io.Serializable {
+        private static final long serialVersionUID = 1L;
+        // Original source text when it differs from the typed rendering (e.g. YAML
+        // `0022` resolving to 18). Null for canonical values. Used only for String
+        // binding; ignored by serialization, equality, and queries.
+        final String sourceText;
+        // Normalized beyond-long integer literal (optional '-' plus significant
+        // digits, never empty, never zero) with conversion deferred until first
+        // numeric access. Null for all other numbers.
+        final String deferredDigits;
+        // Explicit wire rendering for externally formatted numeric values
+        // (JSON-B float/double/BigDecimal scale preservation). Null for parsed
+        // and computed values so jq rendering rules stay unchanged.
+        final String wireText;
+
+        ColdText(String sourceText, String deferredDigits, String wireText) {
+            this.sourceText = sourceText;
+            this.deferredDigits = deferredDigits;
+            this.wireText = wireText;
+        }
     }
 
-    private JqNumber(long longVal, BigDecimal decimalVal, double rawDouble, boolean isLong,
-                     String sourceText, boolean floatLexed, String deferredDigits) {
-        this(longVal, decimalVal, rawDouble, isLong, sourceText, floatLexed, deferredDigits, null, UNKNOWN_SCALE);
-    }
-
-    private JqNumber(long longVal, BigDecimal decimalVal, double rawDouble, boolean isLong,
-                     String sourceText, boolean floatLexed, String deferredDigits, String wireText) {
-        this(longVal, decimalVal, rawDouble, isLong, sourceText, floatLexed, deferredDigits, wireText, UNKNOWN_SCALE);
-    }
-
-    private JqNumber(long longVal, BigDecimal decimalVal, double rawDouble, boolean isLong,
-                     String sourceText, boolean floatLexed, String deferredDigits, String wireText,
-                     int parsedScale) {
-        this.longVal = longVal;
+    private JqNumber(long bits, BigDecimal decimalVal, boolean isLong,
+                     boolean floatLexed, ColdText cold, int parsedScale) {
+        this.bits = bits;
         this.decimalVal = decimalVal;
-        this.rawDouble = rawDouble;
         this.isLong = isLong;
-        this.sourceText = sourceText;
         this.floatLexed = floatLexed;
-        this.deferredDigits = deferredDigits;
-        this.wireText = wireText;
+        this.cold = cold;
         this.parsedScale = parsedScale >= Byte.MIN_VALUE && parsedScale < UNKNOWN_SCALE
                 ? (byte) parsedScale : UNKNOWN_SCALE;
+    }
+
+    private static ColdText coldOf(String sourceText, String deferredDigits, String wireText) {
+        if (sourceText == null && deferredDigits == null && wireText == null) return null;
+        return new ColdText(sourceText, deferredDigits, wireText);
+    }
+
+    private double rawDouble() {
+        return Double.longBitsToDouble(bits);
+    }
+
+    private String deferredDigits() {
+        return cold != null ? cold.deferredDigits : null;
+    }
+
+    private String wireText() {
+        return cold != null ? cold.wireText : null;
     }
 
     /**
@@ -88,7 +99,8 @@ public final class JqNumber implements JqValue {
      * @return a JqNumber carrying that spelling
      */
     public static JqNumber ofWire(BigDecimal value, String wireText) {
-        return new JqNumber(0, value, value.doubleValue(), false, null, true, null, wireText);
+        java.util.Objects.requireNonNull(value, "value");
+        return new JqNumber(0L, value, false, true, coldOf(null, null, wireText), UNKNOWN_SCALE);
     }
 
     /**
@@ -98,18 +110,22 @@ public final class JqNumber implements JqValue {
      * @return a number equal to this one, carrying {@code sourceText}
      */
     public JqNumber withSourceText(String sourceText) {
-        if (sourceText == this.sourceText) return this;
-        return new JqNumber(longVal, decimalVal, rawDouble, isLong, sourceText, floatLexed, deferredDigits, wireText, parsedScale);
+        String current = sourceText();
+        if (sourceText == current) return this;
+        return new JqNumber(bits, decimalVal, isLong, floatLexed,
+                coldOf(sourceText, deferredDigits(), wireText()), parsedScale);
     }
 
     @Override
-    public String sourceText() { return sourceText; }
+    public String sourceText() {
+        return cold != null ? cold.sourceText : null;
+    }
 
     public static JqNumber of(long value) {
         if (value >= CACHE_LOW && value <= CACHE_HIGH) {
             return CACHE[(int) value - CACHE_LOW];
         }
-        return new JqNumber(value, null, 0, true, null, false);
+        return new JqNumber(value, null, true, false, null, UNKNOWN_SCALE);
     }
 
     public static JqNumber of(double value) {
@@ -129,21 +145,22 @@ public final class JqNumber implements JqValue {
     }
 
     private static JqNumber ofDouble(double value, boolean floatLexed) {
+        long rawBits = Double.doubleToRawLongBits(value);
         if (Double.isNaN(value) || Double.isInfinite(value)) {
-            return new JqNumber(0, null, value, false, null, false);
+            return new JqNumber(rawBits, null, false, false, null, UNKNOWN_SCALE);
         }
-        if (value == 0.0 && Double.doubleToRawLongBits(value) == Long.MIN_VALUE) {
+        if (rawBits == Long.MIN_VALUE) {
             // Negative zero never folds to long: serde-style consumers
             // distinguish -0.0 (float) from 0 (int), and jq renders "-0".
-            return new JqNumber(0, null, value, false, null, floatLexed);
+            return new JqNumber(Long.MIN_VALUE, null, false, floatLexed, null, UNKNOWN_SCALE);
         }
         if (value == Math.floor(value) && value >= Long.MIN_VALUE && value <= Long.MAX_VALUE) {
             long folded = (long) value;
             if (!floatLexed) return of(folded);
-            return new JqNumber(folded, null, 0, true, null, true);
+            return new JqNumber(folded, null, true, true, null, UNKNOWN_SCALE);
         }
         // Store double directly, defer BigDecimal construction until needed
-        return new JqNumber(0, null, value, false, null, floatLexed);
+        return new JqNumber(rawBits, null, false, floatLexed, null, UNKNOWN_SCALE);
     }
 
     /**
@@ -152,7 +169,7 @@ public final class JqNumber implements JqValue {
      * total digits), bypassing {@code ofDouble}'s NaN/Infinity/-0.0/floor checks.
      */
     static JqNumber ofParsedFiniteDouble(double value, int scale) {
-        return new JqNumber(0, null, value, false, null, true, null, null, scale);
+        return new JqNumber(Double.doubleToRawLongBits(value), null, false, true, null, scale);
     }
 
     /**
@@ -162,7 +179,7 @@ public final class JqNumber implements JqValue {
      * or classification.
      */
     static JqNumber ofParsedFloatLong(long value, int scale) {
-        return new JqNumber(value, null, 0, true, null, true, null, null, scale);
+        return new JqNumber(value, null, true, true, null, scale);
     }
 
     /**
@@ -171,13 +188,14 @@ public final class JqNumber implements JqValue {
      * rules while retaining the literal decimal scale.
      */
     static JqNumber ofParsedDouble(double value, int scale) {
-        if (value == 0.0 && Double.doubleToRawLongBits(value) == Long.MIN_VALUE) {
-            return new JqNumber(0, null, value, false, null, true, null, null, scale);
+        long rawBits = Double.doubleToRawLongBits(value);
+        if (rawBits == Long.MIN_VALUE) {
+            return new JqNumber(Long.MIN_VALUE, null, false, true, null, scale);
         }
         if (value == Math.floor(value) && value >= Long.MIN_VALUE && value <= Long.MAX_VALUE) {
-            return new JqNumber((long) value, null, 0, true, null, true, null, null, scale);
+            return new JqNumber((long) value, null, true, true, null, scale);
         }
-        return new JqNumber(0, null, value, false, null, true, null, null, scale);
+        return new JqNumber(rawBits, null, false, true, null, scale);
     }
 
     /**
@@ -210,7 +228,7 @@ public final class JqNumber implements JqValue {
      * it; program literals, math builtins, and negation normalize to +0).
      */
     public boolean isNegativeZero() {
-        return !isLong && decimalVal == null && Double.doubleToRawLongBits(rawDouble) == Long.MIN_VALUE;
+        return !isLong && decimalVal == null && bits == Long.MIN_VALUE;
     }
 
     /**
@@ -233,7 +251,7 @@ public final class JqNumber implements JqValue {
      * {@link #isIntegral()} holds (fractional values have no exact form).
      */
     public Object integralValueExact() {
-        if (isLong) return longVal;
+        if (isLong) return bits;
         BigDecimal value = decimalValue();
         if (Math.abs((long) value.scale()) > ParseOptions.DEFAULT_MAX_NUMBER_SCALE) {
             throw new ArithmeticException("Number scale " + value.scale()
@@ -284,7 +302,7 @@ public final class JqNumber implements JqValue {
      * values stay eager.
      */
     static JqNumber ofDeferredInteger(String digits) {
-        return new JqNumber(0, null, 0.0, false, null, false, digits);
+        return new JqNumber(0L, null, false, false, new ColdText(null, digits, null), UNKNOWN_SCALE);
     }
 
     /**
@@ -293,10 +311,10 @@ public final class JqNumber implements JqValue {
      * reusing the value cache. Racy-lazy like {@link #cachedDecimal}: the
      * computation is deterministic so a lost race only repeats it.
      */
-    private BigDecimal materializeDeferred() {
+    private BigDecimal materializeDeferred(String digits) {
         BigDecimal materialized = cachedDecimal;
         if (materialized == null) {
-            materialized = decimalFromDeferred(deferredDigits);
+            materialized = decimalFromDeferred(digits);
             cachedDecimal = materialized;
         }
         return materialized;
@@ -362,10 +380,10 @@ public final class JqNumber implements JqValue {
             if (fitsInLong(value, scale)) {
                 long folded = value.longValueExact(); // guaranteed no exception
                 if (!floatLexed) return of(folded);
-                return new JqNumber(folded, null, 0, true, null, true, null, null, scale);
+                return new JqNumber(folded, null, true, true, null, scale);
             }
             // Too large for long — keep as BigDecimal
-            return new JqNumber(0, value, value.doubleValue(), false, null, floatLexed);
+            return new JqNumber(0L, value, false, floatLexed, null, UNKNOWN_SCALE);
         }
         // Positive scale — has fractional digits. Strip trailing zeros first
         // to handle cases like 3.00 which should be treated as integer 3.
@@ -374,10 +392,10 @@ public final class JqNumber implements JqValue {
         if (strippedScale <= 0 && fitsInLong(stripped, strippedScale)) {
             long folded = stripped.longValueExact(); // guaranteed no exception
             if (!floatLexed) return of(folded);
-            return new JqNumber(folded, null, 0, true, null, true, null, null, scale);
+            return new JqNumber(folded, null, true, true, null, scale);
         }
         // Genuinely non-integer — store as BigDecimal
-        return new JqNumber(0, value, value.doubleValue(), false, null, floatLexed);
+        return new JqNumber(0L, value, false, floatLexed, null, UNKNOWN_SCALE);
     }
 
     /**
@@ -402,27 +420,28 @@ public final class JqNumber implements JqValue {
 
     /** Preserve cached instance identity across serialization. */
     private Object readResolve() {
-        if (isLong && !floatLexed && longVal >= CACHE_LOW && longVal <= CACHE_HIGH) {
-            return CACHE[(int) longVal - CACHE_LOW];
+        if (isLong && !floatLexed && cold == null && bits >= CACHE_LOW && bits <= CACHE_HIGH) {
+            return CACHE[(int) bits - CACHE_LOW];
         }
         return this;
     }
 
     public boolean isNaN() {
-        return !isLong && decimalVal == null && Double.isNaN(rawDouble);
+        return !isLong && decimalVal == null && Double.isNaN(rawDouble());
     }
 
     public boolean isInfinite() {
-        return !isLong && decimalVal == null && Double.isInfinite(rawDouble);
+        return !isLong && decimalVal == null && Double.isInfinite(rawDouble());
     }
 
     public boolean isIntegral() {
         if (isLong) return true;
         if (isSpecial()) return false; // NaN/Infinity
-        if (deferredDigits != null) return true; // pure integer literal
+        if (deferredDigits() != null) return true; // pure integer literal
         if (decimalVal == null) {
             // double-backed: check if it's a whole number
-            return rawDouble == Math.floor(rawDouble) && !Double.isInfinite(rawDouble);
+            double d = rawDouble();
+            return d == Math.floor(d) && !Double.isInfinite(d);
         }
         return decimalVal.stripTrailingZeros().scale() <= 0;
     }
@@ -434,7 +453,8 @@ public final class JqNumber implements JqValue {
 
     /** True for NaN/Infinity values that have no BigDecimal representation. */
     private boolean isSpecial() {
-        return !isLong && decimalVal == null && (Double.isNaN(rawDouble) || Double.isInfinite(rawDouble));
+        return !isLong && decimalVal == null
+                && (bits & 0x7FF0_0000_0000_0000L) == 0x7FF0_0000_0000_0000L;
     }
 
     @Override
@@ -442,18 +462,20 @@ public final class JqNumber implements JqValue {
 
     @Override
     public long longValue() {
-        if (isLong) return longVal;
-        if (deferredDigits != null) return materializeDeferred().longValue();
+        if (isLong) return bits;
+        String deferred = deferredDigits();
+        if (deferred != null) return materializeDeferred(deferred).longValue();
         if (decimalVal != null) return decimalVal.longValue();
-        return (long) rawDouble;
+        return (long) rawDouble();
     }
 
     @Override
     public double doubleValue() {
-        if (isLong) return (double) longVal;
-        if (deferredDigits != null) return materializeDeferred().doubleValue();
+        if (isLong) return (double) bits;
+        String deferred = deferredDigits();
+        if (deferred != null) return materializeDeferred(deferred).doubleValue();
         if (decimalVal != null) return decimalVal.doubleValue();
-        return rawDouble;
+        return rawDouble();
     }
 
     @Override
@@ -467,17 +489,18 @@ public final class JqNumber implements JqValue {
         if (isLong) {
             BigDecimal cached = cachedDecimal;
             if (cached == null) {
-                cached = withParsedScale(BigDecimal.valueOf(longVal), parsedScale);
+                cached = withParsedScale(BigDecimal.valueOf(bits), parsedScale);
                 cachedDecimal = cached;
             }
             return cached;
         }
-        if (deferredDigits != null) return materializeDeferred();
+        String deferred = deferredDigits();
+        if (deferred != null) return materializeDeferred(deferred);
         if (decimalVal != null) return decimalVal;
         // Double-backed (specials already rejected above): lazy construct.
         BigDecimal cached = cachedDecimal;
         if (cached == null) {
-            cached = withParsedScale(BigDecimal.valueOf(rawDouble), parsedScale);
+            cached = withParsedScale(BigDecimal.valueOf(rawDouble()), parsedScale);
             cachedDecimal = cached;
         }
         return cached;
@@ -495,14 +518,15 @@ public final class JqNumber implements JqValue {
 
     @Override
     public String toJsonString() {
-        if (wireText != null) return wireText;
-        if (isLong) return Long.toString(longVal);
+        ColdText cold = this.cold;
+        if (cold != null && cold.wireText != null) return cold.wireText;
+        if (isLong) return Long.toString(bits);
         if (isSpecial()) {
             return "null"; // JSON: NaN and Infinity -> null
         }
-        if (deferredDigits != null) return renderDeferred();
+        if (cold != null && cold.deferredDigits != null) return renderDeferred(cold.deferredDigits);
         if (decimalVal == null) {
-            return formatDouble(rawDouble);
+            return formatDouble(rawDouble());
         }
         BigDecimal stripped = decimalVal.stripTrailingZeros();
         if (stripped.scale() <= 0) {
@@ -522,9 +546,9 @@ public final class JqNumber implements JqValue {
      * digits, except long trailing-zero runs which render scientifically.
      * The common case touches nothing but the retained characters.
      */
-    private String renderDeferred() {
-        if (trailingZeros(deferredDigits) <= 20) return deferredDigits;
-        return materializeDeferred().stripTrailingZeros().toString();
+    private String renderDeferred(String digits) {
+        if (trailingZeros(digits) <= 20) return digits;
+        return materializeDeferred(digits).stripTrailingZeros().toString();
     }
 
     private static int trailingZeros(String digits) {
@@ -549,24 +573,25 @@ public final class JqNumber implements JqValue {
 
     @Override
     public void appendTo(StringBuilder sb) {
-        if (wireText != null) {
-            sb.append(wireText);
+        ColdText cold = this.cold;
+        if (cold != null && cold.wireText != null) {
+            sb.append(cold.wireText);
             return;
         }
         if (isLong) {
-            sb.append(longVal);
+            sb.append(bits);
             return;
         }
         if (isSpecial()) {
             sb.append("null");
             return;
         }
-        if (deferredDigits != null) {
-            sb.append(renderDeferred());
+        if (cold != null && cold.deferredDigits != null) {
+            sb.append(renderDeferred(cold.deferredDigits));
             return;
         }
         if (decimalVal == null) {
-            appendDouble(sb, rawDouble);
+            appendDouble(sb, rawDouble());
             return;
         }
         BigDecimal stripped = decimalVal.stripTrailingZeros();
@@ -585,24 +610,25 @@ public final class JqNumber implements JqValue {
 
     @Override
     public void appendTo(CharOutput out) {
-        if (wireText != null) {
-            out.append(wireText);
+        ColdText cold = this.cold;
+        if (cold != null && cold.wireText != null) {
+            out.append(cold.wireText);
             return;
         }
         if (isLong) {
-            out.append(longVal);
+            out.append(bits);
             return;
         }
         if (isSpecial()) {
             out.append("null");
             return;
         }
-        if (deferredDigits != null) {
-            out.append(renderDeferred());
+        if (cold != null && cold.deferredDigits != null) {
+            out.append(renderDeferred(cold.deferredDigits));
             return;
         }
         if (decimalVal == null) {
-            out.appendDouble(rawDouble);
+            out.appendDouble(rawDouble());
             return;
         }
         BigDecimal stripped = decimalVal.stripTrailingZeros();
@@ -621,24 +647,25 @@ public final class JqNumber implements JqValue {
 
     @Override
     public void appendToBytes(BytOutput out) {
-        if (wireText != null) {
-            out.writeAsciiString(wireText);
+        ColdText cold = this.cold;
+        if (cold != null && cold.wireText != null) {
+            out.writeAsciiString(cold.wireText);
             return;
         }
         if (isLong) {
-            out.writeLong(longVal);
+            out.writeLong(bits);
             return;
         }
         if (isSpecial()) {
             out.writeNull();
             return;
         }
-        if (deferredDigits != null) {
-            out.writeAsciiString(renderDeferred());
+        if (cold != null && cold.deferredDigits != null) {
+            out.writeAsciiString(renderDeferred(cold.deferredDigits));
             return;
         }
         if (decimalVal == null) {
-            appendDoubleBytes(out, rawDouble);
+            appendDoubleBytes(out, rawDouble());
             return;
         }
         BigDecimal stripped = decimalVal.stripTrailingZeros();
@@ -687,7 +714,7 @@ public final class JqNumber implements JqValue {
     @Override
     public boolean equals(Object o) {
         if (o instanceof JqNumber n) {
-            if (this.isLong && n.isLong) return this.longVal == n.longVal;
+            if (this.isLong && n.isLong) return this.bits == n.bits;
             // Signed zero equals any zero (jq numeric equality: -0.0 == +0).
             // Field reads first — virtual calls only when -0.0 is involved.
             if (isNegativeZero() || n.isNegativeZero()) {
@@ -698,19 +725,19 @@ public final class JqNumber implements JqValue {
             }
             // Deferred integers compare by materialized value, exactly like
             // their eager counterparts (including the double fast path below).
-            if (this.deferredDigits != null || n.deferredDigits != null) {
+            if (this.deferredDigits() != null || n.deferredDigits() != null) {
                 return this.decimalValue().compareTo(n.decimalValue()) == 0;
             }
             // Fast path: both double-backed, compare doubles directly
             if (!this.isLong && this.decimalVal == null && !n.isLong && n.decimalVal == null) {
-                return Double.compare(this.rawDouble, n.rawDouble) == 0;
+                return Double.compare(this.rawDouble(), n.rawDouble()) == 0;
             }
             // Fast path: long vs double-backed
             if (this.isLong && !n.isLong && n.decimalVal == null) {
-                return Double.compare((double) this.longVal, n.rawDouble) == 0;
+                return Double.compare((double) this.bits, n.rawDouble()) == 0;
             }
             if (!this.isLong && this.decimalVal == null && n.isLong) {
-                return Double.compare(this.rawDouble, (double) n.longVal) == 0;
+                return Double.compare(this.rawDouble(), (double) n.bits) == 0;
             }
             return this.decimalValue().compareTo(n.decimalValue()) == 0;
         }
@@ -719,12 +746,15 @@ public final class JqNumber implements JqValue {
 
     @Override
     public int hashCode() {
-        if (isLong) return Long.hashCode(longVal);
-        if (isSpecial()) return Double.hashCode(rawDouble);
-        if (deferredDigits != null) return materializeDeferred().stripTrailingZeros().hashCode();
+        if (isLong) return Long.hashCode(bits);
+        if (isSpecial()) return Double.hashCode(rawDouble());
+        String deferred = deferredDigits();
+        if (deferred != null) return materializeDeferred(deferred).stripTrailingZeros().hashCode();
         // Zeroes hash alike (matches the equals collapse above).
-        if (decimalVal == null && rawDouble == 0.0) return 0;
-        if (decimalVal == null) return Double.hashCode(rawDouble);
+        if (decimalVal == null) {
+            double d = rawDouble();
+            return d == 0.0 ? 0 : Double.hashCode(d);
+        }
         return decimalVal.stripTrailingZeros().hashCode();
     }
 }
