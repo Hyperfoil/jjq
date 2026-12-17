@@ -72,6 +72,48 @@ public abstract non-sealed class GeneratedMapping<T> implements Mapping<T> {
     }
 
     /**
+     * True when this generated mapping serializes only non-recursive scalar
+     * values, allowing cycle-detecting container loops to skip per-element
+     * push/pop.
+     *
+     * @return true when instances can never participate in a cycle
+     */
+    @Override
+    public boolean isFlatScalar() {
+        return false;
+    }
+
+    /**
+     * Delegate {@link #fromJqValue} to the mapper's cached reflective
+     * structural mapping for {@code type} (used by generated mappings that
+     * specialize hot serialization while delegating cold tree paths).
+     *
+     * @param mapper the active mapper
+     * @param type   the mapped type
+     * @param input  the JSON tree to bind
+     * @param <T>    the target type
+     * @return the deserialized instance
+     */
+    protected static <T> T reflectiveFromJqValue(JqMapper mapper, Class<T> type, JqValue input) {
+        return mapper.reflectiveMapping(type).fromJqValue(input, mapper);
+    }
+
+    /**
+     * Delegate {@link #toJqValue} to the mapper's cached reflective structural
+     * mapping for {@code type} (used by generated mappings that specialize
+     * hot byte/String serialization while delegating cold tree paths).
+     *
+     * @param mapper   the active mapper
+     * @param type     the mapped type
+     * @param instance the object to convert
+     * @param <T>      the source type
+     * @return the JSON tree
+     */
+    protected static <T> JqValue reflectiveToJqValue(JqMapper mapper, Class<T> type, T instance) {
+        return mapper.reflectiveMapping(type).toJqValue(instance, mapper);
+    }
+
+    /**
      * Return the record class this mapping handles.
      *
      * @return the mapped record class

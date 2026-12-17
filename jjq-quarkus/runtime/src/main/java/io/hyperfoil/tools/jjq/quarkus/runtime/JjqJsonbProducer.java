@@ -1,9 +1,10 @@
 package io.hyperfoil.tools.jjq.quarkus.runtime;
 
-import io.hyperfoil.tools.jjq.jsonb.JjqJsonbProvider;
+import io.hyperfoil.tools.jjq.jsonb.JjqJsonbBuilder;
 import io.quarkus.jsonp.JsonProviderHolder;
 import jakarta.annotation.Priority;
 import jakarta.enterprise.inject.Disposes;
+import jakarta.enterprise.inject.Instance;
 import jakarta.enterprise.inject.Produces;
 import jakarta.enterprise.inject.Reserve;
 import jakarta.inject.Singleton;
@@ -30,18 +31,27 @@ public class JjqJsonbProducer {
      * registration cannot take precedence. {@code @Reserve} lets an
      * application-supplied {@code Jsonb} producer win without ambiguity.
      *
-     * @param config the customized configuration
+     * @param config            the customized configuration
+     * @param generatedRegistry optional build-time generated JSON-B fast-path registry
      * @return a configured jjq JSON-B instance
      */
     @Produces
     @Singleton
     @Reserve
     @Priority(1)
-    public Jsonb jsonb(JsonbConfig config) {
-        return new JjqJsonbProvider().create()
+    public Jsonb jsonb(JsonbConfig config, Instance<JjqJsonbGeneratedRegistry> generatedRegistry) {
+        JjqJsonbBuilder builder = new JjqJsonbBuilder()
                 .withProvider(JsonProviderHolder.jsonProvider())
-                .withConfig(config)
-                .build();
+                .withConfig(config);
+        if (generatedRegistry != null && generatedRegistry.isResolvable()) {
+            JjqJsonbGeneratedRegistry registry = generatedRegistry.get();
+            builder.withGeneratedFastPaths(
+                    registry.mappings(),
+                    registry.directReaders(),
+                    registry.directListReaders(),
+                    registry.directArrayReaders());
+        }
+        return builder.build();
     }
 
     /**

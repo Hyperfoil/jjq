@@ -1871,6 +1871,21 @@ public class JjqProcessor {
      * @param schema the compiled binding schema (must be eligible)
      */
     public static void generateDirectReader(ClassOutput output, Class<?> type, BindingSchema schema) {
+        generateDirectReader(output, type, schema, JjqProcessor::directReaderClassNameFor);
+    }
+
+    /**
+     * Emit a direct byte-to-record or POJO reader using a custom class-name
+     * mapping (used by {@link JsonbBytecodeGenerator} to emit distinct
+     * {@code _JsonbDirectReader} classes alongside native readers).
+     *
+     * @param output        where the generated class bytes go
+     * @param type          the bound record or POJO class (already loaded)
+     * @param schema        the compiled binding schema (must be eligible)
+     * @param readerNameFor maps a target class name to its generated reader class name
+     */
+    public static void generateDirectReader(ClassOutput output, Class<?> type, BindingSchema schema,
+            java.util.function.Function<String, String> readerNameFor) {
         String name = type.getName();
         boolean pojo = !type.isRecord();
         if (pojo && schema.construction() != BindingSchema.Construction.POJO) {
@@ -1957,7 +1972,7 @@ public class JjqProcessor {
             for (int i = 0; i < fields.size(); i++) {
                 BindingSchema.Field field = fields.get(i);
                 pojoWrites[i] = BindingSchema.resolvePojoWrite(
-                        type, field.javaName(), field.javaType());
+                        type, field.javaName(), field.javaType(), schema.bindDocumentOrder());
                 if (pojoWrites[i] == null) {
                     throw new IllegalArgumentException("jjq: field '" + field.wireName()
                             + "' of " + name + " has no package-visible setter or field");
@@ -2024,7 +2039,7 @@ public class JjqProcessor {
         for (BindingSchema.Field field : fields) {
             Class<?> helperType = recordHelperTypeFor(field);
             if (helperType != null) {
-                nestedReaderNames.put(field, directReaderClassNameFor(helperType.getName()));
+                nestedReaderNames.put(field, readerNameFor.apply(helperType.getName()));
             }
         }
         boolean hasNested = !nestedReaderNames.isEmpty();
@@ -2064,7 +2079,7 @@ public class JjqProcessor {
         Const cNull = Const.of(EnumDesc.of(kindDesc, "NULL"));
 
         Gizmo gizmo = Gizmo.create(output).withDebugInfo(false).withParameters(false);
-        gizmo.class_(directReaderClassNameFor(name), cc -> {
+        gizmo.class_(readerNameFor.apply(name), cc -> {
             cc.implements_(DirectReader.class);
             // Dispatch table, built once per reader in the constructor:
             // readers are singletons, so per-request matching allocates
@@ -2299,6 +2314,8 @@ public class JjqProcessor {
                     fieldReaders.add(md);
                 }
             }
+            boolean docOrder = pojo && schema.bindDocumentOrder();
+            boolean docPackInLong = docOrder && fields.size() <= 16;
             // Shared emission: the field loop and the required/construct
             // tail are emitted into read() — with the document-level
             // endInput check between them, exactly the historical order —
@@ -2317,6 +2334,12 @@ public class JjqProcessor {
                 // (long covers the >32-field grouped readers; narrow readers
                 // used to carry one boolean local per field).
                 LocalVar seenBits = bc.localVar("seenBits", 0L);
+                LocalVar docPacked = docPackInLong ? bc.localVar("docPacked", 0L) : null;
+                LocalVar docShift = docPackInLong ? bc.localVar("docShift", 0) : null;
+                LocalVar docArr = (docOrder && !docPackInLong)
+                        ? bc.localVar("docArr", bc.newEmptyArray(byte.class, Const.of(fields.size())))
+                        : null;
+                LocalVar docCount = docOrder ? bc.localVar("docCount", 0) : null;
                 java.util.function.Consumer<BlockCreator> emitWhile = loopBc -> {
                     loopBc.while_(cond -> cond.yield(cond.invokeVirtual(mNext, cursor)), body -> {
                         LocalVar key = body.localVar("k", keyTable
@@ -2350,6 +2373,14 @@ public class JjqProcessor {
                             e.if_(e.ne(e.and(seenBits, bit), Const.of(0L)),
                                     t -> t.throw_(t.getStaticField(FALLBACK_INSTANCE)));
                             e.set(seenBits, e.or(seenBits, bit));
+                            if (docPackInLong) {
+                                e.set(docPacked, e.or(docPacked, e.shl(e.cast(slot, long.class), docShift)));
+                                e.set(docShift, e.add(docShift, Const.of(4)));
+                                e.set(docCount, e.add(docCount, Const.of(1)));
+                            } else if (docOrder) {
+                                e.set(docArr.elem(docCount), e.cast(slot, byte.class));
+                                e.set(docCount, e.add(docCount, Const.of(1)));
+                            }
                             // Hoisted once per matched field, matching
                             // DirectReaderCodeGenerator (issue #274): the
                             // colon check and shape classification run
@@ -2392,7 +2423,7 @@ public class JjqProcessor {
                 } else {
                     emitWhile.accept(bc);
                 }
-                return new ReaderLoopState(values, seenBits);
+                return new ReaderLoopState(values, seenBits, docPacked, docArr, docCount);
             };
             java.util.function.BiConsumer<ReaderLoopState, io.quarkus.gizmo2.creator.BlockCreator> emitTail =
                     (state, bc) -> {
@@ -2411,18 +2442,11 @@ public class JjqProcessor {
                         // complete validation, never retried on fallback.
                         if (pojo) {
                             // No-arg constructor, then one write per PRESENT
-                            // field in schema order (setter invoke or direct
-                            // field store). Absent keys skip the write so
-                            // POJO field initializers survive exactly like
-                            // the tree path's has() guard (Jackson parity);
-                            // explicit null counts as present and overwrites.
-                            // Measured cost: the 20 guard branches add
-                            // ~5% on all-fields-present documents (the
-                            // tail's share of a 54ns read); an all-present
-                            // fast path was tried and REVERTED — doubling
-                            // the write emission grew the non-grouped read()
-                            // past a compile-quality threshold and cost
-                            // more on every shape.
+                            // field (in JSON document order for JSON-B parity
+                            // when docOrder is set, else schema order). Absent
+                            // keys skip the write so POJO field initializers
+                            // survive; explicit null counts as present and
+                            // overwrites.
                             LocalVar obj = bc.localVar("pojo", Const.ofNull(type));
                             bc.try_(tc -> {
                                 tc.body(b -> b.set(obj, b.new_(ConstructorDesc.of(type))));
@@ -2430,27 +2454,45 @@ public class JjqProcessor {
                                         b2.invokeStatic(M_DR_CONSTRUCT_FAILED,
                                                 List.of(Const.of(type), b2.cast(ex, Throwable.class)))));
                             });
-                            for (int i = 0; i < fields.size(); i++) {
-                                final int fi = i;
-                                final BindingSchema.PojoWrite write = pojoWrites[i];
-                                long present = 1L << i;
-                                bc.if_(bc.ne(bc.and(seenBits, Const.of(present)), Const.of(0L)),
-                                        t -> {
-                                            if (write.setter() != null) {
-                                                t.try_(tc -> {
-                                                    tc.body(b -> b.invokeVirtual(MethodDesc.of(write.setter()),
-                                                            obj, values.get(fi)));
-                                                    tc.catch_(Exception.class, "e", (b2, ex) -> b2.throw_(
-                                                            b2.invokeStatic(M_DR_WRITE_FAILED,
-                                                                    List.of(Const.of(fields.get(fi).javaName()),
-                                                                            Const.of(type),
-                                                                            b2.cast(ex, Throwable.class)))));
-                                                });
-                                            } else {
-                                                t.set(obj.field(FieldDesc.of(write.field())),
-                                                        values.get(fi));
-                                            }
-                                        });
+                            if (docPackInLong) {
+                                LocalVar rem = bc.localVar("rem", state.docPacked());
+                                LocalVar cnt = bc.localVar("cnt", state.docCount());
+                                bc.while_(cond -> cond.yield(cond.gt(cnt, Const.of(0))), body -> {
+                                    LocalVar fi = body.localVar("fi",
+                                            body.cast(body.and(rem, Const.of(0xFL)), int.class));
+                                    body.set(rem, body.ushr(rem, Const.of(4)));
+                                    body.set(cnt, body.sub(cnt, Const.of(1)));
+                                    body.switch_(fi, sc -> {
+                                        for (int i = 0; i < fields.size(); i++) {
+                                            int idx = i;
+                                            sc.caseOf(idx, b -> emitPojoFieldWrite(b, obj, idx,
+                                                    pojoWrites[idx], values, fields, type));
+                                        }
+                                    });
+                                });
+                            } else if (docOrder) {
+                                LocalVar di = bc.localVar("di", 0);
+                                LocalVar dc = state.docCount();
+                                LocalVar da = state.docArr();
+                                bc.while_(cond -> cond.yield(cond.lt(di, dc)), body -> {
+                                    LocalVar fi = body.localVar("fi", body.cast(da.elem(di), int.class));
+                                    body.set(di, body.add(di, Const.of(1)));
+                                    body.switch_(fi, sc -> {
+                                        for (int i = 0; i < fields.size(); i++) {
+                                            int idx = i;
+                                            sc.caseOf(idx, b -> emitPojoFieldWrite(b, obj, idx,
+                                                    pojoWrites[idx], values, fields, type));
+                                        }
+                                    });
+                                });
+                            } else {
+                                for (int i = 0; i < fields.size(); i++) {
+                                    final int fi = i;
+                                    final BindingSchema.PojoWrite write = pojoWrites[i];
+                                    long present = 1L << i;
+                                    bc.if_(bc.ne(bc.and(seenBits, Const.of(present)), Const.of(0L)),
+                                            t -> emitPojoFieldWrite(t, obj, fi, write, values, fields, type));
+                                }
                             }
                             bc.return_(obj);
                         } else {
@@ -2527,8 +2569,26 @@ public class JjqProcessor {
         });
     }
 
+    private static void emitPojoFieldWrite(BlockCreator t, LocalVar obj, int fi,
+            BindingSchema.PojoWrite write, List<LocalVar> values,
+            List<BindingSchema.Field> fields, Class<?> type) {
+        if (write.setter() != null) {
+            t.try_(tc -> {
+                tc.body(b -> b.invokeVirtual(MethodDesc.of(write.setter()), obj, values.get(fi)));
+                tc.catch_(Exception.class, "e", (b2, ex) -> b2.throw_(
+                        b2.invokeStatic(M_DR_WRITE_FAILED,
+                                List.of(Const.of(fields.get(fi).javaName()),
+                                        Const.of(type),
+                                        b2.cast(ex, Throwable.class)))));
+            });
+        } else {
+            t.set(obj.field(FieldDesc.of(write.field())), values.get(fi));
+        }
+    }
+
     /** Locals crossing from the field loop to the required/construct tail. */
-    private record ReaderLoopState(List<LocalVar> values, LocalVar seenBits) {}
+    private record ReaderLoopState(List<LocalVar> values, LocalVar seenBits,
+            LocalVar docPacked, LocalVar docArr, LocalVar docCount) {}
 
     /** Emits the field loop for a block, cursor, self and mapper reference. */
     @FunctionalInterface
@@ -2559,6 +2619,21 @@ public class JjqProcessor {
      */
     public static void generateDirectListReader(ClassOutput output, Class<?> elementType,
             String elementReaderBinary) {
+        generateDirectListReader(output, elementType, elementReaderBinary,
+                directListReaderClassNameFor(elementType.getName()));
+    }
+
+    /**
+     * Emit a direct byte-to-{@code List<elementType>} reader under an explicit
+     * generated class name.
+     *
+     * @param output              where the generated class bytes go
+     * @param elementType         the eligible element class (reader generated)
+     * @param elementReaderBinary the element reader's generated class name
+     * @param targetClassName     the generated list-reader class name
+     */
+    public static void generateDirectListReader(ClassOutput output, Class<?> elementType,
+            String elementReaderBinary, String targetClassName) {
         ClassDesc elementReaderDesc = ClassDesc.of(elementReaderBinary);
         MethodDesc mReadList = MethodDesc.of(DirectReader.class, "readList",
                 java.util.List.class, byte[].class, DirectReader.class, JqMapper.class);
@@ -2566,7 +2641,7 @@ public class JjqProcessor {
                 java.util.List.class, byte[].class, int.class, int.class, DirectReader.class, JqMapper.class);
 
         Gizmo gizmo = Gizmo.create(output).withDebugInfo(false).withParameters(false);
-        gizmo.class_(directListReaderClassNameFor(elementType.getName()), cc -> {
+        gizmo.class_(targetClassName, cc -> {
             cc.implements_(DirectReader.class);
             // The element reader is stateless and thread-safe: one shared
             // instance, constructed once with this list reader.
@@ -2627,6 +2702,21 @@ public class JjqProcessor {
      */
     public static void generateDirectArrayReader(ClassOutput output, Class<?> elementType,
             String elementReaderBinary) {
+        generateDirectArrayReader(output, elementType, elementReaderBinary,
+                directArrayReaderClassNameFor(elementType.getName()));
+    }
+
+    /**
+     * Emit a direct byte-to-{@code elementType[]} reader under an explicit
+     * generated class name.
+     *
+     * @param output              where the generated class bytes go
+     * @param elementType         the eligible element class (reader generated)
+     * @param elementReaderBinary the element reader's generated class name
+     * @param targetClassName     the generated array-reader class name
+     */
+    public static void generateDirectArrayReader(ClassOutput output, Class<?> elementType,
+            String elementReaderBinary, String targetClassName) {
         ClassDesc elementReaderDesc = ClassDesc.of(elementReaderBinary);
         ClassDesc arrayDesc = ClassDesc.ofDescriptor(
                 "[L" + elementType.getName().replace('.', '/') + ";");
@@ -2638,7 +2728,7 @@ public class JjqProcessor {
                 Object.class, Class.class, int.class);
 
         Gizmo gizmo = Gizmo.create(output).withDebugInfo(false).withParameters(false);
-        gizmo.class_(directArrayReaderClassNameFor(elementType.getName()), cc -> {
+        gizmo.class_(targetClassName, cc -> {
             cc.implements_(DirectReader.class);
             // The element reader is stateless and thread-safe: one shared
             // instance, constructed once with this array reader.
@@ -4844,6 +4934,10 @@ public class JjqProcessor {
 
     private static final String JJQ_JSONB_PRODUCER_CLASS =
             "io.hyperfoil.tools.jjq.quarkus.runtime.JjqJsonbProducer";
+    private static final String JJQ_JSONB_SERVER_WRITER_CLASS =
+            "io.hyperfoil.tools.jjq.quarkus.runtime.JjqJsonbServerMessageBodyWriter";
+    private static final String JJQ_JSONB_SERVER_READER_CLASS =
+            "io.hyperfoil.tools.jjq.quarkus.runtime.JjqJsonbServerMessageBodyReader";
     private static final String JJQ_JSONB_COMPONENT_CREATOR_CLASS =
             "io.hyperfoil.tools.jjq.quarkus.runtime.JjqQuarkusJsonbComponentCreator";
     private static final String JJQ_JSONB_CREATOR_SPI =
@@ -4855,16 +4949,22 @@ public class JjqProcessor {
      * Drop-in JSON-B integration (issue #317): when a JSON-B capability is
      * present, register a jjq-backed {@code Jsonb} producer that honors
      * {@code JsonbConfigCustomizer} beans, expose the ArC component creator
-     * for injected adapters/serializers/deserializers, and make those
-     * components unremovable CDI beans with their injected dependencies.
+     * for injected adapters/serializers/deserializers, make those components
+     * unremovable CDI beans, and — when {@code quarkus-rest-jsonb} is present
+     * — register direct Vert.x buffer server providers plus build-time
+     * generated JSON-B mappings and direct readers for discovered REST models.
      */
     @BuildStep
     void registerJsonbIntegration(Capabilities capabilities,
+            CurateOutcomeBuildItem curateOutcome,
             CombinedIndexBuildItem combinedIndex,
             BuildProducer<AdditionalBeanBuildItem> additionalBeans,
             BuildProducer<io.quarkus.arc.deployment.AutoAddScopeBuildItem> autoScopes,
             BuildProducer<io.quarkus.deployment.builditem.nativeimage.ServiceProviderBuildItem> serviceProviders,
-            BuildProducer<ReflectiveClassBuildItem> reflective) {
+            BuildProducer<ReflectiveClassBuildItem> reflective,
+            BuildProducer<MessageBodyReaderBuildItem> additionalReaders,
+            BuildProducer<MessageBodyWriterBuildItem> additionalWriters,
+            BuildProducer<GeneratedBeanBuildItem> generatedBeans) {
         if (capabilities.isMissing(Capability.JSONB)) {
             return;
         }
@@ -4924,6 +5024,46 @@ public class JjqProcessor {
                     .setDefaultScope(singleton)
                     .setUnremovable()
                     .build());
+        }
+
+        boolean restJsonb = capabilities.isPresent(Capability.REST)
+                && curateOutcome.getApplicationModel().getDependencies().stream()
+                        .anyMatch(d -> "io.quarkus".equals(d.getGroupId())
+                                && "quarkus-rest-jsonb".equals(d.getArtifactId()));
+        if (restJsonb) {
+            additionalBeans.produce(AdditionalBeanBuildItem.builder()
+                    .addBeanClass(JJQ_JSONB_SERVER_WRITER_CLASS)
+                    .addBeanClass(JJQ_JSONB_SERVER_READER_CLASS)
+                    .setDefaultScope(SINGLETON)
+                    .setUnremovable()
+                    .build());
+            // Priorities beat stock quarkus-rest-jsonb (Priorities.USER = 5000),
+            // yield to JjqServerMessageBody* (USER +/- 100) for @JqMapped types,
+            // and keep builtin=true so explicit user @Providers still win.
+            additionalReaders.produce(new MessageBodyReaderBuildItem.Builder(
+                    JJQ_JSONB_SERVER_READER_CLASS, Object.class.getName())
+                    .setMediaTypeStrings(List.of(JSON))
+                    .setBuiltin(true)
+                    .setPriority(Priorities.USER - 50)
+                    .setRuntimeType(RuntimeType.SERVER)
+                    .build());
+            additionalWriters.produce(new MessageBodyWriterBuildItem.Builder(
+                    JJQ_JSONB_SERVER_WRITER_CLASS, Object.class.getName())
+                    .setMediaTypeStrings(List.of(JSON, NDJSON, STREAM_JSON))
+                    .setBuiltin(true)
+                    .setPriority(Priorities.USER + 50)
+                    .setRuntimeType(RuntimeType.SERVER)
+                    .build());
+            RestModelDiscovery.Result jsonbRestModels = RestModelDiscovery.discover(index);
+            for (String modelClass : jsonbRestModels.allModelTypes()) {
+                reflective.produce(ReflectiveClassBuildItem.builder(modelClass)
+                        .methods().constructors().fields()
+                        .reason("jjq: JSON-B REST model reflection fallback")
+                        .build());
+            }
+            JsonbBytecodeGenerator.generate(jsonbRestModels,
+                    new GeneratedBeanGizmo2Adaptor(generatedBeans),
+                    Thread.currentThread().getContextClassLoader());
         }
     }
 

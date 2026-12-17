@@ -139,12 +139,14 @@ public final class BindingSchema {
      * stay ineligible and never appear here.
      */
     private final java.util.Map<Class<?>, java.util.Map<String, String>> enumWireNames;
+    private final boolean bindDocumentOrder;
 
     private BindingSchema(Class<?> targetType, Type genericType, List<String> bridgeClassNames,
                           List<Field> fields, Set<String> required, Set<String> knownKeys,
                           Construction construction, UnknownPolicy unknownPolicy,
                           List<String> ineligibilityReasons,
-                          java.util.Map<Class<?>, java.util.Map<String, String>> enumWireNames) {
+                          java.util.Map<Class<?>, java.util.Map<String, String>> enumWireNames,
+                          boolean bindDocumentOrder) {
         this.targetType = targetType;
         this.genericType = genericType;
         this.bridgeClassNames = List.copyOf(bridgeClassNames);
@@ -159,6 +161,7 @@ public final class BindingSchema {
         this.ineligibilityReasons = List.copyOf(ineligibilityReasons);
         this.enumWireNames = java.util.Collections.unmodifiableMap(
                 new java.util.LinkedHashMap<>(enumWireNames));
+        this.bindDocumentOrder = bindDocumentOrder;
     }
 
     /**
@@ -227,18 +230,42 @@ public final class BindingSchema {
      * @return the write, or null when no accessible setter or field exists
      */
     public static PojoWrite resolvePojoWrite(Class<?> raw, String javaName, Class<?> fieldType) {
+        return resolvePojoWrite(raw, javaName, fieldType, false);
+    }
+
+    /**
+     * Resolve the direct POJO field write with optional setter preference
+     * (JSON-B §3.7.1 prefers a public setter over a public field when both
+     * exist). Walks superclasses for inherited backing fields and verifies
+     * direct package/public accessibility from a colocated generated reader.
+     *
+     * @param raw          the POJO class
+     * @param javaName     the field's Java name
+     * @param fieldType    the field's erased type
+     * @param preferSetter true to prefer a public setter over a public field
+     * @return the write, or null when no accessible setter or field exists
+     */
+    public static PojoWrite resolvePojoWrite(Class<?> raw, String javaName, Class<?> fieldType,
+            boolean preferSetter) {
         java.lang.reflect.Field f = null;
-        try {
-            java.lang.reflect.Field declared = raw.getDeclaredField(javaName);
-            if (declared.getType() == fieldType && !Modifier.isStatic(declared.getModifiers())) {
-                f = declared;
+        for (Class<?> c = raw; c != null && c != Object.class; c = c.getSuperclass()) {
+            try {
+                java.lang.reflect.Field declared = c.getDeclaredField(javaName);
+                if (declared.getType() == fieldType && !Modifier.isStatic(declared.getModifiers())) {
+                    f = declared;
+                    break;
+                }
+            } catch (NoSuchFieldException ignored) {
+                // check superclass or setter-only property
             }
-        } catch (NoSuchFieldException ignored) {
-            // setter-only property: no backing field
         }
-        boolean publicField = f != null && Modifier.isPublic(f.getModifiers());
+        boolean publicField = f != null && Modifier.isPublic(f.getModifiers())
+                && (Modifier.isPublic(f.getDeclaringClass().getModifiers())
+                        || f.getDeclaringClass().getPackageName().equals(raw.getPackageName()));
+        boolean samePkgField = f != null && !Modifier.isPrivate(f.getModifiers())
+                && f.getDeclaringClass().getPackageName().equals(raw.getPackageName());
         boolean finalField = f != null && Modifier.isFinal(f.getModifiers());
-        if (finalField || !publicField) {
+        if (preferSetter || finalField || !publicField) {
             // The tree path binds through the public setter here (its
             // findSetter is public-only), so the reader must too.
             String setterName = "set" + Character.toUpperCase(javaName.charAt(0))
@@ -251,7 +278,7 @@ public final class BindingSchema {
                 }
             }
         }
-        if (f != null && !Modifier.isPrivate(f.getModifiers()) && !finalField) {
+        if (f != null && !finalField && (publicField || samePkgField)) {
             // Raw field store: same field the tree path's handle writes.
             return new PojoWrite(null, f);
         }
@@ -289,7 +316,7 @@ public final class BindingSchema {
         }
         for (FieldMapping field : mapping.deserFields()) {
             if (field.isIgnored() || field.skipDeserialize()) continue;
-            if (resolvePojoWrite(raw, field.name(), field.type()) == null) {
+            if (resolvePojoWrite(raw, field.name(), field.type(), mapping.bindDocumentOrder()) == null) {
                 return "field '" + field.name() + "' has no package-visible setter or field";
             }
         }
@@ -298,6 +325,9 @@ public final class BindingSchema {
 
     /** Whether the MVP direct byte-to-record reader may serve this type. */
     public boolean eligibleForDirectReader() { return eligibleForDirectReader; }
+
+    /** Whether POJO setters must run in JSON document key order (JSON-B parity). */
+    public boolean bindDocumentOrder() { return bindDocumentOrder; }
 
     /** Why the direct reader must fall back (empty when eligible). */
     public List<String> ineligibilityReasons() { return ineligibilityReasons; }
@@ -738,7 +768,7 @@ public final class BindingSchema {
                         ? UnknownPolicy.FAIL_ON_UNKNOWN
                 : UnknownPolicy.IGNORE_UNKNOWN;
         return new BindingSchema(raw, type, bridges, fields, required, known,
-                construction, unknown, reasons, enumWires);
+                construction, unknown, reasons, enumWires, mapping.bindDocumentOrder());
     }
 
     /**
@@ -819,6 +849,6 @@ public final class BindingSchema {
         UnknownPolicy unknown = mapper.isFailOnUnknownProperties()
                 ? UnknownPolicy.FAIL_ON_UNKNOWN : UnknownPolicy.IGNORE_UNKNOWN;
         return new BindingSchema(raw, type, bridges, List.of(), Set.of(), Set.of(),
-                Construction.UNSUPPORTED, unknown, List.of(reason), java.util.Map.of());
+                Construction.UNSUPPORTED, unknown, List.of(reason), java.util.Map.of(), false);
     }
 }

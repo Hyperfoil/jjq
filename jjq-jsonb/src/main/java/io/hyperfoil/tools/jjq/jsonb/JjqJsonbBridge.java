@@ -620,6 +620,39 @@ public final class JjqJsonbBridge extends JsonbAnnotationBridge {
 
     @Override
     public boolean hasVisibilityStrategy(Class<?> type) {
+        return configuredVisibility != null || findVisibility(type) != null;
+    }
+
+    /**
+     * True when the JSON-B configuration matches the default build-time
+     * assumptions (IDENTITY naming, LEXICOGRAPHICAL order, default visibility,
+     * no strict I-JSON, no custom date/binary format, and no user config
+     * adapters/serializers/deserializers beyond Vert.x JSON types), so
+     * pre-generated mappings and direct readers are semantically exact.
+     */
+    boolean hasDefaultGeneratedMappingConfig() {
+        return namingStrategy == null
+                && !isCaseInsensitiveNaming()
+                && PropertyOrderStrategy.LEXICOGRAPHICAL.equals(orderStrategy)
+                && configuredVisibility == null
+                && !strictIJSON
+                && !creatorParametersRequired
+                && !configuredDateSpec.hasCustomFormat()
+                && BinaryDataStrategy.BYTE.equals(binaryStrategy)
+                && configAdapters.isEmpty()
+                && configParameterizedAdapters.isEmpty()
+                && onlyVertxJsonKeys(configSerializers.keySet())
+                && onlyVertxJsonKeys(configDeserializers.keySet());
+    }
+
+    private static boolean onlyVertxJsonKeys(Set<Class<?>> types) {
+        for (Class<?> c : types) {
+            String n = c.getName();
+            if (!"io.vertx.core.json.JsonObject".equals(n)
+                    && !"io.vertx.core.json.JsonArray".equals(n)) {
+                return false;
+            }
+        }
         return true;
     }
 

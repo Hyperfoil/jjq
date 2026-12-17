@@ -17,6 +17,17 @@ import io.hyperfoil.tools.jjq.value.JqValue;
 sealed interface Mapping<T> permits ClassMapping, GeneratedMapping, PolyMapping, KeyPolyMapping, ArrayMapping, ConverterMapping {
 
     /**
+     * True when serialization of this type writes only non-recursive scalar
+     * values (no nested objects, collections, maps, arrays, or untyped values),
+     * so cycle-detecting container loops can skip per-element push/pop.
+     *
+     * @return true when instances of this type can never participate in a cycle
+     */
+    default boolean isFlatScalar() {
+        return false;
+    }
+
+    /**
      * Identity configuration for {@code @JqId} types (null for standalone
      * binding). Carried by the mapping so deserialization needs no per-call
      * lookup — one predictable branch.

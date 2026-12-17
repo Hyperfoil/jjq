@@ -1,11 +1,15 @@
 package io.hyperfoil.tools.jjq.jsonb;
 
+import io.hyperfoil.tools.jjq.mapper.DirectReader;
+import io.hyperfoil.tools.jjq.mapper.GeneratedMapping;
 import io.hyperfoil.tools.jjq.mapper.JqInclude;
 import io.hyperfoil.tools.jjq.mapper.JqMapper;
+import io.hyperfoil.tools.jjq.value.BytOutput;
 import io.hyperfoil.tools.jjq.value.JqArray;
 import io.hyperfoil.tools.jjq.value.JqObject;
 import io.hyperfoil.tools.jjq.value.JqValue;
 import io.hyperfoil.tools.jjq.value.JqValues;
+import io.hyperfoil.tools.jjq.value.ParseOptions;
 import io.hyperfoil.tools.jjq.value.PrettyPrintOptions;
 import jakarta.json.bind.Jsonb;
 import jakarta.json.bind.JsonbConfig;
@@ -17,9 +21,11 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.Reader;
 import java.io.Writer;
+import java.lang.reflect.ParameterizedType;
 import java.lang.reflect.Type;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 
@@ -27,6 +33,9 @@ import java.util.Objects;
  * Jakarta JSON-B 3.0 implementation backed by {@link JqMapper}.
  */
 public final class JjqJsonb implements Jsonb {
+
+    private static final ParseOptions KEEP_LAST_PARSE_OPTIONS =
+            ParseOptions.defaults().withDuplicatePolicy(ParseOptions.DuplicatePolicy.KEEP_LAST);
 
     private final JqMapper mapper;
     private final JjqJsonbBridge bridge;
@@ -36,6 +45,15 @@ public final class JjqJsonb implements Jsonb {
     private final boolean formatting;
 
     JjqJsonb(JsonbConfig config, JsonProvider provider) {
+        this(config, provider, List.of(), List.of(), Map.of(), Map.of());
+    }
+
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    JjqJsonb(JsonbConfig config, JsonProvider provider,
+             List<GeneratedMapping<?>> generatedMappings,
+             List<DirectReader<?>> directReaders,
+             Map<Class<?>, DirectReader<?>> directListReaders,
+             Map<Class<?>, DirectReader<?>> directArrayReaders) {
         this.config = config != null ? config : new JsonbConfig();
         Map<String, Object> properties = this.config.getAsMap();
         Object encoding = properties.get(JsonbConfig.ENCODING);
@@ -57,6 +75,36 @@ public final class JjqJsonb implements Jsonb {
         }
         if (Boolean.TRUE.equals(properties.get("jsonb.fail-on-unknown-properties"))) {
             builder.failOnUnknownProperties(true);
+        }
+        if (!nullValues && bridge.hasDefaultGeneratedMappingConfig()) {
+            boolean anyRegistered = false;
+            for (GeneratedMapping<?> mapping : generatedMappings) {
+                if (bridge.resolveTypeConverter(mapping.type()) == null) {
+                    builder.register(mapping);
+                    anyRegistered = true;
+                }
+            }
+            for (DirectReader<?> reader : directReaders) {
+                if (bridge.resolveTypeConverter(reader.type()) == null) {
+                    builder.registerDirectReader(reader);
+                    anyRegistered = true;
+                }
+            }
+            for (Map.Entry<Class<?>, DirectReader<?>> entry : directListReaders.entrySet()) {
+                if (bridge.resolveTypeConverter(entry.getKey()) == null) {
+                    builder.registerDirectListReader((Class) entry.getKey(), (DirectReader) entry.getValue());
+                    anyRegistered = true;
+                }
+            }
+            for (Map.Entry<Class<?>, DirectReader<?>> entry : directArrayReaders.entrySet()) {
+                if (bridge.resolveTypeConverter(entry.getKey()) == null) {
+                    builder.registerDirectArrayReader((Class) entry.getKey(), (DirectReader) entry.getValue());
+                    anyRegistered = true;
+                }
+            }
+            if (anyRegistered) {
+                builder.useRegisteredFastPaths(true);
+            }
         }
         this.mapper = builder.build();
     }
@@ -82,6 +130,110 @@ public final class JjqJsonb implements Jsonb {
         } catch (RuntimeException e) {
             throw failure("deserialize " + typeName(type), e);
         }
+    }
+
+    /**
+     * Deserialize JSON bytes from a buffer slice into {@code runtimeType},
+     * decoding borrowed slices zero-copy when a direct reader or reflective
+     * direct-read plan serves the target. Intended for zero-copy server
+     * transports such as Vert.x/Quarkus REST.
+     *
+     * @param bytes       the buffer containing JSON bytes
+     * @param offset      the slice start offset
+     * @param length      the slice length in bytes
+     * @param runtimeType the target Java type
+     * @param borrowed    true when {@code bytes} is owned by the caller/transport
+     * @param <T>         the target type
+     * @return the bound value, or {@code null} for empty input
+     * @throws JsonbException if deserialization fails
+     */
+    public <T> T fromJsonBytes(byte[] bytes, int offset, int length, Type runtimeType,
+            boolean borrowed) throws JsonbException {
+        Objects.requireNonNull(bytes, "bytes");
+        Objects.requireNonNull(runtimeType, "runtimeType");
+        if (length == 0) return null;
+        byte[] utf8 = bytes;
+        int off = offset;
+        int len = length;
+        boolean utf8Borrowed = borrowed;
+        if (!StandardCharsets.UTF_8.equals(charset)) {
+            utf8 = new String(bytes, offset, length, charset).getBytes(StandardCharsets.UTF_8);
+            off = 0;
+            len = utf8.length;
+            utf8Borrowed = false;
+        }
+        try {
+            if (!utf8Borrowed && off == 0 && len == utf8.length) {
+                return mapper.fromJsonStrict(utf8, runtimeType);
+            }
+            return mapper.fromJsonStrict(utf8, off, len, runtimeType);
+        } catch (IllegalArgumentException e) {
+            if (e.getMessage() != null && e.getMessage().startsWith("Duplicate key \"")) {
+                try {
+                    return mapper.fromJqValue(
+                            JqValues.parseStrict(utf8, off, len, KEEP_LAST_PARSE_OPTIONS),
+                            runtimeType);
+                } catch (RuntimeException retryError) {
+                    throw failure("deserialize " + typeName(runtimeType), retryError);
+                }
+            }
+            throw failure("deserialize " + typeName(runtimeType), e);
+        } catch (RuntimeException e) {
+            throw failure("deserialize " + typeName(runtimeType), e);
+        }
+    }
+
+    /**
+     * Serialize {@code object} directly into a {@link BytOutput} buffer,
+     * bypassing intermediate {@code byte[]} and {@link OutputStream} wrappers
+     * on the common UTF-8 path. Intended for zero-copy server transports such
+     * as Vert.x/Quarkus REST.
+     *
+     * @param object the value to serialize (may be null)
+     * @param out    the target byte buffer
+     * @throws JsonbException if serialization fails
+     */
+    public void writeToBuffer(Object object, BytOutput out) throws JsonbException {
+        writeToBuffer(object, null, out);
+    }
+
+    /**
+     * Serialize {@code object} with an optional declared {@code runtimeType}
+     * directly into a {@link BytOutput} buffer.
+     *
+     * @param object      the value to serialize (may be null)
+     * @param runtimeType the declared type, or null for the runtime class
+     * @param out         the target byte buffer
+     * @throws JsonbException if serialization fails
+     */
+    public void writeToBuffer(Object object, Type runtimeType, BytOutput out) throws JsonbException {
+        Objects.requireNonNull(out, "out");
+        if (!strictIJSON && !formatting && StandardCharsets.UTF_8.equals(charset)) {
+            try {
+                if (object == null) {
+                    out.writeNull();
+                    return;
+                }
+                if (runtimeType == null || runtimeType == Object.class
+                        || (runtimeType instanceof Class<?> cls && cls == object.getClass())) {
+                    mapper.appendJsonBytes(object, out);
+                    return;
+                }
+                if (runtimeType instanceof ParameterizedType pt) {
+                    if (bridge.resolveTypeConverter(pt) == null) {
+                        mapper.appendJsonBytes(object, out);
+                        return;
+                    }
+                }
+                mapper.toJqValue(object, runtimeType).appendToBytes(out);
+                return;
+            } catch (JsonbException e) {
+                throw e;
+            } catch (RuntimeException e) {
+                throw failure("serialize object", e);
+            }
+        }
+        out.writeBytes(serialize(object, runtimeType).getBytes(charset));
     }
 
     private static String typeName(Type type) {

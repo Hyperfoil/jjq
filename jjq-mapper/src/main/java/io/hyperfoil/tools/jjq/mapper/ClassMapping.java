@@ -126,6 +126,7 @@ final class ClassMapping<T> implements Mapping<T> {
     // on identity scope / catch-all entries / discriminator injection the
     // direct loop cannot express cheaply).
     private final boolean directSerializeEligible;
+    private final boolean flatScalar;
     /** Jackson @JsonIgnoreProperties(ignoreUnknown = true) per type
      *  (issue #285): strict mode never fails this type's unknown keys. */
     private final boolean ignoresUnknown;
@@ -236,6 +237,7 @@ final class ClassMapping<T> implements Mapping<T> {
         }
         this.emptyBean = !hasSer;
         this.directSerializeEligible = computeDirectSerializeEligible();
+        boolean flat = directSerializeEligible && valueAccessor == null;
         if (directSerializeEligible) {
             java.util.List<FieldMapping> ser = new ArrayList<>(fields.length);
             boolean allAlways = true;
@@ -243,8 +245,12 @@ final class ClassMapping<T> implements Mapping<T> {
                 if (field.isIgnored() || field.skipSerialize()) continue;
                 ser.add(field);
                 if (field.inclusion() != JqInclude.Include.ALWAYS) allAlways = false;
+                if (flat && (field.hasCustomConverter() || !isFlatScalarKind(field.conversionKind()))) {
+                    flat = false;
+                }
             }
             this.serFields = ser.toArray(new FieldMapping[0]);
+            this.flatScalar = flat;
             int n = serFields.length;
             this.keyBytes = new byte[n][];
             this.keyChars = new String[n];
@@ -271,6 +277,7 @@ final class ClassMapping<T> implements Mapping<T> {
             }
         } else {
             this.serFields = fields;
+            this.flatScalar = false;
             this.keyBytes = null;
             this.keyChars = null;
             this.keyBytesFused = null;
@@ -394,6 +401,34 @@ final class ClassMapping<T> implements Mapping<T> {
     T readDirect(byte[] json, JqMapper mapper) {
         return (T) directRead.read(json, mapper);
     }
+
+    /** Slice variant of {@link #readDirect(byte[], JqMapper)}. */
+    @SuppressWarnings("unchecked")
+    T readDirect(byte[] json, int offset, int length, JqMapper mapper) {
+        return (T) directRead.read(json, offset, length, mapper);
+    }
+
+    @Override
+    public boolean isFlatScalar() {
+        return flatScalar;
+    }
+
+    static boolean isFlatScalarKind(TypeConverter.Kind kind) {
+        return switch (kind) {
+            case STRING, INT, LONG, SHORT, BYTE, DOUBLE, FLOAT, BOOLEAN, CHAR,
+                 BIG_DECIMAL, BIG_INTEGER, UUID, URI, URL,
+                 INSTANT, LOCAL_DATE, LOCAL_TIME, LOCAL_DATE_TIME,
+                 OFFSET_DATE_TIME, ZONED_DATE_TIME, DURATION, PERIOD,
+                 YEAR, YEAR_MONTH, MONTH_DAY, OFFSET_TIME, ZONE_ID, ZONE_OFFSET -> true;
+            default -> false;
+        };
+    }
+
+    boolean bindDocumentOrder() { return bindDocumentOrder; }
+    FieldMapping[] serFields() { return serFields.clone(); }
+    boolean isDirectSerializeEligible() { return directSerializeEligible; }
+    boolean hasValueAccessor() { return valueAccessor != null; }
+    boolean isEmptyBean() { return emptyBean; }
 
     /** Direct-read a top-level JSON array of this mapped type into a {@link List}. */
     List<Object> readDirectList(byte[] json, JqMapper mapper) {

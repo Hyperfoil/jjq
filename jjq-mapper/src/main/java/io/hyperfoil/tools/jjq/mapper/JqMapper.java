@@ -115,6 +115,8 @@ public final class JqMapper {
      * effective naming strategies into its plan.
      */
     private final boolean reflectionDirectReadAllowed;
+    private final boolean useRegisteredFastPaths;
+    private final boolean directReadersAllowed;
     private final boolean acceptCaseInsensitiveProperties;
     private final boolean acceptCaseInsensitiveEnums;
     private final boolean readUnknownEnumValuesAsNull;
@@ -224,7 +226,7 @@ public final class JqMapper {
 
     private JqMapper(List<AnnotationBridge> bridges) {
         this(bridges, false, false, false, false, null,
-                false, false, false, false, false, false, false, false, true, true,
+                false, false, false, false, false, false, false, false, true, false, true,
                 MappingDefaults.DEFAULTS,
                 java.util.Map.of(), java.util.Map.of(),
                 List.of(), java.util.Map.of(), java.util.Map.of());
@@ -232,7 +234,7 @@ public final class JqMapper {
 
     private JqMapper(List<AnnotationBridge> bridges, boolean failOnUnknownProperties) {
         this(bridges, failOnUnknownProperties, false, false, false, null,
-                false, false, false, false, false, false, false, false, true, true,
+                false, false, false, false, false, false, false, false, true, false, true,
                 MappingDefaults.DEFAULTS,
                 java.util.Map.of(), java.util.Map.of(),
                 List.of(), java.util.Map.of(), java.util.Map.of());
@@ -241,7 +243,7 @@ public final class JqMapper {
     private JqMapper(List<AnnotationBridge> bridges, boolean failOnUnknownProperties,
             java.util.Map<Class<?>, ValueConverter<?>> registeredConverters) {
         this(bridges, failOnUnknownProperties, false, false, false, null,
-                false, false, false, false, false, false, false, false, true, true,
+                false, false, false, false, false, false, false, false, true, false, true,
                 MappingDefaults.DEFAULTS,
                 registeredConverters, java.util.Map.of(),
                 List.of(), java.util.Map.of(), java.util.Map.of());
@@ -259,6 +261,7 @@ public final class JqMapper {
             boolean writeDatesAsTimestamps,
             boolean failOnEmptyBeans,
             boolean generatedMappingsEnabled,
+            boolean useRegisteredFastPaths,
             boolean defaultViewInclusion,
             MappingDefaults mappingDefaults,
             java.util.Map<Class<?>, ValueConverter<?>> registeredConverters,
@@ -283,6 +286,7 @@ public final class JqMapper {
         this.writeDatesAsTimestamps = writeDatesAsTimestamps;
         this.failOnEmptyBeans = failOnEmptyBeans;
         this.generatedMappingsEnabled = generatedMappingsEnabled;
+        this.useRegisteredFastPaths = useRegisteredFastPaths;
         this.defaultViewInclusion = defaultViewInclusion;
         this.activeView = null;
         this.baseMapper = null;
@@ -297,6 +301,8 @@ public final class JqMapper {
                 && !readUnknownEnumValuesAsNull && !acceptSingleValueAsArray
                 && !failOnNullForPrimitives
                 && this.mappingDefaults.defaultTimeZone() == null;
+        this.directReadersAllowed = this.fastPathsAllowed
+                || (useRegisteredFastPaths && this.reflectionDirectReadAllowed);
         this.registeredConverters = registeredConverters;
         this.hasRegisteredConverters = !registeredConverters.isEmpty();
         this.bridgeConvertsBuiltinTypes = bridges != null
@@ -335,6 +341,8 @@ public final class JqMapper {
         this.hasDefaultParseOptions = base.hasDefaultParseOptions;
         this.fastPathsAllowed = false;
         this.reflectionDirectReadAllowed = false;
+        this.useRegisteredFastPaths = false;
+        this.directReadersAllowed = false;
         this.acceptCaseInsensitiveProperties = base.acceptCaseInsensitiveProperties;
         this.acceptCaseInsensitiveEnums = base.acceptCaseInsensitiveEnums;
         this.readUnknownEnumValuesAsNull = base.readUnknownEnumValuesAsNull;
@@ -775,6 +783,22 @@ public final class JqMapper {
     }
 
     /**
+     * Cached reflective {@link ClassMapping} fallback for generated mappings
+     * that specialize hot serialization while delegating tree paths.
+     */
+    @SuppressWarnings("unchecked")
+    <T> Mapping<T> reflectiveMapping(Class<T> type) {
+        return (Mapping<T>) unbridgedMappings.computeIfAbsent(type, t -> {
+            Class<Object> raw = (Class<Object>) t;
+            Class<?> mixin = mixInFor(raw);
+            PolySerInfo serInfo = PolyMapping.resolvePolyMember(raw, bridges);
+            return raw.isRecord()
+                    ? ClassMapping.forRecord(raw, mixin, bridges, serInfo, mappingDefaults)
+                    : ClassMapping.forClass(raw, mixin, bridges, serInfo, mappingDefaults);
+        });
+    }
+
+    /**
      * The registered mix-in source for {@code type}, or null. Exact-class
      * keying; the mix-in supplies metadata the target lacks (issue #288).
      *
@@ -930,6 +954,7 @@ public final class JqMapper {
         private boolean writeDatesAsTimestamps;
         private boolean failOnEmptyBeans;
         private boolean generatedMappingsEnabled = true;
+        private boolean useRegisteredFastPaths;
         private boolean defaultViewInclusion = true;
 
         private Builder() {}
@@ -973,6 +998,7 @@ public final class JqMapper {
             this.writeDatesAsTimestamps = mapper.writeDatesAsTimestamps;
             this.failOnEmptyBeans = mapper.failOnEmptyBeans;
             this.generatedMappingsEnabled = mapper.generatedMappingsEnabled;
+            this.useRegisteredFastPaths = mapper.useRegisteredFastPaths;
             this.defaultViewInclusion = mapper.defaultViewInclusion;
         }
 
@@ -1443,6 +1469,21 @@ public final class JqMapper {
         }
 
         /**
+         * Permit explicitly registered {@link GeneratedMapping}s and
+         * {@link DirectReader}s even when {@link #generatedMappingsEnabled} is
+         * false or serialization defaults (such as JSON-B {@code NON_NULL})
+         * are overridden. Automatic classpath discovery ({@code Class.forName})
+         * stays governed by {@link #generatedMappingsEnabled}.
+         *
+         * @param enabled true to honor explicitly registered fast paths
+         * @return this builder for chaining
+         */
+        public Builder useRegisteredFastPaths(boolean enabled) {
+            this.useRegisteredFastPaths = enabled;
+            return this;
+        }
+
+        /**
          * Whether properties without an explicit {@code @JqView}/{@code @JsonView}
          * participate when a view is active (Jackson
          * {@code DEFAULT_VIEW_INCLUSION}, enabled by default).
@@ -1474,11 +1515,11 @@ public final class JqMapper {
                     readUnknownEnumValuesAsNull, acceptSingleValueAsArray,
                     failOnNullForPrimitives, orderMapEntriesByKeys,
                     writeDatesAsTimestamps, failOnEmptyBeans, generatedMappingsEnabled,
-                    defaultViewInclusion, defaults,
+                    useRegisteredFastPaths, defaultViewInclusion, defaults,
                     java.util.Map.copyOf(registeredConverters), java.util.Map.copyOf(mixins),
                     java.util.List.copyOf(mappings),
                     java.util.Map.copyOf(polyFamilies), java.util.Map.copyOf(keyFamilies));
-            if (mapper.generatedMappingsAllowed()) {
+            if (mapper.generatedMappingsAllowed() || useRegisteredFastPaths) {
                 for (var m : mappings) {
                     mapper.cache.put(m.type(), new LastHit(m.type(),
                             wrapId(wrapPoly(m, mapper.bridges), mapper.bridges)));
@@ -1600,6 +1641,18 @@ public final class JqMapper {
     }
 
     /**
+     * Compile the immutable serialization schema for a concrete class under
+     * this mapper's bridges and defaults.
+     *
+     * @param type the mapped class
+     * @param <T>  the target type
+     * @return the immutable serialization schema
+     */
+    public <T> SerializationSchema serializationSchemaFor(Class<T> type) {
+        return SerializationSchema.forType(type, this);
+    }
+
+    /**
      * Look up the build-time generated direct reader for a type.
      *
      * @param type the bound type
@@ -1609,7 +1662,7 @@ public final class JqMapper {
      */
     @SuppressWarnings("unchecked")
     public <T> DirectReader<T> directReaderFor(Class<T> type) {
-        if (!fastPathsAllowed || type == null) return null;
+        if (!directReadersAllowed || type == null) return null;
         DirectReader<T> reader = (DirectReader<T>) directReaders.get(type);
         // Registry/mix-in gate (issues #288): registered-converter and
         // mixed-in types must not bind through a raw-bytes reader on any
@@ -1641,7 +1694,7 @@ public final class JqMapper {
      */
     @SuppressWarnings("unchecked")
     public <E> DirectReader<List<E>> directListReaderFor(Class<E> elementType) {
-        if (!fastPathsAllowed || elementType == null) return null;
+        if (!directReadersAllowed || elementType == null) return null;
         DirectReader<List<E>> reader = (DirectReader<List<E>>) directListReaders.get(elementType);
         if (reader == null || gatedType(elementType)) return null;
         return reader;
@@ -1658,7 +1711,7 @@ public final class JqMapper {
      */
     @SuppressWarnings("unchecked")
     public <E> DirectReader<E[]> directArrayReaderFor(Class<E> elementType) {
-        if (!fastPathsAllowed || elementType == null) return null;
+        if (!directReadersAllowed || elementType == null) return null;
         DirectReader<E[]> reader = (DirectReader<E[]>) directArrayReaders.get(elementType);
         if (reader == null || gatedType(elementType)) return null;
         return reader;
@@ -1674,7 +1727,7 @@ public final class JqMapper {
      */
     @SuppressWarnings("unchecked")
     <T> DirectReader<T> resolveDirectReader(Class<T> type) {
-        if (!fastPathsAllowed) return null;
+        if (!directReadersAllowed) return null;
         // Wire scalars (issue #289): no direct-reader attempt; getMapping
         // below would fail privateLookupIn for dates, optionals, etc.
         if (TypeConverter.WIRE_SCALAR_KINDS.contains(TypeConverter.resolveKind(type, type))) {
@@ -1685,7 +1738,8 @@ public final class JqMapper {
         // reader registrations.
         DirectReader<T> registered = directReaderFor(type);
         if (registered != null) return registered;
-        if (type.isPrimitive() || type.isArray() || type.isInterface() || type.isEnum()
+        if (!fastPathsAllowed || type.isPrimitive() || type.isArray()
+                || type.isInterface() || type.isEnum()
                 || type == String.class || type == Object.class) {
             return null;
         }
@@ -2389,6 +2443,77 @@ public final class JqMapper {
     }
 
     /**
+     * Slice variant of {@link #fromJson(byte[], Class)}: decodes canonical
+     * documents directly from {@code json[offset, offset + length)} without
+     * copying the slice when a direct reader or reflection direct-read plan
+     * handles the target, copying once only on tree fallback.
+     *
+     * @param json   the buffer holding the document
+     * @param offset the slice start
+     * @param length the slice length
+     * @param type   the target class
+     * @param <T>    the target type
+     * @return the bound value
+     */
+    public <T> T fromJson(byte[] json, int offset, int length, Class<T> type) {
+        java.util.Objects.checkFromIndexSize(offset, length, json.length);
+        if (length == 0) return fromJqValue(JqValues.parse(new byte[0]), type);
+        if (unwrapRootValue) {
+            return fromUnwrapped(JqValues.parse(copySlice(json, offset, length)), type);
+        }
+        TypeConverter.Kind scalarKind = TypeConverter.resolveKind(type, type);
+        if (TypeConverter.WIRE_SCALAR_KINDS.contains(scalarKind)) {
+            return fromJqValue(JqValues.parse(copySlice(json, offset, length)), type);
+        }
+        DirectReader<T> reader = directReaderFor(type);
+        Mapping<T> mapping = null;
+        if (reader == null) {
+            mapping = type.isPrimitive() || type.isArray() || type.isInterface()
+                    || type.isEnum() ? null : getMapping(type);
+            if (fastPathsAllowed && mapping instanceof GeneratedMapping<T> gen) {
+                reader = gen.directReader();
+            }
+        }
+        if (reader != null) {
+            try {
+                return reader.read(json, offset, length, this);
+            } catch (DirectReadFallbackException e) {
+                if (e.partialElementFailure() != null) {
+                    JqValues.parse(copySlice(json, offset, length));
+                    throw e.partialElementFailure();
+                }
+            } catch (IllegalArgumentException e) {
+                // Fall through to lenient parse + bind.
+            }
+        }
+        if (mapping == null && !type.isPrimitive() && !type.isArray()
+                && !type.isInterface() && !type.isEnum()) {
+            mapping = getMapping(type);
+        }
+        if (reflectionDirectReadAllowed
+                && mapping instanceof ClassMapping<T> cm && cm.supportsDirectRead()) {
+            try {
+                return cm.readDirect(json, offset, length, this);
+            } catch (DirectReadFallbackException e) {
+                if (e.partialElementFailure() != null) {
+                    JqValues.parse(copySlice(json, offset, length));
+                    throw e.partialElementFailure();
+                }
+            } catch (IllegalArgumentException e) {
+                // Fall through to lenient parse + bind.
+            }
+        }
+        byte[] slice = copySlice(json, offset, length);
+        if (fastPathsAllowed && !failOnUnknownProperties
+                && mapping instanceof GeneratedMapping<T> gen
+                && gen.supportsDocumentRead()) {
+            T mapped = gen.fromJsonBytes(slice, this);
+            if (mapped != null) return mapped;
+        }
+        return fromJqValue(JqValues.parse(slice), type);
+    }
+
+    /**
      * Deserialize a pre-parsed {@link JqDocument} into a Java type.
      *
      * <p>For {@code @JqMapped} records with compile-time on-demand
@@ -2832,6 +2957,129 @@ public final class JqMapper {
             }
         }
         return fromJqValue(JqValues.parse(json), type);
+    }
+
+    /**
+     * Slice variant of {@link #fromJson(byte[], Type)}: decodes canonical
+     * documents directly from {@code json[offset, offset + length)} without
+     * copying the slice when a direct reader or reflection direct-read plan
+     * handles the target ({@code Class}, {@code List<E>}, or {@code E[]}),
+     * copying once only on tree fallback.
+     *
+     * @param json   the buffer holding the document
+     * @param offset the slice start
+     * @param length the slice length
+     * @param type   the target type
+     * @param <T>    the target type
+     * @return the bound value
+     */
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    public <T> T fromJson(byte[] json, int offset, int length, Type type) {
+        java.util.Objects.checkFromIndexSize(offset, length, json.length);
+        if (length == 0) return fromJqValue(JqValues.parse(new byte[0]), type);
+        if (unwrapRootValue) {
+            return fromUnwrapped(JqValues.parse(copySlice(json, offset, length)), type);
+        }
+        if (type instanceof Class<?> cls) {
+            if (cls.isArray()) {
+                Class<?> element = cls.getComponentType();
+                if (!element.isPrimitive()) {
+                    DirectReader<?> reader = directArrayReaderFor(element);
+                    if (reader != null) {
+                        try {
+                            return (T) reader.read(json, offset, length, this);
+                        } catch (DirectReadFallbackException e) {
+                            if (e.hasPartialState()) {
+                                return (T) completePartialArray(
+                                        copySlice(json, offset, length), (Class) element, e, false);
+                            }
+                        } catch (IllegalArgumentException e) {
+                            // Fall through to lenient parse + bind.
+                        }
+                    } else {
+                        DirectReader<?> elemReader = resolveDirectReader(element);
+                        if (elemReader != null) {
+                            try {
+                                return (T) DirectReader.readArray(json, offset, length,
+                                        (Class) element, (DirectReader) elemReader, this);
+                            } catch (DirectReadFallbackException e) {
+                                if (e.hasPartialState()) {
+                                    return (T) completePartialArray(
+                                            copySlice(json, offset, length), (Class) element, e, false);
+                                }
+                            } catch (IllegalArgumentException e) {
+                                // Fall through to lenient parse + bind.
+                            }
+                        } else if (!hasDeserTypeOverrideFor(cls, cls)) {
+                            ClassMapping<?> elemMapping = resolveReflectionDirectRead(element);
+                            if (elemMapping != null) {
+                                try {
+                                    return (T) elemMapping.readDirectArray(json, offset, length,
+                                            (Class) element, this);
+                                } catch (DirectReadFallbackException e) {
+                                    if (e.hasPartialState()) {
+                                        return (T) completePartialArray(
+                                                copySlice(json, offset, length), (Class) element, e, false);
+                                    }
+                                } catch (IllegalArgumentException e) {
+                                    // Fall through to lenient parse + bind.
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if (!cls.isPrimitive() && !cls.isInterface()
+                    && TypeConverter.routesThroughMapping(cls)) {
+                return fromJson(json, offset, length, (Class<T>) cls);
+            }
+        } else if (type instanceof ParameterizedType pt
+                && pt.getRawType() == List.class
+                && pt.getActualTypeArguments().length == 1
+                && pt.getActualTypeArguments()[0] instanceof Class<?> element) {
+            DirectReader<List<?>> reader = directListReaderFor((Class) element);
+            if (reader != null) {
+                try {
+                    return (T) reader.read(json, offset, length, this);
+                } catch (DirectReadFallbackException e) {
+                    if (e.hasPartialState()) {
+                        return (T) completePartialList(
+                                copySlice(json, offset, length), (Class) element, e, false);
+                    }
+                } catch (IllegalArgumentException e) {
+                    // Fall through to lenient parse + bind.
+                }
+            } else {
+                DirectReader<?> elemReader = resolveDirectReader(element);
+                if (elemReader != null) {
+                    try {
+                        return (T) DirectReader.readList(json, offset, length,
+                                (DirectReader) elemReader, this);
+                    } catch (DirectReadFallbackException e) {
+                        if (e.hasPartialState()) {
+                            return (T) completePartialList(
+                                    copySlice(json, offset, length), (Class) element, e, false);
+                        }
+                    } catch (IllegalArgumentException e) {
+                        // Fall through to lenient parse + bind.
+                    }
+                } else if (!hasDeserTypeOverrideFor(pt, List.class)) {
+                    ClassMapping<?> elemMapping = resolveReflectionDirectRead(element);
+                    if (elemMapping != null) {
+                        try {
+                            return (T) elemMapping.readDirectList(json, offset, length, this);
+                        } catch (DirectReadFallbackException e) {
+                            if (e.hasPartialState()) {
+                                return (T) completePartialList(
+                                        copySlice(json, offset, length), (Class) element, e, false);
+                            }
+                        } catch (IllegalArgumentException e) {
+                            // Fall through to lenient parse + bind.
+                        }
+                    }
+                }
+            }
+        }
+        return fromJqValue(JqValues.parse(copySlice(json, offset, length)), type);
     }
 
     /**
@@ -3361,7 +3609,7 @@ public final class JqMapper {
             BytOutput out, CycleStack cycleStack) {
         switch (elemKind) {
             case ELEM_MAPPING -> {
-                if (cycleStack != null) {
+                if (cycleStack != null && !mapping.isFlatScalar()) {
                     cycleStack.push(element);
                     try {
                         mapping.appendJsonBytes(element, out, this);
@@ -3399,7 +3647,7 @@ public final class JqMapper {
             StringBuilder sb, CycleStack cycleStack) {
         switch (elemKind) {
             case ELEM_MAPPING -> {
-                if (cycleStack != null) {
+                if (cycleStack != null && !mapping.isFlatScalar()) {
                     cycleStack.push(element);
                     try {
                         mapping.appendJson(element, sb, this);
@@ -3434,7 +3682,7 @@ public final class JqMapper {
             CharOutput out, CycleStack cycleStack) {
         switch (elemKind) {
             case ELEM_MAPPING -> {
-                if (cycleStack != null) {
+                if (cycleStack != null && !mapping.isFlatScalar()) {
                     cycleStack.push(element);
                     try {
                         mapping.appendJson(element, out, this);

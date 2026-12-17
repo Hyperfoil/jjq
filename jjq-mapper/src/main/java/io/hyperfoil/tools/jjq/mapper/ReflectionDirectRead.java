@@ -276,7 +276,12 @@ final class ReflectionDirectRead {
 
     /** Read one complete document (the {@code read(byte[], JqMapper)} entry). */
     Object read(byte[] json, JqMapper mapper) {
-        JqValues.JqCursor c = JqValues.strictCursor(json);
+        return read(json, 0, json.length, mapper);
+    }
+
+    /** Slice variant of {@link #read(byte[], JqMapper)}. */
+    Object read(byte[] json, int offset, int length, JqMapper mapper) {
+        JqValues.JqCursor c = JqValues.strictCursor(json, offset, length);
         if (!c.beginDocument()) throw FALLBACK;
         return readObjectAt(c, mapper, true, 0);
     }

@@ -129,16 +129,6 @@
             <scope>test</scope>
         </dependency>
         <dependency>
-            <groupId>io.hyperfoil.tools</groupId>
-            <artifactId>jjq-mapper-jsonb</artifactId>
-            <scope>test</scope>
-        </dependency>
-        <dependency>
-            <groupId>io.hyperfoil.tools</groupId>
-            <artifactId>jjq-jsonb</artifactId>
-            <scope>test</scope>
-        </dependency>
-        <dependency>
             <groupId>io.quarkus</groupId>
             <artifactId>quarkus-jsonb</artifactId>
             <scope>test</scope>
