@@ -12,11 +12,13 @@ parser, bytecode VM, Jackson integration, and end-to-end round trips.
 | `JjqAllocBenchmark` | 15 | Allocation-heavy workloads (object construction, iteration, try-catch) |
 | `JacksonThresholdBenchmark` | 9 | Jackson lazy-vs-eager threshold at different object sizes |
 | `JjqVsJacksonJqBenchmark` | 18 | Head-to-head comparison with jackson-jq library |
+| `YamlParseBaselineBenchmark` | 9 | YAML parser throughput and allocation (`jjq-yaml` lenient/strict/stream vs Jackson 3 YAML and SnakeYAML) |
+| `YamlEmitBenchmark` | 1 | YAML block emission throughput (`JqYaml.toYaml`) across `config`, `maps`, and `mixed` trees |
 
 ## Building
 
 ```bash
-mvn package -pl jjq-core,jjq-jackson,jjq-benchmark -DskipTests
+./mvnw clean package -pl jjq-benchmark -am -DskipTests
 ```
 
 ## Running
@@ -73,8 +75,8 @@ java -jar target/jjq-benchmark-*.jar JjqBenchmark -prof perfnorm
 
 ## Benchmark Data
 
-Parser benchmarks load JSON input from resource files in
-`src/main/resources/benchmark-data/`. Four input profiles at four sizes:
+Parser benchmarks load JSON and YAML inputs from resource files in
+`src/main/resources/benchmark-data/`:
 
 | Profile | Description | Sizes |
 |---------|-------------|-------|
@@ -82,6 +84,10 @@ Parser benchmarks load JSON input from resource files in
 | `numbers-*.json` | Array of measurement objects with numeric fields | 1KB, 10KB, 100KB, 1MB |
 | `nested-*.json` | h5m-style nested objects with runtime results | 1KB, 10KB, 100KB, 1MB |
 | `flat-*.json` | Flat array of mixed scalars (ints, floats, strings, bools, nulls) | 1KB, 10KB, 100KB, 1MB |
+| `config-*.yaml` | Nested service/application configuration YAML | 2KB, 10KB, 100KB, 1MB |
+| `maps-*.yaml` | Mapping-heavy key-value YAML documents | 10KB, 100KB, 1MB |
+| `mixed-*.yaml` | Mixed sequences, mappings, scalars, comments, and quoted strings | 10KB, 100KB, 1MB |
+| `repeat-100kb.yaml` | Repeated-schema sequences of mappings | 100KB |
 
 ## Key Benchmarks for the h5m Use Case
 

@@ -16,7 +16,8 @@ YAML parsing, querying, emission, and POJO mapping via jjq's [JqValue](../jjq-co
 import io.hyperfoil.tools.jjq.JqProgram;
 import io.hyperfoil.tools.jjq.yaml.JqYaml;
 
-JqValue config = JqYaml.parse(Files.readString(Path.of("config.yaml")));
+// Parse directly from UTF-8 bytes (avoids intermediate String copy) or String
+JqValue config = JqYaml.parse(Files.readAllBytes(Path.of("config.yaml")));
 
 // Query with jq expressions
 String version = JqProgram.compile(".java.version").apply(config).stringValue();
@@ -28,7 +29,7 @@ long optCount = JqProgram.compile(".java.opts | length").apply(config).longValue
 Kubernetes manifests and other multi-document YAML streams (`---` separated) are supported:
 
 ```java
-// As a List — iterate documents individually
+// As a List — iterate documents individually (also accepts byte[] or InputStream)
 List<JqValue> docs = JqYaml.parseAll(manifest);
 for (JqValue doc : docs) {
     System.out.println(doc.getField("kind").stringValue());
@@ -53,8 +54,9 @@ List<JqValue> names = JqProgram.compile(".[].metadata.name").applyAll((JqValue) 
 
 ## Features
 
-- **Native byte-based parser** — YAML text straight to `JqValue` with no intermediate
-  node tree (field-name interning, direct number parsing)
+- **Native byte-based parser** — parses UTF-8 YAML straight to `JqValue` with no
+  intermediate token/event/node tree (depth-indexed schema key sharing, deferred
+  strings, direct integer/decimal parsing, zero-overhead strict duplicate-key mode)
 - **Native block-style emitter** — `JqValue` trees back to YAML with no dependencies
   (scalars that would reparse as another type are quoted automatically)
 - **YAML anchors and aliases** — resolved transparently (including `<<` merge keys)
@@ -74,6 +76,9 @@ sequences literally.
 
 ```java
 JqValue config = JqYaml.parse("name: Alice\nage: 30\n");
+JqValue fromBytes = JqYaml.parse(utf8Bytes);                 // zero-copy over UTF-8 bytes
+JqValue fromSlice = JqYaml.parse(utf8Bytes, offset, length); // slice overload
+JqValue strict = JqYaml.parse(utf8Bytes, YamlOptions.STRICT); // rejects duplicate keys
 JqValue fromStream = JqYaml.parse(inputStream);
 JqValue fromReader = JqYaml.parse(reader);
 
@@ -84,6 +89,10 @@ try (var out = Files.newOutputStream(path)) {
 }
 JqYaml.toYaml(config, writer);
 ```
+
+When using the `byte[]` overloads (`parse` / `parseAll`), the parsed tree may retain
+references to the input array for deferred strings until materialized; do not mutate
+pooled arrays until after the parsed value is consumed.
 
 Emission writes block-style YAML by default with the dependency-free emitter
 (scalars that would reparse as another type are double-quoted automatically).
@@ -160,6 +169,47 @@ List<JqValue> replicas = JqProgram.compile(".database.replicas[].host")
 // Convert to JSON
 String json = config.toJsonString();
 ```
+
+## Performance
+
+Measured with JMH (`YamlParseBaselineBenchmark`), 3 forks, 5+5 iterations, `-prof gc`,
+JDK 27 Temurin. All parsers read the same `String` input (`JqYaml.parse(String)`,
+Jackson 3.2.3 `YAMLMapper.readTree(String)`, SnakeYAML 2.6 `Yaml.load(String)`);
+`JqYaml.parse(byte[])` avoids the `String` → UTF-8 copy when starting from raw bytes.
+
+### Parse Latency (average time per op, lower is better)
+
+| Input | jjq-yaml (lenient) | jjq-yaml (strict) | Jackson 3 YAML | SnakeYAML 2.6 | vs Jackson | vs SnakeYAML |
+|-------|--------------------|-------------------|----------------|---------------|------------|--------------|
+| `config` 2KB | **5.9 us** | — | 45.3 us | 67.1 us | **7.6x** | **11.3x** |
+| `config` 100KB | **345 us** | **343 us** | 3,342 us | 5,379 us | **9.7x** | **15.6x** |
+| `maps` 100KB | **450 us** | **445 us** | 3,237 us | 4,687 us | **7.2x** | **10.4x** |
+| `mixed` 100KB | **382 us** | **390 us** | 3,264 us | 5,496 us | **8.5x** | **14.4x** |
+
+### Heap Allocation (`gc.alloc.rate.norm`, lower is better)
+
+| Input | jjq-yaml (lenient) | jjq-yaml (strict) | Jackson 3 YAML (reduction) | SnakeYAML 2.6 (reduction) |
+|-------|--------------------|-------------------|----------------------------|---------------------------|
+| `config` 2KB | **9.4 KB** | — | 116 KB (**12.3x**) | 149 KB (**15.9x**) |
+| `config` 100KB | **389 KB** | **389 KB** | 7.60 MB (**20.0x**) | 11.28 MB (**29.7x**) |
+| `maps` 100KB | **785 KB** | **785 KB** | 7.47 MB (**9.7x**) | 10.77 MB (**14.1x**) |
+| `mixed` 100KB | **381 KB** | **381 KB** | 8.33 MB (**22.4x**) | 11.30 MB (**30.4x**) |
+
+Where the speedup and 10–30x allocation reduction come from:
+
+- **Direct tree construction** — `YamlParser` parses UTF-8 bytes straight into `JqValue`
+  with no intermediate token stream, event layer, or AST node tree.
+- **Single-pass scanning** — indentation peeking, plain-scalar line scanning, comment
+  detection, and inline value continuation run directly over `byte[]` without regexes.
+- **Depth-indexed schema key sharing** — repeated sibling mappings (e.g., sequences of
+  configs/objects) match incoming key bytes speculatively against the previous mapping's
+  `String[]` keys at the same nesting depth and share the key array with zero key allocation.
+- **Deferred strings & direct numbers** — plain and escape-free quoted strings defer
+  `String` materialization over the input byte slice; integers and canonical decimals
+  parse directly into `JqNumber` without intermediate `BigDecimal` or `String` allocations.
+- **Zero-overhead strict mode** — `YamlOptions.STRICT` detects duplicate keys inline via
+  `JqObject.Builder` and a reusable open-addressed hash table, matching lenient latency
+  with identical allocation (0 B/op overhead).
 
 ## Dependencies
 

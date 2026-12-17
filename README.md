@@ -815,6 +815,19 @@ Serialization throughput (ms/op, lower is better). JMH, 3 forks, 5+5 iterations,
 
 jjq serializes **1.1-1.8x faster than Jackson 3** across all inputs. The speedup comes from pre-computed JSON key forms for interned field names (no escape scanning), type-specialized `appendTo` dispatch, and pre-sized StringBuilder buffers based on the source byte length (eliminates repeated buffer doubling for large documents).
 
+### YAML Parsing: jjq-yaml vs Jackson 3 & SnakeYAML
+
+Parsing `String` inputs to trees (average time and heap allocation per op, lower is better). Measured with JMH (`YamlParseBaselineBenchmark`), 3 forks, 5+5 iterations, `-prof gc`, JDK 27 Temurin. Jackson YAML 3.2.3 (`YAMLMapper.readTree`), SnakeYAML 2.6 (`Yaml.load`).
+
+| Input | jjq-yaml | Jackson 3 YAML | SnakeYAML 2.6 | vs Jackson | vs SnakeYAML | Allocation (jjq / Jackson / SnakeYAML) |
+|-------|----------|----------------|---------------|------------|--------------|----------------------------------------|
+| `config` 2KB | **5.9 us** | 45.3 us | 67.1 us | **7.6x** | **11.3x** | **9.4 KB** / 116 KB / 149 KB |
+| `config` 100KB | **345 us** | 3,342 us | 5,379 us | **9.7x** | **15.6x** | **389 KB** / 7.60 MB / 11.28 MB |
+| `maps` 100KB | **450 us** | 3,237 us | 4,687 us | **7.2x** | **10.4x** | **785 KB** / 7.47 MB / 10.77 MB |
+| `mixed` 100KB | **382 us** | 3,264 us | 5,496 us | **8.5x** | **14.4x** | **381 KB** / 8.33 MB / 11.30 MB |
+
+`jjq-yaml` parses **7.2-9.7x faster than Jackson 3 YAML** and **10.4-15.6x faster than SnakeYAML** while allocating **10-30x less memory** (zero intermediate token/event/node tree, single-pass byte scanning, depth-indexed schema key sharing, deferred strings, and direct number parsing). Strict duplicate-key validation (`YamlOptions.STRICT`) matches lenient latency and allocates identically (0 B overhead). When starting from raw UTF-8 bytes, `JqYaml.parse(byte[])` skips the `String` copy measured above. See [jjq-yaml/README.md](jjq-yaml/README.md#performance) for the full lenient/strict breakdown.
+
 ### CLI Performance: jjq native-image vs jq 1.8.1
 
 GraalVM native-image comparison on the 14MB production file (hyperfine, best of 3+ warmup runs):
