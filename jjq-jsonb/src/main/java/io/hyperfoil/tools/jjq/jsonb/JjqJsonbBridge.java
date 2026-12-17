@@ -392,6 +392,11 @@ public final class JjqJsonbBridge extends JsonbAnnotationBridge {
     }
 
     @Override
+    public boolean preserveFloatingDecimal() {
+        return true;
+    }
+
+    @Override
     public boolean requireAllCreatorParameters() {
         return creatorParametersRequired;
     }
@@ -1014,9 +1019,7 @@ public final class JjqJsonbBridge extends JsonbAnnotationBridge {
         if (JsonValue.class.isAssignableFrom(type)) {
             return new JsonpConverter(type, this);
         }
-        if (type == float.class || type == Float.class
-                || type == double.class || type == Double.class
-                || type == BigDecimal.class) {
+        if (type == BigDecimal.class) {
             return new FloatingConverter(type);
         }
         if (type == OptionalDouble.class) {

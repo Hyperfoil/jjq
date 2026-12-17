@@ -374,7 +374,7 @@ final class ClassMapping<T> implements Mapping<T> {
         this.directRead = directReadEligible
                 ? ReflectionDirectRead.create(type, deserFields, pojoPath,
                         spreadConstructor, constructor, required, ignoresUnknown,
-                        creator != null ? creator.label() : null)
+                        bindDocumentOrder, creator != null ? creator.label() : null)
                 : null;
     }
 
@@ -393,6 +393,22 @@ final class ClassMapping<T> implements Mapping<T> {
     @SuppressWarnings("unchecked")
     T readDirect(byte[] json, JqMapper mapper) {
         return (T) directRead.read(json, mapper);
+    }
+
+    /** Direct-read a top-level JSON array of this mapped type into a {@link List}. */
+    List<Object> readDirectList(byte[] json, JqMapper mapper) {
+        return directRead.readList(json, mapper);
+    }
+
+    /** Slice variant of {@link #readDirectList(byte[], JqMapper)}. */
+    List<Object> readDirectList(byte[] json, int offset, int length, JqMapper mapper) {
+        return directRead.readList(json, offset, length, mapper);
+    }
+
+    /** Direct-read a top-level JSON array of this mapped type into a typed array. */
+    <E> E[] readDirectArray(byte[] json, int offset, int length, Class<E> componentType,
+            JqMapper mapper) {
+        return directRead.readArray(json, offset, length, componentType, mapper);
     }
 
     /** Decode a nested object at the cursor through this mapping's plan. */
@@ -2972,6 +2988,7 @@ final class ClassMapping<T> implements Mapping<T> {
         if (raw == null || bridges == null || bridges.isEmpty()) return false;
         for (AnnotationBridge bridge : bridges) {
             if (bridge.resolveTypeConverter(raw) != null) return true;
+            if (type != null && type != raw && bridge.resolveTypeConverter(type) != null) return true;
         }
         if (type instanceof java.lang.reflect.ParameterizedType pt) {
             for (Type arg : pt.getActualTypeArguments()) {
@@ -3016,8 +3033,14 @@ final class ClassMapping<T> implements Mapping<T> {
                 else if (value instanceof Integer v) out.writeLong(v);
                 else out.writeLong(((Number) value).longValue());
             }
-            case DOUBLE, FLOAT -> {
+            case DOUBLE -> {
                 if (value == null) out.writeNull();
+                else if (mapper.preserveFloatingDecimal()) out.writeJavaDouble(((Number) value).doubleValue());
+                else out.writeDouble(((Number) value).doubleValue());
+            }
+            case FLOAT -> {
+                if (value == null) out.writeNull();
+                else if (mapper.preserveFloatingDecimal()) out.writeJavaFloat(((Number) value).floatValue());
                 else out.writeDouble(((Number) value).doubleValue());
             }
             case INSTANT, LOCAL_DATE, LOCAL_TIME, LOCAL_DATE_TIME,
@@ -3097,8 +3120,14 @@ final class ClassMapping<T> implements Mapping<T> {
                 else if (value instanceof Integer v) sb.append((int) v);
                 else sb.append(((Number) value).longValue());
             }
-            case DOUBLE, FLOAT -> {
+            case DOUBLE -> {
                 if (value == null) sb.append("null");
+                else if (mapper.preserveFloatingDecimal()) JqValues.appendJavaDouble(sb, ((Number) value).doubleValue());
+                else JqValues.appendJsonDouble(sb, ((Number) value).doubleValue());
+            }
+            case FLOAT -> {
+                if (value == null) sb.append("null");
+                else if (mapper.preserveFloatingDecimal()) JqValues.appendJavaFloat(sb, ((Number) value).floatValue());
                 else JqValues.appendJsonDouble(sb, ((Number) value).doubleValue());
             }
             case INSTANT, LOCAL_DATE, LOCAL_TIME, LOCAL_DATE_TIME,
@@ -3116,13 +3145,29 @@ final class ClassMapping<T> implements Mapping<T> {
                 if (value == null) sb.append("null");
                 else JqValues.appendJsonString(sb, value.toString());
             }
-            // The String route has no mapper-level collection streaming:
-            // nested records and plain POJOs recurse through the mapping
-            // dispatch, everything else renders via the tree path's exact
-            // per-kind conversion.
             case RECORD, DEFAULT ->
                 mapper.appendJson(value, sb);
-            case LIST, SET, MAP, ARRAY, OPTIONAL, BIG_DECIMAL, BIG_INTEGER ->
+            case LIST, SET -> {
+                if (value == null) sb.append("null");
+                else if (value instanceof java.util.Collection<?> collection) {
+                    mapper.appendJsonArray(collection, sb);
+                } else {
+                    TypeConverter.toJqValue(value, mapper).appendTo(sb);
+                }
+            }
+            case MAP -> {
+                if (value == null) sb.append("null");
+                else mapper.appendJsonMap((java.util.Map<?, ?>) value, sb);
+            }
+            case OPTIONAL -> {
+                if (value == null) sb.append("null");
+                else {
+                    var opt = (java.util.Optional<?>) value;
+                    if (opt.isPresent()) mapper.appendJson(opt.get(), sb);
+                    else sb.append("null");
+                }
+            }
+            case ARRAY, BIG_DECIMAL, BIG_INTEGER ->
                 TypeConverter.toJqValue(value, mapper).appendTo(sb);
             default -> field.toJqValue(value, mapper).appendTo(sb);
         }
@@ -3159,14 +3204,17 @@ final class ClassMapping<T> implements Mapping<T> {
         }
         out.writeByte('{');
         boolean sep = false;
-        for (int i = 0; i < serFields.length; i++) {
-            FieldMapping field = serFields[i];
-            if (!field.visibleFor(mapper)) continue;
+        boolean checkVisibility = mapper.activeView() != null || mapper.secureFieldFilter() != null;
+        FieldMapping[] fs = serFields;
+        byte[][] kb = keyBytes;
+        for (int i = 0; i < fs.length; i++) {
+            FieldMapping field = fs[i];
+            if (checkVisibility && !field.visibleFor(mapper)) continue;
             Object value = field.readValue(instance);
             if (!field.shouldInclude(value)) continue;
             if (sep) out.writeByte(',');
             sep = true;
-            out.writeBytes(keyBytes[i]);
+            out.writeBytes(kb[i]);
             appendFieldJsonBytes(out, mapper, field, value);
         }
         out.writeByte('}');
@@ -3202,14 +3250,17 @@ final class ClassMapping<T> implements Mapping<T> {
         }
         sb.append('{');
         boolean sep = false;
-        for (int i = 0; i < serFields.length; i++) {
-            FieldMapping field = serFields[i];
-            if (!field.visibleFor(mapper)) continue;
+        boolean checkVisibility = mapper.activeView() != null || mapper.secureFieldFilter() != null;
+        FieldMapping[] fs = serFields;
+        String[] kc = keyChars;
+        for (int i = 0; i < fs.length; i++) {
+            FieldMapping field = fs[i];
+            if (checkVisibility && !field.visibleFor(mapper)) continue;
             Object value = field.readValue(instance);
             if (!field.shouldInclude(value)) continue;
             if (sep) sb.append(',');
             sep = true;
-            sb.append(keyChars[i]);
+            sb.append(kc[i]);
             appendFieldJson(sb, mapper, field, value);
         }
         sb.append('}');

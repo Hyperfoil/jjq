@@ -107,6 +107,14 @@ public final class JqMapper {
      * paths cannot express (issue #294).
      */
     private final boolean fastPathsAllowed;
+    /**
+     * True when reflective direct-read plans ({@link ReflectionDirectRead})
+     * may run: independent of {@code generatedMappingsEnabled} and
+     * serialization-only {@link MappingDefaults} overrides (such as JSON-B's
+     * {@code NON_NULL} inclusion), since {@link ClassMapping} already bakes
+     * effective naming strategies into its plan.
+     */
+    private final boolean reflectionDirectReadAllowed;
     private final boolean acceptCaseInsensitiveProperties;
     private final boolean acceptCaseInsensitiveEnums;
     private final boolean readUnknownEnumValuesAsNull;
@@ -158,9 +166,34 @@ public final class JqMapper {
             new ConcurrentHashMap<>();
     private final boolean hasBridgeTypeConverters;
     private final boolean bridgeConvertsBuiltinTypes;
+    private final boolean preserveFloatingDecimal;
     private final boolean detectCircularReferences;
-    private final ThreadLocal<java.util.IdentityHashMap<Object, Boolean>> serializationStack;
+    private final int scalarOverrideMask;
+    private final ThreadLocal<CycleStack> serializationStack;
     private static final Object NO_BRIDGE_TYPE_CONVERTER = new Object();
+    private static final byte[] NULL_BYTES = {'n', 'u', 'l', 'l'};
+
+    private static final int ELEM_FALLBACK = 0;
+    private static final int ELEM_MAPPING = 1;
+    private static final int ELEM_STRING = 2;
+    private static final int ELEM_INT = 3;
+    private static final int ELEM_LONG = 4;
+    private static final int ELEM_BOOL = 5;
+    private static final int ELEM_DOUBLE = 6;
+    private static final int ELEM_FLOAT = 7;
+    private static final int ELEM_SHORT = 8;
+    private static final int ELEM_BYTE = 9;
+    private static final int ELEM_COLLECTION = 10;
+    private static final int ELEM_MAP = 11;
+
+    private static final int BIT_STRING = 1 << 0;
+    private static final int BIT_INT = 1 << 1;
+    private static final int BIT_LONG = 1 << 2;
+    private static final int BIT_BOOL = 1 << 3;
+    private static final int BIT_DOUBLE = 1 << 4;
+    private static final int BIT_FLOAT = 1 << 5;
+    private static final int BIT_SHORT = 1 << 6;
+    private static final int BIT_BYTE = 1 << 7;
     // Resolved @JsonValue/@JsonCreator handlers per enum class (empty = none present).
     private final ConcurrentHashMap<Class<?>, Optional<TypeConverter.EnumHandlers>> enumHandlers =
             new ConcurrentHashMap<>();
@@ -259,15 +292,23 @@ public final class JqMapper {
                 && !readUnknownEnumValuesAsNull && !acceptSingleValueAsArray
                 && !failOnNullForPrimitives && generatedMappingsEnabled
                 && !this.mappingDefaults.hasOverrides();
+        this.reflectionDirectReadAllowed = hasDefaultParseOptions
+                && !acceptCaseInsensitiveProperties && !acceptCaseInsensitiveEnums
+                && !readUnknownEnumValuesAsNull && !acceptSingleValueAsArray
+                && !failOnNullForPrimitives
+                && this.mappingDefaults.defaultTimeZone() == null;
         this.registeredConverters = registeredConverters;
         this.hasRegisteredConverters = !registeredConverters.isEmpty();
         this.bridgeConvertsBuiltinTypes = bridges != null
                 && bridges.stream().anyMatch(AnnotationBridge::convertsBuiltinTypes);
+        this.preserveFloatingDecimal = bridges != null
+                && bridges.stream().anyMatch(AnnotationBridge::preserveFloatingDecimal);
         this.hasBridgeTypeConverters = this.bridgeConvertsBuiltinTypes
                 || (bridges != null
                         && bridges.stream().anyMatch(AnnotationBridge::supportsTypeConverters));
         this.detectCircularReferences = bridges != null
                 && bridges.stream().anyMatch(AnnotationBridge::detectCircularReferences);
+        this.scalarOverrideMask = computeScalarOverrideMask();
         this.serializationStack = detectCircularReferences ? new ThreadLocal<>() : null;
         this.mixins = mixins;
         this.hasMixIns = !mixins.isEmpty();
@@ -293,6 +334,7 @@ public final class JqMapper {
         this.parseOptions = base.parseOptions;
         this.hasDefaultParseOptions = base.hasDefaultParseOptions;
         this.fastPathsAllowed = false;
+        this.reflectionDirectReadAllowed = false;
         this.acceptCaseInsensitiveProperties = base.acceptCaseInsensitiveProperties;
         this.acceptCaseInsensitiveEnums = base.acceptCaseInsensitiveEnums;
         this.readUnknownEnumValuesAsNull = base.readUnknownEnumValuesAsNull;
@@ -311,7 +353,9 @@ public final class JqMapper {
         this.hasRegisteredConverters = base.hasRegisteredConverters;
         this.hasBridgeTypeConverters = base.hasBridgeTypeConverters;
         this.bridgeConvertsBuiltinTypes = base.bridgeConvertsBuiltinTypes;
+        this.preserveFloatingDecimal = base.preserveFloatingDecimal;
         this.detectCircularReferences = base.detectCircularReferences;
+        this.scalarOverrideMask = base.scalarOverrideMask;
         this.serializationStack = base.serializationStack;
         this.mixins = base.mixins;
         this.hasMixIns = base.hasMixIns;
@@ -466,6 +510,40 @@ public final class JqMapper {
 
     private static Class<?> firstView(Class<?>[] views) {
         return views != null && views.length > 0 ? views[0] : null;
+    }
+
+    /** Whether generated direct readers and document fast paths are permitted. */
+    boolean fastPathsAllowed() {
+        return fastPathsAllowed;
+    }
+
+    /** True when a registered or bridge converter owns deserialization for {@code (declaredType, raw)}. */
+    private boolean hasDeserTypeOverrideFor(Type declaredType, Class<?> raw) {
+        if (hasRegisteredConverters && registeredConverters.containsKey(raw)) {
+            return true;
+        }
+        if (!hasBridgeTypeConverters) return false;
+        if (!bridgeConvertsBuiltinTypes && TypeConverter.isJdkClass(raw)) {
+            return false;
+        }
+        ValueConverter<?> conv = bridgeTypeConverterFor(declaredType, raw);
+        return conv != null && conv.supportsDeserialization();
+    }
+
+    /** Resolve a reflective direct-read mapping for an element class, or null when ineligible. */
+    private ClassMapping<?> resolveReflectionDirectRead(Class<?> element) {
+        if (!reflectionDirectReadAllowed || element.isPrimitive() || element.isArray()
+                || element.isInterface() || element.isEnum()
+                || !TypeConverter.routesThroughMapping(element)) {
+            return null;
+        }
+        Mapping<?> mapping;
+        try {
+            mapping = getMapping(element);
+        } catch (JqMapperException e) {
+            return null;
+        }
+        return mapping instanceof ClassMapping<?> cm && cm.supportsDirectRead() ? cm : null;
     }
 
     /** Whether properties without an explicit view participate (issue #297). */
@@ -625,6 +703,11 @@ public final class JqMapper {
     /** Cheap guard: true when any bridge supplies type converters for built-in types. */
     boolean bridgeConvertsBuiltinTypes() {
         return bridgeConvertsBuiltinTypes;
+    }
+
+    /** True when floating-point values should preserve {@code .0} decimal spelling (JSON-B). */
+    boolean preserveFloatingDecimal() {
+        return preserveFloatingDecimal;
     }
 
     /** True when bridge configuration requires serialization cycle detection. */
@@ -1669,6 +1752,19 @@ public final class JqMapper {
                             }
                             // Fall through to the generic route.
                         }
+                    } else if (!hasDeserTypeOverrideFor(raw, raw)) {
+                        ClassMapping<?> elemMapping = resolveReflectionDirectRead(element);
+                        if (elemMapping != null) {
+                            try {
+                                return (T) elemMapping.readDirectArray(json, 0, json.length,
+                                        (Class) element, this);
+                            } catch (DirectReadFallbackException e) {
+                                if (e.hasPartialState()) {
+                                    return (T) completePartialArray(json, (Class) element, e, true);
+                                }
+                                // Fall through to the generic route.
+                            }
+                        }
                     }
                 }
             }
@@ -1703,6 +1799,18 @@ public final class JqMapper {
                                 return (T) completePartialList(json, (Class) element, e, true);
                             }
                             // Fall through to the generic route.
+                        }
+                    } else if (!hasDeserTypeOverrideFor(parameterized, java.util.List.class)) {
+                        ClassMapping<?> elemMapping = resolveReflectionDirectRead(element);
+                        if (elemMapping != null) {
+                            try {
+                                return (T) elemMapping.readDirectList(json, this);
+                            } catch (DirectReadFallbackException e) {
+                                if (e.hasPartialState()) {
+                                    return (T) completePartialList(json, (Class) element, e, true);
+                                }
+                                // Fall through to the generic route.
+                            }
                         }
                     }
                 }
@@ -1856,7 +1964,7 @@ public final class JqMapper {
         // Reflection direct read (issue #230): canonical documents decode
         // through the cursor without the JqValue tree; anything else falls
         // back to the routes below, which reproduce today's behavior.
-        if (fastPathsAllowed
+        if (reflectionDirectReadAllowed
                 && mapping instanceof ClassMapping<T> cm && cm.supportsDirectRead()) {
             try {
                 return cm.readDirect(json, this);
@@ -2011,6 +2119,20 @@ public final class JqMapper {
                             }
                             // Fall through to the tree tail below.
                         }
+                    } else if (!hasDeserTypeOverrideFor(raw, raw)) {
+                        ClassMapping<?> elemMapping = resolveReflectionDirectRead(element);
+                        if (elemMapping != null) {
+                            try {
+                                return (T) elemMapping.readDirectArray(json, offset, length,
+                                        (Class) element, this);
+                            } catch (DirectReadFallbackException e) {
+                                if (e.hasPartialState()) {
+                                    return (T) completePartialArray(
+                                            copySlice(json, offset, length), (Class) element, e, true);
+                                }
+                                // Fall through to the tree tail below.
+                            }
+                        }
                     }
                 }
             }
@@ -2043,6 +2165,19 @@ public final class JqMapper {
                                     copySlice(json, offset, length), (Class) element, e, true);
                         }
                         // Fall through to the tree tail below.
+                    }
+                } else if (!hasDeserTypeOverrideFor(parameterized, java.util.List.class)) {
+                    ClassMapping<?> elemMapping = resolveReflectionDirectRead(element);
+                    if (elemMapping != null) {
+                        try {
+                            return (T) elemMapping.readDirectList(json, offset, length, this);
+                        } catch (DirectReadFallbackException e) {
+                            if (e.hasPartialState()) {
+                                return (T) completePartialList(
+                                        copySlice(json, offset, length), (Class) element, e, true);
+                            }
+                            // Fall through to the tree tail below.
+                        }
                     }
                 }
             }
@@ -2229,7 +2364,7 @@ public final class JqMapper {
             }
             // Reflection direct read (issue #230): same fallback contract —
             // non-canonical input re-runs the lenient route below.
-            if (fastPathsAllowed
+            if (reflectionDirectReadAllowed
                 && mapping instanceof ClassMapping<T> cm && cm.supportsDirectRead()) {
                 try {
                     return cm.readDirect(json, this);
@@ -2621,6 +2756,21 @@ public final class JqMapper {
                                 } catch (IllegalArgumentException e) {
                                     // Fall through to lenient parse + bind.
                                 }
+                            } else if (!hasDeserTypeOverrideFor(cls, cls)) {
+                                ClassMapping<?> elemMapping = resolveReflectionDirectRead(element);
+                                if (elemMapping != null) {
+                                    try {
+                                        return (T) elemMapping.readDirectArray(json, 0, json.length,
+                                                (Class) element, this);
+                                    } catch (DirectReadFallbackException e) {
+                                        if (e.hasPartialState()) {
+                                            return (T) completePartialArray(json, (Class) element, e, false);
+                                        }
+                                        // Fall through to lenient parse + bind.
+                                    } catch (IllegalArgumentException e) {
+                                        // Fall through to lenient parse + bind.
+                                    }
+                                }
                             }
                         }
                     }
@@ -2663,6 +2813,20 @@ public final class JqMapper {
                         } catch (IllegalArgumentException e) {
                             // Fall through to lenient parse + bind.
                         }
+                    } else if (!hasDeserTypeOverrideFor(pt, List.class)) {
+                        ClassMapping<?> elemMapping = resolveReflectionDirectRead(element);
+                        if (elemMapping != null) {
+                            try {
+                                return (T) elemMapping.readDirectList(json, this);
+                            } catch (DirectReadFallbackException e) {
+                                if (e.hasPartialState()) {
+                                    return (T) completePartialList(json, (Class) element, e, false);
+                                }
+                                // Fall through to lenient parse + bind.
+                            } catch (IllegalArgumentException e) {
+                                // Fall through to lenient parse + bind.
+                            }
+                        }
                     }
                 }
             }
@@ -2681,40 +2845,146 @@ public final class JqMapper {
      * @return a JqObject with fields populated from the record
      * @throws JqMapperException if serialization fails
      */
+    /**
+     * Compact per-thread serialization cycle stack: linear identity scan over an
+     * 8-slot inline array for shallow object graphs (zero hashing, O(1) LIFO pop),
+     * spilling lazily to an {@link java.util.IdentityHashMap} only past depth 8.
+     */
+    private static final class CycleStack {
+        private static final int INLINE_CAPACITY = 8;
+        private final Object[] active = new Object[INLINE_CAPACITY];
+        private int depth;
+        private java.util.IdentityHashMap<Object, Boolean> overflow;
+
+        void push(Object value) {
+            if (overflow == null) {
+                int d = depth;
+                Object[] arr = active;
+                for (int i = 0; i < d; i++) {
+                    if (arr[i] == value) {
+                        throw new JqMapperException("Circular reference detected while serializing "
+                                + value.getClass().getName());
+                    }
+                }
+                if (d < INLINE_CAPACITY) {
+                    arr[d] = value;
+                    depth = d + 1;
+                    return;
+                }
+                var map = new java.util.IdentityHashMap<Object, Boolean>(16);
+                for (int i = 0; i < d; i++) {
+                    map.put(arr[i], Boolean.TRUE);
+                    arr[i] = null;
+                }
+                overflow = map;
+            } else if (overflow.containsKey(value)) {
+                throw new JqMapperException("Circular reference detected while serializing "
+                        + value.getClass().getName());
+            }
+            overflow.put(value, Boolean.TRUE);
+            depth++;
+        }
+
+        void pop(Object value) {
+            if (overflow == null) {
+                int d = depth - 1;
+                if (d >= 0 && active[d] == value) {
+                    active[d] = null;
+                    depth = d;
+                    return;
+                }
+                for (int i = d - 1; i >= 0; i--) {
+                    if (active[i] == value) {
+                        System.arraycopy(active, i + 1, active, i, d - i);
+                        active[d] = null;
+                        depth = d;
+                        return;
+                    }
+                }
+                return;
+            }
+            if (overflow.remove(value) != null && --depth == 0) {
+                overflow = null;
+            }
+        }
+    }
+
+    private int computeScalarOverrideMask() {
+        if (!hasRegisteredConverters && !bridgeConvertsBuiltinTypes) return 0;
+        int mask = 0;
+        if (hasTypeOverrideFor(String.class)) mask |= BIT_STRING;
+        if (hasTypeOverrideFor(Integer.class)) mask |= BIT_INT;
+        if (hasTypeOverrideFor(Long.class)) mask |= BIT_LONG;
+        if (hasTypeOverrideFor(Boolean.class)) mask |= BIT_BOOL;
+        if (hasTypeOverrideFor(Double.class)) mask |= BIT_DOUBLE;
+        if (hasTypeOverrideFor(Float.class)) mask |= BIT_FLOAT;
+        if (hasTypeOverrideFor(Short.class)) mask |= BIT_SHORT;
+        if (hasTypeOverrideFor(Byte.class)) mask |= BIT_BYTE;
+        return mask;
+    }
+
+    /**
+     * True when a mapper-registered converter or bridge type converter owns
+     * serialization for {@code cls}, so container/scalar streaming shortcuts
+     * must defer to the converter path.
+     */
+    boolean hasTypeOverrideFor(Class<?> cls) {
+        if (hasRegisteredConverters && registeredConverters.containsKey(cls)) {
+            return true;
+        }
+        if (!hasBridgeTypeConverters) return false;
+        if (!bridgeConvertsBuiltinTypes && TypeConverter.isJdkClass(cls)) {
+            return false;
+        }
+        ValueConverter<?> conv = bridgeTypeConverterFor(cls);
+        return conv != null && conv.supportsSerialization();
+    }
+
+    private int resolveScalarElemKind(Class<?> cls) {
+        if (cls == String.class) return (scalarOverrideMask & BIT_STRING) == 0 ? ELEM_STRING : ELEM_FALLBACK;
+        if (cls == Integer.class) return (scalarOverrideMask & BIT_INT) == 0 ? ELEM_INT : ELEM_FALLBACK;
+        if (cls == Long.class) return (scalarOverrideMask & BIT_LONG) == 0 ? ELEM_LONG : ELEM_FALLBACK;
+        if (cls == Boolean.class) return (scalarOverrideMask & BIT_BOOL) == 0 ? ELEM_BOOL : ELEM_FALLBACK;
+        if (cls == Double.class) return (scalarOverrideMask & BIT_DOUBLE) == 0 ? ELEM_DOUBLE : ELEM_FALLBACK;
+        if (cls == Float.class) return (scalarOverrideMask & BIT_FLOAT) == 0 ? ELEM_FLOAT : ELEM_FALLBACK;
+        if (cls == Short.class) return (scalarOverrideMask & BIT_SHORT) == 0 ? ELEM_SHORT : ELEM_FALLBACK;
+        if (cls == Byte.class) return (scalarOverrideMask & BIT_BYTE) == 0 ? ELEM_BYTE : ELEM_FALLBACK;
+        return ELEM_FALLBACK;
+    }
+
+    private CycleStack serializationStack() {
+        CycleStack stack = serializationStack.get();
+        if (stack == null) {
+            stack = new CycleStack();
+            serializationStack.set(stack);
+        }
+        return stack;
+    }
+
     @SuppressWarnings("unchecked")
     public JqValue toJqValue(Object value) {
-        boolean tracked = pushSerializationCycle(value);
+        CycleStack stack = pushSerializationCycle(value);
         try {
             return toJqValueScoped(value);
         } finally {
-            popSerializationCycle(value, tracked);
+            popSerializationCycle(value, stack);
         }
     }
 
     /**
      * Push a container/object serialization onto the per-thread cycle stack.
-     * Returns false when cycle tracking is disabled or the value is scalar.
+     * Returns null when cycle tracking is disabled or the value is scalar.
      */
-    boolean pushSerializationCycle(Object value) {
-        if (!detectCircularReferences || value == null || !tracksCycle(value)) return false;
-        java.util.IdentityHashMap<Object, Boolean> stack = serializationStack.get();
-        if (stack == null) {
-            stack = new java.util.IdentityHashMap<>(16);
-            serializationStack.set(stack);
-        }
-        if (stack.containsKey(value)) {
-            throw new JqMapperException("Circular reference detected while serializing "
-                    + value.getClass().getName());
-        }
-        stack.put(value, Boolean.TRUE);
-        return true;
+    CycleStack pushSerializationCycle(Object value) {
+        if (!detectCircularReferences || value == null || !tracksCycle(value)) return null;
+        CycleStack stack = serializationStack();
+        stack.push(value);
+        return stack;
     }
 
     /** Pop a value previously pushed by {@link #pushSerializationCycle(Object)}. */
-    void popSerializationCycle(Object value, boolean tracked) {
-        if (!tracked) return;
-        java.util.IdentityHashMap<Object, Boolean> stack = serializationStack.get();
-        if (stack != null) stack.remove(value);
+    void popSerializationCycle(Object value, CycleStack stack) {
+        if (stack != null) stack.pop(value);
     }
 
     private static boolean tracksCycle(Object value) {
@@ -2776,7 +3046,7 @@ public final class JqMapper {
             if (raw != null) {
                 ValueConverter<?> converter = bridgeTypeConverterFor(pt, raw);
                 if (converter != null && converter.supportsSerialization()) {
-                    boolean tracked = pushSerializationCycle(value);
+                    CycleStack tracked = pushSerializationCycle(value);
                     try {
                         return ((ValueConverter<Object>) converter).toJqValue(value, this);
                     } finally {
@@ -2790,7 +3060,7 @@ public final class JqMapper {
                 && raw != value.getClass() && raw.isAssignableFrom(value.getClass())
                 && !raw.isPrimitive() && !raw.isArray() && !raw.isInterface()
                 && TypeConverter.routesThroughMapping(raw)) {
-            boolean tracked = pushSerializationCycle(value);
+            CycleStack tracked = pushSerializationCycle(value);
             try {
                 IdentityScope scope = IdentityScope.enterOwned();
                 try {
@@ -2819,6 +3089,14 @@ public final class JqMapper {
                 || (declaredType instanceof Class<?> cls && cls == value.getClass())) {
             return toJson(value);
         }
+        if (declaredType instanceof ParameterizedType pt) {
+            Class<?> raw = TypeConverter.rawClass(pt);
+            ValueConverter<?> conv = raw != null && hasBridgeTypeConverters
+                    ? bridgeTypeConverterFor(pt, raw) : null;
+            if (conv == null || !conv.supportsSerialization()) {
+                return toJson(value);
+            }
+        }
         JqValue tree = toJqValue(value, declaredType);
         StringBuilder sb = JqValues.acquireSerializerBuffer();
         try {
@@ -2842,6 +3120,14 @@ public final class JqMapper {
         if (declaredType == null || declaredType == Object.class || value == null
                 || (declaredType instanceof Class<?> cls && cls == value.getClass())) {
             return toJsonBytes(value);
+        }
+        if (declaredType instanceof ParameterizedType pt) {
+            Class<?> raw = TypeConverter.rawClass(pt);
+            ValueConverter<?> conv = raw != null && hasBridgeTypeConverters
+                    ? bridgeTypeConverterFor(pt, raw) : null;
+            if (conv == null || !conv.supportsSerialization()) {
+                return toJsonBytes(value);
+            }
         }
         JqValue tree = toJqValue(value, declaredType);
         BytOutput out = JqValues.acquireByteBuffer();
@@ -2932,7 +3218,7 @@ public final class JqMapper {
 
     /** Compact document without the root envelope or pretty formatting. */
     private String toCompactJson(Object value) {
-        boolean tracked = pushSerializationCycle(value);
+        CycleStack tracked = pushSerializationCycle(value);
         try {
             IdentityScope scope = IdentityScope.enterOwned();
             if (scope == null) return toJsonInner(value);
@@ -2961,12 +3247,17 @@ public final class JqMapper {
     private String toJsonInner(Object value) {
         Class<?> cls = value.getClass();
         // Arrays, scalars, enums and collections have no mappable structure:
-        // render through the tree like any other unmapped value.
+        // stream collections/maps directly when unoverridden; render others via tree.
         if (cls.isArray() || !TypeConverter.routesThroughMapping(cls)) {
-            JqValue tree = TypeConverter.toJqValue(value, this);
             StringBuilder sb = JqValues.acquireSerializerBuffer();
             try {
-                tree.appendTo(sb);
+                if (value instanceof java.util.Collection<?> c && !hasTypeOverrideFor(cls)) {
+                    appendJsonArrayInner(c, sb);
+                } else if (value instanceof java.util.Map<?, ?> m && !hasTypeOverrideFor(cls)) {
+                    appendJsonMapInner(m, sb);
+                } else {
+                    TypeConverter.toJqValue(value, this).appendTo(sb);
+                }
             } catch (Throwable t) {
                 JqValues.discardSerializerBuffer(sb);
                 throw t;
@@ -3036,7 +3327,7 @@ public final class JqMapper {
      * @param out        the target byte buffer
      */
     public void appendJsonArrayBytes(java.util.Collection<?> collection, BytOutput out) {
-        boolean tracked = pushSerializationCycle(collection);
+        CycleStack tracked = pushSerializationCycle(collection);
         try {
             IdentityScope scope = IdentityScope.enterOwned();
             if (scope == null) {
@@ -3053,6 +3344,127 @@ public final class JqMapper {
         }
     }
 
+    private int resolveElemKind(Class<?> cls) {
+        int scalar = resolveScalarElemKind(cls);
+        if (scalar != ELEM_FALLBACK) return scalar;
+        if (TypeConverter.routesThroughMapping(cls)) return ELEM_MAPPING;
+        if (java.util.Collection.class.isAssignableFrom(cls) && !hasTypeOverrideFor(cls)) {
+            return ELEM_COLLECTION;
+        }
+        if (java.util.Map.class.isAssignableFrom(cls) && !hasTypeOverrideFor(cls)) {
+            return ELEM_MAP;
+        }
+        return ELEM_FALLBACK;
+    }
+
+    private void writeElemBytes(Object element, int elemKind, Mapping<Object> mapping,
+            BytOutput out, CycleStack cycleStack) {
+        switch (elemKind) {
+            case ELEM_MAPPING -> {
+                if (cycleStack != null) {
+                    cycleStack.push(element);
+                    try {
+                        mapping.appendJsonBytes(element, out, this);
+                    } finally {
+                        cycleStack.pop(element);
+                    }
+                } else {
+                    mapping.appendJsonBytes(element, out, this);
+                }
+            }
+            case ELEM_STRING -> JqValues.appendJsonString(out, (String) element);
+            case ELEM_INT -> out.writeLong((Integer) element);
+            case ELEM_LONG -> out.writeLong((Long) element);
+            case ELEM_BOOL -> {
+                if ((Boolean) element) out.writeTrue();
+                else out.writeFalse();
+            }
+            case ELEM_DOUBLE -> {
+                if (preserveFloatingDecimal) out.writeJavaDouble((Double) element);
+                else out.writeDouble((Double) element);
+            }
+            case ELEM_FLOAT -> {
+                if (preserveFloatingDecimal) out.writeJavaFloat((Float) element);
+                else out.writeDouble(((Float) element).doubleValue());
+            }
+            case ELEM_SHORT -> out.writeLong((Short) element);
+            case ELEM_BYTE -> out.writeLong((Byte) element);
+            case ELEM_COLLECTION -> appendJsonArrayBytes((java.util.Collection<?>) element, out);
+            case ELEM_MAP -> appendJsonMapBytes((java.util.Map<?, ?>) element, out);
+            default -> TypeConverter.toJqValue(element, this).appendToBytes(out);
+        }
+    }
+
+    private void writeElemSb(Object element, int elemKind, Mapping<Object> mapping,
+            StringBuilder sb, CycleStack cycleStack) {
+        switch (elemKind) {
+            case ELEM_MAPPING -> {
+                if (cycleStack != null) {
+                    cycleStack.push(element);
+                    try {
+                        mapping.appendJson(element, sb, this);
+                    } finally {
+                        cycleStack.pop(element);
+                    }
+                } else {
+                    mapping.appendJson(element, sb, this);
+                }
+            }
+            case ELEM_STRING -> JqValues.appendJsonString(sb, (String) element);
+            case ELEM_INT -> sb.append((int) (Integer) element);
+            case ELEM_LONG -> sb.append((long) (Long) element);
+            case ELEM_BOOL -> sb.append((boolean) (Boolean) element);
+            case ELEM_DOUBLE -> {
+                if (preserveFloatingDecimal) JqValues.appendJavaDouble(sb, (Double) element);
+                else JqValues.appendJsonDouble(sb, (Double) element);
+            }
+            case ELEM_FLOAT -> {
+                if (preserveFloatingDecimal) JqValues.appendJavaFloat(sb, (Float) element);
+                else JqValues.appendJsonDouble(sb, ((Float) element).doubleValue());
+            }
+            case ELEM_SHORT -> sb.append((short) (Short) element);
+            case ELEM_BYTE -> sb.append((byte) (Byte) element);
+            case ELEM_COLLECTION -> appendJsonArray((java.util.Collection<?>) element, sb);
+            case ELEM_MAP -> appendJsonMap((java.util.Map<?, ?>) element, sb);
+            default -> TypeConverter.toJqValue(element, this).appendTo(sb);
+        }
+    }
+
+    private void writeElemChars(Object element, int elemKind, Mapping<Object> mapping,
+            CharOutput out, CycleStack cycleStack) {
+        switch (elemKind) {
+            case ELEM_MAPPING -> {
+                if (cycleStack != null) {
+                    cycleStack.push(element);
+                    try {
+                        mapping.appendJson(element, out, this);
+                    } finally {
+                        cycleStack.pop(element);
+                    }
+                } else {
+                    mapping.appendJson(element, out, this);
+                }
+            }
+            case ELEM_STRING -> out.appendJsonString((String) element);
+            case ELEM_INT -> out.append((int) (Integer) element);
+            case ELEM_LONG -> out.append((long) (Long) element);
+            case ELEM_BOOL -> out.append((boolean) (Boolean) element);
+            case ELEM_DOUBLE -> {
+                if (preserveFloatingDecimal) TypeConverter.toJqValue(element, this).appendTo(out);
+                else out.appendDouble((Double) element);
+            }
+            case ELEM_FLOAT -> {
+                if (preserveFloatingDecimal) TypeConverter.toJqValue(element, this).appendTo(out);
+                else out.appendDouble(((Float) element).doubleValue());
+            }
+            case ELEM_SHORT -> out.append((int) (Short) element);
+            case ELEM_BYTE -> out.append((int) (Byte) element);
+            case ELEM_COLLECTION -> appendJsonArray((java.util.Collection<?>) element, out);
+            case ELEM_MAP -> appendJsonMap((java.util.Map<?, ?>) element, out);
+            default -> TypeConverter.toJqValue(element, this).appendTo(out);
+        }
+    }
+
     @SuppressWarnings("unchecked")
     private void appendJsonArrayBytesInner(java.util.Collection<?> collection, BytOutput out) {
         out.writeByte('[');
@@ -3060,78 +3472,256 @@ public final class JqMapper {
             out.writeByte(']');
             return;
         }
+        CycleStack cycleStack = detectCircularReferences ? serializationStack() : null;
         Class<?> elementClass = null;
         Mapping<Object> mapping = null;
+        int elemKind = ELEM_FALLBACK;
         if (collection instanceof java.util.List<?> list && collection instanceof java.util.RandomAccess) {
             for (int i = 0, n = list.size(); i < n; i++) {
                 if (i > 0) out.writeByte(',');
                 Object element = list.get(i);
-                if (element instanceof JqValue jv) {
-                    JqValues.appendJqValue(out, jv);
-                    continue;
-                }
                 if (element == null) {
                     out.writeNull();
                     continue;
                 }
+                if (element instanceof JqValue jv) {
+                    JqValues.appendJqValue(out, jv);
+                    continue;
+                }
                 Class<?> cls = element.getClass();
-                if (cls.isEnum()) {
-                    TypeConverter.toJqValue(element, this).appendToBytes(out);
-                    continue;
-                }
-                if (cls.isArray()) {
-                    appendJsonBytesInner(element, out);
-                    continue;
-                }
                 if (cls != elementClass) {
+                    if (cls.isEnum()) {
+                        TypeConverter.toJqValue(element, this).appendToBytes(out);
+                        continue;
+                    }
+                    if (cls.isArray()) {
+                        appendJsonBytes(element, out);
+                        continue;
+                    }
                     elementClass = cls;
-                    // Scalars, enums, JDK values have no mapping: tree render.
-                    mapping = TypeConverter.routesThroughMapping(cls)
-                            ? (Mapping<Object>) getMapping(cls) : null;
+                    elemKind = resolveElemKind(cls);
+                    mapping = elemKind == ELEM_MAPPING ? (Mapping<Object>) getMapping(cls) : null;
                 }
-                if (mapping != null) {
-                    mapping.appendJsonBytes(element, out, this);
-                } else {
-                    TypeConverter.toJqValue(element, this).appendToBytes(out);
-                }
+                writeElemBytes(element, elemKind, mapping, out, cycleStack);
             }
         } else {
             boolean first = true;
             for (Object element : collection) {
                 if (!first) out.writeByte(',');
                 first = false;
-                if (element instanceof JqValue jv) {
-                    JqValues.appendJqValue(out, jv);
-                    continue;
-                }
                 if (element == null) {
                     out.writeNull();
                     continue;
                 }
+                if (element instanceof JqValue jv) {
+                    JqValues.appendJqValue(out, jv);
+                    continue;
+                }
                 Class<?> cls = element.getClass();
-                if (cls.isEnum()) {
-                    // Enums render by wire name through the tree — the mapper
-                    // has no mapping for them (the old writer's dispatch).
-                    TypeConverter.toJqValue(element, this).appendToBytes(out);
-                    continue;
-                }
-                if (cls.isArray()) {
-                    appendJsonBytesInner(element, out);
-                    continue;
-                }
                 if (cls != elementClass) {
+                    if (cls.isEnum()) {
+                        TypeConverter.toJqValue(element, this).appendToBytes(out);
+                        continue;
+                    }
+                    if (cls.isArray()) {
+                        appendJsonBytes(element, out);
+                        continue;
+                    }
                     elementClass = cls;
-                    mapping = TypeConverter.routesThroughMapping(cls)
-                            ? (Mapping<Object>) getMapping(cls) : null;
+                    elemKind = resolveElemKind(cls);
+                    mapping = elemKind == ELEM_MAPPING ? (Mapping<Object>) getMapping(cls) : null;
                 }
-                if (mapping != null) {
-                    mapping.appendJsonBytes(element, out, this);
-                } else {
-                    TypeConverter.toJqValue(element, this).appendToBytes(out);
-                }
+                writeElemBytes(element, elemKind, mapping, out, cycleStack);
             }
         }
         out.writeByte(']');
+    }
+
+    void appendJsonArray(java.util.Collection<?> collection, StringBuilder sb) {
+        CycleStack tracked = pushSerializationCycle(collection);
+        try {
+            IdentityScope scope = IdentityScope.enterOwned();
+            if (scope == null) {
+                appendJsonArrayInner(collection, sb);
+                return;
+            }
+            try {
+                appendJsonArrayInner(collection, sb);
+            } finally {
+                scope.close();
+            }
+        } finally {
+            popSerializationCycle(collection, tracked);
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private void appendJsonArrayInner(java.util.Collection<?> collection, StringBuilder sb) {
+        sb.append('[');
+        if (collection == null) {
+            sb.append(']');
+            return;
+        }
+        CycleStack cycleStack = detectCircularReferences ? serializationStack() : null;
+        Class<?> elementClass = null;
+        Mapping<Object> mapping = null;
+        int elemKind = ELEM_FALLBACK;
+        if (collection instanceof java.util.List<?> list && collection instanceof java.util.RandomAccess) {
+            for (int i = 0, n = list.size(); i < n; i++) {
+                if (i > 0) sb.append(',');
+                Object element = list.get(i);
+                if (element == null) {
+                    sb.append("null");
+                    continue;
+                }
+                if (element instanceof JqValue jv) {
+                    jv.appendTo(sb);
+                    continue;
+                }
+                Class<?> cls = element.getClass();
+                if (cls != elementClass) {
+                    if (cls.isEnum()) {
+                        TypeConverter.toJqValue(element, this).appendTo(sb);
+                        continue;
+                    }
+                    if (cls.isArray()) {
+                        appendJson(element, sb);
+                        continue;
+                    }
+                    elementClass = cls;
+                    elemKind = resolveElemKind(cls);
+                    mapping = elemKind == ELEM_MAPPING ? (Mapping<Object>) getMapping(cls) : null;
+                }
+                writeElemSb(element, elemKind, mapping, sb, cycleStack);
+            }
+        } else {
+            boolean first = true;
+            for (Object element : collection) {
+                if (!first) sb.append(',');
+                first = false;
+                if (element == null) {
+                    sb.append("null");
+                    continue;
+                }
+                if (element instanceof JqValue jv) {
+                    jv.appendTo(sb);
+                    continue;
+                }
+                Class<?> cls = element.getClass();
+                if (cls != elementClass) {
+                    if (cls.isEnum()) {
+                        TypeConverter.toJqValue(element, this).appendTo(sb);
+                        continue;
+                    }
+                    if (cls.isArray()) {
+                        appendJson(element, sb);
+                        continue;
+                    }
+                    elementClass = cls;
+                    elemKind = resolveElemKind(cls);
+                    mapping = elemKind == ELEM_MAPPING ? (Mapping<Object>) getMapping(cls) : null;
+                }
+                writeElemSb(element, elemKind, mapping, sb, cycleStack);
+            }
+        }
+        sb.append(']');
+    }
+
+    void appendJsonMap(java.util.Map<?, ?> map, StringBuilder sb) {
+        CycleStack tracked = pushSerializationCycle(map);
+        try {
+            IdentityScope scope = IdentityScope.enterOwned();
+            if (scope == null) {
+                appendJsonMapInner(map, sb);
+                return;
+            }
+            try {
+                appendJsonMapInner(map, sb);
+            } finally {
+                scope.close();
+            }
+        } finally {
+            popSerializationCycle(map, tracked);
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private void appendJsonMapInner(java.util.Map<?, ?> map, StringBuilder sb) {
+        sb.append('{');
+        if (map == null) {
+            sb.append('}');
+            return;
+        }
+        CycleStack cycleStack = detectCircularReferences ? serializationStack() : null;
+        boolean first = true;
+        Class<?> valueClass = null;
+        Mapping<Object> mapping = null;
+        int elemKind = ELEM_FALLBACK;
+        if (orderMapEntriesByKeys) {
+            for (TypeConverter.WireEntry entry : TypeConverter.sortedMapEntries(map, this)) {
+                if (!first) sb.append(',');
+                first = false;
+                JqValues.appendJsonString(sb, entry.key());
+                sb.append(':');
+                Object value = entry.value();
+                if (value == null) {
+                    sb.append("null");
+                    continue;
+                }
+                if (value instanceof JqValue jv) {
+                    jv.appendTo(sb);
+                    continue;
+                }
+                Class<?> cls = value.getClass();
+                if (cls != valueClass) {
+                    if (cls.isEnum()) {
+                        TypeConverter.toJqValue(value, this).appendTo(sb);
+                        continue;
+                    }
+                    if (cls.isArray()) {
+                        appendJson(value, sb);
+                        continue;
+                    }
+                    valueClass = cls;
+                    elemKind = resolveElemKind(cls);
+                    mapping = elemKind == ELEM_MAPPING ? (Mapping<Object>) getMapping(cls) : null;
+                }
+                writeElemSb(value, elemKind, mapping, sb, cycleStack);
+            }
+            sb.append('}');
+            return;
+        }
+        for (var entry : map.entrySet()) {
+            if (!first) sb.append(',');
+            first = false;
+            JqValues.appendJsonString(sb, TypeConverter.mapWireKey(entry.getKey(), this));
+            sb.append(':');
+            Object value = entry.getValue();
+            if (value == null) {
+                sb.append("null");
+                continue;
+            }
+            if (value instanceof JqValue jv) {
+                jv.appendTo(sb);
+                continue;
+            }
+            Class<?> cls = value.getClass();
+            if (cls != valueClass) {
+                if (cls.isEnum()) {
+                    TypeConverter.toJqValue(value, this).appendTo(sb);
+                    continue;
+                }
+                if (cls.isArray()) {
+                    appendJson(value, sb);
+                    continue;
+                }
+                valueClass = cls;
+                elemKind = resolveElemKind(cls);
+                mapping = elemKind == ELEM_MAPPING ? (Mapping<Object>) getMapping(cls) : null;
+            }
+            writeElemSb(value, elemKind, mapping, sb, cycleStack);
+        }
+        sb.append('}');
     }
 
     /**
@@ -3145,7 +3735,7 @@ public final class JqMapper {
      * @param out the target byte buffer
      */
     public void appendJsonMapBytes(java.util.Map<?, ?> map, BytOutput out) {
-        boolean tracked = pushSerializationCycle(map);
+        CycleStack tracked = pushSerializationCycle(map);
         try {
             IdentityScope scope = IdentityScope.enterOwned();
             if (scope == null) {
@@ -3169,9 +3759,11 @@ public final class JqMapper {
             out.writeByte('}');
             return;
         }
+        CycleStack cycleStack = detectCircularReferences ? serializationStack() : null;
         boolean first = true;
         Class<?> valueClass = null;
         Mapping<Object> mapping = null;
+        int elemKind = ELEM_FALLBACK;
         if (orderMapEntriesByKeys) {
             for (TypeConverter.WireEntry entry : TypeConverter.sortedMapEntries(map, this)) {
                 if (!first) out.writeByte(',');
@@ -3179,33 +3771,29 @@ public final class JqMapper {
                 JqValues.appendJsonString(out, entry.key());
                 out.writeByte(':');
                 Object value = entry.value();
-                if (value instanceof JqValue jv) {
-                    JqValues.appendJqValue(out, jv);
-                    continue;
-                }
                 if (value == null) {
                     out.writeNull();
                     continue;
                 }
+                if (value instanceof JqValue jv) {
+                    JqValues.appendJqValue(out, jv);
+                    continue;
+                }
                 Class<?> cls = value.getClass();
-                if (cls.isEnum()) {
-                    TypeConverter.toJqValue(value, this).appendToBytes(out);
-                    continue;
-                }
-                if (cls.isArray()) {
-                    appendJsonBytesInner(value, out);
-                    continue;
-                }
                 if (cls != valueClass) {
+                    if (cls.isEnum()) {
+                        TypeConverter.toJqValue(value, this).appendToBytes(out);
+                        continue;
+                    }
+                    if (cls.isArray()) {
+                        appendJsonBytes(value, out);
+                        continue;
+                    }
                     valueClass = cls;
-                    mapping = TypeConverter.routesThroughMapping(cls)
-                            ? (Mapping<Object>) getMapping(cls) : null;
+                    elemKind = resolveElemKind(cls);
+                    mapping = elemKind == ELEM_MAPPING ? (Mapping<Object>) getMapping(cls) : null;
                 }
-                if (mapping != null) {
-                    mapping.appendJsonBytes(value, out, this);
-                } else {
-                    TypeConverter.toJqValue(value, this).appendToBytes(out);
-                }
+                writeElemBytes(value, elemKind, mapping, out, cycleStack);
             }
             out.writeByte('}');
             return;
@@ -3216,33 +3804,29 @@ public final class JqMapper {
             JqValues.appendJsonString(out, TypeConverter.mapWireKey(entry.getKey(), this));
             out.writeByte(':');
             Object value = entry.getValue();
-            if (value instanceof JqValue jv) {
-                JqValues.appendJqValue(out, jv);
-                continue;
-            }
             if (value == null) {
                 out.writeNull();
                 continue;
             }
+            if (value instanceof JqValue jv) {
+                JqValues.appendJqValue(out, jv);
+                continue;
+            }
             Class<?> cls = value.getClass();
-            if (cls.isEnum()) {
-                TypeConverter.toJqValue(value, this).appendToBytes(out);
-                continue;
-            }
-            if (cls.isArray()) {
-                appendJsonBytesInner(value, out);
-                continue;
-            }
             if (cls != valueClass) {
+                if (cls.isEnum()) {
+                    TypeConverter.toJqValue(value, this).appendToBytes(out);
+                    continue;
+                }
+                if (cls.isArray()) {
+                    appendJsonBytes(value, out);
+                    continue;
+                }
                 valueClass = cls;
-                mapping = TypeConverter.routesThroughMapping(cls)
-                        ? (Mapping<Object>) getMapping(cls) : null;
+                elemKind = resolveElemKind(cls);
+                mapping = elemKind == ELEM_MAPPING ? (Mapping<Object>) getMapping(cls) : null;
             }
-            if (mapping != null) {
-                mapping.appendJsonBytes(value, out, this);
-            } else {
-                TypeConverter.toJqValue(value, this).appendToBytes(out);
-            }
+            writeElemBytes(value, elemKind, mapping, out, cycleStack);
         }
         out.writeByte('}');
     }
@@ -3257,7 +3841,7 @@ public final class JqMapper {
      * @param out   the target byte buffer
      */
     public void appendJsonArrayBytes(Object[] array, BytOutput out) {
-        boolean tracked = pushSerializationCycle(array);
+        CycleStack tracked = pushSerializationCycle(array);
         try {
             IdentityScope scope = IdentityScope.enterOwned();
             if (scope == null) {
@@ -3281,40 +3865,36 @@ public final class JqMapper {
             out.writeByte(']');
             return;
         }
+        CycleStack cycleStack = detectCircularReferences ? serializationStack() : null;
         Class<?> elementClass = null;
         Mapping<Object> mapping = null;
+        int elemKind = ELEM_FALLBACK;
         for (int i = 0; i < array.length; i++) {
             Object element = array[i];
             if (i > 0) out.writeByte(',');
-            if (element instanceof JqValue jv) {
-                JqValues.appendJqValue(out, jv);
-                continue;
-            }
             if (element == null) {
                 out.writeNull();
                 continue;
             }
+            if (element instanceof JqValue jv) {
+                JqValues.appendJqValue(out, jv);
+                continue;
+            }
             Class<?> cls = element.getClass();
-            if (cls.isEnum()) {
-                // Enums render by wire name through the tree — the mapper
-                // has no mapping for them (the old writer's dispatch).
-                TypeConverter.toJqValue(element, this).appendToBytes(out);
-                continue;
-            }
-            if (cls.isArray()) {
-                appendJsonBytesInner(element, out);
-                continue;
-            }
             if (cls != elementClass) {
+                if (cls.isEnum()) {
+                    TypeConverter.toJqValue(element, this).appendToBytes(out);
+                    continue;
+                }
+                if (cls.isArray()) {
+                    appendJsonBytes(element, out);
+                    continue;
+                }
                 elementClass = cls;
-                mapping = TypeConverter.routesThroughMapping(cls)
-                        ? (Mapping<Object>) getMapping(cls) : null;
+                elemKind = resolveElemKind(cls);
+                mapping = elemKind == ELEM_MAPPING ? (Mapping<Object>) getMapping(cls) : null;
             }
-            if (mapping != null) {
-                mapping.appendJsonBytes(element, out, this);
-            } else {
-                TypeConverter.toJqValue(element, this).appendToBytes(out);
-            }
+            writeElemBytes(element, elemKind, mapping, out, cycleStack);
         }
         out.writeByte(']');
     }
@@ -3332,7 +3912,7 @@ public final class JqMapper {
      * @param out        the target char buffer
      */
     public void appendJsonArray(java.util.Collection<?> collection, CharOutput out) {
-        boolean tracked = pushSerializationCycle(collection);
+        CycleStack tracked = pushSerializationCycle(collection);
         try {
             IdentityScope scope = IdentityScope.enterOwned();
             if (scope == null) {
@@ -3356,75 +3936,66 @@ public final class JqMapper {
             out.append(']');
             return;
         }
+        CycleStack cycleStack = detectCircularReferences ? serializationStack() : null;
         Class<?> elementClass = null;
         Mapping<Object> mapping = null;
+        int elemKind = ELEM_FALLBACK;
         if (collection instanceof java.util.List<?> list && collection instanceof java.util.RandomAccess) {
             for (int i = 0, n = list.size(); i < n; i++) {
                 if (i > 0) out.append(',');
                 Object element = list.get(i);
-                if (element instanceof JqValue jv) {
-                    out.appendValue(jv);
-                    continue;
-                }
                 if (element == null) {
                     out.append("null");
                     continue;
                 }
+                if (element instanceof JqValue jv) {
+                    out.appendValue(jv);
+                    continue;
+                }
                 Class<?> cls = element.getClass();
-                if (cls.isEnum()) {
-                    TypeConverter.toJqValue(element, this).appendTo(out);
-                    continue;
-                }
-                if (cls.isArray()) {
-                    appendJsonInner(element, out);
-                    continue;
-                }
                 if (cls != elementClass) {
+                    if (cls.isEnum()) {
+                        TypeConverter.toJqValue(element, this).appendTo(out);
+                        continue;
+                    }
+                    if (cls.isArray()) {
+                        appendJson(element, out);
+                        continue;
+                    }
                     elementClass = cls;
-                    // Scalars, enums, JDK values have no mapping: tree render.
-                    mapping = TypeConverter.routesThroughMapping(cls)
-                            ? (Mapping<Object>) getMapping(cls) : null;
+                    elemKind = resolveElemKind(cls);
+                    mapping = elemKind == ELEM_MAPPING ? (Mapping<Object>) getMapping(cls) : null;
                 }
-                if (mapping != null) {
-                    mapping.appendJson(element, out, this);
-                } else {
-                    TypeConverter.toJqValue(element, this).appendTo(out);
-                }
+                writeElemChars(element, elemKind, mapping, out, cycleStack);
             }
         } else {
             boolean first = true;
             for (Object element : collection) {
                 if (!first) out.append(',');
                 first = false;
-                if (element instanceof JqValue jv) {
-                    out.appendValue(jv);
-                    continue;
-                }
                 if (element == null) {
                     out.append("null");
                     continue;
                 }
+                if (element instanceof JqValue jv) {
+                    out.appendValue(jv);
+                    continue;
+                }
                 Class<?> cls = element.getClass();
-                if (cls.isEnum()) {
-                    // Enums render by wire name through the tree — the mapper
-                    // has no mapping for them (the old writer's dispatch).
-                    TypeConverter.toJqValue(element, this).appendTo(out);
-                    continue;
-                }
-                if (cls.isArray()) {
-                    appendJsonInner(element, out);
-                    continue;
-                }
                 if (cls != elementClass) {
+                    if (cls.isEnum()) {
+                        TypeConverter.toJqValue(element, this).appendTo(out);
+                        continue;
+                    }
+                    if (cls.isArray()) {
+                        appendJson(element, out);
+                        continue;
+                    }
                     elementClass = cls;
-                    mapping = TypeConverter.routesThroughMapping(cls)
-                            ? (Mapping<Object>) getMapping(cls) : null;
+                    elemKind = resolveElemKind(cls);
+                    mapping = elemKind == ELEM_MAPPING ? (Mapping<Object>) getMapping(cls) : null;
                 }
-                if (mapping != null) {
-                    mapping.appendJson(element, out, this);
-                } else {
-                    TypeConverter.toJqValue(element, this).appendTo(out);
-                }
+                writeElemChars(element, elemKind, mapping, out, cycleStack);
             }
         }
         out.append(']');
@@ -3440,7 +4011,7 @@ public final class JqMapper {
      * @param out the target char buffer
      */
     public void appendJsonMap(java.util.Map<?, ?> map, CharOutput out) {
-        boolean tracked = pushSerializationCycle(map);
+        CycleStack tracked = pushSerializationCycle(map);
         try {
             IdentityScope scope = IdentityScope.enterOwned();
             if (scope == null) {
@@ -3464,9 +4035,11 @@ public final class JqMapper {
             out.append('}');
             return;
         }
+        CycleStack cycleStack = detectCircularReferences ? serializationStack() : null;
         boolean first = true;
         Class<?> valueClass = null;
         Mapping<Object> mapping = null;
+        int elemKind = ELEM_FALLBACK;
         if (orderMapEntriesByKeys) {
             for (TypeConverter.WireEntry entry : TypeConverter.sortedMapEntries(map, this)) {
                 if (!first) out.append(',');
@@ -3474,33 +4047,29 @@ public final class JqMapper {
                 out.appendJsonString(entry.key());
                 out.append(':');
                 Object value = entry.value();
-                if (value instanceof JqValue jv) {
-                    out.appendValue(jv);
-                    continue;
-                }
                 if (value == null) {
                     out.append("null");
                     continue;
                 }
+                if (value instanceof JqValue jv) {
+                    out.appendValue(jv);
+                    continue;
+                }
                 Class<?> cls = value.getClass();
-                if (cls.isEnum()) {
-                    TypeConverter.toJqValue(value, this).appendTo(out);
-                    continue;
-                }
-                if (cls.isArray()) {
-                    appendJsonInner(value, out);
-                    continue;
-                }
                 if (cls != valueClass) {
+                    if (cls.isEnum()) {
+                        TypeConverter.toJqValue(value, this).appendTo(out);
+                        continue;
+                    }
+                    if (cls.isArray()) {
+                        appendJson(value, out);
+                        continue;
+                    }
                     valueClass = cls;
-                    mapping = TypeConverter.routesThroughMapping(cls)
-                            ? (Mapping<Object>) getMapping(cls) : null;
+                    elemKind = resolveElemKind(cls);
+                    mapping = elemKind == ELEM_MAPPING ? (Mapping<Object>) getMapping(cls) : null;
                 }
-                if (mapping != null) {
-                    mapping.appendJson(value, out, this);
-                } else {
-                    TypeConverter.toJqValue(value, this).appendTo(out);
-                }
+                writeElemChars(value, elemKind, mapping, out, cycleStack);
             }
             out.append('}');
             return;
@@ -3511,33 +4080,29 @@ public final class JqMapper {
             out.appendJsonString(TypeConverter.mapWireKey(entry.getKey(), this));
             out.append(':');
             Object value = entry.getValue();
-            if (value instanceof JqValue jv) {
-                out.appendValue(jv);
-                continue;
-            }
             if (value == null) {
                 out.append("null");
                 continue;
             }
+            if (value instanceof JqValue jv) {
+                out.appendValue(jv);
+                continue;
+            }
             Class<?> cls = value.getClass();
-            if (cls.isEnum()) {
-                TypeConverter.toJqValue(value, this).appendTo(out);
-                continue;
-            }
-            if (cls.isArray()) {
-                appendJsonInner(value, out);
-                continue;
-            }
             if (cls != valueClass) {
+                if (cls.isEnum()) {
+                    TypeConverter.toJqValue(value, this).appendTo(out);
+                    continue;
+                }
+                if (cls.isArray()) {
+                    appendJson(value, out);
+                    continue;
+                }
                 valueClass = cls;
-                mapping = TypeConverter.routesThroughMapping(cls)
-                        ? (Mapping<Object>) getMapping(cls) : null;
+                elemKind = resolveElemKind(cls);
+                mapping = elemKind == ELEM_MAPPING ? (Mapping<Object>) getMapping(cls) : null;
             }
-            if (mapping != null) {
-                mapping.appendJson(value, out, this);
-            } else {
-                TypeConverter.toJqValue(value, this).appendTo(out);
-            }
+            writeElemChars(value, elemKind, mapping, out, cycleStack);
         }
         out.append('}');
     }
@@ -3551,7 +4116,7 @@ public final class JqMapper {
      * @param out   the target char buffer
      */
     public void appendJsonArray(Object[] array, CharOutput out) {
-        boolean tracked = pushSerializationCycle(array);
+        CycleStack tracked = pushSerializationCycle(array);
         try {
             IdentityScope scope = IdentityScope.enterOwned();
             if (scope == null) {
@@ -3575,40 +4140,36 @@ public final class JqMapper {
             out.append(']');
             return;
         }
+        CycleStack cycleStack = detectCircularReferences ? serializationStack() : null;
         Class<?> elementClass = null;
         Mapping<Object> mapping = null;
+        int elemKind = ELEM_FALLBACK;
         for (int i = 0; i < array.length; i++) {
             Object element = array[i];
             if (i > 0) out.append(',');
-            if (element instanceof JqValue jv) {
-                out.appendValue(jv);
-                continue;
-            }
             if (element == null) {
                 out.append("null");
                 continue;
             }
+            if (element instanceof JqValue jv) {
+                out.appendValue(jv);
+                continue;
+            }
             Class<?> cls = element.getClass();
-            if (cls.isEnum()) {
-                // Enums render by wire name through the tree — the mapper
-                // has no mapping for them (the old writer's dispatch).
-                TypeConverter.toJqValue(element, this).appendTo(out);
-                continue;
-            }
-            if (cls.isArray()) {
-                appendJsonInner(element, out);
-                continue;
-            }
             if (cls != elementClass) {
+                if (cls.isEnum()) {
+                    TypeConverter.toJqValue(element, this).appendTo(out);
+                    continue;
+                }
+                if (cls.isArray()) {
+                    appendJson(element, out);
+                    continue;
+                }
                 elementClass = cls;
-                mapping = TypeConverter.routesThroughMapping(cls)
-                        ? (Mapping<Object>) getMapping(cls) : null;
+                elemKind = resolveElemKind(cls);
+                mapping = elemKind == ELEM_MAPPING ? (Mapping<Object>) getMapping(cls) : null;
             }
-            if (mapping != null) {
-                mapping.appendJson(element, out, this);
-            } else {
-                TypeConverter.toJqValue(element, this).appendTo(out);
-            }
+            writeElemChars(element, elemKind, mapping, out, cycleStack);
         }
         out.append(']');
     }
@@ -3669,15 +4230,20 @@ public final class JqMapper {
      */
     @SuppressWarnings("unchecked")
     public void appendJson(Object value, CharOutput out) {
-        IdentityScope scope = IdentityScope.enterOwned();
-        if (scope == null) {
-            appendJsonInner(value, out);
-            return;
-        }
+        CycleStack tracked = pushSerializationCycle(value);
         try {
-            appendJsonInner(value, out);
+            IdentityScope scope = IdentityScope.enterOwned();
+            if (scope == null) {
+                appendJsonInner(value, out);
+                return;
+            }
+            try {
+                appendJsonInner(value, out);
+            } finally {
+                scope.close();
+            }
         } finally {
-            scope.close();
+            popSerializationCycle(value, tracked);
         }
     }
 
@@ -3687,8 +4253,17 @@ public final class JqMapper {
         else {
             Class<?> cls = value.getClass();
             // Arrays, scalars, enums and collections have no mappable
-            // structure: render through the tree like any other unmapped value.
+            // structure: stream collections/maps directly when unoverridden;
+            // render others via tree.
             if (cls.isArray() || !TypeConverter.routesThroughMapping(cls)) {
+                if (value instanceof java.util.Collection<?> c && !hasTypeOverrideFor(cls)) {
+                    appendJsonArrayInner(c, out);
+                    return;
+                }
+                if (value instanceof java.util.Map<?, ?> m && !hasTypeOverrideFor(cls)) {
+                    appendJsonMapInner(m, out);
+                    return;
+                }
                 TypeConverter.toJqValue(value, this).appendTo(out);
                 return;
             }
@@ -3897,7 +4472,77 @@ public final class JqMapper {
      */
     public void writeJson(Object value, java.io.OutputStream out) throws java.io.IOException {
         java.util.Objects.requireNonNull(out, "out");
-        out.write(toJsonBytes(value));
+        if (value == null) {
+            out.write(NULL_BYTES);
+            out.flush();
+            return;
+        }
+        if (prettyPrint) {
+            out.write(toJson(value).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            out.flush();
+            return;
+        }
+        BytOutput buf = JqValues.acquireByteBuffer();
+        try {
+            if (wrapRootValue) {
+                buf.writeByte('{');
+                buf.writeJsonString(rootNameFor(value.getClass()));
+                buf.writeByte(':');
+                appendJsonBytes(value, buf);
+                buf.writeByte('}');
+            } else {
+                appendJsonBytes(value, buf);
+            }
+        } catch (Throwable t) {
+            JqValues.discardByteBuffer(buf);
+            throw t;
+        }
+        JqValues.writeByteBuffer(buf, out);
+        out.flush();
+    }
+
+    /**
+     * Serialize a value to a JSON OutputStream using a declared supertype or
+     * parameterized type when supplied. The stream is flushed but never closed.
+     *
+     * @param value        the value to serialize
+     * @param declaredType the declared type, or null for the runtime class
+     * @param out          the destination stream
+     * @throws java.io.IOException if writing fails
+     */
+    public void writeJson(Object value, java.lang.reflect.Type declaredType,
+            java.io.OutputStream out) throws java.io.IOException {
+        java.util.Objects.requireNonNull(out, "out");
+        if (declaredType == null || declaredType == Object.class || value == null
+                || (declaredType instanceof Class<?> cls && cls == value.getClass())) {
+            writeJson(value, out);
+            return;
+        }
+        if (declaredType instanceof ParameterizedType pt) {
+            Class<?> raw = TypeConverter.rawClass(pt);
+            ValueConverter<?> conv = raw != null && hasBridgeTypeConverters
+                    ? bridgeTypeConverterFor(pt, raw) : null;
+            if (conv == null || !conv.supportsSerialization()) {
+                writeJson(value, out);
+                return;
+            }
+        }
+        JqValue tree = toJqValue(value, declaredType);
+        if (prettyPrint) {
+            out.write(JqValues.toPrettyJsonString(tree,
+                    io.hyperfoil.tools.jjq.value.PrettyPrintOptions.JACKSON)
+                    .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            out.flush();
+            return;
+        }
+        BytOutput buf = JqValues.acquireByteBuffer();
+        try {
+            tree.appendToBytes(buf);
+        } catch (Throwable t) {
+            JqValues.discardByteBuffer(buf);
+            throw t;
+        }
+        JqValues.writeByteBuffer(buf, out);
         out.flush();
     }
 
@@ -4234,7 +4879,7 @@ public final class JqMapper {
      */
     @SuppressWarnings("unchecked")
     public void appendJson(Object value, StringBuilder sb) {
-        boolean tracked = pushSerializationCycle(value);
+        CycleStack tracked = pushSerializationCycle(value);
         try {
             IdentityScope scope = IdentityScope.enterOwned();
             if (scope == null) {
@@ -4256,8 +4901,16 @@ public final class JqMapper {
         if (value == null) { sb.append("null"); return; }
         Class<?> cls = value.getClass();
         // Arrays, scalars, enums and collections have no mappable structure:
-        // render through the tree like any other unmapped value.
+        // stream collections/maps directly when unoverridden; render others via tree.
         if (cls.isArray() || !TypeConverter.routesThroughMapping(cls)) {
+            if (value instanceof java.util.Collection<?> c && !hasTypeOverrideFor(cls)) {
+                appendJsonArrayInner(c, sb);
+                return;
+            }
+            if (value instanceof java.util.Map<?, ?> m && !hasTypeOverrideFor(cls)) {
+                appendJsonMapInner(m, sb);
+                return;
+            }
             TypeConverter.toJqValue(value, this).appendTo(sb);
             return;
         }
@@ -4278,7 +4931,7 @@ public final class JqMapper {
      */
     @SuppressWarnings("unchecked")
     public void appendJsonBytes(Object value, BytOutput out) {
-        boolean tracked = pushSerializationCycle(value);
+        CycleStack tracked = pushSerializationCycle(value);
         try {
             IdentityScope scope = IdentityScope.enterOwned();
             if (scope == null) {
@@ -4300,8 +4953,16 @@ public final class JqMapper {
         if (value == null) { out.writeNull(); return; }
         Class<?> cls = value.getClass();
         // Arrays, scalars, enums and collections have no mappable structure:
-        // render through the tree like any other unmapped value.
+        // stream collections/maps directly when unoverridden; render others via tree.
         if (cls.isArray() || !TypeConverter.routesThroughMapping(cls)) {
+            if (value instanceof java.util.Collection<?> c && !hasTypeOverrideFor(cls)) {
+                appendJsonArrayBytesInner(c, out);
+                return;
+            }
+            if (value instanceof java.util.Map<?, ?> m && !hasTypeOverrideFor(cls)) {
+                appendJsonMapBytesInner(m, out);
+                return;
+            }
             TypeConverter.toJqValue(value, this).appendToBytes(out);
             return;
         }

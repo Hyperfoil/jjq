@@ -465,6 +465,42 @@ public final class JqValues {
     }
 
     /**
+     * Append a double using Java's standard decimal spelling (preserving
+     * {@code .0} on whole numbers for JSON-B parity); non-finite values render
+     * as {@code null}.
+     *
+     * @param sb    the target StringBuilder
+     * @param value the double to write
+     */
+    public static void appendJavaDouble(StringBuilder sb, double value) {
+        if (!Double.isFinite(value)) {
+            sb.append("null");
+        } else {
+            sb.append(value);
+        }
+    }
+
+    /**
+     * Append a float using JSON-B's decimal spelling (preserving {@code .0} on
+     * whole numbers); non-finite values render as {@code null}.
+     *
+     * @param sb    the target StringBuilder
+     * @param value the float to write
+     */
+    public static void appendJavaFloat(StringBuilder sb, float value) {
+        if (!Float.isFinite(value)) {
+            sb.append("null");
+        } else {
+            float abs = Math.abs(value);
+            if (value == 0f || (abs >= 1e-3f && abs < 1e7f)) {
+                sb.append(value);
+            } else {
+                sb.append(new java.math.BigDecimal(Float.toString(value)).toString());
+            }
+        }
+    }
+
+    /**
      * Append a {@link java.math.BigDecimal} as JSON.
      * Null renders as the JSON literal {@code null}. Non-null values use
      * {@link JqNumber} formatting (trailing-zero stripping), matching tree

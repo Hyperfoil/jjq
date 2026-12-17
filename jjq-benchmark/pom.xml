@@ -51,6 +51,10 @@
         </dependency>
         <dependency>
             <groupId>io.hyperfoil.tools</groupId>
+            <artifactId>jjq-mapper-jackson</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>io.hyperfoil.tools</groupId>
             <artifactId>jjq-jsonb</artifactId>
         </dependency>
         <dependency>

@@ -119,16 +119,27 @@ public final class JjqJsonb implements Jsonb {
         }
     }
 
-    private byte[] serializeBytes(Object object, Type runtimeType) {
+    private void writeToStream(Object object, Type runtimeType, OutputStream stream) {
         if (!strictIJSON && !formatting && StandardCharsets.UTF_8.equals(charset)) {
             try {
-                return runtimeType == null
-                        ? mapper.toJsonBytes(object) : mapper.toJsonBytes(object, runtimeType);
+                if (runtimeType == null) {
+                    mapper.writeJson(object, stream);
+                } else {
+                    mapper.writeJson(object, runtimeType, stream);
+                }
+                return;
+            } catch (IOException e) {
+                throw failure("write JSON stream", e);
             } catch (RuntimeException e) {
                 throw failure("serialize object", e);
             }
         }
-        return serialize(object, runtimeType).getBytes(charset);
+        try {
+            stream.write(serialize(object, runtimeType).getBytes(charset));
+            stream.flush();
+        } catch (IOException e) {
+            throw failure("write JSON stream", e);
+        }
     }
 
     @Override
@@ -219,23 +230,13 @@ public final class JjqJsonb implements Jsonb {
     @Override
     public void toJson(Object object, OutputStream stream) throws JsonbException {
         Objects.requireNonNull(stream, "stream");
-        try {
-            stream.write(serializeBytes(object, null));
-            stream.flush();
-        } catch (IOException e) {
-            throw failure("write JSON stream", e);
-        }
+        writeToStream(object, null, stream);
     }
 
     @Override
     public void toJson(Object object, Type runtimeType, OutputStream stream) throws JsonbException {
         Objects.requireNonNull(stream, "stream");
-        try {
-            stream.write(serializeBytes(object, runtimeType));
-            stream.flush();
-        } catch (IOException e) {
-            throw failure("write JSON stream", e);
-        }
+        writeToStream(object, runtimeType, stream);
     }
 
     @Override

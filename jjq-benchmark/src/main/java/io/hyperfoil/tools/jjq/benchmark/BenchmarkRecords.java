@@ -174,4 +174,47 @@ public final class BenchmarkRecords {
         public PojoAddress getAddress() { return address; }
         public void setAddress(PojoAddress address) { this.address = address; }
     }
+
+    /**
+     * Compile-time generated POJO equivalent of {@link JsonbProviderBenchmark.Payload}
+     * (carries {@code @JqName}, {@code @JsonProperty}, and {@code @JsonbProperty}
+     * so every mapper binds the exact same {@code display_name} wire key).
+     */
+    @JqMapped
+    public static class GenJsonbPayload {
+        @io.hyperfoil.tools.jjq.mapper.JqName("display_name")
+        @com.fasterxml.jackson.annotation.JsonProperty("display_name")
+        @jakarta.json.bind.annotation.JsonbProperty("display_name")
+        private String displayName;
+        private int age;
+        private double score;
+        private boolean active;
+        private String email;
+        private List<String> tags;
+
+        public GenJsonbPayload() {}
+
+        public GenJsonbPayload(String displayName, int age, double score, boolean active,
+                String email, List<String> tags) {
+            this.displayName = displayName;
+            this.age = age;
+            this.score = score;
+            this.active = active;
+            this.email = email;
+            this.tags = tags;
+        }
+
+        public String getDisplayName() { return displayName; }
+        public void setDisplayName(String displayName) { this.displayName = displayName; }
+        public int getAge() { return age; }
+        public void setAge(int age) { this.age = age; }
+        public double getScore() { return score; }
+        public void setScore(double score) { this.score = score; }
+        public boolean isActive() { return active; }
+        public void setActive(boolean active) { this.active = active; }
+        public String getEmail() { return email; }
+        public void setEmail(String email) { this.email = email; }
+        public List<String> getTags() { return tags; }
+        public void setTags(List<String> tags) { this.tags = tags; }
+    }
 }

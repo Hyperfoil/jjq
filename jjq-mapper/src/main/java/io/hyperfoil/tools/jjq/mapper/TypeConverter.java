@@ -397,11 +397,11 @@ public final class TypeConverter {
             }
             case DOUBLE -> {
                 if (isNull(value) && !isPrimitive(targetType)) yield null;
-                yield coerceDouble(value, "double");
+                yield coerceDouble(value, "double", mapper != null && mapper.preserveFloatingDecimal());
             }
             case FLOAT -> {
                 if (isNull(value) && !isPrimitive(targetType)) yield null;
-                yield (float) coerceDouble(value, "float");
+                yield coerceFloat(value, mapper != null && mapper.preserveFloatingDecimal());
             }
             case BOOLEAN -> {
                 if (isNull(value) && !isPrimitive(targetType)) yield null;
@@ -1746,17 +1746,45 @@ public final class TypeConverter {
      * @throws ShapeMismatchException for containers, booleans, and non-numeric strings
      */
     static double coerceDouble(JqValue value, String target) {
+        return coerceDouble(value, target, false);
+    }
+
+    static double coerceDouble(JqValue value, String target, boolean rejectNonFiniteStrings) {
         if (value == null || value instanceof JqNull) return 0.0;
         if (value.isContainer()) throw mismatch(JqValue.Type.NUMBER, target, value);
         if (value instanceof JqNumber n) return n.doubleValue();
         if (value instanceof JqString s) {
             try {
-                return Double.parseDouble(s.stringValue().trim());
+                double parsed = Double.parseDouble(s.stringValue().trim());
+                if (rejectNonFiniteStrings && !Double.isFinite(parsed)) {
+                    throw mismatch(JqValue.Type.NUMBER, target, value);
+                }
+                return parsed;
             } catch (NumberFormatException e) {
                 throw mismatch(JqValue.Type.NUMBER, target, value);
             }
         }
         throw mismatch(JqValue.Type.NUMBER, target, value);
+    }
+
+    static float coerceFloat(JqValue value, boolean rejectNonFiniteStrings) {
+        if (value == null || value instanceof JqNull) return 0.0f;
+        if (value.isContainer()) throw mismatch(JqValue.Type.NUMBER, "float", value);
+        if (value instanceof JqNumber n) {
+            return n.isLongBacked() ? (float) n.longValue() : (float) n.doubleValue();
+        }
+        if (value instanceof JqString s) {
+            try {
+                float parsed = Float.parseFloat(s.stringValue().trim());
+                if (rejectNonFiniteStrings && !Float.isFinite(parsed)) {
+                    throw mismatch(JqValue.Type.NUMBER, "float", value);
+                }
+                return parsed;
+            } catch (NumberFormatException e) {
+                throw mismatch(JqValue.Type.NUMBER, "float", value);
+            }
+        }
+        throw mismatch(JqValue.Type.NUMBER, "float", value);
     }
 
     /**
@@ -2690,6 +2718,18 @@ public final class TypeConverter {
         if (value instanceof java.util.concurrent.atomic.AtomicLong atomic) {
             return JqNumber.of(atomic.get());
         }
+        if (mapper != null && mapper.preserveFloatingDecimal()) {
+            if (value instanceof Double d) {
+                if (!Double.isFinite(d)) return JqNull.NULL;
+                String text = Double.toString(d);
+                return JqNumber.ofWire(new BigDecimal(text), text);
+            }
+            if (value instanceof Float f) {
+                if (!Float.isFinite(f)) return JqNull.NULL;
+                String text = new BigDecimal(Float.toString(f)).toString();
+                return JqNumber.ofWire(new BigDecimal(text), text);
+            }
+        }
         if (value instanceof Number n) return JqNumber.of(n);
         if (value instanceof Boolean b) return JqBoolean.of(b);
         if (value instanceof Character c) return JqString.of(String.valueOf(c));
@@ -2966,7 +3006,7 @@ public final class TypeConverter {
                 && !isJdkClass(type);
     }
 
-    private static boolean isJdkClass(Class<?> type) {
+    static boolean isJdkClass(Class<?> type) {
         String name = type.getName();
         return name.startsWith("java.") || name.startsWith("jdk.") || name.startsWith("sun.");
     }

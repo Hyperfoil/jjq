@@ -81,6 +81,8 @@ final class ReflectionDirectRead {
     private final Class<?> type;
     /** Type-level unknown-key opt-out (issue #285 review). */
     private final boolean skipUnknownForThisType;
+    /** Invoke POJO setters in JSON document key order (JSON-B parity). */
+    private final boolean bindDocumentOrder;
     private final Slot[] slots;
     private final byte[][] keys;
     private final int[] hashes;
@@ -102,8 +104,10 @@ final class ReflectionDirectRead {
     private ReflectionDirectRead(Class<?> type, Slot[] slots, byte[][] keys, int[] hashes,
                                  int[] tableSlots, int[] requiredSlots,
                                  MethodHandle spreader, MethodHandle noArgConstructor,
-                                 boolean skipUnknownForThisType, String creatorLabel) {
+                                 boolean skipUnknownForThisType, boolean bindDocumentOrder,
+                                 String creatorLabel) {
         this.skipUnknownForThisType = skipUnknownForThisType;
+        this.bindDocumentOrder = bindDocumentOrder;
         this.type = type;
         this.slots = slots;
         this.keys = keys;
@@ -121,17 +125,20 @@ final class ReflectionDirectRead {
      * pre-gate builders, delegating creators, identity, any-setters and
      * polymorphic membership).
      *
-     * @param type     the mapped type (error labels)
-     * @param deser    the deserialization fields in binding order
-     * @param pojo     true for the no-arg + setters construction path
-     * @param spreader the record/creator spreader (null on the POJO path)
-     * @param noArg    the POJO no-arg constructor (null on the record path)
-     * @param required required wire names (absent keys fail binding)
+     * @param type              the mapped type (error labels)
+     * @param deser             the deserialization fields in binding order
+     * @param pojo              true for the no-arg + setters construction path
+     * @param spreader          the record/creator spreader (null on the POJO path)
+     * @param noArg             the POJO no-arg constructor (null on the record path)
+     * @param required          required wire names (absent keys fail binding)
+     * @param skipUnknown       true when the type opts out of unknown-key failures
+     * @param bindDocumentOrder true when POJO setters must run in JSON key order
+     * @param creatorLabel      creator description, or null
      */
     static ReflectionDirectRead create(Class<?> type, FieldMapping[] deser, boolean pojo,
                                        MethodHandle spreader, MethodHandle noArg,
                                        Set<String> required, boolean skipUnknown,
-                                       String creatorLabel) {
+                                       boolean bindDocumentOrder, String creatorLabel) {
         List<Slot> slotList = new ArrayList<>(deser.length);
         for (FieldMapping field : deser) {
             if (pojo) {
@@ -189,7 +196,7 @@ final class ReflectionDirectRead {
         }
         int[] tableSlots = n > KEY_TABLE_ABOVE_KEYS ? JqValues.buildKeySlots(keys, hashes) : null;
         return new ReflectionDirectRead(type, slots, keys, hashes, tableSlots, requiredSlots,
-                spreader, noArg, skipUnknown, creatorLabel);
+                spreader, noArg, skipUnknown, bindDocumentOrder, creatorLabel);
     }
 
     /**
@@ -274,6 +281,52 @@ final class ReflectionDirectRead {
         return readObjectAt(c, mapper, true, 0);
     }
 
+    /** Read a top-level JSON array of this mapped type directly into an {@link ArrayList}. */
+    List<Object> readList(byte[] json, JqMapper mapper) {
+        return readList(json, 0, json.length, mapper);
+    }
+
+    /** Slice variant of {@link #readList(byte[], JqMapper)}. */
+    List<Object> readList(byte[] json, int offset, int length, JqMapper mapper) {
+        JqValues.JqCursor c = JqValues.strictCursor(json, offset, length);
+        if (!c.beginDocument()) throw FALLBACK;
+        if (!c.beginArray()) throw FALLBACK;
+        ArrayList<Object> list = new ArrayList<>();
+        while (c.nextElement()) {
+            JqValues.JqCursor.ValueKind pk = c.peekValue();
+            if (pk == JqValues.JqCursor.ValueKind.NULL) {
+                if (!c.readNull()) throw DirectReadFallbackException.partial(list);
+                list.add(null);
+            } else {
+                try {
+                    list.add(readObjectAt(c, mapper, false, 0));
+                } catch (DirectReadFallbackException e) {
+                    if (e.partialElementFailure() != null) {
+                        throw DirectReadFallbackException.partial(list, e.partialElementFailure());
+                    }
+                    throw DirectReadFallbackException.partial(list);
+                } catch (JqMapperException e) {
+                    if (e.isUserInvocationFailure()) {
+                        throw DirectReadFallbackException.partial(list, e);
+                    }
+                    throw DirectReadFallbackException.partial(list);
+                } catch (RuntimeException e) {
+                    throw DirectReadFallbackException.partial(list);
+                }
+            }
+        }
+        if (!c.endInput()) throw DirectReadFallbackException.partial(list);
+        return list;
+    }
+
+    /** Read a top-level JSON array of this mapped type into a typed {@code E[]} array. */
+    @SuppressWarnings("unchecked")
+    <E> E[] readArray(byte[] json, int offset, int length, Class<E> componentType, JqMapper mapper) {
+        List<Object> list = readList(json, offset, length, mapper);
+        E[] arr = (E[]) java.lang.reflect.Array.newInstance(componentType, list.size());
+        return list.toArray(arr);
+    }
+
     /**
      * Decode one object at the cursor's current position: the field loop,
      * required checks and construction, minus the document framing
@@ -292,6 +345,10 @@ final class ReflectionDirectRead {
         Object[] args = new Object[n];
         for (int i = 0; i < n; i++) args[slots[i].targetIndex] = slots[i].nullDefault;
         long seen = 0L;
+        boolean recordOrder = spreader == null && bindDocumentOrder;
+        long docOrder = 0L;
+        byte[] docOrderArr = recordOrder && n > 10 ? new byte[n] : null;
+        int docCount = 0;
         while (c.nextField()) {
             int k = tableSlots != null
                     ? c.fieldIndexTable(keys, hashes, tableSlots)
@@ -312,6 +369,14 @@ final class ReflectionDirectRead {
             long bit = 1L << k;
             if ((seen & bit) != 0L) throw FALLBACK; // duplicates: the tree applies its policy
             seen |= bit;
+            if (recordOrder) {
+                if (docOrderArr == null) {
+                    docOrder |= ((long) k) << (docCount * 6);
+                } else {
+                    docOrderArr[docCount] = (byte) k;
+                }
+                docCount++;
+            }
             if (!c.expectColon()) throw FALLBACK;
             try {
                 args[slots[k].targetIndex] = decodeValue(c, slots[k], mapper, depth);
@@ -361,9 +426,23 @@ final class ReflectionDirectRead {
         } catch (Throwable t) {
             throw DirectReader.constructFailed(type, t);
         }
-        for (int i = 0; i < n; i++) {
-            if ((seen & (1L << i)) != 0L) {
-                slots[i].field.writeValue(instance, args[i]);
+        if (recordOrder) {
+            if (docOrderArr == null) {
+                for (int i = 0; i < docCount; i++) {
+                    int idx = (int) ((docOrder >>> (i * 6)) & 0x3FL);
+                    slots[idx].field.writeValue(instance, args[idx]);
+                }
+            } else {
+                for (int i = 0; i < docCount; i++) {
+                    int idx = docOrderArr[i] & 0xFF;
+                    slots[idx].field.writeValue(instance, args[idx]);
+                }
+            }
+        } else {
+            for (int i = 0; i < n; i++) {
+                if ((seen & (1L << i)) != 0L) {
+                    slots[i].field.writeValue(instance, args[i]);
+                }
             }
         }
         return instance;
@@ -543,7 +622,7 @@ final class ReflectionDirectRead {
         if (reader == null && !(raw.isPrimitive() || raw.isArray() || raw.isInterface()
                 || raw.isEnum() || raw == String.class || raw == Object.class)) {
             Mapping<?> mapping = mapper.getMapping(raw);
-            if (mapping instanceof GeneratedMapping<?> gen) {
+            if (mapper.fastPathsAllowed() && mapping instanceof GeneratedMapping<?> gen) {
                 reader = gen.directReader();
             } else if (mapping instanceof ClassMapping<?> cm && cm.supportsDirectRead()) {
                 return cm.directReadObjectAt(c, mapper, depth + 1);

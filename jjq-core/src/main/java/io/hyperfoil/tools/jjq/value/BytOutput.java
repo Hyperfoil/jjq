@@ -284,6 +284,54 @@ public final class BytOutput {
         }
     }
 
+    /**
+     * Write a double using Java's standard decimal spelling ({@link Double#toString(double)},
+     * preserving {@code .0} on whole numbers for JSON-B parity) without allocating a String.
+     * Non-finite values render as {@code null}.
+     *
+     * @param d the double to write
+     */
+    public void writeJavaDouble(double d) {
+        if (!Double.isFinite(d)) {
+            writeNull();
+            return;
+        }
+        writeFractionalDouble(d);
+    }
+
+    /**
+     * Write a float using JSON-B's decimal spelling ({@link Float#toString(float)} for
+     * non-scientific values, matching {@code new BigDecimal(Float.toString(f)).toString()}
+     * without allocating on the common path). Non-finite values render as {@code null}.
+     *
+     * @param f the float to write
+     */
+    public void writeJavaFloat(float f) {
+        if (!Float.isFinite(f)) {
+            writeNull();
+            return;
+        }
+        float abs = Math.abs(f);
+        if (f == 0f || (abs >= 1e-3f && abs < 1e7f)) {
+            StringBuilder number = numberScratch;
+            if (number == null) {
+                numberScratch = number = new StringBuilder(32);
+            }
+            number.setLength(0);
+            number.append(f);
+            int length = number.length();
+            ensureCapacity(length);
+            byte[] dst = buf;
+            int p = pos;
+            for (int i = 0; i < length; i++) {
+                dst[p++] = (byte) number.charAt(i);
+            }
+            pos = p;
+        } else {
+            writeAsciiString(new java.math.BigDecimal(Float.toString(f)).toString());
+        }
+    }
+
     /** Retained builder for fractional-double text (lazily created). */
     private StringBuilder numberScratch;
 

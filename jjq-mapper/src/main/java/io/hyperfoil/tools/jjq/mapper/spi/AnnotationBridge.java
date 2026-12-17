@@ -624,6 +624,18 @@ public interface AnnotationBridge {
     }
 
     /**
+     * Whether floating-point ({@code double}/{@code float}) serialization
+     * should use Java's standard decimal spelling (preserving {@code .0} on
+     * integral values such as {@code 3.0}, per JSON-B) instead of jq's
+     * integer-folded spelling ({@code 3}).
+     *
+     * @return true to preserve {@code .0} on finite floats and doubles
+     */
+    default boolean preserveFloatingDecimal() {
+        return false;
+    }
+
+    /**
      * Whether POJO deserialization should invoke setters in JSON document
      * key order rather than reflection field order (JSON-B spec ordering).
      *

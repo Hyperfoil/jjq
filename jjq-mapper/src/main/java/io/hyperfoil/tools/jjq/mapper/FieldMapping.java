@@ -42,6 +42,7 @@ final class FieldMapping {
     private final boolean skipDeserialize; // true if excluded from deserialization (READ_ONLY)
     private final JqInclude.Include inclusion; // serialization inclusion strategy
     private final TypeConverter.Kind conversionKind; // pre-resolved conversion strategy
+    private final boolean mayBeOptional; // true when runtime value could be Optional* (fast NON_NULL check)
     private final boolean generic; // declared type carries type variables (generic bean field, issue #283)
     private final ValueConverter<?> customConverter; // custom converter (from @JqConverter), null if none
     private final java.time.format.DateTimeFormatter formatter; // custom string format (from @JqFormat), null if none
@@ -116,6 +117,11 @@ final class FieldMapping {
         this.secureRoles = secureRoles != null ? secureRoles.clone() : null;
         this.conversionKind = ignored ? TypeConverter.Kind.DEFAULT
                                      : TypeConverter.resolveKind(type, genericType);
+        this.mayBeOptional = type == Object.class
+                || type == java.util.Optional.class
+                || type == java.util.OptionalInt.class
+                || type == java.util.OptionalLong.class
+                || type == java.util.OptionalDouble.class;
         this.generic = !ignored && carriesTypeVariable(genericType);
     }
 
@@ -246,7 +252,7 @@ final class FieldMapping {
     boolean shouldInclude(Object value) {
         return switch (inclusion) {
             case ALWAYS -> true;
-            case NON_NULL -> value != null && !isAbsentOptional(value);
+            case NON_NULL -> value != null && (!mayBeOptional || !isAbsentOptional(value));
             case NON_EMPTY -> {
                 if (value == null) yield false;
                 if (value instanceof String s && s.isEmpty()) yield false;
