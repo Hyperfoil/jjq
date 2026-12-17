@@ -1365,4 +1365,152 @@ class JqYamlTest {
         assertThrows(IndexOutOfBoundsException.class, () -> JqYaml.parse(raw, -1, 2));
         assertThrows(IndexOutOfBoundsException.class, () -> JqYaml.parse(raw, 0, raw.length + 1));
     }
+
+    @Test
+    void depthIndexedSchemaSharingAndSpeculativeBailouts() {
+        String yaml = """
+                items:
+                  - name: item-0
+                    replicas: 1
+                    labels:
+                      app: demo
+                      tier: backend
+                  - name: item-1
+                    replicas: 2
+                    labels:
+                      app: demo
+                      tier: frontend
+                  - name: item-2
+                    replicas: 3
+                    extra: added
+                    labels:
+                      app: only-one
+                  - name: item-3
+                    "quoted": yes
+                    café: latte
+                  - replicas: 4
+                    name: reordered
+                """;
+        JqValue root = JqYaml.parse(yaml);
+        JqArray items = (JqArray) root.getField("items");
+        assertEquals(5, items.size());
+
+        // Consecutive alternating nested schemas share key arrays at BOTH depths
+        JqObject item0 = (JqObject) items.getElement(0);
+        JqObject item1 = (JqObject) items.getElement(1);
+        assertTrue(item0.sharesKeysWith(item1), "outer item schemas should share keys");
+        JqObject labels0 = (JqObject) item0.getField("labels");
+        JqObject labels1 = (JqObject) item1.getField("labels");
+        assertTrue(labels0.sharesKeysWith(labels1), "nested labels schemas should share keys");
+
+        // Bailout cases: extra key, fewer keys, quoted/UTF-8 keys, reordered keys
+        JqObject item2 = (JqObject) items.getElement(2);
+        assertEquals("added", item2.getField("extra").stringValue());
+        assertEquals(1, item2.getField("labels").size());
+        assertEquals("only-one", item2.getField("labels").getField("app").stringValue());
+
+        JqObject item3 = (JqObject) items.getElement(3);
+        assertEquals(JqBoolean.TRUE, item3.getField("quoted"));
+        assertEquals("latte", item3.getField("café").stringValue());
+
+        JqObject item4 = (JqObject) items.getElement(4);
+        assertEquals(4L, item4.getField("replicas").longValue());
+        assertEquals("reordered", item4.getField("name").stringValue());
+
+        // Duplicate key after speculative prefix match must still be caught in strict mode
+        String dupAfterSpec = """
+                items:
+                  - a: 1
+                    b: 2
+                  - a: 3
+                    b: 4
+                    a: 5
+                """;
+        JqValue len = JqYaml.parse(dupAfterSpec);
+        assertEquals(5L, len.getField("items").getElement(1).getField("a").longValue());
+        JqYamlException ex = assertThrows(JqYamlException.class,
+                () -> JqYaml.parse(dupAfterSpec, YamlOptions.STRICT));
+        assertEquals("a", ex.key());
+    }
+
+    @Test
+    void strictDuplicateDetectionAcrossScalesAndMerges() {
+        // Large unique-key map with a single duplicate at the end (tests pureUnique -> Builder transition)
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < 1200; i++) {
+            sb.append("uniq-key-").append(i).append(": ").append(i).append('\n');
+        }
+        sb.append("uniq-key-17: 99999\n");
+        String largeDup = sb.toString();
+
+        JqValue lenient = JqYaml.parse(largeDup);
+        assertEquals(1200, lenient.size());
+        assertEquals(99999L, lenient.getField("uniq-key-17").longValue());
+
+        JqYamlException strictEx = assertThrows(JqYamlException.class,
+                () -> JqYaml.parse(largeDup, YamlOptions.STRICT));
+        assertEquals("uniq-key-17", strictEx.key());
+
+        // Strict merge: explicit overrides merged once, but duplicate explicit key still throws
+        assertThrows(JqYamlException.class, () -> JqYaml.parse("""
+                base: &b
+                  x: 1
+                derived:
+                  <<: *b
+                  x: 2
+                  x: 3
+                """, YamlOptions.STRICT));
+
+        assertThrows(JqYamlException.class, () -> JqYaml.parse("""
+                base: &b
+                  x: 1
+                derived:
+                  x: 5
+                  <<: *b
+                  x: 6
+                """, YamlOptions.STRICT));
+
+        assertThrows(JqYamlException.class, () -> JqYaml.parse("""
+                base: &b
+                  x: 1
+                items:
+                  - <<: *b
+                    x: 2
+                    x: 3
+                """, YamlOptions.STRICT));
+
+        // Flow map strict merge: single override OK, duplicate explicit throws
+        JqValue flowOk = JqYaml.parse("base: &b {x: 1, y: 2}\nderived: {<<: *b, x: 9}\n",
+                YamlOptions.STRICT);
+        assertEquals(9L, flowOk.getField("derived").getField("x").longValue());
+        assertEquals(2L, flowOk.getField("derived").getField("y").longValue());
+        assertThrows(JqYamlException.class, () -> JqYaml.parse(
+                "base: &b {x: 1}\nderived: {<<: *b, x: 2, x: 3}\n", YamlOptions.STRICT));
+
+        // Explicit ? key duplicate in strict mode
+        assertThrows(JqYamlException.class, () -> JqYaml.parse(
+                "? dup\n: 1\n? dup\n: 2\n", YamlOptions.STRICT));
+    }
+
+    @Test
+    void fusedLineScannerAndContinuationPeekEdgeCases() {
+        String yaml = "a#b: 1 # inline comment\r\n"
+                + "arr[0]: \"#fff\"\r\n"
+                + "it's: ok\r\n"
+                + "\r\n"
+                + "# standalone comment between entries\r\n"
+                + "multi: first\r\n"
+                + "\r\n"
+                + "  second\r\n"
+                + "plain: 42\r\n";
+        JqValue v = JqYaml.parse(yaml);
+        assertEquals(1L, v.getField("a#b").longValue());
+        assertEquals("#fff", v.getField("arr[0]").stringValue());
+        assertEquals("ok", v.getField("it's").stringValue());
+        assertEquals("first\nsecond", v.getField("multi").stringValue());
+        assertEquals(42L, v.getField("plain").longValue());
+
+        // Tab-indented mapping key remains a parse error
+        assertThrows(YamlParseException.class, () -> JqYaml.parse("parent:\n\tchild: 1\n"));
+    }
 }

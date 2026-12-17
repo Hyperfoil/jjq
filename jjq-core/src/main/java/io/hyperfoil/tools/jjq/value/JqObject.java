@@ -735,7 +735,7 @@ public final class JqObject implements JqValue {
             }
             // Small builder: scan for existing key (replace in place)
             for (int i = 0; i < size; i++) {
-                if (key.equals(keys[i])) {
+                if (key == keys[i] || key.equals(keys[i])) {
                     values[i] = value;
                     return this;
                 }
@@ -771,6 +771,88 @@ public final class JqObject implements JqValue {
 
         /** Add a null-valued field. */
         public Builder putNull(String key) { return put(key, JqNull.NULL); }
+
+        /**
+         * Append a field only when {@code key} is not already present.
+         * Returns {@code true} if the entry was inserted, or {@code false} without
+         * modifying the builder when {@code key} already exists. Uses the builder's
+         * flat duplicate index above 32 keys (no per-key nodes).
+         *
+         * @param key   field name (non-null)
+         * @param value field value ({@code null} coerced to {@link JqNull#NULL})
+         * @return {@code true} if inserted, {@code false} if {@code key} already existed
+         */
+        public boolean putIfAbsent(String key, JqValue value) {
+            Objects.requireNonNull(key, "key");
+            if (value == null) value = JqNull.NULL;
+            if (index != null) {
+                int hash = mix(key.hashCode());
+                int found = findIndexed(key, hash);
+                if (found >= 0) return false;
+                int emptySlot = ~found;
+                if (size >= keys.length) {
+                    keys = Arrays.copyOf(keys, keys.length * 2);
+                    values = Arrays.copyOf(values, values.length * 2);
+                }
+                if ((size + 1) * 4 >= index.length * 3) {
+                    index = growIndex(index);
+                    insertIndexSlot(index, index.length - 1, key, size, hash);
+                } else {
+                    index[emptySlot] = ((long) hash << 32) | (size + 1);
+                }
+                keys[size] = key;
+                values[size] = value;
+                size++;
+                return true;
+            }
+            for (int i = 0; i < size; i++) {
+                if (key == keys[i] || key.equals(keys[i])) return false;
+            }
+            if (size >= INDEX_THRESHOLD) {
+                index = buildIndex(keys, size);
+            }
+            if (size >= keys.length) {
+                keys = Arrays.copyOf(keys, keys.length * 2);
+                values = Arrays.copyOf(values, values.length * 2);
+            }
+            if (index != null) {
+                insertIndexSlot(index, index.length - 1, key, size);
+            }
+            keys[size] = key;
+            values[size] = value;
+            size++;
+            return true;
+        }
+
+        /** Return the number of fields currently in this builder. */
+        public int size() {
+            return size;
+        }
+
+        /** Return the key at the given insertion-order index. */
+        public String keyAt(int index) {
+            return keys[index];
+        }
+
+        /**
+         * True when {@code sharedKeys} has the same length as this builder and
+         * holds reference-identical key instances in the same order.
+         *
+         * @param sharedKeys candidate shared key array
+         * @return {@code true} if every key matches by reference
+         */
+        public boolean keysMatchReference(String[] sharedKeys) {
+            if (sharedKeys.length != size) return false;
+            for (int i = 0; i < size; i++) {
+                if (keys[i] != sharedKeys[i]) return false;
+            }
+            return true;
+        }
+
+        /** Return an exact-length snapshot copy of the keys currently in this builder. */
+        public String[] copyKeys() {
+            return Arrays.copyOf(keys, size);
+        }
 
         /**
          * Append a field without checking for duplicates.
@@ -872,6 +954,19 @@ public final class JqObject implements JqValue {
         /** Build the JqObject. The builder should not be used after this call. */
         public JqObject build() {
             return size == 0 ? EMPTY : JqObject.ofArrays(keys, values, size);
+        }
+
+        /**
+         * Build the JqObject adopting {@code sharedKeys} directly instead of the
+         * builder's own key array (avoids allocating a second {@link JqObject}
+         * wrapper). Callers must ensure {@code sharedKeys} matches this builder's
+         * keys in order and treat both arrays as immutable afterwards.
+         *
+         * @param sharedKeys immutable shared key array matching this builder's keys
+         * @return the built JqObject
+         */
+        public JqObject buildWithSharedKeys(String[] sharedKeys) {
+            return size == 0 ? EMPTY : JqObject.ofArrays(sharedKeys, values, size);
         }
     }
 

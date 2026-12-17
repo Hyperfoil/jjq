@@ -6,6 +6,7 @@ import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
@@ -55,23 +56,34 @@ final class YamlParser {
     /** Whether the last parsed document ended with an explicit `...`. */
     private boolean lastDocEnded;
     /**
-     * Keys of the last completed block mapping (per document): consecutive
-     * mappings with reference-identical interned keys share the array
-     * (mirrors the JSON parser's previousKeys; suite-blind optimization).
+     * Depth-indexed schema cache (per document): keys of the last completed
+     * mapping at each nesting depth. Consecutive mappings at the same depth
+     * (even with alternating nested child schemas like item/labels or
+     * tool/params) speculatively match key bytes directly against the cached
+     * key array and share it with zero Builder/String[] allocation.
      */
-    private String[] previousKeys;
+    private static final int SCHEMA_CACHE_DEPTHS = 16;
+    private static final int SCHEMA_MAX_KEYS = 32;
+    private String[][] prevKeysByDepth;
     /**
      * Second-sighting admission for key interning: hashes of plain keys seen
-     * once in this stream. Lazily allocated on first intern-table miss and
-     * sized proportionally to input length so small documents and repeated
-     * schemas pay zero upfront table cost.
+     * once in this stream. Lazily allocated on first intern-table miss, sized
+     * proportionally to input length, and grown on probe-window overflow up to
+     * {@link #SEEN_MAX_CAPACITY} so wide unique-key maps stay eviction-free and
+     * can skip builder hash-index construction.
      */
     private int[] seenKeyHashes;
     private int seenMask;
+    private boolean seenKeyEvicted;
+    private boolean lastKeyWasFresh;
     /** Scratch out-param for {@link JqValues#probeFieldName} hash reuse (no per-key alloc). */
     private final int[] probeHash = new int[1];
-    private static final int SEEN_KEY_HASHES = 8192;
-    private static final int SEEN_PROBES = 4;
+    /** Scratch outputs of {@link #scanPlainLine(int)} (copied to locals before recursion). */
+    private int scanColon;
+    private int scanCe;
+    private int scanLe;
+    private static final int SEEN_MAX_CAPACITY = 131072;
+    private static final int SEEN_PROBES = 8;
     private static final double[] POW10 = {
         1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7,
         1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15
@@ -131,7 +143,7 @@ final class YamlParser {
         for (;;) {
             p.anchors = null;
             p.tagHandles = null;
-            p.previousKeys = null;
+            if (p.prevKeysByDepth != null) Arrays.fill(p.prevKeysByDepth, null);
             if (anyDoc) {
                 p.skipTrailingEndMarkers();
             }
@@ -589,6 +601,141 @@ final class YamlParser {
         }
     }
 
+    /**
+     * Skip blank and comment-only lines, leaving {@code pos} at the start of
+     * the next content line. Returns leading space count ({@code >= 0}) when
+     * the indent is space-only, {@code -1} at EOF, or {@code -(ind + 2)} when
+     * the indent contains a tab (caller decodes {@code ind = -r - 2}).
+     */
+    private int nextContentIndent() {
+        byte[] data = this.d;
+        int e = this.end;
+        int p = this.pos;
+        for (;;) {
+            if (p >= e) {
+                this.pos = e;
+                return -1;
+            }
+            int lineStart = p;
+            while (p < e && data[p] == ' ') p++;
+            if (p < e && data[p] != '\t') {
+                byte c = data[p];
+                if (c == '\n') {
+                    p++;
+                    this.line++;
+                    continue;
+                }
+                if (c == '\r') {
+                    if (p + 1 < e && data[p + 1] == '\n') p++;
+                    p++;
+                    this.line++;
+                    continue;
+                }
+                if (c == '#') {
+                    while (p < e && data[p] != '\n' && data[p] != '\r') p++;
+                    if (p < e) {
+                        if (data[p] == '\r' && p + 1 < e && data[p + 1] == '\n') p++;
+                        p++;
+                        this.line++;
+                    }
+                    continue;
+                }
+                this.pos = lineStart;
+                return p - lineStart;
+            }
+            while (p < e && (data[p] == ' ' || data[p] == '\t')) p++;
+            if (p >= e) {
+                this.pos = e;
+                return -1;
+            }
+            byte c = data[p];
+            if (c == '\n' || c == '\r' || c == '#') {
+                while (p < e && data[p] != '\n' && data[p] != '\r') p++;
+                if (p < e) {
+                    if (data[p] == '\r' && p + 1 < e && data[p + 1] == '\n') p++;
+                    p++;
+                    this.line++;
+                }
+                continue;
+            }
+            this.pos = lineStart;
+            return -(p - lineStart) - 2;
+        }
+    }
+
+    /** Advance {@code pos} past the line ending at {@code le} and increment {@code line}. */
+    private void advancePastEol(int le) {
+        int p = le;
+        if (p < end) {
+            if (d[p] == '\r' && p + 1 < end && d[p + 1] == '\n') p++;
+            p++;
+            line++;
+        }
+        pos = p;
+    }
+
+    /**
+     * Single-pass byte scanner for a line whose first content byte at {@code cs}
+     * is NOT a quote, flow opener, tag, anchor, alias, explicit key, or colon.
+     * Populates {@code scanColon}, {@code scanCe}, and {@code scanLe}. Falls
+     * back to {@link #commentStart} + {@link #findMappingColon} only when flow
+     * brackets appear before the colon or {@code #} appears anywhere on the line.
+     */
+    private void scanPlainLine(int cs) {
+        byte[] data = this.d;
+        int e = this.end;
+        int p = cs;
+        int colon = -1;
+        while (p < e) {
+            byte c = data[p];
+            if (c == '\n' || c == '\r') {
+                this.scanLe = p;
+                this.scanCe = p;
+                this.scanColon = -1;
+                return;
+            }
+            if (c == ':') {
+                int next = p + 1;
+                if (next >= e || data[next] == ' ' || data[next] == '\t'
+                        || data[next] == '\n' || data[next] == '\r') {
+                    colon = p;
+                    p = next;
+                    break;
+                }
+            } else if (c == '[' || c == '{' || c == '#') {
+                int le = lineEnd(cs);
+                int ce = commentStart(data, cs, le);
+                this.scanLe = le;
+                this.scanCe = ce;
+                this.scanColon = findMappingColon(cs, ce);
+                return;
+            }
+            p++;
+        }
+        if (colon < 0) {
+            this.scanLe = p;
+            this.scanCe = p;
+            this.scanColon = -1;
+            return;
+        }
+        boolean hasHash = false;
+        while (p < e) {
+            byte c = data[p];
+            if (c == '\n' || c == '\r') break;
+            if (c == '#') hasHash = true;
+            p++;
+        }
+        this.scanLe = p;
+        if (!hasHash) {
+            this.scanCe = p;
+            this.scanColon = colon;
+            return;
+        }
+        int ce = commentStart(data, cs, p);
+        this.scanCe = ce;
+        this.scanColon = colon < ce ? colon : findMappingColon(cs, ce);
+    }
+
     /** Advance past the current line (any of \n, \r\n, \r). Counts the line. */
     private void advanceLine() {
         while (pos < end && d[pos] != '\n' && d[pos] != '\r') pos++;
@@ -869,22 +1016,19 @@ final class YamlParser {
         String anchorName = null;
         int anchorInd = -1;
         for (;;) {
-            if (!skipBlankAndComments()) return JqNull.NULL;
+            int r = nextContentIndent();
+            if (r == -1) return JqNull.NULL;
             // A `%` line here is a misplaced directive: directives end at `---`
             // (suite MUS6/01 parity; `%` cannot start a plain scalar either).
             if (pos < end && d[pos] == '%') {
                 throw new YamlParseException("directive after document start marker", line);
             }
-            int ind = peekIndent();
+            boolean indClean = r >= 0;
+            int ind = indClean ? r : (-r - 2);
             if (ind < eff) return attachAnchor(JqNull.NULL, anchorName);
-            // Capture tab-cleanliness now: later branches consume the line.
-            boolean indClean = indentClean(ind);
-            if (isSeqEntry()) {
-                // Tab-indented block structure is rejected (suite 4EJS);
-                // flow/scalar lines stay tab-tolerant (suite 6CA3/DK95/00).
-                if (!indClean) {
-                    throw new YamlParseException("tabs are not allowed for indentation", line);
-                }
+            int cs = pos + ind;
+            byte c0 = d[cs];
+            if (indClean && isSeqEntryAt(cs)) {
                 // Adopt the sequence's own indent on first content (or throw
                 // for later documents, 2CMS parity).
                 if (first) {
@@ -897,8 +1041,16 @@ final class YamlParser {
                 outerValueAnchorPending = false;
                 return attachAnchor(parseBlockSeq(eff, nested), anchorName);
             }
-            int le = lineEnd(pos);
-            int kind = classifyLine(pos, le);
+            int kind;
+            if (c0 != '&' && c0 != '!' && c0 != '?' && c0 != '*' && c0 != '\''
+                    && c0 != '"' && c0 != '{' && c0 != '[' && c0 != ':'
+                    && c0 != '-' && c0 != '.') {
+                scanPlainLine(cs);
+                kind = scanColon >= 0 ? LINE_MAP : LINE_PLAIN;
+            } else {
+                int le = lineEnd(pos);
+                kind = classifyLine(pos, le);
+            }
             if (kind == LINE_MARKER) {
                 pos += ind;
                 break;
@@ -907,7 +1059,6 @@ final class YamlParser {
                 // A `- ` the spaces-only entry check rejected is tab-indented.
                 throw new YamlParseException("tabs are not allowed for indentation", line);
             }
-            byte c0 = pos + ind < le ? d[pos + ind] : 0;
             if (c0 != '&' && c0 != '!') {
                 if (anchorName != null && nested && ind < anchorInd) {
                     return JqNull.NULL;
@@ -1331,25 +1482,30 @@ final class YamlParser {
         try {
         var elems = JqArray.arrayBuilder(4);
         for (;;) {
-            if (!skipBlankAndComments()) break;
-            int lineStart = pos;
-            int ind = peekIndent();
-            if (ind < indent) break;
-            // Tab-indented entries are rejected (block-structure strictness).
-            if (!indentClean(ind)) {
+            int r = nextContentIndent();
+            if (r == -1) break;
+            if (r < -1) {
+                int ind = -r - 2;
+                if (ind < indent) break;
+                // Tab-indented entries are rejected (block-structure strictness).
                 throw new YamlParseException("tabs are not allowed for indentation", line);
             }
-            int sle = lineEnd(pos);
-            if (isMarkerAt(contentStart(d, pos, sle), sle)) break;
-            if (ind > indent || !isSeqEntry()) {
+            int ind = r;
+            if (ind < indent) break;
+            int lineStart = pos;
+            int cs = lineStart + ind;
+            byte lead = d[cs];
+            if ((lead == '-' && cs + 1 < end && d[cs + 1] == '-') || lead == '.') {
+                if (isMarkerAt(cs, lineEnd(cs))) break;
+            }
+            if (ind > indent || !isSeqEntryAt(cs)) {
                 // In value position a non-entry line ends the sequence for the
                 // outer block (suite 57H4/AZ63/RLU9/S9E8 parity); at statement
                 // level it is an error. Nothing consumed yet (pos at line start).
                 if (nested) break;
                 throw new YamlParseException("expected '-' sequence entry", line);
             }
-            pos += ind; // reach '-'
-            pos++; // consume '-'
+            pos = cs + 1; // consume '-'
             if (pos < end && (d[pos] == ' ' || d[pos] == '\t')) {
                 boolean tabSeparated = false;
                 while (pos < end && (d[pos] == ' ' || d[pos] == '\t')) {
@@ -1358,13 +1514,22 @@ final class YamlParser {
                 }
                 // Column (not absolute offset) of the item content, for nested indent
                 int dashCol = pos - lineStart;
-                if (!tabSeparated && pos < sle) {
+                if (!tabSeparated && pos < end && d[pos] != '\n' && d[pos] != '\r') {
                     byte c0 = d[pos];
                     if (c0 != '?' && c0 != '!' && c0 != '&' && c0 != '*'
                             && c0 != '{' && c0 != '[' && c0 != ':'
                             && c0 != '-' && c0 != '#' && c0 != '|' && c0 != '>') {
-                        int ce = commentStart(d, pos, sle);
-                        int colon = (c0 != '\'' && c0 != '"') ? findMappingColon(pos, ce) : -1;
+                        int sle, ce, colon;
+                        if (c0 != '\'' && c0 != '"') {
+                            scanPlainLine(pos);
+                            sle = scanLe;
+                            ce = scanCe;
+                            colon = scanColon;
+                        } else {
+                            sle = lineEnd(pos);
+                            ce = commentStart(d, pos, sle);
+                            colon = -1;
+                        }
                         if (colon >= 0) {
                             JqValue fastMap = tryParseInlineMapFast(pos, sle, ce, colon, dashCol, indent);
                             if (fastMap != null) {
@@ -1378,12 +1543,7 @@ final class YamlParser {
                                 int itemStart = pos;
                                 int savedPos = pos;
                                 int savedLine = line;
-                                pos = sle;
-                                if (pos < end) {
-                                    if (d[pos] == '\r' && pos + 1 < end && d[pos + 1] == '\n') pos++;
-                                    pos++;
-                                    line++;
-                                }
+                                advancePastEol(sle);
                                 JqValue fastScalar = tryParsePlainScalarFast(itemStart, ve, indent,
                                         indent, true, ce < sle);
                                 if (fastScalar != null) {
@@ -1437,9 +1597,10 @@ final class YamlParser {
     private JqValue nestedBlockOrNull(int indent, boolean sameIndentSeq) {
         int saved = pos;
         int savedLine = line;
-        if (skipBlankAndComments()) {
-            int li = peekIndent();
-            if (li > indent || (sameIndentSeq && li == indent && isSeqEntry())) {
+        int r = nextContentIndent();
+        if (r != -1) {
+            int li = r >= 0 ? r : (-r - 2);
+            if (li > indent || (sameIndentSeq && li == indent && r >= 0 && isSeqEntryAt(pos + li))) {
                 // Caller indent is passed through: anchor-only lines prefix the
                 // following node without establishing indent (U3XV/SKE5 parity).
                 return parseBlockNode(indent, true, true);
@@ -1559,47 +1720,95 @@ final class YamlParser {
     private JqObject parseBlockMap(int indent) {
         enterDepth();
         try {
-        var builder = JqObject.builder(8);
-        Set<String> seen = options.allowDuplicateKeys() ? null : new HashSet<>();
-        // Strict duplicate tracking lives in `seen`; while no merge has
-        // populated this scope, explicit keys are known-absent and skip
-        // the builder's own duplicate scan (issue #143). Null when
-        // lenient (checked put keeps last-wins replace there).
-        boolean[] merged = seen != null ? new boolean[1] : null;
+        boolean strict = !options.allowDuplicateKeys();
+        String[] expected = getPrevKeys(depth);
+        JqValue[] specVals = (expected != null && expected.length > 0 && expected.length <= SCHEMA_MAX_KEYS)
+                ? new JqValue[expected.length] : null;
+        int specMatched = 0;
+        JqObject.Builder builder = specVals == null ? JqObject.builder(8) : null;
+        Set<String> explicitKeys = null;
+        boolean pureUnique = specVals == null;
         for (;;) {
-            if (!skipBlankAndComments()) break;
-            int ind = peekIndent();
-            if (ind < indent) break;
-            // Tab-indented keys are rejected (suite 4EJS/DK95/06).
-            if (!indentClean(ind)) {
+            int r = nextContentIndent();
+            if (r == -1) break;
+            if (r < -1) {
+                int ind = -r - 2;
+                if (ind < indent) break;
+                // Tab-indented keys are rejected (suite 4EJS/DK95/06).
                 throw new YamlParseException("tabs are not allowed for indentation", line);
             }
+            int ind = r;
+            if (ind < indent) break;
             // Deeper keys are rejected (SnakeYAML parity: same-indent alignment
             // is required; cf. "mapping values are not allowed here")
             if (ind > indent) {
                 throw new YamlParseException("unexpected indentation in mapping", line);
             }
-            if (isSeqEntry()) {
+            int cs = pos + ind;
+            byte c0 = d[cs];
+            if (c0 == '-' && isSeqEntryAt(cs)) {
                 throw new YamlParseException("expected mapping key, found sequence entry", line);
             }
-            pos += ind;
-            // Marker check only (a full classify would rescan the line that
-            // splitKeyValue scans right after).
-            int mle = lineEnd(pos);
-            if (isMarkerAt(contentStart(d, pos, mle), mle)) break;
-            // Byte-range fast path for plain keys (jjq#96, no key substring).
-            int cs2 = contentStart(d, pos, mle);
-            byte c0 = d[cs2];
+            pos = cs;
+            if ((c0 == '-' || c0 == '.') && isMarkerAt(cs, lineEnd(cs))) break;
+            // Single-pass byte-range fast path for plain keys (no key/line substrings).
             if (c0 != '?' && c0 != '!' && c0 != '&' && c0 != '*' && c0 != '\''
-                    && c0 != '"' && c0 != '{' && c0 != '[' && c0 != ':'
-                    && parseBlockMapEntryFast(builder, seen, merged, cs2, mle, indent)) {
-                continue;
+                    && c0 != '"' && c0 != '{' && c0 != '[' && c0 != ':') {
+                scanPlainLine(cs);
+                int colon = scanColon;
+                int ce = scanCe;
+                int le = scanLe;
+                if (colon < 0) {
+                    throw new YamlParseException("expected ':' in mapping entry", line);
+                }
+                int ks = cs, ke = colon;
+                while (ke > ks && (d[ke - 1] == ' ' || d[ke - 1] == '\t')) ke--;
+                if (ke > ks && !(ke - ks == 2 && d[ks] == '<' && d[ks + 1] == '<')) {
+                    int vs = colon + 1, ve = ce;
+                    while (vs < ve && (d[vs] == ' ' || d[vs] == '\t')) vs++;
+                    while (ve > vs && (d[ve - 1] == ' ' || d[ve - 1] == '\t')) ve--;
+                    boolean commented = ce < le;
+                    if (specVals != null) {
+                        if (specMatched < expected.length
+                                && asciiKeyMatches(d, ks, ke, expected[specMatched])) {
+                            advancePastEol(le);
+                            specVals[specMatched++] = parseBlockMapFastValue(vs, ve, indent, commented);
+                            continue;
+                        }
+                        builder = materializeSpecBuilder(expected, specVals, specMatched);
+                        specVals = null;
+                        pureUnique = false;
+                    }
+                    String key = JqValues.probeFieldName(d, ks, ke, probeHash);
+                    boolean freshUnique = false;
+                    if (key == null) {
+                        key = admitKey(
+                                new String(d, ks, ke - ks, java.nio.charset.StandardCharsets.UTF_8),
+                                probeHash[0]);
+                        freshUnique = lastKeyWasFresh;
+                    }
+                    if (!freshUnique) pureUnique = false;
+                    int keyLine = line;
+                    advancePastEol(le);
+                    JqValue value = parseBlockMapFastValue(vs, ve, indent, commented);
+                    if (pureUnique) {
+                        builder.putUnchecked(key, value);
+                    } else {
+                        putExplicitMapEntry(builder, strict, explicitKeys, key, value, keyLine);
+                    }
+                    continue;
+                }
             }
+            if (specVals != null) {
+                builder = materializeSpecBuilder(expected, specVals, specMatched);
+                specVals = null;
+            }
+            pureUnique = false;
             String rawRest = readLine();
             String rawLine = stripLine(rawRest);
             if (rawLine.isEmpty()) continue;
             if (rawLine.equals("?") || rawLine.startsWith("? ") || rawLine.startsWith("?\t")) {
-                parseExplicitEntry(builder, seen, merged, rawLine, rawRest, indent);
+                explicitKeys = parseExplicitEntry(builder, strict, explicitKeys, rawLine, rawRest, indent);
                 continue;
             }
             if (rawLine.equals(":") || rawLine.startsWith(": ")) {
@@ -1608,38 +1817,127 @@ final class YamlParser {
             MapEntry entry = splitKeyValue(rawLine);
             String key = unquoteKey(entry.key());
             if ("<<".equals(key)) {
-                applyMerge(builder, merged, entry.value(), indent);
+                if (strict && explicitKeys == null) explicitKeys = initExplicitKeys(builder);
+                applyMerge(builder::put, entry.value(), indent);
                 continue;
             }
-            if (seen != null && !seen.add(key)) {
-                throw new JqYamlException(key, line - 1);
-            }
-            putMapEntry(builder, merged, key,
-                    parseMapValue(entry.value(), indent, hasTrailingComment(rawRest)));
+            int keyLine = line - 1;
+            JqValue value = parseMapValue(entry.value(), indent, hasTrailingComment(rawRest));
+            putExplicitMapEntry(builder, strict, explicitKeys, key, value, keyLine);
         }
-        return shareKeys((JqObject) builder.build());
+        if (specVals != null) {
+            if (specMatched == expected.length) {
+                return JqObject.ofArrays(expected, specVals, specMatched);
+            }
+            if (specMatched == 0) return JqObject.EMPTY;
+            String[] ks = Arrays.copyOf(expected, specMatched);
+            JqValue[] vs = Arrays.copyOf(specVals, specMatched);
+            setPrevKeys(depth, ks);
+            return JqObject.ofArrays(ks, vs, specMatched);
+        }
+        return finishBlockMap(builder, depth);
         } finally {
             exitDepth();
         }
     }
 
-    /**
-     * Adopt a shared key array for a just-built mapping when its keys match
-     * the previous mapping by reference (jjq#96/#99 follow-up). Misses pay one
-     * indexed scan; the snapshot copy happens once per distinct shape.
-     */
-    private JqObject shareKeys(JqObject obj) {
-        int n = obj.size();
-        String[] prev = previousKeys;
-        if (prev != null && prev.length == n) {
-            int i = 0;
-            while (i < n && prev[i] == obj.keyAt(i)) i++;
-            if (i == n) return obj.withSharedKeys(prev);
+    private JqValue parseBlockMapFastValue(int vs, int ve, int indent, boolean commented) {
+        if (vs >= ve) {
+            return nestedBlockOrNull(indent, true);
         }
-        String[] snap = new String[n];
-        for (int i = 0; i < n; i++) snap[i] = obj.keyAt(i);
-        previousKeys = snap;
-        return obj;
+        JqValue fast = tryParsePlainScalarFast(vs, ve, indent, Integer.MAX_VALUE, true, commented);
+        return fast != null ? fast
+                : parseMapValue(new String(d, vs, ve - vs, java.nio.charset.StandardCharsets.UTF_8),
+                        indent, commented);
+    }
+
+    private JqValue parseInlineMapFastValue(int vs, int ve, int keyCol, int parentIndent,
+            boolean commented) {
+        if (vs >= ve) {
+            return nestedBlockOrNull(keyCol, true);
+        }
+        JqValue fast = tryParsePlainScalarFast(vs, ve, parentIndent,
+                Integer.MAX_VALUE, true, commented);
+        return fast != null ? fast
+                : parseInlineMapValue(
+                        new String(d, vs, ve - vs, java.nio.charset.StandardCharsets.UTF_8),
+                        keyCol, parentIndent, commented);
+    }
+
+    private String[] getPrevKeys(int d) {
+        return prevKeysByDepth != null && d > 0 && d <= SCHEMA_CACHE_DEPTHS
+                ? prevKeysByDepth[d - 1] : null;
+    }
+
+    private void setPrevKeys(int d, String[] keys) {
+        if (d <= 0 || d > SCHEMA_CACHE_DEPTHS || keys.length == 0 || keys.length > SCHEMA_MAX_KEYS) {
+            return;
+        }
+        if (prevKeysByDepth == null) prevKeysByDepth = new String[SCHEMA_CACHE_DEPTHS][];
+        prevKeysByDepth[d - 1] = keys;
+    }
+
+    private static boolean asciiKeyMatches(byte[] data, int ks, int ke, String expected) {
+        int len = ke - ks;
+        if (len != expected.length()) return false;
+        for (int i = 0; i < len; i++) {
+            char ch = expected.charAt(i);
+            if (ch >= 0x80 || (byte) ch != data[ks + i]) return false;
+        }
+        return true;
+    }
+
+    private static JqObject.Builder materializeSpecBuilder(String[] expected, JqValue[] vals, int count) {
+        var builder = JqObject.builder(Math.max(count + 4, expected.length));
+        for (int i = 0; i < count; i++) {
+            builder.putUnchecked(expected[i], vals[i]);
+        }
+        return builder;
+    }
+
+    /**
+     * Finalize a builder-constructed mapping, adopting the depth-cached shared
+     * key array directly (single {@link JqObject} allocation) when reference-identical,
+     * or caching a snapshot for subsequent mappings at this depth.
+     */
+    private JqObject finishBlockMap(JqObject.Builder builder, int d) {
+        int n = builder.size();
+        if (n == 0) return JqObject.EMPTY;
+        String[] prev = getPrevKeys(d);
+        if (prev != null && builder.keysMatchReference(prev)) {
+            return builder.buildWithSharedKeys(prev);
+        }
+        if (n <= SCHEMA_MAX_KEYS && d > 0 && d <= SCHEMA_CACHE_DEPTHS) {
+            String[] snap = builder.copyKeys();
+            setPrevKeys(d, snap);
+            return builder.buildWithSharedKeys(snap);
+        }
+        return builder.build();
+    }
+
+    private static Set<String> initExplicitKeys(JqObject.Builder builder) {
+        int n = builder.size();
+        Set<String> set = new HashSet<>(Math.max(8, n * 2));
+        for (int i = 0; i < n; i++) {
+            set.add(builder.keyAt(i));
+        }
+        return set;
+    }
+
+    private static void putExplicitMapEntry(JqObject.Builder builder, boolean strict,
+            Set<String> explicitKeys, String key, JqValue value, int keyLine) {
+        if (explicitKeys != null) {
+            if (!explicitKeys.add(key)) {
+                throw new JqYamlException(key, keyLine);
+            }
+            builder.put(key, value);
+        } else if (strict) {
+            if (!builder.putIfAbsent(key, value)) {
+                throw new JqYamlException(key, keyLine);
+            }
+        } else {
+            builder.put(key, value);
+        }
     }
 
     /**
@@ -1649,20 +1947,21 @@ final class YamlParser {
     private JqValue parseInlineMap(String firstLine, int keyCol, int parentIndent, boolean firstCommented) {
         enterDepth();
         try {
+        boolean strict = !options.allowDuplicateKeys();
         var builder = JqObject.builder(4);
-        Set<String> seen = options.allowDuplicateKeys() ? null : new HashSet<>();
-        boolean[] merged = seen != null ? new boolean[1] : null;
+        Set<String> explicitKeys = null;
         MapEntry first = splitKeyValue(firstLine);
         String key = unquoteKey(first.key());
         if ("<<".equals(key)) {
-            applyMerge(builder, merged, first.value(), parentIndent);
+            if (strict) explicitKeys = new HashSet<>();
+            applyMerge(builder::put, first.value(), parentIndent);
         } else {
-            if (seen != null) seen.add(key);
-            putMapEntry(builder, merged, key,
-                    parseInlineMapValue(first.value(), keyCol, parentIndent, firstCommented));
+            int keyLine = line - 1;
+            JqValue val = parseInlineMapValue(first.value(), keyCol, parentIndent, firstCommented);
+            putExplicitMapEntry(builder, strict, explicitKeys, key, val, keyLine);
         }
-        parseInlineMapEntries(builder, seen, merged, keyCol, parentIndent);
-        return shareKeys((JqObject) builder.build());
+        parseInlineMapEntries(builder, strict, explicitKeys, false, keyCol, parentIndent);
+        return finishBlockMap(builder, depth);
         } finally {
             exitDepth();
         }
@@ -1681,154 +1980,201 @@ final class YamlParser {
         while (ke > ks && (d[ke - 1] == ' ' || d[ke - 1] == '\t')) ke--;
         if (ke <= ks) return null;
         byte k0 = d[ks];
-        // Mirror inlineMapStart: flow, sequence-dash, comment and explicit-key
+        // Mirror inlineMapStart: flow, sequence-dash, comment, merge and explicit-key
         // shapes go through the String path (which handles all their rules).
         if (k0 == '[' || k0 == '{' || k0 == '#' || k0 == '-'
-                || (k0 == '?' && ke - ks >= 2 && d[ks + 1] == ' ')) {
+                || (k0 == '?' && ke - ks >= 2 && d[ks + 1] == ' ')
+                || (ke - ks == 2 && k0 == '<' && d[ks + 1] == '<')) {
             return null;
         }
-        int savedPos = pos;
-        int savedLine = line;
         enterDepth();
         try {
-        var builder = JqObject.builder(4);
-        Set<String> seen = options.allowDuplicateKeys() ? null : new HashSet<>();
-        boolean[] merged = seen != null ? new boolean[1] : null;
-        if (!parseInlineMapEntryFastRange(builder, seen, merged, colon, ce, ks, ke, le,
-                keyCol, parentIndent)) {
-            pos = savedPos;
-            line = savedLine;
-            return null;
+        boolean strict = !options.allowDuplicateKeys();
+        int vs = colon + 1, ve = ce;
+        while (vs < ve && (d[vs] == ' ' || d[vs] == '\t')) vs++;
+        while (ve > vs && (d[ve - 1] == ' ' || d[ve - 1] == '\t')) ve--;
+        boolean commented = ce < le;
+        String[] expected = getPrevKeys(depth);
+        if (expected != null && expected.length > 0 && expected.length <= SCHEMA_MAX_KEYS
+                && asciiKeyMatches(d, ks, ke, expected[0])) {
+            JqValue[] specVals = new JqValue[expected.length];
+            advancePastEol(le);
+            specVals[0] = parseInlineMapFastValue(vs, ve, keyCol, parentIndent, commented);
+            return parseInlineMapEntriesSpec(expected, specVals, 1, strict, keyCol, parentIndent);
         }
-        parseInlineMapEntries(builder, seen, merged, keyCol, parentIndent);
-        return shareKeys((JqObject) builder.build());
+        var builder = JqObject.builder(4);
+        String key = JqValues.probeFieldName(d, ks, ke, probeHash);
+        boolean pureUnique = false;
+        if (key == null) {
+            key = admitKey(new String(d, ks, ke - ks, java.nio.charset.StandardCharsets.UTF_8),
+                    probeHash[0]);
+            pureUnique = lastKeyWasFresh;
+        }
+        advancePastEol(le);
+        JqValue value = parseInlineMapFastValue(vs, ve, keyCol, parentIndent, commented);
+        builder.putUnchecked(key, value); // first entry is always unique
+        parseInlineMapEntries(builder, strict, null, pureUnique, keyCol, parentIndent);
+        return finishBlockMap(builder, depth);
         } finally {
             exitDepth();
         }
     }
 
     /**
-     * Parse the continuation entries of an inline mapping: following lines at
-     * exactly {@code keyCol} belong to the same mapping. Plain entries take
-     * {@link #parseInlineMapEntryFast}; special entries fall back to the
-     * String path.
+     * Speculative continuation loop for inline mappings matching the depth-cached
+     * key schema directly from raw UTF-8 bytes without allocating a Builder or
+     * probing the intern table. On any mismatch, materializes a Builder from the
+     * matched prefix and finishes via {@link #parseInlineMapEntries}.
      */
-    private void parseInlineMapEntries(JqObject.Builder builder, Set<String> seen,
-            boolean[] merged, int keyCol, int parentIndent) {
+    private JqObject parseInlineMapEntriesSpec(String[] expected, JqValue[] specVals, int matched,
+            boolean strict, int keyCol, int parentIndent) {
         for (;;) {
             int saved = pos;
             int savedLine = line;
-            if (!skipBlankAndComments() || peekIndent() < keyCol || isSeqEntry()) {
+            int r = nextContentIndent();
+            if (r == -1) {
                 pos = saved;
                 line = savedLine;
                 break;
             }
-            int li = peekIndent();
+            int li = r >= 0 ? r : (-r - 2);
+            if (li < keyCol || (r >= 0 && isSeqEntryAt(pos + li))) {
+                pos = saved;
+                line = savedLine;
+                break;
+            }
+            if (li > keyCol) {
+                throw new YamlParseException("unexpected indentation in mapping", line);
+            }
+            int cs2 = pos + li;
+            byte c0 = d[cs2];
+            if ((c0 == '-' || c0 == '.') && isMarkerAt(cs2, lineEnd(cs2))) {
+                pos = saved;
+                line = savedLine;
+                break;
+            }
+            if (c0 != '?' && c0 != '!' && c0 != '&' && c0 != '*'
+                    && c0 != '\'' && c0 != '"' && c0 != '{' && c0 != '[' && c0 != ':') {
+                scanPlainLine(cs2);
+                int colon = scanColon;
+                int ce = scanCe;
+                int le = scanLe;
+                if (colon >= 0) {
+                    int ks = cs2, ke = colon;
+                    while (ke > ks && (d[ke - 1] == ' ' || d[ke - 1] == '\t')) ke--;
+                    if (ke > ks && matched < expected.length
+                            && asciiKeyMatches(d, ks, ke, expected[matched])) {
+                        int vs = colon + 1, ve = ce;
+                        while (vs < ve && (d[vs] == ' ' || d[vs] == '\t')) vs++;
+                        while (ve > vs && (d[ve - 1] == ' ' || d[ve - 1] == '\t')) ve--;
+                        advancePastEol(le);
+                        specVals[matched++] = parseInlineMapFastValue(vs, ve, keyCol, parentIndent,
+                                ce < le);
+                        continue;
+                    }
+                }
+            }
+            // Mismatch or special line: restore to line start, materialize Builder, finish normally.
+            pos = saved;
+            line = savedLine;
+            var builder = materializeSpecBuilder(expected, specVals, matched);
+            parseInlineMapEntries(builder, strict, null, false, keyCol, parentIndent);
+            return finishBlockMap(builder, depth);
+        }
+        if (matched == expected.length) {
+            return JqObject.ofArrays(expected, specVals, matched);
+        }
+        String[] ks = Arrays.copyOf(expected, matched);
+        JqValue[] vs = Arrays.copyOf(specVals, matched);
+        setPrevKeys(depth, ks);
+        return JqObject.ofArrays(ks, vs, matched);
+    }
+
+    /**
+     * Parse the continuation entries of an inline mapping: following lines at
+     * exactly {@code keyCol} belong to the same mapping. Plain entries use
+     * {@link #scanPlainLine}; special entries fall back to the String path.
+     */
+    private void parseInlineMapEntries(JqObject.Builder builder, boolean strict,
+            Set<String> explicitKeys, boolean pureUnique, int keyCol, int parentIndent) {
+        for (;;) {
+            int saved = pos;
+            int savedLine = line;
+            int r = nextContentIndent();
+            if (r == -1) {
+                pos = saved;
+                line = savedLine;
+                break;
+            }
+            int li = r >= 0 ? r : (-r - 2);
+            if (li < keyCol || (r >= 0 && isSeqEntryAt(pos + li))) {
+                pos = saved;
+                line = savedLine;
+                break;
+            }
             // Deeper entries are rejected (SnakeYAML parity, like parseBlockMap)
             if (li > keyCol) {
                 throw new YamlParseException("unexpected indentation in mapping", line);
             }
-            pos += li;
-            int mle2 = lineEnd(pos);
-            int cs2 = contentStart(d, pos, mle2);
-            if (isMarkerAt(cs2, mle2)) {
+            int cs2 = pos + li;
+            byte c0 = d[cs2];
+            if ((c0 == '-' || c0 == '.') && isMarkerAt(cs2, lineEnd(cs2))) {
                 pos = saved;
                 line = savedLine;
                 break;
             }
-            if (cs2 < mle2) {
-                byte c0 = d[cs2];
-                if (c0 != '?' && c0 != '!' && c0 != '&' && c0 != '*'
-                        && c0 != '\'' && c0 != '"' && c0 != '{' && c0 != '['
-                        && c0 != ':'
-                        && parseInlineMapEntryFast(builder, seen, merged, cs2, mle2,
-                                keyCol, parentIndent)) {
+            pos = cs2;
+            if (c0 != '?' && c0 != '!' && c0 != '&' && c0 != '*'
+                    && c0 != '\'' && c0 != '"' && c0 != '{' && c0 != '[' && c0 != ':') {
+                scanPlainLine(cs2);
+                int colon = scanColon;
+                int ce = scanCe;
+                int le = scanLe;
+                if (colon < 0) {
+                    throw new YamlParseException("expected ':' in mapping entry", line);
+                }
+                int ks = cs2, ke = colon;
+                while (ke > ks && (d[ke - 1] == ' ' || d[ke - 1] == '\t')) ke--;
+                if (ke > ks && !(ke - ks == 2 && d[ks] == '<' && d[ks + 1] == '<')) {
+                    int vs = colon + 1, ve = ce;
+                    while (vs < ve && (d[vs] == ' ' || d[vs] == '\t')) vs++;
+                    while (ve > vs && (d[ve - 1] == ' ' || d[ve - 1] == '\t')) ve--;
+                    String key = JqValues.probeFieldName(d, ks, ke, probeHash);
+                    boolean freshUnique = false;
+                    if (key == null) {
+                        key = admitKey(
+                                new String(d, ks, ke - ks, java.nio.charset.StandardCharsets.UTF_8),
+                                probeHash[0]);
+                        freshUnique = lastKeyWasFresh;
+                    }
+                    if (!freshUnique) pureUnique = false;
+                    int keyLine = line;
+                    advancePastEol(le);
+                    JqValue value = parseInlineMapFastValue(vs, ve, keyCol, parentIndent, ce < le);
+                    if (pureUnique) {
+                        builder.putUnchecked(key, value);
+                    } else {
+                        putExplicitMapEntry(builder, strict, explicitKeys, key, value, keyLine);
+                    }
                     continue;
                 }
             }
+            pureUnique = false;
             String rawRest2 = readLine();
             String rawLine = stripLine(rawRest2);
             if (rawLine.isEmpty()) continue;
             MapEntry entry = splitKeyValue(rawLine);
             String k = unquoteKey(entry.key());
             if ("<<".equals(k)) {
-                applyMerge(builder, merged, entry.value(), parentIndent);
+                if (strict && explicitKeys == null) explicitKeys = initExplicitKeys(builder);
+                applyMerge(builder::put, entry.value(), parentIndent);
                 continue;
             }
-            if (seen != null && !seen.add(k)) {
-                throw new JqYamlException(k, line - 1);
-            }
-            putMapEntry(builder, merged, k, parseInlineMapValue(entry.value(), keyCol, parentIndent,
-                    hasTrailingComment(rawRest2)));
+            int keyLine = line - 1;
+            JqValue val = parseInlineMapValue(entry.value(), keyCol, parentIndent,
+                    hasTrailingComment(rawRest2));
+            putExplicitMapEntry(builder, strict, explicitKeys, k, val, keyLine);
         }
-    }
-
-    /**
-     * Byte-range fast path for plain {@code key: value} continuation lines of
-     * an inline ({@code - key: value}) mapping. Mirrors
-     * {@link #parseBlockMapEntryFast} (no line String, no key/value
-     * substrings for deferred plain values, no MapEntry) while preserving
-     * inline-map value semantics: scalar block headers use the key column and
-     * empty values nest at the key column. Returns false without consuming
-     * the line for special or ambiguous entries so the caller's String path
-     * produces identical results and errors.
-     */
-    private boolean parseInlineMapEntryFast(JqObject.Builder builder,
-            Set<String> seen, boolean[] merged, int cs, int le, int keyCol, int parentIndent) {
-        int ce = commentStart(d, cs, le);
-        int i = findMappingColon(cs, ce);
-        if (i < 0) {
-            throw new YamlParseException("expected ':' in mapping entry", line);
-        }
-        int ks = cs, ke = i;
-        while (ke > ks && (d[ke - 1] == ' ' || d[ke - 1] == '\t')) ke--;
-        return parseInlineMapEntryFastRange(builder, seen, merged, i, ce, ks, ke, le,
-                keyCol, parentIndent);
-    }
-
-    private boolean parseInlineMapEntryFastRange(JqObject.Builder builder,
-            Set<String> seen, boolean[] merged, int colon, int ce, int ks, int ke, int le,
-            int keyCol, int parentIndent) {
-        if (ke <= ks) return false;
-        int vs = colon + 1, ve = ce;
-        while (vs < ve && (d[vs] == ' ' || d[vs] == '\t')) vs++;
-        while (ve > vs && (d[ve - 1] == ' ' || d[ve - 1] == '\t')) ve--;
-        String key = JqValues.probeFieldName(d, ks, ke, probeHash);
-        if (key == null) {
-            key = admitKey(new String(d, ks, ke - ks, java.nio.charset.StandardCharsets.UTF_8),
-                    probeHash[0]);
-        }
-        boolean commented = ce < le;
-        // Consume the entry line BEFORE parsing the value (nested parsing
-        // reports absolute lines and sees following continuation lines,
-        // mirroring readLine).
-        pos = le;
-        if (pos < end) {
-            if (d[pos] == '\r' && pos + 1 < end && d[pos + 1] == '\n') pos++;
-            pos++;
-            line++;
-        }
-        if ("<<".equals(key)) {
-            applyMerge(builder, merged,
-                    new String(d, vs, ve - vs, java.nio.charset.StandardCharsets.UTF_8), parentIndent);
-        } else {
-            if (seen != null && !seen.add(key)) {
-                throw new JqYamlException(key, line - 1);
-            }
-            JqValue value;
-            if (vs >= ve) {
-                value = nestedBlockOrNull(keyCol, true);
-            } else {
-                JqValue fast = tryParsePlainScalarFast(vs, ve, parentIndent,
-                        Integer.MAX_VALUE, true, commented);
-                value = fast != null ? fast
-                        : parseInlineMapValue(
-                                new String(d, vs, ve - vs, java.nio.charset.StandardCharsets.UTF_8),
-                                keyCol, parentIndent, commented);
-            }
-            putMapEntry(builder, merged, key, value);
-        }
-        return true;
     }
 
     /**
@@ -1855,8 +2201,8 @@ final class YamlParser {
      * a complex key. A following `:` line at the same indent (blank and
      * comment lines skipped) supplies the value, else null.
      */
-    private void parseExplicitEntry(JqObject.Builder builder,
-            Set<String> seen, boolean[] merged, String rawLine, String rawRest, int indent) {
+    private Set<String> parseExplicitEntry(JqObject.Builder builder,
+            boolean strict, Set<String> explicitKeys, String rawLine, String rawRest, int indent) {
         String keyFirst = rawLine.length() == 1 ? "" : rawLine.substring(1).strip();
         // A `- ` entry cannot be an explicit key (suite Y79Y/007).
         if (keyFirst.equals("-") || keyFirst.startsWith("- ") || keyFirst.startsWith("-\t")) {
@@ -1906,13 +2252,12 @@ final class YamlParser {
         }
         if ("<<".equals(key)) {
             if (hasValue) {
-                applyMerge(builder, merged, vtext, indent);
+                if (strict && explicitKeys == null) explicitKeys = initExplicitKeys(builder);
+                applyMerge(builder::put, vtext, indent);
             }
-            return;
+            return explicitKeys;
         }
-        if (seen != null && !seen.add(key)) {
-            throw new JqYamlException(key, line - 1);
-        }
+        int keyLine = line - 1;
         JqValue value;
         if (!hasValue) {
             value = JqNull.NULL;
@@ -1921,7 +2266,8 @@ final class YamlParser {
         } else {
             value = parseMapValue(vtext, indent, commentedValue);
         }
-        putMapEntry(builder, merged, key, value);
+        putExplicitMapEntry(builder, strict, explicitKeys, key, value, keyLine);
+        return explicitKeys;
     }
 
     /**
@@ -1948,6 +2294,15 @@ final class YamlParser {
      * {@link #stripComment(String)} (quote- and escape-aware, no allocation).
      */
     private static int commentStart(byte[] d, int s, int e) {
+        // Fast path: lines with no '#' skip the full YAML 1.2 state machine.
+        boolean hasHash = false;
+        for (int i = s; i < e; i++) {
+            if (d[i] == '#') {
+                hasHash = true;
+                break;
+            }
+        }
+        if (!hasHash) return e;
         boolean sq = false, dq = false, esc = false;
         boolean nodeStart = true, inPlain = false, inProperty = false;
         int flowDepth = 0;
@@ -2048,69 +2403,6 @@ final class YamlParser {
             if (d[k] == '\t') return true;
         }
         return false;
-    }
-
-    /**
-     * Fast path for plain `key: value` map lines on byte ranges (jjq#96): the
-     * key interns from the source range (no key substring), the value takes
-     * one substring, and no line String materializes. Returns false (caller
-     * runs the String path) for quoted/tagged/anchor/flow/explicit/colon
-     * lines, gap-tailed values, and missing separators — all with identical
-     * errors. Fully consumes the line on success.
-     */
-    private boolean parseBlockMapEntryFast(JqObject.Builder builder,
-            Set<String> seen, boolean[] merged, int cs, int le, int indent) {
-        int ce = commentStart(d, cs, le);
-        int i = findMappingColon(cs, ce);
-        if (i < 0) {
-            // Same error as splitKeyValue (which reports line-1 post-readLine;
-            // nothing is consumed yet here, so plain `line`).
-            throw new YamlParseException("expected ':' in mapping entry", line);
-        }
-        int ks = cs, ke = i;
-        while (ke > ks && (d[ke - 1] == ' ' || d[ke - 1] == '\t')) ke--;
-        if (ke <= ks) return false;
-        int vs = i + 1, ve = ce;
-        while (vs < ve && (d[vs] == ' ' || d[vs] == '\t')) vs++;
-        while (ve > vs && (d[ve - 1] == ' ' || d[ve - 1] == '\t')) ve--;
-        // Second-sighting admission: probe the shared table first (repeat
-        // schemas hit with zero allocation, exactly as before); on a miss,
-        // materialize (retained by the document regardless) and intern only
-        // keys already seen once — unique keys never touch the table.
-        String key = JqValues.probeFieldName(d, ks, ke, probeHash);
-        if (key == null) {
-            key = admitKey(new String(d, ks, ke - ks, java.nio.charset.StandardCharsets.UTF_8),
-                    probeHash[0]);
-        }
-        boolean commented = ce < le;
-        // Consume the entry line BEFORE parsing the value (nested parsing
-        // reports absolute lines, mirroring readLine).
-        pos = le;
-        if (pos < end) {
-            if (d[pos] == '\r' && pos + 1 < end && d[pos + 1] == '\n') pos++;
-            pos++;
-            line++;
-        }
-        if ("<<".equals(key)) {
-            applyMerge(builder, merged,
-                    new String(d, vs, ve - vs, java.nio.charset.StandardCharsets.UTF_8), indent);
-        } else {
-            if (seen != null && !seen.add(key)) {
-                throw new JqYamlException(key, line - 1);
-            }
-            JqValue value;
-            if (vs >= ve) {
-                value = nestedBlockOrNull(indent, true);
-            } else {
-                JqValue fast = tryParsePlainScalarFast(vs, ve, indent,
-                        Integer.MAX_VALUE, true, commented);
-                value = fast != null ? fast
-                        : parseMapValue(new String(d, vs, ve - vs, java.nio.charset.StandardCharsets.UTF_8),
-                                indent, commented);
-            }
-            putMapEntry(builder, merged, key, value);
-        }
-        return true;
     }
 
     /**
@@ -2312,6 +2604,41 @@ final class YamlParser {
      * {@code foldSeqIndent} (AB8U parity); map values never fold them.
      */
     private boolean valueContinues(int indent, int foldSeqIndent, boolean plainStrict) {
+        int p = pos;
+        int e = end;
+        byte[] data = this.d;
+        int limit = plainStrict ? Math.min(indent, foldSeqIndent) : indent - 1;
+        // Inline fast peek: skip blank/comment lines and return false immediately
+        // when the next content line has <= limit leading spaces (no save/restore).
+        while (p < e) {
+            int sp = 0;
+            while (p + sp < e && data[p + sp] == ' ') {
+                sp++;
+                if (sp > limit) break;
+            }
+            int q = p + sp;
+            if (q >= e) return false;
+            byte c = data[q];
+            if (c == '\n') {
+                p = q + 1;
+                continue;
+            }
+            if (c == '\r') {
+                p = (q + 1 < e && data[q + 1] == '\n') ? q + 2 : q + 1;
+                continue;
+            }
+            if (c == '#') {
+                p = q + 1;
+                while (p < e && data[p] != '\n' && data[p] != '\r') p++;
+                if (p < e) {
+                    p = (data[p] == '\r' && p + 1 < e && data[p + 1] == '\n') ? p + 2 : p + 1;
+                }
+                continue;
+            }
+            if (sp <= limit && c != '\t') return false;
+            break;
+        }
+        if (p >= e) return false;
         int saved = pos;
         int savedLine = line;
         try {
@@ -2477,23 +2804,60 @@ final class YamlParser {
         for (int i = 0; i < SEEN_PROBES; i++) {
             int slot = (s + i) & mask;
             int v = table[slot];
-            if (v == m) return JqValues.internFieldName(raw); // repeat — admit
+            if (v == m) {
+                lastKeyWasFresh = false;
+                return JqValues.internFieldName(raw); // repeat — admit
+            }
             if (v == 0) {
                 table[slot] = m;
+                lastKeyWasFresh = !seenKeyEvicted;
                 return raw;
             }
         }
-        // Window full of other keys: evict the last slot and treat as first
-        // sighting (records the key, so a near-term repeat still admits).
+        // Probe window full: grow up to SEEN_MAX_CAPACITY while eviction-free
+        // so large flat unique-key maps skip Builder's hash index.
+        if (!seenKeyEvicted && table.length < SEEN_MAX_CAPACITY && growSeenKeyTable(m)) {
+            lastKeyWasFresh = true;
+            return raw;
+        }
+        // Fallback: evict the last slot and disable unchecked first-sighting shortcut.
+        seenKeyEvicted = true;
+        lastKeyWasFresh = false;
         table[(s + SEEN_PROBES - 1) & mask] = m;
         return raw;
+    }
+
+    private boolean growSeenKeyTable(int pendingHash) {
+        int[] old = seenKeyHashes;
+        int newCap = old.length << 1;
+        int newMask = newCap - 1;
+        int[] grown = new int[newCap];
+        for (int v : old) {
+            if (v == 0) continue;
+            if (!insertSeenHash(grown, newMask, v)) return false;
+        }
+        if (!insertSeenHash(grown, newMask, pendingHash)) return false;
+        seenKeyHashes = grown;
+        seenMask = newMask;
+        return true;
+    }
+
+    private static boolean insertSeenHash(int[] table, int mask, int m) {
+        int s = mixHash(m) & mask;
+        for (int i = 0; i < SEEN_PROBES; i++) {
+            int slot = (s + i) & mask;
+            if (table[slot] == 0) {
+                table[slot] = m;
+                return true;
+            }
+        }
+        return false;
     }
 
     private static int seenTableSize(int len) {
         if (len <= 2048) return 256;
         if (len <= 8192) return 1024;
-        if (len <= 32768) return 4096;
-        return SEEN_KEY_HASHES;
+        return 4096;
     }
 
     /** Multiplicative hash spread (same construction as the intern tables). */
@@ -2650,26 +3014,6 @@ final class YamlParser {
             }
             pos++;
         }
-    }
-
-    /**
-     * Strict explicit-key insert (issue #143): while no merge has populated
-     * this scope, the key is known-absent — the strict seen-check above
-     * threw on any explicit duplicate — so the builder's own duplicate
-     * scan is skipped. Any merge in scope (or lenient mode, {@code merged}
-     * null) falls back to checked put, preserving explicit-over-merged
-     * and merge-over-explicit replace behavior exactly.
-     */
-    private static void putMapEntry(JqObject.Builder builder, boolean[] merged,
-            String key, JqValue value) {
-        if (merged != null && !merged[0]) builder.putUnchecked(key, value);
-        else builder.put(key, value);
-    }
-
-    /** Apply a `<<` merge value (alias or sequence of aliases to mappings). */
-    private void applyMerge(JqObject.Builder builder, boolean[] merged, String inline, int indent) {
-        if (merged != null) merged[0] = true;
-        applyMerge(builder::put, inline, indent);
     }
 
     /** Merge-expansion into list assembly (replace-in-place, like Builder.put). */
@@ -3478,11 +3822,11 @@ final class YamlParser {
         try {
         checkFlowText(text);
         FlowCursor c = new FlowCursor(text, 1);
-        var builder = JqObject.builder(4);
-        Set<String> seen = options.allowDuplicateKeys() ? null : new HashSet<>();
-        boolean[] merged = seen != null ? new boolean[1] : null;
         c.skipWs();
-        if (c.peek() == '}') return builder.build();
+        if (c.peek() == '}') return JqObject.EMPTY;
+        boolean strict = !options.allowDuplicateKeys();
+        var builder = JqObject.builder(4);
+        Set<String> explicitKeys = null;
         for (;;) {
             c.skipWs();
             String key = c.flowKey();
@@ -3499,12 +3843,10 @@ final class YamlParser {
                 value = c.flowValue();
             }
             if ("<<".equals(key)) {
-                mergeFlowValue(builder, merged, value);
+                if (strict && explicitKeys == null) explicitKeys = initExplicitKeys(builder);
+                mergeFlowValue(builder, value);
             } else {
-                if (seen != null && !seen.add(key)) {
-                    throw new JqYamlException(key, line);
-                }
-                putMapEntry(builder, merged, key, value);
+                putExplicitMapEntry(builder, strict, explicitKeys, key, value, line);
             }
             c.skipWs();
             char ch = c.next();
@@ -3519,14 +3861,13 @@ final class YamlParser {
                 break;
             }
         }
-        return builder.build();
+        return finishBlockMap(builder, depth);
         } finally {
             exitDepth();
         }
     }
 
-    private void mergeFlowValue(JqObject.Builder builder, boolean[] merged, JqValue value) {
-        if (merged != null) merged[0] = true;
+    private void mergeFlowValue(JqObject.Builder builder, JqValue value) {
         if (value instanceof JqObject obj) {
             obj.forEach(builder::put);
         } else if (value instanceof JqArray arr) {
@@ -3860,14 +4201,14 @@ final class YamlParser {
         JqValue parseFlowMapRest() {
             enterDepth();
             try {
-            var builder = JqObject.builder(4);
-            Set<String> seen = options.allowDuplicateKeys() ? null : new HashSet<>();
-            boolean[] merged = seen != null ? new boolean[1] : null;
             skipWs();
             if (peek() == '}') {
                 i++;
-                return builder.build();
+                return JqObject.EMPTY;
             }
+            boolean strict = !options.allowDuplicateKeys();
+            var builder = JqObject.builder(4);
+            Set<String> explicitKeys = null;
             for (;;) {
                 skipWs();
                 String key = flowKey();
@@ -3884,12 +4225,10 @@ final class YamlParser {
                     value = flowValue();
                 }
                 if ("<<".equals(key)) {
-                    mergeFlowValue(builder, merged, value);
+                    if (strict && explicitKeys == null) explicitKeys = initExplicitKeys(builder);
+                    mergeFlowValue(builder, value);
                 } else {
-                    if (seen != null && !seen.add(key)) {
-                        throw new JqYamlException(key, line);
-                    }
-                    putMapEntry(builder, merged, key, value);
+                    putExplicitMapEntry(builder, strict, explicitKeys, key, value, line);
                 }
                 skipWs();
                 char ch = next();
@@ -3904,7 +4243,7 @@ final class YamlParser {
                     break;
                 }
             }
-            return builder.build();
+            return finishBlockMap(builder, depth);
             } finally {
                 exitDepth();
             }
