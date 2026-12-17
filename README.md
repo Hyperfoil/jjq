@@ -18,7 +18,7 @@ jjq provides a complete jq filter engine with zero native dependencies, making i
 - **Structural diff** — `jjq-core` computes strict RFC 6902 patches over `JqValue` (plus apply, lenient comparison reports, and jq-style rendering)
 - **Record and POJO data binding** — `jjq-mapper` maps `JqValue` to/from Java types with `@JqName`, `@JqAccess`, `@JqVisibility`, `@JqInclude`, `@JqNaming`, `@JqConverter`, `@JqAdapter`, `@JqEnum`, and Jackson/JSON-B annotation bridges
 - **Jakarta EE integration** — `jjq-jakarta` module provides Hibernate persistence (BYTEA + JSONB), JPA `AttributeConverter`, JAX-RS body/param providers, and JSON-B serializers
-- **Jakarta JSON-B 3.0 provider** — `jjq-jsonb` implements the JSON-B SPI and passes the standalone JSON-B 3.0 TCK (292 tests, 0 failures/errors; 6 upstream-disabled skips); drop-in Quarkus CDI `Jsonb` support honors `JsonbConfigCustomizer` and ArC-injected components
+- **Jakarta JSON-B 3.0 provider** — `jjq-jsonb` implements the JSON-B SPI and passes all **42/42 official JSON-B 3.0.4 TCK classes** (295 tests including CDI and signature tests, 0 failures/errors, 6 upstream-disabled skips); drop-in `quarkus-rest-jsonb` support honors `JsonbConfigCustomizer` and ArC-injected components with direct Vert.x buffer I/O and build-time bytecode generation
 - **Jackson Module** — `jjq-jackson` (Jackson 3, `tools.jackson.*`) includes `JqValueModule` for native `JqValue` serialization in POJOs via `JsonMapper`
 - **Jackson migration compat** — `path()`, `isMissingNode()`, `asText(default)` aliases; nested builders (`putObject`/`putArray`); annotation bridges for transparent adoption
 - **Multiple JSON adapters** — Jackson, fastjson2, and byte[] adapters with lazy zero-copy conversion
@@ -32,7 +32,7 @@ jjq provides a complete jq filter engine with zero native dependencies, making i
 | `jjq-jackson` | Jackson 3 integration (`tools.jackson.*`) — `JsonNode` ↔ `JqValue` conversion, `JqValueModule` for native POJO serialization |
 | `jjq-fastjson2` | fastjson2 adapter with lazy conversion and streaming APIs |
 | `jjq-jakarta` | Hibernate persistence, JPA `AttributeConverter`, JAX-RS providers, `ParamConverter`, and JSON-B serializers |
-| `jjq-quarkus` | Quarkus 4 extension — CDI `JqMapper`, Quarkus REST server/client, build-time direct readers, Hibernate JSON/XML `FormatMapper`, SmallRye OpenAPI, Qute, Vert.x, and Dev UI |
+| `jjq-quarkus` | Quarkus 4 extension — CDI `JqMapper`, Quarkus REST server/client, drop-in `quarkus-rest-jsonb` acceleration (direct Vert.x buffers + build-time codegen), build-time direct readers, Hibernate JSON/XML `FormatMapper`, SmallRye OpenAPI, Qute, Vert.x, and Dev UI |
 | `jjq-mapper` | Record and POJO data binding — map `JqValue` to/from Java types with `@JqField`, `@JqName`, `@JqAccess`, `@JqVisibility`, `@JqInclude`, `@JqNaming`, `@JqConverter`, `@JqAdapter`, `@JqEnum` |
 | `jjq-mapper-processor` | Compile-time annotation processor for `jjq-mapper` — generates optimized mappings (~28x faster than Jackson 3 on pre-parsed records) |
 | `jjq-mapper-jackson` | Bridges Jackson annotations (`@JsonProperty`, `@JsonIgnore`, `@JsonInclude`) into jjq-mapper — one bridge for Jackson 2.x and 3.x |
@@ -1003,6 +1003,7 @@ but the tree holds real non-finites — check with a `double` binding or
 - [Profiling Guide](docs/profiling-guide.md) — JMH profiler recipes, async-profiler flame graphs
 - [jjq-jackson README](jjq-jackson/README.md) — Jackson Module, JacksonJqEngine, JsonNode conversion
 - [jjq-jakarta README](jjq-jakarta/README.md) — Hibernate, JPA, JAX-RS, and JSON-B integration
+- [jjq-jsonb README](jjq-jsonb/README.md) — Jakarta JSON-B 3.0 provider, 42/42 TCK, Quarkus drop-in
 - [jjq-mapper README](jjq-mapper/README.md) — Record data binding, @JqField, type support
 - [jjq-mapper-processor README](jjq-mapper-processor/README.md) — Compile-time code generation, setup, benchmarks
 - [jjq-quarkus README](jjq-quarkus/README.md) — Quarkus extension, CDI mapper, direct request readers

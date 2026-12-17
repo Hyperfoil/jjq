@@ -38,7 +38,12 @@ Serialization/deserialization stream methods use UTF-8 byte paths directly
 supertype, and parameterized adapters only match compatible type arguments.
 One-sided serializers/deserializers fall back to standard mapping for the
 missing direction, and circular references in objects and containers fail
-with `JsonbException`.
+with `JsonbException`. For zero-copy server transports, `JjqJsonb` also
+exposes direct `BytOutput` writing (`writeToBuffer`) and strict slice
+deserialization (`fromJsonBytes` with a `KEEP_LAST` fallback for duplicate
+JSON keys), and `JjqJsonbBuilder.withGeneratedFastPaths(...)` accepts
+build-time generated mappings and direct readers (activated only when
+`JsonbConfig` retains default mapping semantics).
 
 ## Official TCK
 
@@ -76,3 +81,12 @@ is present. It delegates `JsonbConfig` creation to Quarkus's ordered
 `JsonbConfig` producers win (`@Reserve @Priority(1)`), resolves
 adapters/serializers/deserializers through ArC, and releases dependent
 component handles when `Jsonb.close()` runs.
+
+When paired with `quarkus-rest-jsonb`, `jjq-quarkus` also registers direct
+Vert.x buffer server providers (`JjqJsonbServerMessageBodyWriter` and
+`JjqJsonbServerMessageBodyReader`) and emits build-time Gizmo 2 serialization
+mappings and direct readers for discovered REST models (automatically
+disabled at runtime if a `JsonbConfigCustomizer` changes default mapping
+semantics such as `withNullValues(true)` or custom naming/order/visibility/
+adapters). See [jjq-quarkus/README.md](../jjq-quarkus/README.md#json-b-drop-in-provider)
+for full details.

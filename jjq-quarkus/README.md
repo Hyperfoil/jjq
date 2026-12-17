@@ -274,6 +274,34 @@ and user `JsonbConfig` producers) and is itself annotated
 `@Reserve @Priority(1)`, so an application-supplied `@Produces Jsonb` wins
 without ambiguity.
 
+When `quarkus-rest-jsonb` is present alongside Quarkus REST, `jjq-quarkus`
+accelerates standard JSON-B REST endpoints end-to-end without requiring
+`@JqMapped` or changes to JSON-B models:
+
+- **Direct Vert.x buffer REST providers**: `JjqJsonbServerMessageBodyWriter`
+  (priority `Priorities.USER + 50`) serializes through jjq's pooled
+  `BytOutput` straight into a pooled direct Netty `ByteBuf` (automatic
+  `Content-Length`, no chunked framing, raw `String` pass-through), and
+  `JjqJsonbServerMessageBodyReader` (priority `Priorities.USER - 50`) decodes
+  directly from Vert.x's heap request slice (empty body → `null`, malformed
+  or depth->1000 JSON → HTTP `400 Bad Request`, duplicate keys → JSON-B
+  last-wins). Both stay `builtin = true` (yielding to user `@Provider`s and
+  to `JjqServerMessageBody*` for `@JqMapped` types) and fall back
+  transparently when an application supplies a custom non-jjq `Jsonb` bean.
+- **Build-time JSON-B bytecode generation**: `JsonbBytecodeGenerator`
+  discovers REST JSON models via Jandex and emits zero-reflection
+  `*_JjqJsonbMapping` classes (direct getter/field reads, packed key stores,
+  flat-scalar cycle-tracking skip, `NON_NULL`/`@JsonbNillable`, `.0`
+  float/double preservation) and `*_JsonbDirectReader` classes (including
+  `List<T>`/`T[]` wrappers, JSON-B §3.7.1 setter-over-field precedence, and
+  document-order POJO setter invocation), wired through a generated
+  `JjqJsonbGeneratedRegistry` bean. Generated fast paths activate at runtime
+  only when `JsonbConfig` retains default mapping semantics (allowing
+  Quarkus's built-in Vert.x `JsonObject`/`JsonArray` serializers); any
+  `JsonbConfigCustomizer` override (`withNullValues(true)`, custom naming,
+  order, visibility, date/binary format, strict I-JSON, or custom
+  adapters/serializers/deserializers) disables them cleanly with zero drift.
+
 JSON-B components referenced by annotations (adapters, serializers,
 deserializers, visibility strategies) are resolved through ArC so `@Inject`
 fields work as in the JSON-B CDI integration tests; adapter/serializer/
@@ -281,10 +309,11 @@ deserializer interfaces are auto-scoped as singletons. Plain injected
 dependencies are registered only when they are concrete classes with a
 no-arg or `@Inject` constructor and are not supplied by a `@Produces`
 method/field (interfaces and abstract types are skipped), while classes that
-are not CDI beans fall back to reflective construction. The provider and the
-`JjqJsonbComponentCreator` service are registered for native image, while
-the CDI `JqMapper` bean and its generated mappings/direct readers stay on
-their existing fast path for `@JqMapped` types.
+are not CDI beans fall back to reflective construction. The provider, the
+`JjqJsonbComponentCreator` service, and discovered `quarkus-rest-jsonb` REST
+models are registered for native image, while the CDI `JqMapper` bean and its
+generated mappings/direct readers stay on their existing fast path for
+`@JqMapped` types.
 
 ## Capabilities and OpenAPI
 
@@ -359,7 +388,8 @@ manual `@RegisterForReflection`:
 - `@JqMapped` types and the transitive closure reached from their members
   (fields, superclasses, creator and builder signatures).
 - REST-replacement models discovered from server and client endpoints,
-  including multipart `@RestForm` parts and nested `@BeanParam` beans.
+  including multipart `@RestForm` parts and nested `@BeanParam` beans, as
+  well as discovered `quarkus-rest-jsonb` REST models.
 - `@JqBuilder` builders, `@JqConverter` converters, `@JqAdapter` target
   types, and Jackson `@JsonDeserialize(builder = ...)` builders.
 - Polymorphic family bases and their sealed or annotated subtypes.
