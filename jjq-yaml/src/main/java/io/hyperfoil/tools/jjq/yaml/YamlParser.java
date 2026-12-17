@@ -33,20 +33,21 @@ final class YamlParser {
 
     private final byte[] d;
     private final int end;
+    private final int inputLength;
     private final YamlOptions options;
     private int pos;
     private int line = 1;
-    private Map<String, JqValue> anchors = new HashMap<>();
+    private Map<String, JqValue> anchors;
     /** Current collection nesting depth (reset per document). */
     private int depth;
     /** parseBlockNode recursion depth (guards non-collection tag/anchor cycles). */
     private int blockNodeDepth;
     /** Collection nodes materialized through aliases in the current document. */
     private long aliasExpansionUsed;
-    /** Memoized per-collection expanded-node costs for alias budgeting. */
-    private final IdentityHashMap<JqValue, Long> aliasCostCache = new IdentityHashMap<>();
-    /** `%TAG` handles defined by the current document's directives. */
-    private Map<String, String> tagHandles = new HashMap<>();
+    /** Memoized per-collection expanded-node costs for alias budgeting (lazy). */
+    private IdentityHashMap<JqValue, Long> aliasCostCache;
+    /** `%TAG` handles defined by the current document's directives (lazy). */
+    private Map<String, String> tagHandles;
     /** Custom constructors for explicitly tagged nodes (issue #165). */
     private final YamlTagConstructors constructors;
     /** A `%YAML` directive was seen in this stream (duplicates are errors). */
@@ -61,22 +62,20 @@ final class YamlParser {
     private String[] previousKeys;
     /**
      * Second-sighting admission for key interning: hashes of plain keys seen
-     * once in this stream. A key is admitted to the shared
-     * {@link JqValues#internFieldName} table only on repeat sighting, so
-     * unique keys (giant flat maps) never allocate intern slots or pollute
-     * the table, while repeated schemas intern from the second object on.
-     * Lossy by design (open addressing with eviction on full windows):
-     * a false positive merely interns a unique key (today's behavior),
-     * never a wrong key — admission only decides <i>whether</i> to intern,
-     * identity comes from the table itself. Zero per-key allocation
-     * (fixed int array).
+     * once in this stream. Lazily allocated on first intern-table miss and
+     * sized proportionally to input length so small documents and repeated
+     * schemas pay zero upfront table cost.
      */
-    private final int[] seenKeyHashes = new int[SEEN_KEY_HASHES];
+    private int[] seenKeyHashes;
+    private int seenMask;
     /** Scratch out-param for {@link JqValues#probeFieldName} hash reuse (no per-key alloc). */
     private final int[] probeHash = new int[1];
     private static final int SEEN_KEY_HASHES = 8192;
-    private static final int SEEN_MASK = SEEN_KEY_HASHES - 1;
     private static final int SEEN_PROBES = 4;
+    private static final double[] POW10 = {
+        1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7,
+        1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15
+    };
     /**
      * An anchor from an `&x` + nested-block value is waiting for its node.
      * Another anchor on that same root node is a duplicate (suite 4JVG:
@@ -100,6 +99,7 @@ final class YamlParser {
         this.d = data;
         this.pos = start;
         this.end = end;
+        this.inputLength = end - start;
         this.options = options != null ? options : YamlOptions.LENIENT;
         this.constructors = constructors;
     }
@@ -129,8 +129,8 @@ final class YamlParser {
         var docs = new ArrayList<JqValue>();
         boolean anyDoc = false;
         for (;;) {
-            p.anchors = new HashMap<>();
-            p.tagHandles = new HashMap<>();
+            p.anchors = null;
+            p.tagHandles = null;
             p.previousKeys = null;
             if (anyDoc) {
                 p.skipTrailingEndMarkers();
@@ -177,8 +177,26 @@ final class YamlParser {
      * the document's alias budget. Returns null for an unknown anchor.
      * Scalar aliases are free (only collection expansion is unbounded work).
      */
+    private void putAnchor(String name, JqValue value) {
+        if (anchors == null) anchors = new HashMap<>();
+        anchors.put(name, value);
+    }
+
+    private JqValue getAnchor(String name) {
+        return anchors == null ? null : anchors.get(name);
+    }
+
+    private void putTagHandle(String handle, String uri) {
+        if (tagHandles == null) tagHandles = new HashMap<>();
+        tagHandles.put(handle, uri);
+    }
+
+    private boolean hasTagHandle(String handle) {
+        return tagHandles != null && tagHandles.containsKey(handle);
+    }
+
     private JqValue aliasedValue(String name, int line) {
-        JqValue aliased = anchors.get(name);
+        JqValue aliased = getAnchor(name);
         if (aliased == null) return null;
         if (aliased.isArray() || aliased.isObject()) {
             long cost = aliasCollectionCost(aliased);
@@ -198,7 +216,12 @@ final class YamlParser {
      * collections cannot recurse the Java stack during budgeting.
      */
     private long aliasCollectionCost(JqValue root) {
-        Long cached = aliasCostCache.get(root);
+        IdentityHashMap<JqValue, Long> cache = aliasCostCache;
+        if (cache == null) {
+            cache = new IdentityHashMap<>();
+            aliasCostCache = cache;
+        }
+        Long cached = cache.get(root);
         if (cached != null) return cached;
         long cap = (long) options.maxAliasExpansion() + 1;
         ArrayDeque<AliasCostFrame> stack = new ArrayDeque<>();
@@ -207,7 +230,7 @@ final class YamlParser {
         while (!stack.isEmpty()) {
             AliasCostFrame frame = stack.peek();
             if (!frame.started) {
-                Long known = aliasCostCache.get(frame.value);
+                Long known = cache.get(frame.value);
                 if (known != null) {
                     stack.pop();
                     if (stack.isEmpty()) result = known;
@@ -219,7 +242,7 @@ final class YamlParser {
             }
             if (frame.sum >= cap) {
                 long value = cap;
-                aliasCostCache.put(frame.value, value);
+                cache.put(frame.value, value);
                 stack.pop();
                 if (stack.isEmpty()) result = value;
                 else stack.peek().add(value, cap);
@@ -233,7 +256,7 @@ final class YamlParser {
                 continue;
             }
             long value = Math.min(frame.sum, cap);
-            aliasCostCache.put(frame.value, value);
+            cache.put(frame.value, value);
             stack.pop();
             if (stack.isEmpty()) result = value;
             else stack.peek().add(value, cap);
@@ -283,7 +306,7 @@ final class YamlParser {
         depth = 0;
         blockNodeDepth = 0;
         aliasExpansionUsed = 0;
-        aliasCostCache.clear();
+        if (aliasCostCache != null) aliasCostCache.clear();
         boolean sawDirectives = skipDocPreamble();
         // Directives mid-stream need a `...` footer on the previous document
         // (suite 9HCY/EB22 parity).
@@ -411,7 +434,7 @@ final class YamlParser {
             if (isDirective(directive, "%YAML")) {
                 // Separation whitespace required (`%YAML 1.1#...` is malformed,
                 // suite MUS6/00); trailing comment allowed (suite BEC7).
-                if (!directive.matches("%YAML\\s+[0-9]+\\.[0-9]+(\\s+(#.*)?)?")) {
+                if (!isValidYamlDirective(directive)) {
                     throw new YamlParseException("invalid %YAML directive", line);
                 }
                 if (seenYamlDirective) {
@@ -419,16 +442,54 @@ final class YamlParser {
                 }
                 seenYamlDirective = true;
             } else if (isDirective(directive, "%TAG")) {
-                String[] parts = directive.split("\\s+");
-                if (parts.length != 3 || !parts[1].startsWith("!")) {
-                    throw new YamlParseException("invalid %TAG directive", line);
-                }
-                tagHandles.put(parts[1], parts[2]);
+                parseTagDirective(directive);
             }
             // Any other %-directive is reserved and ignored (suite 2LFX/6LVF).
             advanceLine();
             skipBlankLinesOnly();
         }
+    }
+
+    private static boolean isAsciiRegexWs(char c) {
+        return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == 0x0B;
+    }
+
+    /** Match `%YAML\s+[0-9]+\.[0-9]+(\s+(#.*)?)?` without compiling a regex. */
+    private static boolean isValidYamlDirective(String s) {
+        int n = s.length();
+        int i = 5; // caller already verified startsWith("%YAML")
+        if (i >= n || !isAsciiRegexWs(s.charAt(i))) return false;
+        while (i < n && isAsciiRegexWs(s.charAt(i))) i++;
+        int majorStart = i;
+        while (i < n && s.charAt(i) >= '0' && s.charAt(i) <= '9') i++;
+        if (i == majorStart || i >= n || s.charAt(i) != '.') return false;
+        i++;
+        int minorStart = i;
+        while (i < n && s.charAt(i) >= '0' && s.charAt(i) <= '9') i++;
+        if (i == minorStart) return false;
+        if (i == n) return true;
+        if (!isAsciiRegexWs(s.charAt(i))) return false;
+        while (i < n && isAsciiRegexWs(s.charAt(i))) i++;
+        return i == n || s.charAt(i) == '#';
+    }
+
+    /** Parse `%TAG <handle> <uri>` without regex splitting. */
+    private void parseTagDirective(String directive) {
+        int n = directive.length();
+        int i = 4; // after "%TAG"
+        while (i < n && isAsciiRegexWs(directive.charAt(i))) i++;
+        int hStart = i;
+        while (i < n && !isAsciiRegexWs(directive.charAt(i))) i++;
+        int hEnd = i;
+        while (i < n && isAsciiRegexWs(directive.charAt(i))) i++;
+        int uStart = i;
+        while (i < n && !isAsciiRegexWs(directive.charAt(i))) i++;
+        int uEnd = i;
+        while (i < n && isAsciiRegexWs(directive.charAt(i))) i++;
+        if (hEnd <= hStart || uEnd <= uStart || i < n || directive.charAt(hStart) != '!') {
+            throw new YamlParseException("invalid %TAG directive", line);
+        }
+        putTagHandle(directive.substring(hStart, hEnd), directive.substring(uStart, uEnd));
     }
 
     /**
@@ -836,21 +897,37 @@ final class YamlParser {
                 outerValueAnchorPending = false;
                 return attachAnchor(parseBlockSeq(eff, nested), anchorName);
             }
-            if (classifyLine(pos, lineEnd(pos)) == LINE_MARKER) {
+            int le = lineEnd(pos);
+            int kind = classifyLine(pos, le);
+            if (kind == LINE_MARKER) {
                 pos += ind;
                 break;
             }
-            int le = lineEnd(pos);
-            int kind = classifyLine(pos, le);
             if (kind == LINE_SEQ) {
                 // A `- ` the spaces-only entry check rejected is tab-indented.
                 throw new YamlParseException("tabs are not allowed for indentation", line);
+            }
+            byte c0 = pos + ind < le ? d[pos + ind] : 0;
+            if (c0 != '&' && c0 != '!') {
+                if (anchorName != null && nested && ind < anchorInd) {
+                    return JqNull.NULL;
+                }
+                if (kind == LINE_MAP || kind == LINE_EXPLICIT) {
+                    if (!indClean) {
+                        throw new YamlParseException("tabs are not allowed for indentation", line);
+                    }
+                    if (first && ind > eff && !nested && !adoptRoot) {
+                        throw new YamlParseException("unexpected indentation", line);
+                    }
+                    outerValueAnchorPending = false;
+                    return attachAnchor(parseBlockMap(ind), anchorName);
+                }
             }
             int linePos = pos;
             int lineSaved = line;
             String rawFirst = readLine();
             String stripped = stripLine(rawFirst);
-            String onlyAnchor = anchorOrTagOnly(stripped);
+            String onlyAnchor = (c0 == '&' || c0 == '!') ? anchorOrTagOnly(stripped) : null;
             if (onlyAnchor != null) {
                 // Anchor/tag-only lines prefix the following node without
                 // adopting indent themselves (suite M5C3 parity: `!foo` at 3
@@ -917,7 +994,7 @@ final class YamlParser {
     /** Attach a block-level anchor to a parsed node (no-op when absent). */
     private JqValue attachAnchor(JqValue node, String anchorName) {
         if (anchorName != null && node != null && node != JqNull.NULL) {
-            anchors.put(anchorName, node);
+            putAnchor(anchorName, node);
         }
         return node;
     }
@@ -969,11 +1046,8 @@ final class YamlParser {
     private JqValue parseScalarDocument(String first, int level, boolean commented) {
         if (first.isEmpty()) return JqNull.NULL;
         char c0 = first.charAt(0);
-        if (c0 == '"' || c0 == '\'') {
-            return parseInlineValue(gatherValueText(first, level, false), level, true, false);
-        }
-        if (c0 == '{' || c0 == '[') {
-            return parseInlineValue(gatherValueText(first, level, false), level, true, false);
+        if (c0 == '"' || c0 == '\'' || c0 == '{' || c0 == '[') {
+            return parseInlineValue(first, level, true, false);
         }
         if (isBlockScalarHeader(first)) {
             // Standalone header: content indent auto-detects (doc-root-like rules)
@@ -1255,7 +1329,7 @@ final class YamlParser {
     private JqArray parseBlockSeq(int indent, boolean nested) {
         enterDepth();
         try {
-        var elems = new ArrayList<JqValue>();
+        var elems = JqArray.arrayBuilder(4);
         for (;;) {
             if (!skipBlankAndComments()) break;
             int lineStart = pos;
@@ -1284,17 +1358,40 @@ final class YamlParser {
                 }
                 // Column (not absolute offset) of the item content, for nested indent
                 int dashCol = pos - lineStart;
-                if (!tabSeparated) {
-                    int le = lineEnd(pos);
-                    if (pos < le) {
-                        byte c0 = d[pos];
-                        if (c0 != '?' && c0 != '!' && c0 != '&' && c0 != '*'
-                                && c0 != '\'' && c0 != '"' && c0 != '{' && c0 != '['
-                                && c0 != ':' && c0 != '-' && c0 != '#') {
-                            JqValue fastMap = tryParseInlineMapFast(pos, le, dashCol, indent);
+                if (!tabSeparated && pos < sle) {
+                    byte c0 = d[pos];
+                    if (c0 != '?' && c0 != '!' && c0 != '&' && c0 != '*'
+                            && c0 != '{' && c0 != '[' && c0 != ':'
+                            && c0 != '-' && c0 != '#' && c0 != '|' && c0 != '>') {
+                        int ce = commentStart(d, pos, sle);
+                        int colon = (c0 != '\'' && c0 != '"') ? findMappingColon(pos, ce) : -1;
+                        if (colon >= 0) {
+                            JqValue fastMap = tryParseInlineMapFast(pos, sle, ce, colon, dashCol, indent);
                             if (fastMap != null) {
                                 elems.add(fastMap);
                                 continue;
+                            }
+                        } else {
+                            int ve = ce;
+                            while (ve > pos && (d[ve - 1] == ' ' || d[ve - 1] == '\t')) ve--;
+                            if (ve > pos && !hasTrailingGap(d, pos, ve)) {
+                                int itemStart = pos;
+                                int savedPos = pos;
+                                int savedLine = line;
+                                pos = sle;
+                                if (pos < end) {
+                                    if (d[pos] == '\r' && pos + 1 < end && d[pos + 1] == '\n') pos++;
+                                    pos++;
+                                    line++;
+                                }
+                                JqValue fastScalar = tryParsePlainScalarFast(itemStart, ve, indent,
+                                        indent, true, ce < sle);
+                                if (fastScalar != null) {
+                                    elems.add(fastScalar);
+                                    continue;
+                                }
+                                pos = savedPos;
+                                line = savedLine;
                             }
                         }
                     }
@@ -1309,7 +1406,9 @@ final class YamlParser {
                     throw new YamlParseException("tabs cannot separate nested sequence entries",
                             line - 1);
                 }
-                JqValue deferred = tryDeferSeqItem(lineStart, dashCol, rest, indent, indent, true);
+                JqValue deferred = tabSeparated
+                        ? tryDeferSeqItem(lineStart, dashCol, rest, indent, indent, true)
+                        : null;
                 if (deferred != null) {
                     elems.add(deferred);
                 } else {
@@ -1323,7 +1422,7 @@ final class YamlParser {
                 elems.add(nestedBlockOrNull(indent, false));
             }
         }
-        return JqArray.of(elems.toArray(new JqValue[0]));
+        return elems.build();
         } finally {
             exitDepth();
         }
@@ -1409,7 +1508,7 @@ final class YamlParser {
     private JqValue parseInlineSeq(String rest, int indent, int dashCol, boolean firstCommented) {
         enterDepth();
         try {
-        var elems = new ArrayList<JqValue>();
+        var elems = JqArray.arrayBuilder(4);
         elems.add(parseSeqItemContent(rest, indent, dashCol + 2, firstCommented, dashCol));
         // Following `- ...` lines at the same dash column continue the sequence
         for (;;) {
@@ -1451,7 +1550,7 @@ final class YamlParser {
                 elems.add(JqNull.NULL);
             }
         }
-        return JqArray.of(elems.toArray(new JqValue[0]));
+        return elems.build();
         } finally {
             exitDepth();
         }
@@ -1577,11 +1676,8 @@ final class YamlParser {
      * existing readLine/stripLine path. On success both the first entry and
      * all continuation entries use the byte-range fast paths.
      */
-    private JqValue tryParseInlineMapFast(int cs, int le, int keyCol, int parentIndent) {
-        int ce = commentStart(d, cs, le);
-        int i = findMappingColon(cs, ce);
-        if (i < 0) return null;
-        int ks = cs, ke = i;
+    private JqValue tryParseInlineMapFast(int cs, int le, int ce, int colon, int keyCol, int parentIndent) {
+        int ks = cs, ke = colon;
         while (ke > ks && (d[ke - 1] == ' ' || d[ke - 1] == '\t')) ke--;
         if (ke <= ks) return null;
         byte k0 = d[ks];
@@ -1598,7 +1694,7 @@ final class YamlParser {
         var builder = JqObject.builder(4);
         Set<String> seen = options.allowDuplicateKeys() ? null : new HashSet<>();
         boolean[] merged = seen != null ? new boolean[1] : null;
-        if (!parseInlineMapEntryFastRange(builder, seen, merged, i, ce, ks, ke, le,
+        if (!parseInlineMapEntryFastRange(builder, seen, merged, colon, ce, ks, ke, le,
                 keyCol, parentIndent)) {
             pos = savedPos;
             line = savedLine;
@@ -2036,27 +2132,70 @@ final class YamlParser {
         if (vs >= ve) return null;
         int len = ve - vs;
         byte c0 = d[vs];
-        // Fast path 1: canonical decimal integer (0, or -?[1-9][0-9]{0,17}).
-        if ((c0 >= '0' && c0 <= '9') || c0 == '-') {
-            if (c0 == '0') {
-                if (len != 1) return null;
-                if (!commented && valueContinues(indent, foldSeqIndent, plainStrict)) return null;
-                return JqNumber.of(0L);
+        // Fast path 0: escape-free single-line quoted scalar ("..." or '...').
+        // A single-line closed quoted scalar never folds following lines.
+        if (c0 == '"' || c0 == '\'') {
+            if (len < 2 || d[ve - 1] != c0) return null;
+            if (c0 == '"') {
+                for (int k = vs + 1; k < ve - 1; k++) {
+                    int b = d[k] & 0xFF;
+                    if (b == '"' || b == '\\' || b < 0x20 || b == 0x7f) return null;
+                }
+            } else {
+                for (int k = vs + 1; k < ve - 1; k++) {
+                    int b = d[k] & 0xFF;
+                    if (b == '\'' || b == '"' || b == '\\' || b < 0x20 || b == 0x7f) return null;
+                }
             }
+            return JqString.deferredBytes(d, vs + 1, ve - 1, false);
+        }
+        // Fast path 1: canonical decimal integer (0, or -?[1-9][0-9]{0,17}),
+        // canonical decimal float (single-conversion integer folding, no trailing zeros),
+        // or guaranteed-string positive digit-prefixed plain scalar (e.g. `8g`, `2026-12-17`).
+        if ((c0 >= '0' && c0 <= '9') || c0 == '-') {
             boolean neg = c0 == '-';
             int p = neg ? vs + 1 : vs;
-            int digits = ve - p;
-            if (digits < 1 || digits > 18) return null;
+            if (p >= ve) return null;
             byte first = d[p];
-            if (first < '1' || first > '9') return null;
-            long val = first - '0';
-            for (int k = p + 1; k < ve; k++) {
-                int digit = d[k] - '0';
-                if (digit < 0 || digit > 9) return null;
-                val = val * 10 + digit;
+            if (first == '0') {
+                if (p + 1 == ve) {
+                    if (neg) return null; // `-0` resolves as float (-0.0)
+                    if (!commented && valueContinues(indent, foldSeqIndent, plainStrict)) return null;
+                    return JqNumber.of(0L);
+                }
+                if (d[p + 1] == '.') {
+                    return tryParseCanonicalFloat(0L, 1, p + 2, ve, neg, indent, foldSeqIndent,
+                            plainStrict, commented);
+                }
+                return null;
             }
-            if (!commented && valueContinues(indent, foldSeqIndent, plainStrict)) return null;
-            return JqNumber.of(neg ? -val : val);
+            if (first >= '1' && first <= '9') {
+                long val = first - '0';
+                int k = p + 1;
+                while (k < ve) {
+                    byte b = d[k];
+                    int digit = b - '0';
+                    if (digit >= 0 && digit <= 9) {
+                        if (k - p >= 18) return null;
+                        val = val * 10 + digit;
+                        k++;
+                        continue;
+                    }
+                    if (b == '.') {
+                        return tryParseCanonicalFloat(val, k - p, k + 1, ve, neg,
+                                indent, foldSeqIndent, plainStrict, commented);
+                    }
+                    // Positive [1-9][0-9]* followed by a char that cannot continue any
+                    // YAML int (`_`, `:`) or float (`.`, `_`, `e`, `E`) is always a string.
+                    if (!neg && b != '_' && b != ':' && b != 'e' && b != 'E') {
+                        return tryDeferPlainString(vs, ve, indent, foldSeqIndent, plainStrict, commented);
+                    }
+                    return null;
+                }
+                if (!commented && valueContinues(indent, foldSeqIndent, plainStrict)) return null;
+                return JqNumber.of(neg ? -val : val);
+            }
+            return null;
         }
         // Fast path 2: canonical lowercase boolean / null keywords (no sourceText).
         if (c0 == '~' && len == 1) {
@@ -2080,8 +2219,8 @@ final class YamlParser {
         }
         // Fast path 3: plain deferred string. Every YAML bool/null keyword is
         // <= 5 bytes, so longer t/f/y/n/o-initial values are unambiguously strings.
-        if (c0 < 0 || c0 == '_' || c0 == '$') {
-            // Non-ASCII UTF-8 lead byte, '_', or '$': never a keyword/number/indicator.
+        if (c0 < 0 || c0 == '_' || c0 == '$' || c0 == '/') {
+            // Non-ASCII UTF-8 lead byte, '_', '$', or '/': never a keyword/number/indicator.
         } else if ((c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z')) {
             if (len <= 5) {
                 switch (c0 | 0x20) {
@@ -2094,18 +2233,50 @@ final class YamlParser {
         } else {
             return null;
         }
-        boolean hasColon = false;
+        return tryDeferPlainString(vs, ve, indent, foldSeqIndent, plainStrict, commented);
+    }
+
+    /**
+     * Exact fast path for canonical decimal floats ({@code -?(0|[1-9][0-9]*)\.[0-9]*[1-9]}
+     * with {@code intDigits <= 7} and {@code <= 15} total digits, no trailing zeros).
+     * Single-conversion integer folding ({@code (double) unscaled / POW10[fracDigits]})
+     * is bit-identical to {@code Double.parseDouble}, preserves exact {@code decimalValue()}
+     * and plain {@code toJsonString()}, and requires no {@code sourceText}.
+     */
+    private JqValue tryParseCanonicalFloat(long intPart, int intDigits, int fracStart, int ve,
+            boolean neg, int indent, int foldSeqIndent, boolean plainStrict, boolean commented) {
+        int fracDigits = ve - fracStart;
+        if (fracDigits < 1 || intDigits > 7 || intDigits + fracDigits > 15) return null;
+        if (d[ve - 1] == '0') return null;
+        // Values with |v| < 1e-3 format as `X.0E-k` in Double.toString, which adds a
+        // trailing zero to BigDecimal.valueOf(d) (e.g. `0.0001` -> scale 5 `0.00010`).
+        // Keep fast path strictly in Java's plain Double.toString range [1e-3, 1e7).
+        if (intPart == 0 && fracDigits > 3
+                && d[fracStart] == '0' && d[fracStart + 1] == '0' && d[fracStart + 2] == '0') {
+            return null;
+        }
+        long unscaled = intPart;
+        for (int k = fracStart; k < ve; k++) {
+            int digit = d[k] - '0';
+            if (digit < 0 || digit > 9) return null;
+            unscaled = unscaled * 10 + digit;
+        }
+        if (!commented && valueContinues(indent, foldSeqIndent, plainStrict)) return null;
+        double v = (double) unscaled / POW10[fracDigits];
+        return JqNumber.of(neg ? -v : v, true);
+    }
+
+    /** Defer a clean single-line plain string range; rejects JSON-escapable bytes and `: ` colons. */
+    private JqValue tryDeferPlainString(int vs, int ve, int indent, int foldSeqIndent,
+            boolean plainStrict, boolean commented) {
         // JSON-special bytes disqualify: the zero-copy serializer writes
         // deferred ranges verbatim, so `"`, `\` and controls must escape via
         // the materializing path (suite 4V8U/RZT7 parity).
         for (int k = vs; k < ve; k++) {
             int c = d[k] & 0xFF;
             if (c == '"' || c == '\\' || c < 0x20 || c == 0x7f) return null;
-            if (c == ':') {
-                hasColon = true;
-            }
+            if (c == ':' && (k + 1 >= ve || d[k + 1] == ' ' || d[k + 1] == '\t')) return null;
         }
-        if (hasColon && findMappingColon(vs, ve) >= 0) return null;
         if (!commented && valueContinues(indent, foldSeqIndent, plainStrict)) return null;
         return JqString.deferredBytes(d, vs, ve, false);
     }
@@ -2230,7 +2401,7 @@ final class YamlParser {
                 }
                 int sp = indexOfWs(t);
                 String alias = sp < 0 ? t.substring(1) : t.substring(1, sp);
-                JqValue v = anchors.get(alias);
+                JqValue v = getAnchor(alias);
                 if (v != null && v.isString()) {
                     String rest = sp < 0 ? "" : t.substring(sp).strip();
                     if (rest.isEmpty()) {
@@ -2252,7 +2423,7 @@ final class YamlParser {
         }
         String interned = internKey(resolved);
         if (anchorName != null) {
-            anchors.put(anchorName, JqString.of(resolved));
+            putAnchor(anchorName, JqString.of(resolved));
         }
         return interned;
     }
@@ -2281,6 +2452,17 @@ final class YamlParser {
      * as first sightings.
      */
     private String admitKey(String raw, int h) {
+        int[] table = seenKeyHashes;
+        int mask;
+        if (table == null) {
+            int cap = seenTableSize(inputLength);
+            table = new int[cap];
+            seenKeyHashes = table;
+            mask = cap - 1;
+            seenMask = mask;
+        } else {
+            mask = seenMask;
+        }
         int m = h;
         if (raw.length() == 8) {
             // For exactly 8 bytes the intern word hash overlaps w0/wLast and
@@ -2291,20 +2473,27 @@ final class YamlParser {
             m ^= raw.charAt(7) << 16;
         }
         if (m == 0) m = 1; // reserve 0 as the empty-slot marker
-        int s = mixHash(m) & SEEN_MASK;
+        int s = mixHash(m) & mask;
         for (int i = 0; i < SEEN_PROBES; i++) {
-            int slot = (s + i) & SEEN_MASK;
-            int v = seenKeyHashes[slot];
+            int slot = (s + i) & mask;
+            int v = table[slot];
             if (v == m) return JqValues.internFieldName(raw); // repeat — admit
             if (v == 0) {
-                seenKeyHashes[slot] = m;
+                table[slot] = m;
                 return raw;
             }
         }
         // Window full of other keys: evict the last slot and treat as first
         // sighting (records the key, so a near-term repeat still admits).
-        seenKeyHashes[(s + SEEN_PROBES - 1) & SEEN_MASK] = m;
+        table[(s + SEEN_PROBES - 1) & mask] = m;
         return raw;
+    }
+
+    private static int seenTableSize(int len) {
+        if (len <= 2048) return 256;
+        if (len <= 8192) return 1024;
+        if (len <= 32768) return 4096;
+        return SEEN_KEY_HASHES;
     }
 
     /** Multiplicative hash spread (same construction as the intern tables). */
@@ -2336,10 +2525,8 @@ final class YamlParser {
     private JqValue parseValueText(String first, int indent, boolean sameIndentSeq, boolean firstCommented,
             int foldSeqIndent) {
         char c0 = first.charAt(0);
-        if (c0 == '"' || c0 == '\'' || c0 == '{' || c0 == '[') {
-            return parseInlineValue(gatherValueText(first, indent, true), indent, sameIndentSeq, true);
-        }
-        if (c0 == '|' || c0 == '>' || c0 == '&' || c0 == '*' || c0 == '!') {
+        if (c0 == '"' || c0 == '\'' || c0 == '{' || c0 == '['
+                || c0 == '|' || c0 == '>' || c0 == '&' || c0 == '*' || c0 == '!') {
             return parseInlineValue(first, indent, sameIndentSeq, true);
         }
         // A trailing comment completes the scalar: no folding past it (BF9H parity)
@@ -2919,7 +3106,14 @@ final class YamlParser {
                 if (anchorName != null) {
                     throw new YamlParseException("anchor on alias", line);
                 }
-                String name = t.substring(1).split("\\s")[0];
+                int sp = -1;
+                for (int i = 1; i < t.length(); i++) {
+                    if (isAsciiRegexWs(t.charAt(i))) {
+                        sp = i;
+                        break;
+                    }
+                }
+                String name = sp < 0 ? t.substring(1) : t.substring(1, sp);
                 JqValue aliased = aliasedValue(name, line);
                 if (aliased == null) {
                     throw new YamlParseException("unknown anchor '" + name + "'", line);
@@ -2939,7 +3133,7 @@ final class YamlParser {
                     outerValueAnchorPending = true;
                     try {
                         JqValue value = parseAnchoredNested(indent, sameIndentSeq);
-                        anchors.put(anchorName, value);
+                        putAnchor(anchorName, value);
                         return value;
                     } finally {
                         outerValueAnchorPending = savedPending;
@@ -2959,7 +3153,7 @@ final class YamlParser {
                     value = JqString.of("");
                 }
                 value = applyConstructor(tag, value);
-                if (anchorName != null) anchors.put(anchorName, value);
+                if (anchorName != null) putAnchor(anchorName, value);
                 return value;
             }
         }
@@ -2984,7 +3178,7 @@ final class YamlParser {
         } else {
             value = applyConstructor(tag, convertScalar(t, tag, line));
         }
-        if (anchorName != null) anchors.put(anchorName, value);
+        if (anchorName != null) putAnchor(anchorName, value);
         return value;
     }
 
@@ -3350,12 +3544,12 @@ final class YamlParser {
         try {
         checkFlowText(text);
         FlowCursor c = new FlowCursor(text, 1);
-        var elems = new ArrayList<JqValue>();
         c.skipWs();
-        if (c.peek() == ']') return JqArray.of(elems.toArray(new JqValue[0]));
+        if (c.peek() == ']') return JqArray.EMPTY;
         if (c.peek() == ',') {
             throw new YamlParseException("empty flow element", line);
         }
+        var elems = JqArray.arrayBuilder(4);
         for (;;) {
             c.skipWs();
             elems.add(c.flowSeqElement());
@@ -3376,7 +3570,7 @@ final class YamlParser {
                 throw new YamlParseException("empty flow element", line);
             }
         }
-        return JqArray.of(elems.toArray(new JqValue[0]));
+        return elems.build();
         } finally {
             exitDepth();
         }
@@ -3659,7 +3853,7 @@ final class YamlParser {
                 }
                 value = applyConstructor(tag, convertScalar(plainText, tag, line));
             }
-            if (anchor != null) anchors.put(anchor, value);
+            if (anchor != null) putAnchor(anchor, value);
             return value;
         }
 
@@ -3719,12 +3913,12 @@ final class YamlParser {
         JqValue parseFlowSeqRest() {
             enterDepth();
             try {
-            var elems = new ArrayList<JqValue>();
             skipWs();
             if (peek() == ']') {
                 i++;
-                return JqArray.of(elems.toArray(new JqValue[0]));
+                return JqArray.EMPTY;
             }
+            var elems = JqArray.arrayBuilder(4);
             for (;;) {
                 skipWs();
                 elems.add(flowSeqElement());
@@ -3741,7 +3935,7 @@ final class YamlParser {
                     break;
                 }
             }
-            return JqArray.of(elems.toArray(new JqValue[0]));
+            return elems.build();
             } finally {
                 exitDepth();
             }
@@ -3857,7 +4051,7 @@ final class YamlParser {
         int second = token.indexOf('!', 1);
         if (second > 0) {
             String handle = token.substring(0, second + 1);
-            if (!handle.equals("!!") && !tagHandles.containsKey(handle)) {
+            if (!handle.equals("!!") && !hasTagHandle(handle)) {
                 throw new YamlParseException("unknown tag handle '" + handle + "'", line);
             }
         }

@@ -4,6 +4,8 @@ import io.hyperfoil.tools.jjq.JqProgram;
 import io.hyperfoil.tools.jjq.value.*;
 import org.junit.jupiter.api.Test;
 
+import java.io.ByteArrayInputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -1146,5 +1148,221 @@ class JqYamlTest {
                 JqYaml.parse("k: it's a # comment\n").getField("k").stringValue());
         assertEquals("say \"a",
                 JqYaml.parse("k: say \"a # b\" now\n").getField("k").stringValue());
+    }
+
+    @Test
+    void canonicalFloatFastPathAndFallbacks() {
+        String yaml = """
+                pos: 4.5
+                neg: -4.5
+                sub: 0.5
+                negSub: -0.5
+                milli: 0.001
+                subMilli: 0.0001
+                tiny14: 0.00000000000001
+                sevenInt: 9999999.12345678
+                noDoubleRound: 1.751616
+                eightInt: 10000000.5
+                highPrec: 1.2345678901234567
+                trailingZero: 1.50
+                wholeFloat: 1.0
+                posZeroFloat: 0.0
+                negZeroFloat: -0.0
+                sci: 1e5
+                underscored: 1_000.5
+                foldedFloat: 4.5
+                  more
+                """;
+        JqValue v = JqYaml.parse(yaml);
+
+        String[] exactCanonical = {
+            "pos", "4.5",
+            "neg", "-4.5",
+            "sub", "0.5",
+            "negSub", "-0.5",
+            "milli", "0.001",
+            "subMilli", "0.0001",
+            "tiny14", "0.00000000000001",
+            "sevenInt", "9999999.12345678",
+            "noDoubleRound", "1.751616"
+        };
+        for (int i = 0; i < exactCanonical.length; i += 2) {
+            String key = exactCanonical[i];
+            String literal = exactCanonical[i + 1];
+            io.hyperfoil.tools.jjq.value.JqNumber n = (io.hyperfoil.tools.jjq.value.JqNumber) v.getField(key);
+            assertTrue(n.isFloatLexed(), key + " should be floatLexed");
+            assertEquals(Double.doubleToRawLongBits(Double.parseDouble(literal)),
+                    Double.doubleToRawLongBits(n.doubleValue()), key + " bit-exact double");
+            assertEquals(new java.math.BigDecimal(literal), n.decimalValue(), key + " exact decimalValue");
+            assertEquals(literal, n.toJsonString(), key + " toJsonString");
+            assertNull(n.sourceText(), key + " canonical needs no sourceText");
+        }
+
+        // Fallbacks preserving BigDecimal scale, >7 int digits plain rendering, >15 digits, -0.0
+        assertEquals("10000000.5", v.getField("eightInt").toJsonString());
+        assertEquals(new java.math.BigDecimal("1.2345678901234567"), v.getField("highPrec").decimalValue());
+        io.hyperfoil.tools.jjq.value.JqNumber tz = (io.hyperfoil.tools.jjq.value.JqNumber) v.getField("trailingZero");
+        assertEquals(2, tz.decimalValue().scale());
+        assertEquals("1.50", tz.sourceText());
+        io.hyperfoil.tools.jjq.value.JqNumber wf = (io.hyperfoil.tools.jjq.value.JqNumber) v.getField("wholeFloat");
+        assertTrue(wf.isFloatLexed());
+        assertEquals("1.0", wf.sourceText());
+        io.hyperfoil.tools.jjq.value.JqNumber nzf = (io.hyperfoil.tools.jjq.value.JqNumber) v.getField("negZeroFloat");
+        assertTrue(nzf.isNegativeZero());
+        assertEquals(100000.0, v.getField("sci").doubleValue());
+        assertEquals(1000.5, v.getField("underscored").doubleValue());
+        assertEquals("4.5 more", v.getField("foldedFloat").stringValue());
+    }
+
+    @Test
+    void quotedScalarAndDigitPrefixedPlainFastPaths() {
+        String yaml = """
+                space: " "
+                emptyDq: ""
+                emptySq: ''
+                ver: "3.9.9"
+                sq: 'single'
+                colonInDq: "a: b"
+                hashInDq: "a # b"
+                commentedDq: "hello" # trailing comment
+                utf8Dq: "caf\\u00e9"
+                utf8LiteralDq: "café"
+                sqWithDq: 'a"b'
+                sqWithEsc: 'it''s'
+                mem: 8g
+                dur: 100ms
+                date: 2026-12-17
+                path: /usr/bin
+                url: https://registry.example.com/app:0
+                semver: 1.2.3
+                ip: 127.0.0.1
+                sexag: 1:30
+                foldedDigitStr: 8g
+                  ram
+                """;
+        JqValue v = JqYaml.parse(yaml);
+        assertEquals(" ", v.getField("space").stringValue());
+        assertEquals("", v.getField("emptyDq").stringValue());
+        assertEquals("", v.getField("emptySq").stringValue());
+        assertEquals("3.9.9", v.getField("ver").stringValue());
+        assertEquals("single", v.getField("sq").stringValue());
+        assertEquals("a: b", v.getField("colonInDq").stringValue());
+        assertEquals("a # b", v.getField("hashInDq").stringValue());
+        assertEquals("hello", v.getField("commentedDq").stringValue());
+        assertEquals("café", v.getField("utf8Dq").stringValue());
+        assertEquals("café", v.getField("utf8LiteralDq").stringValue());
+        assertEquals("a\"b", v.getField("sqWithDq").stringValue());
+        assertEquals("\"a\\\"b\"", v.getField("sqWithDq").toJsonString());
+        assertEquals("it's", v.getField("sqWithEsc").stringValue());
+        assertEquals("8g", v.getField("mem").stringValue());
+        assertEquals("100ms", v.getField("dur").stringValue());
+        assertEquals("2026-12-17", v.getField("date").stringValue());
+        assertEquals("/usr/bin", v.getField("path").stringValue());
+        assertEquals("https://registry.example.com/app:0", v.getField("url").stringValue());
+        assertEquals("1.2.3", v.getField("semver").stringValue());
+        assertEquals("127.0.0.1", v.getField("ip").stringValue());
+        assertEquals(90L, v.getField("sexag").longValue());
+        assertEquals("8g ram", v.getField("foldedDigitStr").stringValue());
+
+        // Malformed trailing junk after closed quotes and nested colon in digit-prefixed plain string
+        assertThrows(YamlParseException.class, () -> JqYaml.parse("k: \"a\" \"b\"\n"));
+        assertThrows(YamlParseException.class, () -> JqYaml.parse("k: \"a\" bar\n"));
+        assertThrows(YamlParseException.class, () -> JqYaml.parse("k: \"a\"#bad\n"));
+        assertThrows(YamlParseException.class, () -> JqYaml.parse("k: 'a' 'b'\n"));
+        assertThrows(YamlParseException.class, () -> JqYaml.parse("k: 8g: foo\n"));
+    }
+
+    @Test
+    void blockAndFlowSequenceFastPaths() {
+        String yaml = """
+                ports:
+                  - 8080
+                  - 8443
+                  - 4.5
+                  - security-review
+                  - /usr/bin
+                  - "a: b"
+                  - "quotedKey": "quotedVal"
+                  - "quotedKey2": bar
+                  - true
+                    story
+                emptyFlow: []
+                nestedFlow: [[], [1, "two", 3.5]]
+                """;
+        JqValue v = JqYaml.parse(yaml);
+        JqValue ports = v.getField("ports");
+        assertEquals(9, ports.size());
+        assertEquals(8080L, ports.getElement(0).longValue());
+        assertEquals(8443L, ports.getElement(1).longValue());
+        assertEquals(4.5, ports.getElement(2).doubleValue());
+        assertEquals("security-review", ports.getElement(3).stringValue());
+        assertEquals("/usr/bin", ports.getElement(4).stringValue());
+        assertEquals("a: b", ports.getElement(5).stringValue());
+        assertEquals("quotedVal", ports.getElement(6).getField("quotedKey").stringValue());
+        assertEquals("bar", ports.getElement(7).getField("quotedKey2").stringValue());
+        assertEquals("true story", ports.getElement(8).stringValue());
+
+        assertEquals(0, v.getField("emptyFlow").size());
+        assertEquals(0, v.getField("nestedFlow").getElement(0).size());
+        assertEquals(3.5, v.getField("nestedFlow").getElement(1).getElement(2).doubleValue());
+    }
+
+    @Test
+    void directivesAndAliasesWithLazyState() {
+        String yaml = """
+                %YAML 1.2 # comment
+                %TAG !e! tag:example.com,2000:app/
+                ---
+                defaults: &defs
+                  retries: 3
+                first: *defs
+                second: *defs   # trailing comment
+                tagged: !e!str hello
+                """;
+        JqValue v = JqYaml.parse(yaml);
+        assertEquals(3L, v.getField("first").getField("retries").longValue());
+        assertEquals(3L, v.getField("second").getField("retries").longValue());
+        assertEquals("hello", v.getField("tagged").stringValue());
+
+        assertThrows(YamlParseException.class, () -> JqYaml.parse("%YAML 1.2#nospace\n---\na: 1\n"));
+        assertThrows(YamlParseException.class, () -> JqYaml.parse("%TAG !e!\n---\na: 1\n"));
+        assertThrows(YamlParseException.class, () -> JqYaml.parse("a: *missing\n"));
+    }
+
+    @Test
+    void byteArrayParseAndParseAllApis() {
+        String multi = "a: 1\n---\nb: \"two\"\nc: 3.5\n";
+        byte[] raw = multi.getBytes(StandardCharsets.UTF_8);
+
+        JqValue first = JqYaml.parse(raw);
+        assertEquals(1L, first.getField("a").longValue());
+
+        // Slice parsing: parse only the second document from middle of buffer
+        int offset = multi.indexOf("b:");
+        int length = raw.length - offset;
+        JqValue second = JqYaml.parse(raw, offset, length);
+        assertEquals("two", second.getField("b").stringValue());
+        assertEquals(3.5, second.getField("c").doubleValue());
+
+        // parseAll(byte[]) and parseAll(InputStream) produce identical results
+        List<JqValue> allFromBytes = JqYaml.parseAll(raw);
+        List<JqValue> allFromStream = JqYaml.parseAll(new ByteArrayInputStream(raw));
+        assertEquals(2, allFromBytes.size());
+        assertEquals(allFromBytes, allFromStream);
+
+        // Strict duplicate rejection via byte[] overload
+        byte[] dup = "k: 1\nk: 2\n".getBytes(StandardCharsets.UTF_8);
+        assertThrows(JqYamlException.class, () -> JqYaml.parse(dup, YamlOptions.STRICT));
+        assertThrows(JqYamlException.class, () -> JqYaml.parseAll(dup, YamlOptions.STRICT));
+
+        // Invalid UTF-8 rejected with accurate slice-relative line number
+        byte[] badUtf8 = new byte[] { 'x', '\n', 'a', ':', ' ', '1', '\n', (byte) 0xFF, '\n' };
+        IllegalArgumentException ex = assertThrows(IllegalArgumentException.class,
+                () -> JqYaml.parse(badUtf8, 2, badUtf8.length - 2));
+        assertTrue(ex.getMessage().contains("line 2"), "got: " + ex.getMessage());
+
+        // Bounds checks
+        assertThrows(IndexOutOfBoundsException.class, () -> JqYaml.parse(raw, -1, 2));
+        assertThrows(IndexOutOfBoundsException.class, () -> JqYaml.parse(raw, 0, raw.length + 1));
     }
 }

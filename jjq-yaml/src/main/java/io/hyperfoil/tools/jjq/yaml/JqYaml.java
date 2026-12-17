@@ -94,6 +94,89 @@ public final class JqYaml {
     }
 
     /**
+     * Parse a single YAML document from UTF-8 bytes.
+     *
+     * <p>The returned tree may retain references to {@code bytes} through
+     * deferred strings until they are materialized; callers reusing or pooling
+     * the array must not mutate it until after the parsed value is consumed.</p>
+     *
+     * @param bytes UTF-8 encoded YAML bytes
+     * @return the parsed JqValue, or {@link JqNull#NULL} for empty/null documents
+     * @throws IllegalArgumentException on malformed UTF-8
+     */
+    public static JqValue parse(byte[] bytes) {
+        return parse(bytes, 0, bytes.length, YamlOptions.LENIENT, YamlTagConstructors.EMPTY);
+    }
+
+    /**
+     * Parse a single YAML document from UTF-8 bytes with explicit options.
+     *
+     * @param bytes   UTF-8 encoded YAML bytes (retained for deferred strings; do not mutate)
+     * @param options parse options ({@link YamlOptions#STRICT} rejects duplicate keys)
+     * @return the parsed JqValue, or {@link JqNull#NULL} for empty/null documents
+     * @throws JqYamlException          on duplicate mapping keys in strict mode
+     * @throws IllegalArgumentException on malformed UTF-8
+     */
+    public static JqValue parse(byte[] bytes, YamlOptions options) {
+        return parse(bytes, 0, bytes.length, options, YamlTagConstructors.EMPTY);
+    }
+
+    /**
+     * Parse a single YAML document from a region of a UTF-8 byte array.
+     *
+     * <p>The returned tree may retain references to {@code bytes} through
+     * deferred strings until they are materialized; callers reusing or pooling
+     * the array must not mutate it until after the parsed value is consumed.</p>
+     *
+     * @param bytes  UTF-8 encoded YAML bytes
+     * @param offset start offset (inclusive)
+     * @param length byte length
+     * @return the parsed JqValue, or {@link JqNull#NULL} for empty/null documents
+     * @throws IndexOutOfBoundsException if {@code offset}/{@code length} exceed {@code bytes}
+     * @throws IllegalArgumentException  on malformed UTF-8
+     */
+    public static JqValue parse(byte[] bytes, int offset, int length) {
+        return parse(bytes, offset, length, YamlOptions.LENIENT, YamlTagConstructors.EMPTY);
+    }
+
+    /**
+     * Parse a single YAML document from a region of a UTF-8 byte array with explicit options.
+     *
+     * @param bytes   UTF-8 encoded YAML bytes (retained for deferred strings; do not mutate)
+     * @param offset  start offset (inclusive)
+     * @param length  byte length
+     * @param options parse options ({@link YamlOptions#STRICT} rejects duplicate keys)
+     * @return the parsed JqValue, or {@link JqNull#NULL} for empty/null documents
+     * @throws IndexOutOfBoundsException if {@code offset}/{@code length} exceed {@code bytes}
+     * @throws JqYamlException           on duplicate mapping keys in strict mode
+     * @throws IllegalArgumentException  on malformed UTF-8
+     */
+    public static JqValue parse(byte[] bytes, int offset, int length, YamlOptions options) {
+        return parse(bytes, offset, length, options, YamlTagConstructors.EMPTY);
+    }
+
+    /**
+     * Parse a single YAML document from a region of a UTF-8 byte array with explicit
+     * options and custom tag constructors.
+     *
+     * @param bytes        UTF-8 encoded YAML bytes (retained for deferred strings; do not mutate)
+     * @param offset       start offset (inclusive)
+     * @param length       byte length
+     * @param options      parse options ({@link YamlOptions#STRICT} rejects duplicate keys)
+     * @param constructors handlers for explicitly tagged nodes
+     * @return the parsed JqValue, or {@link JqNull#NULL} for empty/null documents
+     * @throws IndexOutOfBoundsException if {@code offset}/{@code length} exceed {@code bytes}
+     * @throws JqYamlException           on duplicate mapping keys in strict mode
+     * @throws IllegalArgumentException  on malformed UTF-8
+     */
+    public static JqValue parse(byte[] bytes, int offset, int length, YamlOptions options,
+                                YamlTagConstructors constructors) {
+        java.util.Objects.checkFromIndexSize(offset, length, bytes.length);
+        requireValidUtf8(bytes, offset, length);
+        return YamlParser.parse(bytes, offset, length, options, constructors);
+    }
+
+    /**
      * Parse a single YAML document from an InputStream.
      *
      * @param in the InputStream to read YAML from
@@ -226,13 +309,58 @@ public final class JqYaml {
     }
 
     /**
+     * Parse all YAML documents from UTF-8 bytes ({@code ---} separated).
+     *
+     * @param bytes UTF-8 encoded YAML bytes (retained for deferred strings; do not mutate)
+     * @return list of parsed JqValues (empty list for empty input)
+     * @throws IllegalArgumentException on malformed UTF-8
+     */
+    public static List<JqValue> parseAll(byte[] bytes) {
+        return parseAll(bytes, 0, bytes.length, YamlOptions.LENIENT, YamlTagConstructors.EMPTY);
+    }
+
+    /**
+     * Parse all YAML documents from UTF-8 bytes with explicit options.
+     *
+     * @param bytes   UTF-8 encoded YAML bytes (retained for deferred strings; do not mutate)
+     * @param options parse options ({@link YamlOptions#STRICT} rejects duplicate keys)
+     * @return list of parsed JqValues (empty list for empty input)
+     * @throws JqYamlException          on duplicate mapping keys in strict mode
+     * @throws IllegalArgumentException on malformed UTF-8
+     */
+    public static List<JqValue> parseAll(byte[] bytes, YamlOptions options) {
+        return parseAll(bytes, 0, bytes.length, options, YamlTagConstructors.EMPTY);
+    }
+
+    /**
+     * Parse all YAML documents from a region of a UTF-8 byte array with explicit options
+     * and custom tag constructors.
+     *
+     * @param bytes        UTF-8 encoded YAML bytes (retained for deferred strings; do not mutate)
+     * @param offset       start offset (inclusive)
+     * @param length       byte length
+     * @param options      parse options ({@link YamlOptions#STRICT} rejects duplicate keys)
+     * @param constructors handlers for explicitly tagged nodes
+     * @return list of parsed JqValues (empty list for empty input)
+     * @throws IndexOutOfBoundsException if {@code offset}/{@code length} exceed {@code bytes}
+     * @throws JqYamlException           on duplicate mapping keys in strict mode
+     * @throws IllegalArgumentException  on malformed UTF-8
+     */
+    public static List<JqValue> parseAll(byte[] bytes, int offset, int length, YamlOptions options,
+                                         YamlTagConstructors constructors) {
+        java.util.Objects.checkFromIndexSize(offset, length, bytes.length);
+        requireValidUtf8(bytes, offset, length);
+        return YamlParser.parseAll(bytes, offset, length, options, constructors);
+    }
+
+    /**
      * Parse all YAML documents from an InputStream.
      *
      * @param in the InputStream to read YAML from
      * @return list of parsed JqValues (empty list for empty input)
      */
     public static List<JqValue> parseAll(InputStream in) {
-        return parseAll(new java.io.InputStreamReader(in, java.nio.charset.StandardCharsets.UTF_8));
+        return parseAll(in, YamlOptions.LENIENT);
     }
 
     /**
@@ -248,22 +376,6 @@ public final class JqYaml {
             byte[] bytes = in.readAllBytes();
             requireValidUtf8(bytes);
             return YamlParser.parseAll(bytes, 0, bytes.length, options);
-        } catch (IOException e) {
-            throw new java.io.UncheckedIOException(e);
-        }
-    }
-
-    private static List<JqValue> parseAll(Reader reader) {
-        return parseAll(reader, YamlOptions.LENIENT);
-    }
-
-    private static List<JqValue> parseAll(Reader reader, YamlOptions options) {
-        try {
-            StringBuilder sb = new StringBuilder();
-            char[] buf = new char[8192];
-            int n;
-            while ((n = reader.read(buf)) != -1) sb.append(buf, 0, n);
-            return parseAll(sb.toString(), options);
         } catch (IOException e) {
             throw new java.io.UncheckedIOException(e);
         }
@@ -534,10 +646,14 @@ public final class JqYaml {
      * @throws IllegalArgumentException naming the line on malformed input
      */
     private static void requireValidUtf8(byte[] bytes) {
-        int bad = Utf8.validate(bytes, 0, bytes.length);
+        requireValidUtf8(bytes, 0, bytes.length);
+    }
+
+    private static void requireValidUtf8(byte[] bytes, int offset, int length) {
+        int bad = Utf8.validate(bytes, offset, length);
         if (bad < 0) return;
         int line = 1;
-        for (int i = 0; i < bad; i++) {
+        for (int i = offset; i < bad; i++) {
             if (bytes[i] == '\n') line++;
         }
         throw new IllegalArgumentException("Invalid UTF-8 at line " + line);
