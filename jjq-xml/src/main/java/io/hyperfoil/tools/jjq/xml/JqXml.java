@@ -1,15 +1,15 @@
 package io.hyperfoil.tools.jjq.xml;
 
+import io.hyperfoil.tools.jjq.value.BytOutput;
 import io.hyperfoil.tools.jjq.value.JqValue;
 
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
-import java.nio.charset.StandardCharsets;
 
 /**
  * XML parsing, querying support, and emission for {@link JqValue} trees
- * (issue #169): jq over XML through an xq-compatible data projection.
+ * (issues #169, #321): jq over XML through an xq-compatible data projection.
  *
  * <h2>Mapping</h2>
  * <ul>
@@ -70,6 +70,80 @@ public final class JqXml {
     }
 
     /**
+     * Parse a single XML document from raw bytes (UTF-8 fast path; honors
+     * BOM and XML encoding declarations).
+     *
+     * <p>The returned tree may retain references to {@code bytes} through
+     * deferred strings until they are materialized; callers reusing or pooling
+     * the array must not mutate it until after the parsed value is consumed.</p>
+     *
+     * @param bytes XML bytes
+     * @return the parsed value, or {@code JqNull.NULL} for empty input
+     * @throws JqXmlException on malformed XML, invalid UTF-8, DOCTYPE/entity use,
+     *         multiple roots, or nesting past 10,000
+     */
+    public static JqValue parse(byte[] bytes) {
+        return parse(bytes, 0, bytes.length, XmlOptions.DEFAULT);
+    }
+
+    /**
+     * Parse a single XML document from raw bytes with explicit options.
+     *
+     * <p>The returned tree may retain references to {@code bytes} through
+     * deferred strings until they are materialized; callers reusing or pooling
+     * the array must not mutate it until after the parsed value is consumed.</p>
+     *
+     * @param bytes   XML bytes
+     * @param options parse options
+     * @return the parsed value, or {@code JqNull.NULL} for empty input
+     * @throws JqXmlException on malformed XML, invalid UTF-8, DOCTYPE/entity use,
+     *         multiple roots, or nesting past 10,000
+     */
+    public static JqValue parse(byte[] bytes, XmlOptions options) {
+        return parse(bytes, 0, bytes.length, options);
+    }
+
+    /**
+     * Parse a single XML document from a slice of a byte array (UTF-8 fast path;
+     * honors BOM and XML encoding declarations).
+     *
+     * <p>The returned tree may retain references to {@code bytes} through
+     * deferred strings until they are materialized; callers reusing or pooling
+     * the array must not mutate it until after the parsed value is consumed.</p>
+     *
+     * @param bytes  XML bytes
+     * @param offset start offset (inclusive)
+     * @param length byte length
+     * @return the parsed value, or {@code JqNull.NULL} for empty input
+     * @throws IndexOutOfBoundsException if {@code offset}/{@code length} exceed {@code bytes}
+     * @throws JqXmlException on malformed XML, invalid UTF-8, DOCTYPE/entity use,
+     *         multiple roots, or nesting past 10,000
+     */
+    public static JqValue parse(byte[] bytes, int offset, int length) {
+        return parse(bytes, offset, length, XmlOptions.DEFAULT);
+    }
+
+    /**
+     * Parse a single XML document from a slice of a byte array with explicit options.
+     *
+     * <p>The returned tree may retain references to {@code bytes} through
+     * deferred strings until they are materialized; callers reusing or pooling
+     * the array must not mutate it until after the parsed value is consumed.</p>
+     *
+     * @param bytes   XML bytes
+     * @param offset  start offset (inclusive)
+     * @param length  byte length
+     * @param options parse options
+     * @return the parsed value, or {@code JqNull.NULL} for empty input
+     * @throws IndexOutOfBoundsException if {@code offset}/{@code length} exceed {@code bytes}
+     * @throws JqXmlException on malformed XML, invalid UTF-8, DOCTYPE/entity use,
+     *         multiple roots, or nesting past 10,000
+     */
+    public static JqValue parse(byte[] bytes, int offset, int length, XmlOptions options) {
+        return XmlParser.parse(bytes, offset, length, options);
+    }
+
+    /**
      * Parse a single XML document from an InputStream (encoding follows
      * the XML declaration or defaults).
      *
@@ -109,7 +183,22 @@ public final class JqXml {
     }
 
     /**
-     * Render a {@code JqValue} as XML to an output stream (UTF-8).
+     * Render a {@code JqValue} directly as UTF-8 XML bytes without building
+     * an intermediate {@code String}.
+     *
+     * @param value a single-root-element object ({@code {"a": ...}})
+     * @return UTF-8 encoded XML bytes (no XML declaration)
+     * @throws JqXmlException when the value has no single root element,
+     *         holds keys that are not attributes, {@code #text}, or child
+     *         elements, or contains an invalid XML element/attribute name
+     */
+    public static byte[] toXmlBytes(JqValue value) {
+        return XmlEmitter.toXmlBytes(value);
+    }
+
+    /**
+     * Render a {@code JqValue} as XML directly to an output stream (UTF-8)
+     * via a pooled byte buffer without constructing an intermediate {@code String}.
      *
      * @param value a single-root-element object
      * @param out   the stream to write to (not closed)
@@ -119,6 +208,19 @@ public final class JqXml {
      * @throws IOException on write failure
      */
     public static void toXml(JqValue value, OutputStream out) throws IOException {
-        out.write(toXml(value).getBytes(StandardCharsets.UTF_8));
+        XmlEmitter.toXml(value, out);
+    }
+
+    /**
+     * Append a {@code JqValue} as UTF-8 XML directly into a {@link BytOutput}.
+     *
+     * @param value a single-root-element object
+     * @param out   the destination byte buffer
+     * @throws JqXmlException when the value has no single root element,
+     *         holds keys that are not attributes, {@code #text}, or child
+     *         elements, or contains an invalid XML element/attribute name
+     */
+    public static void toXml(JqValue value, BytOutput out) {
+        XmlEmitter.toXml(value, out);
     }
 }

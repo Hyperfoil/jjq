@@ -10,7 +10,7 @@
 
     <artifactId>jjq-xml</artifactId>
     <name>jjq :: XML</name>
-    <description>XML parsing into jjq JqValue trees with the dependency-free JDK StAX parser</description>
+    <description>Dependency-free native XML parsing and emission for jjq JqValue trees</description>
 
     <dependencies>
         <dependency>

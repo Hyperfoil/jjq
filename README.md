@@ -39,7 +39,7 @@ jjq provides a complete jq filter engine with zero native dependencies, making i
 | `jjq-mapper-jsonb` | Bridges JSON-B annotations (`@JsonbProperty`, `@JsonbTransient`, `@JsonbNillable`, `@JsonbTypeInfo`, `@JsonbPropertyOrder`, `@JsonbDateFormat`, `@JsonbTypeAdapter`, `@JsonbVisibility`, `@JsonbNumberFormat`, and more) into jjq-mapper |
 | `jjq-jsonb` | Jakarta JSON-B 3.0 provider (`JsonbProvider`/`JsonbBuilder`/`Jsonb`) backed by jjq-mapper — TCK-compliant standalone and Quarkus drop-in |
 | `jjq-yaml` | Dependency-free native YAML parsing into `JqValue` trees plus block-style emission — enables jq queries over YAML documents |
-| `jjq-xml` | Dependency-free JDK-StAX XML parsing into `JqValue` trees plus emission — enables jq queries over XML documents |
+| `jjq-xml` | Dependency-free native XML parsing into `JqValue` trees plus emission — enables jq queries over XML documents |
 | `jjq-schema` | Zero-dependency JSON Schema validation (2020-12 subset, draft-07 compatible) — compile once, validate across documents and threads |
 | `jjq-jsonata` | Compile-time [JSONata](https://jsonata.org)-to-jq transpiler — 468/1219 conformance tests passing |
 | `jjq-jsonpath` | SQL/JSON path to jq converter with lax/strict mode support — 300/558 conformance (error agreement included) |
@@ -827,6 +827,19 @@ Parsing `String` inputs to trees (average time and heap allocation per op, lower
 | `mixed` 100KB | **382 us** | 3,264 us | 5,496 us | **8.5x** | **14.4x** | **381 KB** / 8.33 MB / 11.30 MB |
 
 `jjq-yaml` parses **7.2-9.7x faster than Jackson 3 YAML** and **10.4-15.6x faster than SnakeYAML** while allocating **10-30x less memory** (zero intermediate token/event/node tree, single-pass byte scanning, depth-indexed schema key sharing, deferred strings, and direct number parsing). Strict duplicate-key validation (`YamlOptions.STRICT`) matches lenient latency and allocates identically (0 B overhead). When starting from raw UTF-8 bytes, `JqYaml.parse(byte[])` skips the `String` copy measured above. See [jjq-yaml/README.md](jjq-yaml/README.md#performance) for the full lenient/strict breakdown.
+
+### XML Parsing & Emission: jjq-xml vs Jackson 3 XML & JDK DOM
+
+Parsing XML to trees (average time and heap allocation per op, lower is better). Measured with JMH (`XmlParseBenchmark`), 3 forks, 5+5 iterations, `-prof gc`, JDK 27 Temurin. Jackson XML 3.2.3 (`XmlMapper.readTree`, Woodstox), JDK DOM (`DocumentBuilder.parse`).
+
+| Input | jjq-xml (`byte[]`) | jjq-xml (`String`) | Jackson 3 XML | JDK DOM | vs Jackson | vs DOM | Allocation (jjq `byte[]` / Jackson / DOM) |
+|-------|--------------------|--------------------|---------------|---------|------------|--------|-------------------------------------------|
+| `small` 2.1KB | **4.6 us** | **4.5 us** | 12.6 us | 14.7 us | **2.7-2.8x** | **3.2x** | **4.6 KB** / 12.8 KB / 17.9 KB |
+| `records` 96KB | **192 us** | **179 us** | 524 us | 630 us | **2.7-2.9x** | **3.3-3.5x** | **159 KB** / 450 KB / 615 KB |
+| `attrs` 91KB | **134 us** | **136 us** | 397 us | 530 us | **3.0x** | **3.9x** | **184 KB** / 586 KB / 396 KB |
+| `nested` 100KB | **242 us** | **236 us** | 573 us | 744 us | **2.4x** | **3.1-3.2x** | **216 KB** / 558 KB / 519 KB |
+
+`jjq-xml`'s dependency-free native byte parser (zero `java.xml`/Xerces runtime usage) parses **2.4-3.0x faster than Jackson 3 XML** and **3.1-3.9x faster than JDK DOM** while allocating **2.2-3.9x less memory** (`byte[]`). XML emission (`XmlEmitBenchmark`) is **1.6-2.5x faster than Jackson 3 XML** with **3.0-5.4x less allocation** for `toXml(JqValue)`, and **0 B/op** when streaming via `toXml(JqValue, OutputStream)`. See [jjq-xml/README.md](jjq-xml/README.md#performance) for full parse, `COERCE_NUMBERS`, and emission numbers.
 
 ### CLI Performance: jjq native-image vs jq 1.8.1
 

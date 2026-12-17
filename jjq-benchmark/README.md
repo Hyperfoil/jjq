@@ -14,11 +14,13 @@ parser, bytecode VM, Jackson integration, and end-to-end round trips.
 | `JjqVsJacksonJqBenchmark` | 18 | Head-to-head comparison with jackson-jq library |
 | `YamlParseBaselineBenchmark` | 9 | YAML parser throughput and allocation (`jjq-yaml` lenient/strict/stream vs Jackson 3 YAML and SnakeYAML) |
 | `YamlEmitBenchmark` | 1 | YAML block emission throughput (`JqYaml.toYaml`) across `config`, `maps`, and `mixed` trees |
+| `XmlParseBenchmark` | 9 | XML parser throughput and allocation (`jjq-xml` `byte[]`/`String`/`InputStream`/`COERCE_NUMBERS` vs Jackson 3 XML, JDK DOM, and JDK StAX) |
+| `XmlEmitBenchmark` | 4 | XML emission throughput and allocation (`toXml`, `toXmlBytes`, `toXml(OutputStream)` vs Jackson 3 XML) |
 
 ## Building
 
 ```bash
-./mvnw clean package -pl jjq-benchmark -am -DskipTests
+./mvnw -f jjq-benchmark/pom.xml clean package -DskipTests
 ```
 
 ## Running
@@ -88,6 +90,9 @@ Parser benchmarks load JSON and YAML inputs from resource files in
 | `maps-*.yaml` | Mapping-heavy key-value YAML documents | 10KB, 100KB, 1MB |
 | `mixed-*.yaml` | Mixed sequences, mappings, scalars, comments, and quoted strings | 10KB, 100KB, 1MB |
 | `repeat-100kb.yaml` | Repeated-schema sequences of mappings | 100KB |
+
+XML benchmarks generate deterministic in-memory fixtures via `XmlBenchmarkFixtures`
+(`small` 2.1KB, `records` 96KB, `attrs` 91KB, `nested` 100KB).
 
 ## Key Benchmarks for the h5m Use Case
 

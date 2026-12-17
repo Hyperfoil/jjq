@@ -79,7 +79,7 @@ final class CliFormatter {
             return;
         }
         if (xmlOutput && !(rawOutput && value instanceof JqString)) {
-            out.writeUTF8(JqXml.toXml(value));
+            JqXml.toXml(value, out);
             out.writeByte('\n');
             return;
         }
