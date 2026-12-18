@@ -119,18 +119,37 @@ Jackson exclusion.
 `JsonObject.mapFrom`/`mapTo` and render a nested `JqValue` in a Qute
 template.
 
-## 7. http-problem no longer keeps the JSON-B engine
+## 7. `quarkus-http-problem` capability check (interim workaround)
 
-**Symptom if skipped (historical):** after the cutover, `quarkus-jsonb`
-stayed solely for `JsonbProblemSerializer`.
+**Symptom if skipped:** removing both `quarkus-rest-jackson` and
+`quarkus-rest-jsonb` / `quarkus-jsonb` fails the build inside
+`quarkus-http-problem` 4.0.0 with `ConfigurationException: The
+quarkus-http-problem extension requires a JSON provider`. Its
+`ProblemProcessor.createFeature` checks `io.quarkus.jackson` and
+`io.quarkus.jsonb` specifically rather than the generic `io.quarkus.json`
+capability that `jjq-quarkus` declares (tracked upstream in
+[quarkiverse/quarkus-http-problem#718](https://github.com/quarkiverse/quarkus-http-problem/issues/718)).
 
-**Fix:** it can go now. When `quarkus-http-problem` is present and no
-JSON engine is on the classpath, the extension registers jjq's
-`JqProblemWriter` conditionally (`problemWriterWanted`), covering
-403/400/500 shapes byte-identically to the engine — including
-validation `Violation` lists.
+**Interim options until upstream accepts `io.quarkus.json`:**
+- **JSON-B drop-in mode (default):** keep `quarkus-rest-jsonb` and leave
+  `quarkus.jjq.rest-replacement` unset (auto `false`). `jjq-quarkus`
+  replaces Yasson with `jjq-jsonb` (direct Vert.x buffers + build-time
+  codegen), and `JsonbProblemSerializer` renders `HttpProblem` through
+  `JjqJsonb`.
+- **jjq REST replacement + `quarkus-rest-jsonb`:** keep `quarkus-rest-jsonb`
+  solely to satisfy `quarkus-http-problem` and set
+  `quarkus.jjq.rest-replacement=true` explicitly so `JjqServerMessageBody*`
+  owns all application endpoints while `HttpProblem` still renders via
+  `JsonbProblemSerializer` on `JjqJsonb`.
+- **Engine-free REST with bare `quarkus-jsonb`:** drop `quarkus-rest-jsonb`
+  and keep only `quarkus-jsonb` to satisfy `io.quarkus.jsonb`. Because no
+  server REST JSON engine is present, `rest-replacement` auto-enables
+  (`true`) and `JjqProcessor` registers jjq's own `JqProblemWriter`
+  (`problemWriterWanted`) for `application/problem+json`, covering
+  403/400/500 shapes (including validation `Violation` lists).
 
-**Verify:** remove `quarkus-jsonb`, then exercise 403, 400 (including a
-422-style violations body), and 500 responses and diff the bytes
-against engine rendering. If any problem shape diverges, that shape —
-not the engine — is the remaining work.
+**Verify:** exercise 403, 400 (including a 422-style violations body), and
+500 responses and verify `application/problem+json` rendering matches your
+expected shape. Once upstream accepts `io.quarkus.json`, `quarkus-jsonb` /
+`quarkus-rest-jsonb` can be dropped completely and `JqProblemWriter` takes
+over automatically.

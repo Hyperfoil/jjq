@@ -333,9 +333,15 @@ generated mappings/direct readers stay on their existing fast path for
 
 The extension provides `io.quarkus.json`, `io.quarkus.rest.json`, and
 `io.quarkus.resteasy.reactive.json`. Extensions that only need a JSON
-provider can check `io.quarkus.json`; `quarkus-http-problem` currently
-checks Jackson/JSON-B capabilities specifically, so it needs a corresponding
-check before it can drop those engines.
+provider can check `io.quarkus.json`; `quarkus-http-problem` 4.0.0 currently
+checks `io.quarkus.jackson`/`io.quarkus.jsonb` specifically
+([quarkiverse/quarkus-http-problem#718](https://github.com/quarkiverse/quarkus-http-problem/issues/718)),
+so apps using `quarkus-http-problem` cannot drop JSON-B completely yet. As
+interim options: keep `quarkus-rest-jsonb` in default drop-in mode, keep
+`quarkus-rest-jsonb` and set `quarkus.jjq.rest-replacement=true` explicitly so
+jjq's REST providers own application endpoints, or keep bare `quarkus-jsonb`
+(without `quarkus-rest-jsonb`) so `rest-replacement` auto-enables and
+`JqProblemWriter` renders `application/problem+json`.
 
 When `quarkus-smallrye-openapi` is present, the extension registers a
 SmallRye OpenAPI filter that applies native `@JqName`, `@JqIgnore`,

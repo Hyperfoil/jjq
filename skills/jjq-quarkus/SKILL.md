@@ -95,6 +95,7 @@ public class PayloadEntity {
 5. **Vert.x `JsonObject.mapFrom`/`mapTo` in native images.** Works in JVM mode via `JjqVertxJsonFactory`; in Quarkus 4.0.1 native images, Quarkus's own `JsonFactory.load()` substitution currently overrides service discovery.
 6. **JSON-B fast-path fallback is automatic and safe.** Any `JsonbConfigCustomizer` that changes default mapping semantics (`withNullValues(true)`, custom naming/order/visibility/date/binary format, strict I-JSON, or custom adapters/serializers) cleanly disables build-time `JjqJsonbGeneratedRegistry` fast paths so behavior never drifts.
 7. **Raw `JqValue` endpoint subtypes.** Declaring a parameter as `JqObject` or `JqArray` validates the incoming JSON shape strictly and returns HTTP `400 Bad Request` on mismatch (or `ProcessingException` on the client).
+8. **`quarkus-http-problem` 4.0.0 capability check.** `ProblemProcessor` requires `io.quarkus.jackson` or `io.quarkus.jsonb` (does not accept `io.quarkus.json` yet; tracked in `quarkiverse/quarkus-http-problem#718`). Do **not** tell users with `quarkus-http-problem` to drop all JSON-B artifacts: keep `quarkus-rest-jsonb` (default JSON-B drop-in mode, or set `quarkus.jjq.rest-replacement=true` explicitly so jjq's own REST providers own app endpoints), or keep bare `quarkus-jsonb` so `rest-replacement` auto-enables and `JqProblemWriter` renders `application/problem+json`.
 
 ## Detailed Reference
 
