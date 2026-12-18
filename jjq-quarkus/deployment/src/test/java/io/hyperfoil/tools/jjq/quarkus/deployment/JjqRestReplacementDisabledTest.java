@@ -2,6 +2,11 @@ package io.hyperfoil.tools.jjq.quarkus.deployment;
 
 import static io.restassured.RestAssured.given;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import java.util.List;
+import java.util.logging.Level;
+import java.util.logging.LogRecord;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
@@ -40,7 +45,30 @@ class JjqRestReplacementDisabledTest {
     static final QuarkusExtensionTest UNIT_TEST = new QuarkusExtensionTest()
             .withApplicationRoot(jar -> jar.addClasses(
                     UnmappedItem.class, DisabledResource.class))
-            .overrideConfigKey("quarkus.jjq.rest-replacement", "false");
+            .overrideConfigKey("quarkus.jjq.rest-replacement", "false")
+            .setLogRecordPredicate(r -> JjqProcessor.class.getName().equals(r.getLoggerName()))
+            .assertLogRecords(records -> {
+                List<String> formatted = records.stream()
+                        .map(r -> r.getLevel() + ": " + formatLog(r))
+                        .toList();
+                assertTrue(records.stream().anyMatch(r -> r.getLevel().equals(Level.INFO)
+                        && formatLog(r).contains(
+                                "jjq: JSON endpoints: 0 served, 2 declined to container default, 0 unverifiable")),
+                        () -> "Expected endpoint report INFO log, got: " + formatted);
+                assertTrue(records.stream().anyMatch(r -> r.getLevel().equals(Level.WARNING)
+                        && formatLog(r).contains("declined to container default (unmapped-pojo)")),
+                        () -> "Expected WARN log for declined unmapped endpoint, got: " + formatted);
+            });
+
+    private static String formatLog(LogRecord record) {
+        if (record.getMessage() == null) {
+            return "";
+        }
+        Object[] params = record.getParameters();
+        return params != null && params.length > 0
+                ? String.format(record.getMessage(), params)
+                : record.getMessage();
+    }
 
     @Inject
     JqMapper mapper;

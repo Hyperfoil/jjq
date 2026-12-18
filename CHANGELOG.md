@@ -127,7 +127,13 @@
   generated fast paths activate or are bypassed by `JsonbConfigCustomizer`/adapters/
   serializers, and allowlisted `io.quarkiverse.httpproblem.HttpProblem` serializers/
   deserializers so `quarkus-http-problem` no longer silently disables JSON-B fast
-  paths (issue #324);
+  paths (issue #324); anchored `JjqProcessor.reportJsonEndpoints` with
+  `@Produce(MainClassBuildItem.class)` so the `#198` build-time JSON endpoint
+  coverage report emits in test, package, and native builds instead of being
+  pruned outside dev mode, and tailored `quarkus-rest-jsonb` drop-in builds to
+  summarize JSON-B delegations at `INFO` (`DEBUG` per endpoint) rather than
+  emitting false-alarm `WARN`s while remaining silent when `Capability.REST` is
+  absent (issue #325);
   field-level and directional getter/setter `@JsonbDateFormat` (including
   `##time-in-millis` and custom locales) now work under default `JsonbConfig`; `JjqJsonb.toJson(..., Writer)`
   streams directly via `JqMapper.writeJson`; `toJson(Object, Type, OutputStream|Writer)`

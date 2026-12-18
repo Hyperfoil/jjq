@@ -370,9 +370,18 @@ The extension plugs jjq into the Jackson-free parts of the Quarkus ecosystem:
   and `{data.missing ?: 'fallback'}`. Object fields win over helper
   names; scalar values render as Java values (strings unquoted,
   `null`/`false`/`0` falsy in `{#if}` and fallbacks).
-- **Dev UI** — a jjq card summarizes mapped types, polymorphic families,
-  endpoint verdicts, direct readers, and active annotation bridges, with
-  the full report available as build-time JSON data.
+- **Build-time endpoint report & Dev UI** — when `quarkus-rest`
+  (`Capability.REST`) is present, augmentation logs an `INFO` summary of
+  JSON endpoint coverage in every build mode (test, dev, package, native).
+  When `quarkus-rest-jsonb` is active with `rest-replacement=false`,
+  non-`@JqMapped` endpoints are summarized as delegated to JSON-B (with
+  per-endpoint details at `DEBUG`); when no other JSON REST engine is
+  present and `rest-replacement=false`, declined endpoints log a `WARN` to
+  catch RESTEasy's `toString()` fallback. Applications without
+  `Capability.REST` stay intentionally silent. In dev mode, a Dev UI card
+  exposes the same endpoint verdicts alongside mapped types, polymorphic
+  families, direct readers, and active annotation bridges as build-time
+  JSON data.
 
 `quarkus-websockets-next`, `quarkus-redis-client`, and the Kafka/Messaging
 extensions in Quarkus 4.0.1 hard-depend on `quarkus-jackson`, which

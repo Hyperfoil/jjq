@@ -82,9 +82,11 @@ import io.quarkus.deployment.IsLocalDevelopment;
 import io.quarkus.deployment.annotations.BuildProducer;
 import io.quarkus.deployment.annotations.BuildStep;
 import io.quarkus.deployment.annotations.ExecutionTime;
+import io.quarkus.deployment.annotations.Produce;
 import io.quarkus.deployment.annotations.Record;
 import io.quarkus.deployment.builditem.CombinedIndexBuildItem;
 import io.quarkus.deployment.builditem.FeatureBuildItem;
+import io.quarkus.deployment.builditem.MainClassBuildItem;
 import io.quarkus.deployment.builditem.nativeimage.ReflectiveClassBuildItem;
 import io.quarkus.deployment.builditem.nativeimage.ServiceProviderBuildItem;
 import io.quarkus.deployment.pkg.builditem.CurateOutcomeBuildItem;
@@ -4479,14 +4481,28 @@ public class JjqProcessor {
     }
 
     /**
-     * Build-time report of JSON endpoints jjq serves vs declines (issue
-     * #198): turns the silent container-default fallback into log lines.
-     * Warn-only by design — this step never fails the build. Consuming the
+     * Build-time report of JSON endpoints jjq serves vs declines (issues
+     * #198, #325): turns the silent container-default fallback into log lines.
+     * Warn-only by design — this step never fails the build, and stays silent
+     * when the application has no {@link Capability#REST}. Consuming the
      * mapped-type and poly-family lists orders it after discovery.
+     *
+     * <p>Anchored via {@code @Produce(MainClassBuildItem.class)} because
+     * {@link JjqEndpointReportBuildItem} is otherwise only consumed by the
+     * dev-only {@code devUiCard} step, which would cause Quarkus to prune this
+     * step in test, package, and native builds.</p>
+     *
+     * <p>When {@code rest-replacement} is off because a JSON-B REST extension
+     * ({@code quarkus-rest-jsonb}) is present, endpoints not handled by
+     * {@code JqMapper} are served by {@code jjq-jsonb} rather than falling back
+     * to {@code toString()}, so they are summarized as delegated to JSON-B and
+     * detailed at {@code DEBUG} instead of emitting false-alarm warnings.</p>
      */
     @BuildStep
+    @Produce(MainClassBuildItem.class)
     void reportJsonEndpoints(JjqRestReplacementBuildItem restReplacement,
             Capabilities capabilities,
+            CurateOutcomeBuildItem curateOutcome,
             CombinedIndexBuildItem combinedIndex,
             List<JjqMappedTypeBuildItem> mappedTypes,
             List<JjqPolyFamilyBuildItem> polyFamilies,
@@ -4500,14 +4516,28 @@ public class JjqProcessor {
         long served = entries.stream().filter(e -> e.verdict() == EndpointReport.Verdict.SERVED).count();
         long declined = entries.stream().filter(e -> e.verdict() == EndpointReport.Verdict.DECLINED).count();
         long unknown = entries.stream().filter(e -> e.verdict() == EndpointReport.Verdict.UNKNOWN).count();
-        LOG.infof("jjq: JSON endpoints: %d served, %d declined to container default, "
-                + "%d unverifiable (%d mapped types, %d polymorphic families)",
-                served, declined, unknown, mappedTypes.size(), polyFamilies.size());
+        boolean jsonbDelegated = !restReplacement.enabled()
+                && jsonEnginePresent(curateOutcome.getApplicationModel().getDependencies());
+        if (jsonbDelegated) {
+            LOG.infof("jjq: JSON endpoints: %d served by JqMapper, %d delegated to JSON-B, "
+                    + "%d unverifiable (%d mapped types, %d polymorphic families)",
+                    served, declined, unknown, mappedTypes.size(), polyFamilies.size());
+        } else {
+            LOG.infof("jjq: JSON endpoints: %d served, %d declined to container default, "
+                    + "%d unverifiable (%d mapped types, %d polymorphic families)",
+                    served, declined, unknown, mappedTypes.size(), polyFamilies.size());
+        }
         for (EndpointReport.Entry entry : entries) {
             if (entry.verdict() == EndpointReport.Verdict.DECLINED) {
-                LOG.warnf("jjq: %s %s %s %s declined to container default (%s)",
-                        entry.httpMethod(), entry.path(), entry.direction(),
-                        entry.javaType(), entry.reason());
+                if (jsonbDelegated) {
+                    LOG.debugf("jjq: %s %s %s %s delegated to JSON-B (%s)",
+                            entry.httpMethod(), entry.path(), entry.direction(),
+                            entry.javaType(), entry.reason());
+                } else {
+                    LOG.warnf("jjq: %s %s %s %s declined to container default (%s)",
+                            entry.httpMethod(), entry.path(), entry.direction(),
+                            entry.javaType(), entry.reason());
+                }
             } else if (entry.verdict() == EndpointReport.Verdict.UNKNOWN) {
                 LOG.infof("jjq: %s %s %s %s unverifiable (%s)",
                         entry.httpMethod(), entry.path(), entry.direction(),

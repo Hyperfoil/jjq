@@ -4,10 +4,18 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.lang.reflect.Method;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
+import io.quarkus.deployment.Capabilities;
+import io.quarkus.deployment.annotations.BuildProducer;
+import io.quarkus.deployment.annotations.Produce;
+import io.quarkus.deployment.builditem.CombinedIndexBuildItem;
+import io.quarkus.deployment.builditem.MainClassBuildItem;
 import io.quarkus.deployment.pkg.builditem.CurateOutcomeBuildItem;
 
 import org.junit.jupiter.api.Test;
@@ -84,5 +92,32 @@ class JjqDevUiReportTest {
                 READERS, List.of(), BRIDGES);
         assertEquals("0 served | 0 declined | 0 unverifiable",
                 card.getCardTexts().get(1).getStaticText());
+    }
+
+    @Test
+    void reportJsonEndpointsIsAnchoredAndSilentWithoutRestCapability() throws Exception {
+        Method m = JjqProcessor.class.getDeclaredMethod("reportJsonEndpoints",
+                JjqRestReplacementBuildItem.class,
+                Capabilities.class,
+                CurateOutcomeBuildItem.class,
+                CombinedIndexBuildItem.class,
+                List.class,
+                List.class,
+                BuildProducer.class);
+        Produce produce = m.getAnnotation(Produce.class);
+        assertTrue(produce != null && produce.value().equals(MainClassBuildItem.class),
+                "reportJsonEndpoints must be anchored with @Produce(MainClassBuildItem.class)");
+
+        List<JjqEndpointReportBuildItem> produced = new ArrayList<>();
+        new JjqProcessor().reportJsonEndpoints(
+                new JjqRestReplacementBuildItem(false),
+                new Capabilities(Set.of()),
+                null,
+                null,
+                List.of(),
+                List.of(),
+                produced::add);
+        assertTrue(produced.isEmpty(),
+                "Apps without Capability.REST must remain silent and produce no endpoint report");
     }
 }

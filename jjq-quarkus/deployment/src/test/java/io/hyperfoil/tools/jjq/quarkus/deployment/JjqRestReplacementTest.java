@@ -6,12 +6,15 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.net.URI;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.logging.Level;
+import java.util.logging.LogRecord;
 
 import org.eclipse.microprofile.rest.client.inject.RegisterRestClient;
 import org.junit.jupiter.api.Test;
@@ -332,7 +335,29 @@ class JjqRestReplacementTest {
                     PlainEventA.class,
                     PlainEventB.class,
                     ReplacementResource.class,
-                    ReplacementClient.class));
+                    ReplacementClient.class))
+            .setLogRecordPredicate(r -> JjqProcessor.class.getName().equals(r.getLoggerName()))
+            .assertLogRecords(records -> {
+                List<String> formatted = records.stream()
+                        .map(r -> r.getLevel() + ": " + formatLog(r))
+                        .toList();
+                assertTrue(records.stream().anyMatch(r -> r.getLevel().equals(Level.INFO)
+                        && formatLog(r).contains("jjq: JSON endpoints:")
+                        && formatLog(r).contains("0 declined to container default")),
+                        () -> "Expected replacement-mode endpoint report INFO log, got: " + formatted);
+                assertTrue(records.stream().noneMatch(r -> r.getLevel().equals(Level.WARNING)),
+                        () -> "Expected no WARN logs in replacement mode, got: " + formatted);
+            });
+
+    private static String formatLog(LogRecord record) {
+        if (record.getMessage() == null) {
+            return "";
+        }
+        Object[] params = record.getParameters();
+        return params != null && params.length > 0
+                ? String.format(record.getMessage(), params)
+                : record.getMessage();
+    }
 
     @Inject
     JqMapper mapper;
