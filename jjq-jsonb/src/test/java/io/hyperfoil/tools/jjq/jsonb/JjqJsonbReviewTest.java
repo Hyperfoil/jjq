@@ -66,7 +66,6 @@ class JjqJsonbReviewTest {
     public static class PlainDeserializer implements JsonbDeserializer<Plain> {
         @Override
         public Plain deserialize(JsonParser parser, DeserializationContext ctx, Type type) {
-            parser.next();
             return new Plain("d:" + parser.getString());
         }
     }
@@ -97,7 +96,6 @@ class JjqJsonbReviewTest {
         @Override
         public AnnotatedDeserializer deserialize(JsonParser parser, DeserializationContext ctx,
                 Type type) {
-            parser.next();
             return new AnnotatedDeserializer("d:" + parser.getString());
         }
     }
@@ -133,7 +131,6 @@ class JjqJsonbReviewTest {
     public static class AnnotatedMixedDeserializer implements JsonbDeserializer<AnnotatedMixed> {
         @Override
         public AnnotatedMixed deserialize(JsonParser parser, DeserializationContext ctx, Type type) {
-            parser.next();
             return new AnnotatedMixed("d:" + parser.getString());
         }
     }
@@ -165,7 +162,6 @@ class JjqJsonbReviewTest {
     public static class MixedSerDeser implements JsonbDeserializer<AnnotatedDeserializer> {
         @Override
         public AnnotatedDeserializer deserialize(JsonParser parser, DeserializationContext ctx, Type type) {
-            parser.next();
             return new AnnotatedDeserializer("d:" + parser.getString());
         }
     }
@@ -180,7 +176,6 @@ class JjqJsonbReviewTest {
     public static class MixedConfigDeser implements JsonbDeserializer<AnnotatedMixed> {
         @Override
         public AnnotatedMixed deserialize(JsonParser parser, DeserializationContext ctx, Type type) {
-            parser.next();
             return new AnnotatedMixed("d:" + parser.getString());
         }
     }
@@ -203,7 +198,6 @@ class JjqJsonbReviewTest {
                     @Override
                     public MixedAnnotatedSerializerType deserialize(JsonParser parser,
                             DeserializationContext ctx, Type type) {
-                        parser.next();
                         return new MixedAnnotatedSerializerType("ann:" + parser.getString());
                     }
                 }))) {
@@ -261,7 +255,6 @@ class JjqJsonbReviewTest {
     public static class ConfigSerOnlyDeserializer implements JsonbDeserializer<ConfigSerOnly> {
         @Override
         public ConfigSerOnly deserialize(JsonParser parser, DeserializationContext ctx, Type type) {
-            parser.next();
             return new ConfigSerOnly("cfgdes:" + parser.getString());
         }
     }
@@ -280,7 +273,6 @@ class JjqJsonbReviewTest {
         @Override
         public ConfigSerPlusAnnotationDeser deserialize(JsonParser parser,
                 DeserializationContext ctx, Type type) {
-            parser.next();
             return new ConfigSerPlusAnnotationDeser("ann:" + parser.getString());
         }
     }
@@ -309,7 +301,6 @@ class JjqJsonbReviewTest {
         @Override
         public DirectionalMixedConfig deserialize(JsonParser parser,
                 DeserializationContext ctx, Type type) {
-            parser.next();
             return new DirectionalMixedConfig("deser:" + parser.getString());
         }
     }
@@ -393,7 +384,6 @@ class JjqJsonbReviewTest {
         @Override
         public FieldAnnotatedDeserOnly deserialize(JsonParser parser,
                 DeserializationContext ctx, Type type) {
-            parser.next();
             return new FieldAnnotatedDeserOnly("ann:" + parser.getString());
         }
     }
@@ -431,7 +421,6 @@ class JjqJsonbReviewTest {
     public static class FieldValDeser implements JsonbDeserializer<FieldVal> {
         @Override
         public FieldVal deserialize(JsonParser parser, DeserializationContext ctx, Type type) {
-            parser.next();
             return new FieldVal(parser.getString());
         }
     }
@@ -543,12 +532,11 @@ class JjqJsonbReviewTest {
         @Override
         public Pair deserialize(JsonParser parser, DeserializationContext ctx, Type type) {
             Pair pair = new Pair();
-            JsonParser.Event event = parser.next();
-            if (event != JsonParser.Event.START_OBJECT) {
-                throw new IllegalStateException("Expected START_OBJECT");
+            if (parser.currentEvent() != JsonParser.Event.START_OBJECT) {
+                throw new IllegalStateException("Expected START_OBJECT, was " + parser.currentEvent());
             }
             while (parser.hasNext()) {
-                event = parser.next();
+                JsonParser.Event event = parser.next();
                 if (event == JsonParser.Event.END_OBJECT) break;
                 if (event == JsonParser.Event.KEY_NAME) {
                     String key = parser.getString();

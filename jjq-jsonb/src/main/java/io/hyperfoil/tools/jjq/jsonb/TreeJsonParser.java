@@ -17,7 +17,10 @@ import jakarta.json.stream.JsonParser;
 import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.NoSuchElementException;
+import java.util.function.Supplier;
+import java.util.stream.Stream;
 
 /**
  * Minimal {@link JsonParser} over a jjq {@link JqValue} tree, used to run
@@ -36,12 +39,12 @@ final class TreeJsonParser implements JsonParser {
 
     private final List<Token> tokens = new ArrayList<>();
     private final List<Integer> matchingEnd = new ArrayList<>();
-    private final JsonProvider provider;
+    private final Supplier<JsonProvider> providerSupplier;
     private int index = -1;
     private Event currentEvent;
 
-    TreeJsonParser(JqValue root, JsonProvider provider) {
-        this.provider = provider;
+    TreeJsonParser(JqValue root, Supplier<JsonProvider> providerSupplier) {
+        this.providerSupplier = providerSupplier;
         flatten(root);
     }
 
@@ -181,7 +184,7 @@ final class TreeJsonParser implements JsonParser {
         }
         JqValue node = currentNode();
         int end = currentMatchingEnd();
-        JsonObject object = (JsonObject) JsonpValues.toJsonValue(node, provider);
+        JsonObject object = (JsonObject) JsonpValues.toJsonValue(node, providerSupplier.get());
         jumpTo(end);
         return object;
     }
@@ -191,7 +194,7 @@ final class TreeJsonParser implements JsonParser {
         if (currentEvent == Event.START_OBJECT || currentEvent == Event.START_ARRAY) {
             JqValue node = currentNode();
             int end = currentMatchingEnd();
-            JsonValue value = JsonpValues.toJsonValue(node, provider);
+            JsonValue value = JsonpValues.toJsonValue(node, providerSupplier.get());
             jumpTo(end);
             return value;
         }
@@ -200,7 +203,7 @@ final class TreeJsonParser implements JsonParser {
             throw new IllegalStateException("getValue() requires a value event, was "
                     + currentEvent);
         }
-        return JsonpValues.toJsonValue(currentNode(), provider);
+        return JsonpValues.toJsonValue(currentNode(), providerSupplier.get());
     }
 
     @Override
@@ -211,9 +214,76 @@ final class TreeJsonParser implements JsonParser {
         }
         JqValue node = currentNode();
         int end = currentMatchingEnd();
-        JsonArray array = (JsonArray) JsonpValues.toJsonValue(node, provider);
+        JsonArray array = (JsonArray) JsonpValues.toJsonValue(node, providerSupplier.get());
         jumpTo(end);
         return array;
+    }
+
+    @Override
+    public Stream<Map.Entry<String, JsonValue>> getObjectStream() {
+        return getObject().entrySet().stream();
+    }
+
+    @Override
+    public Stream<JsonValue> getArrayStream() {
+        return getArray().stream();
+    }
+
+    @Override
+    public Stream<JsonValue> getValueStream() {
+        if (isInsideContainer()) {
+            throw new IllegalStateException("getValueStream() cannot be called inside an object or array");
+        }
+        if (currentEvent == null && hasNext()) {
+            next();
+        }
+        if (currentEvent == null) {
+            return Stream.empty();
+        }
+        return Stream.of(getValue());
+    }
+
+    @Override
+    public void skipObject() {
+        if (currentEvent == Event.START_OBJECT) {
+            jumpTo(currentMatchingEnd());
+            return;
+        }
+        int enclosingEnd = findEnclosingEnd(Event.START_OBJECT);
+        if (enclosingEnd >= 0) {
+            jumpTo(enclosingEnd);
+        }
+    }
+
+    @Override
+    public void skipArray() {
+        if (currentEvent == Event.START_ARRAY) {
+            jumpTo(currentMatchingEnd());
+            return;
+        }
+        int enclosingEnd = findEnclosingEnd(Event.START_ARRAY);
+        if (enclosingEnd >= 0) {
+            jumpTo(enclosingEnd);
+        }
+    }
+
+    private boolean isInsideContainer() {
+        for (int i = index - 1; i >= 0; i--) {
+            if (matchingEnd.get(i) > index) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private int findEnclosingEnd(Event startEvent) {
+        for (int i = index - 1; i >= 0; i--) {
+            int end = matchingEnd.get(i);
+            if (end > index) {
+                return tokens.get(i).event() == startEvent ? end : -1;
+            }
+        }
+        return -1;
     }
 
     @Override

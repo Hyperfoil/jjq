@@ -137,7 +137,6 @@ class JjqJsonbIntegrationTest {
 
         @Override
         public String deserialize(JsonParser parser, DeserializationContext ctx, Type type) {
-            parser.next();
             String value = parser.getString();
             return value.substring(0, value.length() - helper.suffix().length());
         }

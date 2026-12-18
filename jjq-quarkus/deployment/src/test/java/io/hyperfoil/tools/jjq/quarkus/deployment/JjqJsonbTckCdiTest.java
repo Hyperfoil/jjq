@@ -134,7 +134,6 @@ class JjqJsonbTckCdiTest {
 
         @Override
         public Item deserialize(JsonParser parser, DeserializationContext ctx, Type rtType) {
-            parser.next();
             return builder.build(parser.getString());
         }
     }

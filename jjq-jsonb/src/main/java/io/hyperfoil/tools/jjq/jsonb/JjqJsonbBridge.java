@@ -19,6 +19,7 @@ import io.hyperfoil.tools.jjq.value.JqNumber;
 import io.hyperfoil.tools.jjq.value.JqObject;
 import io.hyperfoil.tools.jjq.value.JqString;
 import io.hyperfoil.tools.jjq.value.JqValue;
+import io.hyperfoil.tools.jjq.value.ParseOptions;
 import jakarta.json.Json;
 import jakarta.json.JsonArray;
 import jakarta.json.JsonNumber;
@@ -1018,10 +1019,15 @@ public final class JjqJsonbBridge extends JsonbAnnotationBridge {
             }
         }
 
-        // 4. Annotation class/package serializer/deserializer fills missing directions.
+        // 4. Annotation class serializer/deserializer fills missing directions.
+        // @JsonbTypeDeserializer is NOT inherited across superclasses/interfaces
+        // (matching Yasson's AnnotationIntrospector): a polymorphic interface or
+        // abstract base annotated with @JsonbTypeDeserializer must be able to
+        // delegate ctx.deserialize(ConcreteSubtype.class, parser) without the
+        // concrete subtype inheriting the base deserializer and recursing.
         if (customSer == null || customDeser == null) {
             JsonbTypeSerializer serTypeAnn = findTypeAnnotation(type, JsonbTypeSerializer.class);
-            JsonbTypeDeserializer deserTypeAnn = findTypeAnnotation(type, JsonbTypeDeserializer.class);
+            JsonbTypeDeserializer deserTypeAnn = type.getAnnotation(JsonbTypeDeserializer.class);
             if (customSer == null && serTypeAnn != null) {
                 JsonbSerializer<?> serializer = (JsonbSerializer<?>) instantiate(
                         (Class<?>) serTypeAnn.value(), "type serializer on " + type.getName());
@@ -1359,9 +1365,15 @@ public final class JjqJsonbBridge extends JsonbAnnotationBridge {
 
             @Override
             public Object fromJqValue(JqValue value, JqMapper mapper) {
-                JsonProvider provider = provider();
-                TreeJsonParser parser = new TreeJsonParser(value, provider);
-                DeserializationContext ctx = deserializationContext(mapper, provider);
+                TreeJsonParser parser = new TreeJsonParser(value, JjqJsonbBridge.this::provider);
+                // JSON-B positions the parser on the opening/value event before
+                // invoking JsonbDeserializer.deserialize (matching Yasson/RI),
+                // so parser.getObject() / getArray() / getValue() / getString()
+                // and currentEvent() work immediately without an extra next().
+                if (parser.hasNext()) {
+                    parser.next();
+                }
+                DeserializationContext ctx = deserializationContext(mapper);
                 try {
                     return ((JsonbDeserializer<Object>) deserializer).deserialize(parser, ctx, handledType);
                 } catch (JsonbException e) {
@@ -1387,23 +1399,79 @@ public final class JjqJsonbBridge extends JsonbAnnotationBridge {
         return new SerializationContext() {
             @Override
             public <T> void serialize(String key, T object, JsonGenerator generator) {
-                if (!(generator instanceof TreeJsonGenerator tree)) {
-                    throw new JqMapperException("Unsupported JsonGenerator implementation: " + generator);
+                Objects.requireNonNull(generator, "generator");
+                JqValue val = mapper.toJqValue(object);
+                if (generator instanceof TreeJsonGenerator tree) {
+                    tree.writeJqValue(key, val);
+                } else {
+                    writeToForeignGenerator(generator, key, val);
                 }
-                tree.writeJqValue(key, mapper.toJqValue(object));
             }
 
             @Override
             public <T> void serialize(T object, JsonGenerator generator) {
-                if (!(generator instanceof TreeJsonGenerator tree)) {
-                    throw new JqMapperException("Unsupported JsonGenerator implementation: " + generator);
+                Objects.requireNonNull(generator, "generator");
+                JqValue val = mapper.toJqValue(object);
+                if (generator instanceof TreeJsonGenerator tree) {
+                    tree.writeJqValue(val);
+                } else {
+                    writeToForeignGenerator(generator, null, val);
                 }
-                tree.writeJqValue(mapper.toJqValue(object));
             }
         };
     }
 
-    private DeserializationContext deserializationContext(JqMapper mapper, JsonProvider provider) {
+    private static void writeToForeignGenerator(JsonGenerator gen, String key, JqValue value) {
+        if (value == null || value instanceof JqNull) {
+            if (key != null) gen.writeNull(key);
+            else gen.writeNull();
+        } else if (value instanceof JqBoolean b) {
+            if (key != null) gen.write(key, b.booleanValue());
+            else gen.write(b.booleanValue());
+        } else if (value instanceof JqString s) {
+            if (key != null) gen.write(key, s.stringValue());
+            else gen.write(s.stringValue());
+        } else if (value instanceof JqNumber n) {
+            if (n.isNaN() || n.isInfinite()) {
+                if (key != null) gen.writeNull(key);
+                else gen.writeNull();
+            } else if (n.isIntegral()) {
+                BigDecimal dec = n.decimalValue();
+                if (dec.scale() <= 0 && dec.compareTo(BIG_LONG_MIN) >= 0 && dec.compareTo(BIG_LONG_MAX) <= 0) {
+                    if (key != null) gen.write(key, n.longValue());
+                    else gen.write(n.longValue());
+                } else {
+                    if (key != null) gen.write(key, dec);
+                    else gen.write(dec);
+                }
+            } else {
+                BigDecimal dec = n.decimalValue();
+                if (key != null) gen.write(key, dec);
+                else gen.write(dec);
+            }
+        } else if (value instanceof JqArray arr) {
+            if (key != null) gen.writeStartArray(key);
+            else gen.writeStartArray();
+            for (JqValue elem : arr) {
+                writeToForeignGenerator(gen, null, elem);
+            }
+            gen.writeEnd();
+        } else if (value instanceof JqObject obj) {
+            if (key != null) gen.writeStartObject(key);
+            else gen.writeStartObject();
+            for (int i = 0; i < obj.size(); i++) {
+                writeToForeignGenerator(gen, obj.keyAt(i), obj.valueAt(i));
+            }
+            gen.writeEnd();
+        } else {
+            throw new JqMapperException("Unsupported JqValue: " + value);
+        }
+    }
+
+    private static final BigDecimal BIG_LONG_MIN = BigDecimal.valueOf(Long.MIN_VALUE);
+    private static final BigDecimal BIG_LONG_MAX = BigDecimal.valueOf(Long.MAX_VALUE);
+
+    private DeserializationContext deserializationContext(JqMapper mapper) {
         return new DeserializationContext() {
             @Override
             public <T> T deserialize(Class<T> type, JsonParser parser) {
@@ -1412,27 +1480,104 @@ public final class JjqJsonbBridge extends JsonbAnnotationBridge {
 
             @Override
             public <T> T deserialize(Type type, JsonParser parser) {
-                if (!(parser instanceof TreeJsonParser tp)) {
-                    throw new JqMapperException("Unsupported JsonParser implementation: " + parser);
-                }
-                JsonParser.Event current = tp.peekCurrent();
-                if (current == null || current == JsonParser.Event.KEY_NAME) {
-                    if (!tp.hasNext()) {
-                        throw new JqMapperException("Unexpected end of JSON while deserializing " + type);
+                Objects.requireNonNull(type, "type");
+                Objects.requireNonNull(parser, "parser");
+                if (parser instanceof TreeJsonParser tp) {
+                    JsonParser.Event current = tp.peekCurrent();
+                    if (current == null || current == JsonParser.Event.KEY_NAME) {
+                        if (!tp.hasNext()) {
+                            throw new JqMapperException("Unexpected end of JSON while deserializing " + type);
+                        }
+                        current = tp.next();
                     }
-                    current = tp.next();
-                }
-                if (current == JsonParser.Event.START_OBJECT
-                        || current == JsonParser.Event.START_ARRAY) {
+                    if (current == JsonParser.Event.START_OBJECT
+                            || current == JsonParser.Event.START_ARRAY) {
+                        JqValue node = tp.currentNode();
+                        int end = tp.currentMatchingEnd();
+                        T result = mapper.fromJqValue(node, type);
+                        tp.jumpTo(end);
+                        return result;
+                    }
                     JqValue node = tp.currentNode();
-                    int end = tp.currentMatchingEnd();
-                    T result = mapper.fromJqValue(node, type);
-                    tp.jumpTo(end);
-                    return result;
+                    return mapper.fromJqValue(node, type);
                 }
-                JqValue node = tp.currentNode();
+                JqValue node = readFromForeignParser(parser, type);
                 return mapper.fromJqValue(node, type);
             }
+        };
+    }
+
+    private static JqValue readFromForeignParser(JsonParser parser, Type targetType) {
+        JsonParser.Event event = currentEventSafe(parser);
+        if (event == null || event == JsonParser.Event.KEY_NAME) {
+            if (!parser.hasNext()) {
+                throw new JqMapperException("Unexpected end of JSON while deserializing " + targetType);
+            }
+            event = parser.next();
+        }
+        return readForeignEvent(parser, event, 0);
+    }
+
+    private static JsonParser.Event currentEventSafe(JsonParser parser) {
+        try {
+            return parser.currentEvent();
+        } catch (UnsupportedOperationException e) {
+            return null;
+        }
+    }
+
+    private static final int MAX_FOREIGN_DEPTH = ParseOptions.defaults().maxDepth();
+
+    private static JqValue readForeignEvent(JsonParser parser, JsonParser.Event event, int depth) {
+        if (depth > MAX_FOREIGN_DEPTH) {
+            throw new JqMapperException("JSON nesting depth exceeds maximum ("
+                    + MAX_FOREIGN_DEPTH + ")");
+        }
+        return switch (event) {
+            case VALUE_NULL -> JqNull.NULL;
+            case VALUE_TRUE -> JqBoolean.TRUE;
+            case VALUE_FALSE -> JqBoolean.FALSE;
+            case VALUE_STRING -> JqString.of(parser.getString());
+            case VALUE_NUMBER -> {
+                BigDecimal decimal = parser.getBigDecimal();
+                String wire;
+                try {
+                    wire = parser.getString();
+                } catch (RuntimeException ignored) {
+                    wire = decimal.toString();
+                }
+                yield JqNumber.ofWire(decimal, wire);
+            }
+            case START_OBJECT -> {
+                JqObject.Builder builder = JqObject.builder();
+                while (parser.hasNext()) {
+                    JsonParser.Event next = parser.next();
+                    if (next == JsonParser.Event.END_OBJECT) {
+                        yield builder.build();
+                    }
+                    if (next != JsonParser.Event.KEY_NAME) {
+                        throw new JqMapperException("Expected KEY_NAME or END_OBJECT in JsonParser, got " + next);
+                    }
+                    String key = parser.getString();
+                    if (!parser.hasNext()) {
+                        throw new JqMapperException("Unexpected end of JSON after key \"" + key + "\"");
+                    }
+                    builder.put(key, readForeignEvent(parser, parser.next(), depth + 1));
+                }
+                throw new JqMapperException("Unterminated JSON object in JsonParser");
+            }
+            case START_ARRAY -> {
+                JqArray.ArrayBuilder builder = JqArray.arrayBuilder();
+                while (parser.hasNext()) {
+                    JsonParser.Event next = parser.next();
+                    if (next == JsonParser.Event.END_ARRAY) {
+                        yield builder.build();
+                    }
+                    builder.add(readForeignEvent(parser, next, depth + 1));
+                }
+                throw new JqMapperException("Unterminated JSON array in JsonParser");
+            }
+            default -> throw new JqMapperException("Unexpected JSON parser event: " + event);
         };
     }
 

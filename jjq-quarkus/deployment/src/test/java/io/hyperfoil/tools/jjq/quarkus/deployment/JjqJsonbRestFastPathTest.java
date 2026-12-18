@@ -7,6 +7,7 @@ import static org.hamcrest.Matchers.nullValue;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.lang.reflect.Type;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -19,8 +20,15 @@ import io.quarkus.maven.dependency.Dependency;
 import io.quarkus.test.QuarkusExtensionTest;
 import jakarta.enterprise.inject.Instance;
 import jakarta.inject.Inject;
+import jakarta.json.Json;
+import jakarta.json.JsonObject;
 import jakarta.json.bind.annotation.JsonbProperty;
 import jakarta.json.bind.annotation.JsonbTransient;
+import jakarta.json.bind.annotation.JsonbTypeDeserializer;
+import jakarta.json.bind.serializer.DeserializationContext;
+import jakarta.json.bind.serializer.JsonbDeserializer;
+import jakarta.json.stream.JsonParser;
+import jakarta.json.stream.JsonParserFactory;
 import jakarta.ws.rs.Consumes;
 import jakarta.ws.rs.GET;
 import jakarta.ws.rs.POST;
@@ -91,6 +99,39 @@ class JjqJsonbRestFastPathTest {
         public void setThird(int third) { order.add("third"); this.third = third; }
     }
 
+    // Issue #322: sealed polymorphic interface with @JsonbTypeDeserializer calling
+    // parser.getObject() directly and ctx.deserialize(subtype, PARSER_FACTORY.createParser(obj)).
+    @JsonbTypeDeserializer(NodeConfig.Deserializer.class)
+    public sealed interface NodeConfig permits FixedConfig, WindowConfig {
+        class Deserializer implements JsonbDeserializer<NodeConfig> {
+            private static final JsonParserFactory PARSER_FACTORY = Json.createParserFactory(null);
+
+            @Override
+            public NodeConfig deserialize(JsonParser parser, DeserializationContext ctx, Type rtType) {
+                JsonObject obj = parser.getObject();
+                Class<? extends NodeConfig> subtype = obj.containsKey("windowSize")
+                        ? WindowConfig.class : FixedConfig.class;
+                return ctx.deserialize(subtype, PARSER_FACTORY.createParser(obj));
+            }
+        }
+    }
+
+    public static final class FixedConfig implements NodeConfig {
+        public double limit;
+        public FixedConfig() {}
+    }
+
+    public static final class WindowConfig implements NodeConfig {
+        public int windowSize;
+        public WindowConfig() {}
+    }
+
+    public static class ConfiguredNodeRequest {
+        public String name;
+        public NodeConfig config;
+        public ConfiguredNodeRequest() {}
+    }
+
     @Path("/jsonb-fast")
     @Produces(MediaType.APPLICATION_JSON)
     @Consumes(MediaType.APPLICATION_JSON)
@@ -130,6 +171,18 @@ class JjqJsonbRestFastPathTest {
         public String emptyBody(HeroDto hero) {
             return hero == null ? "null-body" : hero.getName();
         }
+
+        @POST
+        @Path("/configured")
+        public String configuredNode(ConfiguredNodeRequest req) {
+            if (req.config instanceof WindowConfig w) {
+                return req.name + ":window=" + w.windowSize;
+            }
+            if (req.config instanceof FixedConfig f) {
+                return req.name + ":limit=" + f.limit;
+            }
+            return req.name + ":none";
+        }
     }
 
     @RegisterExtension
@@ -138,7 +191,10 @@ class JjqJsonbRestFastPathTest {
                     Dependency.of("io.quarkus", "quarkus-rest-jsonb", Version.getVersion()),
                     Dependency.of("io.quarkus", "quarkus-rest-jsonb-deployment", Version.getVersion())))
             .withApplicationRoot(jar -> jar.addClasses(
-                    HeroDto.class, OrderedInput.class, HeroFastResource.class));
+                    HeroDto.class, OrderedInput.class,
+                    NodeConfig.class, NodeConfig.Deserializer.class,
+                    FixedConfig.class, WindowConfig.class, ConfiguredNodeRequest.class,
+                    HeroFastResource.class));
 
     @Inject
     Instance<JjqJsonbGeneratedRegistry> registries;
@@ -244,5 +300,24 @@ class JjqJsonbRestFastPathTest {
                 .then()
                 .statusCode(200)
                 .body(equalTo("{\"id\":1,\"level\":5,\"name\":\"second\"}"));
+    }
+
+    @Test
+    void customPolymorphicJsonbDeserializerWorksOverHttp() {
+        given()
+                .contentType("application/json")
+                .body("{\"name\":\"node-a\",\"config\":{\"windowSize\":12}}")
+                .when().post("/jsonb-fast/configured")
+                .then()
+                .statusCode(200)
+                .body(equalTo("node-a:window=12"));
+
+        given()
+                .contentType("application/json")
+                .body("{\"name\":\"node-b\",\"config\":{\"limit\":9.5}}")
+                .when().post("/jsonb-fast/configured")
+                .then()
+                .statusCode(200)
+                .body(equalTo("node-b:limit=9.5"));
     }
 }

@@ -114,9 +114,17 @@
   (`JjqJsonbGeneratedRegistry`). Added `JsonbProviderBenchmark` (jjq-jsonb vs
   Yasson 3 vs Jackson 3) and optimized `jjq-jsonb` to performance parity with
   `jjq-mapper`.
-  Pre-0.3.1 JSON-B & Quarkus additions and fixes: field-level and directional
-  getter/setter `@JsonbDateFormat` (including `##time-in-millis` and custom
-  locales) now work under default `JsonbConfig`; `JjqJsonb.toJson(..., Writer)`
+  Pre-0.3.1 JSON-B & Quarkus additions and fixes: fixed custom `JsonbDeserializer`
+  compatibility (issue #322): `TreeJsonParser` now advances to the opening/value
+  event before invoking `deserialize` (matching Yasson/JSON-B spec so
+  `parser.getObject()`/`getValue()`/`getString()`/`currentEvent()` work directly),
+  lazily resolves `JsonProvider`, implements JSON-P 2.1 `getObjectStream`/
+  `getArrayStream`/`getValueStream`/`skipObject`/`skipArray`, accepts arbitrary
+  `JsonParser`/`JsonGenerator` implementations in `DeserializationContext`/
+  `SerializationContext`, and stops inheriting class-level `@JsonbTypeDeserializer`
+  onto concrete subtypes (preventing infinite recursion on polymorphic delegation);
+  field-level and directional getter/setter `@JsonbDateFormat` (including
+  `##time-in-millis` and custom locales) now work under default `JsonbConfig`; `JjqJsonb.toJson(..., Writer)`
   streams directly via `JqMapper.writeJson`; `toJson(Object, Type, OutputStream|Writer)`
   validates non-null `runtimeType`; `fromJsonBytes`/`writeToBuffer` accept explicit
   transport charsets and compact NDJSON framing without double decoding;
