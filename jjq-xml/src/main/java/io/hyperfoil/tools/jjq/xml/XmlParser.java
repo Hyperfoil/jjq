@@ -11,6 +11,7 @@ import io.hyperfoil.tools.jjq.value.Utf8;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.Reader;
 import java.math.BigDecimal;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
@@ -29,9 +30,6 @@ import java.util.Objects;
  * byte-level numeric coercion.</p>
  */
 final class XmlParser {
-
-    /** Mirror of the JSON parser depth cap: nesting past this is rejected. */
-    private static final int MAX_DEPTH = 10_000;
 
     /** Linear-scan threshold for distinct child element names inside a single frame. */
     private static final int KID_HASH_THRESHOLD = 16;
@@ -112,6 +110,7 @@ final class XmlParser {
     private final int docStart;
     private final int end;
     private final boolean coerceNumbers;
+    private final int maxDepth;
     private int pos;
 
     // Reusable scratch buffer for unescaping / attribute key prefixing (`@` + name)
@@ -141,6 +140,7 @@ final class XmlParser {
         this.pos = start;
         this.end = end;
         this.coerceNumbers = options != null && options.coerceNumbers();
+        this.maxDepth = options != null ? options.maxDepth() : XmlOptions.DEFAULT_MAX_DEPTH;
     }
 
     // ========================================================================
@@ -149,9 +149,24 @@ final class XmlParser {
 
     static JqValue parse(String xml, XmlOptions options) {
         Objects.requireNonNull(xml, "xml");
+        int start = (!xml.isEmpty() && xml.charAt(0) == '\uFEFF') ? 1 : 0;
+        if (start > 0) xml = xml.substring(start);
         if (xml.isBlank()) return JqNull.NULL;
         byte[] utf8 = xml.getBytes(StandardCharsets.UTF_8);
         return parseUtf8(utf8, 0, utf8.length, options, true);
+    }
+
+    static JqValue parse(Reader reader, XmlOptions options) {
+        Objects.requireNonNull(reader, "reader");
+        StringBuilder sb = new StringBuilder();
+        char[] buf = new char[8192];
+        try {
+            int n;
+            while ((n = reader.read(buf)) != -1) sb.append(buf, 0, n);
+        } catch (IOException e) {
+            throw new JqXmlException("Invalid XML: " + e.getMessage(), e);
+        }
+        return parse(sb.toString(), options);
     }
 
     static JqValue parse(InputStream in, XmlOptions options) {
@@ -160,7 +175,7 @@ final class XmlParser {
         try {
             bytes = in.readAllBytes();
         } catch (IOException e) {
-            throw new JqXmlException("Invalid XML: " + e.getMessage());
+            throw new JqXmlException("Invalid XML: " + e.getMessage(), e);
         }
         return parse(bytes, 0, bytes.length, options);
     }
@@ -544,8 +559,8 @@ final class XmlParser {
         byte[] d = this.d;
         int end = this.end;
         int tagStart = pos;
-        if (depth >= MAX_DEPTH) {
-            throw error("XML nesting past " + MAX_DEPTH, tagStart);
+        if (depth >= maxDepth) {
+            throw error("XML nesting past " + maxDepth, tagStart);
         }
 
         int nameStart = tagStart + 1;
@@ -1812,7 +1827,17 @@ final class XmlParser {
             double dv = (double) acc / POW10[fracDigits];
             return JqNumber.of(neg ? -dv : dv);
         }
-        return JqNumber.of(Double.parseDouble(new String(buf, start, len, StandardCharsets.ISO_8859_1)));
+        String raw = new String(buf, start, len, StandardCharsets.ISO_8859_1);
+        double dv = Double.parseDouble(raw);
+        if (Double.isInfinite(dv)) {
+            try {
+                return JqNumber.of(new BigDecimal(raw));
+            } catch (NumberFormatException e) {
+                return allowDeferred ? JqString.deferredBytes(buf, start, end, false)
+                        : JqString.of(raw);
+            }
+        }
+        return JqNumber.of(dv);
     }
 
     // ========================================================================
@@ -1821,7 +1846,7 @@ final class XmlParser {
 
     private Frame ensureFrame(int idx) {
         if (idx >= stack.length) {
-            stack = Arrays.copyOf(stack, Math.min(stack.length * 2, MAX_DEPTH));
+            stack = Arrays.copyOf(stack, Math.min(stack.length * 2, maxDepth));
         }
         Frame f = stack[idx];
         if (f == null) {

@@ -859,7 +859,8 @@ final class ClassMapping<T> implements Mapping<T> {
 
         return new ClassMapping<>(type, fields, ctor, useSpread,
                 canUseFastPath ? nameMap : null, canUseFastPath,
-                resolveAnyHandlers(type, fields, anyMethods[0], anyMethods[1], classIgnored, lookup), polySer,
+                resolveAnyHandlers(type, fields, anyMethods[0], anyMethods[1], null, null,
+                        classIgnored, c -> lookup), polySer,
                 creator, deser, null, required, IdInfo.resolve(type, bridges), classIgnored, bridges,
                 mixin != null && bridges.stream().anyMatch(b -> b.ignoresUnknownProperties(mixin)),
                 resolveValueAccessor(type, bridges, lookup),
@@ -962,24 +963,35 @@ final class ClassMapping<T> implements Mapping<T> {
         JqInclude.Include classInclusion = effectiveDefaults.effectiveInclusion(declaredInclusion);
         JqNaming.Strategy namingStrategy = effectiveDefaults.effectiveNaming(declaredNaming);
 
-        // Any-setter/getter methods first: any-getter-backed properties are
-        // suppressed entirely (issue #88.1, Jackson parity)
+        // Any-setter/getter methods and Map fields first: any-getter-backed
+        // properties are suppressed entirely (issue #88.1, Jackson parity)
         Method[] anyMethods = resolveAnyMethods(type, bridges);
         Method anyGetter = anyMethods[1];
+        Field anySetterField = anyMethods[0] == null ? resolveAnySetterField(type, bridges) : null;
+        Field anyGetterField = anyGetter == null ? resolveAnyGetterField(type, bridges) : null;
         Set<String> classIgnored = mixedClassIgnored(type, mixin, bridges);
         List<ClassLevelIgnore> classLevelIgnores = resolveClassLevelIgnores(type, mixin, bridges);
 
-        // Getter visibility per class: native @JqVisibility NONE suppresses
-        // unconditionally; bridges still apply under native ANY (issue #114)
+        // Getter & public-field visibility per class: native @JqVisibility NONE
+        // suppresses unconditionally; bridges still apply under native ANY (issue #114)
         JqVisibility visibility = inheritedAnnotation(type, JqVisibility.class);
         boolean useGetters = visibility == null
                 || visibility.getters() == JqVisibility.Visibility.ANY;
         boolean useIsGetters = visibility == null
                 || visibility.isGetters() == JqVisibility.Visibility.ANY;
+        boolean usePublicFields = true;
         for (AnnotationBridge bridge : bridges) {
             if (useGetters && !bridge.includeGetters(type)) useGetters = false;
             if (useIsGetters && !bridge.includeIsGetters(type)) useIsGetters = false;
+            if (usePublicFields && !bridge.includePublicFields(type)) usePublicFields = false;
         }
+        List<AnnotationBridge.CustomAccessor> customAccessors = new ArrayList<>();
+        for (AnnotationBridge bridge : bridges) {
+            List<AnnotationBridge.CustomAccessor> resolved = bridge.resolveCustomAccessors(type);
+            if (resolved != null && !resolved.isEmpty()) customAccessors.addAll(resolved);
+        }
+        java.util.Set<Method> consumedCustomAccessors = customAccessors.isEmpty()
+                ? null : new java.util.HashSet<>();
 
         // Discover fields along the superclass chain (subclass first; a
         // subclass field shadows an inherited one of the same name).
@@ -1050,6 +1062,12 @@ final class ClassMapping<T> implements Mapping<T> {
                 Method gm = Modifier.isPublic(mods) ? null : findGetterMethod(type, name, fieldType);
                 if (isAnyGetterBacked(name, gm, anyGetter)) ignored = true;
             }
+            if (!ignored && anyGetterField != null && field.equals(anyGetterField)) {
+                ignored = true;
+            }
+            if (!ignored && anySetterField != null && field.equals(anySetterField)) {
+                classSkipDeser = true;
+            }
             String directFieldName;
             JqProgram program;
             JqField jqFieldAnnotation = meta.getAnnotation(JqField.class);
@@ -1093,8 +1111,9 @@ final class ClassMapping<T> implements Mapping<T> {
             MethodHandle getter = null;
             MethodHandle setter = null;
             boolean isPublic = Modifier.isPublic(mods);
+            boolean hasCustomAccessor = false;
 
-            if (isPublic) {
+            if (isPublic && usePublicFields) {
                 // Public field — direct access
                 try {
                     MethodHandles.Lookup fieldLookup = lookupFor.apply(field.getDeclaringClass());
@@ -1104,6 +1123,29 @@ final class ClassMapping<T> implements Mapping<T> {
                     }
                 } catch (IllegalAccessException e) {
                     throw new JqMapperException("Cannot access public field " + name, e);
+                }
+            }
+
+            // Explicitly annotated @JsonGetter / @JsonSetter matching this field
+            if (!customAccessors.isEmpty()) {
+                for (AnnotationBridge.CustomAccessor ca : customAccessors) {
+                    if (!ca.propertyName().equals(name) && !ca.propertyName().equals(jsonName)) continue;
+                    try {
+                        ca.method().setAccessible(true);
+                        MethodHandle mh = lookupFor.apply(ca.method().getDeclaringClass()).unreflect(ca.method());
+                        if (ca.isGetter() && ca.method().getReturnType() != void.class) {
+                            getter = mh;
+                            hasCustomAccessor = true;
+                            consumedCustomAccessors.add(ca.method());
+                        } else if (!ca.isGetter() && ca.method().getParameterCount() == 1) {
+                            setter = mh;
+                            hasCustomAccessor = true;
+                            consumedCustomAccessors.add(ca.method());
+                        }
+                    } catch (IllegalAccessException e) {
+                        throw new JqMapperException("Cannot access custom accessor "
+                                + ca.method().getName() + " on " + type.getName(), e);
+                    }
                 }
             }
 
@@ -1238,14 +1280,18 @@ final class ClassMapping<T> implements Mapping<T> {
                 if (managedRefName == null) managedRefName = bridge.resolveManagedReferenceName(meta);
                 if (backRefName != null && managedRefName != null) break;
             }
-            if (!isPublic && !fieldAutoDetected && getter == null && setter == null
-                    && jqFieldAnnotation == null && jqNameAnnotation == null
-                    && resolveBridgeFieldName(meta, bridges) == null
-                    && !explicitlyAnnotated && !rawValue && unwrapped == null
-                    && backRefName == null && managedRefName == null) {
+            boolean fieldExplicit = jqFieldAnnotation != null || jqNameAnnotation != null
+                    || resolveBridgeFieldName(meta, bridges) != null
+                    || explicitlyAnnotated || rawValue || unwrapped != null
+                    || backRefName != null || managedRefName != null;
+            if (!(isPublic && usePublicFields) && !fieldAutoDetected && getter == null && setter == null
+                    && !fieldExplicit) {
                 continue;
             }
-            if (getter == null && (!bridgeVisibilityPresent || bridgeFieldVisible)) {
+            boolean allowDirectFieldFallback = !bridgeVisibilityPresent
+                    ? (usePublicFields || fieldAutoDetected || fieldExplicit)
+                    : bridgeFieldVisible;
+            if (getter == null && allowDirectFieldFallback) {
                 try {
                     field.setAccessible(true);
                     getter = lookupFor.apply(field.getDeclaringClass()).unreflectGetter(field);
@@ -1254,14 +1300,17 @@ final class ClassMapping<T> implements Mapping<T> {
                             + ". Add a public getter, make the field public, or use --add-opens.", e);
                 }
             }
-            if (setter == null && !Modifier.isFinal(mods)
-                    && (!bridgeVisibilityPresent || bridgeFieldVisible)) {
+            if (setter == null && !Modifier.isFinal(mods) && allowDirectFieldFallback) {
                 try {
                     field.setAccessible(true);
                     setter = lookupFor.apply(field.getDeclaringClass()).unreflectSetter(field);
                 } catch (Exception e) {
                     // Setter is optional — field may be read-only for serialization
                 }
+            }
+            if (!usePublicFields && !hasCustomAccessor && !fieldExplicit && !fieldAutoDetected) {
+                if (getter == null) visibilitySkipSer = true;
+                if (setter == null) visibilitySkipDeser = true;
             }
 
             // Resolve field-level @JqInclude, then bridge inclusion
@@ -1423,6 +1472,45 @@ final class ClassMapping<T> implements Mapping<T> {
             }
         }
 
+        // Standalone @JsonGetter / @JsonSetter properties not backed by a matching field
+        if (!customAccessors.isEmpty()) {
+            java.util.Map<String, Method> customGetters = new java.util.LinkedHashMap<>();
+            java.util.Map<String, Method> customSetters = new java.util.LinkedHashMap<>();
+            java.util.Map<String, Boolean> customExplicit = new java.util.HashMap<>();
+            for (AnnotationBridge.CustomAccessor ca : customAccessors) {
+                if (consumedCustomAccessors.contains(ca.method())) continue;
+                String prop = ca.propertyName();
+                if (ca.isGetter()) customGetters.putIfAbsent(prop, ca.method());
+                else customSetters.putIfAbsent(prop, ca.method());
+                if (ca.explicitName()) customExplicit.put(prop, Boolean.TRUE);
+            }
+            java.util.Set<String> customProps = new java.util.LinkedHashSet<>(customGetters.keySet());
+            customProps.addAll(customSetters.keySet());
+            for (String prop : customProps) {
+                Method getterM = customGetters.get(prop);
+                Method setterM = customSetters.get(prop);
+                if (getterM == null && setterM == null) continue;
+                Class<?> propType = getterM != null ? getterM.getReturnType()
+                        : setterM.getParameterTypes()[0];
+                Type genericType = getterM != null ? getterM.getGenericReturnType()
+                        : setterM.getGenericParameterTypes()[0];
+                if (getterM != null && setterM != null
+                        && !setterM.getParameterTypes()[0].equals(propType)
+                        && !boxedType(setterM.getParameterTypes()[0]).equals(boxedType(propType))) {
+                    setterM = null;
+                }
+                AnnotatedElement meta = (getterM != null && setterM != null)
+                        ? MixedElement.of(getterM, List.of(setterM))
+                        : (getterM != null ? getterM : setterM);
+                String jsonName = Boolean.TRUE.equals(customExplicit.get(prop))
+                        ? prop : namingStrategy.transform(prop);
+                FieldMapping fm = createSyntheticAccessorMapping(type, prop, jsonName, propType,
+                        genericType, getterM, setterM, meta, classInclusion, bridges, lookupFor,
+                        effectiveDefaults);
+                if (fm != null) fieldMappings.add(fm);
+            }
+        }
+
         FieldMapping[] fields = fieldMappings.toArray(new FieldMapping[0]);
         // Serialization order (same rule as records; binding stays name-based).
         fields = orderFields(type, fields, bridges, effectiveDefaults.sortPropertiesAlphabetically());
@@ -1520,7 +1608,8 @@ final class ClassMapping<T> implements Mapping<T> {
 
         return new ClassMapping<>(type, fields, ctor, null,
                 canUseFastPath ? nameMap : null, canUseFastPath,
-                resolveAnyHandlers(type, fields, anyMethods[0], anyMethods[1], classIgnored, lookup), polySer,
+                resolveAnyHandlers(type, fields, anyMethods[0], anyMethods[1], anySetterField,
+                        anyGetterField, classIgnored, lookupFor), polySer,
                 creator, deser, builder, required, IdInfo.resolve(type, bridges), classIgnored, bridges,
                 mixin != null && bridges.stream().anyMatch(b -> b.ignoresUnknownProperties(mixin)),
                 resolveValueAccessor(type, bridges, lookup),
@@ -2238,11 +2327,68 @@ final class ClassMapping<T> implements Mapping<T> {
         return merged != null ? merged : Set.of();
     }
 
+    private static final MethodHandle PUT_ANY_FIELD_MH;
+    static {
+        try {
+            PUT_ANY_FIELD_MH = MethodHandles.lookup().findStatic(ClassMapping.class, "putAnyField",
+                    java.lang.invoke.MethodType.methodType(void.class, MethodHandle.class,
+                            MethodHandle.class, String.class, Object.class, String.class, Object.class));
+        } catch (ReflectiveOperationException e) {
+            throw new ExceptionInInitializerError(e);
+        }
+    }
+
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    private static void putAnyField(MethodHandle mapGetter, MethodHandle mapSetter, String fieldName,
+                                    Object instance, String key, Object value) throws Throwable {
+        Map map = (Map) mapGetter.invoke(instance);
+        if (map == null) {
+            if (mapSetter == null) {
+                throw new JqMapperException("Final any-setter map field '" + fieldName + "' is null");
+            }
+            map = new java.util.LinkedHashMap<>();
+            mapSetter.invoke(instance, map);
+        }
+        map.put(key, value);
+    }
+
+    private static Field resolveAnySetterField(Class<?> type, List<AnnotationBridge> bridges) {
+        for (AnnotationBridge bridge : bridges) {
+            Field f = bridge.resolveAnySetterField(type);
+            if (f != null) {
+                if (Modifier.isStatic(f.getModifiers()) || !Map.class.isAssignableFrom(f.getType())) {
+                    throw new JqMapperException("Any-setter field must be a non-static Map: "
+                            + type.getName() + "#" + f.getName());
+                }
+                return f;
+            }
+        }
+        return null;
+    }
+
+    private static Field resolveAnyGetterField(Class<?> type, List<AnnotationBridge> bridges) {
+        for (AnnotationBridge bridge : bridges) {
+            Field f = bridge.resolveAnyGetterField(type);
+            if (f != null) {
+                if (Modifier.isStatic(f.getModifiers())
+                        || (!Map.class.isAssignableFrom(f.getType())
+                            && !JqObject.class.isAssignableFrom(f.getType()))) {
+                    throw new JqMapperException("Any-getter field must be a non-static Map or JqObject: "
+                            + type.getName() + "#" + f.getName());
+                }
+                return f;
+            }
+        }
+        return null;
+    }
+
     private static AnyHandlers resolveAnyHandlers(Class<?> type, FieldMapping[] fields,
                                                   Method setterMethod, Method getterMethod,
+                                                  Field setterField, Field getterField,
                                                   Set<String> classIgnored,
-                                                  MethodHandles.Lookup lookup) {
-        if (setterMethod == null && getterMethod == null) return null;
+                                                  java.util.function.Function<Class<?>, MethodHandles.Lookup> lookupFor) {
+        if (setterMethod == null && getterMethod == null
+                && setterField == null && getterField == null) return null;
         MethodHandle setter = null;
         Class<?> setterValueClass = null;
         Type setterValueType = null;
@@ -2250,7 +2396,8 @@ final class ClassMapping<T> implements Mapping<T> {
         java.util.Set<String> knownNames = null;
         if (setterMethod != null) {
             try {
-                setter = lookup.unreflect(setterMethod);
+                setterMethod.setAccessible(true);
+                setter = lookupFor.apply(setterMethod.getDeclaringClass()).unreflect(setterMethod);
             } catch (IllegalAccessException e) {
                 throw new JqMapperException("Cannot access any-setter " + setterMethod.getName()
                         + " on " + type.getName(), e);
@@ -2258,10 +2405,31 @@ final class ClassMapping<T> implements Mapping<T> {
             setterValueClass = setterMethod.getParameterTypes()[1];
             setterValueType = setterMethod.getGenericParameterTypes()[1];
             setterValueKind = TypeConverter.resolveKind(setterValueClass, setterValueType);
-            // Known names: every direct-mapped key, including ignored ones (ignored
-            // keys are skipped entirely, never forwarded — Jackson parity), plus
-            // class-level ignored names with no declared field (#258).
-            // @JqField program fields are excluded: their jsonName is not a lookup key.
+        } else if (setterField != null) {
+            try {
+                setterField.setAccessible(true);
+                MethodHandles.Lookup fieldLookup = lookupFor.apply(setterField.getDeclaringClass());
+                MethodHandle mapGetter = fieldLookup.unreflectGetter(setterField);
+                MethodHandle mapSetter = Modifier.isFinal(setterField.getModifiers())
+                        ? null : fieldLookup.unreflectSetter(setterField);
+                setter = MethodHandles.insertArguments(PUT_ANY_FIELD_MH, 0,
+                        mapGetter, mapSetter, setterField.getName());
+            } catch (IllegalAccessException e) {
+                throw new JqMapperException("Cannot access any-setter field " + setterField.getName()
+                        + " on " + type.getName(), e);
+            }
+            Type genericMap = setterField.getGenericType();
+            if (genericMap instanceof java.lang.reflect.ParameterizedType pt
+                    && pt.getActualTypeArguments().length == 2) {
+                setterValueType = pt.getActualTypeArguments()[1];
+                setterValueClass = TypeConverter.rawClass(setterValueType);
+            } else {
+                setterValueType = Object.class;
+                setterValueClass = Object.class;
+            }
+            setterValueKind = TypeConverter.resolveKind(setterValueClass, setterValueType);
+        }
+        if (setter != null) {
             knownNames = new java.util.HashSet<>();
             for (FieldMapping field : fields) {
                 if (field.usesProgram()) continue;
@@ -2276,12 +2444,22 @@ final class ClassMapping<T> implements Mapping<T> {
         boolean getterReturnsMap = false;
         if (getterMethod != null) {
             try {
-                getter = lookup.unreflect(getterMethod);
+                getterMethod.setAccessible(true);
+                getter = lookupFor.apply(getterMethod.getDeclaringClass()).unreflect(getterMethod);
             } catch (IllegalAccessException e) {
                 throw new JqMapperException("Cannot access any-getter " + getterMethod.getName()
                         + " on " + type.getName(), e);
             }
             getterReturnsMap = Map.class.isAssignableFrom(getterMethod.getReturnType());
+        } else if (getterField != null) {
+            try {
+                getterField.setAccessible(true);
+                getter = lookupFor.apply(getterField.getDeclaringClass()).unreflectGetter(getterField);
+            } catch (IllegalAccessException e) {
+                throw new JqMapperException("Cannot access any-getter field " + getterField.getName()
+                        + " on " + type.getName(), e);
+            }
+            getterReturnsMap = Map.class.isAssignableFrom(getterField.getType());
         }
         return new AnyHandlers(setter, setterValueClass, setterValueType, setterValueKind,
                 getter, getterReturnsMap, knownNames);
@@ -3421,17 +3599,19 @@ final class ClassMapping<T> implements Mapping<T> {
         MethodHandle setter = null;
         try {
             if (getterM != null) {
+                getterM.setAccessible(true);
                 getter = lookupFor.apply(getterM.getDeclaringClass()).unreflect(getterM);
             }
             if (setterM != null) {
+                setterM.setAccessible(true);
                 setter = lookupFor.apply(setterM.getDeclaringClass()).unreflect(setterM);
             }
         } catch (IllegalAccessException e) {
             throw new JqMapperException("Cannot access synthetic accessor property '"
                     + propName + "' on " + type.getName(), e);
         }
-        boolean skipSer = false;
-        boolean skipDeser = false;
+        boolean skipSer = getter == null;
+        boolean skipDeser = setter == null;
         for (AnnotationBridge bridge : bridges) {
             if (bridge.skipOnSerialize(meta)) skipSer = true;
             if (bridge.skipOnDeserialize(meta)) skipDeser = true;
@@ -3805,7 +3985,84 @@ final class ClassMapping<T> implements Mapping<T> {
             }
             return new NumberFormatConverter(fieldType, spec.pattern(), spec.locale());
         }
-        return null;
+        return resolveDeserializeAsConverter(meta, fieldType, genericType, bridges);
+    }
+
+    /**
+     * Deserialize-only converter for bridge {@code @JsonDeserialize(as, contentAs)}
+     * overrides. Serialization keeps normal runtime-type dispatch.
+     */
+    static ValueConverter<?> resolveDeserializeAsConverter(AnnotatedElement meta, Class<?> fieldType,
+                                                           Type genericType, List<AnnotationBridge> bridges) {
+        if (bridges == null || bridges.isEmpty()) return null;
+        Class<?> deserAs = null;
+        Class<?> contentAs = null;
+        for (AnnotationBridge bridge : bridges) {
+            if (deserAs == null) deserAs = bridge.resolveDeserializeAs(meta);
+            if (contentAs == null) contentAs = bridge.resolveDeserializeContentAs(meta);
+            if (deserAs != null && contentAs != null) break;
+        }
+        if (deserAs == null && contentAs == null) return null;
+
+        Class<?> targetRaw = (deserAs != null && fieldType.isAssignableFrom(deserAs)) ? deserAs : fieldType;
+        Type targetGeneric = genericType != null ? genericType : targetRaw;
+        if (contentAs != null) {
+            if (targetRaw.isArray()) {
+                targetRaw = java.lang.reflect.Array.newInstance(contentAs, 0).getClass();
+                targetGeneric = targetRaw;
+            } else if (Map.class.isAssignableFrom(targetRaw)) {
+                Type keyType = String.class;
+                if (genericType instanceof java.lang.reflect.ParameterizedType pt
+                        && pt.getActualTypeArguments().length == 2) {
+                    keyType = pt.getActualTypeArguments()[0];
+                }
+                targetGeneric = new SyntheticParameterizedType(targetRaw, new Type[]{keyType, contentAs});
+            } else if (java.util.Collection.class.isAssignableFrom(targetRaw)
+                    || targetRaw == java.util.Optional.class
+                    || targetRaw == java.util.concurrent.atomic.AtomicReference.class) {
+                targetGeneric = new SyntheticParameterizedType(targetRaw, new Type[]{contentAs});
+            }
+        } else if (deserAs != null) {
+            if (genericType instanceof java.lang.reflect.ParameterizedType pt
+                    && targetRaw.getTypeParameters().length == pt.getActualTypeArguments().length) {
+                targetGeneric = new SyntheticParameterizedType(targetRaw, pt.getActualTypeArguments());
+            } else {
+                targetGeneric = targetRaw;
+            }
+        }
+        if (targetRaw == fieldType && targetGeneric.equals(genericType != null ? genericType : fieldType)) {
+            return null;
+        }
+        final Class<?> finalRaw = targetRaw;
+        final Type finalGeneric = targetGeneric;
+        return new ValueConverter<Object>() {
+            @Override
+            public boolean supportsSerialization() {
+                return false;
+            }
+
+            @Override
+            public Object fromJqValue(JqValue value) {
+                throw new UnsupportedOperationException("requires mapper");
+            }
+
+            @Override
+            public Object fromJqValue(JqValue value, JqMapper mapper) {
+                return TypeConverter.toJava(value, finalRaw, finalGeneric, mapper);
+            }
+
+            @Override
+            public JqValue toJqValue(Object value) {
+                throw new UnsupportedOperationException("deserialize-only");
+            }
+        };
+    }
+
+    private record SyntheticParameterizedType(Class<?> rawType, Type[] args)
+            implements java.lang.reflect.ParameterizedType {
+        @Override public Type[] getActualTypeArguments() { return args.clone(); }
+        @Override public Type getRawType() { return rawType; }
+        @Override public Type getOwnerType() { return rawType.getEnclosingClass(); }
     }
 
     /**

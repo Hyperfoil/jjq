@@ -113,7 +113,7 @@ final class YamlParser {
         this.end = end;
         this.inputLength = end - start;
         this.options = options != null ? options : YamlOptions.LENIENT;
-        this.constructors = constructors;
+        this.constructors = constructors != null ? constructors : YamlTagConstructors.EMPTY;
     }
 
     /** Parse a single document (first of a stream). Empty input yields {@link JqNull#NULL}. */
@@ -4409,11 +4409,23 @@ final class YamlParser {
         if (value.indexOf('\n') >= 0 || value.indexOf('\r') >= 0) return false;
         if ("-?:,[]{}#&*!|>'\"%@`".indexOf(first) >= 0 || first == '<') return false;
         if (value.indexOf('#') >= 0) return false;
+        // Document end marker `...` (alone or followed by horizontal space)
+        // must be quoted so a top-level scalar is not reparsed as doc end.
+        if (value.startsWith("...")
+                && (value.length() == 3 || value.charAt(3) == ' ' || value.charAt(3) == '\t')) {
+            return false;
+        }
         // Lone surrogates cannot survive UTF-8 encoding (they decode as
         // U+FFFD), so they must go through double-quoted U+XXXX escapes.
         // Valid astral pairs stay bare: their UTF-8 round-trips exactly.
-        for (int i = 0; i < value.length(); i++) {
+        int len = value.length();
+        for (int i = 0; i < len; i++) {
             char c = value.charAt(i);
+            if (c == ':' && (i + 1 == len || value.charAt(i + 1) == ' ' || value.charAt(i + 1) == '\t')) {
+                // Mapping indicator (`: `, `:\t`, or trailing `:`) breaks
+                // plain scalars in sequence items and mapping keys.
+                return false;
+            }
             if (c < 0x20) {
                 // Tab is the only C0 control a plain scalar may hold
                 // (LF/CR already rejected above); the rest are not

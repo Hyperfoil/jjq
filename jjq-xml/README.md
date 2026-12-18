@@ -6,7 +6,7 @@ XML parsing, querying, and emission via jjq's [JqValue](../jjq-core) tree: jq pr
 <dependency>
     <groupId>io.hyperfoil.tools</groupId>
     <artifactId>jjq-xml</artifactId>
-    <version>0.3.0</version>
+    <version>${jjq.version}</version>
 </dependency>
 ```
 
@@ -48,7 +48,9 @@ when many). This matches xq and is inherent to the mapping, not a bug.
 
 DOCTYPE declarations and entity references are rejected (XXE hardening);
 predefined references (`&amp;`, `&#65;`) and CDATA keep working. Nesting
-past 10,000 is rejected, matching the JSON parser cap.
+past 10,000 is rejected by default (configurable via `new XmlOptions(coerceNumbers, maxDepth)`),
+matching the JSON parser cap. Emission rejects illegal XML 1.0 control characters
+(`0x00`–`0x08`, `0x0B`, `0x0C`, `0x0E`–`0x1F`, `0xFFFE`, `0xFFFF`, unpaired surrogates).
 
 ## Text and numbers
 
@@ -60,20 +62,26 @@ anything else (`001`, `1.2.3`, version strings) stays a string.
 
 ```java
 String xml = JqXml.toXml(doc);
+String pretty = JqXml.toXml(doc, XmlEmitOptions.PRETTY);
+String withDecl = JqXml.toXml(doc, XmlEmitOptions.PRETTY.withXmlDeclaration(true));
 byte[] utf8 = JqXml.toXmlBytes(doc); // direct UTF-8 via pooled BytOutput
 JqXml.toXml(doc, outputStream);      // direct UTF-8 streaming (0 B/op steady-state)
+JqXml.toXml(doc, writer);            // write to a java.io.Writer
 JqXml.toXml(doc, bytOutput);         // append directly into a BytOutput
 ```
 
 When parsing from `byte[]` (`JqXml.parse(byte[])` / `parse(byte[], offset, length)`),
 the returned tree may retain references to the input array through deferred strings
 until materialized; do not mutate pooled arrays until after the parsed value is consumed.
+`JqXml.parse(Reader)` / `parse(Reader, XmlOptions)` are also available for character streams.
 
-The value needs a single root-element object. `@` keys become attributes,
-`#text` becomes character content, other keys become child elements, arrays
-become repeated elements. No XML declaration is written. The tree holds no
-comments, styles, or namespace URIs beyond the retained declarations, so
-those do not survive emission.
+The value needs a single root-element object (root `JqArray` values are rejected).
+`@` keys become attributes, `#text` becomes character content (strings, numbers, and
+booleans are all accepted in `@attr` and `#text`), other keys become child elements,
+and arrays become repeated elements. No XML declaration or indentation is written by
+default; configure both via `XmlEmitOptions` (`indentWidth` 0–10, `xmlDeclaration`).
+The tree holds no comments, styles, or namespace URIs beyond the retained declarations,
+so those do not survive emission.
 
 ## Performance
 

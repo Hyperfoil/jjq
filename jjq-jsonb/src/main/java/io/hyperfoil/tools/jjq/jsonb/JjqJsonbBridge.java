@@ -850,8 +850,12 @@ public final class JjqJsonbBridge extends JsonbAnnotationBridge {
             }
         }
 
-        if (type != null && isJavaTimeTemporal(type) && configuredDateSpec.hasCustomFormat()) {
-            return new JavaTimeValueConverter(type, element, this);
+        if (type != null && isJavaTimeTemporal(type)) {
+            DateFormatSpec serSpec = effectiveDateFormat(element, Direction.SERIALIZE, type);
+            DateFormatSpec deserSpec = effectiveDateFormat(element, Direction.DESERIALIZE, type);
+            if (serSpec.hasCustomFormat() || deserSpec.hasCustomFormat()) {
+                return new JavaTimeValueConverter(type, element, this);
+            }
         }
         return null;
     }

@@ -1400,7 +1400,7 @@ public final class JqValues {
      * {@code Infinity}), invalid string escapes, and duplicate object keys,
      * with line/column positions. Used by fromjson; suitable for API responses
      * and files that must fail loudly instead of reading as partial values.
-     * Empty input still yields null, matching {@code parse}.
+     * Empty input yields {@link JqNull#NULL}, matching {@code parse}.
      * Every malformed document surfaces exclusively as
      * {@code IllegalArgumentException} (positions included) — adapters map
      * invalid input by catch-umbrella instead of matching messages.
@@ -1413,11 +1413,11 @@ public final class JqValues {
      * Strict parse of a JSON string with configurable options: nesting depth
      * limit, byte-order-mark policy, and raw-NUL policy. Defaults match
      * {@link #parseStrict(String)} (1000 levels, BOMs stripped, NULs
-     * allowed); narrowing any of them only rejects more input, never more.
+     * allowed); narrowing any of them only rejects more input, never less.
      *
      * @param json    the JSON string to parse
      * @param options the strict-parse options (non-null)
-     * @return the parsed value ({@code null} for empty input)
+     * @return the parsed value ({@link JqNull#NULL} for empty input)
      * @throws IllegalArgumentException with line/column position on malformed
      *         input or policy violation
      * Every malformed document surfaces exclusively as
@@ -1447,7 +1447,7 @@ public final class JqValues {
      * the array must not mutate it until after the parsed value is consumed.
      *
      * @param bytes the UTF-8 JSON document
-     * @return the parsed value ({@code null} for empty input)
+     * @return the parsed value ({@link JqNull#NULL} for empty input)
      * @throws IllegalArgumentException with line/column position on malformed input
      * Every malformed document surfaces exclusively as
      * {@code IllegalArgumentException} (positions included) — adapters map
@@ -1462,13 +1462,13 @@ public final class JqValues {
      * nesting depth limit, byte-order-mark policy, and raw-NUL policy.
      * Defaults match {@link #parseStrict(byte[])} (1000 levels, BOMs
      * stripped, NULs allowed); narrowing any of them only rejects more
-     * input, never more. The returned tree may retain references to
+     * input, never less. The returned tree may retain references to
      * {@code bytes} through deferred strings; callers reusing or pooling the
      * array must not mutate it until after the parsed value is consumed.
      *
      * @param bytes   the UTF-8 JSON document
      * @param options the strict-parse options (non-null)
-     * @return the parsed value ({@code null} for empty input)
+     * @return the parsed value ({@link JqNull#NULL} for empty input)
      * @throws IllegalArgumentException with line/column position on malformed
      *         input or policy violation
      * Every malformed document surfaces exclusively as
@@ -1477,6 +1477,19 @@ public final class JqValues {
      */
     public static JqValue parseStrict(byte[] bytes, ParseOptions options) {
         return parseStrict(bytes, options, null);
+    }
+
+    /**
+     * Strict-parse a region of a UTF-8 byte array with default options.
+     *
+     * @param bytes  the UTF-8 JSON byte array
+     * @param offset start offset (inclusive)
+     * @param length byte length
+     * @return the parsed value ({@link JqNull#NULL} for empty input)
+     * @throws IllegalArgumentException on malformed input
+     */
+    public static JqValue parseStrict(byte[] bytes, int offset, int length) {
+        return parseStrict(bytes, offset, length, ParseOptions.defaults());
     }
 
     /**
@@ -1490,6 +1503,36 @@ public final class JqValues {
     public static JqValue parseStrict(byte[] bytes, int offset, int length, ParseOptions options) {
         validateStrictInput(bytes, offset, length, options);
         return parseStrictBytes(bytes, offset, length, null, options, null);
+    }
+
+    /**
+     * Strict parse of a UTF-8 JSON document from an {@link InputStream} with
+     * default options. Does not close {@code in}.
+     *
+     * @param in the stream to read UTF-8 JSON from
+     * @return the parsed value ({@link JqNull#NULL} for empty input)
+     * @throws IOException              if reading from the stream fails
+     * @throws IllegalArgumentException on malformed JSON or invalid UTF-8
+     */
+    public static JqValue parseStrict(InputStream in) throws IOException {
+        return parseStrict(in, ParseOptions.defaults());
+    }
+
+    /**
+     * Strict parse of a UTF-8 JSON document from an {@link InputStream} with
+     * explicit options. Does not close {@code in}.
+     *
+     * @param in      the stream to read UTF-8 JSON from
+     * @param options the strict-parse options (non-null)
+     * @return the parsed value ({@link JqNull#NULL} for empty input)
+     * @throws IOException              if reading from the stream fails
+     * @throws IllegalArgumentException on malformed JSON, invalid UTF-8, or policy violation
+     */
+    public static JqValue parseStrict(InputStream in, ParseOptions options) throws IOException {
+        java.util.Objects.requireNonNull(in, "in");
+        java.util.Objects.requireNonNull(options, "options");
+        byte[] bytes = in.readAllBytes();
+        return parseStrict(bytes, options);
     }
 
     /**
@@ -4125,16 +4168,21 @@ public final class JqValues {
      */
     public static List<JqValue> parseAll(byte[] bytes, int offset, int length) {
         var results = new ArrayList<JqValue>();
+        int start = offset;
         int end = offset + length;
-        var reader = new JsonByteReader(bytes, offset, end);
-        reader.base = offset;
+        if (end - start >= 3 && bytes[start] == (byte) 0xEF
+                && bytes[start + 1] == (byte) 0xBB && bytes[start + 2] == (byte) 0xBF) {
+            start += 3;
+        }
+        var reader = new JsonByteReader(bytes, start, end);
+        reader.base = start;
         while (true) {
             reader.skipWs();
             if (reader.pos >= reader.end) break;
             int startPos = reader.pos;
             JqValue value = parseValueBytes(reader, 0);
             if (reader.pos == startPos) {
-                throw JsonDiagnostics.error(bytes, offset, end, startPos,
+                throw JsonDiagnostics.error(bytes, start, end, startPos,
                         "Invalid JSON value", "a JSON value");
             }
             setSourceLength(value, reader.pos - startPos);
@@ -4195,6 +4243,16 @@ public final class JqValues {
     }
 
     /**
+     * Leniently parse UTF-8 JSON from an {@link InputStream} into a {@link JqDocument}.
+     * Does not close {@code in}.
+     */
+    public static JqDocument parseDocument(InputStream in) throws IOException {
+        java.util.Objects.requireNonNull(in, "in");
+        byte[] bytes = in.readAllBytes();
+        return TapeParser.parseLenient(bytes, 0, bytes.length);
+    }
+
+    /**
      * Strictly parse UTF-8 JSON bytes into a {@link JqDocument} with default options.
      * Zero-copy over {@code bytes}: callers reusing or pooling the array must
      * not mutate it until after the document and any values materialized from
@@ -4230,6 +4288,11 @@ public final class JqValues {
         return TapeParser.parseStrict(bytes, offset, length, options);
     }
 
+    /** Strictly parse a JSON string into a {@link JqDocument} with default options. */
+    public static JqDocument parseDocumentStrict(String json) {
+        return parseDocumentStrict(json, ParseOptions.defaults());
+    }
+
     /** Strictly parse a JSON string into a {@link JqDocument}. */
     public static JqDocument parseDocumentStrict(String json, ParseOptions options) {
         java.util.Objects.requireNonNull(json, "json");
@@ -4242,6 +4305,25 @@ public final class JqValues {
             }
         }
         byte[] bytes = json.getBytes(StandardCharsets.UTF_8);
+        return TapeParser.parseStrict(bytes, 0, bytes.length, options);
+    }
+
+    /**
+     * Strictly parse UTF-8 JSON from an {@link InputStream} into a {@link JqDocument}
+     * with default options. Does not close {@code in}.
+     */
+    public static JqDocument parseDocumentStrict(InputStream in) throws IOException {
+        return parseDocumentStrict(in, ParseOptions.defaults());
+    }
+
+    /**
+     * Strictly parse UTF-8 JSON from an {@link InputStream} into a {@link JqDocument}
+     * with explicit options. Does not close {@code in}.
+     */
+    public static JqDocument parseDocumentStrict(InputStream in, ParseOptions options) throws IOException {
+        java.util.Objects.requireNonNull(in, "in");
+        java.util.Objects.requireNonNull(options, "options");
+        byte[] bytes = in.readAllBytes();
         return TapeParser.parseStrict(bytes, 0, bytes.length, options);
     }
 

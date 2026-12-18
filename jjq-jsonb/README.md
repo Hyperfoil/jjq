@@ -13,7 +13,7 @@ APIs; a JSON-P provider is looked up only when JSON-P types are used.
 <dependency>
   <groupId>io.hyperfoil.tools</groupId>
   <artifactId>jjq-jsonb</artifactId>
-  <version>0.3.1-SNAPSHOT</version>
+  <version>${jjq.version}</version>
 </dependency>
 ```
 
@@ -32,18 +32,22 @@ binary strategies, strict I-JSON, creator parameter requirements, adapters,
 serializers/deserializers, JSON-P values, legacy dates/calendars/time zones,
 `java.time` types, optionals, and polymorphic `@JsonbTypeInfo` chains.
 
-Serialization/deserialization stream methods use UTF-8 byte paths directly
-(with the configured encoding cached at build time), declared-type
-`toJson(object, runtimeType)` serialization restricts output to the declared
-supertype, and parameterized adapters only match compatible type arguments.
-One-sided serializers/deserializers fall back to standard mapping for the
-missing direction, and circular references in objects and containers fail
-with `JsonbException`. For zero-copy server transports, `JjqJsonb` also
-exposes direct `BytOutput` writing (`writeToBuffer`) and strict slice
-deserialization (`fromJsonBytes` with a `KEEP_LAST` fallback for duplicate
-JSON keys), and `JjqJsonbBuilder.withGeneratedFastPaths(...)` accepts
-build-time generated mappings and direct readers (activated only when
-`JsonbConfig` retains default mapping semantics).
+Serialization/deserialization stream and writer methods use direct UTF-8 byte
+and `CharOutput` streaming paths (with the configured encoding cached at build
+time), declared-type `toJson(object, runtimeType)` serialization restricts
+output to the declared supertype, and parameterized adapters only match
+compatible type arguments. Field-level and directional getter/setter
+`@JsonbDateFormat` annotations (including `##time-in-millis` and custom locales)
+are honored under default `JsonbConfig`. One-sided serializers/deserializers
+fall back to standard mapping for the missing direction, and circular references
+in objects and containers fail with `JsonbException`. For zero-copy HTTP
+transports, `JjqJsonb` also exposes direct `BytOutput` writing (`writeToBuffer`
+with explicit charset and compact NDJSON overrides) and strict slice
+deserialization (`fromJsonBytes` with explicit transport charset and a
+`KEEP_LAST` fallback for duplicate JSON keys), and
+`JjqJsonbBuilder.withGeneratedFastPaths(...)` accepts build-time generated
+mappings and direct readers (activated only when `JsonbConfig` retains default
+mapping semantics).
 
 ## Official TCK
 
@@ -82,11 +86,13 @@ is present. It delegates `JsonbConfig` creation to Quarkus's ordered
 adapters/serializers/deserializers through ArC, and releases dependent
 component handles when `Jsonb.close()` runs.
 
-When paired with `quarkus-rest-jsonb`, `jjq-quarkus` also registers direct
-Vert.x buffer server providers (`JjqJsonbServerMessageBodyWriter` and
-`JjqJsonbServerMessageBodyReader`) and emits build-time Gizmo 2 serialization
-mappings and direct readers for discovered REST models (automatically
-disabled at runtime if a `JsonbConfigCustomizer` changes default mapping
-semantics such as `withNullValues(true)` or custom naming/order/visibility/
-adapters). See [jjq-quarkus/README.md](../jjq-quarkus/README.md#json-b-drop-in-provider)
+When paired with `quarkus-rest-jsonb` or `quarkus-rest-client-jsonb`,
+`jjq-quarkus` also registers direct buffer server/client providers
+(`JjqJsonbServerMessageBodyWriter`/`Reader` and
+`JjqJsonbClientMessageBodyWriter`/`Reader`) and emits build-time Gizmo 2
+serialization mappings and direct readers for discovered REST server and client
+models (automatically disabled at runtime if a `JsonbConfigCustomizer` changes
+default mapping semantics such as `withNullValues(true)` or custom naming/order/
+visibility/adapters). See
+[jjq-quarkus/README.md](../jjq-quarkus/README.md#json-b-drop-in-provider)
 for full details.

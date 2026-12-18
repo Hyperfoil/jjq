@@ -489,4 +489,61 @@ class JjqCliTest {
             assertEquals("jjq " + expected + "\n", r.stdout());
         }
     }
+
+    @Test
+    void compactModeHonorsSortKeysAndColor() throws Exception {
+        Result sorted = runStdin("{\"z\":1,\"a\":{\"d\":2,\"b\":3}}\n", "-c", "-S", ".");
+        assertEquals(0, sorted.exit());
+        assertEquals("{\"a\":{\"b\":3,\"d\":2},\"z\":1}\n", sorted.stdout());
+
+        Result colored = runStdin("{\"a\":1}\n", "-c", "-C", ".");
+        assertEquals(0, colored.exit());
+        assertTrue(colored.stdout().contains("\u001B["), "expected ANSI codes in compact colored output");
+        assertEquals("{\"a\":1}\n", colored.stdout().replaceAll("\u001B\\[[0-9;]*m", ""));
+    }
+
+    @Test
+    void exitStatusMatchesJqSemantics() throws Exception {
+        assertEquals(1, runStdin("false\n", "-e", ".").exit());
+        assertEquals(1, runStdin("null\n", "-e", ".").exit());
+        assertEquals(0, runStdin("true\n", "-e", ".").exit());
+        assertEquals(0, runStdin("0\n", "-e", ".").exit());
+        assertEquals(0, runStdin("\"\"\n", "-e", ".").exit());
+        assertEquals(4, runStdin("1\n", "-e", "empty").exit());
+        // Last output value decides exit code
+        assertEquals(0, runStdin("1\n", "-e", "false, true").exit());
+        assertEquals(1, runStdin("1\n", "-e", "true, false").exit());
+    }
+
+    @Test
+    void rawInputStripsCrAndAvoidsTrailingEmptyLine() throws Exception {
+        Result r = runStdin("one\r\ntwo\n", "-R", "-s", "-c", ".");
+        assertEquals(0, r.exit());
+        assertEquals("[\"one\",\"two\"]\n", r.stdout());
+
+        Result noTrail = runStdin("one\ntwo", "-R", "-s", "-c", ".");
+        assertEquals(0, noTrail.exit());
+        assertEquals("[\"one\",\"two\"]\n", noTrail.stdout());
+    }
+
+    @Test
+    void doubleDashAndMissingOrInvalidOptionArguments(@TempDir Path dir) throws Exception {
+        Path dashed = dir.resolve("-input.json");
+        Files.writeString(dashed, "{\"x\":7}\n");
+
+        Result r = runCli(null, "-c", "--", ".x", dashed.toString());
+        assertEquals(0, r.exit(), r.stderr());
+        assertEquals("7\n", r.stdout());
+
+        Result negFilter = runStdin("5\n", "--", "-.");
+        assertEquals(0, negFilter.exit(), negFilter.stderr());
+        assertEquals("-5\n", negFilter.stdout());
+
+        assertEquals(2, runStdin("1\n", "--indent", "abc", ".").exit());
+        assertEquals(2, runStdin("1\n", "--indent", "-1", ".").exit());
+        assertEquals(2, runStdin("1\n", "--indent").exit());
+        assertEquals(2, runStdin("1\n", "--arg", "onlyOne").exit());
+        assertEquals(2, runStdin("1\n", "--argjson", "onlyOne").exit());
+        assertEquals(2, runStdin("1\n", "-f").exit());
+    }
 }

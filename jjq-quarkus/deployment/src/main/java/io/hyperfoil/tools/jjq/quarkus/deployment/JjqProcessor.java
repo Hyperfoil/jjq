@@ -302,6 +302,11 @@ public class JjqProcessor {
             "quarkus-rest-jackson", "quarkus-resteasy-jackson",
             "quarkus-rest-jsonb", "quarkus-resteasy-jsonb");
 
+    /** REST Client JSON engines whose presence keeps non-@JqMapped models on the JSON-B/Jackson client path. */
+    private static final java.util.Set<String> CLIENT_JSON_ENGINE_ARTIFACTS = java.util.Set.of(
+            "quarkus-rest-client-jackson", "quarkus-resteasy-client-jackson",
+            "quarkus-rest-client-jsonb", "quarkus-resteasy-client-jsonb");
+
     private static final String[] BODY_PROVIDER_CLASSES = {
             // Portable jjq-jakarta MessageBodyReader/Writer classes are
             // deliberately NOT CDI beans in Quarkus: their @Provider
@@ -413,6 +418,12 @@ public class JjqProcessor {
     static boolean jsonEnginePresent(Collection<ResolvedDependency> dependencies) {
         return dependencies.stream().anyMatch(d -> d.getGroupId().equals("io.quarkus")
                 && JSON_ENGINE_ARTIFACTS.contains(d.getArtifactId()));
+    }
+
+    static boolean anyJsonRestEnginePresent(Collection<ResolvedDependency> dependencies) {
+        return dependencies.stream().anyMatch(d -> d.getGroupId().equals("io.quarkus")
+                && (JSON_ENGINE_ARTIFACTS.contains(d.getArtifactId())
+                        || CLIENT_JSON_ENGINE_ARTIFACTS.contains(d.getArtifactId())));
     }
 
     /**
@@ -1142,7 +1153,7 @@ public class JjqProcessor {
     JjqRestReplacementBuildItem resolveRestReplacement(JjqBuildTimeConfig config,
             CurateOutcomeBuildItem curateOutcome) {
         Optional<Boolean> configured = config.restReplacement();
-        boolean jsonEngine = jsonEnginePresent(curateOutcome.getApplicationModel().getDependencies());
+        boolean jsonEngine = anyJsonRestEnginePresent(curateOutcome.getApplicationModel().getDependencies());
         if (configured.isEmpty() && jsonEngine) {
             LOG.info("jjq: quarkus.jjq.rest-replacement defaults to false because another"
                     + " JSON REST engine is present; set it explicitly to override");
@@ -3436,6 +3447,8 @@ public class JjqProcessor {
                 "jakarta.json.bind.annotation.JsonbDateFormat",
                 "jakarta.json.bind.annotation.JsonbNumberFormat",
                 "jakarta.json.bind.annotation.JsonbTypeAdapter",
+                "jakarta.json.bind.annotation.JsonbTypeSerializer",
+                "jakarta.json.bind.annotation.JsonbTypeDeserializer",
                 "jakarta.json.bind.annotation.JsonbVisibility")) {
             for (AnnotationInstance annotation
                     : index.getAnnotations(DotName.createSimple(packageAnnotation))) {
@@ -3712,7 +3725,11 @@ public class JjqProcessor {
         return new ProducerOptions(config.failOnUnknownProperties(),
                 config.serializationInclusion(), config.propertyNamingStrategy(), zone,
                 config.writeDatesAsTimestamps(), config.prettyPrint(),
-                config.acceptCaseInsensitiveEnums(), config.failOnNullForPrimitives(),
+                config.acceptCaseInsensitiveEnums(), config.acceptCaseInsensitiveProperties(),
+                config.readUnknownEnumValuesAsNull(), config.acceptSingleValueAsArray(),
+                config.orderMapEntriesByKeys(), config.sortPropertiesAlphabetically(),
+                config.wrapRootValue(), config.unwrapRootValue(),
+                config.failOnNullForPrimitives(),
                 config.failOnEmptyBeans(), true, config.defaultViewInclusion(), parseOptions);
     }
 
@@ -4169,6 +4186,34 @@ public class JjqProcessor {
                 MethodDesc.of(JqMapper.Builder.class, "acceptCaseInsensitiveEnums",
                         JqMapper.Builder.class, boolean.class),
                 builder, Const.of(options.acceptCaseInsensitiveEnums())));
+        bc.set(builder, bc.invokeVirtual(
+                MethodDesc.of(JqMapper.Builder.class, "acceptCaseInsensitiveProperties",
+                        JqMapper.Builder.class, boolean.class),
+                builder, Const.of(options.acceptCaseInsensitiveProperties())));
+        bc.set(builder, bc.invokeVirtual(
+                MethodDesc.of(JqMapper.Builder.class, "readUnknownEnumValuesAsNull",
+                        JqMapper.Builder.class, boolean.class),
+                builder, Const.of(options.readUnknownEnumValuesAsNull())));
+        bc.set(builder, bc.invokeVirtual(
+                MethodDesc.of(JqMapper.Builder.class, "acceptSingleValueAsArray",
+                        JqMapper.Builder.class, boolean.class),
+                builder, Const.of(options.acceptSingleValueAsArray())));
+        bc.set(builder, bc.invokeVirtual(
+                MethodDesc.of(JqMapper.Builder.class, "orderMapEntriesByKeys",
+                        JqMapper.Builder.class, boolean.class),
+                builder, Const.of(options.orderMapEntriesByKeys())));
+        bc.set(builder, bc.invokeVirtual(
+                MethodDesc.of(JqMapper.Builder.class, "sortPropertiesAlphabetically",
+                        JqMapper.Builder.class, boolean.class),
+                builder, Const.of(options.sortPropertiesAlphabetically())));
+        bc.set(builder, bc.invokeVirtual(
+                MethodDesc.of(JqMapper.Builder.class, "wrapRootValue",
+                        JqMapper.Builder.class, boolean.class),
+                builder, Const.of(options.wrapRootValue())));
+        bc.set(builder, bc.invokeVirtual(
+                MethodDesc.of(JqMapper.Builder.class, "unwrapRootValue",
+                        JqMapper.Builder.class, boolean.class),
+                builder, Const.of(options.unwrapRootValue())));
         bc.set(builder, bc.invokeVirtual(
                 MethodDesc.of(JqMapper.Builder.class, "failOnNullForPrimitives",
                         JqMapper.Builder.class, boolean.class),
@@ -4687,7 +4732,7 @@ public class JjqProcessor {
      * produces: maps are objects, collections and arrays are arrays, and
      * arbitrary POJO/record types default to objects.
      */
-    private static String openApiSchemaType(Type type, IndexView index) {
+    static String openApiSchemaType(Type type, IndexView index) {
         return switch (type.kind()) {
             case PRIMITIVE -> switch (type.asPrimitiveType().primitive()) {
                 case BOOLEAN -> "boolean";
@@ -4695,8 +4740,26 @@ public class JjqProcessor {
                 case FLOAT, DOUBLE -> "number";
                 case CHAR -> "string";
             };
-            case ARRAY -> "array";
-            case PARAMETERIZED_TYPE, CLASS -> scalarOrContainer(type.name().toString(), index);
+            case ARRAY -> {
+                Type component = type.asArrayType().constituent();
+                if (type.asArrayType().dimensions() == 1
+                        && component.kind() == Type.Kind.PRIMITIVE
+                        && (component.asPrimitiveType().primitive() == org.jboss.jandex.PrimitiveType.Primitive.BYTE
+                            || component.asPrimitiveType().primitive() == org.jboss.jandex.PrimitiveType.Primitive.CHAR)) {
+                    yield "string";
+                }
+                yield "array";
+            }
+            case PARAMETERIZED_TYPE -> {
+                String raw = type.name().toString();
+                if (("java.util.Optional".equals(raw)
+                        || "java.util.concurrent.atomic.AtomicReference".equals(raw))
+                        && !type.asParameterizedType().arguments().isEmpty()) {
+                    yield openApiSchemaType(type.asParameterizedType().arguments().get(0), index);
+                }
+                yield scalarOrContainer(raw, index);
+            }
+            case CLASS -> scalarOrContainer(type.name().toString(), index);
             default -> "object";
         };
     }
@@ -4739,13 +4802,28 @@ public class JjqProcessor {
         };
     }
 
-    private static String openApiItemType(Type type, IndexView index) {
+    static String openApiItemType(Type type, IndexView index) {
+        if (type.kind() == Type.Kind.PARAMETERIZED_TYPE) {
+            String raw = type.name().toString();
+            if (("java.util.Optional".equals(raw)
+                    || "java.util.concurrent.atomic.AtomicReference".equals(raw))
+                    && !type.asParameterizedType().arguments().isEmpty()) {
+                return openApiItemType(type.asParameterizedType().arguments().get(0), index);
+            }
+        }
         if (type.kind() == Type.Kind.CLASS
                 && type.name().toString().equals("java.util.BitSet")) {
             return "integer";
         }
         if (type.kind() == Type.Kind.ARRAY) {
-            return openApiSchemaType(type.asArrayType().constituent(), index);
+            Type component = type.asArrayType().constituent();
+            if (type.asArrayType().dimensions() == 1
+                    && component.kind() == Type.Kind.PRIMITIVE
+                    && (component.asPrimitiveType().primitive() == org.jboss.jandex.PrimitiveType.Primitive.BYTE
+                        || component.asPrimitiveType().primitive() == org.jboss.jandex.PrimitiveType.Primitive.CHAR)) {
+                return null;
+            }
+            return openApiSchemaType(component, index);
         }
         if (type.kind() == Type.Kind.PARAMETERIZED_TYPE) {
             List<Type> arguments = type.asParameterizedType().arguments();
@@ -4804,10 +4882,10 @@ public class JjqProcessor {
             List<JjqMappedTypeBuildItem> mappedTypes,
             List<JjqPolyFamilyBuildItem> polyFamilies,
             List<JjqDirectReaderBuildItem> directReaders,
-            JjqEndpointReportBuildItem endpointReport) {
+            Optional<JjqEndpointReportBuildItem> endpointReport) {
         return createDevUiCard(mappedTypes, polyFamilies, directReaders,
-                endpointReport.entries(), bridgeClassNames(
-                        curateOutcome.getApplicationModel().getDependencies()));
+                endpointReport.map(JjqEndpointReportBuildItem::entries).orElse(List.of()),
+                bridgeClassNames(curateOutcome.getApplicationModel().getDependencies()));
     }
 
     /** Card construction split out so the Dev UI payload is unit-testable. */
@@ -4938,6 +5016,10 @@ public class JjqProcessor {
             "io.hyperfoil.tools.jjq.quarkus.runtime.JjqJsonbServerMessageBodyWriter";
     private static final String JJQ_JSONB_SERVER_READER_CLASS =
             "io.hyperfoil.tools.jjq.quarkus.runtime.JjqJsonbServerMessageBodyReader";
+    private static final String JJQ_JSONB_CLIENT_WRITER_CLASS =
+            "io.hyperfoil.tools.jjq.quarkus.runtime.JjqJsonbClientMessageBodyWriter";
+    private static final String JJQ_JSONB_CLIENT_READER_CLASS =
+            "io.hyperfoil.tools.jjq.quarkus.runtime.JjqJsonbClientMessageBodyReader";
     private static final String JJQ_JSONB_COMPONENT_CREATOR_CLASS =
             "io.hyperfoil.tools.jjq.quarkus.runtime.JjqQuarkusJsonbComponentCreator";
     private static final String JJQ_JSONB_CREATOR_SPI =
@@ -5026,10 +5108,13 @@ public class JjqProcessor {
                     .build());
         }
 
+        Collection<ResolvedDependency> deps = curateOutcome.getApplicationModel().getDependencies();
         boolean restJsonb = capabilities.isPresent(Capability.REST)
-                && curateOutcome.getApplicationModel().getDependencies().stream()
-                        .anyMatch(d -> "io.quarkus".equals(d.getGroupId())
-                                && "quarkus-rest-jsonb".equals(d.getArtifactId()));
+                && deps.stream().anyMatch(d -> "io.quarkus".equals(d.getGroupId())
+                        && "quarkus-rest-jsonb".equals(d.getArtifactId()));
+        boolean restClientJsonb = restClientPresent(capabilities, deps)
+                && deps.stream().anyMatch(d -> "io.quarkus".equals(d.getGroupId())
+                        && "quarkus-rest-client-jsonb".equals(d.getArtifactId()));
         if (restJsonb) {
             additionalBeans.produce(AdditionalBeanBuildItem.builder()
                     .addBeanClass(JJQ_JSONB_SERVER_WRITER_CLASS)
@@ -5042,18 +5127,42 @@ public class JjqProcessor {
             // and keep builtin=true so explicit user @Providers still win.
             additionalReaders.produce(new MessageBodyReaderBuildItem.Builder(
                     JJQ_JSONB_SERVER_READER_CLASS, Object.class.getName())
-                    .setMediaTypeStrings(List.of(JSON))
+                    .setMediaTypeStrings(JSON_MEDIA_TYPES)
                     .setBuiltin(true)
                     .setPriority(Priorities.USER - 50)
                     .setRuntimeType(RuntimeType.SERVER)
                     .build());
             additionalWriters.produce(new MessageBodyWriterBuildItem.Builder(
                     JJQ_JSONB_SERVER_WRITER_CLASS, Object.class.getName())
-                    .setMediaTypeStrings(List.of(JSON, NDJSON, STREAM_JSON))
+                    .setMediaTypeStrings(JSON_MEDIA_TYPES)
                     .setBuiltin(true)
                     .setPriority(Priorities.USER + 50)
                     .setRuntimeType(RuntimeType.SERVER)
                     .build());
+        }
+        if (restClientJsonb) {
+            additionalBeans.produce(AdditionalBeanBuildItem.builder()
+                    .addBeanClass(JJQ_JSONB_CLIENT_WRITER_CLASS)
+                    .addBeanClass(JJQ_JSONB_CLIENT_READER_CLASS)
+                    .setDefaultScope(SINGLETON)
+                    .setUnremovable()
+                    .build());
+            additionalReaders.produce(new MessageBodyReaderBuildItem.Builder(
+                    JJQ_JSONB_CLIENT_READER_CLASS, Object.class.getName())
+                    .setMediaTypeStrings(JSON_MEDIA_TYPES)
+                    .setBuiltin(true)
+                    .setPriority(Priorities.USER - 50)
+                    .setRuntimeType(RuntimeType.CLIENT)
+                    .build());
+            additionalWriters.produce(new MessageBodyWriterBuildItem.Builder(
+                    JJQ_JSONB_CLIENT_WRITER_CLASS, Object.class.getName())
+                    .setMediaTypeStrings(JSON_MEDIA_TYPES)
+                    .setBuiltin(true)
+                    .setPriority(Priorities.USER + 50)
+                    .setRuntimeType(RuntimeType.CLIENT)
+                    .build());
+        }
+        if (restJsonb || restClientJsonb) {
             RestModelDiscovery.Result jsonbRestModels = RestModelDiscovery.discover(index);
             for (String modelClass : jsonbRestModels.allModelTypes()) {
                 reflective.produce(ReflectiveClassBuildItem.builder(modelClass)

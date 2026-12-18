@@ -292,9 +292,9 @@ public final class BuiltinRegistry {
             case "length/0" -> (input, args, env, eval, out) -> {
 
             if (input instanceof JqNumber n) {
-                // abs(-0.0) is -0.0 in jq (x is not < 0, returned unchanged).
-                out.accept(n.isNegativeZero() ? n
-                        : (n.isNaN() || n.isInfinite()) ? JqNumber.of(Math.abs(n.doubleValue())) : JqNumber.of(n.decimalValue().abs()));
+                if (n.isNaN() || n.isInfinite()) out.accept(JqNumber.of(Math.abs(n.doubleValue())));
+                else if (n.isLongBacked() && n.longValue() != Long.MIN_VALUE) out.accept(JqNumber.of(Math.abs(n.longValue())));
+                else out.accept(JqNumber.of(n.decimalValue().abs()));
             } else {
                 out.accept(JqNumber.of(input.length()));
             }
@@ -1974,7 +1974,11 @@ public final class BuiltinRegistry {
             case "abs/0" -> (input, args, env, eval, out) -> {
 
             if (input instanceof JqNumber n) {
-                out.accept((n.isNaN() || n.isInfinite()) ? JqNumber.of(Math.abs(n.doubleValue())) : JqNumber.of(n.decimalValue().abs()));
+                // abs(-0.0) is -0.0 in jq (x is not < 0, returned unchanged).
+                if (n.isNegativeZero()) out.accept(n);
+                else if (n.isNaN() || n.isInfinite()) out.accept(JqNumber.of(Math.abs(n.doubleValue())));
+                else if (n.isLongBacked() && n.longValue() != Long.MIN_VALUE) out.accept(JqNumber.of(Math.abs(n.longValue())));
+                else out.accept(JqNumber.of(n.decimalValue().abs()));
             } else if (input instanceof JqNull) {
                 out.accept(JqNull.NULL);
             } else {

@@ -32,10 +32,10 @@ jjq provides a complete jq filter engine with zero native dependencies, making i
 | `jjq-jackson` | Jackson 3 integration (`tools.jackson.*`) — `JsonNode` ↔ `JqValue` conversion, `JqValueModule` for native POJO serialization |
 | `jjq-fastjson2` | fastjson2 adapter with lazy conversion and streaming APIs |
 | `jjq-jakarta` | Hibernate persistence, JPA `AttributeConverter`, JAX-RS providers, `ParamConverter`, and JSON-B serializers |
-| `jjq-quarkus` | Quarkus 4 extension — CDI `JqMapper`, Quarkus REST server/client, drop-in `quarkus-rest-jsonb` acceleration (direct Vert.x buffers + build-time codegen), build-time direct readers, Hibernate JSON/XML `FormatMapper`, SmallRye OpenAPI, Qute, Vert.x, and Dev UI |
+| `jjq-quarkus` | Quarkus 4 extension — CDI `JqMapper`, Quarkus REST server/client, drop-in `quarkus-rest-jsonb` & `quarkus-rest-client-jsonb` acceleration (direct Vert.x buffers + build-time codegen), build-time direct readers, Hibernate JSON/XML `FormatMapper`, SmallRye OpenAPI, Qute, Vert.x, and Dev UI |
 | `jjq-mapper` | Record and POJO data binding — map `JqValue` to/from Java types with `@JqField`, `@JqName`, `@JqAccess`, `@JqVisibility`, `@JqInclude`, `@JqNaming`, `@JqConverter`, `@JqAdapter`, `@JqEnum` |
 | `jjq-mapper-processor` | Compile-time annotation processor for `jjq-mapper` — generates optimized mappings (~28x faster than Jackson 3 on pre-parsed records) |
-| `jjq-mapper-jackson` | Bridges Jackson annotations (`@JsonProperty`, `@JsonIgnore`, `@JsonInclude`) into jjq-mapper — one bridge for Jackson 2.x and 3.x |
+| `jjq-mapper-jackson` | Bridges Jackson annotations (`@JsonProperty`, `@JsonGetter`/`@JsonSetter`, `@JsonIgnore`, `@JsonIgnoreProperties`, `@JsonInclude`, `@JsonDeserialize`, `@JsonAnyGetter`/`@JsonAnySetter`, `@JsonTypeInfo`, `@JsonView`, `@JsonAutoDetect`, and more) into jjq-mapper — one bridge for Jackson 2.x and 3.x |
 | `jjq-mapper-jsonb` | Bridges JSON-B annotations (`@JsonbProperty`, `@JsonbTransient`, `@JsonbNillable`, `@JsonbTypeInfo`, `@JsonbPropertyOrder`, `@JsonbDateFormat`, `@JsonbTypeAdapter`, `@JsonbVisibility`, `@JsonbNumberFormat`, and more) into jjq-mapper |
 | `jjq-jsonb` | Jakarta JSON-B 3.0 provider (`JsonbProvider`/`JsonbBuilder`/`Jsonb`) backed by jjq-mapper — TCK-compliant standalone and Quarkus drop-in |
 | `jjq-yaml` | Dependency-free native YAML parsing into `JqValue` trees plus block-style emission — enables jq queries over YAML documents |
@@ -44,7 +44,7 @@ jjq provides a complete jq filter engine with zero native dependencies, making i
 | `jjq-jsonata` | Compile-time [JSONata](https://jsonata.org)-to-jq transpiler — 468/1219 conformance tests passing |
 | `jjq-jsonpath` | SQL/JSON path to jq converter with lax/strict mode support — 300/558 conformance (error agreement included) |
 | `jjq-cli` | Command-line interface (zero dependencies, GraalVM native-image ready) |
-| `jjq-vector` | Optional SIMD kernels (JDK 27+) — Vector API container skipper, single-pass strict validator, string validator, and escape copier, ServiceLoader-discovered, scalar fallbacks always present |
+| `jjq-vector` | Optional SIMD kernels (JDK 27+) — Vector API container skipper, single-pass strict validator, string validator, tape parser, and escape copier, ServiceLoader-discovered, scalar fallbacks always present |
 | `jjq-test-suite` | 466 conformance tests + 525 upstream jq tests (96.0% passing) |
 | `jjq-benchmark` | JMH benchmarks vs Jackson 3.2.3: parsing, serialization, mapper, allocation profiling |
 

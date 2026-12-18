@@ -8,6 +8,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.math.BigInteger;
+import java.time.LocalDate;
 import java.util.List;
 import java.util.Map;
 
@@ -138,5 +139,13 @@ class JjqVertxJsonTest {
         assertInstanceOf(List.class, decoded);
         assertEquals(2, ((List<?>) decoded).size());
         assertTrue(((List<?>) decoded).get(0) instanceof Number);
+    }
+
+    @Test
+    void scalarTargetsDecodeThroughJjq() {
+        assertEquals("hello", Json.decodeValue("\"hello\"", String.class));
+        assertEquals(42, Json.decodeValue("42", Integer.class));
+        assertEquals(Boolean.TRUE, Json.decodeValue("true", Boolean.class));
+        assertEquals(LocalDate.of(2026, 12, 17), Json.decodeValue("\"2026-12-17\"", LocalDate.class));
     }
 }

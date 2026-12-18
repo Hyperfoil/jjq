@@ -670,4 +670,20 @@ class JsonbAnnotationBridgeTest {
                 "jakarta.json.bind.annotation.JsonbTypeInfo",
                 "jakarta.json.bind.annotation.JsonbVisibility")));
     }
+
+    static class PackagePrivateCreatorBean {
+        final String label;
+        private PackagePrivateCreatorBean(String label) { this.label = label; }
+
+        @JsonbCreator
+        static PackagePrivateCreatorBean create(@JsonbProperty("label") String label) {
+            return new PackagePrivateCreatorBean("pkg:" + label);
+        }
+    }
+
+    @Test
+    void jsonbCreatorFindsPackagePrivateStaticFactory() {
+        PackagePrivateCreatorBean bean = mapper.fromJson("{\"label\":\"ok\"}", PackagePrivateCreatorBean.class);
+        assertEquals("pkg:ok", bean.label);
+    }
 }

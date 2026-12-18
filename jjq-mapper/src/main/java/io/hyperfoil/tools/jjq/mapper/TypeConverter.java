@@ -1509,6 +1509,12 @@ public final class TypeConverter {
                     || PolyMapping.resolvePolyConfig(targetType, mapper.bridges()) != null) {
                 return mapper.fromJqValue(value, targetType);
             }
+            for (AnnotationBridge bridge : mapper.bridges()) {
+                Class<?> impl = bridge.resolveDeserializeAs(targetType);
+                if (impl != null && impl != targetType && targetType.isAssignableFrom(impl)) {
+                    return mapper.fromJqValue(value, impl);
+                }
+            }
             if (mapper.requiresPublicConstruction(targetType)) {
                 throw new JqMapperException("Cannot instantiate interface or abstract type "
                         + targetType.getName());

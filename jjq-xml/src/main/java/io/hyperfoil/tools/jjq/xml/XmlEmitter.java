@@ -13,17 +13,18 @@ import io.hyperfoil.tools.jjq.value.JqValues;
 
 import java.io.IOException;
 import java.io.OutputStream;
+import java.io.Writer;
+import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 
 /**
  * {@link JqValue} to XML emission (issues #169, #321).
  *
  * <p>Inverse of the parser mapping for the common subset: {@code @}-prefixed
- * keys become attributes (including retained {@code @xmlns} declarations),
+ * scalar keys become attributes (including retained {@code @xmlns} declarations),
  * {@code #text} becomes character content, other keys become child elements,
  * and arrays become repeated elements. Mixed content emits attributes, then
- * text, then children — deterministic, but order across text and children is
- * not preserved. No XML declaration is written.</p>
+ * text/children in key order without injecting whitespace into character data.</p>
  */
 final class XmlEmitter {
 
@@ -39,15 +40,24 @@ final class XmlEmitter {
     private static final boolean[] ASCII_NAME_START = new boolean[128];
     private static final boolean[] ASCII_NAME_CHAR = new boolean[128];
 
+    private static final String XML_DECL = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>";
+    private static final byte[] XML_DECL_BYTES = XML_DECL.getBytes(StandardCharsets.ISO_8859_1);
+    private static final String SPACES = " ".repeat(64);
+    private static final byte[] SPACE_BYTES = new byte[64];
+
     private static final byte[] ESC_AMP = {'&', 'a', 'm', 'p', ';'};
     private static final byte[] ESC_LT = {'&', 'l', 't', ';'};
     private static final byte[] ESC_GT = {'&', 'g', 't', ';'};
     private static final byte[] ESC_QUOT = {'&', 'q', 'u', 'o', 't', ';'};
+    private static final byte[] ESC_TAB = {'&', '#', 'x', '9', ';'};
+    private static final byte[] ESC_LF = {'&', '#', 'x', 'A', ';'};
+    private static final byte[] ESC_CR = {'&', '#', 'x', 'D', ';'};
     private static final byte[] CLOSE_SELF = {'/', '>'};
     private static final byte[] CLOSE_OPEN = {'<', '/'};
     private static final byte[] ATTR_EQ_QUOTE = {'=', '"'};
 
     static {
+        Arrays.fill(SPACE_BYTES, (byte) ' ');
         ASCII_NAME_START[':'] = true;
         ASCII_NAME_START['_'] = true;
         for (int c = 'A'; c <= 'Z'; c++) ASCII_NAME_START[c] = true;
@@ -61,15 +71,18 @@ final class XmlEmitter {
     private XmlEmitter() {}
 
     static String toXml(JqValue value) {
-        if (!(value instanceof JqObject root) || root.size() != 1) {
-            throw new JqXmlException("XML needs a single root element object");
-        }
-        int estimate = value.estimatedSizeInBytes();
+        return toXml(value, XmlEmitOptions.DEFAULT);
+    }
+
+    static String toXml(JqValue value, XmlEmitOptions options) {
+        JqObject root = requireSingleRoot(value);
+        XmlEmitOptions opts = options != null ? options : XmlEmitOptions.DEFAULT;
+        int estimate = value.estimatedSizeInBytes() + (opts.xmlDeclaration() ? XML_DECL.length() + 1 : 0);
         if (estimate > MAX_RETAINED_SB_CAP) {
             StringBuilder sb = new StringBuilder(estimate + (estimate >>> 3));
             JqObject[] validated = VALIDATED_POOL.acquireExclusive();
             try {
-                appendElement(sb, root.keyAt(0), root.valueAt(0), validated, 0);
+                emitRoot(sb, root, opts, validated);
                 return sb.toString();
             } finally {
                 Arrays.fill(validated, null);
@@ -83,7 +96,7 @@ final class XmlEmitter {
             if (estimate > 1 && estimate > sb.capacity()) {
                 sb.ensureCapacity(Math.min(MAX_RETAINED_SB_CAP, estimate + (estimate >>> 3)));
             }
-            appendElement(sb, root.keyAt(0), root.valueAt(0), validated, 0);
+            emitRoot(sb, root, opts, validated);
             return sb.toString();
         } finally {
             Arrays.fill(validated, null);
@@ -93,14 +106,18 @@ final class XmlEmitter {
     }
 
     static byte[] toXmlBytes(JqValue value) {
-        if (!(value instanceof JqObject root) || root.size() != 1) {
-            throw new JqXmlException("XML needs a single root element object");
-        }
-        BytOutput out = JqValues.acquireByteBufferFor(value.estimatedSizeInBytes());
+        return toXmlBytes(value, XmlEmitOptions.DEFAULT);
+    }
+
+    static byte[] toXmlBytes(JqValue value, XmlEmitOptions options) {
+        JqObject root = requireSingleRoot(value);
+        XmlEmitOptions opts = options != null ? options : XmlEmitOptions.DEFAULT;
+        int estimate = value.estimatedSizeInBytes() + (opts.xmlDeclaration() ? XML_DECL_BYTES.length + 1 : 0);
+        BytOutput out = JqValues.acquireByteBufferFor(estimate);
         JqObject[] validated = VALIDATED_POOL.acquireExclusive();
         boolean ok = false;
         try {
-            appendElementBytes(out, root.keyAt(0), root.valueAt(0), validated, 0);
+            emitRootBytes(out, root, opts, validated);
             ok = true;
             return JqValues.releaseByteBuffer(out);
         } finally {
@@ -111,14 +128,18 @@ final class XmlEmitter {
     }
 
     static void toXml(JqValue value, OutputStream os) throws IOException {
-        if (!(value instanceof JqObject root) || root.size() != 1) {
-            throw new JqXmlException("XML needs a single root element object");
-        }
-        BytOutput out = JqValues.acquireByteBufferFor(value.estimatedSizeInBytes());
+        toXml(value, os, XmlEmitOptions.DEFAULT);
+    }
+
+    static void toXml(JqValue value, OutputStream os, XmlEmitOptions options) throws IOException {
+        JqObject root = requireSingleRoot(value);
+        XmlEmitOptions opts = options != null ? options : XmlEmitOptions.DEFAULT;
+        int estimate = value.estimatedSizeInBytes() + (opts.xmlDeclaration() ? XML_DECL_BYTES.length + 1 : 0);
+        BytOutput out = JqValues.acquireByteBufferFor(estimate);
         JqObject[] validated = VALIDATED_POOL.acquireExclusive();
         boolean written = false;
         try {
-            appendElementBytes(out, root.keyAt(0), root.valueAt(0), validated, 0);
+            emitRootBytes(out, root, opts, validated);
             written = true;
             JqValues.writeByteBuffer(out, os);
         } finally {
@@ -128,21 +149,64 @@ final class XmlEmitter {
         }
     }
 
+    static void toXml(JqValue value, Writer writer, XmlEmitOptions options) throws IOException {
+        writer.write(toXml(value, options));
+    }
+
     static void toXml(JqValue value, BytOutput out) {
-        if (!(value instanceof JqObject root) || root.size() != 1) {
-            throw new JqXmlException("XML needs a single root element object");
-        }
+        toXml(value, out, XmlEmitOptions.DEFAULT);
+    }
+
+    static void toXml(JqValue value, BytOutput out, XmlEmitOptions options) {
+        JqObject root = requireSingleRoot(value);
+        XmlEmitOptions opts = options != null ? options : XmlEmitOptions.DEFAULT;
         JqObject[] validated = VALIDATED_POOL.acquireExclusive();
         try {
-            appendElementBytes(out, root.keyAt(0), root.valueAt(0), validated, 0);
+            emitRootBytes(out, root, opts, validated);
         } finally {
             Arrays.fill(validated, null);
             VALIDATED_POOL.releaseExclusive(validated);
         }
     }
 
+    private static JqObject requireSingleRoot(JqValue value) {
+        if (!(value instanceof JqObject root) || root.size() != 1) {
+            throw new JqXmlException("XML needs a single root element object");
+        }
+        if (root.valueAt(0).isArray()) {
+            throw new JqXmlException("XML root element cannot be an array");
+        }
+        return root;
+    }
+
+    private static void emitRoot(StringBuilder sb, JqObject root, XmlEmitOptions opts, JqObject[] validated) {
+        int indentWidth = opts.indentWidth();
+        if (opts.xmlDeclaration()) {
+            sb.append(XML_DECL);
+            if (indentWidth > 0) sb.append('\n');
+        }
+        if (indentWidth == 0) {
+            appendElement(sb, root.keyAt(0), root.valueAt(0), validated, 0);
+        } else {
+            appendElementPretty(sb, root.keyAt(0), root.valueAt(0), validated, 0, indentWidth);
+        }
+    }
+
+    private static void emitRootBytes(BytOutput out, JqObject root, XmlEmitOptions opts, JqObject[] validated) {
+        int indentWidth = opts.indentWidth();
+        if (opts.xmlDeclaration()) {
+            out.writeBytes(XML_DECL_BYTES);
+            if (indentWidth > 0) out.writeByte('\n');
+        }
+        if (indentWidth == 0) {
+            appendElementBytes(out, root.keyAt(0), root.valueAt(0), validated, 0);
+        } else {
+            appendElementPrettyBytes(out, root.keyAt(0), root.valueAt(0), validated, 0, indentWidth);
+        }
+    }
+
     // ========================================================================
-    //  StringBuilder emission
+    //  StringBuilder emission (compact fast path)
     // ========================================================================
 
     private static void appendElement(StringBuilder sb, String name, JqValue value,
@@ -191,7 +255,7 @@ final class XmlEmitter {
                 if (!keysValid) requireXmlName(key, 1, "attribute");
                 if (firstBody >= 0) attrsAfterBody = true;
                 sb.append(' ').append(key, 1, key.length()).append("=\"");
-                escapeAttribute(sb, field.stringValue());
+                appendAttributeValue(sb, field);
                 sb.append('"');
             } else if (firstBody < 0) {
                 firstBody = i;
@@ -211,10 +275,7 @@ final class XmlEmitter {
             if (!key.isEmpty()) {
                 char c0 = key.charAt(0);
                 if (c0 == '#' && key.equals("#text")) {
-                    if (!field.isString()) {
-                        throw new JqXmlException("Non-scalar #text for <" + name + ">");
-                    }
-                    escapeText(sb, field.stringValue());
+                    appendTextScalar(sb, name, field);
                     continue;
                 }
                 if (c0 == '@') {
@@ -235,7 +296,140 @@ final class XmlEmitter {
     }
 
     // ========================================================================
-    //  BytOutput direct UTF-8 emission (zero intermediate String)
+    //  StringBuilder emission (pretty-printed path)
+    // ========================================================================
+
+    private static void appendElementPretty(StringBuilder sb, String name, JqValue value,
+                                            JqObject[] validated, int depth, int indentWidth) {
+        requireXmlName(name, 0, "element");
+        appendElementValidatedPretty(sb, name, value, validated, depth, indentWidth);
+    }
+
+    private static void appendElementValidatedPretty(StringBuilder sb, String name, JqValue value,
+                                                     JqObject[] validated, int depth, int indentWidth) {
+        switch (value) {
+            case JqNull ignored -> {
+                indent(sb, depth * indentWidth);
+                sb.append('<').append(name).append("/>");
+            }
+            case JqString s -> {
+                indent(sb, depth * indentWidth);
+                sb.append('<').append(name).append('>');
+                escapeText(sb, s.stringValue());
+                sb.append("</").append(name).append('>');
+            }
+            case JqNumber n -> {
+                indent(sb, depth * indentWidth);
+                sb.append('<').append(name).append('>');
+                n.appendTo(sb);
+                sb.append("</").append(name).append('>');
+            }
+            case JqBoolean b -> {
+                indent(sb, depth * indentWidth);
+                sb.append('<').append(name).append('>')
+                        .append(b.booleanValue() ? "true" : "false")
+                        .append("</").append(name).append('>');
+            }
+            case JqArray arr -> {
+                for (int i = 0, n = arr.size(); i < n; i++) {
+                    if (i > 0) sb.append('\n');
+                    appendElementValidatedPretty(sb, name, arr.getElement(i), validated, depth, indentWidth);
+                }
+            }
+            case JqObject obj -> appendObjectPretty(sb, name, obj, validated, depth, indentWidth);
+        }
+    }
+
+    private static void appendObjectPretty(StringBuilder sb, String name, JqObject obj,
+                                           JqObject[] validated, int depth, int indentWidth) {
+        indent(sb, depth * indentWidth);
+        sb.append('<').append(name);
+        int size = obj.size();
+        boolean keysValid = isKeysValidated(validated, depth, obj);
+        int firstBody = -1;
+        boolean attrsAfterBody = false;
+        boolean hasText = false;
+        for (int i = 0; i < size; i++) {
+            String key = obj.keyAt(i);
+            JqValue field = obj.valueAt(i);
+            if (isAttribute(key, field)) {
+                if (!keysValid) requireXmlName(key, 1, "attribute");
+                if (firstBody >= 0) attrsAfterBody = true;
+                sb.append(' ').append(key, 1, key.length()).append("=\"");
+                appendAttributeValue(sb, field);
+                sb.append('"');
+            } else {
+                if (firstBody < 0) firstBody = i;
+                if (key.equals("#text")) hasText = true;
+            }
+        }
+        if (firstBody < 0) {
+            sb.append("/>");
+            if (!keysValid) recordKeysValidated(validated, depth, obj);
+            return;
+        }
+        sb.append('>');
+        int nextDepth = depth + 1;
+        if (hasText) {
+            // Mixed or text-only content: stay inline so whitespace is never
+            // injected into character data.
+            for (int i = firstBody; i < size; i++) {
+                String key = obj.keyAt(i);
+                JqValue field = obj.valueAt(i);
+                if (attrsAfterBody && isAttribute(key, field)) continue;
+                if (!key.isEmpty()) {
+                    char c0 = key.charAt(0);
+                    if (c0 == '#' && key.equals("#text")) {
+                        appendTextScalar(sb, name, field);
+                        continue;
+                    }
+                    if (c0 == '@') {
+                        throw new JqXmlException("Key \"" + key + "\" is not representable in XML");
+                    }
+                }
+                if (!keysValid) requireXmlName(key, 0, "element");
+                if (field instanceof JqArray arr) {
+                    for (int j = 0, n = arr.size(); j < n; j++) {
+                        appendElementValidated(sb, key, arr.getElement(j), validated, nextDepth);
+                    }
+                } else {
+                    appendElementValidated(sb, key, field, validated, nextDepth);
+                }
+            }
+            sb.append("</").append(name).append('>');
+        } else {
+            boolean wroteChild = false;
+            for (int i = firstBody; i < size; i++) {
+                String key = obj.keyAt(i);
+                JqValue field = obj.valueAt(i);
+                if (attrsAfterBody && isAttribute(key, field)) continue;
+                if (!key.isEmpty() && key.charAt(0) == '@') {
+                    throw new JqXmlException("Key \"" + key + "\" is not representable in XML");
+                }
+                if (!keysValid) requireXmlName(key, 0, "element");
+                if (field instanceof JqArray arr) {
+                    for (int j = 0, n = arr.size(); j < n; j++) {
+                        sb.append('\n');
+                        appendElementValidatedPretty(sb, key, arr.getElement(j), validated, nextDepth, indentWidth);
+                        wroteChild = true;
+                    }
+                } else {
+                    sb.append('\n');
+                    appendElementValidatedPretty(sb, key, field, validated, nextDepth, indentWidth);
+                    wroteChild = true;
+                }
+            }
+            if (wroteChild) {
+                sb.append('\n');
+                indent(sb, depth * indentWidth);
+            }
+            sb.append("</").append(name).append('>');
+        }
+        if (!keysValid) recordKeysValidated(validated, depth, obj);
+    }
+
+    // ========================================================================
+    //  BytOutput direct UTF-8 emission (compact fast path)
     // ========================================================================
 
     private static void appendElementBytes(BytOutput out, String name, JqValue value,
@@ -306,7 +500,7 @@ final class XmlEmitter {
                 out.writeByte(' ');
                 writeUtf8Range(out, key, 1, key.length());
                 out.writeBytes(ATTR_EQ_QUOTE);
-                escapeAttributeBytes(out, field.stringValue());
+                appendAttributeValueBytes(out, field);
                 out.writeByte('"');
             } else if (firstBody < 0) {
                 firstBody = i;
@@ -326,10 +520,7 @@ final class XmlEmitter {
             if (!key.isEmpty()) {
                 char c0 = key.charAt(0);
                 if (c0 == '#' && key.equals("#text")) {
-                    if (!field.isString()) {
-                        throw new JqXmlException("Non-scalar #text for <" + name + ">");
-                    }
-                    escapeTextBytes(out, field.stringValue());
+                    appendTextScalarBytes(out, name, field);
                     continue;
                 }
                 if (c0 == '@') {
@@ -349,6 +540,228 @@ final class XmlEmitter {
         out.writeUTF8(name);
         out.writeByte('>');
         if (!keysValid) recordKeysValidated(validated, depth, obj);
+    }
+
+    // ========================================================================
+    //  BytOutput direct UTF-8 emission (pretty-printed path)
+    // ========================================================================
+
+    private static void appendElementPrettyBytes(BytOutput out, String name, JqValue value,
+                                                 JqObject[] validated, int depth, int indentWidth) {
+        requireXmlName(name, 0, "element");
+        appendElementValidatedPrettyBytes(out, name, value, validated, depth, indentWidth);
+    }
+
+    private static void appendElementValidatedPrettyBytes(BytOutput out, String name, JqValue value,
+                                                          JqObject[] validated, int depth, int indentWidth) {
+        switch (value) {
+            case JqNull ignored -> {
+                indentBytes(out, depth * indentWidth);
+                out.writeByte('<');
+                out.writeUTF8(name);
+                out.writeBytes(CLOSE_SELF);
+            }
+            case JqString s -> {
+                indentBytes(out, depth * indentWidth);
+                out.writeByte('<');
+                out.writeUTF8(name);
+                out.writeByte('>');
+                escapeTextBytes(out, s.stringValue());
+                out.writeBytes(CLOSE_OPEN);
+                out.writeUTF8(name);
+                out.writeByte('>');
+            }
+            case JqNumber n -> {
+                indentBytes(out, depth * indentWidth);
+                out.writeByte('<');
+                out.writeUTF8(name);
+                out.writeByte('>');
+                n.appendToBytes(out);
+                out.writeBytes(CLOSE_OPEN);
+                out.writeUTF8(name);
+                out.writeByte('>');
+            }
+            case JqBoolean b -> {
+                indentBytes(out, depth * indentWidth);
+                out.writeByte('<');
+                out.writeUTF8(name);
+                out.writeByte('>');
+                if (b.booleanValue()) out.writeTrue();
+                else out.writeFalse();
+                out.writeBytes(CLOSE_OPEN);
+                out.writeUTF8(name);
+                out.writeByte('>');
+            }
+            case JqArray arr -> {
+                for (int i = 0, n = arr.size(); i < n; i++) {
+                    if (i > 0) out.writeByte('\n');
+                    appendElementValidatedPrettyBytes(out, name, arr.getElement(i), validated, depth, indentWidth);
+                }
+            }
+            case JqObject obj -> appendObjectPrettyBytes(out, name, obj, validated, depth, indentWidth);
+        }
+    }
+
+    private static void appendObjectPrettyBytes(BytOutput out, String name, JqObject obj,
+                                                JqObject[] validated, int depth, int indentWidth) {
+        indentBytes(out, depth * indentWidth);
+        out.writeByte('<');
+        out.writeUTF8(name);
+        int size = obj.size();
+        boolean keysValid = isKeysValidated(validated, depth, obj);
+        int firstBody = -1;
+        boolean attrsAfterBody = false;
+        boolean hasText = false;
+        for (int i = 0; i < size; i++) {
+            String key = obj.keyAt(i);
+            JqValue field = obj.valueAt(i);
+            if (isAttribute(key, field)) {
+                if (!keysValid) requireXmlName(key, 1, "attribute");
+                if (firstBody >= 0) attrsAfterBody = true;
+                out.writeByte(' ');
+                writeUtf8Range(out, key, 1, key.length());
+                out.writeBytes(ATTR_EQ_QUOTE);
+                appendAttributeValueBytes(out, field);
+                out.writeByte('"');
+            } else {
+                if (firstBody < 0) firstBody = i;
+                if (key.equals("#text")) hasText = true;
+            }
+        }
+        if (firstBody < 0) {
+            out.writeBytes(CLOSE_SELF);
+            if (!keysValid) recordKeysValidated(validated, depth, obj);
+            return;
+        }
+        out.writeByte('>');
+        int nextDepth = depth + 1;
+        if (hasText) {
+            for (int i = firstBody; i < size; i++) {
+                String key = obj.keyAt(i);
+                JqValue field = obj.valueAt(i);
+                if (attrsAfterBody && isAttribute(key, field)) continue;
+                if (!key.isEmpty()) {
+                    char c0 = key.charAt(0);
+                    if (c0 == '#' && key.equals("#text")) {
+                        appendTextScalarBytes(out, name, field);
+                        continue;
+                    }
+                    if (c0 == '@') {
+                        throw new JqXmlException("Key \"" + key + "\" is not representable in XML");
+                    }
+                }
+                if (!keysValid) requireXmlName(key, 0, "element");
+                if (field instanceof JqArray arr) {
+                    for (int j = 0, n = arr.size(); j < n; j++) {
+                        appendElementValidatedBytes(out, key, arr.getElement(j), validated, nextDepth);
+                    }
+                } else {
+                    appendElementValidatedBytes(out, key, field, validated, nextDepth);
+                }
+            }
+            out.writeBytes(CLOSE_OPEN);
+            out.writeUTF8(name);
+            out.writeByte('>');
+        } else {
+            boolean wroteChild = false;
+            for (int i = firstBody; i < size; i++) {
+                String key = obj.keyAt(i);
+                JqValue field = obj.valueAt(i);
+                if (attrsAfterBody && isAttribute(key, field)) continue;
+                if (!key.isEmpty() && key.charAt(0) == '@') {
+                    throw new JqXmlException("Key \"" + key + "\" is not representable in XML");
+                }
+                if (!keysValid) requireXmlName(key, 0, "element");
+                if (field instanceof JqArray arr) {
+                    for (int j = 0, n = arr.size(); j < n; j++) {
+                        out.writeByte('\n');
+                        appendElementValidatedPrettyBytes(out, key, arr.getElement(j), validated, nextDepth, indentWidth);
+                        wroteChild = true;
+                    }
+                } else {
+                    out.writeByte('\n');
+                    appendElementValidatedPrettyBytes(out, key, field, validated, nextDepth, indentWidth);
+                    wroteChild = true;
+                }
+            }
+            if (wroteChild) {
+                out.writeByte('\n');
+                indentBytes(out, depth * indentWidth);
+            }
+            out.writeBytes(CLOSE_OPEN);
+            out.writeUTF8(name);
+            out.writeByte('>');
+        }
+        if (!keysValid) recordKeysValidated(validated, depth, obj);
+    }
+
+    // ========================================================================
+    //  Shared helpers: scalar values, caching, escaping, XML 1.0 validation
+    // ========================================================================
+
+    private static void appendAttributeValue(StringBuilder sb, JqValue field) {
+        if (field instanceof JqString s) {
+            escapeAttribute(sb, s.stringValue());
+        } else if (field instanceof JqNumber n) {
+            n.appendTo(sb);
+        } else {
+            sb.append(((JqBoolean) field).booleanValue() ? "true" : "false");
+        }
+    }
+
+    private static void appendAttributeValueBytes(BytOutput out, JqValue field) {
+        if (field instanceof JqString s) {
+            escapeAttributeBytes(out, s.stringValue());
+        } else if (field instanceof JqNumber n) {
+            n.appendToBytes(out);
+        } else if (((JqBoolean) field).booleanValue()) {
+            out.writeTrue();
+        } else {
+            out.writeFalse();
+        }
+    }
+
+    private static void appendTextScalar(StringBuilder sb, String name, JqValue field) {
+        if (field instanceof JqString s) {
+            escapeText(sb, s.stringValue());
+        } else if (field instanceof JqNumber n) {
+            n.appendTo(sb);
+        } else if (field instanceof JqBoolean b) {
+            sb.append(b.booleanValue() ? "true" : "false");
+        } else {
+            throw new JqXmlException("Non-scalar #text for <" + name + ">");
+        }
+    }
+
+    private static void appendTextScalarBytes(BytOutput out, String name, JqValue field) {
+        if (field instanceof JqString s) {
+            escapeTextBytes(out, s.stringValue());
+        } else if (field instanceof JqNumber n) {
+            n.appendToBytes(out);
+        } else if (field instanceof JqBoolean b) {
+            if (b.booleanValue()) out.writeTrue();
+            else out.writeFalse();
+        } else {
+            throw new JqXmlException("Non-scalar #text for <" + name + ">");
+        }
+    }
+
+    private static void indent(StringBuilder sb, int count) {
+        int rem = count;
+        while (rem > 64) {
+            sb.append(SPACES);
+            rem -= 64;
+        }
+        if (rem > 0) sb.append(SPACES, 0, rem);
+    }
+
+    private static void indentBytes(BytOutput out, int count) {
+        int rem = count;
+        while (rem > 64) {
+            out.writeBytes(SPACE_BYTES);
+            rem -= 64;
+        }
+        if (rem > 0) out.writeBytes(SPACE_BYTES, 0, rem);
     }
 
     private static boolean isKeysValidated(JqObject[] validated, int depth, JqObject obj) {
@@ -371,16 +784,42 @@ final class XmlEmitter {
         }
     }
 
+    private static JqXmlException illegalXmlChar(char c) {
+        return new JqXmlException(String.format("Illegal XML 1.0 character U+%04X", (int) c));
+    }
+
     private static void escapeTextBytes(BytOutput out, String text) {
         int len = text.length();
         int last = 0;
         for (int i = 0; i < len; i++) {
+            char c = text.charAt(i);
             byte[] esc;
-            switch (text.charAt(i)) {
-                case '&' -> esc = ESC_AMP;
-                case '<' -> esc = ESC_LT;
-                case '>' -> esc = ESC_GT;
-                default -> { continue; }
+            if (c < 0x20) {
+                if (c == '\r') {
+                    esc = ESC_CR;
+                } else if (c == '\t' || c == '\n') {
+                    continue;
+                } else {
+                    throw illegalXmlChar(c);
+                }
+            } else if (c == '&') {
+                esc = ESC_AMP;
+            } else if (c == '<') {
+                esc = ESC_LT;
+            } else if (c == '>') {
+                esc = ESC_GT;
+            } else if (c >= 0xD800) {
+                if (Character.isHighSurrogate(c)) {
+                    if (i + 1 >= len || !Character.isLowSurrogate(text.charAt(i + 1))) {
+                        throw illegalXmlChar(c);
+                    }
+                    i++;
+                } else if (Character.isLowSurrogate(c) || c == 0xFFFE || c == 0xFFFF) {
+                    throw illegalXmlChar(c);
+                }
+                continue;
+            } else {
+                continue;
             }
             if (i > last) writeUtf8Range(out, text, last, i);
             out.writeBytes(esc);
@@ -397,13 +836,33 @@ final class XmlEmitter {
         int len = value.length();
         int last = 0;
         for (int i = 0; i < len; i++) {
+            char c = value.charAt(i);
             byte[] esc;
-            switch (value.charAt(i)) {
-                case '&' -> esc = ESC_AMP;
-                case '<' -> esc = ESC_LT;
-                case '>' -> esc = ESC_GT;
-                case '"' -> esc = ESC_QUOT;
-                default -> { continue; }
+            if (c < 0x20) {
+                if (c == '\t') esc = ESC_TAB;
+                else if (c == '\n') esc = ESC_LF;
+                else if (c == '\r') esc = ESC_CR;
+                else throw illegalXmlChar(c);
+            } else if (c == '&') {
+                esc = ESC_AMP;
+            } else if (c == '<') {
+                esc = ESC_LT;
+            } else if (c == '>') {
+                esc = ESC_GT;
+            } else if (c == '"') {
+                esc = ESC_QUOT;
+            } else if (c >= 0xD800) {
+                if (Character.isHighSurrogate(c)) {
+                    if (i + 1 >= len || !Character.isLowSurrogate(value.charAt(i + 1))) {
+                        throw illegalXmlChar(c);
+                    }
+                    i++;
+                } else if (Character.isLowSurrogate(c) || c == 0xFFFE || c == 0xFFFF) {
+                    throw illegalXmlChar(c);
+                }
+                continue;
+            } else {
+                continue;
             }
             if (i > last) writeUtf8Range(out, value, last, i);
             out.writeBytes(esc);
@@ -444,11 +903,6 @@ final class XmlEmitter {
     //  XML Name validation & StringBuilder escaping
     // ========================================================================
 
-    /**
-     * Validate an XML 1.0 Name production ({@code NameStartChar (NameChar)*})
-     * starting at {@code start} in {@code name}. XML names cannot be escaped
-     * or quoted, so rejecting invalid names is the only safe emission behavior.
-     */
     private static void requireXmlName(String name, int start, String kind) {
         if (name == null || start >= name.length()) {
             throw invalidName(name, start, kind);
@@ -512,19 +966,42 @@ final class XmlEmitter {
     }
 
     private static boolean isAttribute(String key, JqValue field) {
-        return key.length() > 1 && key.charAt(0) == '@' && field.isString();
+        return key.length() > 1 && key.charAt(0) == '@'
+                && (field.isString() || field.isNumber() || field.isBoolean());
     }
 
     private static void escapeText(StringBuilder sb, String text) {
         int len = text.length();
         int last = 0;
         for (int i = 0; i < len; i++) {
+            char c = text.charAt(i);
             String esc;
-            switch (text.charAt(i)) {
-                case '&' -> esc = "&amp;";
-                case '<' -> esc = "&lt;";
-                case '>' -> esc = "&gt;";
-                default -> { continue; }
+            if (c < 0x20) {
+                if (c == '\r') {
+                    esc = "&#xD;";
+                } else if (c == '\t' || c == '\n') {
+                    continue;
+                } else {
+                    throw illegalXmlChar(c);
+                }
+            } else if (c == '&') {
+                esc = "&amp;";
+            } else if (c == '<') {
+                esc = "&lt;";
+            } else if (c == '>') {
+                esc = "&gt;";
+            } else if (c >= 0xD800) {
+                if (Character.isHighSurrogate(c)) {
+                    if (i + 1 >= len || !Character.isLowSurrogate(text.charAt(i + 1))) {
+                        throw illegalXmlChar(c);
+                    }
+                    i++;
+                } else if (Character.isLowSurrogate(c) || c == 0xFFFE || c == 0xFFFF) {
+                    throw illegalXmlChar(c);
+                }
+                continue;
+            } else {
+                continue;
             }
             if (i > last) sb.append(text, last, i);
             sb.append(esc);
@@ -541,13 +1018,33 @@ final class XmlEmitter {
         int len = value.length();
         int last = 0;
         for (int i = 0; i < len; i++) {
+            char c = value.charAt(i);
             String esc;
-            switch (value.charAt(i)) {
-                case '&' -> esc = "&amp;";
-                case '<' -> esc = "&lt;";
-                case '>' -> esc = "&gt;";
-                case '"' -> esc = "&quot;";
-                default -> { continue; }
+            if (c < 0x20) {
+                if (c == '\t') esc = "&#x9;";
+                else if (c == '\n') esc = "&#xA;";
+                else if (c == '\r') esc = "&#xD;";
+                else throw illegalXmlChar(c);
+            } else if (c == '&') {
+                esc = "&amp;";
+            } else if (c == '<') {
+                esc = "&lt;";
+            } else if (c == '>') {
+                esc = "&gt;";
+            } else if (c == '"') {
+                esc = "&quot;";
+            } else if (c >= 0xD800) {
+                if (Character.isHighSurrogate(c)) {
+                    if (i + 1 >= len || !Character.isLowSurrogate(value.charAt(i + 1))) {
+                        throw illegalXmlChar(c);
+                    }
+                    i++;
+                } else if (Character.isLowSurrogate(c) || c == 0xFFFE || c == 0xFFFF) {
+                    throw illegalXmlChar(c);
+                }
+                continue;
+            } else {
+                continue;
             }
             if (i > last) sb.append(value, last, i);
             sb.append(esc);

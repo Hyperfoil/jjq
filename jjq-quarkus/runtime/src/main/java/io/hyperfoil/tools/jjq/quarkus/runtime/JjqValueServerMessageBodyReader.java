@@ -102,7 +102,9 @@ public class JjqValueServerMessageBodyReader implements ServerMessageBodyReader<
             effective = customizations.deserialize(effective, JqValue.class,
                     context.getResteasyReactiveResourceInfo());
         }
-        return parseStrict(JjqVertxBuffers.readBodyBytes(context), mediaType, effective);
+        MediaType requestMediaType = context.getRequestHeaders().getMediaType();
+        if (requestMediaType == null) requestMediaType = mediaType;
+        return parseStrict(JjqVertxBuffers.readBodyBytes(context), requestMediaType, type, effective);
     }
 
     @Override
@@ -119,10 +121,11 @@ public class JjqValueServerMessageBodyReader implements ServerMessageBodyReader<
                     request != null ? request.getResteasyReactiveResourceInfo() : null);
         }
         return parseStrict(JqMappedMessageBodyReader.readAllBytes(entityStream), mediaType,
-                effective);
+                type, effective);
     }
 
-    private JqValue parseStrict(byte[] bytes, MediaType mediaType, JqMapper effective) {
+    private JqValue parseStrict(byte[] bytes, MediaType mediaType, Class<JqValue> type,
+            JqMapper effective) {
         if (bytes.length == 0) {
             return null;
         }
@@ -134,12 +137,18 @@ public class JjqValueServerMessageBodyReader implements ServerMessageBodyReader<
         } catch (IllegalArgumentException e) {
             throw JqBadRequestException.of("Invalid JSON request body", e);
         }
+        JqValue parsed;
         try {
-            return effective != null
+            parsed = effective != null
                     ? JqValues.parseStrict(bytes, effective.strictParseOptions())
                     : JqValues.parseStrict(bytes);
         } catch (IllegalArgumentException e) {
             throw JqBadRequestException.of("Invalid JSON request body", e);
         }
+        if (parsed != null && type != null && !type.isInstance(parsed)) {
+            throw new JqBadRequestException("Expected JSON " + type.getSimpleName()
+                    + " but got " + parsed.type().jqName());
+        }
+        return parsed;
     }
 }

@@ -340,6 +340,90 @@ public interface AnnotationBridge {
     }
 
     /**
+     * Whether public fields are auto-detected for the class
+     * (Jackson's {@code @JsonAutoDetect(fieldVisibility = Visibility.NONE)}
+     * returns {@code false} so public fields are not auto-bound without
+     * getters/setters or explicit annotations).
+     *
+     * <p>The default implementation returns {@code true}.</p>
+     *
+     * @param type the mapped class
+     * @return {@code false} to suppress public-field auto-detection
+     */
+    default boolean includePublicFields(Class<?> type) {
+        return true;
+    }
+
+    /**
+     * An explicitly annotated getter or setter method (Jackson's
+     * {@code @JsonGetter} / {@code @JsonSetter}).
+     *
+     * @param propertyName the wire/property name declared or derived from the method
+     * @param explicitName whether an explicit non-empty wire name was declared
+     * @param method       the annotated method
+     * @param isGetter     true for a getter (0-arg), false for a setter (1-arg)
+     */
+    record CustomAccessor(String propertyName, boolean explicitName,
+                          java.lang.reflect.Method method, boolean isGetter) {}
+
+    /**
+     * Resolve explicitly annotated getter/setter methods declared on {@code type}
+     * (e.g. Jackson {@code @JsonGetter} and {@code @JsonSetter}).
+     *
+     * @param type the mapped class
+     * @return custom accessors, or empty when none
+     */
+    default java.util.List<CustomAccessor> resolveCustomAccessors(Class<?> type) {
+        return java.util.List.of();
+    }
+
+    /**
+     * Resolve a {@code Map}-typed field annotated as an any-setter (Jackson
+     * {@code @JsonAnySetter} on a field).
+     *
+     * @param type the class to inspect
+     * @return the annotated field, or {@code null} if not present
+     */
+    default java.lang.reflect.Field resolveAnySetterField(Class<?> type) {
+        return null;
+    }
+
+    /**
+     * Resolve a {@code Map}-typed field annotated as an any-getter (Jackson
+     * {@code @JsonAnyGetter} on a field).
+     *
+     * @param type the class to inspect
+     * @return the annotated field, or {@code null} if not present
+     */
+    default java.lang.reflect.Field resolveAnyGetterField(Class<?> type) {
+        return null;
+    }
+
+    /**
+     * Resolve a concrete target type override for deserialization
+     * (Jackson {@code @JsonDeserialize(as = ...)}). Applies to classes,
+     * fields, record components, accessors, and creator parameters.
+     *
+     * @param element the class or property element to inspect
+     * @return the concrete implementation class, or {@code null} when absent
+     */
+    default Class<?> resolveDeserializeAs(AnnotatedElement element) {
+        return null;
+    }
+
+    /**
+     * Resolve a concrete element/value type override for collection, map,
+     * array, or optional deserialization (Jackson
+     * {@code @JsonDeserialize(contentAs = ...)}).
+     *
+     * @param element the property element to inspect
+     * @return the concrete content class, or {@code null} when absent
+     */
+    default Class<?> resolveDeserializeContentAs(AnnotatedElement element) {
+        return null;
+    }
+
+    /**
      * Whether the element carries an explicit property annotation (bare
      * {@code @JsonProperty} without a name override, or equivalent).
      * Consulted at the #95.2 visibility gate for non-public accessorless

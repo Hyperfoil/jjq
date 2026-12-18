@@ -215,6 +215,9 @@ record CreatorSpec(MethodHandle spreader, FieldMapping[] params, boolean delegat
                 break;
             }
         }
+        if (converter == null) {
+            converter = ClassMapping.resolveDeserializeAsConverter(parameter, paramType, genericType, bridges);
+        }
         String jsonName = name.intern();
         io.hyperfoil.tools.jjq.mapper.spi.UnwrappedSpec unwrapped = null;
         JqUnwrapped nativeUnwrapped = parameter.getAnnotation(JqUnwrapped.class);

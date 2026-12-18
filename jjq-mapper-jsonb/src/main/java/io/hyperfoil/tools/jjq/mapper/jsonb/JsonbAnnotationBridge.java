@@ -1000,7 +1000,7 @@ public class JsonbAnnotationBridge implements AnnotationBridge {
 
     @Override
     public java.lang.reflect.Executable resolveJsonCreator(Class<?> type) {
-        for (Method m : type.getMethods()) {
+        for (Method m : type.getDeclaredMethods()) {
             if (m.isAnnotationPresent(JsonbCreator.class)
                     && java.lang.reflect.Modifier.isStatic(m.getModifiers())) {
                 return m;

@@ -112,12 +112,18 @@ public class JjqValueClientMessageBodyReader implements ClientMessageBodyReader<
         } catch (IllegalArgumentException e) {
             throw new ProcessingException("Invalid JSON response body", e);
         }
+        JqValue parsed;
         try {
-            return effective != null
+            parsed = effective != null
                     ? JqValues.parseStrict(bytes, effective.strictParseOptions())
                     : JqValues.parseStrict(bytes);
         } catch (IllegalArgumentException e) {
             throw new ProcessingException("Invalid JSON response body", e);
         }
+        if (parsed != null && type != null && !type.isInstance(parsed)) {
+            throw new ProcessingException("Expected JSON " + type.getSimpleName()
+                    + " but got " + parsed.type().jqName());
+        }
+        return parsed;
     }
 }

@@ -1,0 +1,150 @@
+package io.hyperfoil.tools.jjq.xml;
+
+import io.hyperfoil.tools.jjq.value.BytOutput;
+import io.hyperfoil.tools.jjq.value.JqNumber;
+import io.hyperfoil.tools.jjq.value.JqObject;
+import io.hyperfoil.tools.jjq.value.JqValue;
+import io.hyperfoil.tools.jjq.value.JqValues;
+import org.junit.jupiter.api.Test;
+
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.Reader;
+import java.io.StringReader;
+import java.io.StringWriter;
+import java.math.BigDecimal;
+import java.nio.charset.StandardCharsets;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+class XmlPreReleaseFixesTest {
+
+    @Test
+    void coerceNumbersRoundTripsAttributesTextAndLargeExponents() {
+        String xml = "<item id=\"42\" active=\"true\">100</item>";
+        JqValue coerced = JqXml.parse(xml, XmlOptions.COERCE_NUMBERS);
+        assertEquals(42L, coerced.getField("item").getField("@id").longValue());
+        assertEquals(100L, coerced.getField("item").getField("#text").longValue());
+
+        // Emitting numeric/boolean @attr and #text must succeed (not throw!)
+        String emitted = JqXml.toXml(coerced);
+        assertEquals(xml, emitted);
+        assertEquals(xml, new String(JqXml.toXmlBytes(coerced), StandardCharsets.UTF_8));
+
+        JqValue boolsAndNums = JqValues.parseStrict(
+                "{\"cfg\":{\"@port\":8080,\"@tls\":true,\"#text\":3.5}}");
+        assertEquals("<cfg port=\"8080\" tls=\"true\">3.5</cfg>", JqXml.toXml(boolsAndNums));
+        assertEquals("<cfg port=\"8080\" tls=\"true\">3.5</cfg>",
+                new String(JqXml.toXmlBytes(boolsAndNums), StandardCharsets.UTF_8));
+
+        // Non-scalar @attr and #text still rejected
+        assertThrows(JqXmlException.class,
+                () -> JqXml.toXml(JqValues.parseStrict("{\"a\":{\"@x\":null}}")));
+        assertThrows(JqXmlException.class,
+                () -> JqXml.toXml(JqValues.parseStrict("{\"a\":{\"#text\":null}}")));
+        assertThrows(JqXmlException.class,
+                () -> JqXml.toXml(JqValues.parseStrict("{\"a\":{\"#text\":[1]}}")));
+
+        // Large exponent past Double.MAX_VALUE falls back to BigDecimal instead of Infinity -> null
+        JqValue huge = JqXml.parse("<n>1e400</n>", XmlOptions.COERCE_NUMBERS);
+        JqNumber num = assertInstanceOf(JqNumber.class, huge.getField("n"));
+        assertFalse(num.isInfinite());
+        assertEquals(new BigDecimal("1e400"), num.decimalValue());
+    }
+
+    @Test
+    void rootArrayRejectedOnEmit() {
+        assertThrows(JqXmlException.class, () -> JqXml.toXml(JqValues.parseStrict("{\"a\":[1,2]}")));
+        assertThrows(JqXmlException.class, () -> JqXml.toXmlBytes(JqValues.parseStrict("{\"a\":[1,2]}")));
+        assertThrows(JqXmlException.class, () -> JqXml.toXml(JqValues.parseStrict("{\"a\":[]}")));
+    }
+
+    @Test
+    void escapesAttributeWhitespaceTextCrAndRejectsIllegalXmlChars() {
+        JqValue tree = JqObject.builder()
+                .put("a", JqObject.builder()
+                        .put("@x", "t\t\n\r\"")
+                        .put("#text", "line1\r\nline2\t!")
+                        .build())
+                .build();
+        String xml = JqXml.toXml(tree);
+        assertEquals("<a x=\"t&#x9;&#xA;&#xD;&quot;\">line1&#xD;\nline2\t!</a>", xml);
+        assertEquals(xml, new String(JqXml.toXmlBytes(tree), StandardCharsets.UTF_8));
+        // Round-trip preserves attribute whitespace and CR!
+        assertEquals(tree.toJsonString(), JqXml.parse(xml).toJsonString());
+
+        // Illegal XML 1.0 characters (C0 controls, 0xFFFE, 0xFFFF, lone surrogate) rejected in both paths
+        for (String bad : new String[]{"a\u0000b", "a\u0008b", "a\u000Bb", "a\u001Fb", "a\uFFFEb", "a\uFFFFb", "a\uD800b"}) {
+            JqValue inText = JqObject.builder().put("a", bad).build();
+            JqValue inAttr = JqObject.builder().put("a", JqObject.builder().put("@x", bad).build()).build();
+            assertThrows(JqXmlException.class, () -> JqXml.toXml(inText));
+            assertThrows(JqXmlException.class, () -> JqXml.toXmlBytes(inText));
+            assertThrows(JqXmlException.class, () -> JqXml.toXml(inAttr));
+            assertThrows(JqXmlException.class, () -> JqXml.toXmlBytes(inAttr));
+        }
+    }
+
+    @Test
+    void stringBomReaderConfigurableMaxDepthAndIoCausePreserved() throws Exception {
+        assertEquals("{\"a\":\"ok\"}", JqXml.parse("\uFEFF<a>ok</a>").toJsonString());
+        assertTrue(JqXml.parse("\uFEFF   ").isNull());
+
+        assertEquals("{\"a\":\"ok\"}", JqXml.parse(new StringReader("\uFEFF<a>ok</a>")).toJsonString());
+
+        // Configurable maxDepth
+        XmlOptions shallow = XmlOptions.DEFAULT.withMaxDepth(2);
+        assertEquals("{\"a\":{\"b\":\"ok\"}}", JqXml.parse("<a><b>ok</b></a>", shallow).toJsonString());
+        assertThrows(JqXmlException.class, () -> JqXml.parse("<a><b><c/></b></a>", shallow));
+
+        // IOException cause preserved for InputStream and Reader
+        IOException ioFailure = new IOException("simulated I/O error");
+        InputStream failingStream = new InputStream() {
+            @Override public int read() throws IOException { throw ioFailure; }
+        };
+        JqXmlException streamEx = assertThrows(JqXmlException.class, () -> JqXml.parse(failingStream));
+        assertSame(ioFailure, streamEx.getCause());
+
+        Reader failingReader = new Reader() {
+            @Override public int read(char[] cbuf, int off, int len) throws IOException { throw ioFailure; }
+            @Override public void close() {}
+        };
+        JqXmlException readerEx = assertThrows(JqXmlException.class, () -> JqXml.parse(failingReader));
+        assertSame(ioFailure, readerEx.getCause());
+    }
+
+    @Test
+    void xmlEmitOptionsPrettyDeclarationAndWriterWork() throws Exception {
+        JqValue doc = JqValues.parseStrict(
+                "{\"root\":{\"@id\":\"1\",\"item\":[{\"name\":\"a\"},{\"@k\":\"v\",\"#text\":\"b\"}],\"empty\":null}}");
+
+        XmlEmitOptions opts = XmlEmitOptions.PRETTY.withXmlDeclaration(true);
+        String expected = """
+                <?xml version="1.0" encoding="UTF-8"?>
+                <root id="1">
+                  <item>
+                    <name>a</name>
+                  </item>
+                  <item k="v">b</item>
+                  <empty/>
+                </root>""";
+
+        assertEquals(expected, JqXml.toXml(doc, opts));
+        assertEquals(expected, new String(JqXml.toXmlBytes(doc, opts), StandardCharsets.UTF_8));
+
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        JqXml.toXml(doc, baos, opts);
+        assertEquals(expected, baos.toString(StandardCharsets.UTF_8));
+
+        BytOutput buf = new BytOutput(64);
+        JqXml.toXml(doc, buf, opts);
+        assertEquals(expected, new String(buf.toByteArray(), StandardCharsets.UTF_8));
+
+        StringWriter writer = new StringWriter();
+        JqXml.toXml(doc, writer, opts);
+        assertEquals(expected, writer.toString());
+
+        // Round-trips back identically
+        assertEquals(doc.toJsonString(), JqXml.parse(expected).toJsonString());
+    }
+}

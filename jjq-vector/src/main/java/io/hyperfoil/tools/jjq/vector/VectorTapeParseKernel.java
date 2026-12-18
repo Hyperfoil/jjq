@@ -49,7 +49,7 @@ public final class VectorTapeParseKernel implements JsonTapeParseKernel {
 
     private static VectorSpecies<Byte> blockSpecies() {
         VectorSpecies<Byte> preferred = VectorSupport.preferredSpecies();
-        return preferred.length() <= 64 ? preferred : ByteVector.SPECIES_64;
+        return preferred.length() <= 64 ? preferred : ByteVector.SPECIES_512;
     }
 
     @Override

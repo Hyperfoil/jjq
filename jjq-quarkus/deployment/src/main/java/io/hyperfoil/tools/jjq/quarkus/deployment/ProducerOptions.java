@@ -12,19 +12,6 @@ import io.hyperfoil.tools.jjq.value.ParseOptions;
  * <p>Every value here maps 1:1 to a {@link io.hyperfoil.tools.jjq.mapper.JqMapper.Builder}
  * call. Defaults are the builder defaults, so an application that sets no
  * {@code quarkus.jjq.*} properties gets the same mapper as before.</p>
- *
- * @param failOnUnknownProperties    fail binding on unknown object keys
- * @param serializationInclusion     default serialization inclusion
- * @param propertyNamingStrategy     default property naming strategy
- * @param defaultTimeZone            default temporal zone, or {@code null} for UTC
- * @param writeDatesAsTimestamps     emit temporal values as timestamps
- * @param prettyPrint                indent serialized documents
- * @param acceptCaseInsensitiveEnums accept enum values in any case
- * @param failOnNullForPrimitives    fail when JSON null targets a primitive
- * @param failOnEmptyBeans           fail serializing property-less beans
- * @param generatedMappingsEnabled   use compile-time mappings/direct readers
- * @param defaultViewInclusion       include unannotated properties under a view
- * @param parseOptions               strict parse options (duplicate-key policy)
  */
 record ProducerOptions(
         boolean failOnUnknownProperties,
@@ -34,6 +21,13 @@ record ProducerOptions(
         boolean writeDatesAsTimestamps,
         boolean prettyPrint,
         boolean acceptCaseInsensitiveEnums,
+        boolean acceptCaseInsensitiveProperties,
+        boolean readUnknownEnumValuesAsNull,
+        boolean acceptSingleValueAsArray,
+        boolean orderMapEntriesByKeys,
+        boolean sortPropertiesAlphabetically,
+        boolean wrapRootValue,
+        boolean unwrapRootValue,
         boolean failOnNullForPrimitives,
         boolean failOnEmptyBeans,
         boolean generatedMappingsEnabled,
@@ -50,7 +44,8 @@ record ProducerOptions(
     static ProducerOptions defaults(boolean failOnUnknownProperties) {
         return new ProducerOptions(failOnUnknownProperties,
                 JqInclude.Include.ALWAYS, JqNaming.Strategy.IDENTITY, null,
-                false, false, false, false, false, true, true, ParseOptions.defaults());
+                false, false, false, false, false, false, false, false, false, false,
+                false, false, true, true, ParseOptions.defaults());
     }
 
     /**
@@ -62,7 +57,10 @@ record ProducerOptions(
     ProducerOptions withGeneratedMappingsEnabled(boolean enabled) {
         return new ProducerOptions(failOnUnknownProperties, serializationInclusion,
                 propertyNamingStrategy, defaultTimeZone, writeDatesAsTimestamps,
-                prettyPrint, acceptCaseInsensitiveEnums, failOnNullForPrimitives,
+                prettyPrint, acceptCaseInsensitiveEnums, acceptCaseInsensitiveProperties,
+                readUnknownEnumValuesAsNull, acceptSingleValueAsArray,
+                orderMapEntriesByKeys, sortPropertiesAlphabetically,
+                wrapRootValue, unwrapRootValue, failOnNullForPrimitives,
                 failOnEmptyBeans, enabled, defaultViewInclusion, parseOptions);
     }
 
@@ -72,11 +70,12 @@ record ProducerOptions(
      * they are skipped when these defaults are active (the runtime mapper
      * performs the same gate).
      *
-     * @return true when naming, inclusion, or timezone defaults are overridden
+     * @return true when naming, inclusion, ordering, or timezone defaults are overridden
      */
     boolean hasIntrospectionOverrides() {
         return serializationInclusion != JqInclude.Include.ALWAYS
                 || propertyNamingStrategy != JqNaming.Strategy.IDENTITY
+                || sortPropertiesAlphabetically
                 || defaultTimeZone != null;
     }
 }

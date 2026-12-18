@@ -249,12 +249,19 @@ final class FieldMapping {
         return false;
     }
 
+    private static boolean isAbsentValue(Object value) {
+        if (isAbsentOptional(value)) return true;
+        return value instanceof java.util.concurrent.atomic.AtomicReference<?> ref && ref.get() == null;
+    }
+
     boolean shouldInclude(Object value) {
         return switch (inclusion) {
             case ALWAYS -> true;
             case NON_NULL -> value != null && (!mayBeOptional || !isAbsentOptional(value));
+            case NON_ABSENT -> value != null && !isAbsentValue(value);
             case NON_EMPTY -> {
                 if (value == null) yield false;
+                if (isAbsentValue(value)) yield false;
                 if (value instanceof String s && s.isEmpty()) yield false;
                 if (value instanceof java.util.Collection<?> c && c.isEmpty()) yield false;
                 if (value instanceof java.util.Map<?, ?> m && m.isEmpty()) yield false;

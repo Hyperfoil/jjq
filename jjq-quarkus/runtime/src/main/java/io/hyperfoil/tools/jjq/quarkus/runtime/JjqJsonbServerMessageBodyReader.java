@@ -1,6 +1,7 @@
 package io.hyperfoil.tools.jjq.quarkus.runtime;
 
 import io.hyperfoil.tools.jjq.jakarta.CharsetSupport;
+import io.hyperfoil.tools.jjq.jakarta.JqMappedMessageBodyReader;
 import io.hyperfoil.tools.jjq.jsonb.JjqJsonb;
 import io.quarkus.arc.ClientProxy;
 import jakarta.inject.Inject;
@@ -31,13 +32,14 @@ import java.nio.charset.Charset;
  *
  * <p>Reads directly from Vert.x's heap-buffered {@code RequestBody} slice
  * without copying through {@code InputStream.readAllBytes()}, delegating to
- * {@link JjqJsonb#fromJsonBytes(byte[], int, int, Type, boolean)} so
+ * {@link JjqJsonb#fromJsonBytes(byte[], int, int, Type, Charset, boolean)} so
  * build-time generated and reflective direct readers decode zero-copy while
  * preserving Quarkus's empty-body and 400 Bad Request semantics (and falling
  * back cleanly when a user supplies a custom non-jjq {@link Jsonb} bean).</p>
  */
 @Singleton
-@Consumes(MediaType.APPLICATION_JSON)
+@Consumes({MediaType.APPLICATION_JSON, "text/json",
+        "application/x-ndjson", "application/stream+json"})
 public class JjqJsonbServerMessageBodyReader extends AbstractJsonMessageBodyReader
         implements ServerMessageBodyReader<Object> {
 
@@ -71,6 +73,10 @@ public class JjqJsonbServerMessageBodyReader extends AbstractJsonMessageBodyRead
     public Object readFrom(Class<Object> type, Type genericType, Annotation[] annotations,
             MediaType mediaType, MultivaluedMap<String, String> httpHeaders,
             InputStream entityStream) throws IOException, WebApplicationException {
+        if (jjqJsonb != null) {
+            byte[] bytes = JqMappedMessageBodyReader.readAllBytes(entityStream);
+            return readSlice(bytes, 0, bytes.length, false, type, genericType, mediaType);
+        }
         return doReadFromStream(type, genericType, entityStream);
     }
 
@@ -81,11 +87,18 @@ public class JjqJsonbServerMessageBodyReader extends AbstractJsonMessageBodyRead
             return doReadFromStream(type, genericType, context.getInputStream());
         }
         JjqVertxBuffers.BodySlice slice = JjqVertxBuffers.readBodySlice(context);
-        if (slice.length() == 0) {
-            return null;
+        MediaType requestMediaType = context.getRequestHeaders().getMediaType();
+        if (requestMediaType == null) requestMediaType = mediaType;
+        return readSlice(slice.data(), slice.offset(), slice.length(), slice.borrowed(),
+                type, genericType, requestMediaType);
+    }
+
+    private Object readSlice(byte[] data, int offset, int length, boolean borrowed,
+            Class<Object> type, Type genericType, MediaType requestMediaType) {
+        if (isBlankSlice(data, offset, length)) {
+            return JqMappedMessageBodyReader.emptyBody(type);
         }
         Type effectiveType = genericType != null ? genericType : type;
-        MediaType requestMediaType = context.getRequestHeaders().getMediaType();
         Charset charset;
         try {
             charset = CharsetSupport.charset(requestMediaType);
@@ -93,16 +106,10 @@ public class JjqJsonbServerMessageBodyReader extends AbstractJsonMessageBodyRead
             throw new WebApplicationException(e, Response.Status.BAD_REQUEST);
         }
         try {
-            if (!CharsetSupport.isUtf8(charset)) {
-                byte[] utf8 = CharsetSupport.toUtf8(slice.data(), slice.offset(),
-                        slice.length(), charset);
-                return jjqJsonb.fromJsonBytes(utf8, 0, utf8.length, effectiveType, false);
-            }
-            return jjqJsonb.fromJsonBytes(slice.data(), slice.offset(), slice.length(),
-                    effectiveType, slice.borrowed());
+            return jjqJsonb.fromJsonBytes(data, offset, length, effectiveType, charset, borrowed);
         } catch (JsonbException e) {
             if (isEmptyInputException(e)) {
-                return null;
+                return JqMappedMessageBodyReader.emptyBody(type);
             }
             if (isMalformedInputException(e) || isInputTooDeeplyNestedException(e)) {
                 throw new WebApplicationException(e, Response.Status.BAD_REQUEST);
@@ -117,13 +124,13 @@ public class JjqJsonbServerMessageBodyReader extends AbstractJsonMessageBodyRead
 
     private Object doReadFromStream(Class<Object> type, Type genericType, InputStream entityStream) {
         if (StreamUtil.isEmpty(entityStream)) {
-            return null;
+            return JqMappedMessageBodyReader.emptyBody(type);
         }
         try {
             return jsonb.fromJson(entityStream, genericType != null ? genericType : type);
         } catch (JsonbException e) {
             if (isEmptyInputException(e)) {
-                return null;
+                return JqMappedMessageBodyReader.emptyBody(type);
             }
             if (isMalformedInputException(e) || isInputTooDeeplyNestedException(e)) {
                 throw new WebApplicationException(e, Response.Status.BAD_REQUEST);
@@ -134,7 +141,15 @@ public class JjqJsonbServerMessageBodyReader extends AbstractJsonMessageBodyRead
         }
     }
 
-    private static boolean isMalformedInputException(Exception e) {
+    static boolean isBlankSlice(byte[] data, int offset, int length) {
+        for (int i = offset, end = offset + length; i < end; i++) {
+            byte b = data[i];
+            if (b != ' ' && b != '\t' && b != '\r' && b != '\n') return false;
+        }
+        return true;
+    }
+
+    static boolean isMalformedInputException(Exception e) {
         Throwable directCause = e.getCause();
         // JqValues parse errors (syntax errors, max nesting depth) throw
         // IllegalArgumentException directly without a JqMapperException wrapper.
@@ -149,7 +164,7 @@ public class JjqJsonbServerMessageBodyReader extends AbstractJsonMessageBodyRead
         return false;
     }
 
-    private static boolean isInputTooDeeplyNestedException(Exception e) {
+    static boolean isInputTooDeeplyNestedException(Exception e) {
         for (Throwable t = e; t != null; t = t.getCause()) {
             if (t instanceof StackOverflowError) {
                 return true;
@@ -164,8 +179,9 @@ public class JjqJsonbServerMessageBodyReader extends AbstractJsonMessageBodyRead
         return false;
     }
 
-    private static boolean isEmptyInputException(Exception e) {
+    static boolean isEmptyInputException(Exception e) {
         String message = e.getMessage();
-        return message != null && message.contains("Invalid token=EOF at (line no=1, column no=0");
+        return message != null && (message.contains("Invalid token=EOF at (line no=1, column no=0")
+                || message.contains("Empty JSON input"));
     }
 }

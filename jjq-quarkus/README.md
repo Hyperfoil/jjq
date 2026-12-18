@@ -42,13 +42,20 @@ dependency order.
 |---|---|---|
 | `quarkus.jjq.fail-on-unknown-properties` | `false` | Fail request binding on unrecognized JSON properties (Jackson `FAIL_ON_UNKNOWN_PROPERTIES` parity); otherwise unknown keys are ignored. |
 | `quarkus.jjq.direct-readers` | `true` | Generate direct byte-to-record readers for eligible flat request records (see below) and consult them before the tree path. Set `false` to keep request handling exactly on the strict parse-plus-map path. |
-| `quarkus.jjq.rest-replacement` | auto: `true` when jjq is the only JSON REST engine, `false` when a JSON-B REST extension is present | Serve plain, Jackson-annotated, and JSON-B-annotated REST models (server and client) without `@JqMapped`. Set `true`/`false` to override. |
-| `quarkus.jjq.serialization-inclusion` | `always` | `always`, `non-null`, `non-empty`, or `non-default`: mapper-wide serialization inclusion for properties without an explicit annotation (Jackson `setSerializationInclusion`). |
+| `quarkus.jjq.rest-replacement` | auto: `true` when jjq is the only JSON REST engine, `false` when a JSON-B REST server or client extension is present | Serve plain, Jackson-annotated, and JSON-B-annotated REST models (server and client) without `@JqMapped`. Set `true`/`false` to override. |
+| `quarkus.jjq.serialization-inclusion` | `always` | `always`, `non-null`, `non-absent`, `non-empty`, or `non-default`: mapper-wide serialization inclusion for properties without an explicit annotation (Jackson `setSerializationInclusion`). |
 | `quarkus.jjq.property-naming-strategy` | `identity` | `identity`, `snake-case`, `lower-camel-case`, `upper-camel-case`, `upper-snake-case`, `lower-case`, `kebab-case`, or `lower-dot-case`: mapper-wide property naming for types without an explicit annotation (Jackson `PropertyNamingStrategies`). |
 | `quarkus.jjq.timezone` | unset (UTC) | Default zone for temporal binding without an explicit `@JqFormat` zone and for epoch-based `OffsetDateTime`/`ZonedDateTime` values. |
 | `quarkus.jjq.write-dates-as-timestamps` | `false` | Serialize temporals as numeric timestamps / Jackson JSR-310 arrays instead of ISO-8601 strings (Jackson `WRITE_DATES_AS_TIMESTAMPS`). |
 | `quarkus.jjq.pretty-print` | `false` | Indent serialized JSON documents (two spaces; no width knob). |
 | `quarkus.jjq.accept-case-insensitive-enums` | `false` | Accept enum wire values and constant names in any case (Jackson `ACCEPT_CASE_INSENSITIVE_ENUMS`). |
+| `quarkus.jjq.accept-case-insensitive-properties` | `false` | Match incoming JSON object keys case-insensitively against property names (Jackson `ACCEPT_CASE_INSENSITIVE_PROPERTIES`). |
+| `quarkus.jjq.read-unknown-enum-values-as-null` | `false` | Bind unrecognized enum wire values to `null` instead of failing (Jackson `READ_UNKNOWN_ENUM_VALUES_AS_NULL`). |
+| `quarkus.jjq.accept-single-value-as-array` | `false` | Coerce a single JSON value into a 1-element list/set/array when a collection or array is expected (Jackson `ACCEPT_SINGLE_VALUE_AS_ARRAY`). |
+| `quarkus.jjq.order-map-entries-by-keys` | `false` | Sort `Map` entries by key during serialization (Jackson `ORDER_MAP_ENTRIES_BY_KEYS`). |
+| `quarkus.jjq.sort-properties-alphabetically` | `false` | Sort POJO/record properties alphabetically by wire name during serialization (Jackson `SORT_PROPERTIES_ALPHABETICALLY`). |
+| `quarkus.jjq.wrap-root-value` | `false` | Wrap top-level serialized JSON documents in a single-key object using `@JqName`/`@JsonRootName` or the simple class name (Jackson `WRAP_ROOT_VALUE`). |
+| `quarkus.jjq.unwrap-root-value` | `false` | Unwrap a single-key root wrapper object on deserialization (Jackson `UNWRAP_ROOT_VALUE`). |
 | `quarkus.jjq.fail-on-null-for-primitives` | `false` | Fail binding when JSON `null` targets a primitive property (Jackson `FAIL_ON_NULL_FOR_PRIMITIVES`). |
 | `quarkus.jjq.fail-on-empty-beans` | `false` | Fail serialization for property-less beans (Jackson `FAIL_ON_EMPTY_BEANS`). |
 | `quarkus.jjq.default-view-inclusion` | `true` | Include properties without `@JqView`/`@JsonView` when an endpoint activates a view (Jackson `DEFAULT_VIEW_INCLUSION`). |
@@ -257,9 +264,9 @@ The default is auto-safe:
 
 - jjq is the only JSON REST engine (`quarkus-jackson` already fails the
   build fast) → replacement is **on**.
-- `quarkus-rest-jsonb` / `quarkus-resteasy-jsonb` is present →
-  replacement defaults to **off**, so JSON-B keeps serving its models and
-  adapters. Set `quarkus.jjq.rest-replacement=true` to opt in anyway.
+- `quarkus-rest-jsonb` / `quarkus-resteasy-jsonb` / `quarkus-rest-client-jsonb`
+  is present → replacement defaults to **off**, so JSON-B keeps serving its
+  models and adapters. Set `quarkus.jjq.rest-replacement=true` to opt in anyway.
 - An explicit `true` or `false` always wins.
 
 ## JSON-B drop-in provider
@@ -274,20 +281,27 @@ and user `JsonbConfig` producers) and is itself annotated
 `@Reserve @Priority(1)`, so an application-supplied `@Produces Jsonb` wins
 without ambiguity.
 
-When `quarkus-rest-jsonb` is present alongside Quarkus REST, `jjq-quarkus`
-accelerates standard JSON-B REST endpoints end-to-end without requiring
-`@JqMapped` or changes to JSON-B models:
+When `quarkus-rest-jsonb` (server) or `quarkus-rest-client-jsonb` (client) is
+present alongside Quarkus REST / REST Client, `jjq-quarkus` accelerates standard
+JSON-B endpoints end-to-end without requiring `@JqMapped` or changes to JSON-B
+models:
 
-- **Direct Vert.x buffer REST providers**: `JjqJsonbServerMessageBodyWriter`
-  (priority `Priorities.USER + 50`) serializes through jjq's pooled
-  `BytOutput` straight into a pooled direct Netty `ByteBuf` (automatic
-  `Content-Length`, no chunked framing, raw `String` pass-through), and
-  `JjqJsonbServerMessageBodyReader` (priority `Priorities.USER - 50`) decodes
-  directly from Vert.x's heap request slice (empty body → `null`, malformed
-  or depth->1000 JSON → HTTP `400 Bad Request`, duplicate keys → JSON-B
-  last-wins). Both stay `builtin = true` (yielding to user `@Provider`s and
-  to `JjqServerMessageBody*` for `@JqMapped` types) and fall back
-  transparently when an application supplies a custom non-jjq `Jsonb` bean.
+- **Direct Vert.x buffer REST & REST Client providers**:
+  `JjqJsonbServerMessageBodyWriter` / `JjqJsonbClientMessageBodyWriter`
+  (priority `Priorities.USER + 50`) serialize through jjq's pooled `BytOutput`
+  (on the server, straight into a pooled direct Netty `ByteBuf` with automatic
+  `Content-Length`, no chunked framing, declared `genericType` support,
+  negotiated response charset, compact NDJSON framing, and raw `String`
+  pass-through), and `JjqJsonbServerMessageBodyReader` /
+  `JjqJsonbClientMessageBodyReader` (priority `Priorities.USER - 50`) decode
+  directly from raw bytes (on the server, zero-copy from Vert.x's heap request
+  slice; empty/blank body → `null` or `Optional.empty()`, single-pass request
+  charset decoding, malformed or depth->1000 JSON → HTTP `400 Bad Request` on
+  server / `ProcessingException` on client, duplicate keys → JSON-B last-wins).
+  All stay `builtin = true` (yielding to user `@Provider`s and to
+  `JjqServerMessageBody*`/`JjqClientMessageBody*` for `@JqMapped` types) and
+  fall back transparently when an application supplies a custom non-jjq `Jsonb`
+  bean.
 - **Build-time JSON-B bytecode generation**: `JsonbBytecodeGenerator`
   discovers REST JSON models via Jandex and emits zero-reflection
   `*_JjqJsonbMapping` classes (direct getter/field reads, packed key stores,
@@ -326,9 +340,10 @@ check before it can drop those engines.
 When `quarkus-smallrye-openapi` is present, the extension registers a
 SmallRye OpenAPI filter that applies native `@JqName`, `@JqIgnore`,
 `@JqRequired`, `@JqNaming`, `@JqType`, and `@JqKeys` to generated schemas:
-renames, exclusions, required properties, naming strategies, and
-`oneOf`/discriminator mappings. Jackson/JSON-B annotations remain SmallRye's
-responsibility.
+renames, exclusions, required properties, naming strategies,
+`Optional<T>`/`AtomicReference<T>` unwrapping, `byte[]`/`char[]` `"string"`
+mapping, and `oneOf`/discriminator mappings. Jackson/JSON-B annotations remain
+SmallRye's responsibility.
 
 ## Ecosystem integrations
 

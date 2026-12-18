@@ -1,5 +1,7 @@
 package io.hyperfoil.tools.jjq.quarkus.runtime;
 
+import io.hyperfoil.tools.jjq.jakarta.CharsetSupport;
+import io.hyperfoil.tools.jjq.jakarta.MediaTypeSupport;
 import io.hyperfoil.tools.jjq.jsonb.JjqJsonb;
 import io.hyperfoil.tools.jjq.value.BytOutput;
 import io.hyperfoil.tools.jjq.value.JqValues;
@@ -21,7 +23,7 @@ import java.io.IOException;
 import java.io.OutputStream;
 import java.lang.annotation.Annotation;
 import java.lang.reflect.Type;
-import java.nio.charset.StandardCharsets;
+import java.nio.charset.Charset;
 
 /**
  * Quarkus REST {@link ServerMessageBodyWriter} for {@code quarkus-rest-jsonb}
@@ -33,11 +35,13 @@ import java.nio.charset.StandardCharsets;
  * via {@link JjqVertxBuffers#endResponse} — eliminating chunked framing setup,
  * intermediate stream wrappers, and heap copies while preserving exact
  * Quarkus JSON-B semantics (including raw {@link String} pass-through,
- * {@link StreamingOutputStream} / SSE, and transparent fallback if a user
+ * {@link StreamingOutputStream} / SSE, generic declared types, negotiated
+ * response charset, compact NDJSON framing, and transparent fallback if a user
  * supplies a non-jjq {@link Jsonb} CDI producer).</p>
  */
 @Singleton
-@Produces({MediaType.APPLICATION_JSON, "application/x-ndjson", "application/stream+json"})
+@Produces({MediaType.APPLICATION_JSON, "text/json",
+        "application/x-ndjson", "application/stream+json"})
 public class JjqJsonbServerMessageBodyWriter extends ServerMessageBodyWriter.AllWriteableMessageBodyWriter {
 
     private final Jsonb jsonb;
@@ -60,24 +64,49 @@ public class JjqJsonbServerMessageBodyWriter extends ServerMessageBodyWriter.All
             MediaType mediaType, MultivaluedMap<String, Object> httpHeaders,
             OutputStream entityStream) throws IOException, WebApplicationException {
         JsonMessageBodyWriterUtil.setContentTypeIfNecessary(httpHeaders);
+        Charset charset = CharsetSupport.charset(mediaType);
         if ((o instanceof String s) && !(entityStream instanceof StreamingOutputStream)) {
             // Preserve Quarkus JsonbMessageBodyWriter String pass-through.
-            entityStream.write(s.getBytes(StandardCharsets.UTF_8));
+            entityStream.write(s.getBytes(charset));
+            return;
+        }
+        Type effectiveType = genericType != null ? genericType : type;
+        if (jjqJsonb != null) {
+            boolean compact = MediaTypeSupport.isLineDelimited(mediaType);
+            BytOutput out = JqValues.acquireByteBuffer();
+            try {
+                jjqJsonb.writeToBuffer(o, effectiveType, out, charset, compact);
+            } catch (Throwable t) {
+                JqValues.discardByteBuffer(out);
+                throw t;
+            }
+            JqValues.writeByteBuffer(out, entityStream);
+            return;
+        }
+        if (effectiveType != null) {
+            jsonb.toJson(o, effectiveType, entityStream);
         } else {
-            jsonb.toJson(o, type, entityStream);
+            jsonb.toJson(o, entityStream);
         }
     }
 
     @Override
     public void writeResponse(Object o, Type genericType, ServerRequestContext context)
             throws WebApplicationException, IOException {
+        MediaType responseMediaType = context.getResponseMediaType();
+        Charset charset = CharsetSupport.charset(responseMediaType);
         if (jjqJsonb != null) {
+            boolean compact = MediaTypeSupport.isLineDelimited(responseMediaType);
             BytOutput out = JqValues.acquireByteBuffer();
             try {
                 if (o instanceof String s) {
-                    out.writeUTF8(s);
+                    if (CharsetSupport.isUtf8(charset)) {
+                        out.writeUTF8(s);
+                    } else {
+                        out.writeBytes(s.getBytes(charset));
+                    }
                 } else {
-                    jjqJsonb.writeToBuffer(o, out);
+                    jjqJsonb.writeToBuffer(o, genericType, out, charset, compact);
                 }
             } catch (Throwable t) {
                 JqValues.discardByteBuffer(out);
@@ -89,7 +118,9 @@ public class JjqJsonbServerMessageBodyWriter extends ServerMessageBodyWriter.All
         OutputStream originalStream = context.getOrCreateOutputStream();
         OutputStream stream = new NoopCloseAndFlushOutputStream(originalStream);
         if (o instanceof String s) {
-            stream.write(s.getBytes(StandardCharsets.UTF_8));
+            stream.write(s.getBytes(charset));
+        } else if (genericType != null) {
+            jsonb.toJson(o, genericType, stream);
         } else {
             jsonb.toJson(o, stream);
         }

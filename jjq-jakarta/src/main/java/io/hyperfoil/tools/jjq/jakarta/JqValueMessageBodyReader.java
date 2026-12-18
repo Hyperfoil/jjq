@@ -61,10 +61,16 @@ public class JqValueMessageBodyReader implements MessageBodyReader<JqValue> {
         } catch (IllegalArgumentException e) {
             throw JqBadRequestException.of("Invalid JSON request body", e);
         }
+        JqValue parsed;
         try {
-            return JqValues.parseStrict(bytes);
+            parsed = JqValues.parseStrict(bytes);
         } catch (IllegalArgumentException e) {
             throw JqBadRequestException.of("Invalid JSON request body", e);
         }
+        if (parsed != null && type != null && !type.isInstance(parsed)) {
+            throw new JqBadRequestException("Expected JSON " + type.getSimpleName()
+                    + " but got " + parsed.type().jqName());
+        }
+        return parsed;
     }
 }

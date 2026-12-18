@@ -76,12 +76,12 @@ try (Stream<User> items = mapper.streamArrayFromJsonStrict(arrayStream, User.cla
 JqValue data = JqValues.parse(jsonBytes);
 User user2 = mapper.fromJqValue(data, User.class);
 
-// With generic types (e.g., List<Item>)
-java.lang.reflect.Type listType = ...;
-List<Item> items = mapper.fromJson(json, listType);
-List<Item> items2 = mapper.fromJqValue(data, listType);
-byte[] jsonBytes2 = ...;
-List<Item> items3 = mapper.fromJson(jsonBytes2, listType);
+// With generic types (e.g., List<Item>) — Type or TypeToken<T>
+TypeToken<List<Item>> listToken = new TypeToken<>() {};
+List<Item> items = mapper.fromJson(json, listToken);
+List<Item> items2 = mapper.fromJsonStrict(jsonBytes, listToken);
+List<Item> items3 = mapper.fromJqValue(data, listToken);
+List<Item> items4 = mapper.fromJson(jsonBytes, listToken.type());
 ```
 
 ### Strict request parsing
@@ -140,6 +140,7 @@ fallback.
 String json = mapper.toJson(user);          // To JSON string
 byte[] bytes = mapper.toJsonBytes(user);    // To JSON byte[]
 mapper.writeJson(user, writer);             // Stream directly to Writer (no intermediate String)
+mapper.writeJson(user, declaredType, writer); // Stream using a declared Type
 JqValue value = mapper.toJqValue(user);     // To JqValue tree
 ```
 
@@ -356,7 +357,9 @@ record ApiResponse(String data, String error, String debug) {}
 // ApiResponse("hello", null, null) → {"data":"hello"}
 ```
 
-Strategies: `ALWAYS` (default), `NON_NULL`, `NON_EMPTY`, `NON_DEFAULT`.
+Strategies: `ALWAYS` (default), `NON_NULL`, `NON_ABSENT` (omits `null`, empty
+`Optional*`, and `AtomicReference(null)` while keeping `""`/`[]`/`{}`),
+`NON_EMPTY`, `NON_DEFAULT`.
 Class-level sets the default; field-level overrides.
 
 ### `@JqNaming` — naming strategy
@@ -696,10 +699,12 @@ The any-getter method itself is never emitted as a bean property (Jackson parity
 |---|---|
 | `@JsonProperty("name")` | Field rename (records + POJOs, reflection path; field, getter, or setter placement — field wins) |
 | `@JsonIgnore`, `@JsonIgnoreProperties` | Exclusion both directions |
-| `@JsonInclude(...)` | ALWAYS/NON_NULL/NON_EMPTY/NON_DEFAULT mapping |
+| `@JsonInclude(...)` | ALWAYS/NON_NULL/NON_ABSENT/NON_EMPTY/NON_DEFAULT mapping |
 | `@JsonProperty(access = WRITE_ONLY)` | Bound on deser, skipped on ser (records + POJOs, reflection + generated) |
 | `@JsonProperty(access = READ_ONLY)` | Skipped on deser (default kept), emitted on ser |
-| `@JsonAnySetter` / `@JsonAnyGetter` (method form) | Unknown-key capture / extras emission (reflection path) |
+| `@JsonGetter` / `@JsonSetter` | Custom getter/setter wire names, standalone getters/setters (reflection path) |
+| `@JsonAnySetter` / `@JsonAnyGetter` | Unknown-key capture / extras emission on methods and `Map` fields (reflection path) |
+| `@JsonDeserialize(as, contentAs, builder)` | Concrete target/element implementation binding and builder deserialization |
 | `@JsonValue` | Enum wire form on ser |
 | `@JsonCreator` (delegating + properties) | Factory/ctor deser; named params via `@JsonProperty` (records + POJOs, reflection + generated) |
 | `@JsonFormat(pattern, timezone, locale)` | Custom date/time strings (reflection + generated) |

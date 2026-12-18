@@ -15,6 +15,12 @@ import org.eclipse.microprofile.openapi.models.Components;
 import org.eclipse.microprofile.openapi.models.OpenAPI;
 import org.eclipse.microprofile.openapi.models.media.Schema;
 import org.eclipse.microprofile.openapi.models.media.Schema.SchemaType;
+import org.jboss.jandex.ArrayType;
+import org.jboss.jandex.DotName;
+import org.jboss.jandex.Index;
+import org.jboss.jandex.ParameterizedType;
+import org.jboss.jandex.PrimitiveType;
+import org.jboss.jandex.Type;
 import org.junit.jupiter.api.Test;
 
 /** Unit-level checks for the build-time schema patches (#299). */
@@ -149,6 +155,41 @@ class JjqOpenApiFilterTest {
         new JjqOpenApiFilter(Map.of("Doc", new JjqOpenApiFilter.Type("Doc",
                 properties("name", "name"), List.of(), null))).filterOpenAPI(api);
         assertNull(doc.getRequired());
+    }
+
+    @Test
+    void openApiSchemaUnwrapsOptionalAtomicRefAndMapsByteCharArraysToString() throws Exception {
+        Index empty = Index.of(new Class<?>[0]);
+        Type stringType = Type.create(DotName.createSimple("java.lang.String"), Type.Kind.CLASS);
+        Type intType = Type.create(DotName.createSimple("java.lang.Integer"), Type.Kind.CLASS);
+
+        Type optString = ParameterizedType.create(
+                DotName.createSimple("java.util.Optional"), new Type[]{stringType}, null);
+        Type refInt = ParameterizedType.create(
+                DotName.createSimple("java.util.concurrent.atomic.AtomicReference"), new Type[]{intType}, null);
+        Type listOfString = ParameterizedType.create(
+                DotName.createSimple("java.util.List"), new Type[]{stringType}, null);
+        Type optListOfString = ParameterizedType.create(
+                DotName.createSimple("java.util.Optional"), new Type[]{listOfString}, null);
+
+        Type byteArray = ArrayType.create(PrimitiveType.BYTE, 1);
+        Type charArray = ArrayType.create(PrimitiveType.CHAR, 1);
+        Type intArray = ArrayType.create(PrimitiveType.INT, 1);
+        Type byteMatrix = ArrayType.create(PrimitiveType.BYTE, 2);
+
+        assertEquals("string", JjqProcessor.openApiSchemaType(optString, empty));
+        assertEquals("integer", JjqProcessor.openApiSchemaType(refInt, empty));
+        assertEquals("array", JjqProcessor.openApiSchemaType(optListOfString, empty));
+        assertEquals("string", JjqProcessor.openApiItemType(optListOfString, empty));
+
+        assertEquals("string", JjqProcessor.openApiSchemaType(byteArray, empty));
+        assertNull(JjqProcessor.openApiItemType(byteArray, empty));
+        assertEquals("string", JjqProcessor.openApiSchemaType(charArray, empty));
+        assertNull(JjqProcessor.openApiItemType(charArray, empty));
+
+        assertEquals("array", JjqProcessor.openApiSchemaType(intArray, empty));
+        assertEquals("integer", JjqProcessor.openApiItemType(intArray, empty));
+        assertEquals("array", JjqProcessor.openApiSchemaType(byteMatrix, empty));
     }
 
     private static Map<String, JjqOpenApiFilter.Property> properties(String... pairs) {

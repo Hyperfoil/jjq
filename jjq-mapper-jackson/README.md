@@ -37,10 +37,27 @@ JqMapper mapper = JqMapper.builder()
 
 | Jackson Annotation | Effect |
 |---|---|
-| `@JsonProperty("name")` | Field name override (equivalent to `@JqField(".name")`) |
-| `@JsonIgnore` | Exclude field (equivalent to `@JqIgnore`) |
-| `@JsonIgnoreProperties({"a", "b"})` | Class-level field exclusion |
-| `@JsonInclude(Include.NON_NULL)` | Null/empty inclusion control (equivalent to `@JqInclude`) |
+| `@JsonProperty("name")` / `access` / `required` | Field name override, `READ_ONLY`/`WRITE_ONLY` access, required presence |
+| `@JsonAlias({"a", "b"})` | Alternate wire names accepted during deserialization |
+| `@JsonGetter` / `@JsonSetter` | Custom property getter/setter naming (field-backed and standalone) |
+| `@JsonIgnore` | Exclude field or accessor |
+| `@JsonIgnoreProperties({"a", "b"})` / `ignoreUnknown` | Class-level field exclusion and per-type unknown-property handling |
+| `@JsonIgnoreType` | Exclude properties whose type carries `@JsonIgnoreType` |
+| `@JsonInclude(...)` | `ALWAYS`, `NON_NULL`, `NON_ABSENT`, `NON_EMPTY`, `NON_DEFAULT` inclusion |
+| `@JsonPropertyOrder` / `alphabetic` | Explicit or alphabetical serialization order |
+| `@JsonNaming` | Type-level naming strategy (Jackson 2 and 3 naming strategy classes) |
+| `@JsonCreator` | Delegating and property-based factory methods and constructors |
+| `@JsonValue` | Single-value serialization (and enum wire values) |
+| `@JsonFormat` | Date/time patterns, timezone, locale, and `Shape.STRING`/`Shape.NUMBER` |
+| `@JsonTypeInfo` / `@JsonSubTypes` / `@JsonTypeName` | Discriminator-based polymorphism (including inherited on superclasses/interfaces) |
+| `@JsonAnyGetter` / `@JsonAnySetter` | Dynamic extra properties on methods (including non-public) and `Map` fields |
+| `@JsonView` | View-filtered serialization and deserialization |
+| `@JsonAutoDetect` | Getter/field visibility (`fieldVisibility = NONE`, getter/is-getter thresholds) |
+| `@JsonDeserialize(as, contentAs, builder)` | Concrete target/element types and builder-based deserialization (Jackson 2 & 3) |
+| `@JsonIdentityInfo` (`PropertyGenerator`) | Object identity deduplication and scalar reference resolution |
+| `@JsonUnwrapped` / `@JsonRootName` | Flattened nested objects and root-value wrapping/unwrapping |
+| `@JsonManagedReference` / `@JsonBackReference` | Bidirectional parent/child cycle handling |
+| `@JsonPropertyDescription` | Metadata exposed to OpenAPI/schema generators |
 
 ## Priority
 

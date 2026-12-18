@@ -9,7 +9,8 @@ Generates:
 - `_JqMapping` classes with direct constructor/setter calls, inlined type conversions,
   and direct-to-JSON/byes serialization (`appendJson`/`appendJsonBytes`)
 - `JqMappingRegistry` per package for bulk registration (`JqMapper.builder()`)
-- Supports `@JqField`, `@JqIgnore`, `@JqInclude`, `@JqNaming`, `@JqConverter` annotations
+- Supports `@JqField`, `@JqIgnore`, `@JqInclude` (including `NON_ABSENT`), `@JqNaming`,
+  `@JqConverter`, and Jackson/JSON-B annotations including `@JsonIgnoreProperties(ignoreUnknown = true)`
 
 ## Setup
 
@@ -195,8 +196,11 @@ Generates `Address_JqMapping` and `Person_JqMapping`. The `Person_JqMapping.from
 calls `mapper.fromJqValue(extracted, Address.class)` for the nested address, which uses
 `Address_JqMapping`.
 
-Records without `@JqMapped` fall back to reflection-based mapping — both generated and
-reflection mappings work together seamlessly.
+Records without `@JqMapped` — as well as types using reflection-only annotations such as
+`@JsonValue`, `@JsonGetter`/`@JsonSetter`, `@JsonDeserialize(as/contentAs)`, field-level
+`@JsonAnySetter`/`@JsonAnyGetter`, non-default `@JsonAutoDetect(fieldVisibility)`, or
+`@JsonbTypeSerializer`/`@JsonbTypeDeserializer` — automatically fall back to the
+reflection-based mapper so generated and reflective mappings work together seamlessly.
 
 ## Fallback Behavior
 

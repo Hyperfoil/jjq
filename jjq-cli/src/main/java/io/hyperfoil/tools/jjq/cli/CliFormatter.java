@@ -75,7 +75,7 @@ final class CliFormatter {
     void appendValue(JqValue value, boolean firstOutput, BytOutput out) {
         if (yamlOutput && !(rawOutput && value instanceof JqString)) {
             if (!firstOutput) out.writeBytes(YAML_DOC_SEPARATOR);
-            out.writeUTF8(JqYaml.toYaml(value, yamlOptions));
+            JqYaml.toYaml(value, out, yamlOptions);
             return;
         }
         if (xmlOutput && !(rawOutput && value instanceof JqString)) {
@@ -94,13 +94,73 @@ final class CliFormatter {
     }
 
     private void appendCompact(JqValue value, BytOutput out) {
-        if (colorOutput && isScalar(value)) {
+        if (!sortKeys && !colorOutput) {
+            value.appendToBytes(out);
+            return;
+        }
+        if (value instanceof JqArray arr) {
+            int size = arr.size();
+            if (size == 0) {
+                out.writeBytes(EMPTY_ARRAY);
+                return;
+            }
+            out.writeByte('[');
+            for (int i = 0; i < size; i++) {
+                if (i > 0) out.writeByte(',');
+                appendCompact(arr.elementAt(i), out);
+            }
+            out.writeByte(']');
+            return;
+        }
+        if (value instanceof JqObject obj) {
+            int size = obj.size();
+            if (size == 0) {
+                out.writeBytes(EMPTY_OBJECT);
+                return;
+            }
+            out.writeByte('{');
+            if (sortKeys) {
+                String[] keys = new String[size];
+                JqValue[] values = new JqValue[size];
+                int[] order = new int[size];
+                for (int i = 0; i < size; i++) {
+                    keys[i] = obj.keyAt(i);
+                    values[i] = obj.valueAt(i);
+                    order[i] = i;
+                }
+                if (size > 1) {
+                    int[] aux = new int[size];
+                    sortIndices(order, aux, keys, 0, size);
+                }
+                for (int i = 0; i < size; i++) {
+                    int idx = order[i];
+                    if (i > 0) out.writeByte(',');
+                    appendCompactEntry(keys[idx], values[idx], out);
+                }
+            } else {
+                for (int i = 0; i < size; i++) {
+                    if (i > 0) out.writeByte(',');
+                    appendCompactEntry(obj.keyAt(i), obj.valueAt(i), out);
+                }
+            }
+            out.writeByte('}');
+            return;
+        }
+        if (colorOutput) {
             writeColorPrefix(value, out);
             value.appendToBytes(out);
             out.writeBytes(RESET);
         } else {
             value.appendToBytes(out);
         }
+    }
+
+    private void appendCompactEntry(String key, JqValue value, BytOutput out) {
+        if (colorOutput) out.writeBytes(BLUE_BOLD);
+        JqValues.appendJsonString(out, key);
+        if (colorOutput) out.writeBytes(RESET);
+        out.writeByte(':');
+        appendCompact(value, out);
     }
 
     private static boolean isScalar(JqValue value) {

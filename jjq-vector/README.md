@@ -47,12 +47,12 @@ Add the dependency next to `jjq-core`:
     <dependency>
         <groupId>io.hyperfoil.tools</groupId>
         <artifactId>jjq-core</artifactId>
-        <version>0.3.0-SNAPSHOT</version>
+        <version>${jjq.version}</version>
     </dependency>
     <dependency>
         <groupId>io.hyperfoil.tools</groupId>
         <artifactId>jjq-vector</artifactId>
-        <version>0.3.0-SNAPSHOT</version>
+        <version>${jjq.version}</version>
     </dependency>
 </dependencies>
 ```
@@ -110,8 +110,8 @@ scalar path runs unchanged — you just don't get the speedup.
 
 ```groovy
 dependencies {
-    implementation 'io.hyperfoil.tools:jjq-core:0.3.0-SNAPSHOT'
-    implementation 'io.hyperfoil.tools:jjq-vector:0.3.0-SNAPSHOT'
+    implementation "io.hyperfoil.tools:jjq-core:${jjqVersion}"
+    implementation "io.hyperfoil.tools:jjq-vector:${jjqVersion}"
 }
 
 test {
@@ -160,8 +160,8 @@ unaffected. The only cost of omitting the module is the SIMD speedups above.
 
 ## Benchmarks
 
-`VectorScanBenchmark` (provided-scope JMH, run on demand from this
-module's `target/classes` plus the JMH jars — see the class header for
-the exact command) gates the escape-scan kernel. The container skipper
+`VectorScanBenchmark` and `VectorEscapeCopyBenchmark` live in `src/test/java`
+(test-scope JMH so `jjq-vector` has zero compile-scope benchmark dependencies;
+see the class headers for exact invocation commands). The container skipper
 is gated end-to-end through `JqProgram.apply(byte[])` benchmarks with
 `-Djjq.vector.enabled` toggled on an identical classpath.

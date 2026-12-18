@@ -18,6 +18,7 @@ final class MappingCodeGenerator {
                            JqMapperProcessor.AnyInfo anyInfo, JqMapperProcessor.CreatorInfo creator,
                            List<String> required, io.hyperfoil.tools.jjq.mapper.JqOrder.Spec order,
                            java.util.Collection<String> ignoredProperties,
+                           boolean ignoreUnknown,
                            java.util.function.Predicate<String> mappedTypeNames,
                            java.util.function.Function<String, java.util.List<String[]>> enumWireResolver) {
         var sb = new StringBuilder(1024);
@@ -206,7 +207,7 @@ final class MappingCodeGenerator {
             emitDelegatingFromJqValue(sb, recordSimpleName, deser.get(0), creator, typeRefs);
         } else {
             generateFromJqValue(sb, recordSimpleName, deser, anyInfo, positional, creator, required,
-                    typeRefs, slowPathDirect);
+                    typeRefs, slowPathDirect, ignoreUnknown);
             generateSparseDocumentMethods(sb, recordSimpleName, deser, anyInfo, creator, required, typeRefs);
         }
 
@@ -321,7 +322,7 @@ final class MappingCodeGenerator {
         }
 
         DirectReaderCodeGenerator.emitForRecord(sb, recordSimpleName, components, anyInfo,
-                creator, required, mappedTypeNames, enumWireResolver);
+                creator, required, ignoreUnknown, mappedTypeNames, enumWireResolver);
         wires.emitHelpers(sb, buffered);
         sb.append("}\n");
         return sb.toString();
@@ -413,7 +414,8 @@ final class MappingCodeGenerator {
                                              JqMapperProcessor.CreatorInfo creator,
                                              List<String> required,
                                              java.util.Map<String, String> typeRefs,
-                                             boolean slowPathDirect) {
+                                             boolean slowPathDirect,
+                                             boolean ignoreUnknown) {
         String constructPrefix = creator != null ? creator.constructPrefix()
                 : "new " + recordSimpleName + "(";
         sb.append("    @Override\n");
@@ -486,7 +488,7 @@ final class MappingCodeGenerator {
             sb.append("        }\n");
         }
 
-        if (!anyInfo.hasSetter()) {
+        if (!anyInfo.hasSetter() && !ignoreUnknown) {
             generateStrictCheck(sb, recordSimpleName);
         }
         emitRequiredCheck(sb, recordSimpleName, required);
@@ -557,7 +559,7 @@ final class MappingCodeGenerator {
         sb.append("    }\n\n");
         if (creator == null || !creator.delegating()) {
             generateFromJqValueWithView(sb, recordSimpleName, components, anyInfo, creator,
-                    required, typeRefs, slowPathDirect);
+                    required, typeRefs, slowPathDirect, ignoreUnknown);
         }
     }
 
@@ -568,7 +570,8 @@ final class MappingCodeGenerator {
             JqMapperProcessor.CreatorInfo creator,
             List<String> required,
             java.util.Map<String, String> typeRefs,
-            boolean slowPathDirect) {
+            boolean slowPathDirect,
+            boolean ignoreUnknown) {
         String constructPrefix = creator != null ? creator.constructPrefix()
                 : "new " + recordSimpleName + "(";
         sb.append("    private ").append(recordSimpleName)
@@ -576,7 +579,7 @@ final class MappingCodeGenerator {
         emitObjectShapeGate(sb, recordSimpleName, components.stream()
                 .filter(c -> !c.ignored() && !c.skipDeserialize())
                 .anyMatch(JqMapperProcessor.ComponentInfo::hasJqField));
-        if (!anyInfo.hasSetter()) {
+        if (!anyInfo.hasSetter() && !ignoreUnknown) {
             generateStrictCheck(sb, recordSimpleName);
         }
         if (!required.isEmpty()) {
@@ -2733,6 +2736,19 @@ final class MappingCodeGenerator {
                 if (isPrimitiveType(typeName)) return "true";
                 return expr + " != null";
             }
+            case "NON_ABSENT" -> {
+                if (isPrimitiveType(typeName)) return "true";
+                if (typeName.startsWith("java.util.Optional")
+                        || typeName.equals("java.util.OptionalInt")
+                        || typeName.equals("java.util.OptionalLong")
+                        || typeName.equals("java.util.OptionalDouble")) {
+                    return expr + " != null && (" + expr + ").isPresent()";
+                }
+                if (typeName.startsWith("java.util.concurrent.atomic.AtomicReference")) {
+                    return expr + " != null && (" + expr + ").get() != null";
+                }
+                return expr + " != null";
+            }
             case "NON_EMPTY" -> {
                 if (isPrimitiveType(typeName)) return "true";
                 if (typeName.equals("java.lang.String")
@@ -2794,6 +2810,7 @@ final class MappingCodeGenerator {
                                     JqMapperProcessor.BuilderInfo builder,
                                     List<String> required, io.hyperfoil.tools.jjq.mapper.JqOrder.Spec order,
                                     java.util.Collection<String> ignoredProperties,
+                                    boolean ignoreUnknown,
                                     java.util.function.Predicate<String> mappedTypeNames,
                                     java.util.function.Function<String, java.util.List<String[]>> enumWireResolver) {
         var sb = new StringBuilder(1024);
@@ -3051,7 +3068,7 @@ final class MappingCodeGenerator {
             sb.append("        }\n");
         }
 
-        if (!anyInfo.hasSetter()) {
+        if (!anyInfo.hasSetter() && !ignoreUnknown) {
             generateStrictCheck(sb, classSimpleName);
         }
         emitRequiredCheck(sb, classSimpleName, required);
@@ -3189,7 +3206,7 @@ final class MappingCodeGenerator {
         sb.append("    }\n\n");
         if (!hasPojoDelegating && !hasBuilder) {
             generatePojoFromJqValueWithView(sb, classSimpleName, properties, anyInfo,
-                    creator, required, creatorWires, typeRefs);
+                    creator, required, creatorWires, typeRefs, ignoreUnknown);
         }
         }
 
@@ -3339,7 +3356,7 @@ final class MappingCodeGenerator {
         sb.append("    }\n");
 
         DirectReaderCodeGenerator.emitForPojo(sb, classSimpleName, properties, anyInfo,
-                creator, builder, required, mappedTypeNames, enumWireResolver);
+                creator, builder, required, ignoreUnknown, mappedTypeNames, enumWireResolver);
         wires.emitHelpers(sb, buffered);
         sb.append("}\n");
         return sb.toString();
@@ -3352,14 +3369,15 @@ final class MappingCodeGenerator {
             JqMapperProcessor.CreatorInfo creator,
             List<String> required,
             java.util.Set<String> creatorWires,
-            java.util.Map<String, String> typeRefs) {
+            java.util.Map<String, String> typeRefs,
+            boolean ignoreUnknown) {
         boolean hasCreator = creator != null && !creator.delegating();
         sb.append("    private ").append(classSimpleName)
           .append(" fromJqValueWithView(JqValue input, JqMapper mapper) {\n");
         emitObjectShapeGate(sb, classSimpleName, properties.stream()
                 .filter(p -> !p.ignored() && !p.skipDeserialize())
                 .anyMatch(JqMapperProcessor.PropertyInfo::hasJqField));
-        if (!anyInfo.hasSetter()) {
+        if (!anyInfo.hasSetter() && !ignoreUnknown) {
             generateStrictCheck(sb, classSimpleName);
         }
         if (!required.isEmpty()) {

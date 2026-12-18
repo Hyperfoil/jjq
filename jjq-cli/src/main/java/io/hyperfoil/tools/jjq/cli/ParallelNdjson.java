@@ -44,7 +44,7 @@ final class ParallelNdjson {
 
     private ParallelNdjson() {}
 
-    private record ChunkOutput(byte[] data, int length, boolean ok, boolean anyOutput) {}
+    private record ChunkOutput(byte[] data, int length, boolean ok, boolean anyOutput, boolean lastTruthy) {}
 
     /**
      * Process one regular file in parallel. Returns {@code fileSize} when all
@@ -53,7 +53,8 @@ final class ParallelNdjson {
      */
     static long run(Path path, long fileSize, int threads, JqProgram program,
                     boolean hasEnv, Map<String, JqValue> envVars,
-                    CliFormatter formatter, CliOutput output, boolean[] anyOutput) throws IOException {
+                    CliFormatter formatter, CliOutput output,
+                    boolean[] anyOutput, boolean[] lastTruthy) throws IOException {
         long[] starts = planChunks(path, fileSize, threads);
         int chunkCount = starts.length - 1;
         if (chunkCount <= 1) return 0;
@@ -97,13 +98,16 @@ final class ParallelNdjson {
                         pool.shutdownNow();
                         throw new IOException("parallel NDJSON interrupted", e);
                     } catch (ExecutionException e) {
-                        result = new ChunkOutput(null, 0, false, false);
+                        result = new ChunkOutput(null, 0, false, false, false);
                     }
                     if (!result.ok()) {
                         pool.shutdownNow();
                         return starts[k];
                     }
-                    if (result.anyOutput()) anyOutput[0] = true;
+                    if (result.anyOutput()) {
+                        anyOutput[0] = true;
+                        lastTruthy[0] = result.lastTruthy();
+                    }
                     output.writeRaw(result.data(), 0, result.length());
                     if (result.data().length <= MAX_CHUNK * 2) {
                         outputPool.offer(result.data());
@@ -127,11 +131,13 @@ final class ParallelNdjson {
                                              CliFormatter formatter, byte[] outputBuffer) {
         BytOutput out = new BytOutput(outputBuffer);
         boolean[] produced = {false};
+        boolean[] lastTruthy = {false};
         try {
             if (!hasEnv) {
                 program.applyStream(new ByteArrayInputStream(chunk, 0, length), result -> {
                     formatter.appendValue(result, true, out);
                     produced[0] = true;
+                    lastTruthy[0] = result.isTruthy();
                 });
             } else {
                 Environment localEnv = Environment.withVariables(envVars);
@@ -141,15 +147,16 @@ final class ParallelNdjson {
                         for (JqValue result : program.applyAll(input, localEnv)) {
                             formatter.appendValue(result, true, out);
                             produced[0] = true;
+                            lastTruthy[0] = result.isTruthy();
                         }
                     }
                 }
             }
             byte[] data = out.rawBytes();
             int size = out.size();
-            return new ChunkOutput(data, size, true, produced[0]);
+            return new ChunkOutput(data, size, true, produced[0], lastTruthy[0]);
         } catch (Throwable failure) {
-            return new ChunkOutput(null, 0, false, produced[0]);
+            return new ChunkOutput(null, 0, false, produced[0], lastTruthy[0]);
         }
     }
 

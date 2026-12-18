@@ -969,7 +969,7 @@ public final class BytOutput {
             System.arraycopy(buf, 0, result, overflowHeadLen, pos);
             return result;
         }
-        return (pos == buf.length) ? buf : Arrays.copyOf(buf, pos);
+        return (parkOnFirstGrow && pos == buf.length) ? buf : Arrays.copyOf(buf, pos);
     }
 
     /** Ensure room for at least {@code needed} additional bytes at the current position. */

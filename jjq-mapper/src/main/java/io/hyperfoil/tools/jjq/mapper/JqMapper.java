@@ -435,9 +435,16 @@ public final class JqMapper {
         }
         if (secureFieldFilter == filter) return this;
         JqMapper root = baseMapper != null ? baseMapper : this;
-        return root.secureMappers.computeIfAbsent(
-                new SecureKey(filter, activeView),
-                key -> new JqMapper(root, activeView, filter));
+        SecureKey key = new SecureKey(filter, activeView);
+        JqMapper existing = root.secureMappers.get(key);
+        if (existing != null) return existing;
+        JqMapper created = new JqMapper(root, activeView, filter);
+        // Cap the cache so per-request lambda filters cannot leak memory.
+        if (root.secureMappers.size() < 128) {
+            JqMapper prev = root.secureMappers.putIfAbsent(key, created);
+            return prev != null ? prev : created;
+        }
+        return created;
     }
 
     /**
@@ -1521,12 +1528,12 @@ public final class JqMapper {
                     java.util.Map.copyOf(polyFamilies), java.util.Map.copyOf(keyFamilies));
             if (mapper.generatedMappingsAllowed() || useRegisteredFastPaths) {
                 for (var m : mappings) {
+                    if (mapper.gatedType(m.type())) continue;
                     mapper.cache.put(m.type(), new LastHit(m.type(),
                             wrapId(wrapPoly(m, mapper.bridges), mapper.bridges)));
                 }
-            }
-            if (generatedMappingsEnabled) {
                 for (var b : enumBindings) {
+                    if (mapper.gatedType(b.type())) continue;
                     mapper.compiledEnums.put(b.type(), b);
                 }
             }
@@ -1548,15 +1555,15 @@ public final class JqMapper {
                             "Duplicate direct array reader for " + e.elementType().getName());
                 }
             }
-            if (generatedMappingsEnabled) {
-                for (var family : polyFamilies.entrySet()) {
-                    mapper.cache.put(family.getKey(), new LastHit(family.getKey(),
-                            new PolyMapping<>(family.getKey(), family.getValue())));
-                }
-                for (var family : keyFamilies.entrySet()) {
-                    mapper.cache.put(family.getKey(), new LastHit(family.getKey(),
-                            new KeyPolyMapping<>(family.getKey(), family.getValue())));
-                }
+            for (var family : polyFamilies.entrySet()) {
+                if (mapper.gatedType(family.getKey())) continue;
+                mapper.cache.put(family.getKey(), new LastHit(family.getKey(),
+                        new PolyMapping<>(family.getKey(), family.getValue())));
+            }
+            for (var family : keyFamilies.entrySet()) {
+                if (mapper.gatedType(family.getKey())) continue;
+                mapper.cache.put(family.getKey(), new LastHit(family.getKey(),
+                        new KeyPolyMapping<>(family.getKey(), family.getValue())));
             }
             return mapper;
         }
@@ -1725,12 +1732,17 @@ public final class JqMapper {
      * friends) yield null instead of throwing, keeping the lookup
      * side-effect-free for callers that fall back to the generic route.
      */
+    private static boolean isDirectTypeConverterClass(Class<?> type, TypeConverter.Kind kind) {
+        return (kind != TypeConverter.Kind.RECORD && kind != TypeConverter.Kind.DEFAULT)
+                || type == Object.class;
+    }
+
     @SuppressWarnings("unchecked")
     <T> DirectReader<T> resolveDirectReader(Class<T> type) {
         if (!directReadersAllowed) return null;
-        // Wire scalars (issue #289): no direct-reader attempt; getMapping
-        // below would fail privateLookupIn for dates, optionals, etc.
-        if (TypeConverter.WIRE_SCALAR_KINDS.contains(TypeConverter.resolveKind(type, type))) {
+        // Built-in scalar/JDK/collection kinds: no direct-reader attempt;
+        // getMapping below would fail privateLookupIn for dates, strings, etc.
+        if (isDirectTypeConverterClass(type, TypeConverter.resolveKind(type, type))) {
             return null;
         }
         // Gated lookup (issue #288 review): go through directReaderFor so
@@ -1784,7 +1796,7 @@ public final class JqMapper {
         }
         if (type instanceof Class<?> raw && raw.isArray()) {
             Class<?> element = raw.getComponentType();
-            if (json.length > 0 && !element.isPrimitive()) {
+            if (json.length > 0 && !element.isPrimitive() && !hasDeserTypeOverrideFor(raw, raw)) {
                 DirectReader<?> reader = directArrayReaderFor(element);
                 if (reader != null) {
                     try {
@@ -1806,7 +1818,7 @@ public final class JqMapper {
                             }
                             // Fall through to the generic route.
                         }
-                    } else if (!hasDeserTypeOverrideFor(raw, raw)) {
+                    } else {
                         ClassMapping<?> elemMapping = resolveReflectionDirectRead(element);
                         if (elemMapping != null) {
                             try {
@@ -1832,7 +1844,7 @@ public final class JqMapper {
                 && parameterized.getRawType() == java.util.List.class
                 && parameterized.getActualTypeArguments().length == 1
                 && parameterized.getActualTypeArguments()[0] instanceof Class<?> element) {
-            if (json.length > 0) {
+            if (json.length > 0 && !hasDeserTypeOverrideFor(parameterized, java.util.List.class)) {
                 DirectReader<List<?>> reader = directListReaderFor((Class) element);
                 if (reader != null) {
                     try {
@@ -1854,7 +1866,7 @@ public final class JqMapper {
                             }
                             // Fall through to the generic route.
                         }
-                    } else if (!hasDeserTypeOverrideFor(parameterized, java.util.List.class)) {
+                    } else {
                         ClassMapping<?> elemMapping = resolveReflectionDirectRead(element);
                         if (elemMapping != null) {
                             try {
@@ -1962,9 +1974,11 @@ public final class JqMapper {
         // Native Image types without reflection metadata).
         // Wire scalars (issue #289): TypeConverter owns the wire form; parse
         // + convert directly, no mapping or reader resolution.
+        if (type.isArray() && !type.getComponentType().isPrimitive()) {
+            return fromJsonStrict(json, (Type) type);
+        }
         TypeConverter.Kind scalarKind = TypeConverter.resolveKind(type, type);
-        if (TypeConverter.WIRE_SCALAR_KINDS.contains(scalarKind)
-                || scalarKind == TypeConverter.Kind.OPTIONAL) {
+        if (isDirectTypeConverterClass(type, scalarKind)) {
             return fromJqValue(JqValues.parseStrict(json, strictParseOptions()), type);
         }
         DirectReader<T> reader = directReaderFor(type);
@@ -2082,9 +2096,11 @@ public final class JqMapper {
         }
         // Wire scalars (issue #289): same bypass as the whole-array route,
         // but only AFTER the bounds and empty-slice contracts above.
+        if (type.isArray() && !type.getComponentType().isPrimitive()) {
+            return fromJsonStrict(json, offset, length, (Type) type);
+        }
         TypeConverter.Kind scalarKind = TypeConverter.resolveKind(type, type);
-        if (TypeConverter.WIRE_SCALAR_KINDS.contains(scalarKind)
-                || scalarKind == TypeConverter.Kind.OPTIONAL) {
+        if (isDirectTypeConverterClass(type, scalarKind)) {
             return fromJqValue(JqValues.parseStrict(copySlice(json, offset, length), strictParseOptions()), type);
         }
         // Mirror the whole-array route: registered reader first, then the
@@ -2145,7 +2161,7 @@ public final class JqMapper {
         }
         if (type instanceof Class<?> raw && raw.isArray()) {
             Class<?> element = raw.getComponentType();
-            if (!element.isPrimitive()) {
+            if (!element.isPrimitive() && !hasDeserTypeOverrideFor(raw, raw)) {
                 DirectReader<?> reader = directArrayReaderFor(element);
                 if (reader != null) {
                     try {
@@ -2173,7 +2189,7 @@ public final class JqMapper {
                             }
                             // Fall through to the tree tail below.
                         }
-                    } else if (!hasDeserTypeOverrideFor(raw, raw)) {
+                    } else {
                         ClassMapping<?> elemMapping = resolveReflectionDirectRead(element);
                         if (elemMapping != null) {
                             try {
@@ -2193,7 +2209,8 @@ public final class JqMapper {
         } else if (type instanceof ParameterizedType parameterized
                 && parameterized.getRawType() == java.util.List.class
                 && parameterized.getActualTypeArguments().length == 1
-                && parameterized.getActualTypeArguments()[0] instanceof Class<?> element) {
+                && parameterized.getActualTypeArguments()[0] instanceof Class<?> element
+                && !hasDeserTypeOverrideFor(parameterized, java.util.List.class)) {
             DirectReader<List<?>> reader = directListReaderFor((Class) element);
             if (reader != null) {
                 try {
@@ -2220,7 +2237,7 @@ public final class JqMapper {
                         }
                         // Fall through to the tree tail below.
                     }
-                } else if (!hasDeserTypeOverrideFor(parameterized, java.util.List.class)) {
+                } else {
                     ClassMapping<?> elemMapping = resolveReflectionDirectRead(element);
                     if (elemMapping != null) {
                         try {
@@ -2278,8 +2295,7 @@ public final class JqMapper {
         // wire forms. byte[] must especially not reach ArrayMapping (its wire
         // form is a Base64 string, not a JSON array).
         TypeConverter.Kind scalarKind = TypeConverter.resolveKind(type, type);
-        if (TypeConverter.WIRE_SCALAR_KINDS.contains(scalarKind)
-                || scalarKind == TypeConverter.Kind.OPTIONAL) {
+        if (isDirectTypeConverterClass(type, scalarKind)) {
             @SuppressWarnings("unchecked")
             T result = (T) TypeConverter.convert(value, scalarKind, type, type, this);
             return result;
@@ -2380,8 +2396,11 @@ public final class JqMapper {
             // fromJqValue routes through TypeConverter.convert with the
             // kind-specific wire form (Base64 byte[], ISO Date, raw-value
             // OptionalInt, ...).
+            if (type.isArray() && !type.getComponentType().isPrimitive()) {
+                return fromJson(json, (Type) type);
+            }
             TypeConverter.Kind scalarKind = TypeConverter.resolveKind(type, type);
-            if (TypeConverter.WIRE_SCALAR_KINDS.contains(scalarKind)) {
+            if (isDirectTypeConverterClass(type, scalarKind)) {
                 return fromJqValue(JqValues.parse(json), type);
             }
             // Explicit registration first, no mapping resolution on a hit
@@ -2461,8 +2480,11 @@ public final class JqMapper {
         if (unwrapRootValue) {
             return fromUnwrapped(JqValues.parse(copySlice(json, offset, length)), type);
         }
+        if (type.isArray() && !type.getComponentType().isPrimitive()) {
+            return fromJson(json, offset, length, (Type) type);
+        }
         TypeConverter.Kind scalarKind = TypeConverter.resolveKind(type, type);
-        if (TypeConverter.WIRE_SCALAR_KINDS.contains(scalarKind)) {
+        if (isDirectTypeConverterClass(type, scalarKind)) {
             return fromJqValue(JqValues.parse(copySlice(json, offset, length)), type);
         }
         DirectReader<T> reader = directReaderFor(type);
@@ -2531,7 +2553,7 @@ public final class JqMapper {
         if (doc == null || doc.type() == JqValue.Type.NULL) return null;
         if (unwrapRootValue) return fromUnwrapped(doc.toJqValue(), type);
         // Wire scalars (issue #289): no mapping resolution.
-        if (TypeConverter.WIRE_SCALAR_KINDS.contains(TypeConverter.resolveKind(type, type))) {
+        if (isDirectTypeConverterClass(type, TypeConverter.resolveKind(type, type))) {
             return fromJqValue(doc.toJqValue(), type);
         }
         if (fastPathsAllowed && !failOnUnknownProperties
@@ -2855,7 +2877,7 @@ public final class JqMapper {
             if (type instanceof Class<?> cls) {
                 if (cls.isArray()) {
                     Class<?> element = cls.getComponentType();
-                    if (!element.isPrimitive()) {
+                    if (!element.isPrimitive() && !hasDeserTypeOverrideFor(cls, cls)) {
                         DirectReader<?> reader = directArrayReaderFor(element);
                         if (reader != null) {
                             try {
@@ -2881,7 +2903,7 @@ public final class JqMapper {
                                 } catch (IllegalArgumentException e) {
                                     // Fall through to lenient parse + bind.
                                 }
-                            } else if (!hasDeserTypeOverrideFor(cls, cls)) {
+                            } else {
                                 ClassMapping<?> elemMapping = resolveReflectionDirectRead(element);
                                 if (elemMapping != null) {
                                     try {
@@ -2912,7 +2934,8 @@ public final class JqMapper {
             } else if (type instanceof ParameterizedType pt
                     && pt.getRawType() == List.class
                     && pt.getActualTypeArguments().length == 1
-                    && pt.getActualTypeArguments()[0] instanceof Class<?> element) {
+                    && pt.getActualTypeArguments()[0] instanceof Class<?> element
+                    && !hasDeserTypeOverrideFor(pt, List.class)) {
                 DirectReader<List<?>> reader = directListReaderFor((Class) element);
                 if (reader != null) {
                     try {
@@ -2938,7 +2961,7 @@ public final class JqMapper {
                         } catch (IllegalArgumentException e) {
                             // Fall through to lenient parse + bind.
                         }
-                    } else if (!hasDeserTypeOverrideFor(pt, List.class)) {
+                    } else {
                         ClassMapping<?> elemMapping = resolveReflectionDirectRead(element);
                         if (elemMapping != null) {
                             try {
@@ -2983,7 +3006,7 @@ public final class JqMapper {
         if (type instanceof Class<?> cls) {
             if (cls.isArray()) {
                 Class<?> element = cls.getComponentType();
-                if (!element.isPrimitive()) {
+                if (!element.isPrimitive() && !hasDeserTypeOverrideFor(cls, cls)) {
                     DirectReader<?> reader = directArrayReaderFor(element);
                     if (reader != null) {
                         try {
@@ -3010,7 +3033,7 @@ public final class JqMapper {
                             } catch (IllegalArgumentException e) {
                                 // Fall through to lenient parse + bind.
                             }
-                        } else if (!hasDeserTypeOverrideFor(cls, cls)) {
+                        } else {
                             ClassMapping<?> elemMapping = resolveReflectionDirectRead(element);
                             if (elemMapping != null) {
                                 try {
@@ -3035,7 +3058,8 @@ public final class JqMapper {
         } else if (type instanceof ParameterizedType pt
                 && pt.getRawType() == List.class
                 && pt.getActualTypeArguments().length == 1
-                && pt.getActualTypeArguments()[0] instanceof Class<?> element) {
+                && pt.getActualTypeArguments()[0] instanceof Class<?> element
+                && !hasDeserTypeOverrideFor(pt, List.class)) {
             DirectReader<List<?>> reader = directListReaderFor((Class) element);
             if (reader != null) {
                 try {
@@ -3062,7 +3086,7 @@ public final class JqMapper {
                     } catch (IllegalArgumentException e) {
                         // Fall through to lenient parse + bind.
                     }
-                } else if (!hasDeserTypeOverrideFor(pt, List.class)) {
+                } else {
                     ClassMapping<?> elemMapping = resolveReflectionDirectRead(element);
                     if (elemMapping != null) {
                         try {
@@ -3347,13 +3371,16 @@ public final class JqMapper {
         }
         JqValue tree = toJqValue(value, declaredType);
         StringBuilder sb = JqValues.acquireSerializerBuffer();
+        String json;
         try {
             tree.appendTo(sb);
+            json = JqValues.releaseSerializerBuffer(sb);
         } catch (Throwable t) {
             JqValues.discardSerializerBuffer(sb);
             throw t;
         }
-        return JqValues.releaseSerializerBuffer(sb);
+        if (wrapRootValue) json = wrapRoot(value.getClass(), json);
+        return prettyPrint ? prettyJson(json) : json;
     }
 
     /**
@@ -3377,10 +3404,21 @@ public final class JqMapper {
                 return toJsonBytes(value);
             }
         }
+        if (prettyPrint) {
+            return toJson(value, declaredType).getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        }
         JqValue tree = toJqValue(value, declaredType);
         BytOutput out = JqValues.acquireByteBuffer();
         try {
-            tree.appendToBytes(out);
+            if (wrapRootValue) {
+                out.writeByte('{');
+                out.writeJsonString(rootNameFor(value.getClass()));
+                out.writeByte(':');
+                tree.appendToBytes(out);
+                out.writeByte('}');
+            } else {
+                tree.appendToBytes(out);
+            }
             return JqValues.releaseByteBuffer(out);
         } catch (Throwable t) {
             JqValues.discardByteBuffer(out);
@@ -4468,6 +4506,53 @@ public final class JqMapper {
     }
 
     /**
+     * Serialize a Java object directly to a {@link java.io.Writer} using a
+     * declared supertype or parameterized type when supplied, streaming via a
+     * pooled {@link CharOutput} without allocating an intermediate {@link String}.
+     * Never closes or flushes the caller's writer.
+     *
+     * @param value        the object to serialize (may be null)
+     * @param declaredType the declared type, or null for the runtime class
+     * @param writer       the destination writer
+     * @throws java.io.IOException if writing fails
+     */
+    public void writeJson(Object value, java.lang.reflect.Type declaredType,
+                          java.io.Writer writer) throws java.io.IOException {
+        java.util.Objects.requireNonNull(writer, "writer");
+        if (declaredType == null || declaredType == Object.class || value == null
+                || (declaredType instanceof Class<?> cls && cls == value.getClass())) {
+            writeJson(value, writer);
+            return;
+        }
+        if (declaredType instanceof ParameterizedType pt) {
+            Class<?> raw = TypeConverter.rawClass(pt);
+            ValueConverter<?> conv = raw != null && hasBridgeTypeConverters
+                    ? bridgeTypeConverterFor(pt, raw) : null;
+            if (conv == null || !conv.supportsSerialization()) {
+                writeJson(value, writer);
+                return;
+            }
+        }
+        if (prettyPrint) {
+            writer.write(toJson(value, declaredType));
+            return;
+        }
+        JqValue tree = toJqValue(value, declaredType);
+        try (CharOutput out = CharOutput.acquire()) {
+            if (wrapRootValue) {
+                out.append('{');
+                out.appendJsonString(rootNameFor(value.getClass()));
+                out.append(':');
+                tree.appendTo(out);
+                out.append('}');
+            } else {
+                tree.appendTo(out);
+            }
+            out.writeTo(writer);
+        }
+    }
+
+    /**
      * Append the JSON serialization of a Java object directly to a segmented
      * {@link CharOutput} buffer, bypassing intermediate {@link JqValue} tree
      * construction when possible and bridging legacy {@code StringBuilder}
@@ -4775,17 +4860,24 @@ public final class JqMapper {
                 return;
             }
         }
-        JqValue tree = toJqValue(value, declaredType);
         if (prettyPrint) {
-            out.write(JqValues.toPrettyJsonString(tree,
-                    io.hyperfoil.tools.jjq.value.PrettyPrintOptions.JACKSON)
+            out.write(toJson(value, declaredType)
                     .getBytes(java.nio.charset.StandardCharsets.UTF_8));
             out.flush();
             return;
         }
+        JqValue tree = toJqValue(value, declaredType);
         BytOutput buf = JqValues.acquireByteBuffer();
         try {
-            tree.appendToBytes(buf);
+            if (wrapRootValue) {
+                buf.writeByte('{');
+                buf.writeJsonString(rootNameFor(value.getClass()));
+                buf.writeByte(':');
+                tree.appendToBytes(buf);
+                buf.writeByte('}');
+            } else {
+                tree.appendToBytes(buf);
+            }
         } catch (Throwable t) {
             JqValues.discardByteBuffer(buf);
             throw t;
@@ -4823,6 +4915,118 @@ public final class JqMapper {
     public <T> T convertValue(Object fromValue, Type type) {
         if (fromValue == null) return null;
         return fromJqValue(toJqValue(fromValue), type);
+    }
+
+    // ---- TypeToken<T> convenience overloads ----
+
+    /** Deserialize a JqValue using a {@link TypeToken} (e.g. {@code new TypeToken<List<Item>>(){}}). */
+    public <T> T fromJqValue(JqValue value, TypeToken<T> typeToken) {
+        java.util.Objects.requireNonNull(typeToken, "typeToken");
+        return fromJqValue(value, typeToken.getType());
+    }
+
+    /** Deserialize a JSON string using a {@link TypeToken}. */
+    public <T> T fromJson(String json, TypeToken<T> typeToken) {
+        java.util.Objects.requireNonNull(typeToken, "typeToken");
+        return fromJson(json, typeToken.getType());
+    }
+
+    /** Deserialize JSON bytes using a {@link TypeToken}. */
+    public <T> T fromJson(byte[] json, TypeToken<T> typeToken) {
+        java.util.Objects.requireNonNull(typeToken, "typeToken");
+        return fromJson(json, typeToken.getType());
+    }
+
+    /** Deserialize a JSON byte slice using a {@link TypeToken}. */
+    public <T> T fromJson(byte[] json, int offset, int length, TypeToken<T> typeToken) {
+        java.util.Objects.requireNonNull(typeToken, "typeToken");
+        return fromJson(json, offset, length, typeToken.getType());
+    }
+
+    /** Deserialize JSON from an InputStream using a {@link TypeToken}. */
+    public <T> T fromJson(java.io.InputStream in, TypeToken<T> typeToken) {
+        java.util.Objects.requireNonNull(typeToken, "typeToken");
+        return fromJson(in, typeToken.getType());
+    }
+
+    /** Deserialize JSON from a Reader using a {@link TypeToken}. */
+    public <T> T fromJson(java.io.Reader reader, TypeToken<T> typeToken) {
+        java.util.Objects.requireNonNull(typeToken, "typeToken");
+        return fromJson(reader, typeToken.getType());
+    }
+
+    /** Strictly deserialize a JSON string using a {@link TypeToken}. */
+    public <T> T fromJsonStrict(String json, TypeToken<T> typeToken) {
+        java.util.Objects.requireNonNull(typeToken, "typeToken");
+        return fromJsonStrict(json, typeToken.getType());
+    }
+
+    /** Strictly deserialize JSON bytes using a {@link TypeToken}. */
+    public <T> T fromJsonStrict(byte[] json, TypeToken<T> typeToken) {
+        java.util.Objects.requireNonNull(typeToken, "typeToken");
+        return fromJsonStrict(json, typeToken.getType());
+    }
+
+    /** Strictly deserialize a JSON byte slice using a {@link TypeToken}. */
+    public <T> T fromJsonStrict(byte[] json, int offset, int length, TypeToken<T> typeToken) {
+        java.util.Objects.requireNonNull(typeToken, "typeToken");
+        return fromJsonStrict(json, offset, length, typeToken.getType());
+    }
+
+    /** Strictly deserialize JSON from an InputStream using a {@link TypeToken}. */
+    public <T> T fromJsonStrict(java.io.InputStream in, TypeToken<T> typeToken) {
+        java.util.Objects.requireNonNull(typeToken, "typeToken");
+        return fromJsonStrict(in, typeToken.getType());
+    }
+
+    /** Strictly deserialize JSON from a Reader using a {@link TypeToken}. */
+    public <T> T fromJsonStrict(java.io.Reader reader, TypeToken<T> typeToken) {
+        java.util.Objects.requireNonNull(typeToken, "typeToken");
+        return fromJsonStrict(reader, typeToken.getType());
+    }
+
+    /** Convert a value to a generic target type described by a {@link TypeToken}. */
+    public <T> T convertValue(Object fromValue, TypeToken<T> typeToken) {
+        java.util.Objects.requireNonNull(typeToken, "typeToken");
+        return convertValue(fromValue, typeToken.getType());
+    }
+
+    /** Stream NDJSON / concatenated JSON records from {@code in} using a {@link TypeToken}. */
+    public <T> java.util.stream.Stream<T> streamFromJson(java.io.InputStream in, TypeToken<T> typeToken) {
+        java.util.Objects.requireNonNull(typeToken, "typeToken");
+        return streamFromJson(in, typeToken.getType());
+    }
+
+    /** Strictly stream NDJSON / concatenated JSON records from {@code in} using a {@link TypeToken}. */
+    public <T> java.util.stream.Stream<T> streamFromJsonStrict(java.io.InputStream in, TypeToken<T> typeToken) {
+        java.util.Objects.requireNonNull(typeToken, "typeToken");
+        return streamFromJsonStrict(in, typeToken.getType());
+    }
+
+    /** Strictly stream NDJSON records from {@code in} using a {@link TypeToken} and explicit {@link ParseOptions}. */
+    public <T> java.util.stream.Stream<T> streamFromJsonStrict(java.io.InputStream in, TypeToken<T> typeToken,
+                                                               ParseOptions options) {
+        java.util.Objects.requireNonNull(typeToken, "typeToken");
+        return streamFromJsonStrict(in, typeToken.getType(), options);
+    }
+
+    /** Stream elements of a top-level JSON array from {@code in} using a {@link TypeToken}. */
+    public <T> java.util.stream.Stream<T> streamArrayFromJson(java.io.InputStream in, TypeToken<T> typeToken) {
+        java.util.Objects.requireNonNull(typeToken, "typeToken");
+        return streamArrayFromJson(in, typeToken.getType());
+    }
+
+    /** Strictly stream elements of a top-level JSON array from {@code in} using a {@link TypeToken}. */
+    public <T> java.util.stream.Stream<T> streamArrayFromJsonStrict(java.io.InputStream in, TypeToken<T> typeToken) {
+        java.util.Objects.requireNonNull(typeToken, "typeToken");
+        return streamArrayFromJsonStrict(in, typeToken.getType());
+    }
+
+    /** Strictly stream elements of a top-level JSON array using a {@link TypeToken} and explicit {@link ParseOptions}. */
+    public <T> java.util.stream.Stream<T> streamArrayFromJsonStrict(java.io.InputStream in, TypeToken<T> typeToken,
+                                                                    ParseOptions options) {
+        java.util.Objects.requireNonNull(typeToken, "typeToken");
+        return streamArrayFromJsonStrict(in, typeToken.getType(), options);
     }
 
     /**
@@ -5307,6 +5511,40 @@ public final class JqMapper {
             poly = PolyMapping.resolveBridgePolyConfig(mixin, bridges);
         }
         if (poly != null) return new PolyMapping<>(type, poly);
+        if (type.isInterface() || java.lang.reflect.Modifier.isAbstract(type.getModifiers())) {
+            Class<?> impl = null;
+            for (AnnotationBridge bridge : bridges) {
+                impl = bridge.resolveDeserializeAs(type);
+                if (impl == null && mixin != null) impl = bridge.resolveDeserializeAs(mixin);
+                if (impl != null && impl != type && type.isAssignableFrom(impl)) break;
+                impl = null;
+            }
+            if (impl != null) {
+                final Class<?> targetImpl = impl;
+                ValueConverter<T> asConv = new ValueConverter<>() {
+                    @Override
+                    public T fromJqValue(JqValue value) {
+                        throw new UnsupportedOperationException("requires mapper");
+                    }
+
+                    @Override
+                    public T fromJqValue(JqValue value, JqMapper mapper) {
+                        return (T) mapper.fromJqValue(value, targetImpl);
+                    }
+
+                    @Override
+                    public JqValue toJqValue(T value) {
+                        throw new UnsupportedOperationException("requires mapper");
+                    }
+
+                    @Override
+                    public JqValue toJqValue(T value, JqMapper mapper) {
+                        return TypeConverter.toJqValue(value, mapper);
+                    }
+                };
+                return new ConverterMapping<>(type, asConv);
+            }
+        }
         PolySerInfo serInfo = PolyMapping.resolvePolyMember(type, bridges);
         IdInfo idInfo = IdInfo.resolve(type, bridges);
         if (idInfo != null && (type.isInterface()

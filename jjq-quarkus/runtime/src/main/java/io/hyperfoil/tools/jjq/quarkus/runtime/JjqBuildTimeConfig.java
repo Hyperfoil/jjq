@@ -97,6 +97,58 @@ public interface JjqBuildTimeConfig {
     boolean acceptCaseInsensitiveEnums();
 
     /**
+     * Match JSON property names case-insensitively during deserialization
+     * (Jackson {@code ACCEPT_CASE_INSENSITIVE_PROPERTIES} parity).
+     */
+    @WithDefault("false")
+    boolean acceptCaseInsensitiveProperties();
+
+    /**
+     * Bind unrecognized enum values as {@code null} instead of failing
+     * (Jackson {@code READ_UNKNOWN_ENUM_VALUES_AS_NULL} parity).
+     */
+    @WithDefault("false")
+    boolean readUnknownEnumValuesAsNull();
+
+    /**
+     * Wrap a single JSON scalar or object in a 1-element list/set/array when
+     * the target is a collection or array (Jackson
+     * {@code ACCEPT_SINGLE_VALUE_AS_ARRAY} parity).
+     */
+    @WithDefault("false")
+    boolean acceptSingleValueAsArray();
+
+    /**
+     * Sort map entries lexicographically by wire key on serialization
+     * (Jackson {@code ORDER_MAP_ENTRIES_BY_KEYS} parity).
+     */
+    @WithDefault("false")
+    boolean orderMapEntriesByKeys();
+
+    /**
+     * Sort bean and record properties alphabetically by wire name on
+     * serialization unless an explicit order annotation is present (Jackson
+     * {@code SORT_PROPERTIES_ALPHABETICALLY} parity).
+     */
+    @WithDefault("false")
+    boolean sortPropertiesAlphabetically();
+
+    /**
+     * Wrap serialized root values in a single-entry object keyed by the type's
+     * root name ({@code @JqRootName} / {@code @JsonRootName} or simple class
+     * name; Jackson {@code WRAP_ROOT_VALUE} parity).
+     */
+    @WithDefault("false")
+    boolean wrapRootValue();
+
+    /**
+     * Unwrap a single-entry root envelope on deserialization (Jackson
+     * {@code UNWRAP_ROOT_VALUE} parity).
+     */
+    @WithDefault("false")
+    boolean unwrapRootValue();
+
+    /**
      * Fail binding when a JSON {@code null} targets a primitive property
      * (Jackson {@code FAIL_ON_NULL_FOR_PRIMITIVES} parity, issue #295).
      */

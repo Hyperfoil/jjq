@@ -122,6 +122,32 @@ public final class JqYaml {
     }
 
     /**
+     * Parse a single YAML document from UTF-8 bytes with custom tag constructors.
+     *
+     * @param bytes        UTF-8 encoded YAML bytes (retained for deferred strings; do not mutate)
+     * @param constructors handlers for explicitly tagged nodes
+     * @return the parsed JqValue, or {@link JqNull#NULL} for empty/null documents
+     * @throws IllegalArgumentException on malformed UTF-8
+     */
+    public static JqValue parse(byte[] bytes, YamlTagConstructors constructors) {
+        return parse(bytes, 0, bytes.length, YamlOptions.LENIENT, constructors);
+    }
+
+    /**
+     * Parse a single YAML document from UTF-8 bytes with explicit options and custom tag constructors.
+     *
+     * @param bytes        UTF-8 encoded YAML bytes (retained for deferred strings; do not mutate)
+     * @param options      parse options ({@link YamlOptions#STRICT} rejects duplicate keys)
+     * @param constructors handlers for explicitly tagged nodes
+     * @return the parsed JqValue, or {@link JqNull#NULL} for empty/null documents
+     * @throws JqYamlException          on duplicate mapping keys in strict mode
+     * @throws IllegalArgumentException on malformed UTF-8
+     */
+    public static JqValue parse(byte[] bytes, YamlOptions options, YamlTagConstructors constructors) {
+        return parse(bytes, 0, bytes.length, options, constructors);
+    }
+
+    /**
      * Parse a single YAML document from a region of a UTF-8 byte array.
      *
      * <p>The returned tree may retain references to {@code bytes} through
@@ -333,6 +359,62 @@ public final class JqYaml {
     }
 
     /**
+     * Parse all YAML documents from UTF-8 bytes with custom tag constructors.
+     *
+     * @param bytes        UTF-8 encoded YAML bytes (retained for deferred strings; do not mutate)
+     * @param constructors handlers for explicitly tagged nodes
+     * @return list of parsed JqValues (empty list for empty input)
+     * @throws IllegalArgumentException on malformed UTF-8
+     */
+    public static List<JqValue> parseAll(byte[] bytes, YamlTagConstructors constructors) {
+        return parseAll(bytes, 0, bytes.length, YamlOptions.LENIENT, constructors);
+    }
+
+    /**
+     * Parse all YAML documents from UTF-8 bytes with explicit options and custom tag constructors.
+     *
+     * @param bytes        UTF-8 encoded YAML bytes (retained for deferred strings; do not mutate)
+     * @param options      parse options ({@link YamlOptions#STRICT} rejects duplicate keys)
+     * @param constructors handlers for explicitly tagged nodes
+     * @return list of parsed JqValues (empty list for empty input)
+     * @throws JqYamlException          on duplicate mapping keys in strict mode
+     * @throws IllegalArgumentException on malformed UTF-8
+     */
+    public static List<JqValue> parseAll(byte[] bytes, YamlOptions options, YamlTagConstructors constructors) {
+        return parseAll(bytes, 0, bytes.length, options, constructors);
+    }
+
+    /**
+     * Parse all YAML documents from a region of a UTF-8 byte array.
+     *
+     * @param bytes  UTF-8 encoded YAML bytes (retained for deferred strings; do not mutate)
+     * @param offset start offset (inclusive)
+     * @param length byte length
+     * @return list of parsed JqValues (empty list for empty input)
+     * @throws IndexOutOfBoundsException if {@code offset}/{@code length} exceed {@code bytes}
+     * @throws IllegalArgumentException  on malformed UTF-8
+     */
+    public static List<JqValue> parseAll(byte[] bytes, int offset, int length) {
+        return parseAll(bytes, offset, length, YamlOptions.LENIENT, YamlTagConstructors.EMPTY);
+    }
+
+    /**
+     * Parse all YAML documents from a region of a UTF-8 byte array with explicit options.
+     *
+     * @param bytes   UTF-8 encoded YAML bytes (retained for deferred strings; do not mutate)
+     * @param offset  start offset (inclusive)
+     * @param length  byte length
+     * @param options parse options ({@link YamlOptions#STRICT} rejects duplicate keys)
+     * @return list of parsed JqValues (empty list for empty input)
+     * @throws IndexOutOfBoundsException if {@code offset}/{@code length} exceed {@code bytes}
+     * @throws JqYamlException           on duplicate mapping keys in strict mode
+     * @throws IllegalArgumentException  on malformed UTF-8
+     */
+    public static List<JqValue> parseAll(byte[] bytes, int offset, int length, YamlOptions options) {
+        return parseAll(bytes, offset, length, options, YamlTagConstructors.EMPTY);
+    }
+
+    /**
      * Parse all YAML documents from a region of a UTF-8 byte array with explicit options
      * and custom tag constructors.
      *
@@ -407,6 +489,30 @@ public final class JqYaml {
     }
 
     /**
+     * Parse all YAML documents from UTF-8 bytes as a {@link JqArray}.
+     *
+     * @param bytes UTF-8 encoded YAML bytes (retained for deferred strings; do not mutate)
+     * @return a JqArray containing one element per document
+     * @throws IllegalArgumentException on malformed UTF-8
+     */
+    public static JqArray parseAllAsArray(byte[] bytes) {
+        return JqArray.ofTrusted(parseAll(bytes));
+    }
+
+    /**
+     * Parse all YAML documents from UTF-8 bytes as a {@link JqArray}, with explicit options.
+     *
+     * @param bytes   UTF-8 encoded YAML bytes (retained for deferred strings; do not mutate)
+     * @param options parse options ({@link YamlOptions#STRICT} rejects duplicate keys)
+     * @return a JqArray containing one element per document
+     * @throws JqYamlException          on duplicate mapping keys in strict mode
+     * @throws IllegalArgumentException on malformed UTF-8
+     */
+    public static JqArray parseAllAsArray(byte[] bytes, YamlOptions options) {
+        return JqArray.ofTrusted(parseAll(bytes, options));
+    }
+
+    /**
      * Parse all YAML documents from an InputStream as a {@link JqArray}.
      *
      * @param in the InputStream to read YAML from
@@ -452,7 +558,52 @@ public final class JqYaml {
     }
 
     /**
-     * Serialize a JqValue to YAML, writing to the given OutputStream.
+     * Serialize a JqValue directly to UTF-8 YAML bytes without constructing an
+     * intermediate {@code String}.
+     *
+     * @param value the JqValue to serialize
+     * @return UTF-8 encoded YAML bytes
+     */
+    public static byte[] toYamlBytes(JqValue value) {
+        return toYamlBytes(value, YamlEmitOptions.DEFAULT);
+    }
+
+    /**
+     * Serialize a JqValue directly to UTF-8 YAML bytes with explicit emitter options.
+     *
+     * @param value   the JqValue to serialize
+     * @param options indent width and block/flow styles
+     * @return UTF-8 encoded YAML bytes
+     */
+    public static byte[] toYamlBytes(JqValue value, YamlEmitOptions options) {
+        return YamlEmitter.emitBytes(value, options);
+    }
+
+    /**
+     * Append a JqValue as UTF-8 YAML directly into a {@link BytOutput}.
+     *
+     * @param value the JqValue to serialize
+     * @param out   the destination byte buffer
+     */
+    public static void toYaml(JqValue value, BytOutput out) {
+        toYaml(value, out, YamlEmitOptions.DEFAULT);
+    }
+
+    /**
+     * Append a JqValue as UTF-8 YAML directly into a {@link BytOutput} with
+     * explicit emitter options.
+     *
+     * @param value   the JqValue to serialize
+     * @param out     the destination byte buffer
+     * @param options indent width and block/flow styles
+     */
+    public static void toYaml(JqValue value, BytOutput out, YamlEmitOptions options) {
+        YamlEmitter.emit(value, out, options);
+    }
+
+    /**
+     * Serialize a JqValue to YAML, writing directly to the given OutputStream (UTF-8)
+     * via a pooled byte buffer without constructing an intermediate {@code String}.
      *
      * @param value the JqValue to serialize
      * @param out   the OutputStream to write YAML to
@@ -464,7 +615,7 @@ public final class JqYaml {
 
     /**
      * Serialize a JqValue to YAML with explicit emitter options,
-     * writing to the given OutputStream.
+     * writing directly to the given OutputStream (UTF-8).
      *
      * @param value   the JqValue to serialize
      * @param out     the OutputStream to write YAML to
@@ -472,9 +623,7 @@ public final class JqYaml {
      * @throws IOException if writing fails
      */
     public static void toYaml(JqValue value, OutputStream out, YamlEmitOptions options) throws IOException {
-        OutputStreamWriter writer = new OutputStreamWriter(out, StandardCharsets.UTF_8);
-        toYaml(value, writer, options);
-        writer.flush();
+        YamlEmitter.emit(value, out, options);
     }
 
     /**
@@ -498,6 +647,97 @@ public final class JqYaml {
     public static void toYaml(JqValue value, Writer writer, YamlEmitOptions options) {
         try {
             writer.write(YamlEmitter.emit(value, options));
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+
+    /**
+     * Serialize multiple YAML documents separated by {@code ---}.
+     *
+     * @param documents the documents to serialize
+     * @return multi-document YAML string (empty string if {@code documents} is empty)
+     */
+    public static String toYamlAll(List<JqValue> documents) {
+        return toYamlAll(documents, YamlEmitOptions.DEFAULT);
+    }
+
+    /**
+     * Serialize multiple YAML documents separated by {@code ---} with explicit emitter options.
+     *
+     * @param documents the documents to serialize
+     * @param options   indent width and block/flow styles
+     * @return multi-document YAML string (empty string if {@code documents} is empty)
+     */
+    public static String toYamlAll(List<JqValue> documents, YamlEmitOptions options) {
+        return YamlEmitter.emitAll(documents, options);
+    }
+
+    /**
+     * Serialize multiple YAML documents separated by {@code ---} to UTF-8 bytes.
+     *
+     * @param documents the documents to serialize
+     * @return UTF-8 encoded multi-document YAML bytes
+     */
+    public static byte[] toYamlAllBytes(List<JqValue> documents) {
+        return toYamlAllBytes(documents, YamlEmitOptions.DEFAULT);
+    }
+
+    /**
+     * Serialize multiple YAML documents separated by {@code ---} to UTF-8 bytes with explicit options.
+     *
+     * @param documents the documents to serialize
+     * @param options   indent width and block/flow styles
+     * @return UTF-8 encoded multi-document YAML bytes
+     */
+    public static byte[] toYamlAllBytes(List<JqValue> documents, YamlEmitOptions options) {
+        return YamlEmitter.emitAllBytes(documents, options);
+    }
+
+    /**
+     * Serialize multiple YAML documents separated by {@code ---} directly to an OutputStream (UTF-8).
+     *
+     * @param documents the documents to serialize
+     * @param out       the OutputStream to write to
+     * @throws IOException if writing fails
+     */
+    public static void toYamlAll(List<JqValue> documents, OutputStream out) throws IOException {
+        toYamlAll(documents, out, YamlEmitOptions.DEFAULT);
+    }
+
+    /**
+     * Serialize multiple YAML documents separated by {@code ---} directly to an OutputStream (UTF-8)
+     * with explicit emitter options.
+     *
+     * @param documents the documents to serialize
+     * @param out       the OutputStream to write to
+     * @param options   indent width and block/flow styles
+     * @throws IOException if writing fails
+     */
+    public static void toYamlAll(List<JqValue> documents, OutputStream out, YamlEmitOptions options) throws IOException {
+        YamlEmitter.emitAll(documents, out, options);
+    }
+
+    /**
+     * Serialize multiple YAML documents separated by {@code ---} to a Writer.
+     *
+     * @param documents the documents to serialize
+     * @param writer    the Writer to write to
+     */
+    public static void toYamlAll(List<JqValue> documents, Writer writer) {
+        toYamlAll(documents, writer, YamlEmitOptions.DEFAULT);
+    }
+
+    /**
+     * Serialize multiple YAML documents separated by {@code ---} to a Writer with explicit emitter options.
+     *
+     * @param documents the documents to serialize
+     * @param writer    the Writer to write to
+     * @param options   indent width and block/flow styles
+     */
+    public static void toYamlAll(List<JqValue> documents, Writer writer, YamlEmitOptions options) {
+        try {
+            writer.write(YamlEmitter.emitAll(documents, options));
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }
@@ -543,6 +783,35 @@ public final class JqYaml {
     public static <T> T fromYaml(String yaml, io.hyperfoil.tools.jjq.mapper.JqMapper mapper, Class<T> type,
                                  YamlOptions options) {
         return mapper.fromJqValue(parse(yaml, options), type);
+    }
+
+    /**
+     * Parse YAML from UTF-8 bytes and map to a Java record or POJO.
+     *
+     * @param bytes  UTF-8 encoded YAML bytes
+     * @param mapper the JqMapper to use for deserialization
+     * @param type   the target class
+     * @param <T>    the target type
+     * @return a new instance populated from the YAML
+     */
+    public static <T> T fromYaml(byte[] bytes, io.hyperfoil.tools.jjq.mapper.JqMapper mapper, Class<T> type) {
+        return fromYaml(bytes, mapper, type, YamlOptions.LENIENT);
+    }
+
+    /**
+     * Parse YAML from UTF-8 bytes and map to a Java record or POJO, with explicit options.
+     *
+     * @param bytes   UTF-8 encoded YAML bytes
+     * @param mapper  the JqMapper to use for deserialization
+     * @param type    the target class
+     * @param options parse options ({@link YamlOptions#STRICT} rejects duplicate keys)
+     * @param <T>     the target type
+     * @return a new instance populated from the YAML
+     * @throws JqYamlException on duplicate mapping keys in strict mode
+     */
+    public static <T> T fromYaml(byte[] bytes, io.hyperfoil.tools.jjq.mapper.JqMapper mapper, Class<T> type,
+                                 YamlOptions options) {
+        return mapper.fromJqValue(parse(bytes, options), type);
     }
 
     /**
@@ -606,6 +875,35 @@ public final class JqYaml {
     public static <T> T fromYaml(String yaml, io.hyperfoil.tools.jjq.mapper.JqMapper mapper, java.lang.reflect.Type type,
                                  YamlOptions options) {
         return mapper.fromJqValue(parse(yaml, options), type);
+    }
+
+    /**
+     * Parse YAML from UTF-8 bytes and map using a generic type.
+     *
+     * @param bytes  UTF-8 encoded YAML bytes
+     * @param mapper the JqMapper to use for deserialization
+     * @param type   the target generic type
+     * @param <T>    the target type
+     * @return the deserialized value
+     */
+    public static <T> T fromYaml(byte[] bytes, io.hyperfoil.tools.jjq.mapper.JqMapper mapper, java.lang.reflect.Type type) {
+        return fromYaml(bytes, mapper, type, YamlOptions.LENIENT);
+    }
+
+    /**
+     * Parse YAML from UTF-8 bytes and map using a generic type, with explicit options.
+     *
+     * @param bytes   UTF-8 encoded YAML bytes
+     * @param mapper  the JqMapper to use for deserialization
+     * @param type    the target generic type
+     * @param options parse options ({@link YamlOptions#STRICT} rejects duplicate keys)
+     * @param <T>     the target type
+     * @return the deserialized value
+     * @throws JqYamlException on duplicate mapping keys in strict mode
+     */
+    public static <T> T fromYaml(byte[] bytes, io.hyperfoil.tools.jjq.mapper.JqMapper mapper, java.lang.reflect.Type type,
+                                 YamlOptions options) {
+        return mapper.fromJqValue(parse(bytes, options), type);
     }
 
     /**

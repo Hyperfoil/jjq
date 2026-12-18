@@ -149,15 +149,37 @@ public final class JjqJsonb implements Jsonb {
      */
     public <T> T fromJsonBytes(byte[] bytes, int offset, int length, Type runtimeType,
             boolean borrowed) throws JsonbException {
+        return fromJsonBytes(bytes, offset, length, runtimeType, this.charset, borrowed);
+    }
+
+    /**
+     * Deserialize JSON bytes from a buffer slice using an explicit transport
+     * charset (for example an HTTP {@code Content-Type} charset parameter),
+     * avoiding double decoding when {@code JsonbConfig} specifies a different
+     * default encoding.
+     *
+     * @param bytes        the buffer containing JSON bytes
+     * @param offset       the slice start offset
+     * @param length       the slice length in bytes
+     * @param runtimeType  the target Java type
+     * @param inputCharset the charset of {@code bytes}, or {@code null} for this instance's configured charset
+     * @param borrowed     true when {@code bytes} is owned by the caller/transport
+     * @param <T>          the target type
+     * @return the bound value, or {@code null} for empty input
+     * @throws JsonbException if deserialization fails
+     */
+    public <T> T fromJsonBytes(byte[] bytes, int offset, int length, Type runtimeType,
+            Charset inputCharset, boolean borrowed) throws JsonbException {
         Objects.requireNonNull(bytes, "bytes");
         Objects.requireNonNull(runtimeType, "runtimeType");
         if (length == 0) return null;
+        Charset effectiveCharset = inputCharset != null ? inputCharset : this.charset;
         byte[] utf8 = bytes;
         int off = offset;
         int len = length;
         boolean utf8Borrowed = borrowed;
-        if (!StandardCharsets.UTF_8.equals(charset)) {
-            utf8 = new String(bytes, offset, length, charset).getBytes(StandardCharsets.UTF_8);
+        if (!StandardCharsets.UTF_8.equals(effectiveCharset)) {
+            utf8 = new String(bytes, offset, length, effectiveCharset).getBytes(StandardCharsets.UTF_8);
             off = 0;
             len = utf8.length;
             utf8Borrowed = false;
@@ -207,8 +229,28 @@ public final class JjqJsonb implements Jsonb {
      * @throws JsonbException if serialization fails
      */
     public void writeToBuffer(Object object, Type runtimeType, BytOutput out) throws JsonbException {
+        writeToBuffer(object, runtimeType, out, this.charset, false);
+    }
+
+    /**
+     * Serialize {@code object} with an optional declared {@code runtimeType}
+     * directly into a {@link BytOutput} buffer, honoring an explicit transport
+     * charset and compact override (for line-delimited media types such as
+     * NDJSON where pretty-printing would corrupt framing).
+     *
+     * @param object        the value to serialize (may be null)
+     * @param runtimeType   the declared type, or null for the runtime class
+     * @param out           the target byte buffer
+     * @param outputCharset the output charset, or {@code null} for this instance's configured charset
+     * @param compact       true to suppress pretty-printing even when {@code JsonbConfig.withFormatting(true)}
+     * @throws JsonbException if serialization fails
+     */
+    public void writeToBuffer(Object object, Type runtimeType, BytOutput out,
+            Charset outputCharset, boolean compact) throws JsonbException {
         Objects.requireNonNull(out, "out");
-        if (!strictIJSON && !formatting && StandardCharsets.UTF_8.equals(charset)) {
+        Charset effectiveCharset = outputCharset != null ? outputCharset : this.charset;
+        boolean effectiveFormatting = formatting && !compact;
+        if (!strictIJSON && !effectiveFormatting && StandardCharsets.UTF_8.equals(effectiveCharset)) {
             try {
                 if (object == null) {
                     out.writeNull();
@@ -233,7 +275,7 @@ public final class JjqJsonb implements Jsonb {
                 throw failure("serialize object", e);
             }
         }
-        out.writeBytes(serialize(object, runtimeType).getBytes(charset));
+        out.writeBytes(serialize(object, runtimeType, effectiveFormatting).getBytes(effectiveCharset));
     }
 
     private static String typeName(Type type) {
@@ -241,10 +283,14 @@ public final class JjqJsonb implements Jsonb {
     }
 
     private String serialize(Object object) {
-        return serialize(object, null);
+        return serialize(object, null, formatting);
     }
 
     private String serialize(Object object, Type runtimeType) {
+        return serialize(object, runtimeType, formatting);
+    }
+
+    private String serialize(Object object, Type runtimeType, boolean pretty) {
         try {
             if (strictIJSON) {
                 JqValue tree = runtimeType == null
@@ -253,12 +299,12 @@ public final class JjqJsonb implements Jsonb {
                     throw new JsonbException("Strict I-JSON restricts top-level JSON texts "
                             + "to objects and arrays");
                 }
-                if (formatting) {
+                if (pretty) {
                     return JqValues.toPrettyJsonString(tree, PrettyPrintOptions.JACKSON);
                 }
                 return tree.toJsonString();
             }
-            if (formatting) {
+            if (pretty) {
                 JqValue tree = runtimeType == null
                         ? mapper.toJqValue(object) : mapper.toJqValue(object, runtimeType);
                 return JqValues.toPrettyJsonString(tree, PrettyPrintOptions.JACKSON);
@@ -360,22 +406,34 @@ public final class JjqJsonb implements Jsonb {
     @Override
     public void toJson(Object object, Writer writer) throws JsonbException {
         Objects.requireNonNull(writer, "writer");
-        try {
-            writer.write(serialize(object, null));
-            writer.flush();
-        } catch (IOException e) {
-            throw failure("write JSON writer", e);
-        }
+        writeToWriter(object, null, writer);
     }
 
     @Override
     public void toJson(Object object, Type runtimeType, Writer writer) throws JsonbException {
+        Objects.requireNonNull(runtimeType, "runtimeType");
         Objects.requireNonNull(writer, "writer");
+        writeToWriter(object, runtimeType, writer);
+    }
+
+    private void writeToWriter(Object object, Type runtimeType, Writer writer) {
         try {
-            writer.write(toJson(object, runtimeType));
+            if (!strictIJSON && !formatting) {
+                if (runtimeType == null) {
+                    mapper.writeJson(object, writer);
+                } else {
+                    mapper.writeJson(object, runtimeType, writer);
+                }
+            } else {
+                writer.write(serialize(object, runtimeType));
+            }
             writer.flush();
         } catch (IOException e) {
             throw failure("write JSON writer", e);
+        } catch (JsonbException e) {
+            throw e;
+        } catch (RuntimeException e) {
+            throw failure("serialize object", e);
         }
     }
 
@@ -387,6 +445,7 @@ public final class JjqJsonb implements Jsonb {
 
     @Override
     public void toJson(Object object, Type runtimeType, OutputStream stream) throws JsonbException {
+        Objects.requireNonNull(runtimeType, "runtimeType");
         Objects.requireNonNull(stream, "stream");
         writeToStream(object, runtimeType, stream);
     }

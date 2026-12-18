@@ -29,13 +29,17 @@ long optCount = JqProgram.compile(".java.opts | length").apply(config).longValue
 Kubernetes manifests and other multi-document YAML streams (`---` separated) are supported:
 
 ```java
-// As a List — iterate documents individually (also accepts byte[] or InputStream)
+// As a List — iterate documents individually (also accepts byte[], InputStream, or Reader)
 List<JqValue> docs = JqYaml.parseAll(manifest);
 for (JqValue doc : docs) {
     System.out.println(doc.getField("kind").stringValue());
 }
 
-// As a JqArray — query across all documents with jq
+// Emit multiple documents separated by "---"
+String multiYaml = JqYaml.toYamlAll(docs);
+byte[] multiUtf8 = JqYaml.toYamlAllBytes(docs);
+
+// As a JqArray — query across all documents with jq (accepts String, byte[], or InputStream)
 JqArray resources = JqYaml.parseAllAsArray(manifest);
 List<JqValue> names = JqProgram.compile(".[].metadata.name").applyAll((JqValue) resources);
 ```
@@ -83,11 +87,14 @@ JqValue fromStream = JqYaml.parse(inputStream);
 JqValue fromReader = JqYaml.parse(reader);
 
 String yaml = JqYaml.toYaml(config);
+byte[] utf8 = JqYaml.toYamlBytes(config); // direct UTF-8 via pooled BytOutput
+JqYaml.toYaml(config, bytOutput);         // append directly into a BytOutput
 
 try (var out = Files.newOutputStream(path)) {
-    JqYaml.toYaml(config, out);
+    JqYaml.toYaml(config, out);           // streams via pooled BytOutput
 }
 JqYaml.toYaml(config, writer);
+JqYaml.toYamlAll(docs, outputStream);     // multi-document stream ("---" separated)
 ```
 
 When using the `byte[]` overloads (`parse` / `parseAll`), the parsed tree may retain
@@ -114,10 +121,17 @@ record ServerConfig(String host, int port) {}
 JqMapper mapper = JqMapper.create();
 ServerConfig config = JqYaml.fromYaml(yamlString, mapper, ServerConfig.class);
 
-// From streams, and with generic types (e.g., List<ServerConfig>)
+// From bytes, streams, readers, and with generic types (e.g., List<ServerConfig>)
+ServerConfig fromBytes = JqYaml.fromYaml(utf8Bytes, mapper, ServerConfig.class);
 ServerConfig fromStream = JqYaml.fromYaml(inputStream, mapper, ServerConfig.class);
 java.lang.reflect.Type listType = ...;
 List<ServerConfig> all = JqYaml.fromYaml(yamlString, mapper, listType);
+
+// Or use the YamlMapper facade (byte-direct file/stream reading + emit options)
+YamlMapper yamlMapper = YamlMapper.create(mapper, YamlEmitOptions.DEFAULT);
+ServerConfig fromFile = yamlMapper.readValue(Path.of("server.yaml"), ServerConfig.class);
+byte[] yamlBytes = yamlMapper.writeValueAsBytes(fromFile);
+yamlMapper.writeValue(outputStream, fromFile);
 ```
 
 Works with `@JqField`, `@JqIgnore`, `@JqInclude`, `@JqNaming`, `@JqConverter`, and Jackson/JSON-B annotation bridges. See [jjq-mapper](../jjq-mapper/README.md).

@@ -406,8 +406,8 @@ public class JqMapperProcessor extends AbstractProcessor {
         String source = MappingCodeGenerator.generate(
                 packageName, recordSourceName, recordQualifiedName, mappingClassName, components,
                 recordAnyInfo, recordCreator, recordRequired, recordOrder,
-                recordClassIgnored.deserIgnored(), this::isMappedTypeName,
-                this::resolveEnumWires);
+                recordClassIgnored.deserIgnored(), recordClassIgnored.ignoreUnknown(),
+                this::isMappedTypeName, this::resolveEnumWires);
 
         // Write the generated source file
         try {
@@ -806,8 +806,8 @@ public class JqMapperProcessor extends AbstractProcessor {
         String source = MappingCodeGenerator.generateForClass(
                 packageName, classSourceName, classQualifiedName, mappingClassName, properties,
                 pojoAnyInfo, pojoCreator, pojoBuilder, pojoRequired, pojoOrder,
-                pojoClassIgnored.deserIgnored(), this::isMappedTypeName,
-                this::resolveEnumWires);
+                pojoClassIgnored.deserIgnored(), pojoClassIgnored.ignoreUnknown(),
+                this::isMappedTypeName, this::resolveEnumWires);
 
         try {
             JavaFileObject file = processingEnv.getFiler().createSourceFile(qualifiedMappingName, classType);
@@ -868,7 +868,7 @@ public class JqMapperProcessor extends AbstractProcessor {
             var value = mirrorMember(mirror, "value");
             if (value != null) {
                 String mapped = switch (value.getValue().toString()) {
-                    case "ALWAYS", "NON_NULL", "NON_EMPTY", "NON_DEFAULT" ->
+                    case "ALWAYS", "NON_NULL", "NON_ABSENT", "NON_EMPTY", "NON_DEFAULT" ->
                         value.getValue().toString();
                     default -> null;
                 };
@@ -951,19 +951,23 @@ public class JqMapperProcessor extends AbstractProcessor {
     }
 
     /**
-     * Stringly-typed Jackson {@code @JsonAutoDetect} getter suppression (no Jackson dep).
+     * Stringly-typed Jackson {@code @JsonAutoDetect} getter suppression (no Jackson dep),
+     * walking the superclass chain so inherited annotations take effect.
      * Returns {@code {suppressGet, suppressIs}} for getter/isGetter visibility NONE.
      */
-    private static boolean[] jacksonGetterSuppression(TypeElement type) {
+    private boolean[] jacksonGetterSuppression(TypeElement type) {
         boolean[] result = {false, false};
-        for (var mirror : type.getAnnotationMirrors()) {
-            if (mirror.getAnnotationType().toString()
-                    .equals("com.fasterxml.jackson.annotation.JsonAutoDetect")) {
-                for (var entry : mirror.getElementValues().entrySet()) {
-                    String member = entry.getKey().getSimpleName().toString();
-                    String value = entry.getValue().getValue().toString();
-                    if (member.equals("getterVisibility") && value.equals("NONE")) result[0] = true;
-                    if (member.equals("isGetterVisibility") && value.equals("NONE")) result[1] = true;
+        for (TypeElement level = type; level != null; level = superclassOf(level)) {
+            for (var mirror : level.getAnnotationMirrors()) {
+                if (mirror.getAnnotationType().toString()
+                        .equals("com.fasterxml.jackson.annotation.JsonAutoDetect")) {
+                    for (var entry : mirror.getElementValues().entrySet()) {
+                        String member = entry.getKey().getSimpleName().toString();
+                        String value = entry.getValue().getValue().toString();
+                        if (member.equals("getterVisibility") && value.equals("NONE")) result[0] = true;
+                        if (member.equals("isGetterVisibility") && value.equals("NONE")) result[1] = true;
+                    }
+                    return result;
                 }
             }
         }
@@ -1023,9 +1027,10 @@ public class JqMapperProcessor extends AbstractProcessor {
      */
     private record ClassIgnored(java.util.Set<String> bothDirections,
                                 java.util.Set<String> deserIgnored,
-                                java.util.Set<String> serIgnored) {
+                                java.util.Set<String> serIgnored,
+                                boolean ignoreUnknown) {
         static final ClassIgnored NONE = new ClassIgnored(java.util.Set.of(),
-                java.util.Set.of(), java.util.Set.of());
+                java.util.Set.of(), java.util.Set.of(), false);
     }
 
     /**
@@ -1039,6 +1044,7 @@ public class JqMapperProcessor extends AbstractProcessor {
     private ClassIgnored resolveJacksonIgnoredProperties(TypeElement type) {
         java.util.Set<String> deser = null;
         java.util.Set<String> ser = null;
+        boolean ignoreUnknown = false;
         var seen = new java.util.HashSet<String>();
         var queue = new java.util.ArrayDeque<TypeElement>();
         for (TypeElement t = type; t != null; t = superclassOf(t)) {
@@ -1055,7 +1061,11 @@ public class JqMapperProcessor extends AbstractProcessor {
                 java.util.List<String> names = null;
                 for (var entry : mirror.getElementValues().entrySet()) {
                     String member = entry.getKey().getSimpleName().toString();
-                    if (member.equals("allowGetters")) {
+                    if (member.equals("ignoreUnknown")) {
+                        if (Boolean.parseBoolean(entry.getValue().getValue().toString())) {
+                            ignoreUnknown = true;
+                        }
+                    } else if (member.equals("allowGetters")) {
                         allowGetters = Boolean.parseBoolean(entry.getValue().getValue().toString());
                     } else if (member.equals("allowSetters")) {
                         allowSetters = Boolean.parseBoolean(entry.getValue().getValue().toString());
@@ -1096,7 +1106,7 @@ public class JqMapperProcessor extends AbstractProcessor {
                 if (element instanceof TypeElement ite) queue.addLast(ite);
             }
         }
-        if (deser == null && ser == null) return ClassIgnored.NONE;
+        if (deser == null && ser == null && !ignoreUnknown) return ClassIgnored.NONE;
         // Intersection admission (issue #286 review): the runtime's per-bridge
         // ClassLevelIgnore vote reads its own deser/ser pair — a name in both
         // sets is a full drop.
@@ -1106,7 +1116,8 @@ public class JqMapperProcessor extends AbstractProcessor {
         return new ClassIgnored(
                 both,
                 deser != null ? deser : java.util.Set.of(),
-                ser != null ? ser : java.util.Set.of());
+                ser != null ? ser : java.util.Set.of(),
+                ignoreUnknown);
     }
 
     /**
@@ -3740,6 +3751,12 @@ public class JqMapperProcessor extends AbstractProcessor {
             if (packageAdapter != null && jsonbAdapterApplies(packageAdapter, type.asType())) {
                 return "@JsonbTypeAdapter";
             }
+            if (mirrorOf(pkg, "jakarta.json.bind.annotation.JsonbTypeSerializer") != null) {
+                return "@JsonbTypeSerializer";
+            }
+            if (mirrorOf(pkg, "jakarta.json.bind.annotation.JsonbTypeDeserializer") != null) {
+                return "@JsonbTypeDeserializer";
+            }
         }
         if (mirrorOf(type, JSONB_TYPE_INFO) != null) {
             return "@JsonbTypeInfo";
@@ -3747,6 +3764,14 @@ public class JqMapperProcessor extends AbstractProcessor {
         for (TypeElement level : hierarchyWithInterfaces(type)) {
             if (mirrorOf(level, JSONB_VISIBILITY) != null) return "@JsonbVisibility";
             if (mirrorOf(level, JSONB_TYPE_ADAPTER) != null) return "@JsonbTypeAdapter";
+            if (mirrorOf(level, "jakarta.json.bind.annotation.JsonbTypeSerializer") != null) {
+                return "@JsonbTypeSerializer";
+            }
+            if (mirrorOf(level, "jakarta.json.bind.annotation.JsonbTypeDeserializer") != null) {
+                return "@JsonbTypeDeserializer";
+            }
+            String classMarker = reflectionOnlyTypeMarker(level);
+            if (classMarker != null) return classMarker;
             for (javax.lang.model.element.Element enclosed : level.getEnclosedElements()) {
                 String reason = reflectionOnlyMarker(enclosed);
                 if (reason != null) return reason;
@@ -3757,6 +3782,27 @@ public class JqMapperProcessor extends AbstractProcessor {
                         if (reason != null) return reason;
                     }
                 }
+            }
+        }
+        return null;
+    }
+
+    /** Class-level markers not modeled by generated mappings. */
+    private static String reflectionOnlyTypeMarker(TypeElement level) {
+        for (javax.lang.model.element.AnnotationMirror mirror : level.getAnnotationMirrors()) {
+            String fqn = mirror.getAnnotationType().toString();
+            if (fqn.equals("com.fasterxml.jackson.annotation.JsonAutoDetect")) {
+                var fv = mirrorMember(mirror, "fieldVisibility");
+                if (fv != null) {
+                    String vis = fv.getValue().toString();
+                    if (!vis.equals("DEFAULT") && !vis.equals("PUBLIC_ONLY")) {
+                        return "@JsonAutoDetect(fieldVisibility=" + vis + ")";
+                    }
+                }
+            }
+            if (fqn.endsWith(".JsonDeserialize")
+                    && (mirrorMember(mirror, "as") != null || mirrorMember(mirror, "contentAs") != null)) {
+                return "@JsonDeserialize(as/contentAs)";
             }
         }
         return null;
@@ -3777,6 +3823,26 @@ public class JqMapperProcessor extends AbstractProcessor {
             if (fqn.equals("com.fasterxml.jackson.annotation.JsonManagedReference")
                     || fqn.equals("com.fasterxml.jackson.annotation.JsonBackReference")) {
                 return "@JsonManagedReference/@JsonBackReference";
+            }
+            if (fqn.equals("com.fasterxml.jackson.annotation.JsonValue")) {
+                return "@JsonValue";
+            }
+            if (fqn.equals("com.fasterxml.jackson.annotation.JsonGetter")
+                    || fqn.equals("com.fasterxml.jackson.annotation.JsonSetter")) {
+                return "@JsonGetter/@JsonSetter";
+            }
+            if ((fqn.equals("com.fasterxml.jackson.annotation.JsonAnySetter")
+                    || fqn.equals("com.fasterxml.jackson.annotation.JsonAnyGetter"))
+                    && element.getKind() == ElementKind.FIELD) {
+                return "@JsonAnySetter/@JsonAnyGetter on field";
+            }
+            if (fqn.equals("jakarta.json.bind.annotation.JsonbTypeSerializer")
+                    || fqn.equals("jakarta.json.bind.annotation.JsonbTypeDeserializer")) {
+                return "@JsonbTypeSerializer/@JsonbTypeDeserializer";
+            }
+            if (fqn.endsWith(".JsonDeserialize")
+                    && (mirrorMember(mirror, "as") != null || mirrorMember(mirror, "contentAs") != null)) {
+                return "@JsonDeserialize(as/contentAs)";
             }
         }
         return null;

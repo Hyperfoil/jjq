@@ -6,12 +6,14 @@ import com.fasterxml.jackson.annotation.JsonAnySetter;
 import com.fasterxml.jackson.annotation.JsonAutoDetect;
 import com.fasterxml.jackson.annotation.JsonCreator;
 import com.fasterxml.jackson.annotation.JsonFormat;
+import com.fasterxml.jackson.annotation.JsonGetter;
 import com.fasterxml.jackson.annotation.JsonIdentityInfo;
 import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import com.fasterxml.jackson.annotation.JsonEnumDefaultValue;
 import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.annotation.JsonProperty;
+import com.fasterxml.jackson.annotation.JsonSetter;
 import com.fasterxml.jackson.annotation.ObjectIdGenerators;
 import com.fasterxml.jackson.annotation.JsonValue;
 import com.fasterxml.jackson.annotation.JsonView;
@@ -68,10 +70,17 @@ public class JacksonAnnotationBridge implements AnnotationBridge {
         // the #95.2 gate is isExplicitProperty below.
         for (AnnotatedElement candidate : selfThenAccessors(element)) {
             JsonProperty prop = candidate.getAnnotation(JsonProperty.class);
-            if (prop == null) continue;
-            if (!prop.value().isEmpty()
+            if (prop != null && !prop.value().isEmpty()
                     && !JsonProperty.USE_DEFAULT_NAME.equals(prop.value())) {
                 return prop.value();
+            }
+            JsonGetter getter = candidate.getAnnotation(JsonGetter.class);
+            if (getter != null && !getter.value().isEmpty()) {
+                return getter.value();
+            }
+            JsonSetter setter = candidate.getAnnotation(JsonSetter.class);
+            if (setter != null && !setter.value().isEmpty()) {
+                return setter.value();
             }
         }
         return null;
@@ -79,13 +88,15 @@ public class JacksonAnnotationBridge implements AnnotationBridge {
 
     @Override
     public boolean isExplicitProperty(AnnotatedElement element) {
-        // Bare @JsonProperty (issue #290 review, finding 1): presence on
-        // the field or accessors (any value, including USE_DEFAULT_NAME)
-        // means the property is explicitly detected, without changing
-        // its wire name. Consulted at the #95.2 gate for non-public
-        // accessorless fields.
+        // Bare @JsonProperty / @JsonGetter / @JsonSetter (issue #290 review):
+        // presence on the field or accessors opts the property into detection
+        // without changing its wire name.
         for (AnnotatedElement candidate : selfThenAccessors(element)) {
-            if (candidate.getAnnotation(JsonProperty.class) != null) return true;
+            if (candidate.getAnnotation(JsonProperty.class) != null
+                    || candidate.getAnnotation(JsonGetter.class) != null
+                    || candidate.getAnnotation(JsonSetter.class) != null) {
+                return true;
+            }
         }
         return false;
     }
@@ -313,9 +324,10 @@ public class JacksonAnnotationBridge implements AnnotationBridge {
         return switch (include.value()) {
             case ALWAYS -> JqInclude.Include.ALWAYS;
             case NON_NULL -> JqInclude.Include.NON_NULL;
+            case NON_ABSENT -> JqInclude.Include.NON_ABSENT;
             case NON_EMPTY -> JqInclude.Include.NON_EMPTY;
             case NON_DEFAULT -> JqInclude.Include.NON_DEFAULT;
-            default -> null; // NON_ABSENT, CUSTOM, USE_DEFAULTS — not mapped
+            default -> null; // CUSTOM, USE_DEFAULTS — not mapped
         };
     }
 
@@ -469,6 +481,61 @@ public class JacksonAnnotationBridge implements AnnotationBridge {
         }
     }
 
+    @Override
+    public boolean includePublicFields(Class<?> type) {
+        JsonAutoDetect autoDetect = inheritedAnnotation(type, JsonAutoDetect.class);
+        return autoDetect == null
+                || autoDetect.fieldVisibility() != JsonAutoDetect.Visibility.NONE;
+    }
+
+    @Override
+    public java.util.List<CustomAccessor> resolveCustomAccessors(Class<?> type) {
+        var result = new java.util.ArrayList<CustomAccessor>();
+        var seen = new java.util.HashSet<String>();
+        for (Class<?> level = type; level != null && level != Object.class;
+                level = level.getSuperclass()) {
+            for (java.lang.reflect.Method m : level.getDeclaredMethods()) {
+                if (m.isSynthetic() || m.isBridge()
+                        || java.lang.reflect.Modifier.isStatic(m.getModifiers())) continue;
+                String sig = m.getName() + "/" + m.getParameterCount();
+                if (!seen.add(sig)) continue;
+                JsonGetter getter = m.getAnnotation(JsonGetter.class);
+                if (getter != null && m.getParameterCount() == 0 && m.getReturnType() != void.class) {
+                    boolean explicit = !getter.value().isEmpty();
+                    String name = explicit ? getter.value() : deriveGetterPropertyName(m);
+                    result.add(new CustomAccessor(name, explicit, m, true));
+                }
+                JsonSetter setter = m.getAnnotation(JsonSetter.class);
+                if (setter != null && m.getParameterCount() == 1) {
+                    boolean explicit = !setter.value().isEmpty();
+                    String name = explicit ? setter.value() : deriveSetterPropertyName(m);
+                    result.add(new CustomAccessor(name, explicit, m, false));
+                }
+            }
+        }
+        return result;
+    }
+
+    private static String deriveGetterPropertyName(java.lang.reflect.Method m) {
+        String name = m.getName();
+        if (name.startsWith("get") && name.length() > 3) {
+            return Character.toLowerCase(name.charAt(3)) + name.substring(4);
+        }
+        if (name.startsWith("is") && name.length() > 2
+                && (m.getReturnType() == boolean.class || m.getReturnType() == Boolean.class)) {
+            return Character.toLowerCase(name.charAt(2)) + name.substring(3);
+        }
+        return name;
+    }
+
+    private static String deriveSetterPropertyName(java.lang.reflect.Method m) {
+        String name = m.getName();
+        if (name.startsWith("set") && name.length() > 3) {
+            return Character.toLowerCase(name.charAt(3)) + name.substring(4);
+        }
+        return name;
+    }
+
     /**
      * Check a conventional accessor (getX/isX for reads, setX for writes) for
      * an explicit {@code @JsonIgnore}. Field-level handling is unchanged.
@@ -604,10 +671,39 @@ public class JacksonAnnotationBridge implements AnnotationBridge {
     @Override
     public io.hyperfoil.tools.jjq.mapper.PolyConfig resolvePolymorphism(Class<?> type) {
         // Supported subset: As.PROPERTY (injected) and As.EXISTING_PROPERTY
-        // (field-driven) with Id.NAME. Anything else (WRAPPER_OBJECT, CLASS
-        // ids, missing subtypes) returns null and keeps today's behavior.
+        // (field-driven) with Id.NAME. Direct annotation on `type` applies
+        // unconditionally; inherited superclass/interface lookup applies only
+        // when `type` is itself abstract or an interface (concrete subtypes
+        // bind via ClassMapping and resolve their discriminator via
+        // PolyMapping.resolvePolyMember).
         com.fasterxml.jackson.annotation.JsonTypeInfo info =
                 type.getAnnotation(com.fasterxml.jackson.annotation.JsonTypeInfo.class);
+        com.fasterxml.jackson.annotation.JsonSubTypes subs =
+                type.getAnnotation(com.fasterxml.jackson.annotation.JsonSubTypes.class);
+        boolean inherited = false;
+        if ((info == null || subs == null)
+                && (type.isInterface() || java.lang.reflect.Modifier.isAbstract(type.getModifiers()))) {
+            var seen = new java.util.HashSet<Class<?>>();
+            var queue = new java.util.ArrayDeque<Class<?>>();
+            queue.add(type);
+            while (!queue.isEmpty() && (info == null || subs == null)) {
+                Class<?> cur = queue.removeFirst();
+                if (!seen.add(cur)) continue;
+                if (cur != type) {
+                    if (info == null) {
+                        info = cur.getAnnotation(com.fasterxml.jackson.annotation.JsonTypeInfo.class);
+                        if (info != null) inherited = true;
+                    }
+                    if (subs == null) {
+                        subs = cur.getAnnotation(com.fasterxml.jackson.annotation.JsonSubTypes.class);
+                        if (subs != null) inherited = true;
+                    }
+                }
+                Class<?> sup = cur.getSuperclass();
+                if (sup != null && sup != Object.class) queue.addLast(sup);
+                for (Class<?> iface : cur.getInterfaces()) queue.addLast(iface);
+            }
+        }
         if (info == null) return null;
         if (info.use() != com.fasterxml.jackson.annotation.JsonTypeInfo.Id.NAME) return null;
         boolean existingProperty;
@@ -621,11 +717,10 @@ public class JacksonAnnotationBridge implements AnnotationBridge {
         String property = info.property();
         // Jackson defaults the discriminator to "@type" (issue #293).
         if (property == null || property.isEmpty()) property = "@type";
-        com.fasterxml.jackson.annotation.JsonSubTypes subs =
-                type.getAnnotation(com.fasterxml.jackson.annotation.JsonSubTypes.class);
         if (subs == null || subs.value().length == 0) return null;
         var wireToSub = new java.util.LinkedHashMap<String, Class<?>>();
         for (var sub : subs.value()) {
+            if (inherited && !type.isAssignableFrom(sub.value())) continue;
             // Primary wire name first (serialization discriminator), then
             // aliases. `name` wins over @JsonTypeName; names-only subtypes
             // use their first alias as primary and never synthesize the
@@ -650,7 +745,55 @@ public class JacksonAnnotationBridge implements AnnotationBridge {
                 }
             }
         }
+        if (wireToSub.isEmpty()) return null;
         return new io.hyperfoil.tools.jjq.mapper.PolyConfig(property, wireToSub, existingProperty);
+    }
+
+    @Override
+    public Class<?> resolveDeserializeAs(AnnotatedElement element) {
+        return reflectJsonDeserializeClassMember(element, "as");
+    }
+
+    @Override
+    public Class<?> resolveDeserializeContentAs(AnnotatedElement element) {
+        return reflectJsonDeserializeClassMember(element, "contentAs");
+    }
+
+    private static Class<?> reflectJsonDeserializeClassMember(AnnotatedElement element, String member) {
+        if (element instanceof Class<?> cls) {
+            for (Class<?> level = cls; level != null && level != Object.class;
+                    level = level.getSuperclass()) {
+                Class<?> found = readJsonDeserializeClassMember(level, member);
+                if (found != null) return found;
+            }
+            return null;
+        }
+        for (AnnotatedElement candidate : selfThenAccessors(element)) {
+            Class<?> found = readJsonDeserializeClassMember(candidate, member);
+            if (found != null) return found;
+        }
+        return null;
+    }
+
+    private static Class<?> readJsonDeserializeClassMember(AnnotatedElement target, String member) {
+        for (java.lang.annotation.Annotation ann : target.getAnnotations()) {
+            if (!ann.annotationType().getSimpleName().equals("JsonDeserialize")) continue;
+            java.lang.reflect.Method m;
+            try {
+                m = ann.annotationType().getMethod(member);
+            } catch (NoSuchMethodException e) {
+                continue;
+            }
+            try {
+                Object value = m.invoke(ann);
+                if (value instanceof Class<?> c && c != Void.class) return c;
+                return null;
+            } catch (ReflectiveOperationException e) {
+                throw new io.hyperfoil.tools.jjq.mapper.JqMapperException(
+                        "Cannot read @JsonDeserialize(" + member + ") on " + target, e);
+            }
+        }
+        return null;
     }
 
     @Override
@@ -729,12 +872,38 @@ public class JacksonAnnotationBridge implements AnnotationBridge {
 
     @Override
     public java.lang.reflect.Method resolveAnySetter(Class<?> type) {
-        for (java.lang.reflect.Method m : type.getMethods()) {
-            JsonAnySetter ann = m.getAnnotation(JsonAnySetter.class);
-            if (ann != null && ann.enabled()
-                    && m.getParameterCount() == 2
-                    && m.getParameterTypes()[0] == String.class) {
-                return m;
+        var seen = new java.util.HashSet<String>();
+        for (Class<?> level = type; level != null && level != Object.class;
+                level = level.getSuperclass()) {
+            for (java.lang.reflect.Method m : level.getDeclaredMethods()) {
+                if (m.isSynthetic() || m.isBridge()
+                        || java.lang.reflect.Modifier.isStatic(m.getModifiers())
+                        || m.getParameterCount() != 2
+                        || m.getParameterTypes()[0] != String.class) {
+                    continue;
+                }
+                boolean isPrivate = java.lang.reflect.Modifier.isPrivate(m.getModifiers());
+                String sig = m.getName() + "(" + m.getParameterTypes()[1].getName() + ")";
+                if (!isPrivate && !seen.add(sig)) continue;
+                JsonAnySetter ann = m.getAnnotation(JsonAnySetter.class);
+                if (ann != null && ann.enabled()) {
+                    return m;
+                }
+            }
+        }
+        return null;
+    }
+
+    @Override
+    public java.lang.reflect.Field resolveAnySetterField(Class<?> type) {
+        for (Class<?> level = type; level != null && level != Object.class;
+                level = level.getSuperclass()) {
+            for (Field f : level.getDeclaredFields()) {
+                JsonAnySetter ann = f.getAnnotation(JsonAnySetter.class);
+                if (ann != null && ann.enabled()
+                        && !java.lang.reflect.Modifier.isStatic(f.getModifiers())) {
+                    return f;
+                }
             }
         }
         return null;
@@ -742,10 +911,36 @@ public class JacksonAnnotationBridge implements AnnotationBridge {
 
     @Override
     public java.lang.reflect.Method resolveAnyGetter(Class<?> type) {
-        for (java.lang.reflect.Method m : type.getMethods()) {
-            JsonAnyGetter ann = m.getAnnotation(JsonAnyGetter.class);
-            if (ann != null && ann.enabled() && m.getParameterCount() == 0) {
-                return m;
+        var seen = new java.util.HashSet<String>();
+        for (Class<?> level = type; level != null && level != Object.class;
+                level = level.getSuperclass()) {
+            for (java.lang.reflect.Method m : level.getDeclaredMethods()) {
+                if (m.isSynthetic() || m.isBridge()
+                        || java.lang.reflect.Modifier.isStatic(m.getModifiers())
+                        || m.getParameterCount() != 0) {
+                    continue;
+                }
+                boolean isPrivate = java.lang.reflect.Modifier.isPrivate(m.getModifiers());
+                if (!isPrivate && !seen.add(m.getName())) continue;
+                JsonAnyGetter ann = m.getAnnotation(JsonAnyGetter.class);
+                if (ann != null && ann.enabled()) {
+                    return m;
+                }
+            }
+        }
+        return null;
+    }
+
+    @Override
+    public java.lang.reflect.Field resolveAnyGetterField(Class<?> type) {
+        for (Class<?> level = type; level != null && level != Object.class;
+                level = level.getSuperclass()) {
+            for (Field f : level.getDeclaredFields()) {
+                JsonAnyGetter ann = f.getAnnotation(JsonAnyGetter.class);
+                if (ann != null && ann.enabled()
+                        && !java.lang.reflect.Modifier.isStatic(f.getModifiers())) {
+                    return f;
+                }
             }
         }
         return null;
@@ -1005,6 +1200,7 @@ public class JacksonAnnotationBridge implements AnnotationBridge {
                 "com.fasterxml.jackson.annotation.JsonManagedReference",
                 "com.fasterxml.jackson.annotation.JsonEnumDefaultValue",
                 "com.fasterxml.jackson.annotation.JsonFormat",
+                "com.fasterxml.jackson.annotation.JsonGetter",
                 "com.fasterxml.jackson.annotation.JsonIdentityInfo",
                 "com.fasterxml.jackson.annotation.JsonIgnore",
                 "com.fasterxml.jackson.annotation.JsonIgnoreProperties",
@@ -1013,11 +1209,13 @@ public class JacksonAnnotationBridge implements AnnotationBridge {
                 "com.fasterxml.jackson.annotation.JsonRawValue",
                 "com.fasterxml.jackson.annotation.JsonRootName",
                 "com.fasterxml.jackson.annotation.JsonPropertyOrder",
+                "com.fasterxml.jackson.annotation.JsonSetter",
                 "com.fasterxml.jackson.annotation.JsonSubTypes",
                 "com.fasterxml.jackson.annotation.JsonTypeInfo",
                 "com.fasterxml.jackson.annotation.JsonTypeName",
                 "com.fasterxml.jackson.annotation.JsonUnwrapped",
                 "com.fasterxml.jackson.annotation.JsonValue",
+                "com.fasterxml.jackson.annotation.JsonView",
                 "com.fasterxml.jackson.databind.annotation.JsonDeserialize",
                 "com.fasterxml.jackson.databind.annotation.JsonNaming",
                 "com.fasterxml.jackson.databind.annotation.JsonPOJOBuilder",

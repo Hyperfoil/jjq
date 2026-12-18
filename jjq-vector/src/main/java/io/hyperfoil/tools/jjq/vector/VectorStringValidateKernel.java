@@ -20,8 +20,13 @@ import jdk.incubator.vector.VectorSpecies;
  */
 public final class VectorStringValidateKernel implements JsonStringValidateKernel {
 
-    private static final VectorSpecies<Byte> SPECIES = VectorSupport.preferredSpecies();
+    private static final VectorSpecies<Byte> SPECIES = blockSpecies();
     private static final int STEP = SPECIES.length();
+
+    private static VectorSpecies<Byte> blockSpecies() {
+        VectorSpecies<Byte> preferred = VectorSupport.preferredSpecies();
+        return preferred.length() <= 64 ? preferred : ByteVector.SPECIES_512;
+    }
 
     @Override
     public boolean isEnabled() {

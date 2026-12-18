@@ -4,6 +4,73 @@
 
 ### Changes
 
+- `jjq-core` / `jjq-cli` / `jjq-vector`: pre-0.3.1 correctness fixes and API additions.
+  - `jjq-core`: stripped leading UTF-8 BOM in `JqValues.parseAll(byte[], int, int)`;
+    added `parseStrict(byte[], int, int)`, `parseStrict(InputStream[, ParseOptions])`,
+    `parseDocument(InputStream)`, and `parseDocumentStrict(String|InputStream[, ParseOptions])`;
+    fixed `abs` and `length` across all VM and registry dispatch paths (`Long.MIN_VALUE`
+    overflow, >64-bit `BigInteger`, non-number passthrough for `map(abs)`, and exact
+    upstream `jq` negative-zero parity: `abs(-0.0) == -0.0`, `length(-0.0) == 0.0`);
+    fixed `BytOutput.toByteArray()` aliasing on reusable buffers; fixed post-0.3.0
+    performance regressions (#316, #317).
+  - `jjq-cli`: implemented `-c -S` sorted compact output, `-c -C` compact container
+    colors, `--` end-of-options separator, argument bounds checks, `-f` positional
+    file handling, `-e` exit-code truthiness on last output (`0`/`1`/`4`), `-R` CRLF
+    and trailing-empty fixes, and direct `JqYaml.toYaml(value, out, options)` + byte-direct
+    YAML input streaming.
+  - `jjq-vector`: moved JMH dependencies and benchmarks to `test` scope so `jjq-vector`
+    ships without compile-scope JMH references; added `--add-modules=jdk.incubator.vector`
+    for Javadoc generation; capped SIMD block species to `SPECIES_512` to prevent
+    `long` bitmask overflow on wider SVE/AVX registers.
+- `jjq-xml`: native byte-based `XmlParser` replacing StAX (#321) plus pre-0.3.1
+  emission and safety features.
+  - `XmlParser` parses UTF-8/BOM/encoding-declared bytes directly into `JqValue` with
+    zero `java.xml`/Xerces runtime overhead (**2.4–3.0x faster** than Jackson 3 XML,
+    **3.1–3.9x faster** than JDK DOM, with 2.4–3.2x lower allocation).
+  - Added `XmlEmitOptions` (`DEFAULT`, `PRETTY`, `withIndentWidth`, `withXmlDeclaration`),
+    configurable `XmlOptions.maxDepth`, `JqXml.parse(Reader)` / `toXml(Writer)` overloads,
+    `JqXmlException` `Throwable cause` preservation, BOM stripping in `parse(String)`,
+    `COERCE_NUMBERS` double-overflow fallback to `BigDecimal`, scalar number/boolean
+    emission in `@attr` and `#text`, root `JqArray` rejection, attribute `\t`/`\n`/`\r`
+    and text `\r` escaping, and XML 1.0 illegal-character / unpaired-surrogate rejection.
+- `jjq-yaml`: native byte-based YAML parser optimizations (#320) plus emitter and
+  API improvements.
+  - Fused line scanning, depth-indexed schema key sharing, deferred strings, and
+    direct integer/decimal parsing achieve **7.2–9.7x** faster parsing than Jackson 3
+    YAML and **10.4–15.6x** faster than SnakeYAML 2.6 with **10–30x** less allocation.
+  - Fixed `YamlEmitter` sequence-of-mappings indentation for all `indentWidth` (1–10),
+    removed trailing spaces and spurious blank lines, added `HybridPool<StringBuilder>`
+    and direct `BytOutput` emission (`JqYaml.toYamlBytes`, `toYaml(BytOutput)`), multi-doc
+    emission (`toYamlAll`, `toYamlAllBytes`, `toYamlAll(OutputStream|Writer)`), missing
+    `byte[]` overloads on `JqYaml` (`parseAll`, `parseAllAsArray`, `fromYaml`), and
+    `YamlMapper` byte-direct reading plus `readValue(byte[]|Reader)`, `writeValueAsBytes`,
+    `writeValue(OutputStream|Writer)`, and `YamlEmitOptions` support.
+  - Fixed `YamlParser` null-defaulted constructors and plain-scalar quoting of `: `,
+    `:\t`, trailing `:`, and `...` document-end markers.
+- `jjq-mapper` / `jjq-mapper-jackson` / `jjq-mapper-jsonb` / `jjq-mapper-processor`:
+  - Added `JqInclude.Include.NON_ABSENT` (and Jackson `JsonInclude.Include.NON_ABSENT`)
+    omitting `null`, empty `Optional*`, and `AtomicReference(null)` while keeping `""`/`[]`/`{}`.
+  - Added full `TypeToken<T>` convenience overloads on `JqMapper` and
+    `writeJson(Object, Type, Writer)`.
+  - Fixed `JqMapper.fromJson`/`fromJsonStrict` with `Class<T>` for scalars, collections,
+    maps, JDK types, `Object`, `JqValue`, and reference arrays; fixed `Builder.build()`
+    so `addMixIn`/`registerConverter`/bridge type converters override pre-registered
+    `GeneratedMapping` and `EnumBinding`; fixed container `DirectReader` converter bypass;
+    fixed declared-type `toJson`/`toJsonBytes`/`writeJson` to honor `wrapRootValue` and
+    `prettyPrint`; capped `secureMappers` cache at 128 entries.
+  - `jjq-mapper-jackson`: added `@JsonGetter`/`@JsonSetter` (field-backed and standalone),
+    `@JsonDeserialize(as, contentAs)`, `@JsonAnySetter`/`@JsonAnyGetter` on `Map` fields
+    and non-public methods (respecting subclass `enabled = false` overrides),
+    `@JsonAutoDetect(fieldVisibility = NONE)`, superclass/interface `@JsonTypeInfo`/
+    `@JsonSubTypes` lookup, and `JsonView`/`JsonGetter`/`JsonSetter` in `annotationNames()`.
+  - `jjq-mapper-jsonb`: enabled package-private `@JsonbCreator` factory methods via
+    `getDeclaredMethods()`.
+  - `jjq-mapper-processor`: honored `@JsonIgnoreProperties(ignoreUnknown = true)` in
+    generated mappings and direct readers, supported `NON_ABSENT`, walked superclasses
+    for getter suppression, and routed `@JsonValue`, `@JsonGetter`/`@JsonSetter`,
+    `@JsonDeserialize(as/contentAs)`, field `@JsonAnySetter`/`@JsonAnyGetter`,
+    non-default `@JsonAutoDetect(fieldVisibility)`, and `@JsonbTypeSerializer`/
+    `@JsonbTypeDeserializer` cleanly to the reflection path.
 - `jjq-yaml`: YAML 1.2 plain-scalar quote handling (issue #319). A `'` or
   `"` inside a plain scalar is now an ordinary character and no longer
   suppresses the `: ` mapping-separator or ` #` comment rules. Inputs such as
@@ -28,15 +95,37 @@
   serializers/deserializers via JSON-P API-only tree adapters, JSON-P value
   binding, optionals, generics, polymorphic type-info chains, and validation
   rules (transient conflicts, duplicate names, creator constraints). The
-  official `jakarta.json.bind:jakarta.json.bind-tck:3.0.4` runs via Surefire
-  `dependenciesToScan` at **292 tests, 0 failures, 0 errors, 6 upstream
-  `@Disabled` skips**; CDI-only TCK tests and signature tests are excluded
-  from the standalone runner and documented in `jjq-jsonb/README.md`.
+  official `jakarta.json.bind:jakarta.json.bind-tck:3.0.4` runs with **zero
+  exclusions across all 42/42 TCK classes (295 tests: 294 via Surefire including
+  Weld SE CDI tests + `JSONBSigTest` via Failsafe, 0 failures, 0 errors, 6 upstream
+  `@Disabled` skips)**.
   `jjq-quarkus` now ships the provider, registers a non-default CDI `Jsonb`
   producer honoring `JsonbConfigCustomizer` beans, wires ArC injection for
-  adapter/serializer/deserializer components (CDI creator SPI), and
-  registers provider/component services for native image. Added
-  `JsonbProviderBenchmark` (jjq-jsonb vs Yasson 3 vs Jackson 3).
+  adapter/serializer/deserializer components (CDI creator SPI), registers
+  provider/component services for native image, and accelerates both
+  `quarkus-rest-jsonb` (direct Vert.x buffer `JjqJsonbServerMessageBodyWriter`/
+  `Reader`) and `quarkus-rest-client-jsonb` (`JjqJsonbClientMessageBodyWriter`/
+  `Reader`) with build-time Gizmo 2 serialization mappings and direct readers
+  (`JjqJsonbGeneratedRegistry`). Added `JsonbProviderBenchmark` (jjq-jsonb vs
+  Yasson 3 vs Jackson 3) and optimized `jjq-jsonb` to performance parity with
+  `jjq-mapper`.
+  Pre-0.3.1 JSON-B & Quarkus additions and fixes: field-level and directional
+  getter/setter `@JsonbDateFormat` (including `##time-in-millis` and custom
+  locales) now work under default `JsonbConfig`; `JjqJsonb.toJson(..., Writer)`
+  streams directly via `JqMapper.writeJson`; `toJson(Object, Type, OutputStream|Writer)`
+  validates non-null `runtimeType`; `fromJsonBytes`/`writeToBuffer` accept explicit
+  transport charsets and compact NDJSON framing without double decoding;
+  `quarkus-rest-client-jsonb` auto-disables `quarkus.jjq.rest-replacement` when unset
+  so JSON-B client providers own non-`@JqMapped` client DTOs; exposed 7 missing
+  `quarkus.jjq.*` properties (`accept-case-insensitive-properties`,
+  `read-unknown-enum-values-as-null`, `accept-single-value-as-array`,
+  `order-map-entries-by-keys`, `sort-properties-alphabetically`, `wrap-root-value`,
+  `unwrap-root-value`); added `JqValue` subtype validation (HTTP 400 /
+  `ProcessingException`) and request-header charset handling to `JqValue` readers;
+  fixed `JjqProcessor.devUiCard` for non-REST apps (`Optional<JjqEndpointReportBuildItem>`);
+  added native-image reflection for package-level `@JsonbTypeSerializer`/
+  `@JsonbTypeDeserializer`; and updated OpenAPI schema generation to unwrap
+  `Optional<T>`/`AtomicReference<T>` and map `byte[]`/`char[]` to `"string"`.
   Follow-up review fixes: directional `JsonbSerializer`/`JsonbDeserializer`
   handling (one-sided converters use default binding for the missing
   direction, and config/annotation serializer/deserializer pairs merge per

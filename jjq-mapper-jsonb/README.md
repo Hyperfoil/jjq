@@ -41,10 +41,10 @@ JqMapper mapper = JqMapper.builder()
 | `@JsonbProperty(nillable = true)` | Serialize nulls for the property (`@JqInclude(ALWAYS)`) |
 | `@JsonbTransient` | Field exclusion; getter-only/setter-only split serialization and deserialization |
 | `@JsonbNillable` | Null inclusion per field, type hierarchy, and package |
-| `@JsonbCreator` | Creator method or constructor |
+| `@JsonbCreator` | Creator method or constructor (including package-private factory methods) |
 | `@JsonbTypeInfo` / `@JsonbSubtype` | Discriminator-based polymorphism (default `@type` key) |
 | `@JsonbPropertyOrder` | Serialization order (Java property names translated to wire names) |
-| `@JsonbDateFormat` | Date/time pattern and locale on field, accessor, type, or package (`##time-in-millis` fails fast) |
+| `@JsonbDateFormat` | Date/time pattern and locale on field, accessor, type, or package (`##time-in-millis` supported in `jjq-jsonb`; fails fast in standalone `JqMapper`) |
 | `@JsonbTypeAdapter` | `JsonbAdapter<Original, Adapted>` field/type/package conversion |
 | `@JsonbVisibility` | Custom `PropertyVisibilityStrategy` for fields and accessors |
 | `@JsonbNumberFormat` | `DecimalFormat` string formatting/parsing for numeric properties |
@@ -85,7 +85,7 @@ public class JqMapperProducer {
 
 ## Dependencies
 
-This module depends only on `jakarta.json.bind-api` (the annotation API, not a JSON-B implementation). Compatible with Jakarta JSON-B 3.0+ as bundled by Quarkus 3.x.
+This module depends only on `jakarta.json.bind-api` (the annotation API, not a JSON-B implementation). Compatible with Jakarta JSON-B 3.0+ as bundled by Quarkus 3.x and 4.x.
 
 ## Works With
 

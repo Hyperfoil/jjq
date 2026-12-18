@@ -397,13 +397,11 @@ class JqYamlTest {
         assertEquals("""
                 items:
                   - name: a
-                    labels:\s
+                    labels:
                       app: demo
-                    ports:\s
+                    ports:
                     - 8080
-                """, yaml.lines()
-                        .filter(l -> !l.isBlank())
-                        .collect(java.util.stream.Collectors.joining("\n")) + "\n");
+                """, yaml);
         JqValue reparsed = JqYaml.parse(yaml);
         assertEquals(reparsed.toJsonString(), value.toJsonString());
     }

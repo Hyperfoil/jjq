@@ -55,8 +55,20 @@ public final class JjqMain {
 
     private void parseArgs(String[] args) {
         int i = 0;
+        boolean endOfOptions = false;
         while (i < args.length) {
             String arg = args[i];
+            if (endOfOptions) {
+                if (filter == null && fromFile == null) filter = arg;
+                else files.add(arg);
+                i++;
+                continue;
+            }
+            if (arg.equals("--")) {
+                endOfOptions = true;
+                i++;
+                continue;
+            }
             switch (arg) {
                 case "-c", "--compact-output" -> compactOutput = true;
                 case "-r", "--raw-output" -> rawOutput = true;
@@ -68,27 +80,37 @@ public final class JjqMain {
                 case "-P", "--parallel" -> parallel = true;
                 case "--unbuffered" -> unbuffered = true;
                 case "--threads" -> {
-                    if (i + 1 >= args.length) {
-                        System.err.println("jjq: --threads takes a number");
-                        System.exit(2);
-                    }
-                    i++;
-                    threads = parseThreads(args[i]);
+                    requireArg(args, i, 1, "--threads takes a number");
+                    threads = parseThreads(args[++i]);
                 }
                 case "--tab" -> { tab = true; indent = 1; }
-                case "--indent" -> { i++; indent = Integer.parseInt(args[i]); }
-                case "--input-format" -> { i++; inputFormat = parseFormat(args[i], "--input-format"); }
-                case "--output-format" -> { i++; outputFormat = parseFormat(args[i], "--output-format"); }
+                case "--indent" -> {
+                    requireArg(args, i, 1, "--indent takes a number");
+                    indent = parseIndent(args[++i]);
+                }
+                case "--input-format" -> {
+                    requireArg(args, i, 1, "--input-format takes a format");
+                    inputFormat = parseFormat(args[++i], "--input-format");
+                }
+                case "--output-format" -> {
+                    requireArg(args, i, 1, "--output-format takes a format");
+                    outputFormat = parseFormat(args[++i], "--output-format");
+                }
                 case "-j", "--join-output" -> joinOutput = true;
                 case "-C", "--color-output" -> { colorOutput = true; monochromeOutput = false; }
                 case "-M", "--monochrome-output" -> { monochromeOutput = true; colorOutput = false; }
-                case "-f", "--from-file" -> { i++; fromFile = args[i]; }
+                case "-f", "--from-file" -> {
+                    requireArg(args, i, 1, "--from-file takes a path");
+                    fromFile = args[++i];
+                }
                 case "--arg" -> {
+                    requireArg(args, i, 2, "--arg takes a name and value");
                     String name = args[++i];
                     String value = args[++i];
                     argVars.put(name, value);
                 }
                 case "--argjson" -> {
+                    requireArg(args, i, 2, "--argjson takes a name and JSON value");
                     String name = args[++i];
                     String json = args[++i];
                     argJsonVars.put(name, json);
@@ -100,7 +122,7 @@ public final class JjqMain {
                         System.err.println("Unknown option: " + arg);
                         System.exit(2);
                     }
-                    if (filter == null) {
+                    if (filter == null && fromFile == null) {
                         filter = arg;
                     } else {
                         files.add(arg);
@@ -112,6 +134,9 @@ public final class JjqMain {
 
         // If --from-file is specified, read filter from file
         if (fromFile != null) {
+            if (filter != null) {
+                files.add(0, filter);
+            }
             try {
                 filter = Files.readString(Path.of(fromFile), StandardCharsets.UTF_8).trim();
             } catch (IOException e) {
@@ -124,6 +149,25 @@ public final class JjqMain {
             System.err.println("jjq - commandline JSON processor");
             System.err.println("Usage: jjq [OPTIONS] FILTER [FILE...]");
             System.exit(2);
+        }
+    }
+
+    private static void requireArg(String[] args, int i, int needed, String message) {
+        if (i + needed >= args.length) {
+            System.err.println("jjq: " + message);
+            System.exit(2);
+        }
+    }
+
+    private static int parseIndent(String value) {
+        try {
+            int n = Integer.parseInt(value);
+            if (n < 0 || n > 10) throw new NumberFormatException();
+            return n;
+        } catch (NumberFormatException e) {
+            System.err.println("jjq: --indent takes a number between 0 and 10, was: " + value);
+            System.exit(2);
+            throw new AssertionError("unreachable");
         }
     }
 
@@ -207,6 +251,7 @@ public final class JjqMain {
 
             boolean[] anyOutput = {false};
             boolean[] firstOutput = {true};
+            boolean[] lastTruthy = {false};
 
             if (streamingJson) {
                 // True streaming JSON path: O(single-record) memory, zero double
@@ -216,27 +261,27 @@ public final class JjqMain {
                         && !program.referencesBuiltin("debug")
                         && !program.referencesBuiltin("stderr");
                 if (files.isEmpty()) {
-                    streamJson(program, System.in, hasEnv, env, output, anyOutput, firstOutput);
+                    streamJson(program, System.in, hasEnv, env, output, anyOutput, firstOutput, lastTruthy);
                 } else {
                     for (String file : files) {
                         if (file.equals("-")) {
-                            streamJson(program, System.in, hasEnv, env, output, anyOutput, firstOutput);
+                            streamJson(program, System.in, hasEnv, env, output, anyOutput, firstOutput, lastTruthy);
                         } else {
                             Path path = Path.of(file);
                             if (parallelJson && Files.isRegularFile(path)) {
                                 long size = Files.size(path);
                                 if (size >= ParallelNdjson.MIN_FILE_SIZE) {
                                     long resume = ParallelNdjson.run(path, size, workerThreads,
-                                            program, hasEnv, initialVars, formatter, output, anyOutput);
+                                            program, hasEnv, initialVars, formatter, output, anyOutput, lastTruthy);
                                     if (resume < size) {
                                         streamFileFrom(program, path, resume, hasEnv, env,
-                                                output, anyOutput, firstOutput);
+                                                output, anyOutput, firstOutput, lastTruthy);
                                     }
                                     continue;
                                 }
                             }
                             try (InputStream in = Files.newInputStream(path)) {
-                                streamJson(program, in, hasEnv, env, output, anyOutput, firstOutput);
+                                streamJson(program, in, hasEnv, env, output, anyOutput, firstOutput, lastTruthy);
                             }
                         }
                     }
@@ -246,12 +291,19 @@ public final class JjqMain {
                 List<JqValue> results = program.applyAll(inputs, env);
                 for (JqValue result : results) {
                     anyOutput[0] = true;
+                    lastTruthy[0] = result.isTruthy();
                     output.writeValue(result, firstOutput[0]);
                     firstOutput[0] = false;
                 }
             }
 
-            exitCode = (exitStatus && !anyOutput[0]) ? 4 : 0;
+            if (!exitStatus) {
+                exitCode = 0;
+            } else if (!anyOutput[0]) {
+                exitCode = 4;
+            } else {
+                exitCode = lastTruthy[0] ? 0 : 1;
+            }
         } catch (Exception e) {
             System.err.println("jjq: error: " + errorMessage(e));
             exitCode = 5;
@@ -273,10 +325,12 @@ public final class JjqMain {
     }
 
     private void streamJson(JqProgram program, InputStream in, boolean hasEnv, Environment env,
-                            CliOutput output, boolean[] anyOutput, boolean[] firstOutput) throws IOException {
+                            CliOutput output, boolean[] anyOutput, boolean[] firstOutput,
+                            boolean[] lastTruthy) throws IOException {
         if (!hasEnv) {
             program.applyStream(in, result -> {
                 anyOutput[0] = true;
+                lastTruthy[0] = result.isTruthy();
                 try {
                     output.writeValue(result, firstOutput[0]);
                 } catch (IOException e) {
@@ -291,6 +345,7 @@ public final class JjqMain {
         while ((input = reader.nextValue()) != null) {
             for (JqValue result : program.applyAll(input, env)) {
                 anyOutput[0] = true;
+                lastTruthy[0] = result.isTruthy();
                 output.writeValue(result, firstOutput[0]);
                 firstOutput[0] = false;
             }
@@ -298,12 +353,13 @@ public final class JjqMain {
     }
 
     private void streamFileFrom(JqProgram program, Path path, long offset, boolean hasEnv, Environment env,
-                                CliOutput output, boolean[] anyOutput, boolean[] firstOutput) throws IOException {
+                                CliOutput output, boolean[] anyOutput, boolean[] firstOutput,
+                                boolean[] lastTruthy) throws IOException {
         try (FileChannel channel = FileChannel.open(path, StandardOpenOption.READ)) {
             channel.position(offset);
             InputStream in = Channels.newInputStream(channel);
             try {
-                streamJson(program, in, hasEnv, env, output, anyOutput, firstOutput);
+                streamJson(program, in, hasEnv, env, output, anyOutput, firstOutput, lastTruthy);
             } catch (IllegalArgumentException e) {
                 if (offset > 0) {
                     // Parallel NDJSON resumes at a failed chunk boundary; rebase
@@ -386,13 +442,9 @@ public final class JjqMain {
                         inputs.addAll(JqValues.parseAll(in));
                     }
                 } else if (rawInput) {
-                    String content = Files.readString(Path.of(file), StandardCharsets.UTF_8);
-                    for (String line : content.split("\n", -1)) {
-                        inputs.add(JqString.of(line));
-                    }
+                    addRawLines(Files.readString(Path.of(file), StandardCharsets.UTF_8), inputs);
                 } else if (yamlInput()) {
-                    String content = Files.readString(Path.of(file), StandardCharsets.UTF_8);
-                    inputs.addAll(JqYaml.parseAll(content));
+                    inputs.addAll(JqYaml.parseAll(Files.readAllBytes(Path.of(file))));
                 } else {
                     try (InputStream in = Files.newInputStream(Path.of(file))) {
                         inputs.add(JqXml.parse(in));
@@ -410,21 +462,33 @@ public final class JjqMain {
 
     private List<JqValue> readValuesFromStream(InputStream in) throws IOException {
         if (rawInput) {
-            String content = new String(in.readAllBytes(), StandardCharsets.UTF_8);
             var result = new ArrayList<JqValue>();
-            for (String line : content.split("\n", -1)) {
-                result.add(JqString.of(line));
-            }
+            addRawLines(new String(in.readAllBytes(), StandardCharsets.UTF_8), result);
             return result;
         }
         if (xmlInput()) {
             return List.of(JqXml.parse(in));
         }
         if (yamlInput()) {
-            String content = new String(in.readAllBytes(), StandardCharsets.UTF_8);
-            return JqYaml.parseAll(content);
+            return JqYaml.parseAll(in);
         }
         return JqValues.parseAll(in);
+    }
+
+    private static void addRawLines(String content, List<JqValue> out) {
+        int len = content.length();
+        int lineStart = 0;
+        for (int i = 0; i < len; i++) {
+            if (content.charAt(i) == '\n') {
+                int lineEnd = (i > lineStart && content.charAt(i - 1) == '\r') ? i - 1 : i;
+                out.add(JqString.of(content.substring(lineStart, lineEnd)));
+                lineStart = i + 1;
+            }
+        }
+        if (lineStart < len) {
+            int lineEnd = content.charAt(len - 1) == '\r' ? len - 1 : len;
+            out.add(JqString.of(content.substring(lineStart, lineEnd)));
+        }
     }
 
     private void printHelp() {

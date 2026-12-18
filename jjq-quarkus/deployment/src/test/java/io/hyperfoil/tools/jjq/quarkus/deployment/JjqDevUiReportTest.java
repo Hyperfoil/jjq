@@ -6,6 +6,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
+
+import io.quarkus.deployment.pkg.builditem.CurateOutcomeBuildItem;
 
 import org.junit.jupiter.api.Test;
 
@@ -68,5 +71,18 @@ class JjqDevUiReportTest {
         assertEquals(3, card.getCardTexts().size());
         assertEquals(1, card.getPages().size());
         assertFalse(card.getCardTexts().get(1).getStaticText().isEmpty());
+    }
+
+    @Test
+    void devUiCardAcceptsOptionalEndpointReportForNonRestApps() throws Exception {
+        // Non-REST apps do not produce JjqEndpointReportBuildItem; devUiCard must accept Optional.
+        assertEquals(CardPageBuildItem.class,
+                JjqProcessor.class.getDeclaredMethod("devUiCard",
+                        CurateOutcomeBuildItem.class, List.class, List.class, List.class,
+                        Optional.class).getReturnType());
+        CardPageBuildItem card = JjqProcessor.createDevUiCard(MAPPED, POLY,
+                READERS, List.of(), BRIDGES);
+        assertEquals("0 served | 0 declined | 0 unverifiable",
+                card.getCardTexts().get(1).getStaticText());
     }
 }

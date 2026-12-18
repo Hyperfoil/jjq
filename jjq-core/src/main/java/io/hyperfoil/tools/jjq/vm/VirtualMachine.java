@@ -728,7 +728,7 @@ public final class VirtualMachine {
             case BUILTIN_LENGTH -> {
                 if (val instanceof JqNumber n) {
                     if (n.isNaN() || n.isInfinite()) push(JqNumber.of(Math.abs(n.doubleValue())));
-                    else if (n.isIntegral()) push(JqNumber.of(Math.abs(n.longValue())));
+                    else if (n.isLongBacked() && n.longValue() != Long.MIN_VALUE) push(JqNumber.of(Math.abs(n.longValue())));
                     else push(JqNumber.of(n.decimalValue().abs()));
                 } else {
                     push(JqNumber.of(val.length()));
@@ -832,7 +832,7 @@ public final class VirtualMachine {
                     // abs(-0.0) is -0.0 in jq (x is not < 0, returned unchanged).
                     if (n.isNegativeZero()) push(n);
                     else if (n.isNaN() || n.isInfinite()) push(JqNumber.of(Math.abs(n.doubleValue())));
-                    else if (n.isIntegral()) push(JqNumber.of(Math.abs(n.longValue())));
+                    else if (n.isLongBacked() && n.longValue() != Long.MIN_VALUE) push(JqNumber.of(Math.abs(n.longValue())));
                     else push(JqNumber.of(n.decimalValue().abs()));
                 } else if (val instanceof JqNull) push(JqNull.NULL);
                 else push(val);
@@ -1218,7 +1218,7 @@ public final class VirtualMachine {
                     JqValue v = pop();
                     if (v instanceof JqNumber n) {
                         if (n.isNaN() || n.isInfinite()) push(JqNumber.of(Math.abs(n.doubleValue())));
-                        else if (n.isIntegral()) push(JqNumber.of(Math.abs(n.longValue())));
+                        else if (n.isLongBacked() && n.longValue() != Long.MIN_VALUE) push(JqNumber.of(Math.abs(n.longValue())));
                         else push(JqNumber.of(n.decimalValue().abs()));
                     } else {
                         push(JqNumber.of(v.length()));
@@ -1256,8 +1256,14 @@ public final class VirtualMachine {
                 }
                 case BUILTIN_ABS -> {
                     JqValue v = pop();
-                    if (v instanceof JqNumber n) push(JqNumber.of(Math.abs(n.doubleValue())));
-                    else throw new JqException(v.type().jqName() + " cannot be made absolute");
+                    if (v instanceof JqNumber n) {
+                        if (n.isNegativeZero()) push(n);
+                        else if (n.isNaN() || n.isInfinite()) push(JqNumber.of(Math.abs(n.doubleValue())));
+                        else if (n.isLongBacked() && n.longValue() != Long.MIN_VALUE) push(JqNumber.of(Math.abs(n.longValue())));
+                        else push(JqNumber.of(n.decimalValue().abs()));
+                    } else {
+                        push(v);
+                    }
                 }
                 case BUILTIN_KEYS -> {
                     JqValue v = pop();

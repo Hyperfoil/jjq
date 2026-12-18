@@ -54,6 +54,7 @@ final class DirectReaderCodeGenerator {
                               JqMapperProcessor.AnyInfo anyInfo,
                               JqMapperProcessor.CreatorInfo creator,
                               List<String> required,
+                              boolean ignoreUnknown,
                               Predicate<String> mappedTypeNames,
                               Function<String, List<String[]>> enumWireResolver) {
         if (creator != null || (anyInfo != null && anyInfo.hasSetter())) return;
@@ -74,7 +75,7 @@ final class DirectReaderCodeGenerator {
             bindable.add(new FieldSpec(c.name(), c.jsonName(), c.aliases(), spec, null, i));
         }
         if (bindable.isEmpty() || bindable.size() > 64) return;
-        emitImpl(sb, recordSourceName, false, components, bindable, required, enumWireResolver);
+        emitImpl(sb, recordSourceName, false, components, bindable, required, ignoreUnknown, enumWireResolver);
     }
 
     /** Emit {@code directReader()} + {@code DirectReaderImpl} for a no-arg POJO if eligible. */
@@ -84,6 +85,7 @@ final class DirectReaderCodeGenerator {
                             JqMapperProcessor.CreatorInfo creator,
                             JqMapperProcessor.BuilderInfo builder,
                             List<String> required,
+                            boolean ignoreUnknown,
                             Predicate<String> mappedTypeNames,
                             Function<String, List<String[]>> enumWireResolver) {
         if (creator != null || builder != null || (anyInfo != null && anyInfo.hasSetter())) return;
@@ -104,7 +106,7 @@ final class DirectReaderCodeGenerator {
             bindable.add(new FieldSpec(p.name(), p.jsonName(), p.aliases(), spec, p.setterName(), -1));
         }
         if (bindable.isEmpty() || bindable.size() > 64) return;
-        emitImpl(sb, classSourceName, true, null, bindable, required, enumWireResolver);
+        emitImpl(sb, classSourceName, true, null, bindable, required, ignoreUnknown, enumWireResolver);
     }
 
     private static boolean isCleanWire(String s) {
@@ -225,6 +227,7 @@ final class DirectReaderCodeGenerator {
     private static void emitImpl(StringBuilder sb, String targetSourceName, boolean pojo,
                                  List<JqMapperProcessor.ComponentInfo> allRecordComponents,
                                  List<FieldSpec> bindable, List<String> required,
+                                 boolean ignoreUnknown,
                                  Function<String, List<String[]>> enumWireResolver) {
         // Verify all required wire names map to a bindable field slot
         int[] reqSlots = new int[required.size()];
@@ -361,7 +364,9 @@ final class DirectReaderCodeGenerator {
         }
         sb.append(loopInd).append("    if (_k < 0) {\n");
         sb.append(loopInd).append("        if (_k == io.hyperfoil.tools.jjq.value.JqValues.JqCursor.UNKNOWN_FIELD\n");
-        sb.append(loopInd).append("                && (_mapper == null || !_mapper.isFailOnUnknownProperties())\n");
+        if (!ignoreUnknown) {
+            sb.append(loopInd).append("                && (_mapper == null || !_mapper.isFailOnUnknownProperties())\n");
+        }
         sb.append(loopInd).append("                && _c.skipUnknownField()) {\n");
         sb.append(loopInd).append("            continue;\n");
         sb.append(loopInd).append("        }\n");

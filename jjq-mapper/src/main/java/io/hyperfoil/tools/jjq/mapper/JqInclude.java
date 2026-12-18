@@ -66,6 +66,14 @@ public @interface JqInclude {
         NON_NULL,
 
         /**
+         * Exclude fields with {@code null} values or absent reference values
+         * (empty {@code Optional}, {@code OptionalInt}, {@code OptionalLong},
+         * {@code OptionalDouble}, or {@code AtomicReference} holding {@code null}),
+         * while retaining empty strings, collections, and maps.
+         */
+        NON_ABSENT,
+
+        /**
          * Exclude fields with {@code null} values, empty strings ({@code ""}),
          * and empty collections.
          */

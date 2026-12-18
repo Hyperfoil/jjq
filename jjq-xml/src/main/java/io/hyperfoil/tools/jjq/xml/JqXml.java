@@ -6,6 +6,8 @@ import io.hyperfoil.tools.jjq.value.JqValue;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.Reader;
+import java.io.Writer;
 
 /**
  * XML parsing, querying support, and emission for {@link JqValue} trees
@@ -170,7 +172,32 @@ public final class JqXml {
     }
 
     /**
-     * Render a {@code JqValue} as XML.
+     * Parse a single XML document from a character Reader.
+     *
+     * @param reader the reader to read XML from (not closed)
+     * @return the parsed value, or {@code JqNull.NULL} for empty input
+     * @throws JqXmlException on malformed XML, DOCTYPE/entity use,
+     *         multiple roots, or nesting past {@link XmlOptions#DEFAULT_MAX_DEPTH}
+     */
+    public static JqValue parse(Reader reader) {
+        return parse(reader, XmlOptions.DEFAULT);
+    }
+
+    /**
+     * Parse a single XML document from a character Reader with explicit options.
+     *
+     * @param reader  the reader to read XML from (not closed)
+     * @param options parse options
+     * @return the parsed value, or {@code JqNull.NULL} for empty input
+     * @throws JqXmlException on malformed XML, DOCTYPE/entity use,
+     *         multiple roots, or nesting past {@code options.maxDepth()}
+     */
+    public static JqValue parse(Reader reader, XmlOptions options) {
+        return XmlParser.parse(reader, options);
+    }
+
+    /**
+     * Render a {@code JqValue} as compact XML.
      *
      * @param value a single-root-element object ({@code {"a": ...}})
      * @return the XML document (no XML declaration)
@@ -179,11 +206,25 @@ public final class JqXml {
      *         elements, or contains an invalid XML element/attribute name
      */
     public static String toXml(JqValue value) {
-        return XmlEmitter.toXml(value);
+        return XmlEmitter.toXml(value, XmlEmitOptions.DEFAULT);
     }
 
     /**
-     * Render a {@code JqValue} directly as UTF-8 XML bytes without building
+     * Render a {@code JqValue} as XML with explicit formatting options.
+     *
+     * @param value   a single-root-element object ({@code {"a": ...}})
+     * @param options indentation and XML declaration options
+     * @return the XML document
+     * @throws JqXmlException when the value has no single root element,
+     *         holds keys that are not attributes, {@code #text}, or child
+     *         elements, or contains an invalid XML element/attribute name or character
+     */
+    public static String toXml(JqValue value, XmlEmitOptions options) {
+        return XmlEmitter.toXml(value, options);
+    }
+
+    /**
+     * Render a {@code JqValue} directly as compact UTF-8 XML bytes without building
      * an intermediate {@code String}.
      *
      * @param value a single-root-element object ({@code {"a": ...}})
@@ -193,7 +234,21 @@ public final class JqXml {
      *         elements, or contains an invalid XML element/attribute name
      */
     public static byte[] toXmlBytes(JqValue value) {
-        return XmlEmitter.toXmlBytes(value);
+        return XmlEmitter.toXmlBytes(value, XmlEmitOptions.DEFAULT);
+    }
+
+    /**
+     * Render a {@code JqValue} directly as UTF-8 XML bytes with explicit formatting options.
+     *
+     * @param value   a single-root-element object ({@code {"a": ...}})
+     * @param options indentation and XML declaration options
+     * @return UTF-8 encoded XML bytes
+     * @throws JqXmlException when the value has no single root element,
+     *         holds keys that are not attributes, {@code #text}, or child
+     *         elements, or contains an invalid XML element/attribute name or character
+     */
+    public static byte[] toXmlBytes(JqValue value, XmlEmitOptions options) {
+        return XmlEmitter.toXmlBytes(value, options);
     }
 
     /**
@@ -208,11 +263,52 @@ public final class JqXml {
      * @throws IOException on write failure
      */
     public static void toXml(JqValue value, OutputStream out) throws IOException {
-        XmlEmitter.toXml(value, out);
+        XmlEmitter.toXml(value, out, XmlEmitOptions.DEFAULT);
     }
 
     /**
-     * Append a {@code JqValue} as UTF-8 XML directly into a {@link BytOutput}.
+     * Render a {@code JqValue} as XML directly to an output stream (UTF-8)
+     * with explicit formatting options.
+     *
+     * @param value   a single-root-element object
+     * @param out     the stream to write to (not closed)
+     * @param options indentation and XML declaration options
+     * @throws JqXmlException when the value has no single root element,
+     *         holds keys that are not attributes, {@code #text}, or child
+     *         elements, or contains an invalid XML element/attribute name or character
+     * @throws IOException on write failure
+     */
+    public static void toXml(JqValue value, OutputStream out, XmlEmitOptions options) throws IOException {
+        XmlEmitter.toXml(value, out, options);
+    }
+
+    /**
+     * Render a {@code JqValue} as compact XML to a character Writer.
+     *
+     * @param value  a single-root-element object
+     * @param writer the writer to write to (not closed)
+     * @throws JqXmlException when the value cannot be represented as XML
+     * @throws IOException on write failure
+     */
+    public static void toXml(JqValue value, Writer writer) throws IOException {
+        XmlEmitter.toXml(value, writer, XmlEmitOptions.DEFAULT);
+    }
+
+    /**
+     * Render a {@code JqValue} as XML to a character Writer with explicit formatting options.
+     *
+     * @param value   a single-root-element object
+     * @param writer  the writer to write to (not closed)
+     * @param options indentation and XML declaration options
+     * @throws JqXmlException when the value cannot be represented as XML
+     * @throws IOException on write failure
+     */
+    public static void toXml(JqValue value, Writer writer, XmlEmitOptions options) throws IOException {
+        XmlEmitter.toXml(value, writer, options);
+    }
+
+    /**
+     * Append a {@code JqValue} as compact UTF-8 XML directly into a {@link BytOutput}.
      *
      * @param value a single-root-element object
      * @param out   the destination byte buffer
@@ -221,6 +317,21 @@ public final class JqXml {
      *         elements, or contains an invalid XML element/attribute name
      */
     public static void toXml(JqValue value, BytOutput out) {
-        XmlEmitter.toXml(value, out);
+        XmlEmitter.toXml(value, out, XmlEmitOptions.DEFAULT);
+    }
+
+    /**
+     * Append a {@code JqValue} as UTF-8 XML directly into a {@link BytOutput}
+     * with explicit formatting options.
+     *
+     * @param value   a single-root-element object
+     * @param out     the destination byte buffer
+     * @param options indentation and XML declaration options
+     * @throws JqXmlException when the value has no single root element,
+     *         holds keys that are not attributes, {@code #text}, or child
+     *         elements, or contains an invalid XML element/attribute name or character
+     */
+    public static void toXml(JqValue value, BytOutput out, XmlEmitOptions options) {
+        XmlEmitter.toXml(value, out, options);
     }
 }

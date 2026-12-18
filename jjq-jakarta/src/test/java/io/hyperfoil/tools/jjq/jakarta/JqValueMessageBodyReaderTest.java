@@ -122,4 +122,12 @@ class JqValueMessageBodyReaderTest {
         assertEquals("café", ((JqObject) result).get("greeting").stringValue());
     }
 
+    @Test
+    @SuppressWarnings("unchecked")
+    void readFrom_subtypeMismatch_isBadRequest() {
+        JqBadRequestException e = assertThrows(JqBadRequestException.class, () -> reader.readFrom(
+                (Class) JqObject.class, JqObject.class, null, MediaType.APPLICATION_JSON_TYPE, null,
+                new ByteArrayInputStream("[1,2]".getBytes(StandardCharsets.UTF_8))));
+        assertEquals(400, e.status());
+    }
 }

@@ -633,7 +633,7 @@ public final class JqProgram {
             case Opcode.BUILTIN_LENGTH -> {
                 if (input instanceof JqNumber n) {
                     if (n.isNaN() || n.isInfinite()) yield JqNumber.of(Math.abs(n.doubleValue()));
-                    else if (n.isIntegral()) yield JqNumber.of(Math.abs(n.longValue()));
+                    else if (n.isLongBacked() && n.longValue() != Long.MIN_VALUE) yield JqNumber.of(Math.abs(n.longValue()));
                     else yield JqNumber.of(n.decimalValue().abs());
                 }
                 yield JqNumber.of(input.length());
@@ -671,8 +671,9 @@ public final class JqProgram {
             }
             case Opcode.BUILTIN_ABS -> {
                 if (input instanceof JqNumber n) {
-                    if (n.isNaN() || n.isInfinite()) yield JqNumber.of(Math.abs(n.doubleValue()));
-                    else if (n.isIntegral()) yield JqNumber.of(Math.abs(n.longValue()));
+                    if (n.isNegativeZero()) yield n;
+                    else if (n.isNaN() || n.isInfinite()) yield JqNumber.of(Math.abs(n.doubleValue()));
+                    else if (n.isLongBacked() && n.longValue() != Long.MIN_VALUE) yield JqNumber.of(Math.abs(n.longValue()));
                     else yield JqNumber.of(n.decimalValue().abs());
                 }
                 if (input instanceof JqNull) yield JqNull.NULL;

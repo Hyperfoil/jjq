@@ -216,4 +216,62 @@ class ProcessorReflectionOnlyTest {
         JqMapper mapper = JqMapper.builder().bridge(new JacksonAnnotationBridge()).build();
         assertEquals("{\"payload\":[1,2],\"name\":\"n\"}", mapper.toJson(instance));
     }
+
+    @Test
+    void jsonValueAndAutoDetectFieldVisibilityNoneStayOnReflectionPath() throws Exception {
+        URLClassLoader valLoader = compile("fixture.JsonValueFixture", """
+                package fixture;
+                import io.hyperfoil.tools.jjq.mapper.JqMapped;
+                import com.fasterxml.jackson.annotation.JsonValue;
+                @JqMapped
+                public record JsonValueFixture(String raw) {
+                    @JsonValue
+                    public String asValue() { return "V:" + raw; }
+                }
+                """);
+        assertThrows(ClassNotFoundException.class,
+                () -> Class.forName("fixture.JsonValueFixture_JqMapping", false, valLoader),
+                "generated mapping must not be produced for @JsonValue");
+
+        URLClassLoader visLoader = compile("fixture.FieldVisNoneFixture", """
+                package fixture;
+                import io.hyperfoil.tools.jjq.mapper.JqMapped;
+                import com.fasterxml.jackson.annotation.JsonAutoDetect;
+                @JqMapped
+                @JsonAutoDetect(fieldVisibility = JsonAutoDetect.Visibility.NONE)
+                public class FieldVisNoneFixture {
+                    public String secret = "nope";
+                    private String ok = "yes";
+                    public FieldVisNoneFixture() {}
+                    public String getOk() { return ok; }
+                    public void setOk(String ok) { this.ok = ok; }
+                }
+                """);
+        assertThrows(ClassNotFoundException.class,
+                () -> Class.forName("fixture.FieldVisNoneFixture_JqMapping", false, visLoader),
+                "generated mapping must not be produced for @JsonAutoDetect(fieldVisibility = NONE)");
+    }
+
+    @Test
+    void generatedMappingHonorsJsonIgnorePropertiesIgnoreUnknown() throws Exception {
+        URLClassLoader loader = compile("fixture.IgnoreUnknownRecord", """
+                package fixture;
+                import io.hyperfoil.tools.jjq.mapper.JqMapped;
+                import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
+                @JqMapped
+                @JsonIgnoreProperties(ignoreUnknown = true)
+                public record IgnoreUnknownRecord(String name) {}
+                """);
+        Class<?> mappingClass = Class.forName("fixture.IgnoreUnknownRecord_JqMapping", true, loader);
+        Class<?> recordClass = loader.loadClass("fixture.IgnoreUnknownRecord");
+        var mapping = (io.hyperfoil.tools.jjq.mapper.GeneratedMapping<?>)
+                mappingClass.getDeclaredConstructor().newInstance();
+        JqMapper strictMapper = JqMapper.builder()
+                .bridge(new JacksonAnnotationBridge())
+                .failOnUnknownProperties(true)
+                .register(mapping)
+                .build();
+        Object parsed = strictMapper.fromJsonStrict("{\"name\":\"ok\",\"extra\":123}", recordClass);
+        assertEquals("ok", recordClass.getMethod("name").invoke(parsed));
+    }
 }
