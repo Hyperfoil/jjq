@@ -628,33 +628,89 @@ public final class JjqJsonbBridge extends JsonbAnnotationBridge {
      * True when the JSON-B configuration matches the default build-time
      * assumptions (IDENTITY naming, LEXICOGRAPHICAL order, default visibility,
      * no strict I-JSON, no custom date/binary format, and no user config
-     * adapters/serializers/deserializers beyond Vert.x JSON types), so
-     * pre-generated mappings and direct readers are semantically exact.
+     * adapters/serializers/deserializers beyond allowlisted Quarkus framework
+     * types), so pre-generated mappings and direct readers are semantically exact.
      */
     boolean hasDefaultGeneratedMappingConfig() {
-        return namingStrategy == null
-                && !isCaseInsensitiveNaming()
-                && PropertyOrderStrategy.LEXICOGRAPHICAL.equals(orderStrategy)
-                && configuredVisibility == null
-                && !strictIJSON
-                && !creatorParametersRequired
-                && !configuredDateSpec.hasCustomFormat()
-                && BinaryDataStrategy.BYTE.equals(binaryStrategy)
-                && configAdapters.isEmpty()
-                && configParameterizedAdapters.isEmpty()
-                && onlyVertxJsonKeys(configSerializers.keySet())
-                && onlyVertxJsonKeys(configDeserializers.keySet());
+        return generatedFastPathDisableReasons(false).isEmpty();
     }
 
-    private static boolean onlyVertxJsonKeys(Set<Class<?>> types) {
-        for (Class<?> c : types) {
-            String n = c.getName();
-            if (!"io.vertx.core.json.JsonObject".equals(n)
-                    && !"io.vertx.core.json.JsonArray".equals(n)) {
-                return false;
+    /**
+     * Human-readable reasons why build-time generated JSON-B mappings and
+     * direct readers are disabled under this {@link JsonbConfig}, or an empty
+     * list when all build-time assumptions hold.
+     */
+    List<String> generatedFastPathDisableReasons(boolean nullValues) {
+        List<String> reasons = new ArrayList<>();
+        if (nullValues) {
+            reasons.add("nullValues=true");
+        }
+        if (namingStrategy != null) {
+            Object raw = properties.get(JsonbConfig.PROPERTY_NAMING_STRATEGY);
+            reasons.add("propertyNamingStrategy="
+                    + (raw instanceof String s ? s : namingStrategy.getClass().getName()));
+        } else if (isCaseInsensitiveNaming()) {
+            reasons.add("propertyNamingStrategy=" + PropertyNamingStrategy.CASE_INSENSITIVE);
+        }
+        if (!PropertyOrderStrategy.LEXICOGRAPHICAL.equals(orderStrategy)) {
+            reasons.add("propertyOrderStrategy=" + orderStrategy);
+        }
+        if (configuredVisibility != null) {
+            reasons.add("propertyVisibilityStrategy=" + configuredVisibility.getClass().getName());
+        }
+        if (strictIJSON) {
+            reasons.add("strictIJSON=true");
+        }
+        if (creatorParametersRequired) {
+            reasons.add("creatorParametersRequired=true");
+        }
+        if (configuredDateSpec.hasCustomFormat()) {
+            reasons.add("dateFormat=" + (configuredDateSpec.timeInMillis()
+                    ? JsonbDateFormat.TIME_IN_MILLIS : configuredDateSpec.pattern()));
+        }
+        if (!BinaryDataStrategy.BYTE.equals(binaryStrategy)) {
+            reasons.add("binaryDataStrategy=" + binaryStrategy);
+        }
+        if (!configAdapters.isEmpty() || !configParameterizedAdapters.isEmpty()) {
+            List<String> entries = new ArrayList<>();
+            for (Map.Entry<Class<?>, JsonbAdapter<?, ?>> e : configAdapters.entrySet()) {
+                entries.add(e.getKey().getName() + " -> " + e.getValue().getClass().getName());
+            }
+            for (Map.Entry<Type, JsonbAdapter<?, ?>> e : configParameterizedAdapters.entrySet()) {
+                entries.add(e.getKey().getTypeName() + " -> " + e.getValue().getClass().getName());
+            }
+            reasons.add("custom adapters " + entries);
+        }
+        List<String> customSers = nonBuiltinEntries(configSerializers);
+        if (!customSers.isEmpty()) {
+            reasons.add("custom serializers " + customSers);
+        }
+        List<String> customDesers = nonBuiltinEntries(configDeserializers);
+        if (!customDesers.isEmpty()) {
+            reasons.add("custom deserializers " + customDesers);
+        }
+        return reasons.isEmpty() ? List.of() : List.copyOf(reasons);
+    }
+
+    private static List<String> nonBuiltinEntries(Map<Class<?>, ?> components) {
+        if (components.isEmpty()) return List.of();
+        List<String> out = new ArrayList<>();
+        for (Map.Entry<Class<?>, ?> entry : components.entrySet()) {
+            if (!isAllowlistedFrameworkKey(entry.getKey())) {
+                out.add(entry.getKey().getName() + " -> " + entry.getValue().getClass().getName());
             }
         }
-        return true;
+        return out;
+    }
+
+    static boolean isAllowlistedFrameworkKeyName(String className) {
+        return "io.vertx.core.json.JsonObject".equals(className)
+                || "io.vertx.core.json.JsonArray".equals(className)
+                || "io.quarkiverse.httpproblem.HttpProblem".equals(className);
+    }
+
+    private static boolean isAllowlistedFrameworkKey(Class<?> type) {
+        return isAllowlistedFrameworkKeyName(type.getName());
     }
 
     private PropertyVisibilityStrategy effectiveVisibilityStrategy(Class<?> type) {

@@ -1,5 +1,6 @@
 package io.hyperfoil.tools.jjq.quarkus.runtime;
 
+import io.hyperfoil.tools.jjq.jsonb.JjqJsonb;
 import io.hyperfoil.tools.jjq.jsonb.JjqJsonbBuilder;
 import io.quarkus.jsonp.JsonProviderHolder;
 import jakarta.annotation.Priority;
@@ -10,6 +11,9 @@ import jakarta.enterprise.inject.Reserve;
 import jakarta.inject.Singleton;
 import jakarta.json.bind.Jsonb;
 import jakarta.json.bind.JsonbConfig;
+import org.jboss.logging.Logger;
+
+import java.util.List;
 
 /**
  * Drop-in JSON-B CDI producer for Quarkus applications. Replaces the
@@ -20,6 +24,8 @@ import jakarta.json.bind.JsonbConfig;
  */
 @Singleton
 public class JjqJsonbProducer {
+
+    private static final Logger LOG = Logger.getLogger(JjqJsonbProducer.class);
 
     /** Creates the producer bean. */
     public JjqJsonbProducer() {
@@ -43,15 +49,34 @@ public class JjqJsonbProducer {
         JjqJsonbBuilder builder = new JjqJsonbBuilder()
                 .withProvider(JsonProviderHolder.jsonProvider())
                 .withConfig(config);
+        boolean hasGenerated = false;
         if (generatedRegistry != null && generatedRegistry.isResolvable()) {
             JjqJsonbGeneratedRegistry registry = generatedRegistry.get();
+            hasGenerated = !registry.mappings().isEmpty()
+                    || !registry.directReaders().isEmpty()
+                    || !registry.directListReaders().isEmpty()
+                    || !registry.directArrayReaders().isEmpty();
             builder.withGeneratedFastPaths(
                     registry.mappings(),
                     registry.directReaders(),
                     registry.directListReaders(),
                     registry.directArrayReaders());
         }
-        return builder.build();
+        Jsonb jsonb = builder.build();
+        if (hasGenerated && jsonb instanceof JjqJsonb jjq) {
+            List<String> disableReasons = jjq.generatedFastPathDisableReasons();
+            if (!disableReasons.isEmpty()) {
+                LOG.warnf("jjq: JSON-B generated fast paths disabled (%s)",
+                        String.join("; ", disableReasons));
+            } else {
+                LOG.infof("jjq: JSON-B generated fast paths active (%d mappings, %d direct readers, %d list readers, %d array readers)",
+                        jjq.activeGeneratedMappingCount(),
+                        jjq.activeDirectReaderCount(),
+                        jjq.activeDirectListReaderCount(),
+                        jjq.activeDirectArrayReaderCount());
+            }
+        }
+        return jsonb;
     }
 
     /**

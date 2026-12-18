@@ -123,6 +123,11 @@
   `JsonParser`/`JsonGenerator` implementations in `DeserializationContext`/
   `SerializationContext`, and stops inheriting class-level `@JsonbTypeDeserializer`
   onto concrete subtypes (preventing infinite recursion on polymorphic delegation);
+  added build-time (`INFO`) and startup (`INFO`/`WARN`) diagnostics when JSON-B
+  generated fast paths activate or are bypassed by `JsonbConfigCustomizer`/adapters/
+  serializers, and allowlisted `io.quarkiverse.httpproblem.HttpProblem` serializers/
+  deserializers so `quarkus-http-problem` no longer silently disables JSON-B fast
+  paths (issue #324);
   field-level and directional getter/setter `@JsonbDateFormat` (including
   `##time-in-millis` and custom locales) now work under default `JsonbConfig`; `JjqJsonb.toJson(..., Writer)`
   streams directly via `JqMapper.writeJson`; `toJson(Object, Type, OutputStream|Writer)`

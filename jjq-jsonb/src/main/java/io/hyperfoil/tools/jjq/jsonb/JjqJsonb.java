@@ -43,6 +43,11 @@ public final class JjqJsonb implements Jsonb {
     private final Charset charset;
     private final boolean strictIJSON;
     private final boolean formatting;
+    private final List<String> fastPathDisableReasons;
+    private final int activeGeneratedMappingCount;
+    private final int activeDirectReaderCount;
+    private final int activeDirectListReaderCount;
+    private final int activeDirectArrayReaderCount;
 
     JjqJsonb(JsonbConfig config, JsonProvider provider) {
         this(config, provider, List.of(), List.of(), Map.of(), Map.of());
@@ -76,37 +81,96 @@ public final class JjqJsonb implements Jsonb {
         if (Boolean.TRUE.equals(properties.get("jsonb.fail-on-unknown-properties"))) {
             builder.failOnUnknownProperties(true);
         }
-        if (!nullValues && bridge.hasDefaultGeneratedMappingConfig()) {
-            boolean anyRegistered = false;
+        this.fastPathDisableReasons = bridge.generatedFastPathDisableReasons(nullValues);
+        int mappingCount = 0;
+        int readerCount = 0;
+        int listReaderCount = 0;
+        int arrayReaderCount = 0;
+        if (this.fastPathDisableReasons.isEmpty()) {
             for (GeneratedMapping<?> mapping : generatedMappings) {
                 if (bridge.resolveTypeConverter(mapping.type()) == null) {
                     builder.register(mapping);
-                    anyRegistered = true;
+                    mappingCount++;
                 }
             }
             for (DirectReader<?> reader : directReaders) {
                 if (bridge.resolveTypeConverter(reader.type()) == null) {
                     builder.registerDirectReader(reader);
-                    anyRegistered = true;
+                    readerCount++;
                 }
             }
             for (Map.Entry<Class<?>, DirectReader<?>> entry : directListReaders.entrySet()) {
                 if (bridge.resolveTypeConverter(entry.getKey()) == null) {
                     builder.registerDirectListReader((Class) entry.getKey(), (DirectReader) entry.getValue());
-                    anyRegistered = true;
+                    listReaderCount++;
                 }
             }
             for (Map.Entry<Class<?>, DirectReader<?>> entry : directArrayReaders.entrySet()) {
                 if (bridge.resolveTypeConverter(entry.getKey()) == null) {
                     builder.registerDirectArrayReader((Class) entry.getKey(), (DirectReader) entry.getValue());
-                    anyRegistered = true;
+                    arrayReaderCount++;
                 }
             }
-            if (anyRegistered) {
+            if (mappingCount > 0 || readerCount > 0 || listReaderCount > 0 || arrayReaderCount > 0) {
                 builder.useRegisteredFastPaths(true);
             }
         }
+        this.activeGeneratedMappingCount = mappingCount;
+        this.activeDirectReaderCount = readerCount;
+        this.activeDirectListReaderCount = listReaderCount;
+        this.activeDirectArrayReaderCount = arrayReaderCount;
         this.mapper = builder.build();
+    }
+
+    /**
+     * Reasons why build-time generated JSON-B mappings and direct readers were
+     * bypassed for this instance's {@link JsonbConfig}, or an empty list when
+     * the configuration is compatible with generated fast paths.
+     *
+     * @return immutable list of disable reasons (empty if compatible)
+     */
+    public List<String> generatedFastPathDisableReasons() {
+        return fastPathDisableReasons;
+    }
+
+    /**
+     * Number of build-time generated JSON-B mappings actively registered on this
+     * instance (0 if none were supplied or fast paths were disabled by config).
+     *
+     * @return active generated mapping count
+     */
+    public int activeGeneratedMappingCount() {
+        return activeGeneratedMappingCount;
+    }
+
+    /**
+     * Number of build-time generated single-object direct readers actively
+     * registered on this instance.
+     *
+     * @return active direct reader count
+     */
+    public int activeDirectReaderCount() {
+        return activeDirectReaderCount;
+    }
+
+    /**
+     * Number of build-time generated {@code List<E>} direct readers actively
+     * registered on this instance.
+     *
+     * @return active direct list reader count
+     */
+    public int activeDirectListReaderCount() {
+        return activeDirectListReaderCount;
+    }
+
+    /**
+     * Number of build-time generated {@code E[]} direct readers actively
+     * registered on this instance.
+     *
+     * @return active direct array reader count
+     */
+    public int activeDirectArrayReaderCount() {
+        return activeDirectArrayReaderCount;
     }
 
     private static boolean booleanProperty(Map<String, Object> properties, String name, boolean defaultValue) {

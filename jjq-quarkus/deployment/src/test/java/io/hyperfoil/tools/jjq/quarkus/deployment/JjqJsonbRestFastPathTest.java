@@ -10,11 +10,14 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.lang.reflect.Type;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.logging.Level;
+import java.util.logging.LogRecord;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
 
 import io.hyperfoil.tools.jjq.quarkus.runtime.JjqJsonbGeneratedRegistry;
+import io.hyperfoil.tools.jjq.quarkus.runtime.JjqJsonbProducer;
 import io.quarkus.builder.Version;
 import io.quarkus.maven.dependency.Dependency;
 import io.quarkus.test.QuarkusExtensionTest;
@@ -194,7 +197,28 @@ class JjqJsonbRestFastPathTest {
                     HeroDto.class, OrderedInput.class,
                     NodeConfig.class, NodeConfig.Deserializer.class,
                     FixedConfig.class, WindowConfig.class, ConfiguredNodeRequest.class,
-                    HeroFastResource.class));
+                    HeroFastResource.class))
+            .setLogRecordPredicate(r -> JjqJsonbProducer.class.getName().equals(r.getLoggerName()))
+            .assertLogRecords(records -> assertTrue(records.stream().anyMatch(
+                    r -> {
+                        String msg = formatLog(r);
+                        return r.getLevel().equals(Level.INFO)
+                                && msg.contains("JSON-B generated fast paths active")
+                                && msg.contains("mappings")
+                                && !msg.contains("(0 mappings");
+                    }),
+                    () -> "Expected INFO log for active JSON-B fast paths, got: "
+                            + records.stream().map(r -> r.getLevel() + ": " + formatLog(r)).toList()));
+
+    private static String formatLog(LogRecord record) {
+        if (record.getMessage() == null) {
+            return "";
+        }
+        Object[] params = record.getParameters();
+        return params != null && params.length > 0
+                ? String.format(record.getMessage(), params)
+                : record.getMessage();
+    }
 
     @Inject
     Instance<JjqJsonbGeneratedRegistry> registries;

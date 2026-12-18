@@ -311,10 +311,12 @@ models:
   document-order POJO setter invocation), wired through a generated
   `JjqJsonbGeneratedRegistry` bean. Generated fast paths activate at runtime
   only when `JsonbConfig` retains default mapping semantics (allowing
-  Quarkus's built-in Vert.x `JsonObject`/`JsonArray` serializers); any
-  `JsonbConfigCustomizer` override (`withNullValues(true)`, custom naming,
-  order, visibility, date/binary format, strict I-JSON, or custom
-  adapters/serializers/deserializers) disables them cleanly with zero drift.
+  Quarkus's built-in Vert.x `JsonObject`/`JsonArray` and `HttpProblem`
+  serializers/deserializers); any `JsonbConfigCustomizer` override
+  (`withNullValues(true)`, custom naming, order, visibility, date/binary
+  format, strict I-JSON, or custom adapters/serializers/deserializers)
+  disables them cleanly with zero drift and logs a startup `WARN` naming the
+  exact reason (otherwise `INFO` logs the active mapping/reader counts).
 
 JSON-B components referenced by annotations (adapters, serializers,
 deserializers, visibility strategies) are resolved through ArC so `@Inject`

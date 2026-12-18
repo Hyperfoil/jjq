@@ -5,11 +5,14 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.List;
+import java.util.logging.Level;
+import java.util.logging.LogRecord;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
 
 import io.hyperfoil.tools.jjq.quarkus.runtime.JjqJsonbGeneratedRegistry;
+import io.hyperfoil.tools.jjq.quarkus.runtime.JjqJsonbProducer;
 import io.quarkus.builder.Version;
 import io.quarkus.jsonb.JsonbConfigCustomizer;
 import io.quarkus.maven.dependency.Dependency;
@@ -70,7 +73,27 @@ class JjqJsonbRestCustomizerFallbackTest {
                     Dependency.of("io.quarkus", "quarkus-rest-jsonb", Version.getVersion()),
                     Dependency.of("io.quarkus", "quarkus-rest-jsonb-deployment", Version.getVersion())))
             .withApplicationRoot(jar -> jar.addClasses(
-                    NullableHero.class, NullValuesCustomizer.class, NullsResource.class));
+                    NullableHero.class, NullValuesCustomizer.class, NullsResource.class))
+            .setLogRecordPredicate(r -> JjqJsonbProducer.class.getName().equals(r.getLoggerName()))
+            .assertLogRecords(records -> assertTrue(records.stream().anyMatch(
+                    r -> {
+                        String msg = formatLog(r);
+                        return r.getLevel().equals(Level.WARNING)
+                                && msg.contains("JSON-B generated fast paths disabled")
+                                && msg.contains("nullValues=true");
+                    }),
+                    () -> "Expected WARN log for disabled JSON-B fast paths, got: "
+                            + records.stream().map(r -> r.getLevel() + ": " + formatLog(r)).toList()));
+
+    private static String formatLog(LogRecord record) {
+        if (record.getMessage() == null) {
+            return "";
+        }
+        Object[] params = record.getParameters();
+        return params != null && params.length > 0
+                ? String.format(record.getMessage(), params)
+                : record.getMessage();
+    }
 
     @Inject
     Instance<JjqJsonbGeneratedRegistry> registries;

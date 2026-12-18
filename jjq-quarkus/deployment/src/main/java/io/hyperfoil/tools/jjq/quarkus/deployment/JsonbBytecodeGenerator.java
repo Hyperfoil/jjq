@@ -277,6 +277,9 @@ final class JsonbBytecodeGenerator {
         }
         emitRegistryBean(output, mappingClasses, readerClasses,
                 listReaderClasses, arrayReaderClasses);
+        LOG.infof("jjq: generated JSON-B fast paths (%d mappings, %d direct readers, %d list readers, %d array readers)",
+                mappingClasses.size(), readerClasses.size(),
+                listReaderClasses.size(), arrayReaderClasses.size());
         return true;
     }
 
