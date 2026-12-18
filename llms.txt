@@ -1,0 +1,56 @@
+# jjq
+
+> High-performance pure-Java 22+ JSON/YAML/XML engine, jq bytecode VM, Java data binder (`jjq-mapper`), TCK-compliant Jakarta JSON-B 3.0 provider (`jjq-jsonb`), and Quarkus 4 extension (`jjq-quarkus`). Maven groupId: `io.hyperfoil.tools`.
+
+## Quick Decision Map
+
+- **Sparse field extraction from large raw JSON `byte[]`**: `jjq-core` — `JqProgram.apply(byte[])` (trusted) or `applyStrict(byte[], ParseOptions.defaults())` (untrusted).
+- **Multiple queries over one large JSON payload**: `jjq-core` — `JqDocument doc = JqValues.parseDocument(byte[])` (or `parseDocumentStrict`), then `program.apply(doc)`.
+- **Full in-memory JSON tree / mutation / RFC 6902 diff**: `jjq-core` — `JqValues.parse(byte[])` / `parseStrict(byte[])`, `JqValues.serializeToBytes(v)`, `JqDiff.diff(a, b)`, `JqPatch.apply(doc, patch)`.
+- **O(1)-memory NDJSON or giant JSON array streaming**: `jjq-core` — `applyStreamStrict*` / `applyArrayStreamStrict*` (or `jjq-mapper` `streamFromJsonStrict` / `streamArrayFromJsonStrict`).
+- **Java record/POJO data binding**: `jjq-mapper` (`JqMapper.fromJsonStrict(byte[], Class|TypeToken)`); add `@JqMapped` + `jjq-mapper-processor` (`provided`) for zero-reflection compile-time mappings; add `jjq-mapper-jackson` or `jjq-mapper-jsonb` for existing annotations.
+- **Standards-compliant Jakarta JSON-B 3.0 (`Jsonb`)**: `jjq-jsonb` (42/42 official JSON-B 3.0.4 TCK classes, no Yasson/Parsson).
+- **Quarkus 4 REST / REST Client / Hibernate**: `jjq-quarkus` — Jackson-free REST replacement (never mix with `quarkus-jackson`) OR drop-in acceleration alongside `quarkus-rest-jsonb` / `quarkus-rest-client-jsonb`, plus Hibernate `@JqValueColumn` (`BYTEA`) and `FormatMapper`.
+- **YAML / XML / JSON Schema / JSONPath / JSONata**: `jjq-yaml`, `jjq-xml`, `jjq-schema`, `jjq-jsonpath`, `jjq-jsonata`.
+- **JDK 27+ SIMD acceleration**: `jjq-vector` + JVM flag `--add-modules jdk.incubator.vector`.
+
+## Agent Skills (agentskills.io)
+
+Install into Claude Code, Cursor, Codex, GitHub Copilot, Gemini CLI, or Antigravity via `npx skills add Hyperfoil/jjq`:
+
+- [skills/jjq/SKILL.md](skills/jjq/SKILL.md): Module selection, `jjq-core` byte/tape/streaming/pooled-buffer APIs, `jjq-vector`, pitfalls
+- [skills/jjq/references/formats-and-validation.md](skills/jjq/references/formats-and-validation.md): `jjq-yaml`, `jjq-xml`, `jjq-schema`, RFC 6902 diff/patch, JSONPath/JSONata, Jackson/fastjson2 adapters, CLI
+- [skills/jjq-mapper/SKILL.md](skills/jjq-mapper/SKILL.md): `jjq-mapper`, `@JqMapped` / `jjq-mapper-processor`, `jjq-jsonb` (JSON-B 3.0), Jackson/JSON-B bridges
+- [skills/jjq-mapper/references/annotations.md](skills/jjq-mapper/references/annotations.md): Side-by-side jjq / Jackson / JSON-B annotation & `JqMapper.Builder` reference
+- [skills/jjq-quarkus/SKILL.md](skills/jjq-quarkus/SKILL.md): Quarkus 4 REST & REST Client, `quarkus-rest-jsonb` drop-in, Hibernate `BYTEA`/JSON/XML, `@SecureField`, native image
+- [skills/jjq-quarkus/references/config-and-integrations.md](skills/jjq-quarkus/references/config-and-integrations.md): All 20 `quarkus.jjq.*` properties, `@CustomSerialization`, `@ClientObjectMapper`, OpenAPI, Qute, Dev UI
+
+## Core Guides
+
+- [docs/choosing-an-api.md](docs/choosing-an-api.md): Scenario-by-scenario module and API decision tables plus common pitfalls
+- [docs/guide.md](docs/guide.md): Complete CLI, Java library, enterprise concurrency, and jq language reference
+- [docs/migration-jackson.md](docs/migration-jackson.md): Step-by-step migration checklist from Jackson / JSON-B to `jjq-quarkus`
+
+## Module References
+
+- [jjq-mapper/README.md](jjq-mapper/README.md): Data binding API, annotations, `TypeToken`, `DirectReader`, streaming
+- [jjq-mapper-processor/README.md](jjq-mapper-processor/README.md): Compile-time `@JqMapped` code generation and Maven/Gradle setup
+- [jjq-mapper-jackson/README.md](jjq-mapper-jackson/README.md): Jackson 2 & 3 annotation bridge matrix
+- [jjq-mapper-jsonb/README.md](jjq-mapper-jsonb/README.md): Jakarta JSON-B annotation bridge
+- [jjq-jsonb/README.md](jjq-jsonb/README.md): Jakarta JSON-B 3.0 provider, 42/42 TCK, Quarkus drop-in
+- [jjq-quarkus/README.md](jjq-quarkus/README.md): Quarkus 4 extension, configuration, REST/JSON-B fast paths, Hibernate, native image
+- [jjq-jakarta/README.md](jjq-jakarta/README.md): Portable JAX-RS, JPA, Hibernate `JqValue` persistence
+- [jjq-yaml/README.md](jjq-yaml/README.md): Native YAML parser/emitter, multi-document YAML, `YamlMapper`, benchmarks
+- [jjq-xml/README.md](jjq-xml/README.md): Native XML parser/emitter, `XmlEmitOptions`, XXE hardening, benchmarks
+- [jjq-schema/README.md](jjq-schema/README.md): Zero-dependency JSON Schema validator
+- [jjq-vector/README.md](jjq-vector/README.md): Optional JDK 27+ Vector API SIMD kernels
+
+## Optional
+
+- [docs/performance.md](docs/performance.md): Benchmarking methodology and optimization history
+- [docs/benchmarks-superheroes.md](docs/benchmarks-superheroes.md): End-to-end Quarkus Superheroes benchmark results
+- [jjq-jackson/README.md](jjq-jackson/README.md): Jackson 3 `JsonNode` adapter and `JqValueModule`
+- [jjq-fastjson2/README.md](jjq-fastjson2/README.md): fastjson2 adapter
+- [jjq-jsonpath/README.md](jjq-jsonpath/README.md): SQL/JSONPath to jq compiler
+- [jjq-jsonata/README.md](jjq-jsonata/README.md): JSONata to jq transpiler
+- [CHANGELOG.md](CHANGELOG.md): Release history and detailed changes

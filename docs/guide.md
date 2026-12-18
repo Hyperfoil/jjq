@@ -2,6 +2,8 @@
 
 This guide covers using jjq both as a command-line tool and as an embedded library in Java applications.
 
+> Looking for which module or API fits your use case (core querying vs `JqDocument` tape vs `jjq-mapper` vs `jjq-jsonb` vs `jjq-quarkus` vs YAML/XML)? Start with [Choosing the Right jjq Module and API](./choosing-an-api.md).
+
 ## Table of Contents
 
 - [CLI Usage](#cli-usage)
@@ -40,17 +42,17 @@ This guide covers using jjq both as a command-line tool and as an embedded libra
 Build the CLI from source:
 
 ```bash
-# Requires Java 21+
-mvn package -pl jjq-cli -DskipTests
+# Requires Java 22+
+./mvnw package -pl jjq-core,jjq-yaml,jjq-xml,jjq-cli -DskipTests
 
 # The executable JAR is at:
-java -jar jjq-cli/target/jjq-cli-0.1.1-SNAPSHOT.jar '.name' <<< '{"name":"Alice"}'
+java -jar jjq-cli/target/jjq-cli-<version>.jar '.name' <<< '{"name":"Alice"}'
 ```
 
 You can create a shell alias for convenience:
 
 ```bash
-alias jjq='java -jar /path/to/jjq-cli-0.1.1-SNAPSHOT.jar'
+alias jjq='java -jar /path/to/jjq-cli-<version>.jar'
 ```
 
 #### Native Binary (GraalVM)
@@ -58,8 +60,8 @@ alias jjq='java -jar /path/to/jjq-cli-0.1.1-SNAPSHOT.jar'
 For instant startup (~3ms vs ~100ms on JVM), build a native binary using GraalVM:
 
 ```bash
-# Requires GraalVM 21+ (or any JDK with native-image installed)
-mvn package -pl jjq-core,jjq-cli -Pnative -DskipTests
+# Requires GraalVM 22+ (or any JDK with native-image installed)
+./mvnw package -pl jjq-core,jjq-yaml,jjq-xml,jjq-cli -Pnative -DskipTests
 
 # The native binary is at jjq-cli/target/jjq
 ./jjq-cli/target/jjq '.name' <<< '{"name":"Alice"}'
@@ -175,6 +177,7 @@ runtime errors fall back sequentially from the first failed chunk.
 | `--threads N` | Worker threads for large files (`1` sequential, `0` every CPU) |
 | `--input-format FMT` | Input format: `json`, `yaml` or `xml` (default: `json`) |
 | `--output-format FMT` | Output format: `json`, `yaml` or `xml` (default: `json`) |
+| `--` | End of options (subsequent tokens are treated as filter / filenames even if starting with `-`) |
 
 ### CLI Examples
 
@@ -330,17 +333,17 @@ Add jjq to your Maven project:
 <dependency>
     <groupId>io.hyperfoil.tools</groupId>
     <artifactId>jjq-core</artifactId>
-    <version>0.1.1-SNAPSHOT</version>
+    <version>${jjq.version}</version>
 </dependency>
 ```
 
-`jjq-core` has **zero external dependencies**. For fastjson2 integration, add:
+`jjq-core` has **zero external dependencies** (Java 22+). For data binding, JSON-B, Quarkus, YAML, XML, Schema, or adapter modules, see [Choosing the Right jjq Module and API](./choosing-an-api.md). For fastjson2 integration, add:
 
 ```xml
 <dependency>
     <groupId>io.hyperfoil.tools</groupId>
     <artifactId>jjq-fastjson2</artifactId>
-    <version>0.1.1-SNAPSHOT</version>
+    <version>${jjq.version}</version>
 </dependency>
 ```
 
@@ -373,11 +376,15 @@ List<JqValue> all = program.applyAll(input);   // all results
 
 `JqProgram` provides several execution methods. The primary API uses the **bytecode VM**, which is the fastest execution engine (up to 16x faster than alternatives). Always prefer the VM methods.
 
-| Method | Engine | Returns | Best for |
-|--------|--------|---------|----------|
-| **`apply(input)`** | VM | First `JqValue` | Single-output filters (field access, arithmetic, reduce, object construction). **Zero-allocation** for simple programs. |
-| **`applyAll(input)`** | VM | `List<JqValue>` | Multi-output filters (`.[]`, generators, comma expressions) |
-| **`apply(input, output)`** | VM | void (streams to `Consumer`) | Processing results without collecting into a list |
+| Method | Input | Returns | Best for |
+|--------|-------|---------|----------|
+| **`apply(JqValue)`** | Pre-parsed tree | First `JqValue` | Single-output filters (`.field`, arithmetic, `reduce`, `[...]`, `{...}`). **Zero-allocation** for simple programs. |
+| **`applyAll(JqValue)`** | Pre-parsed tree | `List<JqValue>` | Multi-output filters (`.[]`, generators, comma expressions). |
+| **`apply(JqValue, Consumer)`** | Pre-parsed tree | void | Streaming results without collecting into a `List`. |
+| **`apply(byte[])` / `applyToBytes(byte[])`** | Raw UTF-8 JSON | `JqValue` / `byte[]` | Sparse extraction on large payloads — skips unvisited subtrees without building a tree. |
+| **`applyStrict(byte[], ParseOptions)`** | Untrusted UTF-8 JSON | `JqValue` | Full RFC 8259 + UTF-8 + depth + duplicate-key validation with on-demand extraction. |
+| **`apply(JqDocument)` / `applyAll(JqDocument)`** | Tape (`JqValues.parseDocument`) | `JqValue` / `List<JqValue>` | Running multiple queries over the same large JSON payload with lazy materialization. |
+| **`applyStreamStrict(in, opts, out)`** | `InputStream` (NDJSON) | void | O(1)-memory streaming over large NDJSON files (`applyArrayStreamStrict` for top-level arrays). |
 
 **Use `apply()` by default.** It returns a single `JqValue` with zero allocation overhead for programs that produce exactly one output. This covers the vast majority of use cases: field access, arithmetic, object construction, `reduce`, array construction (`[...]`), and any filter wrapped in `[...]`.
 
@@ -740,16 +747,16 @@ JqValue result = program.apply(input);
 JSONObject output = (JSONObject) FastjsonEngine.toFastjson(result);
 ```
 
-### JacksonJqEngine (Jackson Integration)
+### JacksonJqEngine (Jackson 3 Integration)
 
-If your application uses Jackson databind, the `jjq-jackson` module provides
-seamless integration:
+If your application uses Jackson 3 (`tools.jackson.databind.*`), the `jjq-jackson` module provides
+seamless integration (for Jackson 2 `com.fasterxml.jackson.databind.*`, see [jjq-jackson/README.md](../jjq-jackson/README.md)):
 
 ```xml
 <dependency>
     <groupId>io.hyperfoil.tools</groupId>
     <artifactId>jjq-jackson</artifactId>
-    <version>0.1.3-SNAPSHOT</version>
+    <version>${jjq.version}</version>
 </dependency>
 ```
 
@@ -878,9 +885,9 @@ public class JqService {
     JqValue input = JqValues.parse(jsonString);
     ```
 
-4. **Use `FastjsonEngine.fromJsonLazy()` for large documents** where only a subset of fields are accessed. This defers conversion of nested arrays and objects until they are actually traversed.
+4. **Stay on `byte[]` end-to-end for network, file, and DB payloads.** Use `JqProgram.apply(byte[])` / `applyStrict(byte[], ParseOptions)` for sparse extraction without building a tree, `JqValues.parseDocument(byte[])` when running multiple queries on one large document, `JqValues.parse(byte[])` for full-tree access with deferred strings, and `JqValues.serializeToBytes(value)` / `JqValues.serializeTo(value, outputStream)` for zero-`String` serialization.
 
-5. **Use byte buffer APIs** (`FastjsonEngine.applyToBytes()`) for network services to avoid `String` allocation for large payloads.
+5. **Reuse pooled buffers in tight loops.** Use `JqValues.acquireByteBuffer()` (always paired with `discardByteBuffer` on exceptions) or `try (CharOutput out = CharOutput.acquire())`. Add `jjq-vector` with `--add-modules jdk.incubator.vector` on JDK 27+ for SIMD-accelerated skipping, strict validation, and tape parsing.
 
 6. **Wrap multiple outputs in `[...]` when possible** to get a single array result and use `apply()` instead of `applyAll()`.
 
@@ -955,11 +962,8 @@ public class MessageProcessor {
     );
 
     public void processMessage(byte[] messageBytes) {
-        // Use byte buffer processing for efficiency
-        FastjsonEngine engine = new FastjsonEngine();
-        JqValue message = FastjsonEngine.fromJson(new String(messageBytes));
-
-        JqValue payload = extractPayload.apply(message);
+        // Extract directly from UTF-8 bytes without allocating a String or full JqValue tree
+        JqValue payload = extractPayload.apply(messageBytes);
         handlePayload(payload);
     }
 
@@ -1284,7 +1288,7 @@ This is a quick reference for jq syntax supported by jjq. For the complete jq ma
 
 ## Known Limitations
 
-jjq passes 491 of 508 upstream jq tests (96.7%). The remaining differences are documented below so you can determine whether they affect your use case.
+jjq passes 96.0% of the 525 upstream jq tests (plus 466 conformance tests). The remaining differences are documented below so you can determine whether they affect your use case.
 
 ### Module system not supported
 
@@ -1339,8 +1343,30 @@ Bytecode getBytecode()                             // compiled bytecode
 ### JqValues
 
 ```java
-static JqValue parse(String json)              // parse a single JSON value
-static List<JqValue> parseAll(String json)     // parse JSONL / whitespace-separated JSON values
+// Lenient parsing (prefer byte[] over String)
+static JqValue parse(byte[] bytes)
+static JqValue parse(byte[] bytes, int offset, int length)
+static JqValue parse(InputStream in) throws IOException
+static JqValue parse(String json)
+static List<JqValue> parseAll(byte[] bytes)
+static List<JqValue> parseAll(InputStream in) throws IOException
+static List<JqValue> parseAll(String json)
+
+// Strict parsing (trust boundaries: rejects trailing content, duplicates, bad UTF-8, deep nesting)
+static JqValue parseStrict(byte[] bytes[, ParseOptions options])
+static JqValue parseStrict(byte[] bytes, int offset, int length[, ParseOptions options])
+static JqValue parseStrict(InputStream in[, ParseOptions options]) throws IOException
+static JqValue parseStrict(String json[, ParseOptions options])
+
+// Flat tape documents (multi-query lazy materialization)
+static JqDocument parseDocument(byte[] bytes)              // also slice, InputStream, String
+static JqDocument parseDocumentStrict(byte[] bytes[, ParseOptions options])
+
+// Serialization & pooled buffers
+static byte[] serializeToBytes(JqValue value)
+static void serializeTo(JqValue value, OutputStream out) throws IOException
+static void serializeTo(JqValue value, Writer writer) throws IOException
+static String toPrettyJsonString(JqValue value[, PrettyPrintOptions options])
 ```
 
 ### JqValue

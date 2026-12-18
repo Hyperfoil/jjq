@@ -4,6 +4,11 @@
 
 ### Changes
 
+- Documentation & AI agent support: added scenario-driven decision guide
+  (`docs/choosing-an-api.md`), refreshed `docs/guide.md` for Java 22+ and
+  byte/tape/streaming APIs, added root `llms.txt`, and published three
+  `agentskills.io`-compliant Agent Skills under `skills/` (`jjq`,
+  `jjq-mapper`, `jjq-quarkus`, installable via `npx skills add Hyperfoil/jjq`).
 - `jjq-core` / `jjq-cli` / `jjq-vector`: pre-0.3.1 correctness fixes and API additions.
   - `jjq-core`: stripped leading UTF-8 BOM in `JqValues.parseAll(byte[], int, int)`;
     added `parseStrict(byte[], int, int)`, `parseStrict(InputStream[, ParseOptions])`,

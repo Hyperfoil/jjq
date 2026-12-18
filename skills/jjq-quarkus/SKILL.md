@@ -1,0 +1,101 @@
+---
+name: jjq-quarkus
+description: >-
+  Guides Quarkus 4 integration with jjq-quarkus and jjq-jakarta: replacing Jackson
+  in Quarkus REST and REST Client, accelerating quarkus-rest-jsonb and
+  quarkus-rest-client-jsonb as a drop-in JSON-B 3.0 provider with direct Vert.x
+  buffers and build-time codegen, Hibernate ORM JSON/BYTEA/XML persistence,
+  quarkus.jjq.* configuration, JqMapperCustomizer, @SecureField, @JsonView,
+  OpenAPI, Qute, Vert.x, and GraalVM native-image support. Use when adding or
+  configuring jjq in Quarkus or Jakarta EE applications.
+license: Apache-2.0
+metadata:
+  author: Hyperfoil
+  version: "0.3.1"
+---
+
+# jjq-quarkus — Quarkus 4 & Hibernate Integration
+
+`io.hyperfoil.tools:jjq-quarkus` wires `jjq-mapper`, `jjq-jsonb`, and `jjq-jakarta` into Quarkus 4 with build-time Gizmo 2 codegen, direct Vert.x `ByteBuf` I/O, and automatic native-image reflection metadata.
+
+## Choosing Your Quarkus 4 Mode
+
+| Scenario | Dependencies | What Happens Automatically |
+|---|---|---|
+| **Jackson-free Quarkus REST / REST Client** (fastest, smallest footprint) | `quarkus-rest` (+ `quarkus-rest-client`) + `jjq-quarkus` (+ `jjq-mapper-processor` `provided`, optional `jjq-mapper-jackson`) | `quarkus.jjq.rest-replacement` auto-enables (`true`). Serves plain/Jackson/JSON-B/record models, builds direct readers, registers Vert.x `JsonCodec`, Qute resolver, OpenAPI filter, and Hibernate `FormatMapper`. Annotate hot DTOs with `@JqMapped`. |
+| **Drop-in acceleration for `quarkus-rest-jsonb` / `quarkus-rest-client-jsonb`** | Keep `quarkus-rest-jsonb` / `quarkus-rest-client-jsonb`, add `jjq-quarkus` | Replaces Yasson with `jjq-jsonb` (42/42 TCK), honors `JsonbConfigCustomizer` and ArC `@Inject` adapters/serializers, registers direct Vert.x buffer server/client providers + build-time `JjqJsonbGeneratedRegistry`, and auto-sets `rest-replacement=false` so JSON-B owns non-`@JqMapped` models. |
+| **Hibernate ORM raw JSON with zero copy** | `quarkus-hibernate-orm` + `jjq-quarkus` (or `jjq-jakarta`) | Use `@JqValueColumn` + `@Column(columnDefinition = "BYTEA")` on `JqValue` fields for binary JDBC I/O (`JqValueJdbcType`) with `Immutability` (skips dirty-check deep copies). |
+| **Hibernate ORM `@JdbcTypeCode(SqlTypes.JSON)`** | `quarkus-hibernate-orm` + `jjq-quarkus` | Auto-registers `JjqFormatMapper` (`JqValue`, raw `String`, plus records/POJOs/collections when `rest-replacement=true`). Add `jjq-xml` for `@XmlFormat` (`JjqXmlFormatMapper`). |
+| **Non-Quarkus Jakarta EE / JAX-RS** | `jjq-jakarta` (not `jjq-quarkus`) | Portable `MessageBodyReader`/`Writer`, `ParamConverterProvider`, `JqBadRequestExceptionMapper`, JPA `JqValueConverter`. |
+
+## Quick Setup Examples
+
+### 1. Customize the CDI `JqMapper` (without replacing it)
+
+```java
+import io.hyperfoil.tools.jjq.mapper.JqMapper;
+import io.hyperfoil.tools.jjq.quarkus.runtime.JqMapperCustomizer;
+import jakarta.inject.Singleton;
+
+@Singleton
+public class AppMapperCustomizer implements JqMapperCustomizer {
+    @Override
+    public void customize(JqMapper.Builder builder) {
+        builder.prettyPrint(true);
+    }
+
+    @Override
+    public int priority() {
+        return 100; // higher runs first, after quarkus.jjq.* properties
+    }
+}
+```
+
+To replace `JqMapper` completely, declare a `@Produces @Singleton JqMapper` (the extension's producer is `@Reserve` and backs off automatically). Likewise, for JSON-B, application `@Produces Jsonb` / `@Produces JsonbConfig` beans win automatically (`@Reserve @Priority(1)`).
+
+### 2. Role-Guarded Fields & Views
+
+```java
+import io.hyperfoil.tools.jjq.mapper.JqMapped;
+import io.hyperfoil.tools.jjq.mapper.JqView;
+import io.hyperfoil.tools.jjq.quarkus.SecureField;
+
+@JqMapped
+public record Account(
+        @JqView(Views.Public.class) String id,
+        @SecureField(rolesAllowed = "admin") String billingEmail) {}
+```
+
+- `@SecureField` filters on serialization using `SecurityContext.isUserInRole`; toggle per endpoint/class with `@DisableSecureSerialization` / `@EnableSecureSerialization`.
+- `@JqView` and Jackson `@JsonView` work on record components, fields, accessors, and JAX-RS endpoint methods/parameters.
+
+### 3. Zero-Copy Hibernate `BYTEA` `JqValue` Column
+
+```java
+import io.hyperfoil.tools.jjq.jakarta.JqValueColumn;
+import io.hyperfoil.tools.jjq.value.JqValue;
+import jakarta.persistence.*;
+
+@Entity
+public class PayloadEntity {
+    @Id public Long id;
+
+    @JqValueColumn
+    @Column(columnDefinition = "BYTEA")
+    public JqValue data;
+}
+```
+
+## Critical Pitfalls to Avoid
+
+1. **Never mix `quarkus-jackson` (or `quarkus-rest-jackson`) with `jjq-quarkus`.** They are mutually exclusive and fail the build fast. Find transitive carriers with `mvn dependency:tree | grep -i jackson`. (Quarkus extensions that hard-depend on `quarkus-jackson` — e.g. `quarkus-websockets-next`, `quarkus-redis-client`, Kafka/Messaging in Quarkus 4.0.1 — cannot coexist yet. `quarkus-rest-jsonb` and `quarkus-rest-client-jsonb` *can* coexist and are accelerated.)
+2. **RESTEasy Classic (`quarkus-resteasy`) is not supported.** Use Quarkus REST (`quarkus-rest`).
+3. **Check `annotationProcessorPaths` in Maven.** If `maven-compiler-plugin` defines `<annotationProcessorPaths>`, explicitly add `jjq-mapper-processor`, or `@JqMapped` silently falls back to reflection (watch the build log for `generated mapping ... not found`).
+4. **Dynamic `Response.ok(dto)` and `ExceptionMapper` bodies in native images.** Static endpoint discovery cannot infer runtime `Response` entity types — annotate those DTOs with `@RegisterForReflection` (or `@JqMapped`).
+5. **Vert.x `JsonObject.mapFrom`/`mapTo` in native images.** Works in JVM mode via `JjqVertxJsonFactory`; in Quarkus 4.0.1 native images, Quarkus's own `JsonFactory.load()` substitution currently overrides service discovery.
+6. **JSON-B fast-path fallback is automatic and safe.** Any `JsonbConfigCustomizer` that changes default mapping semantics (`withNullValues(true)`, custom naming/order/visibility/date/binary format, strict I-JSON, or custom adapters/serializers) cleanly disables build-time `JjqJsonbGeneratedRegistry` fast paths so behavior never drifts.
+7. **Raw `JqValue` endpoint subtypes.** Declaring a parameter as `JqObject` or `JqArray` validates the incoming JSON shape strictly and returns HTTP `400 Bad Request` on mismatch (or `ProcessingException` on the client).
+
+## Detailed Reference
+
+For the complete `quarkus.jjq.*` build-time configuration table, per-endpoint/client customization (`@CustomSerialization`, `@ClientObjectMapper`), OpenAPI, Qute, Dev UI, and Hibernate XML mapper details, read [references/config-and-integrations.md](./references/config-and-integrations.md).
