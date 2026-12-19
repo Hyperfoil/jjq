@@ -1157,7 +1157,7 @@ public class JjqProcessor {
         Optional<Boolean> configured = config.restReplacement();
         boolean jsonEngine = anyJsonRestEnginePresent(curateOutcome.getApplicationModel().getDependencies());
         if (configured.isEmpty() && jsonEngine) {
-            LOG.info("jjq: quarkus.jjq.rest-replacement defaults to false because another"
+            LOG.debug("jjq: quarkus.jjq.rest-replacement defaults to false because another"
                     + " JSON REST engine is present; set it explicitly to override");
         }
         return new JjqRestReplacementBuildItem(restReplacementEnabled(configured, jsonEngine));

@@ -73,6 +73,9 @@ class JjqRestReplacementJsonbDefaultTest {
                         () -> "Expected JSON-B delegation endpoint report INFO log, got: " + formatted);
                 assertTrue(records.stream().noneMatch(r -> r.getLevel().equals(Level.WARNING)),
                         () -> "Expected no WARN logs when JSON-B serves delegated endpoints, got: " + formatted);
+                assertTrue(records.stream().noneMatch(r -> r.getLevel().intValue() >= Level.INFO.intValue()
+                        && formatLog(r).contains("quarkus.jjq.rest-replacement defaults to false")),
+                        () -> "Expected rest-replacement default notice to stay at DEBUG, got: " + formatted);
             });
 
     private static String formatLog(LogRecord record) {

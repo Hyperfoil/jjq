@@ -133,7 +133,9 @@
   pruned outside dev mode, and tailored `quarkus-rest-jsonb` drop-in builds to
   summarize JSON-B delegations at `INFO` (`DEBUG` per endpoint) rather than
   emitting false-alarm `WARN`s while remaining silent when `Capability.REST` is
-  absent (issue #325);
+  absent (issue #325); lowered the `quarkus.jjq.rest-replacement defaults to
+  false` augmentation notice from `INFO` to `DEBUG` so multi-profile test runs
+  avoid repeating it per build (issue #326);
   field-level and directional getter/setter `@JsonbDateFormat` (including
   `##time-in-millis` and custom locales) now work under default `JsonbConfig`; `JjqJsonb.toJson(..., Writer)`
   streams directly via `JqMapper.writeJson`; `toJson(Object, Type, OutputStream|Writer)`
