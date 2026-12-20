@@ -1553,28 +1553,80 @@ public final class JqObject implements JqValue {
             return;
         }
         if (size == 0) { out.writeByte('{'); out.writeByte('}'); return; }
-        out.writeByte('{');
-        for (int i = 0; i < size; i++) {
-            if (i > 0) out.writeByte(',');
-            // Try pre-computed interned key bytes (e.g., "\"user\":" as UTF-8)
-            byte[] keyBytes = JqValues.internedJsonKeyBytes(keys[i]);
-            if (keyBytes != null) {
-                out.writeBytes(keyBytes);
+        BytOutput.KeyPrefixes prefixes = null;
+        if (keys == out.hotKeys) {
+            prefixes = out.hotPrefixes;
+            if (prefixes != null) {
+                if (prefixes.ends.length == size) {
+                    appendWithKeyPrefixes(out, prefixes);
+                    return;
+                }
+                prefixes = out.lookupKeyPrefixes(keys, size);
+            } else if (keys.length == size) {
+                prefixes = out.promoteHotKeys(keys, size);
             } else {
+                prefixes = out.lookupKeyPrefixes(keys, size);
+            }
+        } else if (out.hotKeys == null && keys.length == size) {
+            out.hotKeys = keys;
+        } else {
+            prefixes = out.lookupKeyPrefixes(keys, size);
+        }
+        if (prefixes != null) {
+            appendWithKeyPrefixes(out, prefixes);
+            return;
+        }
+        appendUncachedToBytes(out);
+    }
+
+    private void appendWithKeyPrefixes(BytOutput out, BytOutput.KeyPrefixes prefixes) {
+        byte[] blob = prefixes.bytes;
+        int[] ends = prefixes.ends;
+        int off = 0;
+        for (int i = 0; i < size; i++) {
+            int end = ends[i];
+            out.writeKeySlice(blob, off, end - off);
+            off = end;
+            appendValueBytes(out, values[i]);
+        }
+        out.writeByte('}');
+    }
+
+    private void appendUncachedToBytes(BytOutput out) {
+        out.writeByte('{');
+        byte[] k0 = JqValues.internedJsonKeyBytes(keys[0]);
+        if (k0 != null) {
+            out.writeKey(k0);
+        } else {
+            out.writeByte('"');
+            out.escapeJsonToBytes(keys[0]);
+            out.writeByte('"');
+            out.writeByte(':');
+        }
+        appendValueBytes(out, values[0]);
+        for (int i = 1; i < size; i++) {
+            byte[] ki = JqValues.internedCommaJsonKeyBytes(keys[i]);
+            if (ki != null) {
+                out.writeKey(ki);
+            } else {
+                out.writeByte(',');
                 out.writeByte('"');
                 out.escapeJsonToBytes(keys[i]);
                 out.writeByte('"');
                 out.writeByte(':');
             }
-            // Type-specialized dispatch (same pattern as appendTo)
-            JqValue v = values[i];
-            if (v instanceof JqString s) s.appendToBytes(out);
-            else if (v instanceof JqNumber n) n.appendToBytes(out);
-            else if (v instanceof JqBoolean b) { if (b.booleanValue()) out.writeTrue(); else out.writeFalse(); }
-            else if (v instanceof JqNull) out.writeNull();
-            else v.appendToBytes(out);
+            appendValueBytes(out, values[i]);
         }
         out.writeByte('}');
+    }
+
+    private static void appendValueBytes(BytOutput out, JqValue v) {
+        // Type-specialized dispatch (same pattern as appendTo)
+        if (v instanceof JqString s) s.appendToBytes(out);
+        else if (v instanceof JqNumber n) n.appendToBytes(out);
+        else if (v instanceof JqBoolean b) { if (b.booleanValue()) out.writeTrue(); else out.writeFalse(); }
+        else if (v instanceof JqNull) out.writeNull();
+        else v.appendToBytes(out);
     }
 
     private void appendTapeTo(StringBuilder sb, ColdState c) {
@@ -1614,16 +1666,28 @@ public final class JqObject implements JqValue {
         out.writeByte('{');
         boolean first = true;
         for (var e : ext.entrySet()) {
-            if (!first) out.writeByte(',');
-            first = false;
-            byte[] keyBytes = JqValues.internedJsonKeyBytes(e.getKey());
-            if (keyBytes != null) {
-                out.writeBytes(keyBytes);
+            if (first) {
+                first = false;
+                byte[] keyBytes = JqValues.internedJsonKeyBytes(e.getKey());
+                if (keyBytes != null) {
+                    out.writeKey(keyBytes);
+                } else {
+                    out.writeByte('"');
+                    out.escapeJsonToBytes(e.getKey());
+                    out.writeByte('"');
+                    out.writeByte(':');
+                }
             } else {
-                out.writeByte('"');
-                out.escapeJsonToBytes(e.getKey());
-                out.writeByte('"');
-                out.writeByte(':');
+                byte[] keyBytes = JqValues.internedCommaJsonKeyBytes(e.getKey());
+                if (keyBytes != null) {
+                    out.writeKey(keyBytes);
+                } else {
+                    out.writeByte(',');
+                    out.writeByte('"');
+                    out.escapeJsonToBytes(e.getKey());
+                    out.writeByte('"');
+                    out.writeByte(':');
+                }
             }
             e.getValue().appendToBytes(out);
         }

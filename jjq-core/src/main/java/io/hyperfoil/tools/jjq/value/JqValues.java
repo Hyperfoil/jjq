@@ -61,6 +61,7 @@ public final class JqValues {
         final int qlen;
         volatile String jsonKey;
         volatile byte[] jsonKeyBytes;
+        volatile byte[] commaJsonKeyBytes;
 
         InternSlot(String key, byte[] keyBytes, int hash, long w0, long wLast, int qlen) {
             this.key = key;
@@ -92,10 +93,27 @@ public final class JqValues {
         return b;
     }
 
+    /** Lazily computed UTF-8 bytes of {@code ,"key":} for subsequent fields. */
+    private static byte[] commaJsonKeyBytesOf(InternSlot slot) {
+        byte[] b = slot.commaJsonKeyBytes;
+        if (b == null) {
+            byte[] base = jsonKeyBytesOf(slot);
+            b = new byte[base.length + 1];
+            b[0] = ',';
+            System.arraycopy(base, 0, b, 1, base.length);
+            slot.commaJsonKeyBytes = b;
+        }
+        return b;
+    }
+
     private static final InternSlot[] INTERN_SLOTS = new InternSlot[INTERN_TABLE_SIZE];
-    // Secondary serialization lookup indexed by String.hashCode() so
-    // internedJsonKey/internedJsonKeyBytes stay O(1) without touching parse paths.
-    private static final InternSlot[] JSON_KEY_SLOTS = new InternSlot[INTERN_TABLE_SIZE];
+    // Secondary 2-way set-associative serialization lookup indexed by String.hashCode()
+    // (issue #327). 8192 buckets x 2 adjacent ways (64 KB): both ways share a single
+    // 64-byte cache line, read hits are store-free, and 2,000+ distinct keys stay well
+    // below 0.3% overflow (vs ~39% direct-mapped collisions at 4096x1).
+    private static final int JSON_KEY_BUCKETS = 8192;
+    private static final int JSON_KEY_BUCKET_MASK = JSON_KEY_BUCKETS - 1;
+    private static final InternSlot[] JSON_KEY_SLOTS = new InternSlot[JSON_KEY_BUCKETS << 1];
 
     // Per-thread L1 intern cache — eliminates cross-thread eviction (issue #55).
     // Direct-mapped 256-slot cache: single probe per lookup, single write on miss.
@@ -266,16 +284,26 @@ public final class JqValues {
     }
 
     private static InternSlot findJsonKeySlot(String key) {
-        int strIdx = mix(key.hashCode()) & INTERN_MASK;
-        InternSlot fast = JSON_KEY_SLOTS[strIdx];
-        if (fast != null && fast.key == key) return fast;
+        int b = (mix(key.hashCode()) & JSON_KEY_BUCKET_MASK) << 1;
+        InternSlot s0 = JSON_KEY_SLOTS[b];
+        if (s0 != null && s0.key == key) return s0;
+        InternSlot s1 = JSON_KEY_SLOTS[b + 1];
+        if (s1 != null && s1.key == key) return s1;
+        // Content-equality fallback for non-interned keys (e.g., application/GraalJS
+        // JqObject.ofArrays() or re-interned strings): hits in O(1) within the same
+        // cache line without hashKeyString, ThreadLocal, INTERN_SLOTS, or table writes.
+        if (s0 != null && s0.key.equals(key)) return s0;
+        if (s1 != null && s1.key.equals(key)) return s1;
+        return findJsonKeySlotSlow(key, b, s0, s1);
+    }
 
+    private static InternSlot findJsonKeySlotSlow(String key, int b, InternSlot s0, InternSlot s1) {
         int hash = hashKeyString(key);
         InternSlot[] l1 = internL1();
         if (l1 != null) {
             InternSlot cached = l1[hash & L1_MASK];
-            if (cached != null && cached.key == key) {
-                JSON_KEY_SLOTS[strIdx] = cached;
+            if (cached != null && (cached.key == key || cached.key.equals(key))) {
+                storeJsonKeySlot(b, s0, s1, cached);
                 return cached;
             }
         }
@@ -283,23 +311,40 @@ public final class JqValues {
             int s = (hash + probe) & INTERN_MASK;
             InternSlot slot = INTERN_SLOTS[s];
             if (slot == null) break;
-            if (slot.key == key) {
+            if (slot.key == key || slot.key.equals(key)) {
                 if (l1 != null) l1[hash & L1_MASK] = slot;
-                JSON_KEY_SLOTS[strIdx] = slot;
+                storeJsonKeySlot(b, s0, s1, slot);
                 return slot;
             }
         }
         return null;
     }
 
+    private static void storeJsonKeySlot(int b, InternSlot s0, InternSlot s1, InternSlot slot) {
+        if (s0 == null) {
+            JSON_KEY_SLOTS[b] = slot;
+        } else if (s1 == null) {
+            JSON_KEY_SLOTS[b + 1] = slot;
+        } else {
+            int victim = b + (slot.hash & 1);
+            if (JSON_KEY_SLOTS[victim] != slot) {
+                JSON_KEY_SLOTS[victim] = slot;
+            }
+        }
+    }
+
     /**
-     * Look up the pre-computed JSON key form for an interned field name.
-     * Returns {@code "\"key\":"} if the key is in the intern cache, or null
-     * if it's not interned or was evicted by a hash collision.
-     * <p>
-     * The caller must pass a key that was returned by {@link #internFieldName}
-     * or one of the {@code parseAndInternKey} methods. Reference equality
-     * is used for the cache check (no content comparison).
+     * Look up the pre-computed JSON key form for a field name in the intern cache.
+     * Returns {@code "\"key\":"} if the key is cached, or {@code null} if it is
+     * not interned or was evicted by a hash collision.
+     *
+     * <p>Checks identity ({@code ==}) first for interned keys from
+     * {@link #internFieldName} or the parsers, falling back to content equality
+     * ({@code equals}) so non-interned copies still hit cached entries without
+     * mutating the intern table.</p>
+     *
+     * @param key the field name to look up
+     * @return the pre-computed {@code "\"key\":"} string, or {@code null} on miss
      */
     public static String internedJsonKey(String key) {
         InternSlot slot = findJsonKeySlot(key);
@@ -307,12 +352,21 @@ public final class JqValues {
     }
 
     /**
-     * Look up the pre-computed JSON key form as UTF-8 bytes for an interned field name.
-     * Returns the byte form of {@code "\"key\":"} if interned, or null otherwise.
+     * Look up the pre-computed JSON key form as UTF-8 bytes for a cached field name.
+     * Returns the byte form of {@code "\"key\":"} on hit, or null otherwise.
      */
     static byte[] internedJsonKeyBytes(String key) {
         InternSlot slot = findJsonKeySlot(key);
         return slot != null ? jsonKeyBytesOf(slot) : null;
+    }
+
+    /**
+     * Look up the pre-computed comma-prefixed JSON key form ({@code ,"key":}) as
+     * UTF-8 bytes for a cached field name. Returns null on miss.
+     */
+    static byte[] internedCommaJsonKeyBytes(String key) {
+        InternSlot slot = findJsonKeySlot(key);
+        return slot != null ? commaJsonKeyBytesOf(slot) : null;
     }
 
     /** Build the JSON serialization form for an object key: {@code "\"key\":"}. */

@@ -17,7 +17,12 @@
     overflow, >64-bit `BigInteger`, non-number passthrough for `map(abs)`, and exact
     upstream `jq` negative-zero parity: `abs(-0.0) == -0.0`, `length(-0.0) == 0.0`);
     fixed `BytOutput.toByteArray()` aliasing on reusable buffers; fixed post-0.3.0
-    performance regressions (#316, #317).
+    performance regressions (#316, #317); reduced `JqValues.findJsonKeySlot()`
+    contention and repeated key lookups during `JqObject.appendToBytes()` via a
+    2-way set-associative `JSON_KEY_SLOTS` table (8192×2) with `equals` fallback,
+    lazy comma-prefixed key bytes, and a per-`BytOutput` contiguous shared-keys
+    prefix cache (-24.6% on 4-thread 127-key homogeneous arrays, -31.2% on 2,000
+    distinct interned keys, -45.9% on 2,000 non-interned keys; #327).
   - `jjq-cli`: implemented `-c -S` sorted compact output, `-c -C` compact container
     colors, `--` end-of-options separator, argument bounds checks, `-f` positional
     file handling, `-e` exit-code truthiness on last output (`0`/`1`/`4`), `-R` CRLF

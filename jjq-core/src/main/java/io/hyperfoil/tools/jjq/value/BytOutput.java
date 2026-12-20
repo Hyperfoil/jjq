@@ -93,6 +93,38 @@ public final class BytOutput {
     byte[] overflowHead;
     int overflowHeadLen;
 
+    // Serialization-scoped shared-keys prefix cache (issue #327): eliminates repeated
+    // per-field JSON_KEY_SLOTS lookups when homogeneous JqObjects share String[] keys.
+    // 1-hit promotion avoids any allocation on single-object documents; cleared on reset().
+    // Invariant: hotKeys != null implies hotKeys.length is the object size for hotPrefixes.
+    String[] hotKeys;
+    KeyPrefixes hotPrefixes;
+    private KeyPrefixRing keyPrefixRing;
+
+    /**
+     * Contiguous pre-formatted byte prefixes for a shared {@code String[] keys} schema:
+     * {@code bytes} packs {@code {"k0":,"k1":...,"kN":} linearly and {@code ends[i]}
+     * gives the exclusive end offset of key {@code i}.
+     */
+    static final class KeyPrefixes {
+        final byte[] bytes;
+        final int[] ends;
+
+        KeyPrefixes(byte[] bytes, int[] ends) {
+            this.bytes = bytes;
+            this.ends = ends;
+        }
+    }
+
+    private static final class KeyPrefixRing {
+        private static final int CAP = 16;
+        final String[][] keys = new String[CAP][];
+        final int[] sizes = new int[CAP];
+        final KeyPrefixes[] prefixes = new KeyPrefixes[CAP];
+        int used;
+        int next;
+    }
+
     public BytOutput(int initialCapacity) {
         this.buf = new byte[initialCapacity];
         this.parkOnFirstGrow = false;
@@ -125,6 +157,112 @@ public final class BytOutput {
         pos = 0;
         overflowHead = null;
         overflowHeadLen = 0;
+        hotKeys = null;
+        hotPrefixes = null;
+        keyPrefixRing = null;
+    }
+
+    /** Promote the first-seen {@code hotKeys} array on its second sighting. */
+    KeyPrefixes promoteHotKeys(String[] keys, int size) {
+        KeyPrefixes built = buildKeyPrefixes(keys, size);
+        this.hotPrefixes = built;
+        KeyPrefixRing ring = this.keyPrefixRing;
+        if (ring != null) {
+            int n = ring.used;
+            String[][] rk = ring.keys;
+            for (int i = 0; i < n; i++) {
+                if (rk[i] == keys && ring.sizes[i] == size) {
+                    ring.prefixes[i] = built;
+                    break;
+                }
+            }
+        }
+        return built;
+    }
+
+    /**
+     * Look up or promote pre-formatted byte prefixes for a shared {@code String[] keys}
+     * array (issue #327). Called only when the inline {@code hotKeys} fast path misses.
+     */
+    KeyPrefixes lookupKeyPrefixes(String[] keys, int size) {
+        KeyPrefixRing ring = this.keyPrefixRing;
+        if (ring == null) {
+            ring = new KeyPrefixRing();
+            String[] hot = this.hotKeys;
+            if (hot != null) {
+                ring.keys[0] = hot;
+                ring.sizes[0] = hot.length;
+                ring.prefixes[0] = this.hotPrefixes;
+                ring.keys[1] = keys;
+                ring.sizes[1] = size;
+                ring.used = 2;
+                ring.next = 2;
+            } else {
+                ring.keys[0] = keys;
+                ring.sizes[0] = size;
+                ring.used = 1;
+                ring.next = 1;
+            }
+            this.keyPrefixRing = ring;
+            return null;
+        }
+        int n = ring.used;
+        String[][] rk = ring.keys;
+        for (int i = 0; i < n; i++) {
+            if (rk[i] == keys && ring.sizes[i] == size) {
+                KeyPrefixes p = ring.prefixes[i];
+                if (p == null) {
+                    p = buildKeyPrefixes(keys, size);
+                    ring.prefixes[i] = p;
+                }
+                if (keys.length == size) {
+                    this.hotKeys = keys;
+                    this.hotPrefixes = p;
+                }
+                return p;
+            }
+        }
+        int slot = ring.next;
+        rk[slot] = keys;
+        ring.sizes[slot] = size;
+        ring.prefixes[slot] = null;
+        if (n < KeyPrefixRing.CAP) {
+            ring.used = n + 1;
+        }
+        ring.next = (slot + 1) & (KeyPrefixRing.CAP - 1);
+        return null;
+    }
+
+    private static KeyPrefixes buildKeyPrefixes(String[] keys, int size) {
+        int[] ends = new int[size];
+        BytOutput tmp = new BytOutput(Math.max(64, size * 16));
+        for (int i = 0; i < size; i++) {
+            if (i == 0) {
+                tmp.writeByte('{');
+                byte[] kb = JqValues.internedJsonKeyBytes(keys[0]);
+                if (kb != null) {
+                    tmp.writeBytes(kb);
+                } else {
+                    tmp.writeByte('"');
+                    tmp.escapeJsonToBytes(keys[0]);
+                    tmp.writeByte('"');
+                    tmp.writeByte(':');
+                }
+            } else {
+                byte[] kb = JqValues.internedCommaJsonKeyBytes(keys[i]);
+                if (kb != null) {
+                    tmp.writeBytes(kb);
+                } else {
+                    tmp.writeByte(',');
+                    tmp.writeByte('"');
+                    tmp.escapeJsonToBytes(keys[i]);
+                    tmp.writeByte('"');
+                    tmp.writeByte(':');
+                }
+            }
+            ends[i] = tmp.pos;
+        }
+        return new KeyPrefixes(tmp.buf, ends);
     }
 
     // --- Primitive writes ---
@@ -201,26 +339,33 @@ public final class BytOutput {
      * back to an array copy.
      */
     public void writeKey(byte[] key) {
-        int len = key.length;
+        writeKeySlice(key, 0, key.length);
+    }
+
+    /**
+     * Write a slice of pre-formatted JSON key bytes, using overlapping native-order
+     * {@code int}/{@code long} {@link VarHandle} views for 4..16 byte slices.
+     */
+    void writeKeySlice(byte[] src, int off, int len) {
         ensureCapacity(len);
         int p = pos;
         byte[] dst = buf;
         if (len >= 8 && len <= 16) {
-            long first = (long) LONG_NATIVE_VIEW.get(key, 0);
+            long first = (long) LONG_NATIVE_VIEW.get(src, off);
             LONG_NATIVE_VIEW.set(dst, p, first);
             if (len > 8) {
-                long last = (long) LONG_NATIVE_VIEW.get(key, len - 8);
+                long last = (long) LONG_NATIVE_VIEW.get(src, off + len - 8);
                 LONG_NATIVE_VIEW.set(dst, p + len - 8, last);
             }
         } else if (len >= 4 && len <= 7) {
-            int first = (int) INT_NATIVE_VIEW.get(key, 0);
+            int first = (int) INT_NATIVE_VIEW.get(src, off);
             INT_NATIVE_VIEW.set(dst, p, first);
             if (len > 4) {
-                int last = (int) INT_NATIVE_VIEW.get(key, len - 4);
+                int last = (int) INT_NATIVE_VIEW.get(src, off + len - 4);
                 INT_NATIVE_VIEW.set(dst, p + len - 4, last);
             }
         } else if (len > 0) {
-            System.arraycopy(key, 0, dst, p, len);
+            System.arraycopy(src, off, dst, p, len);
         }
         pos = p + len;
     }
