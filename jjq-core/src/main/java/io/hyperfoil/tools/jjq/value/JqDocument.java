@@ -3,6 +3,7 @@ package io.hyperfoil.tools.jjq.value;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 import java.util.Objects;
 
 /**
@@ -51,6 +52,10 @@ public final class JqDocument {
     static final long MASK_31 = (1L << 31) - 1;
     static final long MASK_32 = 0xFFFF_FFFFL;
 
+    private static final byte KEYS_UNKNOWN = 0;
+    private static final byte KEYS_CLEAN = 1;
+    private static final byte KEYS_UNCLEAN = 2;
+
     final byte[] data;
     final int sourceOffset;
     final int sourceLength;
@@ -58,9 +63,19 @@ public final class JqDocument {
     final int size;
     final boolean loneReplace;
     final boolean uniqueKeys;
+    final int valueStart;
+    final int valueEnd;
+    final boolean compactLayout;
+    final int[] dirtyTokens; // sorted packed (tapeIdx << 1) | (isKey ? 1 : 0), or null
+    final int dirtyCount;
+    // Lazy verification that no TAG_STRING_CLEAN object key holds raw < 0x20 or
+    // invalid UTF-8 (kept off the TapeParser hot key loop; pre-proven by SIMD kernel).
+    private byte cleanKeysState;
 
     JqDocument(byte[] data, int sourceOffset, int sourceLength,
-               long[] tape, int size, boolean loneReplace, boolean uniqueKeys) {
+               long[] tape, int size, boolean loneReplace, boolean uniqueKeys,
+               int valueStart, int valueEnd, boolean compactLayout,
+               int[] dirtyTokens, int dirtyCount, boolean keysPreVerified) {
         this.data = data;
         this.sourceOffset = sourceOffset;
         this.sourceLength = sourceLength;
@@ -68,6 +83,101 @@ public final class JqDocument {
         this.size = size;
         this.loneReplace = loneReplace;
         this.uniqueKeys = uniqueKeys;
+        this.valueStart = valueStart;
+        this.valueEnd = valueEnd;
+        this.compactLayout = compactLayout && valueEnd >= valueStart;
+        this.dirtyTokens = this.compactLayout && dirtyCount > 0 ? dirtyTokens : null;
+        this.dirtyCount = this.compactLayout ? dirtyCount : 0;
+        this.cleanKeysState = !this.compactLayout ? KEYS_UNCLEAN
+                : (keysPreVerified ? KEYS_CLEAN : KEYS_UNKNOWN);
+    }
+
+    /**
+     * Confirm once that no {@code TAG_STRING_CLEAN} object key contains raw
+     * control bytes ({@code < 0x20}) or invalid UTF-8. Fast-pathed via a single
+     * 32-byte-unrolled SWAR printable-ASCII check over {@code [valueStart, valueEnd)}.
+     */
+    boolean canUseCompactFastPath() {
+        if (!compactLayout) return false;
+        byte state = cleanKeysState;
+        if (state == KEYS_CLEAN) return true;
+        if (state == KEYS_UNCLEAN) return false;
+        boolean ok = isAllPrintableAscii(data, valueStart, valueEnd) || verifyKeysInRange(0);
+        cleanKeysState = ok ? KEYS_CLEAN : KEYS_UNCLEAN;
+        return ok;
+    }
+
+    private static boolean isAllPrintableAscii(byte[] d, int start, int end) {
+        int p = start;
+        int lim = end - 32;
+        while (p <= lim) {
+            long w0 = SwarUtil.loadLong(d, p);
+            long w1 = SwarUtil.loadLong(d, p + 8);
+            long w2 = SwarUtil.loadLong(d, p + 16);
+            long w3 = SwarUtil.loadLong(d, p + 24);
+            long hi = (w0 | w1 | w2 | w3) & 0x8080_8080_8080_8080L;
+            long lo = ((w0 & 0x6060_6060_6060_6060L) + 0x6060_6060_6060_6060L)
+                    & ((w1 & 0x6060_6060_6060_6060L) + 0x6060_6060_6060_6060L)
+                    & ((w2 & 0x6060_6060_6060_6060L) + 0x6060_6060_6060_6060L)
+                    & ((w3 & 0x6060_6060_6060_6060L) + 0x6060_6060_6060_6060L);
+            if ((hi | (~lo & 0x8080_8080_8080_8080L)) != 0) return false;
+            p += 32;
+        }
+        while (p + 8 <= end) {
+            long w = SwarUtil.loadLong(d, p);
+            long bad = (w | ~((w & 0x6060_6060_6060_6060L) + 0x6060_6060_6060_6060L))
+                    & 0x8080_8080_8080_8080L;
+            if (bad != 0) return false;
+            p += 8;
+        }
+        while (p < end) {
+            if (d[p++] < 0x20) return false;
+        }
+        return true;
+    }
+
+    private boolean verifyKeysInRange(int idx) {
+        long w = tape[idx];
+        int tag = (int) (w >>> 60);
+        if (tag == TAG_OBJECT) {
+            int endIdx = (int) (w & MASK_30);
+            int i = idx + 1;
+            while (i < endIdx) {
+                long kw = tape[i];
+                int kTag = (int) (kw >>> 60);
+                int start, len;
+                if (kTag == TAG_LONG_RANGE) {
+                    kTag = (int) ((kw >>> 30) & MASK_30);
+                    start = (int) (tape[i + 1] >>> 32);
+                    len = (int) (tape[i + 1] & MASK_32);
+                } else {
+                    start = (int) ((kw >>> 29) & MASK_31);
+                    len = (int) (kw & MASK_29);
+                }
+                if (kTag == TAG_STRING_CLEAN && !isCleanCopyableKey(start, len)) {
+                    return false;
+                }
+                int valIdx = skip(tape, i);
+                int vTag = (int) (tape[valIdx] >>> 60);
+                if (vTag == TAG_OBJECT || vTag == TAG_ARRAY) {
+                    if (!verifyKeysInRange(valIdx)) return false;
+                }
+                i = skip(tape, valIdx);
+            }
+            return true;
+        }
+        if (tag == TAG_ARRAY) {
+            int endIdx = (int) (w & MASK_30);
+            int i = idx + 1;
+            while (i < endIdx) {
+                int eTag = (int) (tape[i] >>> 60);
+                if (eTag == TAG_OBJECT || eTag == TAG_ARRAY) {
+                    if (!verifyKeysInRange(i)) return false;
+                }
+                i = skip(tape, i);
+            }
+        }
+        return true;
     }
 
     /** Root JSON value type in O(1) without materializing any value. */
@@ -106,17 +216,28 @@ public final class JqDocument {
 
     /** Serialize this document to compact JSON text without building a {@link JqValue} tree. */
     public String toJsonString() {
+        if (canUseCompactFastPath() && dirtyCount == 0) {
+            return new String(data, valueStart, valueEnd - valueStart, StandardCharsets.UTF_8);
+        }
         return new String(toJsonBytes(), StandardCharsets.UTF_8);
     }
 
     /**
-     * Serialize this document directly to compact UTF-8 JSON bytes by walking
-     * the tape into a pre-sized byte buffer — no {@link JqObject}/{@link JqArray}
-     * or {@link JqString} tree is allocated, and clean string slices copy
-     * straight from the source buffer. Output is byte-identical to
+     * Serialize this document directly to compact UTF-8 JSON bytes by copying
+     * verbatim compact slices (or walking the tape when the source is non-compact)
+     * — no {@link JqObject}/{@link JqArray} or {@link JqString} tree is allocated.
+     * Output is byte-identical to
      * {@link JqValues#serializeToBytes(JqValue) JqValues.serializeToBytes(toJqValue())}.
      */
     public byte[] toJsonBytes() {
+        if (canUseCompactFastPath()) {
+            if (dirtyCount == 0) {
+                return Arrays.copyOfRange(data, valueStart, valueEnd);
+            }
+            BytOutput out = BytOutput.forExactSize(Math.max(32, valueEnd - valueStart));
+            appendCompactPatched(out, valueStart, valueEnd, 0, dirtyCount);
+            return out.toByteArray();
+        }
         BytOutput out = BytOutput.forExactSize(Math.max(32, sourceLength));
         var reader = new JqValues.JsonByteReader(data, sourceOffset, sourceOffset + sourceLength);
         appendTapeToBytes(out, reader, 0);
@@ -125,10 +246,22 @@ public final class JqDocument {
 
     /**
      * Write compact UTF-8 JSON directly to {@code out} without building a
-     * {@link JqValue} tree or intermediate {@code String}.
+     * {@link JqValue} tree or intermediate {@code String}. When the parsed
+     * source is already compact canonical JSON, streams directly from the
+     * backing byte array with zero intermediate copies.
      */
     public void writeTo(OutputStream out) throws IOException {
         Objects.requireNonNull(out, "out");
+        if (canUseCompactFastPath()) {
+            if (dirtyCount == 0) {
+                out.write(data, valueStart, valueEnd - valueStart);
+                return;
+            }
+            BytOutput buf = new BytOutput(new byte[JqValues.withSerializeHeadroom(Math.max(32, valueEnd - valueStart))]);
+            appendCompactPatched(buf, valueStart, valueEnd, 0, dirtyCount);
+            out.write(buf.buf, 0, buf.pos);
+            return;
+        }
         BytOutput buf = new BytOutput(new byte[JqValues.withSerializeHeadroom(Math.max(32, sourceLength))]);
         var reader = new JqValues.JsonByteReader(data, sourceOffset, sourceOffset + sourceLength);
         appendTapeToBytes(buf, reader, 0);
@@ -246,8 +379,347 @@ public final class JqDocument {
 
     /** Serialize the value/subtree at {@code idx} directly from the tape. */
     void appendValueToBytes(BytOutput out, int idx) {
+        if (canUseCompactFastPath()) {
+            long span = tryCompactSpan(idx);
+            if (span >= 0) {
+                int start = (int) (span >>> 32);
+                int end = (int) span;
+                if (dirtyCount == 0) {
+                    out.writeBytes(data, start, end - start);
+                    return;
+                }
+                int lo = dirtyRangeStart(idx);
+                int hi = dirtyRangeEnd(idx, lo);
+                if (lo == hi) {
+                    out.writeBytes(data, start, end - start);
+                } else {
+                    appendCompactPatched(out, start, end, lo, hi);
+                }
+                return;
+            }
+        }
         var reader = lazyReader();
         appendTapeToBytes(out, reader, idx);
+    }
+
+    /**
+     * Fast path for {@link JqValues#serializeToByteOutput(JqValue)} on a
+     * compact tape-backed container: returns a zero-copy view of {@code data}
+     * for clean zero-offset roots, a single slice copy for clean subtrees or
+     * shifted roots, or sparse-patched bytes when few scalars need re-emission.
+     * Returns {@code null} when the caller should use the standard path.
+     */
+    JqValues.SerializedBytes serializeCompactToByteOutput(int idx) {
+        if (!canUseCompactFastPath()) return null;
+        long span = tryCompactSpan(idx);
+        if (span < 0) return null;
+        int start = (int) (span >>> 32);
+        int end = (int) span;
+        int lo = dirtyRangeStart(idx);
+        int hi = dirtyRangeEnd(idx, lo);
+        if (lo == hi) {
+            if (start == 0) {
+                return new JqValues.SerializedBytes(data, end);
+            }
+            byte[] slice = Arrays.copyOfRange(data, start, end);
+            return new JqValues.SerializedBytes(slice, slice.length);
+        }
+        BytOutput out = new BytOutput(new byte[JqValues.withSerializeHeadroom(Math.max(32, end - start))]);
+        appendCompactPatched(out, start, end, lo, hi);
+        return new JqValues.SerializedBytes(out.buf, out.pos);
+    }
+
+    /**
+     * Fast path for {@link JqValues#serializeToBytes(JqValue)} on a compact
+     * tape-backed container. Always returns a fresh caller-owned {@code byte[]},
+     * or {@code null} when the caller should fall back.
+     */
+    byte[] serializeCompactToBytes(int idx) {
+        if (!canUseCompactFastPath()) return null;
+        long span = tryCompactSpan(idx);
+        if (span < 0) return null;
+        int start = (int) (span >>> 32);
+        int end = (int) span;
+        int lo = dirtyRangeStart(idx);
+        int hi = dirtyRangeEnd(idx, lo);
+        if (lo == hi) {
+            return Arrays.copyOfRange(data, start, end);
+        }
+        BytOutput out = BytOutput.forExactSize(Math.max(32, end - start));
+        appendCompactPatched(out, start, end, lo, hi);
+        return out.toByteArray();
+    }
+
+    /**
+     * Fast path for {@link JqValues#serializeTo(JqValue, OutputStream)} on a
+     * compact tape-backed container. Streams clean spans directly with zero
+     * intermediate copy even for shifted roots and extracted subtrees.
+     */
+    boolean writeCompactTo(int idx, OutputStream out) throws IOException {
+        if (!canUseCompactFastPath()) return false;
+        long span = tryCompactSpan(idx);
+        if (span < 0) return false;
+        int start = (int) (span >>> 32);
+        int end = (int) span;
+        int lo = dirtyRangeStart(idx);
+        int hi = dirtyRangeEnd(idx, lo);
+        if (lo == hi) {
+            out.write(data, start, end - start);
+            return true;
+        }
+        BytOutput buf = new BytOutput(new byte[JqValues.withSerializeHeadroom(Math.max(32, end - start))]);
+        appendCompactPatched(buf, start, end, lo, hi);
+        out.write(buf.buf, 0, buf.pos);
+        return true;
+    }
+
+    /**
+     * Fast path for {@link JqValues#serialize(JqValue)} on a compact
+     * tape-backed container, returning {@code null} to fall back.
+     */
+    String serializeCompactToString(int idx) {
+        if (!canUseCompactFastPath()) return null;
+        long span = tryCompactSpan(idx);
+        if (span < 0) return null;
+        int start = (int) (span >>> 32);
+        int end = (int) span;
+        int lo = dirtyRangeStart(idx);
+        int hi = dirtyRangeEnd(idx, lo);
+        if (lo == hi) {
+            return new String(data, start, end - start, StandardCharsets.UTF_8);
+        }
+        BytOutput out = BytOutput.forExactSize(Math.max(32, end - start));
+        appendCompactPatched(out, start, end, lo, hi);
+        byte[] bytes = out.toByteArray();
+        return new String(bytes, StandardCharsets.UTF_8);
+    }
+
+    private int dirtyRangeStart(int idx) {
+        if (dirtyCount == 0) return 0;
+        if (idx == 0) return 0;
+        return lowerBound(dirtyTokens, dirtyCount, idx << 1);
+    }
+
+    private int dirtyRangeEnd(int idx, int lo) {
+        if (dirtyCount == 0 || lo >= dirtyCount) return lo;
+        if (idx == 0) return dirtyCount;
+        int endTarget = skip(tape, idx) << 1;
+        if (dirtyTokens[lo] >= endTarget) return lo;
+        return lowerBound(dirtyTokens, lo, dirtyCount, endTarget);
+    }
+
+    private static int lowerBound(int[] a, int count, int target) {
+        return lowerBound(a, 0, count, target);
+    }
+
+    private static int lowerBound(int[] a, int lo, int hi, int target) {
+        while (lo < hi) {
+            int mid = (lo + hi) >>> 1;
+            if (a[mid] < target) lo = mid + 1;
+            else hi = mid;
+        }
+        return lo;
+    }
+
+    /**
+     * Copy clean compact spans between {@code dirtyTokens[dirtyFrom..dirtyTo)}
+     * and re-emit only the non-canonical scalar tokens in between.
+     */
+    private void appendCompactPatched(BytOutput out, int start, int end,
+                                      int dirtyFrom, int dirtyTo) {
+        final byte[] d = this.data;
+        final long[] t = this.tape;
+        final int[] dirty = this.dirtyTokens;
+        JqValues.JsonByteReader reader = null;
+        int cursor = start;
+        for (int k = dirtyFrom; k < dirtyTo; k++) {
+            int packed = dirty[k];
+            int tIdx = packed >>> 1;
+            boolean isKey = (packed & 1) != 0;
+            int tag = effectiveTag(t, tIdx);
+            int rStart = rangeStart(t, tIdx);
+            int rLen = rangeLen(t, tIdx);
+            int tokStart;
+            int tokEnd;
+            if (tag == TAG_NUMBER) {
+                tokStart = rStart;
+                tokEnd = rStart + rLen;
+            } else {
+                tokStart = rStart - 1;
+                tokEnd = rStart + rLen + 1;
+            }
+            if (tokStart > cursor) {
+                out.writeBytes(d, cursor, tokStart - cursor);
+            }
+            if (isKey) {
+                out.writeJsonString(internKeyAt(tIdx));
+            } else if (tag == TAG_NUMBER) {
+                if (reader == null) reader = lazyReader();
+                materializeNumber(reader, rStart, rLen).appendToBytes(out);
+            } else {
+                JqString.deferredBytes(d, rStart, rStart + rLen, tag == TAG_STRING_ESC, loneReplace)
+                        .appendToBytes(out);
+            }
+            cursor = tokEnd;
+        }
+        if (end > cursor) {
+            out.writeBytes(d, cursor, end - cursor);
+        }
+    }
+
+    /**
+     * Derive the exact {@code [start, end)} byte span of the value at {@code idx}
+     * inside {@code data} when {@link #compactLayout} is true, packed as
+     * {@code ((long) start << 32) | (end & 0xFFFF_FFFFL)}, or {@code -1L} when
+     * the subtree contains only fixed-length literals without any range anchor.
+     */
+    long tryCompactSpan(int idx) {
+        if (!compactLayout) return -1L;
+        if (idx == 0) {
+            return ((long) valueStart << 32) | (valueEnd & MASK_32);
+        }
+        int start = spanStart(idx);
+        if (start < 0) return -1L;
+        int end = spanEnd(idx);
+        if (end < 0) return -1L;
+        return ((long) start << 32) | (end & MASK_32);
+    }
+
+    private int spanStart(int idx) {
+        long w = tape[idx];
+        int tag = (int) (w >>> 60);
+        if (tag == TAG_LONG_RANGE) {
+            int subTag = (int) ((w >>> 30) & MASK_30);
+            int start = (int) (tape[idx + 1] >>> 32);
+            return subTag == TAG_NUMBER ? start : start - 1;
+        }
+        return switch (tag) {
+            case TAG_STRING_CLEAN, TAG_STRING_ESC -> (int) ((w >>> 29) & MASK_31) - 1;
+            case TAG_NUMBER -> (int) ((w >>> 29) & MASK_31);
+            case TAG_OBJECT -> {
+                int count = (int) ((w >>> 30) & MASK_30);
+                if (count == 0) yield -1;
+                // Under compactLayout, no TAG_SKIP exists, so idx + 1 is the first key string.
+                yield rangeStart(tape, idx + 1) - 2;
+            }
+            case TAG_ARRAY -> {
+                int count = (int) ((w >>> 30) & MASK_30);
+                if (count == 0) yield -1;
+                int endIdx = (int) (w & MASK_30);
+                int prefix = 1; // opening '['
+                int i = idx + 1;
+                while (i < endIdx) {
+                    int fl = fixedByteLen(i);
+                    if (fl < 0) {
+                        int childStart = spanStart(i);
+                        yield childStart >= 0 ? childStart - prefix : -1;
+                    }
+                    prefix += fl + 1; // fixed element + ','
+                    i = skip(tape, i);
+                }
+                yield -1;
+            }
+            default -> -1;
+        };
+    }
+
+    private int spanEnd(int idx) {
+        long w = tape[idx];
+        int tag = (int) (w >>> 60);
+        if (tag == TAG_LONG_RANGE) {
+            int subTag = (int) ((w >>> 30) & MASK_30);
+            int start = (int) (tape[idx + 1] >>> 32);
+            int len = (int) (tape[idx + 1] & MASK_32);
+            return subTag == TAG_NUMBER ? start + len : start + len + 1;
+        }
+        return switch (tag) {
+            case TAG_STRING_CLEAN, TAG_STRING_ESC ->
+                    (int) ((w >>> 29) & MASK_31) + (int) (w & MASK_29) + 1;
+            case TAG_NUMBER ->
+                    (int) ((w >>> 29) & MASK_31) + (int) (w & MASK_29);
+            case TAG_OBJECT -> {
+                int count = (int) ((w >>> 30) & MASK_30);
+                if (count == 0) yield -1;
+                int endIdx = (int) (w & MASK_30);
+                int i = idx + 1;
+                int lastKeyIdx = i;
+                int lastValIdx = skip(tape, i);
+                i = skip(tape, lastValIdx);
+                while (i < endIdx) {
+                    lastKeyIdx = i;
+                    lastValIdx = skip(tape, i);
+                    i = skip(tape, lastValIdx);
+                }
+                int valEnd = spanEnd(lastValIdx);
+                if (valEnd >= 0) yield valEnd + 1; // +1 for '}'
+                int fl = fixedByteLen(lastValIdx);
+                if (fl < 0) yield -1;
+                // lastKeyIdx is always a string: keyCloseQuote + ':' + fixedVal + '}'
+                yield rangeStart(tape, lastKeyIdx) + rangeLen(tape, lastKeyIdx) + 2 + fl + 1;
+            }
+            case TAG_ARRAY -> {
+                int count = (int) ((w >>> 30) & MASK_30);
+                if (count == 0) yield -1;
+                int endIdx = (int) (w & MASK_30);
+                int i = idx + 1;
+                int lastIdx = i;
+                i = skip(tape, i);
+                while (i < endIdx) {
+                    lastIdx = i;
+                    i = skip(tape, i);
+                }
+                int lastEnd = spanEnd(lastIdx);
+                if (lastEnd >= 0) yield lastEnd + 1; // +1 for ']'
+                int anchorIdx = -1;
+                int tailBytes = 0;
+                i = idx + 1;
+                while (i < endIdx) {
+                    int fl = fixedByteLen(i);
+                    if (fl < 0) {
+                        anchorIdx = i;
+                        tailBytes = 0;
+                    } else if (anchorIdx >= 0) {
+                        tailBytes += 1 + fl; // ',' + fixed element
+                    }
+                    i = skip(tape, i);
+                }
+                if (anchorIdx < 0) yield -1;
+                int anchorEnd = spanEnd(anchorIdx);
+                yield anchorEnd >= 0 ? anchorEnd + tailBytes + 1 : -1;
+            }
+            default -> -1;
+        };
+    }
+
+    /**
+     * Exact JSON byte length of a fixed-literal scalar or all-fixed container
+     * ({@code null}, {@code true}, {@code false}, {@code {}}, {@code []}, or
+     * nested arrays containing only those), or {@code -1} if the subtree holds
+     * at least one anchored range token.
+     */
+    private int fixedByteLen(int idx) {
+        long w = tape[idx];
+        int tag = (int) (w >>> 60);
+        return switch (tag) {
+            case TAG_NULL, TAG_TRUE -> 4;
+            case TAG_FALSE -> 5;
+            case TAG_OBJECT -> ((int) ((w >>> 30) & MASK_30)) == 0 ? 2 : -1;
+            case TAG_ARRAY -> {
+                int count = (int) ((w >>> 30) & MASK_30);
+                if (count == 0) yield 2;
+                int endIdx = (int) (w & MASK_30);
+                int total = 2 + (count - 1); // '[' + ']' + commas
+                int i = idx + 1;
+                while (i < endIdx) {
+                    int fl = fixedByteLen(i);
+                    if (fl < 0) yield -1;
+                    total += fl;
+                    i = skip(tape, i);
+                }
+                yield total;
+            }
+            default -> -1;
+        };
     }
 
     private void appendTapeToBytes(BytOutput out, JqValues.JsonByteReader reader, int idx) {

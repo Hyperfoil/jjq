@@ -22,7 +22,15 @@
     2-way set-associative `JSON_KEY_SLOTS` table (8192×2) with `equals` fallback,
     lazy comma-prefixed key bytes, and a per-`BytOutput` contiguous shared-keys
     prefix cache (-24.6% on 4-thread 127-key homogeneous arrays, -31.2% on 2,000
-    distinct interned keys, -45.9% on 2,000 non-interned keys; #327).
+    distinct interned keys, -45.9% on 2,000 non-interned keys; #327); added a
+    zero-copy compact fast path, sparse non-canonical scalar patching, and
+    zero-extra-tape subtree span copy for `JqDocument` (`toJsonBytes`, `writeTo`,
+    `toJsonString`) and tape-backed `JqObject`/`JqArray` via `JqValues`
+    (`serializeToByteOutput`, `serializeToBytes`, `serializeTo(OutputStream)`,
+    `serialize`) with `jjq-vector` parity — returning zero-copy views in O(1)
+    for pure compact roots (0.002 µs vs 9.3 ms on 14 MB), -90.4% (10.4x faster)
+    on the real 14 MB production upload (30 sparse `>=1e7` decimals), -75% (4x)
+    on embedded subtrees, and 0% parse-time regression (#328).
   - `jjq-cli`: implemented `-c -S` sorted compact output, `-c -C` compact container
     colors, `--` end-of-options separator, argument bounds checks, `-f` positional
     file handling, `-e` exit-code truthiness on last output (`0`/`1`/`4`), `-R` CRLF

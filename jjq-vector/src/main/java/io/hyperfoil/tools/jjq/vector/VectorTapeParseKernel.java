@@ -151,9 +151,13 @@ public final class VectorTapeParseKernel implements JsonTapeParseKernel {
         final int maxDepth;
         final int maxNumberLength;
         final int maxNumberScale;
+        final int maxDirty;
         int p;
         long[] tape;
         int ti;
+        boolean compactLayout = true;
+        int[] dirtyTokens;
+        int dirtyCount;
 
         Builder(byte[] d, int start, int end, int maxDepth,
                 int maxNumberLength, int maxNumberScale) {
@@ -164,8 +168,51 @@ public final class VectorTapeParseKernel implements JsonTapeParseKernel {
             this.maxDepth = maxDepth;
             this.maxNumberLength = maxNumberLength;
             this.maxNumberScale = maxNumberScale;
+            this.maxDirty = Math.max(64, (end - start) >>> 5);
             this.tape = new long[Math.max(16, (end - start) >>> 4)];
             this.ti = 0;
+        }
+
+        private void disableCompact() {
+            compactLayout = false;
+            dirtyTokens = null;
+            dirtyCount = 0;
+        }
+
+        private int skipInternalWs(byte[] d, int p, int end) {
+            int q = skipWs(d, p, end);
+            if (q != p) disableCompact();
+            return q;
+        }
+
+        private void markDirty(int tapeIdx) {
+            if (!compactLayout) return;
+            int n = dirtyCount;
+            if (n >= maxDirty || tapeIdx < 0 || tapeIdx > 0x3FFF_FFFF) {
+                disableCompact();
+                return;
+            }
+            int[] arr = dirtyTokens;
+            if (arr == null) {
+                arr = new int[16];
+                dirtyTokens = arr;
+            } else if (n >= arr.length) {
+                arr = Arrays.copyOf(arr, Math.min(maxDirty, arr.length << 1));
+                dirtyTokens = arr;
+            }
+            arr[n] = tapeIdx << 1;
+            dirtyCount = n + 1;
+        }
+
+        private static boolean isCanonicalSimpleNumber(byte[] d, int start, int end) {
+            int p = d[start] == '-' ? start + 1 : start;
+            int intStart = p;
+            while (p < end && d[p] != '.') p++;
+            int intDigits = p - intStart;
+            if (p == end) return intDigits <= 21;
+            int fracDigits = end - p - 1;
+            if (d[end - 1] == '0') return false;
+            return intDigits + fracDigits <= 15 ? intDigits <= 7 : fracDigits <= 20;
         }
 
         private long[] grow(long[] t, int curP) {
@@ -183,14 +230,15 @@ public final class VectorTapeParseKernel implements JsonTapeParseKernel {
 
         Result parse() {
             if (!parseValue(0)) return null;
-            if (skipWs(d, p, end) != end) return null;
-            return new Result(tape, ti);
+            int valueEnd = p;
+            if (skipWs(d, valueEnd, end) != end) return null;
+            return new Result(tape, ti, valueEnd, compactLayout, dirtyTokens, dirtyCount);
         }
 
         /**
          * Vector clean-ASCII string scan: returns closing quote offset, or -1
-         * on backslash, non-ASCII byte, >= 512 MB length, or EOF (declines to
-         * scalar TapeParser).
+         * on backslash, control byte ({@code < 0x20}), non-ASCII byte, >= 512 MB
+         * length, or EOF (declines to scalar TapeParser).
          */
         private int scanCleanAsciiString(int openPos) {
             final byte[] d = this.d;
@@ -200,7 +248,7 @@ public final class VectorTapeParseKernel implements JsonTapeParseKernel {
                 ByteVector v = ByteVector.fromArray(SPECIES, d, p);
                 long hit = v.compare(VectorOperators.EQ, (byte) '"')
                         .or(v.compare(VectorOperators.EQ, (byte) '\\'))
-                        .or(v.compare(VectorOperators.LT, (byte) 0))
+                        .or(v.compare(VectorOperators.LT, (byte) 0x20))
                         .toLong();
                 if (hit != 0) {
                     int idx = Long.numberOfTrailingZeros(hit);
@@ -217,13 +265,13 @@ public final class VectorTapeParseKernel implements JsonTapeParseKernel {
                 if (b == '"') {
                     return ((p - openPos - 1) & ~MASK_29) == 0 ? p : -1;
                 }
-                if (b == '\\' || b < 0) return -1;
+                if (b == '\\' || b < 0x20) return -1;
                 p++;
             }
             return -1;
         }
 
-        private int scanStrictNumber(int start) {
+        private int scanStrictNumber(int start, int numTapeIdx) {
             final byte[] d = this.d;
             final int end = this.end;
             int p = start;
@@ -231,6 +279,7 @@ public final class VectorTapeParseKernel implements JsonTapeParseKernel {
                 p++;
                 if (p >= end) return -1;
             }
+            int intStart = p;
             byte b = d[p];
             if (b == '0') {
                 p++;
@@ -241,13 +290,20 @@ public final class VectorTapeParseKernel implements JsonTapeParseKernel {
             } else {
                 return -1;
             }
+            int intDigits = p - intStart;
+            boolean hasDot = false;
+            int fracDigits = 0;
             if (p < end && d[p] == '.') {
+                hasDot = true;
                 p++;
                 int f = p;
                 while (p < end && d[p] >= '0' && d[p] <= '9') p++;
-                if (p == f) return -1;
+                fracDigits = p - f;
+                if (fracDigits == 0) return -1;
             }
+            boolean hasExponent = false;
             if (p < end && (d[p] == 'e' || d[p] == 'E')) {
+                hasExponent = true;
                 p++;
                 if (p < end && (d[p] == '+' || d[p] == '-')) p++;
                 int e = p;
@@ -259,6 +315,18 @@ public final class VectorTapeParseKernel implements JsonTapeParseKernel {
                     maxNumberLength, maxNumberScale) != null) {
                 return -1;
             }
+            if (compactLayout) {
+                boolean canon;
+                if (hasExponent) {
+                    canon = false;
+                } else if (!hasDot) {
+                    canon = intDigits <= 21;
+                } else {
+                    int total = intDigits + fracDigits;
+                    canon = d[p - 1] != '0' && (total <= 15 ? intDigits <= 7 : fracDigits <= 20);
+                }
+                if (!canon) markDirty(numTapeIdx);
+            }
             return p;
         }
 
@@ -266,7 +334,7 @@ public final class VectorTapeParseKernel implements JsonTapeParseKernel {
             final byte[] d = this.d;
             final int end = this.end;
             int p = this.p;
-            if (p < end && d[p] <= ' ') p = skipWs(d, p, end);
+            if (p < end && d[p] <= ' ') p = skipInternalWs(d, p, end);
             if (p >= end) return false;
             byte b = d[p];
             if (b == '{') { this.p = p; return parseObject(depth + 1); }
@@ -280,7 +348,7 @@ public final class VectorTapeParseKernel implements JsonTapeParseKernel {
                 tape[ti++] = packRange(TAG_STRING_CLEAN, p + 1, close - p - 1);
                 p = close + 1;
             } else if ((b >= '0' && b <= '9') || b == '-') {
-                int numEnd = scanStrictNumber(p);
+                int numEnd = scanStrictNumber(p, ti);
                 if (numEnd < 0) return false;
                 tape[ti++] = packRange(TAG_NUMBER, p, numEnd - p);
                 p = numEnd;
@@ -313,7 +381,7 @@ public final class VectorTapeParseKernel implements JsonTapeParseKernel {
             if (ti >= tape.length) tape = grow(tape, this.p);
             int headerIdx = ti++;
             int p = this.p + 1;
-            if (p < end && d[p] <= ' ') p = skipWs(d, p, end);
+            if (p < end && d[p] <= ' ') p = skipInternalWs(d, p, end);
             if (p >= end) return false;
             if (d[p] == '}') {
                 tape[headerIdx] = packContainer(TAG_OBJECT, 0, ti);
@@ -339,7 +407,7 @@ public final class VectorTapeParseKernel implements JsonTapeParseKernel {
 
                         while (fp + STEP <= end) {
                             ByteVector v = ByteVector.fromArray(SPECIES, d, fp);
-                            long stop = v.compare(VectorOperators.LT, (byte) 0)
+                            long stop = v.compare(VectorOperators.LT, (byte) 0x20)
                                     .or(v.compare(VectorOperators.EQ, (byte) '\\'))
                                     .toLong();
                             if (stop != 0) break;
@@ -403,13 +471,13 @@ public final class VectorTapeParseKernel implements JsonTapeParseKernel {
                             }
                             if (prevCloseQ) {
                                 if (expColon) {
-                                    if (p < end && d[p] <= ' ') p = skipWs(d, p, end);
+                                    if (p < end && d[p] <= ' ') p = skipInternalWs(d, p, end);
                                     if (p >= end || d[p] != ':') return false;
                                     p++;
                                     // Fall through to parse the value below.
                                 } else {
                                     count++; // value string just closed
-                                    if (p < end && d[p] <= ' ') p = skipWs(d, p, end);
+                                    if (p < end && d[p] <= ' ') p = skipInternalWs(d, p, end);
                                     if (p >= end) return false;
                                     if (d[p] == '}') {
                                         tape[headerIdx] = packContainer(TAG_OBJECT, count, ti);
@@ -419,7 +487,7 @@ public final class VectorTapeParseKernel implements JsonTapeParseKernel {
                                     }
                                     if (d[p] != ',') return false;
                                     p++;
-                                    if (p < end && d[p] <= ' ') p = skipWs(d, p, end);
+                                    if (p < end && d[p] <= ' ') p = skipInternalWs(d, p, end);
                                     continue;
                                 }
                             } else if (prevDelim && !expColon) {
@@ -435,7 +503,7 @@ public final class VectorTapeParseKernel implements JsonTapeParseKernel {
                             ti = this.ti;
                             tape = this.tape;
                             count++;
-                            if (p < end && d[p] <= ' ') p = skipWs(d, p, end);
+                            if (p < end && d[p] <= ' ') p = skipInternalWs(d, p, end);
                             if (p >= end) return false;
                             if (d[p] == '}') {
                                 tape[headerIdx] = packContainer(TAG_OBJECT, count, ti);
@@ -445,7 +513,7 @@ public final class VectorTapeParseKernel implements JsonTapeParseKernel {
                             }
                             if (d[p] != ',') return false;
                             p++;
-                            if (p < end && d[p] <= ' ') p = skipWs(d, p, end);
+                            if (p < end && d[p] <= ' ') p = skipInternalWs(d, p, end);
                             continue;
                         }
                     } else {
@@ -461,7 +529,7 @@ public final class VectorTapeParseKernel implements JsonTapeParseKernel {
 
                         while (fp + STEP <= end) {
                             ByteVector v = ByteVector.fromArray(SPECIES, d, fp);
-                            long stop = v.compare(VectorOperators.LT, (byte) 0)
+                            long stop = v.compare(VectorOperators.LT, (byte) 0x20)
                                     .or(v.compare(VectorOperators.EQ, (byte) '\\'))
                                     .toLong();
                             if (stop != 0) break;
@@ -571,6 +639,10 @@ public final class VectorTapeParseKernel implements JsonTapeParseKernel {
                                                 || (maxNumberScale >= 0 && len > maxNumberScale)) {
                                             return false;
                                         }
+                                        if (compactLayout && (len > 21 || dot != 0 || dotPending)
+                                                && !isCanonicalSimpleNumber(d, tokStart, pos)) {
+                                            markDirty(ti);
+                                        }
                                         tape[ti++] = packRange(TAG_NUMBER, tokStart, len);
                                     }
                                     count++;
@@ -590,6 +662,10 @@ public final class VectorTapeParseKernel implements JsonTapeParseKernel {
                                     if ((maxNumberLength >= 0 && len > maxNumberLength)
                                             || (maxNumberScale >= 0 && len > maxNumberScale)) {
                                         return false;
+                                    }
+                                    if (compactLayout && (len > 21 || dot != 0 || dotPending)
+                                            && !isCanonicalSimpleNumber(d, tokStart, pos)) {
+                                        markDirty(ti);
                                     }
                                     tape[ti++] = packRange(TAG_NUMBER, tokStart, len);
                                 }
@@ -634,7 +710,7 @@ public final class VectorTapeParseKernel implements JsonTapeParseKernel {
                                     if (ti >= tape.length) tape = grow(tape, fp);
                                     tape[ti++] = packRange(TAG_STRING_CLEAN, tokStart + 1, len);
                                     p = fp;
-                                    if (p < end && d[p] <= ' ') p = skipWs(d, p, end);
+                                    if (p < end && d[p] <= ' ') p = skipInternalWs(d, p, end);
                                     if (p >= end || d[p] != ':') return false;
                                     p++;
                                     this.p = p;
@@ -644,7 +720,7 @@ public final class VectorTapeParseKernel implements JsonTapeParseKernel {
                                     ti = this.ti;
                                     tape = this.tape;
                                     count++;
-                                    if (p < end && d[p] <= ' ') p = skipWs(d, p, end);
+                                    if (p < end && d[p] <= ' ') p = skipInternalWs(d, p, end);
                                     if (p >= end) return false;
                                     if (d[p] == '}') {
                                         tape[headerIdx] = packContainer(TAG_OBJECT, count, ti);
@@ -654,7 +730,7 @@ public final class VectorTapeParseKernel implements JsonTapeParseKernel {
                                     }
                                     if (d[p] != ',') return false;
                                     p++;
-                                    if (p < end && d[p] <= ' ') p = skipWs(d, p, end);
+                                    if (p < end && d[p] <= ' ') p = skipInternalWs(d, p, end);
                                     continue;
                                 } else if (inStr) {
                                     p = tokStart;
@@ -677,7 +753,7 @@ public final class VectorTapeParseKernel implements JsonTapeParseKernel {
                                     tape = this.tape;
                                 }
                                 count++;
-                                if (p < end && d[p] <= ' ') p = skipWs(d, p, end);
+                                if (p < end && d[p] <= ' ') p = skipInternalWs(d, p, end);
                                 if (p >= end) return false;
                                 if (d[p] == '}') {
                                     tape[headerIdx] = packContainer(TAG_OBJECT, count, ti);
@@ -687,7 +763,7 @@ public final class VectorTapeParseKernel implements JsonTapeParseKernel {
                                 }
                                 if (d[p] != ',') return false;
                                 p++;
-                                if (p < end && d[p] <= ' ') p = skipWs(d, p, end);
+                                if (p < end && d[p] <= ' ') p = skipInternalWs(d, p, end);
                                 continue;
                             }
                         }
@@ -695,17 +771,17 @@ public final class VectorTapeParseKernel implements JsonTapeParseKernel {
                 }
 
                 // === GENERAL PATH ===
-                if (p < end && d[p] <= ' ') p = skipWs(d, p, end);
+                if (p < end && d[p] <= ' ') p = skipInternalWs(d, p, end);
                 if (p >= end || d[p] != '"') return false;
                 int kClose = scanCleanAsciiString(p);
                 if (kClose < 0) return false;
                 if (ti + 2 > tape.length) tape = grow(tape, p);
                 tape[ti++] = packRange(TAG_STRING_CLEAN, p + 1, kClose - p - 1);
                 p = kClose + 1;
-                if (p < end && d[p] <= ' ') p = skipWs(d, p, end);
+                if (p < end && d[p] <= ' ') p = skipInternalWs(d, p, end);
                 if (p >= end || d[p] != ':') return false;
                 p++;
-                if (p < end && d[p] <= ' ') p = skipWs(d, p, end);
+                if (p < end && d[p] <= ' ') p = skipInternalWs(d, p, end);
                 if (p >= end) return false;
                 byte vb = d[p];
                 if (vb == '"') {
@@ -715,7 +791,7 @@ public final class VectorTapeParseKernel implements JsonTapeParseKernel {
                     p = vClose + 1;
                     numMode = false;
                 } else if ((vb >= '0' && vb <= '9') || vb == '-') {
-                    int numEnd = scanStrictNumber(p);
+                    int numEnd = scanStrictNumber(p, ti);
                     if (numEnd < 0) return false;
                     tape[ti++] = packRange(TAG_NUMBER, p, numEnd - p);
                     p = numEnd;
@@ -729,7 +805,7 @@ public final class VectorTapeParseKernel implements JsonTapeParseKernel {
                     tape = this.tape;
                 }
                 count++;
-                if (p < end && d[p] <= ' ') p = skipWs(d, p, end);
+                if (p < end && d[p] <= ' ') p = skipInternalWs(d, p, end);
                 if (p >= end) return false;
                 byte sep = d[p];
                 if (sep == '}') {
@@ -740,7 +816,7 @@ public final class VectorTapeParseKernel implements JsonTapeParseKernel {
                 }
                 if (sep != ',') return false;
                 p++;
-                if (p < end && d[p] <= ' ') p = skipWs(d, p, end);
+                if (p < end && d[p] <= ' ') p = skipInternalWs(d, p, end);
             }
         }
 
@@ -753,7 +829,7 @@ public final class VectorTapeParseKernel implements JsonTapeParseKernel {
             if (ti >= tape.length) tape = grow(tape, this.p);
             int headerIdx = ti++;
             int p = this.p + 1;
-            if (p < end && d[p] <= ' ') p = skipWs(d, p, end);
+            if (p < end && d[p] <= ' ') p = skipInternalWs(d, p, end);
             if (p >= end) return false;
             if (d[p] == ']') {
                 tape[headerIdx] = packContainer(TAG_ARRAY, 0, ti);
@@ -770,7 +846,7 @@ public final class VectorTapeParseKernel implements JsonTapeParseKernel {
                 ti = this.ti;
                 tape = this.tape;
                 count++;
-                if (p < end && d[p] <= ' ') p = skipWs(d, p, end);
+                if (p < end && d[p] <= ' ') p = skipInternalWs(d, p, end);
                 if (p >= end) return false;
                 byte sep = d[p];
                 if (sep == ']') {
@@ -781,7 +857,7 @@ public final class VectorTapeParseKernel implements JsonTapeParseKernel {
                 }
                 if (sep != ',') return false;
                 p++;
-                if (p < end && d[p] <= ' ') p = skipWs(d, p, end);
+                if (p < end && d[p] <= ' ') p = skipInternalWs(d, p, end);
                 if (p >= end || d[p] == ']') return false;
             }
         }

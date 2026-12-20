@@ -463,6 +463,63 @@ class VectorTapeParseKernelTest {
                 () -> withVectorDisabled(() -> JqValues.parseDocumentStrict(scaleBad, tinyScale)));
     }
 
+    @Test
+    void compactFastPathAndDirtyNumberParityWithScalar() {
+        // Pure compact string+numeric object engaging VectorTapeParseKernel
+        StringBuilder pure = new StringBuilder("{\"k0\":0");
+        for (int i = 1; i < 60; i++) {
+            pure.append(",\"k").append(i).append("\":").append(i).append(".25");
+        }
+        pure.append('}');
+        byte[] pureBytes = utf8(pure.toString());
+        JsonTapeParseKernel.Result pureRes = kernel.parse(pureBytes, 0, pureBytes.length, 10_000);
+        assertNotNull(pureRes, "Vector kernel must engage on pure compact numeric KV");
+        assertTrue(pureRes.compactLayout());
+        assertEquals(0, pureRes.dirtyCount());
+        assertEquals(pureBytes.length, pureRes.valueEnd());
+
+        JqDocument vecPure = JqValues.parseDocument(pureBytes);
+        JqValues.SerializedBytes sb = JqValues.serializeToByteOutput(vecPure.toLazyJqValue());
+        assertSame(pureBytes, sb.data(), "Vector-parsed pure compact root must zero-copy");
+        assertEquals(pureBytes.length, sb.length());
+        assertParityWithToggle(pureBytes);
+
+        // Compact numeric KV containing non-canonical decimals (3.0, 10000000.5, 11593532.088347)
+        // inside the SIMD numeric KV-run emitter — must mark dirty and match eager byte-for-byte
+        StringBuilder dirty = new StringBuilder("{\"k0\":1");
+        for (int i = 1; i < 40; i++) {
+            dirty.append(",\"k").append(i).append("\":");
+            if (i == 10) dirty.append("3.0");
+            else if (i == 20) dirty.append("10000000.5");
+            else if (i == 30) dirty.append("11593532.088347");
+            else dirty.append(i).append(".5");
+        }
+        dirty.append('}');
+        byte[] dirtyBytes = utf8(dirty.toString());
+        JsonTapeParseKernel.Result dirtyRes = kernel.parse(dirtyBytes, 0, dirtyBytes.length, 10_000);
+        assertNotNull(dirtyRes, "Vector kernel must engage on numeric KV with non-canonical decimals");
+        assertTrue(dirtyRes.compactLayout());
+        assertEquals(3, dirtyRes.dirtyCount());
+        assertArrayEquals(JqValues.serializeToBytes(JqValues.parse(dirtyBytes)),
+                JqValues.parseDocument(dirtyBytes).toJsonBytes());
+        assertParityWithToggle(dirtyBytes);
+
+        // Late internal whitespace after compact head must disable compactLayout
+        StringBuilder lateWs = new StringBuilder(padCompactKv("{\"k0\":\"v0\""));
+        lateWs.setLength(lateWs.length() - 1);
+        lateWs.append(", \"tail\": 1}");
+        byte[] lateWsBytes = utf8(lateWs.toString());
+        JsonTapeParseKernel.Result lateWsRes = kernel.parse(lateWsBytes, 0, lateWsBytes.length, 10_000);
+        assertNotNull(lateWsRes);
+        assertFalse(lateWsRes.compactLayout());
+        assertParityWithToggle(lateWsBytes);
+
+        // Raw control byte inside string must decline vector kernel to scalar
+        byte[] ctrl = utf8(padCompactKv("{\"k0\":\"v0\""));
+        ctrl[ctrl.length - 3] = '\n';
+        assertNull(kernel.parse(ctrl, 0, ctrl.length, 10_000));
+    }
+
     private interface Supplier<T> {
         T get();
     }

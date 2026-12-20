@@ -104,7 +104,8 @@ final class TapeParser {
         JsonTapeParseKernel.Result res = kernel.parse(d, p, end, maxDepth,
                 maxNumberLength, maxNumberScale);
         if (res == null) return null;
-        return new JqDocument(d, offset, length, res.tape(), res.size(), false, strict);
+        return new JqDocument(d, offset, length, res.tape(), res.size(), false, strict,
+                p, res.valueEnd(), res.compactLayout(), res.dirtyTokens(), res.dirtyCount(), true);
     }
 
     private static int skipWs(byte[] d, int p, int end) {
@@ -190,11 +191,15 @@ final class TapeParser {
         final boolean loneReplace;
         final int maxNumberLength;
         final int maxNumberScale;
+        final int maxDirty;
 
         int base; // positioned-error baseline (after BOM if stripped)
         int p;
         long[] tape;
         int ti;
+        boolean compactLayout = true;
+        int[] dirtyTokens;
+        int dirtyCount;
 
         // Per-depth reusable scratch for strict duplicate tracking (lazy: null when !trackDup)
         int[][] linearKeyScratch;
@@ -223,8 +228,40 @@ final class TapeParser {
             this.loneReplace = loneReplace;
             this.maxNumberLength = maxNumberLength;
             this.maxNumberScale = maxNumberScale;
+            this.maxDirty = Math.max(64, length >>> 5);
             this.tape = new long[Math.max(16, length >>> 4)];
             this.ti = 0;
+        }
+
+        private void disableCompact() {
+            compactLayout = false;
+            dirtyTokens = null;
+            dirtyCount = 0;
+        }
+
+        private int skipInternalWs(byte[] d, int p, int end) {
+            int q = skipWs(d, p, end);
+            if (q != p) disableCompact();
+            return q;
+        }
+
+        private void markDirty(int tapeIdx, boolean isKey) {
+            if (!compactLayout) return;
+            int n = dirtyCount;
+            if (n >= maxDirty || tapeIdx < 0 || tapeIdx > 0x3FFF_FFFF) {
+                disableCompact();
+                return;
+            }
+            int[] arr = dirtyTokens;
+            if (arr == null) {
+                arr = new int[16];
+                dirtyTokens = arr;
+            } else if (n >= arr.length) {
+                arr = Arrays.copyOf(arr, Math.min(maxDirty, arr.length << 1));
+                dirtyTokens = arr;
+            }
+            arr[n] = (tapeIdx << 1) | (isKey ? 1 : 0);
+            dirtyCount = n + 1;
         }
 
         private long[] grow(long[] t, int curP) {
@@ -273,7 +310,8 @@ final class TapeParser {
             int p = skipWs(d, this.p, end);
             if (p >= end) {
                 tape[ti++] = (long) TAG_NULL << 60;
-                return new JqDocument(d, baseOffset, sourceLength, tape, ti, loneReplace, strict);
+                return new JqDocument(d, baseOffset, sourceLength, tape, ti, loneReplace, strict,
+                        0, 0, false, null, 0, false);
             }
             if (end - p >= 3 && (d[p] & 0xFF) == 0xEF
                     && (d[p + 1] & 0xFF) == 0xBB && (d[p + 2] & 0xFF) == 0xBF) {
@@ -284,29 +322,34 @@ final class TapeParser {
                 p = skipWs(d, p + 3, end);
                 if (p >= end) {
                     tape[ti++] = (long) TAG_NULL << 60;
-                    return new JqDocument(d, baseOffset, sourceLength, tape, ti, loneReplace, strict);
+                    return new JqDocument(d, baseOffset, sourceLength, tape, ti, loneReplace, strict,
+                            0, 0, false, null, 0, false);
                 }
             }
+            int valueStart = p;
             this.p = p;
             this.base = p;
             parseValue(0);
+            int valueEnd = Math.min(this.p, end);
             if (strict) {
-                int tail = skipWs(d, this.p, end);
+                int tail = skipWs(d, valueEnd, end);
                 if (tail < end) {
                     throw JsonDiagnostics.error(d, baseOffset, end, tail,
                             "Unexpected trailing content after JSON value", "end of input");
                 }
             }
-            return new JqDocument(d, baseOffset, sourceLength, tape, ti, loneReplace, strict);
+            return new JqDocument(d, baseOffset, sourceLength, tape, ti, loneReplace, strict,
+                    valueStart, valueEnd, compactLayout, dirtyTokens, dirtyCount, false);
         }
 
         private void parseValue(int depth) {
             final byte[] d = this.d;
             final int end = this.end;
             int p = this.p;
-            if (p < end && d[p] <= ' ') p = skipWs(d, p, end);
+            if (p < end && d[p] <= ' ') p = skipInternalWs(d, p, end);
             if (p >= end) {
                 if (strict) throw strictError("Unexpected end of input", p);
+                disableCompact();
                 if (ti >= tape.length) grow(tape, p);
                 tape[ti++] = (long) TAG_NULL << 60;
                 this.p = p;
@@ -326,7 +369,11 @@ final class TapeParser {
                     tape = this.tape;
                     p = close + 1;
                 } else if (close != Integer.MIN_VALUE) {
+                    int strTapeIdx = ti;
                     int escClose = scanEscapedString(d, ~close, end, false);
+                    if (compactLayout && !isCanonicalEscapedString(d, start, escClose, strict)) {
+                        markDirty(strTapeIdx, false);
+                    }
                     ti = emitRange(tape, ti, TAG_STRING_ESC, start, escClose - start, p);
                     tape = this.tape;
                     p = escClose + 1;
@@ -341,6 +388,7 @@ final class TapeParser {
                 tape[ti++] = (long) TAG_FALSE << 60;
             } else if (b == 'n') {
                 if (!strict && p + 2 < end && d[p + 1] == 'a' && d[p + 2] == 'n') {
+                    markDirty(ti, false);
                     ti = emitRange(tape, ti, TAG_NUMBER, p, 3, p);
                     tape = this.tape;
                     p += 3;
@@ -351,7 +399,7 @@ final class TapeParser {
             } else if (b == '\'' && !strict) {
                 throw JqValues.singleQuoteError(d, baseOffset, end, p);
             } else {
-                int numEnd = scanNumber(p);
+                int numEnd = scanNumber(p, ti);
                 ti = emitRange(tape, ti, TAG_NUMBER, p, numEnd - p, p);
                 tape = this.tape;
                 p = numEnd;
@@ -371,7 +419,7 @@ final class TapeParser {
             if (ti >= tape.length) tape = grow(tape, this.p);
             int headerIdx = ti++;
             int p = this.p + 1; // skip '{'
-            if (p < end && d[p] <= ' ') p = skipWs(d, p, end);
+            if (p < end && d[p] <= ' ') p = skipInternalWs(d, p, end);
             if (p < end && d[p] == '}') {
                 tape[headerIdx] = packContainer(TAG_OBJECT, 0, ti);
                 this.p = p + 1;
@@ -394,7 +442,7 @@ final class TapeParser {
                 }
             }
             while (true) {
-                if (p < end && d[p] <= ' ') p = skipWs(d, p, end);
+                if (p < end && d[p] <= ' ') p = skipInternalWs(d, p, end);
                 if (p >= end || d[p] != '"') {
                     throw parseError("Expected '\"' for object key", p);
                 }
@@ -409,6 +457,9 @@ final class TapeParser {
                     p = kClose + 1;
                 } else if (kClose != Integer.MIN_VALUE) {
                     int escClose = scanEscapedString(d, ~kClose, end, true);
+                    if (compactLayout && !isCanonicalEscapedString(d, kStart, escClose, strict)) {
+                        markDirty(keyTapeIdx, true);
+                    }
                     ti = emitRange(tape, ti, TAG_STRING_ESC, kStart, escClose - kStart, p);
                     tape = this.tape;
                     p = escClose + 1;
@@ -481,20 +532,23 @@ final class TapeParser {
                     }
                     if (dupOrigKeyIdx >= 0) {
                         hadDup = true;
+                        disableCompact();
                         if (dupPolicy == ParseOptions.DuplicatePolicy.REJECT) {
                             throw duplicateKeyError(tape, keyTapeIdx, keyByteStart);
                         }
                     }
                 }
 
-                if (p < end && d[p] <= ' ') p = skipWs(d, p, end);
-                if (strict && (p >= end || d[p] != ':')) {
-                    throw strictError("Expected ':' in object", p);
+                if (p < end && d[p] <= ' ') p = skipInternalWs(d, p, end);
+                if (p >= end || d[p] != ':') {
+                    if (strict) throw strictError("Expected ':' in object", p);
+                    disableCompact();
                 }
                 p++; // skip ':'
-                if (p < end && d[p] <= ' ') p = skipWs(d, p, end);
+                if (p < end && d[p] <= ' ') p = skipInternalWs(d, p, end);
                 if (p >= end) {
                     if (strict) throw strictError("Unexpected end of input", p);
+                    disableCompact();
                     tape[ti++] = (long) TAG_NULL << 60;
                     if (dupOrigKeyIdx >= 0) {
                         patchKeepLast(tape, dupOrigKeyIdx, keyTapeIdx, ti - 1, ti);
@@ -515,6 +569,9 @@ final class TapeParser {
                         p = vClose + 1;
                     } else if (vClose != Integer.MIN_VALUE) {
                         int escClose = scanEscapedString(d, ~vClose, end, false);
+                        if (compactLayout && !isCanonicalEscapedString(d, vStart, escClose, strict)) {
+                            markDirty(valTapeIdx, false);
+                        }
                         ti = emitRange(tape, ti, TAG_STRING_ESC, vStart, escClose - vStart, p);
                         tape = this.tape;
                         p = escClose + 1;
@@ -522,7 +579,7 @@ final class TapeParser {
                         throw parseError("Unterminated string", end);
                     }
                 } else if ((vb >= '0' && vb <= '9') || vb == '-') {
-                    int numEnd = scanNumber(p);
+                    int numEnd = scanNumber(p, valTapeIdx);
                     ti = emitRange(tape, ti, TAG_NUMBER, p, numEnd - p, p);
                     tape = this.tape;
                     p = numEnd;
@@ -542,6 +599,7 @@ final class TapeParser {
                     tape[ti++] = (long) TAG_FALSE << 60;
                 } else if (vb == 'n') {
                     if (!strict && p + 2 < end && d[p + 1] == 'a' && d[p + 2] == 'n') {
+                        markDirty(valTapeIdx, false);
                         ti = emitRange(tape, ti, TAG_NUMBER, p, 3, p);
                         tape = this.tape;
                         p += 3;
@@ -552,7 +610,7 @@ final class TapeParser {
                 } else if (vb == '\'' && !strict) {
                     throw JqValues.singleQuoteError(d, baseOffset, end, p);
                 } else {
-                    int numEnd = scanNumber(p);
+                    int numEnd = scanNumber(p, valTapeIdx);
                     ti = emitRange(tape, ti, TAG_NUMBER, p, numEnd - p, p);
                     tape = this.tape;
                     p = numEnd;
@@ -564,9 +622,10 @@ final class TapeParser {
                     count++;
                 }
 
-                if (p < end && d[p] <= ' ') p = skipWs(d, p, end);
+                if (p < end && d[p] <= ' ') p = skipInternalWs(d, p, end);
                 if (p >= end) {
                     if (strict) throw strictError("Unterminated object", p);
+                    disableCompact();
                     break;
                 }
                 byte sep = d[p];
@@ -576,6 +635,7 @@ final class TapeParser {
                 }
                 if (sep != ',') {
                     if (strict) throw strictError("Expected ',' or '}' in object", p);
+                    disableCompact();
                     break;
                 }
                 p++; // skip ','
@@ -599,7 +659,7 @@ final class TapeParser {
             if (ti >= tape.length) tape = grow(tape, this.p);
             int headerIdx = ti++;
             int p = this.p + 1; // skip '['
-            if (p < end && d[p] <= ' ') p = skipWs(d, p, end);
+            if (p < end && d[p] <= ' ') p = skipInternalWs(d, p, end);
             if (p < end && d[p] == ']') {
                 tape[headerIdx] = packContainer(TAG_ARRAY, 0, ti);
                 this.p = p + 1;
@@ -608,6 +668,7 @@ final class TapeParser {
             }
             if (p >= end) {
                 if (strict) throw strictError("Unterminated array", p);
+                disableCompact();
                 tape[headerIdx] = packContainer(TAG_ARRAY, 0, ti);
                 this.p = p;
                 this.ti = ti;
@@ -615,9 +676,10 @@ final class TapeParser {
             }
             int count = 0;
             while (true) {
-                if (p < end && d[p] <= ' ') p = skipWs(d, p, end);
+                if (p < end && d[p] <= ' ') p = skipInternalWs(d, p, end);
                 if (p >= end) {
                     if (strict) throw strictError("Unexpected end of input", p);
+                    disableCompact();
                     if (ti >= tape.length) tape = grow(tape, p);
                     tape[ti++] = (long) TAG_NULL << 60;
                     count++;
@@ -634,6 +696,7 @@ final class TapeParser {
                     p = this.p; ti = this.ti; tape = this.tape;
                 } else {
                     if (ti + 2 > tape.length) tape = grow(tape, p);
+                    int elemTapeIdx = ti;
                     if (vb == '"') {
                         int vStart = p + 1;
                         int vClose = scanCleanString(d, vStart, end);
@@ -643,6 +706,9 @@ final class TapeParser {
                             p = vClose + 1;
                         } else if (vClose != Integer.MIN_VALUE) {
                             int escClose = scanEscapedString(d, ~vClose, end, false);
+                            if (compactLayout && !isCanonicalEscapedString(d, vStart, escClose, strict)) {
+                                markDirty(elemTapeIdx, false);
+                            }
                             ti = emitRange(tape, ti, TAG_STRING_ESC, vStart, escClose - vStart, p);
                             tape = this.tape;
                             p = escClose + 1;
@@ -650,7 +716,7 @@ final class TapeParser {
                             throw parseError("Unterminated string", end);
                         }
                     } else if ((vb >= '0' && vb <= '9') || vb == '-') {
-                        int numEnd = scanNumber(p);
+                        int numEnd = scanNumber(p, elemTapeIdx);
                         ti = emitRange(tape, ti, TAG_NUMBER, p, numEnd - p, p);
                         tape = this.tape;
                         p = numEnd;
@@ -662,6 +728,7 @@ final class TapeParser {
                         tape[ti++] = (long) TAG_FALSE << 60;
                     } else if (vb == 'n') {
                         if (!strict && p + 2 < end && d[p + 1] == 'a' && d[p + 2] == 'n') {
+                            markDirty(elemTapeIdx, false);
                             ti = emitRange(tape, ti, TAG_NUMBER, p, 3, p);
                             tape = this.tape;
                             p += 3;
@@ -672,16 +739,17 @@ final class TapeParser {
                     } else if (vb == '\'' && !strict) {
                         throw JqValues.singleQuoteError(d, baseOffset, end, p);
                     } else {
-                        int numEnd = scanNumber(p);
+                        int numEnd = scanNumber(p, elemTapeIdx);
                         ti = emitRange(tape, ti, TAG_NUMBER, p, numEnd - p, p);
                         tape = this.tape;
                         p = numEnd;
                     }
                 }
                 count++;
-                if (p < end && d[p] <= ' ') p = skipWs(d, p, end);
+                if (p < end && d[p] <= ' ') p = skipInternalWs(d, p, end);
                 if (p >= end) {
                     if (strict) throw strictError("Unterminated array", p);
+                    disableCompact();
                     break;
                 }
                 byte sep = d[p];
@@ -691,11 +759,12 @@ final class TapeParser {
                 }
                 if (sep != ',') {
                     if (strict) throw strictError("Expected ',' or ']' in array", p);
+                    disableCompact();
                     break;
                 }
                 p++; // skip ','
                 if (strict) {
-                    if (p < end && d[p] <= ' ') p = skipWs(d, p, end);
+                    if (p < end && d[p] <= ' ') p = skipInternalWs(d, p, end);
                     if (p >= end) throw strictError("Unexpected end of input", p);
                     if (d[p] == ']') throw strictError("Invalid number", p);
                 }
@@ -786,28 +855,56 @@ final class TapeParser {
         }
 
         private int expectTrue(int p) {
-            if (strict && (p + 4 > end || SwarUtil.loadInt(d, p) != SwarUtil.TRUE_INT)) {
-                throw strictError("Invalid literal", p, "'true'");
+            if (p + 4 > end || SwarUtil.loadInt(d, p) != SwarUtil.TRUE_INT) {
+                if (strict) throw strictError("Invalid literal", p, "'true'");
+                disableCompact();
             }
             return p + 4;
         }
 
         private int expectFalse(int p) {
-            if (strict && (p + 5 > end || SwarUtil.loadInt(d, p + 1) != SwarUtil.ALSE_INT)) {
-                throw strictError("Invalid literal", p, "'false'");
+            if (p + 5 > end || SwarUtil.loadInt(d, p + 1) != SwarUtil.ALSE_INT) {
+                if (strict) throw strictError("Invalid literal", p, "'false'");
+                disableCompact();
             }
             return p + 5;
         }
 
         private int expectNull(int p) {
-            if (strict && (p + 4 > end || SwarUtil.loadInt(d, p) != SwarUtil.NULL_INT)) {
-                throw strictError("Invalid literal", p, "'null'");
+            if (p + 4 > end || SwarUtil.loadInt(d, p) != SwarUtil.NULL_INT) {
+                if (strict) throw strictError("Invalid literal", p, "'null'");
+                disableCompact();
             }
             return p + 4;
         }
 
-        private int scanNumber(int p) {
-            if (!strict) return scanNumberNonStrict(p);
+        private static boolean isCanonicalEscapedString(byte[] d, int start, int end, boolean strict) {
+            boolean hasNonAscii = false;
+            int p = start;
+            while (p < end) {
+                byte b = d[p++];
+                if (b == '\\') {
+                    if (p >= end) return false;
+                    byte e = d[p++];
+                    switch (e) {
+                        case '"', '\\', 'b', 'f', 'n', 'r', 't' -> {}
+                        default -> { return false; }
+                    }
+                } else if (b < 0) {
+                    hasNonAscii = true;
+                } else if (b < 0x20) {
+                    return false;
+                }
+            }
+            return !hasNonAscii || strict || Utf8.validate(d, start, end - start) < 0;
+        }
+
+        private int scanNumber(int p, int numTapeIdx) {
+            if (!strict) {
+                return compactLayout
+                        ? scanNumberLenientCompact(p, numTapeIdx)
+                        : scanNumberNonStrict(p);
+            }
             final byte[] d = this.d;
             final int end = this.end;
             final int start = p;
@@ -815,6 +912,7 @@ final class TapeParser {
                 p++;
                 if (p >= end) throw strictError("Invalid number", p);
             }
+            int intStart = p;
             byte first = d[p];
             if (first == '0') {
                 p++;
@@ -827,11 +925,16 @@ final class TapeParser {
             } else {
                 throw invalidNumberError(p);
             }
+            int intDigits = p - intStart;
+            boolean hasDot = false;
+            int fracDigits = 0;
             if (p < end && d[p] == '.') {
+                hasDot = true;
                 p++;
                 int fracStart = p;
                 while (p < end && Integer.compareUnsigned(d[p] - '0', 9) <= 0) p++;
-                if (p == fracStart) throw strictError("Invalid number", p);
+                fracDigits = p - fracStart;
+                if (fracDigits == 0) throw strictError("Invalid number", p);
             }
             boolean hasExponent = false;
             if (p < end && (d[p] == 'e' || d[p] == 'E')) {
@@ -853,7 +956,115 @@ final class TapeParser {
                     throw strictError(violation, p);
                 }
             }
+            if (compactLayout) {
+                boolean canon;
+                if (hasExponent) {
+                    canon = false;
+                } else if (!hasDot) {
+                    canon = intDigits <= 21;
+                } else {
+                    int total = intDigits + fracDigits;
+                    canon = d[p - 1] != '0' && (total <= 15 ? intDigits <= 7 : fracDigits <= 20);
+                }
+                if (!canon) markDirty(numTapeIdx, false);
+            }
             return p;
+        }
+
+        /**
+         * Single-pass lenient number scan that simultaneously verifies exact
+         * canonical serialization parity (matching {@link JqValues#parseNumberBytes}
+         * + {@link BytOutput#writeDouble} + {@link JqNumber#appendToBytes}).
+         */
+        private int scanNumberLenientCompact(int start, int numTapeIdx) {
+            final byte[] d = this.d;
+            final int end = this.end;
+            int p = start;
+            byte b = d[p];
+            if (b == '-') {
+                p++;
+                if (p >= end) {
+                    disableCompact();
+                    return p;
+                }
+                b = d[p];
+                if (b == 'I' || b == 'N') {
+                    return scanLenientSpecial(start, p, b, numTapeIdx);
+                }
+            } else if (b == 'N' || b == 'I') {
+                return scanLenientSpecial(start, p, b, numTapeIdx);
+            }
+            int intStart = p;
+            if (b == '0') {
+                p++;
+            } else if (Integer.compareUnsigned(b - '1', 8) <= 0) {
+                p++;
+                while (p < end && Integer.compareUnsigned(d[p] - '0', 9) <= 0) p++;
+            } else {
+                return finishNonCanonicalLenientNumber(start, numTapeIdx);
+            }
+            int intDigits = p - intStart;
+            if (p < end) {
+                byte next = d[p];
+                if (next == ',' || next == '}' || next == ']') {
+                    if (intDigits > 21) markDirty(numTapeIdx, false);
+                    return p;
+                }
+                if (next == '.') {
+                    p++;
+                    int fracStart = p;
+                    while (p < end && Integer.compareUnsigned(d[p] - '0', 9) <= 0) p++;
+                    int fracDigits = p - fracStart;
+                    if (fracDigits > 0 && (p >= end || d[p] == ',' || d[p] == '}' || d[p] == ']' || d[p] <= ' ')) {
+                        int total = intDigits + fracDigits;
+                        if (d[p - 1] == '0' || (total <= 15 ? intDigits > 7 : fracDigits > 20)) {
+                            markDirty(numTapeIdx, false);
+                        }
+                        return p;
+                    }
+                    return finishNonCanonicalLenientNumber(start, numTapeIdx);
+                }
+                if (next <= ' ') {
+                    if (intDigits > 21) markDirty(numTapeIdx, false);
+                    return p;
+                }
+                return finishNonCanonicalLenientNumber(start, numTapeIdx);
+            }
+            if (intDigits > 21) markDirty(numTapeIdx, false);
+            return p;
+        }
+
+        private int scanLenientSpecial(int start, int litPos, byte litFirst, int numTapeIdx) {
+            final byte[] d = this.d;
+            final int end = this.end;
+            if (litFirst == 'N') {
+                int numEnd = Math.min(litPos + 3, end);
+                if (litPos + 3 <= end && d[litPos + 1] == 'a' && d[litPos + 2] == 'N') {
+                    markDirty(numTapeIdx, false);
+                } else {
+                    disableCompact();
+                }
+                return numEnd;
+            }
+            int numEnd = Math.min(litPos + 8, end);
+            if (litPos + 8 <= end && d[litPos + 1] == 'n' && d[litPos + 2] == 'f'
+                    && d[litPos + 3] == 'i' && d[litPos + 4] == 'n' && d[litPos + 5] == 'i'
+                    && d[litPos + 6] == 't' && d[litPos + 7] == 'y') {
+                markDirty(numTapeIdx, false);
+            } else {
+                disableCompact();
+            }
+            return numEnd;
+        }
+
+        private int finishNonCanonicalLenientNumber(int start, int numTapeIdx) {
+            int numEnd = scanNumberLenient(d, start, end);
+            if (numEnd == start) {
+                disableCompact();
+            } else {
+                markDirty(numTapeIdx, false);
+            }
+            return numEnd;
         }
 
         private int scanNumberNonStrict(int p) {

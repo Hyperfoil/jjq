@@ -295,6 +295,19 @@ public final class JqArray implements JqValue, Iterable<JqValue> {
     /** Package-private — called by JqValues.parse() to set source byte length on root values. */
     void setSourceLengthBytes(int len) { this.sourceLengthBytes = len; }
 
+    /** Package-private: backing document when tape-backed and compact-serializable, else null. */
+    JqDocument compactTapeDoc() {
+        if (externalList instanceof TapeList tl && tl.doc.compactLayout) {
+            return tl.doc;
+        }
+        return null;
+    }
+
+    /** Package-private: tape index when {@link #compactTapeDoc()} is non-null. */
+    int compactTapeIdx() {
+        return ((TapeList) externalList).arrIdx;
+    }
+
     /** Return the first element, or {@link JqNull#NULL} if empty. */
     public JqValue first() {
         int len = size();

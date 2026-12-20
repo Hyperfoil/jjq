@@ -1043,6 +1043,18 @@ public final class JqObject implements JqValue {
     /** Package-private — called by JqValues.parse() to set source byte length on root values. */
     void setSourceLengthBytes(int len) { ensureCold().sourceLengthBytes = len; }
 
+    /** Package-private: backing document when tape-backed and compact-serializable, else null. */
+    JqDocument compactTapeDoc() {
+        if (keys != null) return null;
+        ColdState c = cold;
+        return c != null && c.tapeDoc != null && c.tapeDoc.compactLayout ? c.tapeDoc : null;
+    }
+
+    /** Package-private: tape index when {@link #compactTapeDoc()} is non-null. */
+    int compactTapeIdx() {
+        return cold.tapeIdx;
+    }
+
     /**
      * Iterate all fields with zero allocation for array-backed objects.
      * Avoids {@link java.util.Map.Entry} creation that {@link #entries()} requires.

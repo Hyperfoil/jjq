@@ -1,0 +1,488 @@
+package io.hyperfoil.tools.jjq.value;
+
+import org.junit.jupiter.api.Test;
+
+import java.io.ByteArrayOutputStream;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Arrays;
+import java.util.Random;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+/**
+ * Tests for issue #328: zero-copy compact serialization fast path, sparse
+ * non-canonical scalar patching, and zero-extra-tape subtree span copy on
+ * {@link JqDocument}, {@link JqObject}, {@link JqArray}, and {@link JqValues}.
+ */
+class JqDocumentCompactSerializeTest {
+
+    private static byte[] utf8(String s) {
+        return s.getBytes(StandardCharsets.UTF_8);
+    }
+
+    private static void assertAllSerializationApisMatch(JqDocument doc, JqValue expectedTree, String label)
+            throws Exception {
+        byte[] expected = JqValues.serializeToBytes(expectedTree);
+        String expectedStr = new String(expected, StandardCharsets.UTF_8);
+
+        assertArrayEquals(expected, doc.toJsonBytes(), label + ": doc.toJsonBytes");
+        assertEquals(expectedStr, doc.toJsonString(), label + ": doc.toJsonString");
+
+        ByteArrayOutputStream docStream = new ByteArrayOutputStream();
+        doc.writeTo(docStream);
+        assertArrayEquals(expected, docStream.toByteArray(), label + ": doc.writeTo");
+
+        JqValue lazy = doc.toLazyJqValue();
+        assertArrayEquals(expected, JqValues.serializeToBytes(lazy), label + ": serializeToBytes(lazy)");
+        assertEquals(expectedStr, lazy.toJsonString(), label + ": lazy.toJsonString");
+        assertEquals(expectedStr, JqValues.serialize(lazy), label + ": serialize(lazy)");
+
+        JqValues.SerializedBytes sb = JqValues.serializeToByteOutput(lazy);
+        assertArrayEquals(expected, Arrays.copyOf(sb.data(), sb.length()), label + ": serializeToByteOutput(lazy)");
+
+        ByteArrayOutputStream valStream = new ByteArrayOutputStream();
+        JqValues.serializeTo(lazy, valStream);
+        assertArrayEquals(expected, valStream.toByteArray(), label + ": serializeTo(lazy, OutputStream)");
+    }
+
+    @Test
+    void zeroCopyRootFastPathAndDefensiveCopyContract() throws Exception {
+        String[] pureCompactDocs = {
+                "{\"user\":\"ci\",\"count\":42,\"ratio\":0.25,\"ok\":true,\"none\":null,\"arr\":[1,2,3]}",
+                "[{\"k\":\"v\"},{\"k\":\"line1\\nline2\\t\\\"quoted\\\"\\\\end\\b\\f\\r\"}]",
+                "{\"café\":\"😀\",\"nested\":{\"empty\":{},\"list\":[]}}"
+        };
+        for (String json : pureCompactDocs) {
+            byte[] raw = utf8(json);
+            for (boolean strict : new boolean[]{false, true}) {
+                JqDocument doc = strict
+                        ? JqValues.parseDocumentStrict(raw, ParseOptions.defaults())
+                        : JqValues.parseDocument(raw);
+                assertTrue(doc.compactLayout, "expected compactLayout for " + json);
+                assertEquals(0, doc.dirtyCount, "expected 0 dirty tokens for " + json);
+
+                JqValue lazy = doc.toLazyJqValue();
+                JqValues.SerializedBytes sb = JqValues.serializeToByteOutput(lazy);
+                assertSame(raw, sb.data(), "zero-copy root must alias backing array");
+                assertEquals(raw.length, sb.length());
+
+                byte[] docBytes = doc.toJsonBytes();
+                assertNotSame(raw, docBytes, "toJsonBytes must return caller-owned copy");
+                byte[] valBytes = JqValues.serializeToBytes(lazy);
+                assertNotSame(raw, valBytes, "serializeToBytes must return caller-owned copy");
+
+                assertAllSerializationApisMatch(doc, doc.toJqValue(), (strict ? "strict " : "lenient ") + json);
+            }
+        }
+    }
+
+    @Test
+    void trailingNewlineLeadingWhitespaceBomAndSubSlice() throws Exception {
+        // Trailing newline keeps offset 0 -> still zero-copy for serializeToByteOutput
+        byte[] withTrail = utf8("{\"a\":1,\"b\":\"ok\"}\n");
+        JqDocument trailDoc = JqValues.parseDocument(withTrail);
+        assertTrue(trailDoc.compactLayout);
+        assertEquals(0, trailDoc.dirtyCount);
+        assertEquals(0, trailDoc.valueStart);
+        assertEquals(withTrail.length - 1, trailDoc.valueEnd);
+        JqValues.SerializedBytes trailOut = JqValues.serializeToByteOutput(trailDoc.toLazyJqValue());
+        assertSame(withTrail, trailOut.data());
+        assertEquals(withTrail.length - 1, trailOut.length());
+        assertAllSerializationApisMatch(trailDoc, trailDoc.toJqValue(), "trailing-nl");
+
+        // Leading whitespace shifts valueStart > 0 -> slice copy (not raw array)
+        byte[] withLead = utf8("   {\"a\":1,\"b\":[2,3]}\r\n");
+        JqDocument leadDoc = JqValues.parseDocumentStrict(withLead);
+        assertTrue(leadDoc.compactLayout);
+        assertEquals(0, leadDoc.dirtyCount);
+        assertEquals(3, leadDoc.valueStart);
+        JqValues.SerializedBytes leadOut = JqValues.serializeToByteOutput(leadDoc.toLazyJqValue());
+        assertNotSame(withLead, leadOut.data());
+        assertAllSerializationApisMatch(leadDoc, leadDoc.toJqValue(), "leading-ws");
+
+        // Leading UTF-8 BOM
+        byte[] payload = utf8("{\"k\":\"v\"}");
+        byte[] withBom = new byte[3 + payload.length];
+        withBom[0] = (byte) 0xEF;
+        withBom[1] = (byte) 0xBB;
+        withBom[2] = (byte) 0xBF;
+        System.arraycopy(payload, 0, withBom, 3, payload.length);
+        JqDocument bomDoc = JqValues.parseDocumentStrict(withBom);
+        assertTrue(bomDoc.compactLayout);
+        assertEquals(0, bomDoc.dirtyCount);
+        assertEquals(3, bomDoc.valueStart);
+        assertAllSerializationApisMatch(bomDoc, bomDoc.toJqValue(), "bom");
+
+        // Non-zero sub-slice offset
+        byte[] padded = utf8("XXXX{\"x\":99,\"y\":[true,false]}YYYY");
+        JqDocument sliceDoc = JqValues.parseDocument(padded, 4, padded.length - 8);
+        assertTrue(sliceDoc.compactLayout);
+        assertEquals(0, sliceDoc.dirtyCount);
+        assertEquals(4, sliceDoc.valueStart);
+        assertAllSerializationApisMatch(sliceDoc, sliceDoc.toJqValue(), "sub-slice");
+    }
+
+    @Test
+    void canonicalAndNonCanonicalNumberBoundaries() throws Exception {
+        String[] canonicalNumbers = {
+                "0", "-0", "1", "-1", "42",
+                "9223372036854775807", "-9223372036854775808",
+                "18446744073709551616",
+                "100000000000000000000",   // 10^20 (21 digits, 20 trailing zeros)
+                "-100000000000000000000",
+                "0.5", "-0.5", "0.001", "0.0005", "0.000427",
+                "0.00000000000001",        // 1 + 14 = 15 digits
+                "1.00000000000001",        // 1 + 14 = 15 digits
+                "9999999.99999999",        // 7 + 8 = 15 digits (< 1e7 -> plain)
+                "-9999999.99999999",
+                "1234567890123456.5",      // 16 + 1 = 17 digits (BigDecimal -> plain)
+                "0.3333333333333333",      // 1 + 16 = 17 digits (BigDecimal -> plain)
+                "0.00000000000000000001"   // 20 frac digits (BigDecimal scale 20 -> plain)
+        };
+        for (String num : canonicalNumbers) {
+            String obj = "{\"n\":" + num + "}";
+            String arr = "[" + num + "]";
+            for (String json : new String[]{num, obj, arr}) {
+                for (boolean strict : new boolean[]{false, true}) {
+                    byte[] raw = utf8(json);
+                    JqDocument doc = strict
+                            ? JqValues.parseDocumentStrict(raw, ParseOptions.defaults())
+                            : JqValues.parseDocument(raw);
+                    assertTrue(doc.compactLayout, "canonical compactLayout failed for " + json);
+                    assertEquals(0, doc.dirtyCount, "canonical number marked dirty: " + json);
+                    assertAllSerializationApisMatch(doc, doc.toJqValue(), "canon " + json);
+                }
+            }
+        }
+
+        String[] nonCanonicalStrictNumbers = {
+                "3.0", "0.0", "-0.0", "1.50", "100.00",
+                "10000000.5",              // 8 int digits, total 9 <= 15 -> Double.toString => 1.00000005E7
+                "-10000000.5",
+                "11593532.088347",         // real production-upload-14mb.json value
+                "1e5", "1E+5", "1.5e-2", "1e0", "0e0",
+                "1000000000000000000000",  // 10^21 (22 digits -> 1E+21)
+                "0.000000000000000000001"  // 21 frac digits (BigDecimal scale 21 -> 1E-21)
+        };
+        for (String num : nonCanonicalStrictNumbers) {
+            String obj = "{\"a\":1,\"n\":" + num + ",\"b\":2}";
+            for (String json : new String[]{num, obj}) {
+                for (boolean strict : new boolean[]{false, true}) {
+                    byte[] raw = utf8(json);
+                    JqDocument doc = strict
+                            ? JqValues.parseDocumentStrict(raw, ParseOptions.defaults())
+                            : JqValues.parseDocument(raw);
+                    assertTrue(doc.compactLayout, "expected compactLayout for sparse-dirty " + json);
+                    assertEquals(1, doc.dirtyCount, "expected 1 dirty token for " + json);
+                    assertAllSerializationApisMatch(doc, doc.toJqValue(), "non-canon " + json);
+                }
+            }
+        }
+
+        // Lenient-only non-canonical numbers
+        String[] lenientNums = {"NaN", "nan", "-NaN", "Infinity", "-Infinity", "01", "+5", ".5", "1.", "xyz"};
+        for (String num : lenientNums) {
+            String json = "{\"a\":1,\"n\":" + num + ",\"b\":2}";
+            JqDocument doc = JqValues.parseDocument(utf8(json));
+            assertAllSerializationApisMatch(doc, doc.toJqValue(), "lenient-num " + num);
+        }
+    }
+
+    @Test
+    void nonCanonicalEscapesKeysAndLoneSurrogates() throws Exception {
+        String[] strictDirtyCases = {
+                "{\"url\":\"https:\\/\\/example.com\"}",
+                "{\"a\\/b\":1}",
+                "{\"\\u0061\":\"\\u0042\"}",
+                "{\"emoji\":\"\\ud83d\\ude00\"}",
+                "{\"a\":\"ok\",\"b\":\"\\u0000\"}"
+        };
+        for (String json : strictDirtyCases) {
+            for (boolean strict : new boolean[]{false, true}) {
+                byte[] raw = utf8(json);
+                JqDocument doc = strict
+                        ? JqValues.parseDocumentStrict(raw, ParseOptions.defaults())
+                        : JqValues.parseDocument(raw);
+                assertTrue(doc.compactLayout, "expected compactLayout for " + json);
+                assertTrue(doc.dirtyCount >= 1, "expected dirty token for " + json);
+                assertAllSerializationApisMatch(doc, doc.toJqValue(), "esc " + json);
+            }
+        }
+
+        // LoneSurrogatePolicy.REPLACE
+        ParseOptions loneReplace = ParseOptions.defaults()
+                .withLoneSurrogatePolicy(ParseOptions.LoneSurrogatePolicy.REPLACE);
+        JqDocument lrDoc = JqValues.parseDocumentStrict(utf8("{\"s\":\"a\\ud800b\",\"n\":1}"), loneReplace);
+        assertTrue(lrDoc.compactLayout);
+        assertEquals(1, lrDoc.dirtyCount);
+        assertAllSerializationApisMatch(lrDoc, lrDoc.toJqValue(), "lone-replace");
+
+        // Raw control bytes and invalid UTF-8 in keys & escaped values
+        byte[][] rawCases = {
+                {'{', '"', 'a', '\n', 'b', '"', ':', '1', '}'},
+                {'{', '"', 'a', '\t', 'b', '"', ':', '1', '}'},
+                {'{', '"', 'a', 0x01, 'b', '"', ':', '1', '}'},
+                {'{', '"', 'a', (byte) 0xFF, 'b', '"', ':', '1', '}'},
+                {'{', '"', 'k', '"', ':', '"', 'x', '\\', 'n', '\t', 'y', '"', '}'},
+                {'{', '"', 'k', '"', ':', '"', 'x', '\\', 'n', (byte) 0xFF, 'y', '"', '}'},
+                "{\"k\":\"x\\qy\"}".getBytes(StandardCharsets.UTF_8)
+        };
+        for (byte[] raw : rawCases) {
+            JqDocument doc = JqValues.parseDocument(raw);
+            assertAllSerializationApisMatch(doc, doc.toJqValue(), "raw " + Arrays.toString(raw));
+        }
+
+        // Strict TRUST_UNIQUE allows raw \n/\t in keys — must still match eager!
+        ParseOptions tu = ParseOptions.defaults().withDuplicatePolicy(ParseOptions.DuplicatePolicy.TRUST_UNIQUE);
+        for (byte[] raw : new byte[][]{
+                {'{', '"', 'a', '\n', 'b', '"', ':', '1', '}'},
+                {'{', '"', 'a', '\t', 'b', '"', ':', '1', '}'}}) {
+            JqDocument doc = JqValues.parseDocumentStrict(raw, tu);
+            assertAllSerializationApisMatch(doc, doc.toJqValue(), "strict-ctrl-key " + Arrays.toString(raw));
+        }
+    }
+
+    @Test
+    void layoutDisablersDuplicatesAndLenientQuirks() throws Exception {
+        // Internal whitespace disables compactLayout
+        for (String ws : new String[]{"{\"a\": 1}", "{ \"a\":1}", "[1, 2]", "[ 1]", "{\n\"a\":1}"}) {
+            JqDocument doc = JqValues.parseDocumentStrict(utf8(ws));
+            assertFalse(doc.compactLayout, "internal ws must disable compactLayout: " + ws);
+            assertAllSerializationApisMatch(doc, doc.toJqValue(), "ws " + ws);
+        }
+
+        // KEEP_LAST duplicate disables compactLayout
+        ParseOptions keepLast = ParseOptions.defaults()
+                .withDuplicatePolicy(ParseOptions.DuplicatePolicy.KEEP_LAST);
+        JqDocument klDoc = JqValues.parseDocumentStrict(
+                utf8("{\"a\":1,\"b\":{\"x\":10},\"a\":{\"y\":[1,2]},\"c\":3}"), keepLast);
+        assertFalse(klDoc.compactLayout);
+        assertAllSerializationApisMatch(klDoc, klDoc.toJqValue(), "keep-last");
+
+        // Lenient truncated / malformed inputs
+        String[] quirks = {
+                "", "   ", "{\"a\":1", "[1,2", "[1,]", "{\"a\"1}",
+                "{\"a\":txxx}", "{\"a\":fxxxx}", "{\"a\":nxxx}",
+                "{\"a\":Na}", "{\"a\":Inf}", "tru", "{\"a\":1} trailing"
+        };
+        for (String q : quirks) {
+            JqDocument doc = JqValues.parseDocument(utf8(q));
+            assertAllSerializationApisMatch(doc, doc.toJqValue(), "quirk " + q);
+        }
+
+        // Dense dirty tokens exceed cap and cleanly abandon compactLayout
+        StringBuilder dense = new StringBuilder("[");
+        for (int i = 0; i < 400; i++) {
+            if (i > 0) dense.append(',');
+            dense.append("1.0");
+        }
+        dense.append(']');
+        JqDocument denseDoc = JqValues.parseDocumentStrict(utf8(dense.toString()));
+        assertFalse(denseDoc.compactLayout, "dense dirty doc should drop compactLayout");
+        assertAllSerializationApisMatch(denseDoc, denseDoc.toJqValue(), "dense-dirty");
+    }
+
+    @Test
+    void subtreeSpanCopyAnchorEdgeCasesAndEmbedding() throws Exception {
+        String json = "{"
+                + "\"cleanObj\":{\"k1\":\"v1\",\"k2\":123,\"k3\":true},"
+                + "\"endNull\":{\"a\":1,\"b\":null},"
+                + "\"endFalse\":{\"a\":1,\"b\":false},"
+                + "\"endEmptyObj\":{\"a\":1,\"b\":{}},"
+                + "\"endFixedArr\":{\"a\":1,\"b\":[true,false,null,[],{}]},"
+                + "\"leadFixedArr\":[null,true,false,{},[],[true,false],{\"x\":7},42],"
+                + "\"trailFixedArr\":[{\"x\":7},null,true,false,{},[true,null]],"
+                + "\"allFixedArr\":[true,false,null,{},[]],"
+                + "\"dirtySub\":{\"ok\":1,\"bad\":10000000.5,\"esc\":\"a\\/b\",\"tail\":2},"
+                + "\"cleanAfterDirty\":{\"items\":[{\"id\":1,\"name\":\"alpha\"},{\"id\":2,\"name\":\"beta\"}]}"
+                + "}";
+        byte[] raw = utf8(json);
+        JqDocument doc = JqValues.parseDocumentStrict(raw);
+        assertTrue(doc.compactLayout);
+        assertEquals(2, doc.dirtyCount);
+
+        JqObject eagerRoot = (JqObject) doc.toJqValue();
+        JqObject lazyRoot = (JqObject) doc.toLazyJqValue();
+
+        for (String field : eagerRoot.keys()) {
+            JqValue eagerSub = eagerRoot.get(field);
+            JqValue lazySub = lazyRoot.get(field);
+            byte[] expected = JqValues.serializeToBytes(eagerSub);
+
+            assertArrayEquals(expected, JqValues.serializeToBytes(lazySub), "sub bytes: " + field);
+            JqValues.SerializedBytes sb = JqValues.serializeToByteOutput(lazySub);
+            assertArrayEquals(expected, Arrays.copyOf(sb.data(), sb.length()), "sub byteOut: " + field);
+            ByteArrayOutputStream baos = new ByteArrayOutputStream();
+            JqValues.serializeTo(lazySub, baos);
+            assertArrayEquals(expected, baos.toByteArray(), "sub stream: " + field);
+            assertEquals(new String(expected, StandardCharsets.UTF_8), lazySub.toJsonString(), "sub str: " + field);
+
+            // Embed untouched lazy subtree inside a derived JqObject and JqArray
+            JqObject derivedObj = JqObject.builder()
+                    .put("tag", JqString.of(field))
+                    .put("sub", lazySub)
+                    .build();
+            JqObject expectedObj = JqObject.builder()
+                    .put("tag", JqString.of(field))
+                    .put("sub", eagerSub)
+                    .build();
+            assertArrayEquals(JqValues.serializeToBytes(expectedObj),
+                    JqValues.serializeToBytes(derivedObj), "embedded obj: " + field);
+
+            JqArray derivedArr = JqArray.of(JqString.of(field), lazySub, JqNumber.of(9));
+            JqArray expectedArr = JqArray.of(JqString.of(field), eagerSub, JqNumber.of(9));
+            assertArrayEquals(JqValues.serializeToBytes(expectedArr),
+                    JqValues.serializeToBytes(derivedArr), "embedded arr: " + field);
+        }
+
+        // Verify allFixedArr has tryCompactSpan == -1 (falls back cleanly) while others resolve spans
+        JqArray allFixed = (JqArray) lazyRoot.get("allFixedArr");
+        assertEquals(-1L, doc.tryCompactSpan(allFixed.compactTapeIdx()));
+        JqObject cleanAfter = (JqObject) lazyRoot.get("cleanAfterDirty");
+        assertTrue(doc.tryCompactSpan(cleanAfter.compactTapeIdx()) >= 0);
+    }
+
+    @Test
+    void benchmarkFixturesCompactMetadataAndParity() throws Exception {
+        Path bd = Path.of("../jjq-benchmark/src/main/resources/benchmark-data");
+        if (!Files.exists(bd)) return;
+
+        Path prod = bd.resolve("production-upload-14mb.json");
+        if (Files.exists(prod)) {
+            byte[] bytes = Files.readAllBytes(prod);
+            JqDocument doc = JqValues.parseDocument(bytes);
+            assertTrue(doc.compactLayout, "production-upload-14mb.json must use compactLayout");
+            assertEquals(30, doc.dirtyCount, "production-upload-14mb.json has 30 >=1e7 decimals");
+            JqValue eager = JqValues.parse(bytes);
+            assertAllSerializationApisMatch(doc, eager, "production-upload-14mb.json");
+
+            // Embedded clean subtree (autobench_workload ~11 MB) must match eager identically
+            JqObject lazyRoot = (JqObject) doc.toLazyJqValue();
+            JqValue lazySub = lazyRoot.get("autobench_workload");
+            JqValue eagerSub = ((JqObject) eager).get("autobench_workload");
+            assertArrayEquals(JqValues.serializeToBytes(eagerSub), JqValues.serializeToBytes(lazySub));
+        }
+
+        for (String pureName : new String[]{"strings-1mb.json", "wide-1mb.json"}) {
+            Path p = bd.resolve(pureName);
+            if (!Files.exists(p)) continue;
+            byte[] bytes = Files.readAllBytes(p);
+            JqDocument doc = JqValues.parseDocument(bytes);
+            assertTrue(doc.compactLayout, pureName + " must be compact");
+            assertEquals(0, doc.dirtyCount, pureName + " must have 0 dirty tokens");
+            JqValues.SerializedBytes sb = JqValues.serializeToByteOutput(doc.toLazyJqValue());
+            assertSame(bytes, sb.data(), pureName + " must zero-copy alias backing array");
+            assertEquals(bytes.length, sb.length());
+            assertAllSerializationApisMatch(doc, JqValues.parse(bytes), pureName);
+        }
+
+        for (String sparseName : new String[]{"numbers-1mb.json", "nested-1mb.json"}) {
+            Path p = bd.resolve(sparseName);
+            if (!Files.exists(p)) continue;
+            byte[] bytes = Files.readAllBytes(p);
+            JqDocument doc = JqValues.parseDocument(bytes);
+            assertTrue(doc.compactLayout, sparseName + " must keep compactLayout with sparse patches");
+            assertTrue(doc.dirtyCount > 0, sparseName + " has .0 decimals");
+            assertAllSerializationApisMatch(doc, JqValues.parse(bytes), sparseName);
+        }
+
+        Path twitter = bd.resolve("twitter.json");
+        if (Files.exists(twitter)) {
+            byte[] bytes = Files.readAllBytes(twitter);
+            JqDocument doc = JqValues.parseDocument(bytes);
+            assertFalse(doc.compactLayout, "pretty-printed twitter.json must disable compactLayout");
+            assertAllSerializationApisMatch(doc, JqValues.parse(bytes), "twitter.json");
+        }
+    }
+
+    @Test
+    void randomizedDifferentialParity() throws Exception {
+        Random rng = new Random(0x328_0001L);
+        for (int trial = 0; trial < 250; trial++) {
+            boolean pretty = (trial % 7 == 0);
+            StringBuilder sb = new StringBuilder();
+            if (trial % 5 == 0) sb.append("  ");
+            generateJson(rng, sb, 0, pretty);
+            if (trial % 3 == 0) sb.append('\n');
+            byte[] raw = utf8(sb.toString());
+
+            JqDocument docL = JqValues.parseDocument(raw);
+            JqValue eager = JqValues.parseStrict(raw, ParseOptions.defaults());
+            assertAllSerializationApisMatch(docL, eager, "fuzz-lenient-" + trial);
+
+            JqDocument docS = JqValues.parseDocumentStrict(raw, ParseOptions.defaults());
+            assertAllSerializationApisMatch(docS, eager, "fuzz-strict-" + trial);
+
+            // Also verify embedded subtrees if root is an object
+            if (eager instanceof JqObject eo && eo.size() > 0) {
+                JqObject lo = (JqObject) docL.toLazyJqValue();
+                String k = eo.keyAt(rng.nextInt(eo.size()));
+                JqObject derived = JqObject.builder().put("sub", lo.get(k)).build();
+                JqObject expected = JqObject.builder().put("sub", eo.get(k)).build();
+                assertArrayEquals(JqValues.serializeToBytes(expected),
+                        JqValues.serializeToBytes(derived), "fuzz-sub-" + trial + "-" + k);
+            }
+        }
+    }
+
+    private static void generateJson(Random rng, StringBuilder sb, int depth, boolean pretty) {
+        int kind = depth >= 3 ? rng.nextInt(5) : rng.nextInt(7);
+        switch (kind) {
+            case 0 -> sb.append("null");
+            case 1 -> sb.append(rng.nextBoolean() ? "true" : "false");
+            case 2 -> {
+                String[] nums = {
+                        "0", "-0", "42", "-999", "3.0", "0.0", "-0.0", "1.50", "0.25",
+                        "9999999.99999999", "10000000.5", "11593532.088347",
+                        "0.001", "0.0005", "1e4", "1.5e-2", "1234567890123456.5",
+                        "100000000000000000000", "1000000000000000000000",
+                        "0.00000000000000000001", "0.000000000000000000001"
+                };
+                sb.append(nums[rng.nextInt(nums.length)]);
+            }
+            case 3, 4 -> {
+                String[] strs = {
+                        "\"\"", "\"hello\"", "\"café\"", "\"😀\"",
+                        "\"line1\\nline2\"", "\"quote\\\"and\\\\slash\\t\\r\\b\\f\"",
+                        "\"a\\/b\"", "\"\\u0041\"", "\"\\u0001\""
+                };
+                sb.append(strs[rng.nextInt(strs.length)]);
+            }
+            case 5 -> {
+                int n = rng.nextInt(6);
+                sb.append('[');
+                for (int i = 0; i < n; i++) {
+                    if (i > 0) {
+                        sb.append(',');
+                        if (pretty) sb.append(' ');
+                    }
+                    generateJson(rng, sb, depth + 1, pretty);
+                }
+                sb.append(']');
+            }
+            default -> {
+                int n = rng.nextInt(6);
+                sb.append('{');
+                for (int i = 0; i < n; i++) {
+                    if (i > 0) {
+                        sb.append(',');
+                        if (pretty) sb.append(' ');
+                    }
+                    if (rng.nextInt(10) == 0) {
+                        sb.append("\"k\\u003").append(i).append('"');
+                    } else if (rng.nextInt(10) == 0) {
+                        sb.append("\"k\\/").append(i).append('"');
+                    } else {
+                        sb.append("\"k").append(i).append('"');
+                    }
+                    sb.append(':');
+                    if (pretty) sb.append(' ');
+                    generateJson(rng, sb, depth + 1, pretty);
+                }
+                sb.append('}');
+            }
+        }
+    }
+}

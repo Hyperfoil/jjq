@@ -14,8 +14,27 @@ package io.hyperfoil.tools.jjq.value;
  */
 public interface JsonTapeParseKernel {
 
-    /** Built tape buffer and used node count returned by {@link #parse}. */
-    record Result(long[] tape, int size) {}
+    /**
+     * Built tape buffer, used node count, and compact-serialization metadata
+     * returned by {@link #parse}.
+     *
+     * @param tape          built tape array
+     * @param size          number of used tape words
+     * @param valueEnd      exclusive byte offset right after the root value,
+     *                      or {@code -1} when compact metadata is unavailable
+     * @param compactLayout true when {@code [start, valueEnd)} contains zero
+     *                      internal whitespace and zero structural rewrites
+     * @param dirtyTokens   sorted packed {@code (tapeIdx << 1) | (isKey ? 1 : 0)}
+     *                      entries for non-canonical scalars, or {@code null}
+     * @param dirtyCount    number of valid entries in {@code dirtyTokens}
+     */
+    record Result(long[] tape, int size, int valueEnd, boolean compactLayout,
+                  int[] dirtyTokens, int dirtyCount) {
+        /** Convenience constructor without compact metadata (disables compact fast path). */
+        public Result(long[] tape, int size) {
+            this(tape, size, -1, false, null, 0);
+        }
+    }
 
     /**
      * True when the accelerated path may run. Read dynamically so callers

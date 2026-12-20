@@ -310,6 +310,20 @@ class JqValueJdbcTypeTest {
         assertEquals(value.toJsonString(), json);
     }
 
+    @Test
+    void serializeToByteOutputCompactLazyDocumentZeroCopy() {
+        byte[] raw = "{\"user\":\"ci\",\"metrics\":[1,2.5,3],\"ok\":true}".getBytes(StandardCharsets.UTF_8);
+        JqValue lazyRoot = JqValues.parseDocument(raw).toLazyJqValue();
+        JqValues.SerializedBytes result = JqValues.serializeToByteOutput(lazyRoot);
+        assertSame(raw, result.data(), "Compact lazy root should zero-copy backing buffer");
+        assertEquals(raw.length, result.length());
+
+        // JavaType unwrap to byte[] must still return a defensive caller-owned copy
+        byte[] unwrapped = javaType.unwrap(lazyRoot, byte[].class, null);
+        assertNotSame(raw, unwrapped);
+        assertArrayEquals(raw, unwrapped);
+    }
+
     // ========================================================================
     //  Helpers
     // ========================================================================

@@ -1030,6 +1030,19 @@ public final class JqValues {
      * is borrowed from a bounded striped lock-free pool.
      */
     public static String serialize(JqValue value) {
+        if (value instanceof JqObject obj) {
+            JqDocument doc = obj.compactTapeDoc();
+            if (doc != null) {
+                String compact = doc.serializeCompactToString(obj.compactTapeIdx());
+                if (compact != null) return compact;
+            }
+        } else if (value instanceof JqArray arr) {
+            JqDocument doc = arr.compactTapeDoc();
+            if (doc != null) {
+                String compact = doc.serializeCompactToString(arr.compactTapeIdx());
+                if (compact != null) return compact;
+            }
+        }
         int estimate = value.estimatedSizeInBytes();
         if (estimate > SERIALIZE_BUFFER_MAX_RETAINED) {
             // Exceeds pool retention cap — allocate directly with headroom rather than
@@ -1078,6 +1091,13 @@ public final class JqValues {
      * Deferred-bytes string values are copied as raw bytes (zero encoding overhead).
      */
     public static void serializeTo(JqValue value, OutputStream out) throws IOException {
+        if (value instanceof JqObject obj) {
+            JqDocument doc = obj.compactTapeDoc();
+            if (doc != null && doc.writeCompactTo(obj.compactTapeIdx(), out)) return;
+        } else if (value instanceof JqArray arr) {
+            JqDocument doc = arr.compactTapeDoc();
+            if (doc != null && doc.writeCompactTo(arr.compactTapeIdx(), out)) return;
+        }
         SerializedBytes result = serializeToByteOutput(value);
         out.write(result.data, 0, result.length);
     }
@@ -1099,6 +1119,19 @@ public final class JqValues {
      * @return UTF-8 encoded JSON byte array
      */
     public static byte[] serializeToBytes(JqValue value) {
+        if (value instanceof JqObject obj) {
+            JqDocument doc = obj.compactTapeDoc();
+            if (doc != null) {
+                byte[] compact = doc.serializeCompactToBytes(obj.compactTapeIdx());
+                if (compact != null) return compact;
+            }
+        } else if (value instanceof JqArray arr) {
+            JqDocument doc = arr.compactTapeDoc();
+            if (doc != null) {
+                byte[] compact = doc.serializeCompactToBytes(arr.compactTapeIdx());
+                if (compact != null) return compact;
+            }
+        }
         int estimate = value.estimatedSizeInBytes();
         if (estimate > 1) {
             // Known size — allocate exact buffer so exact-fit inputs return
@@ -1122,14 +1155,16 @@ public final class JqValues {
 
     /**
      * Result of serializing a JqValue to bytes without a final array copy.
-     * The {@code data} array may be larger than {@code length} — callers must
-     * only read bytes {@code data[0..length-1]}.
+     * The {@code data} array may be larger than {@code length} and may alias
+     * an immutable backing {@link JqDocument} buffer when zero-copy applies —
+     * callers MUST treat {@code data} as read-only and only read bytes
+     * {@code data[0..length-1]}.
      *
      * <p>Use this to avoid the defensive copy that {@link #serializeToBytes(JqValue)}
      * performs for exact-size trimming. Designed for JDBC {@code setBinaryStream}
      * and streaming I/O where the caller can provide an offset+length.</p>
      *
-     * @param data   the byte array containing the serialized JSON (may be oversized)
+     * @param data   read-only byte array containing the serialized JSON (may be oversized)
      * @param length the number of valid bytes in {@code data}
      */
     public record SerializedBytes(byte[] data, int length) {}
@@ -1138,15 +1173,31 @@ public final class JqValues {
      * Serialize a JqValue to a byte buffer without final array copy.
      * Returns a {@link SerializedBytes} containing the raw buffer and valid length.
      *
-     * <p>For values with known size ({@link JqValue#estimatedSizeInBytes()} > 1),
-     * allocates a pre-sized buffer with modest headroom to avoid 2x doubling on
-     * near-exact expansions. For others, uses the thread-local buffer and
-     * copies (same as {@link #serializeToBytes(JqValue)}).</p>
+     * <p>For untouched compact tape-backed root containers starting at offset 0,
+     * returns a zero-copy view of the underlying {@link JqDocument} buffer in O(1)
+     * without allocating or walking the tape. For values with known size
+     * ({@link JqValue#estimatedSizeInBytes()} > 1), allocates a pre-sized buffer
+     * with modest headroom to avoid 2x doubling on near-exact expansions. For
+     * others, uses the thread-local buffer and copies (same as
+     * {@link #serializeToBytes(JqValue)}).</p>
      *
      * @param value the JqValue to serialize
-     * @return buffer and length — the buffer may be larger than length
+     * @return read-only buffer and length — the buffer may be larger than length
      */
     public static SerializedBytes serializeToByteOutput(JqValue value) {
+        if (value instanceof JqObject obj) {
+            JqDocument doc = obj.compactTapeDoc();
+            if (doc != null) {
+                SerializedBytes compact = doc.serializeCompactToByteOutput(obj.compactTapeIdx());
+                if (compact != null) return compact;
+            }
+        } else if (value instanceof JqArray arr) {
+            JqDocument doc = arr.compactTapeDoc();
+            if (doc != null) {
+                SerializedBytes compact = doc.serializeCompactToByteOutput(arr.compactTapeIdx());
+                if (compact != null) return compact;
+            }
+        }
         int estimate = value.estimatedSizeInBytes();
         if (estimate > 1) {
             // Known size — allocate buffer with headroom to avoid near-exact 2x doubling
