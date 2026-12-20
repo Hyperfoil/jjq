@@ -437,4 +437,31 @@ class JqValueFormatMapperTest {
                 () -> strict.fromString("{\"name\":\"x\",\"value\":1}", plainType, null));
     }
 
+    @Test
+    void formatMapperHonorsLazyJavaTypeAndDefaultLazyFlag() {
+        String json = "{\"user\":\"ci\",\"items\":[1,2,3]}";
+
+        // Default eager JavaType allocates fresh output buffers on serialize
+        JqValue eager = mapper.fromString(json, JqValueJavaType.INSTANCE, null);
+        assertNotSame(JqValues.serializeToByteOutput(eager).data(),
+                JqValues.serializeToByteOutput(eager).data());
+
+        // JqValueLazyJavaType parses lazily (zero-copy alias across repeated serializations)
+        JqValue lazy = mapper.fromString(json, JqValueLazyJavaType.INSTANCE, null);
+        assertSame(JqValues.serializeToByteOutput(lazy).data(),
+                JqValues.serializeToByteOutput(lazy).data());
+        assertEquals(eager, lazy);
+
+        // Global defaultLazy also switches plain JqValueJavaType to lazy
+        JqValueJavaType.setDefaultLazy(true);
+        try {
+            JqValue globalLazy = mapper.fromString(json, JqValueJavaType.INSTANCE, null);
+            assertSame(JqValues.serializeToByteOutput(globalLazy).data(),
+                    JqValues.serializeToByteOutput(globalLazy).data());
+            assertEquals(eager, globalLazy);
+        } finally {
+            JqValueJavaType.setDefaultLazy(false);
+        }
+    }
+
 }

@@ -54,6 +54,7 @@ import io.hyperfoil.tools.jjq.jakarta.JqProblemPolicy;
 import io.hyperfoil.tools.jjq.mapper.TypeConverter;
 import io.hyperfoil.tools.jjq.mapper.spi.AnnotationBridge;
 import io.hyperfoil.tools.jjq.quarkus.runtime.JjqFormatMapper;
+import io.hyperfoil.tools.jjq.quarkus.runtime.JjqHibernateRecorder;
 import io.hyperfoil.tools.jjq.quarkus.runtime.JjqMapperCustomizers;
 import io.hyperfoil.tools.jjq.quarkus.runtime.JqMapperCustomizer;
 import io.hyperfoil.tools.jjq.quarkus.runtime.JjqBuildTimeConfig;
@@ -5005,14 +5006,27 @@ public class JjqProcessor {
     }
 
     @BuildStep
+    @Record(ExecutionTime.STATIC_INIT)
     void registerHibernateFormatMapper(Capabilities capabilities,
-            BuildProducer<AdditionalBeanBuildItem> additionalBeans) {
+            JjqBuildTimeConfig config,
+            JjqHibernateRecorder hibernateRecorder,
+            BuildProducer<AdditionalBeanBuildItem> additionalBeans,
+            BuildProducer<ReflectiveClassBuildItem> reflective) {
         if (capabilities.isMissing(Capability.HIBERNATE_ORM)) {
             return;
         }
         // Jackson coexistence is rejected above, so reaching here means a
         // Jackson-free application where ours is the only FormatMapper.
         additionalBeans.produce(AdditionalBeanBuildItem.unremovableOf(JjqFormatMapper.class));
+        reflective.produce(ReflectiveClassBuildItem.builder(
+                "io.hyperfoil.tools.jjq.jakarta.JqValueJdbcType",
+                "io.hyperfoil.tools.jjq.jakarta.JqValueJavaType",
+                "io.hyperfoil.tools.jjq.jakarta.JqValueLazyJavaType",
+                "io.hyperfoil.tools.jjq.jakarta.JqValueColumnBinder")
+                .constructors().methods()
+                .reason("jjq: Hibernate JqValue column types and attribute binder")
+                .build());
+        hibernateRecorder.configureLazyParse(config.hibernate().lazyParse());
     }
 
     private static final String XML_FORMAT_MAPPER_CLASS =

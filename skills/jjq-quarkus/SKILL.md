@@ -24,7 +24,7 @@ metadata:
 |---|---|---|
 | **Jackson-free Quarkus REST / REST Client** (fastest, smallest footprint) | `quarkus-rest` (+ `quarkus-rest-client`) + `jjq-quarkus` (+ `jjq-mapper-processor` `provided`, optional `jjq-mapper-jackson`) | `quarkus.jjq.rest-replacement` auto-enables (`true`). Serves plain/Jackson/JSON-B/record models, builds direct readers, registers Vert.x `JsonCodec`, Qute resolver, OpenAPI filter, and Hibernate `FormatMapper`. Annotate hot DTOs with `@JqMapped`. |
 | **Drop-in acceleration for `quarkus-rest-jsonb` / `quarkus-rest-client-jsonb`** | Keep `quarkus-rest-jsonb` / `quarkus-rest-client-jsonb`, add `jjq-quarkus` | Replaces Yasson with `jjq-jsonb` (42/42 TCK), honors `JsonbConfigCustomizer` and ArC `@Inject` adapters/serializers, registers direct Vert.x buffer server/client providers + build-time `JjqJsonbGeneratedRegistry`, and auto-sets `rest-replacement=false` so JSON-B owns non-`@JqMapped` models. |
-| **Hibernate ORM raw JSON with zero copy** | `quarkus-hibernate-orm` + `jjq-quarkus` (or `jjq-jakarta`) | Use `@JqValueColumn` + `@Column(columnDefinition = "BYTEA")` on `JqValue` fields for binary JDBC I/O (`JqValueJdbcType`) with `Immutability` (skips dirty-check deep copies). |
+| **Hibernate ORM raw JSON with zero copy** | `quarkus-hibernate-orm` + `jjq-quarkus` (or `jjq-jakarta`) | Use `@JqValueColumn` (or `@JqValueColumn(lazy = true)` for multi-MB documents) + `@Column(columnDefinition = "BYTEA")` on `JqValue` fields for binary JDBC I/O (`JqValueJdbcType`) with `Immutability` (skips dirty-check deep copies); or enable globally via `quarkus.jjq.hibernate.lazy-parse=true`. |
 | **Hibernate ORM `@JdbcTypeCode(SqlTypes.JSON)`** | `quarkus-hibernate-orm` + `jjq-quarkus` | Auto-registers `JjqFormatMapper` (`JqValue`, raw `String`, plus records/POJOs/collections when `rest-replacement=true`). Add `jjq-xml` for `@XmlFormat` (`JjqXmlFormatMapper`). |
 | **Non-Quarkus Jakarta EE / JAX-RS** | `jjq-jakarta` (not `jjq-quarkus`) | Portable `MessageBodyReader`/`Writer`, `ParamConverterProvider`, `JqBadRequestExceptionMapper`, JPA `JqValueConverter`. |
 
@@ -80,7 +80,7 @@ import jakarta.persistence.*;
 public class PayloadEntity {
     @Id public Long id;
 
-    @JqValueColumn
+    @JqValueColumn(lazy = true) // omit lazy = true for default eager parsing
     @Column(columnDefinition = "BYTEA")
     public JqValue data;
 }

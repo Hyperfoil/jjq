@@ -201,4 +201,26 @@ public interface JjqBuildTimeConfig {
      * for reflection.</p>
      */
     Optional<Boolean> restReplacement();
+
+    /** Hibernate ORM persistence settings for {@code JqValue} columns. */
+    HibernateConfig hibernate();
+
+    /** Build-time Hibernate ORM integration settings. */
+    interface HibernateConfig {
+
+        /**
+         * Parse loaded Hibernate {@code JqValue} columns lazily via
+         * {@link io.hyperfoil.tools.jjq.value.JqValues#parseDocument(byte[])}
+         * and {@link io.hyperfoil.tools.jjq.value.JqDocument#toLazyJqValue()}
+         * instead of building an eager {@code JqValue} object graph up front
+         * (issue #329).
+         *
+         * <p>Disabled by default. When enabled, applies to all
+         * {@code @JqValueColumn}, {@code @JavaType(JqValueJavaType.class)}, and
+         * JSON {@code JqValue} columns without needing per-column
+         * {@code @JqValueColumn(lazy = true)}.</p>
+         */
+        @WithDefault("false")
+        boolean lazyParse();
+    }
 }

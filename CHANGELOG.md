@@ -40,6 +40,19 @@
     ships without compile-scope JMH references; added `--add-modules=jdk.incubator.vector`
     for Javadoc generation; capped SIMD block species to `SPECIES_512` to prevent
     `long` bitmask overflow on wider SVE/AVX registers.
+- `jjq-jakarta` / `jjq-quarkus`: opt-in lazy `JqDocument` deserialization for Hibernate
+  `JqValue` columns (#329).
+  - Added `@JqValueColumn(lazy = true)` (backed by Hibernate `AttributeBinder`
+    `JqValueColumnBinder`), `JqValueLazyJavaType` (for direct `@JavaType`),
+    `JqValueJavaType(boolean lazy)` + `LAZY_PARSE_PROPERTY` (`jjq.hibernate.lazy-parse`),
+    and matching lazy handling in `JqValueFormatMapper` — deserializing loaded `byte[]`
+    and JSON payloads via `JqValues.parseDocument(...).toLazyJqValue()` so untouched
+    subtrees avoid eager object-tree allocation and automatically hit `#328`'s zero-copy
+    compact serialization path on re-persist.
+  - Added build-time `quarkus.jjq.hibernate.lazy-parse` in `jjq-quarkus` (wired via
+    isolated `JjqHibernateRecorder` during `STATIC_INIT` only when `HIBERNATE_ORM` is
+    present) and registered `JqValueJdbcType`/`JqValueJavaType`/`JqValueLazyJavaType`/
+    `JqValueColumnBinder` for native-image reflection.
 - `jjq-xml`: native byte-based `XmlParser` replacing StAX (#321) plus pre-0.3.1
   emission and safety features.
   - `XmlParser` parses UTF-8/BOM/encoding-declared bytes directly into `JqValue` with

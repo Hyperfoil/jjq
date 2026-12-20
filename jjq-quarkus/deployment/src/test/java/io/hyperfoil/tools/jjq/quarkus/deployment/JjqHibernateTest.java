@@ -2,14 +2,18 @@ package io.hyperfoil.tools.jjq.quarkus.deployment;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
+import static org.junit.jupiter.api.Assertions.assertSame;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
 
+import io.hyperfoil.tools.jjq.JqProgram;
 import io.hyperfoil.tools.jjq.quarkus.runtime.JjqFormatMapper;
 import io.hyperfoil.tools.jjq.quarkus.test.Greeting;
 import io.hyperfoil.tools.jjq.quarkus.test.Greeting_JqMapping;
 import io.hyperfoil.tools.jjq.quarkus.test.Note;
+import io.hyperfoil.tools.jjq.quarkus.test.NoteBinary;
 import io.hyperfoil.tools.jjq.quarkus.test.NoteList;
 import io.hyperfoil.tools.jjq.quarkus.test.NoteMapped;
 import io.hyperfoil.tools.jjq.quarkus.test.NoteText;
@@ -33,7 +37,7 @@ class JjqHibernateTest {
     @RegisterExtension
     static final QuarkusExtensionTest UNIT_TEST = new QuarkusExtensionTest()
             .withApplicationRoot(jar -> jar.addClasses(
-                    Note.class, NoteText.class, NoteMapped.class, NoteList.class,
+                    Note.class, NoteBinary.class, NoteText.class, NoteMapped.class, NoteList.class,
                     Greeting.class, Greeting_JqMapping.class))
             .overrideConfigKey("quarkus.datasource.db-kind", "h2")
             .overrideConfigKey("quarkus.datasource.jdbc.url", "jdbc:h2:mem:jjqtest")
@@ -128,5 +132,44 @@ class JjqHibernateTest {
         JjqFormatMapper mapper = formatMappers.get();
         assertEquals(JjqFormatMapper.class, mapper.getClass(),
                 "@Singleton bean must not be wrapped in an ArC client proxy");
+    }
+
+    @Test
+    void binaryJqValueColumnEagerAndLazyRoundTrip() throws Exception {
+        String json = "{\"user\":\"ci\",\"nested\":{\"k\":\"v\",\"nums\":[1,2,3]}}";
+        tx.begin();
+        NoteBinary entity = new NoteBinary();
+        entity.eagerData = JqValues.parse(json);
+        entity.lazyData = JqValues.parse(json);
+        entity.explicitLazyData = JqValues.parse(json);
+        em.persist(entity);
+        em.flush();
+        em.clear();
+        tx.commit();
+
+        tx.begin();
+        NoteBinary found = em.find(NoteBinary.class, entity.id);
+        tx.commit();
+        assertNotNull(found);
+
+        // Default @JqValueColumn parses eagerly (allocates fresh buffer on each serialize)
+        assertEquals(json, found.eagerData.toJsonString());
+        assertNotSame(JqValues.serializeToByteOutput(found.eagerData).data(),
+                JqValues.serializeToByteOutput(found.eagerData).data(),
+                "Default @JqValueColumn should deserialize eagerly");
+
+        // @JqValueColumn(lazy = true) parses via JqDocument.toLazyJqValue() (zero-copy alias)
+        assertEquals(json, found.lazyData.toJsonString());
+        assertEquals(found.eagerData, found.lazyData);
+        assertSame(JqValues.serializeToByteOutput(found.lazyData).data(),
+                JqValues.serializeToByteOutput(found.lazyData).data(),
+                "@JqValueColumn(lazy = true) must return tape-backed lazy JqValue");
+        assertEquals("v", JqProgram.compile(".nested.k").apply(found.lazyData).stringValue());
+
+        // Explicit @JavaType(JqValueLazyJavaType.class) also returns tape-backed lazy JqValue
+        assertEquals(found.eagerData, found.explicitLazyData);
+        assertSame(JqValues.serializeToByteOutput(found.explicitLazyData).data(),
+                JqValues.serializeToByteOutput(found.explicitLazyData).data(),
+                "@JavaType(JqValueLazyJavaType.class) must return tape-backed lazy JqValue");
     }
 }

@@ -105,7 +105,11 @@ public class JqValueFormatMapper implements FormatMapper {
             return target.cast(charSequence.toString());
         }
         if (JqValue.class.isAssignableFrom(target)) {
-            JqValue parsed = JqValues.parse(charSequence.toString());
+            boolean lazy = (javaType instanceof JqValueJavaType jvt && jvt.resolveLazy(wrapperOptions))
+                    || JqValueJavaType.isLazyEnabled(wrapperOptions);
+            JqValue parsed = lazy
+                    ? JqValues.parseDocument(charSequence.toString()).toLazyJqValue()
+                    : JqValues.parse(charSequence.toString());
             if (target.isInstance(parsed)) {
                 return target.cast(parsed);
             }

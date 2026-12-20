@@ -26,6 +26,7 @@ All properties are fixed at build time (`BUILD_AND_RUN_TIME_FIXED`) because the 
 | `quarkus.jjq.fail-on-empty-beans` | `false` | Fail serialization for beans with no properties. |
 | `quarkus.jjq.default-view-inclusion` | `true` | Include properties without `@JqView`/`@JsonView` when a view is active. |
 | `quarkus.jjq.duplicate-key-policy` | `reject` | `reject` (keeps direct readers), `keep-last` (Jackson parity; disables direct readers), or `trust-unique`. |
+| `quarkus.jjq.hibernate.lazy-parse` | `false` | Parse loaded Hibernate `JqValue` columns lazily via `JqValues.parseDocument(...).toLazyJqValue()` across all `@JqValueColumn`, `@JavaType(JqValueJavaType.class)`, and JSON `JqValue` columns. |
 
 ## Per-Endpoint & Per-Client Customization
 

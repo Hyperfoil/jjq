@@ -324,6 +324,99 @@ class JqValueJdbcTypeTest {
         assertArrayEquals(raw, unwrapped);
     }
 
+    @Test
+    void lazyJavaTypeWrapsBytesAsTapeBackedZeroCopyDocument() throws Exception {
+        byte[] raw = "{\"user\":\"ci\",\"nested\":{\"items\":[1,2,3],\"ok\":true}}".getBytes(StandardCharsets.UTF_8);
+
+        // Default JqValueJavaType.INSTANCE parses eagerly (allocates fresh buffer on serialize)
+        assertFalse(javaType.isLazy());
+        JqValue eager = javaType.wrap(raw, null);
+        assertNotSame(raw, JqValues.serializeToByteOutput(eager).data());
+
+        // JqValueLazyJavaType and JqValueJavaType(true) parse lazily (zero-copy alias to raw)
+        assertTrue(JqValueLazyJavaType.INSTANCE.isLazy());
+        JqValue lazyFromSingleton = JqValueLazyJavaType.INSTANCE.wrap(raw, null);
+        JqValues.SerializedBytes sb1 = JqValues.serializeToByteOutput(lazyFromSingleton);
+        assertSame(raw, sb1.data(), "Lazy wrap(byte[]) must preserve zero-copy tape backing");
+        assertEquals(raw.length, sb1.length());
+        assertEquals(eager, lazyFromSingleton);
+        assertEquals(eager.hashCode(), lazyFromSingleton.hashCode());
+
+        JqValue lazyFromCtor = new JqValueJavaType(true).wrap(raw, null);
+        assertSame(raw, JqValues.serializeToByteOutput(lazyFromCtor).data());
+        assertEquals(eager, lazyFromCtor);
+
+        // Lazy wrap(String) and fromString(CharSequence) also produce tape-backed lazy values
+        String json = new String(raw, StandardCharsets.UTF_8);
+        JqValue lazyStr = JqValueLazyJavaType.INSTANCE.wrap(json, null);
+        assertSame(JqValues.serializeToByteOutput(lazyStr).data(),
+                JqValues.serializeToByteOutput(lazyStr).data());
+        assertEquals(eager, lazyStr);
+
+        JqValue lazyFromString = JqValueLazyJavaType.INSTANCE.fromString(json);
+        assertSame(JqValues.serializeToByteOutput(lazyFromString).data(),
+                JqValues.serializeToByteOutput(lazyFromString).data());
+        assertEquals(eager, lazyFromString);
+
+        // Java serialization round-trip (2nd-level cache safety)
+        var baos = new java.io.ByteArrayOutputStream();
+        try (var oos = new java.io.ObjectOutputStream(baos)) {
+            oos.writeObject(lazyFromSingleton);
+        }
+        try (var ois = new java.io.ObjectInputStream(new java.io.ByteArrayInputStream(baos.toByteArray()))) {
+            assertEquals(eager, ois.readObject());
+        }
+    }
+
+    @Test
+    void lazyParseHibernatePropertyAndDefaultFlag() {
+        byte[] raw = "{\"a\":1,\"b\":[true,false]}".getBytes(StandardCharsets.UTF_8);
+
+        org.hibernate.type.descriptor.WrapperOptions lazyOpts = wrapperOptionsWithProperties(
+                java.util.Map.of(JqValueJavaType.LAZY_PARSE_PROPERTY, "true"));
+        JqValue viaStringProp = javaType.wrap(raw, lazyOpts);
+        assertSame(raw, JqValues.serializeToByteOutput(viaStringProp).data(),
+                "Hibernate property jjq.hibernate.lazy-parse=true must enable lazy parsing");
+
+        org.hibernate.type.descriptor.WrapperOptions boolOpts = wrapperOptionsWithProperties(
+                java.util.Map.of(JqValueJavaType.LAZY_PARSE_PROPERTY, Boolean.TRUE));
+        assertSame(raw, JqValues.serializeToByteOutput(javaType.wrap(raw, boolOpts)).data());
+
+        org.hibernate.type.descriptor.WrapperOptions falseOpts = wrapperOptionsWithProperties(
+                java.util.Map.of(JqValueJavaType.LAZY_PARSE_PROPERTY, "false"));
+        assertNotSame(raw, JqValues.serializeToByteOutput(javaType.wrap(raw, falseOpts)).data());
+
+        // Process-wide defaultLazy flag (used by Quarkus build-time property)
+        JqValueJavaType.setDefaultLazy(true);
+        try {
+            assertTrue(JqValueJavaType.isDefaultLazy());
+            assertSame(raw, JqValues.serializeToByteOutput(javaType.wrap(raw, null)).data());
+            JqValue fromStr = javaType.fromString(new String(raw, StandardCharsets.UTF_8));
+            assertSame(JqValues.serializeToByteOutput(fromStr).data(),
+                    JqValues.serializeToByteOutput(fromStr).data());
+        } finally {
+            JqValueJavaType.setDefaultLazy(false);
+        }
+        assertFalse(JqValueJavaType.isDefaultLazy());
+        assertNotSame(raw, JqValues.serializeToByteOutput(javaType.wrap(raw, null)).data());
+    }
+
+    private static org.hibernate.type.descriptor.WrapperOptions wrapperOptionsWithProperties(
+            java.util.Map<String, Object> props) {
+        var sf = (org.hibernate.engine.spi.SessionFactoryImplementor) java.lang.reflect.Proxy.newProxyInstance(
+                org.hibernate.engine.spi.SessionFactoryImplementor.class.getClassLoader(),
+                new Class<?>[]{org.hibernate.engine.spi.SessionFactoryImplementor.class},
+                (proxy, method, args) -> "getProperties".equals(method.getName()) ? props : null);
+        var session = (org.hibernate.engine.spi.SharedSessionContractImplementor) java.lang.reflect.Proxy.newProxyInstance(
+                org.hibernate.engine.spi.SharedSessionContractImplementor.class.getClassLoader(),
+                new Class<?>[]{org.hibernate.engine.spi.SharedSessionContractImplementor.class},
+                (proxy, method, args) -> "getSessionFactory".equals(method.getName()) ? sf : null);
+        return (org.hibernate.type.descriptor.WrapperOptions) java.lang.reflect.Proxy.newProxyInstance(
+                org.hibernate.type.descriptor.WrapperOptions.class.getClassLoader(),
+                new Class<?>[]{org.hibernate.type.descriptor.WrapperOptions.class},
+                (proxy, method, args) -> "getSession".equals(method.getName()) ? session : null);
+    }
+
     // ========================================================================
     //  Helpers
     // ========================================================================
