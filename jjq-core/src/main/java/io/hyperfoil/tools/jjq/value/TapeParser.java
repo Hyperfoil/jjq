@@ -105,7 +105,7 @@ final class TapeParser {
                 maxNumberLength, maxNumberScale);
         if (res == null) return null;
         return new JqDocument(d, offset, length, res.tape(), res.size(), false, strict,
-                p, res.valueEnd(), res.compactLayout(), res.dirtyTokens(), res.dirtyCount(), true);
+                p, res.valueEnd(), res.compactLayout(), res.dirtyTokens(), res.dirtyCount(), KEYS_CLEAN);
     }
 
     private static int skipWs(byte[] d, int p, int end) {
@@ -139,6 +139,42 @@ final class TapeParser {
             byte b = d[p];
             if (b == '"') return p;
             if (b == '\\') return ~p;
+            p++;
+        }
+        return Integer.MIN_VALUE;
+    }
+
+    /**
+     * Single-pass SWAR clean-key scanner for non-compact documents (issue #332):
+     * fuses printable-ASCII ({@code 0x20..0x7F}) checking with {@code '"'} and
+     * {@code '\\'} detection using only the same 3 64-bit constants as
+     * {@link #scanCleanString} ({@code 0x22..}, {@code 0x5C..}, {@code 0x7F..})
+     * plus constant-free shifts {@code ~word & ((word << 1) | (word << 2))}.
+     * Returns closing quote offset ({@code >= 0}) when every key byte is
+     * printable ASCII without escapes, {@code ~hitPos} ({@code < 0, != MIN_VALUE})
+     * on the first escape, control byte, or non-ASCII byte, or
+     * {@link Integer#MIN_VALUE} on EOF.
+     */
+    private static int scanCleanKey(byte[] d, int start, int end) {
+        int p = start;
+        while (p + 8 <= end) {
+            long word = SwarUtil.loadLong(d, p);
+            long inQ = word ^ SwarUtil.QUOTE_PATTERN;
+            long qOk = ((inQ & 0x7F7F_7F7F_7F7F_7F7FL) + 0x7F7F_7F7F_7F7F_7F7FL) | inQ;
+            long inB = word ^ SwarUtil.BACKSLASH_PATTERN;
+            long bOk = ((inB & 0x7F7F_7F7F_7F7F_7F7FL) + 0x7F7F_7F7F_7F7F_7F7FL) | inB;
+            long aOk = ~word & ((word << 1) | (word << 2));
+            long hit = ~((qOk & bOk & aOk) | 0x7F7F_7F7F_7F7F_7F7FL);
+            if (hit != 0) {
+                p += SwarUtil.getIndex(hit);
+                return (qOk & (hit & -hit)) == 0 ? p : ~p;
+            }
+            p += 8;
+        }
+        while (p < end) {
+            byte b = d[p];
+            if (b == '"') return p;
+            if (b == '\\' || b < 0x20) return ~p;
             p++;
         }
         return Integer.MIN_VALUE;
@@ -198,6 +234,8 @@ final class TapeParser {
         long[] tape;
         int ti;
         boolean compactLayout = true;
+        boolean allKeysClean = true;
+        int compactDisabledAt = -1;
         int[] dirtyTokens;
         int dirtyCount;
 
@@ -239,9 +277,18 @@ final class TapeParser {
             dirtyCount = 0;
         }
 
+        private void disableCompact(int pos) {
+            if (compactLayout) {
+                compactLayout = false;
+                dirtyTokens = null;
+                dirtyCount = 0;
+                compactDisabledAt = pos;
+            }
+        }
+
         private int skipInternalWs(byte[] d, int p, int end) {
             int q = skipWs(d, p, end);
-            if (q != p) disableCompact();
+            if (q != p) disableCompact(p);
             return q;
         }
 
@@ -311,7 +358,7 @@ final class TapeParser {
             if (p >= end) {
                 tape[ti++] = (long) TAG_NULL << 60;
                 return new JqDocument(d, baseOffset, sourceLength, tape, ti, loneReplace, strict,
-                        0, 0, false, null, 0, false);
+                        0, 0, false, null, 0, KEYS_CLEAN);
             }
             if (end - p >= 3 && (d[p] & 0xFF) == 0xEF
                     && (d[p + 1] & 0xFF) == 0xBB && (d[p + 2] & 0xFF) == 0xBF) {
@@ -323,7 +370,7 @@ final class TapeParser {
                 if (p >= end) {
                     tape[ti++] = (long) TAG_NULL << 60;
                     return new JqDocument(d, baseOffset, sourceLength, tape, ti, loneReplace, strict,
-                            0, 0, false, null, 0, false);
+                            0, 0, false, null, 0, KEYS_CLEAN);
                 }
             }
             int valueStart = p;
@@ -338,8 +385,20 @@ final class TapeParser {
                             "Unexpected trailing content after JSON value", "end of input");
                 }
             }
+            byte cleanState;
+            if (compactLayout) {
+                cleanState = KEYS_UNKNOWN;
+            } else if (compactDisabledAt >= 0) {
+                if (allKeysClean && compactDisabledAt > valueStart
+                        && !JqDocument.isAllPrintableAscii(d, valueStart, compactDisabledAt)) {
+                    allKeysClean = false;
+                }
+                cleanState = allKeysClean ? KEYS_CLEAN : KEYS_UNCLEAN;
+            } else {
+                cleanState = allKeysClean ? KEYS_UNKNOWN : KEYS_UNCLEAN;
+            }
             return new JqDocument(d, baseOffset, sourceLength, tape, ti, loneReplace, strict,
-                    valueStart, valueEnd, compactLayout, dirtyTokens, dirtyCount, false);
+                    valueStart, valueEnd, compactLayout, dirtyTokens, dirtyCount, cleanState);
         }
 
         private void parseValue(int depth) {
@@ -450,19 +509,16 @@ final class TapeParser {
                 int keyByteStart = p;
                 int keyTapeIdx = ti;
                 int kStart = p + 1;
-                int kClose = scanCleanString(d, kStart, end);
+                int kClose = compactLayout ? scanCleanString(d, kStart, end) : scanCleanKey(d, kStart, end);
                 if (kClose >= 0) {
                     ti = emitRange(tape, ti, TAG_STRING_CLEAN, kStart, kClose - kStart, p);
                     tape = this.tape;
                     p = kClose + 1;
                 } else if (kClose != Integer.MIN_VALUE) {
-                    int escClose = scanEscapedString(d, ~kClose, end, true);
-                    if (compactLayout && !isCanonicalEscapedString(d, kStart, escClose, strict)) {
-                        markDirty(keyTapeIdx, true);
-                    }
-                    ti = emitRange(tape, ti, TAG_STRING_ESC, kStart, escClose - kStart, p);
+                    this.ti = ti;
+                    p = finishSlowKey(~kClose, kStart, keyTapeIdx, p);
+                    ti = this.ti;
                     tape = this.tape;
-                    p = escClose + 1;
                 } else {
                     throw parseError("Unterminated string", end);
                 }
@@ -777,6 +833,34 @@ final class TapeParser {
         // ------------------------------------------------------------------
         // Escapes, literals, numbers
         // ------------------------------------------------------------------
+
+        /**
+         * Cold path for object keys containing a backslash escape, raw control byte,
+         * or non-ASCII UTF-8 byte detected by {@link #scanCleanKey}.
+         */
+        private int finishSlowKey(int slowPos, int kStart, int keyTapeIdx, int keyPos) {
+            int escPos;
+            if (d[slowPos] == '\\') {
+                escPos = slowPos;
+            } else {
+                int close = scanCleanString(d, slowPos + 1, end);
+                if (close >= 0) {
+                    this.allKeysClean = false;
+                    this.ti = emitRange(this.tape, this.ti, TAG_STRING_CLEAN, kStart, close - kStart, keyPos);
+                    return close + 1;
+                }
+                if (close == Integer.MIN_VALUE) {
+                    throw parseError("Unterminated string", end);
+                }
+                escPos = ~close;
+            }
+            int escClose = scanEscapedString(d, escPos, end, true);
+            if (compactLayout && !isCanonicalEscapedString(d, kStart, escClose, strict)) {
+                markDirty(keyTapeIdx, true);
+            }
+            this.ti = emitRange(this.tape, this.ti, TAG_STRING_ESC, kStart, escClose - kStart, keyPos);
+            return escClose + 1;
+        }
 
         private int scanEscapedString(byte[] d, int p, int end, boolean forKey) {
             while (p < end) {

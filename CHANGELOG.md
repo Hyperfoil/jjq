@@ -42,7 +42,16 @@
     `JqValues.serializeToByteOutput`, `serializeToBytes`, `serializeTo(OutputStream)`,
     and `serialize` (-16.2% to -20.3% latency and -65% to -72% allocation on
     1.5–4 MB programmatic leaf arrays, -7.4% / -31.3% alloc on opaque lazy
-    wrappers; #331).
+    wrappers; #331); eliminated the full-document `isAllPrintableAscii()` rescan
+    on non-compact PostgreSQL `jsonb`-spaced and pretty-printed payloads by gating
+    a 3-constant shift-fused `TapeParser.scanCleanKey()` on `!compactLayout`
+    (checking only the tiny `[valueStart, compactDisabledAt)` prefix before the
+    first whitespace byte) while upgrading lazy `JqDocument.isAllPrintableAscii()`
+    on compact documents to 8 KB-chunked C2 SuperWord autovectorization (-17.0%
+    L1D cache misses, -18.3% dTLB misses, and -1.5% to -3.7% end-to-end on 14 MB
+    `jsonb`/compact parse+serialize, -13.7% on multi-line pretty `twitter.json`,
+    preserving `KEYS_CLEAN` even with non-ASCII UTF-8 string values, and avoiding
+    the +5–9% compact parse-only tax of always-on key checking; #332).
   - `jjq-cli`: implemented `-c -S` sorted compact output, `-c -C` compact container
     colors, `--` end-of-options separator, argument bounds checks, `-f` positional
     file handling, `-e` exit-code truthiness on last output (`0`/`1`/`4`), `-R` CRLF

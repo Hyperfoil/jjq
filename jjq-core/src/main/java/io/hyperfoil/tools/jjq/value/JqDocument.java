@@ -68,14 +68,16 @@ public final class JqDocument {
     final boolean compactLayout;
     final int[] dirtyTokens; // sorted packed (tapeIdx << 1) | (isKey ? 1 : 0), or null
     final int dirtyCount;
-    // Lazy verification that no TAG_STRING_CLEAN object key holds raw < 0x20 or
-    // invalid UTF-8 (kept off the TapeParser hot key loop; pre-proven by SIMD kernel).
+    // Whether every TAG_STRING_CLEAN object key is free of raw < 0x20 and invalid
+    // UTF-8: proven in a single pass during TapeParser (non-compact docs, issue #332)
+    // and VectorTapeParseKernel; compact docs verify lazily via autovectorized
+    // isAllPrintableAscii() / verifyKeysInRange() so compact parse-only pays 0%.
     byte cleanKeysState;
 
     JqDocument(byte[] data, int sourceOffset, int sourceLength,
                long[] tape, int size, boolean loneReplace, boolean uniqueKeys,
                int valueStart, int valueEnd, boolean compactLayout,
-               int[] dirtyTokens, int dirtyCount, boolean keysPreVerified) {
+               int[] dirtyTokens, int dirtyCount, byte cleanKeysState) {
         this.data = data;
         this.sourceOffset = sourceOffset;
         this.sourceLength = sourceLength;
@@ -88,13 +90,13 @@ public final class JqDocument {
         this.compactLayout = compactLayout && valueEnd >= valueStart;
         this.dirtyTokens = this.compactLayout && dirtyCount > 0 ? dirtyTokens : null;
         this.dirtyCount = this.compactLayout ? dirtyCount : 0;
-        this.cleanKeysState = keysPreVerified ? KEYS_CLEAN : KEYS_UNKNOWN;
+        this.cleanKeysState = cleanKeysState;
     }
 
     /**
      * Confirm once that no {@code TAG_STRING_CLEAN} object key contains raw
-     * control bytes ({@code < 0x20}) or invalid UTF-8. Fast-pathed via a single
-     * 32-byte-unrolled SWAR printable-ASCII check over {@code [valueStart, valueEnd)}.
+     * control bytes ({@code < 0x20}) or invalid UTF-8. Fast-pathed via
+     * {@link #isAllPrintableAscii} before falling back to {@link #verifyKeysInRange}.
      */
     boolean canUseCompactFastPath() {
         if (!compactLayout) return false;
@@ -107,12 +109,11 @@ public final class JqDocument {
     }
 
     /**
-     * Decoupled clean-key check for {@link #appendTapeToBytes} (issue #330):
-     * runs the one-shot 32-byte SWAR {@link #isAllPrintableAscii} scan even when
-     * {@code compactLayout == false} (e.g. PostgreSQL {@code jsonb} payloads with
-     * ASCII spaces after {@code :} and {@code ,}) so {@link #appendKeyWithColonToBytes}
-     * skips per-key validation entirely. Skips scanning the whole buffer when
-     * serializing a small extracted subtree ({@code < 25%} of tape words).
+     * Clean-key check for {@link #appendTapeToBytes} (issues #330, #332):
+     * non-compact documents with whitespace already resolve {@link #cleanKeysState}
+     * during {@link TapeParser} in a single pass (returning immediately with zero
+     * second scan); rare fallback cases (e.g. {@code markDirty} overflow without
+     * whitespace) still resolve lazily via {@link #isAllPrintableAscii}.
      */
     boolean ensureCleanKeysForTapeWalk(int idx) {
         byte state = cleanKeysState;
@@ -131,33 +132,32 @@ public final class JqDocument {
         return false;
     }
 
-    private static boolean isAllPrintableAscii(byte[] d, int start, int end) {
+    /**
+     * Fast printable-ASCII ({@code 0x20..0x7F}) scan over {@code d[start..end)}.
+     * Uses a 64-byte scalar head for immediate rejection of pretty-printed JSON
+     * ({@code \n}/{@code \t} at byte 1) followed by 8 KB branch-free reduction
+     * chunks that C2 SuperWord autovectorizes (~43 GB/s on AVX-512/AVX2).
+     */
+    static boolean isAllPrintableAscii(byte[] d, int start, int end) {
         int p = start;
-        int lim = end - 32;
-        while (p <= lim) {
-            long w0 = SwarUtil.loadLong(d, p);
-            long w1 = SwarUtil.loadLong(d, p + 8);
-            long w2 = SwarUtil.loadLong(d, p + 16);
-            long w3 = SwarUtil.loadLong(d, p + 24);
-            long hi = (w0 | w1 | w2 | w3) & 0x8080_8080_8080_8080L;
-            long lo = ((w0 & 0x6060_6060_6060_6060L) + 0x6060_6060_6060_6060L)
-                    & ((w1 & 0x6060_6060_6060_6060L) + 0x6060_6060_6060_6060L)
-                    & ((w2 & 0x6060_6060_6060_6060L) + 0x6060_6060_6060_6060L)
-                    & ((w3 & 0x6060_6060_6060_6060L) + 0x6060_6060_6060_6060L);
-            if ((hi | (~lo & 0x8080_8080_8080_8080L)) != 0) return false;
-            p += 32;
-        }
-        while (p + 8 <= end) {
-            long w = SwarUtil.loadLong(d, p);
-            long bad = (w | ~((w & 0x6060_6060_6060_6060L) + 0x6060_6060_6060_6060L))
-                    & 0x8080_8080_8080_8080L;
-            if (bad != 0) return false;
-            p += 8;
-        }
-        while (p < end) {
+        int headEnd = end - p > 64 ? p + 64 : end;
+        while (p < headEnd) {
             if (d[p++] < 0x20) return false;
         }
-        return true;
+        while (end - p >= 8192) {
+            int bad = 0;
+            int qEnd = p + 8192;
+            for (int q = p; q < qEnd; q++) {
+                bad |= (d[q] - 0x20);
+            }
+            if (bad < 0) return false;
+            p = qEnd;
+        }
+        int bad = 0;
+        for (int q = p; q < end; q++) {
+            bad |= (d[q] - 0x20);
+        }
+        return bad >= 0;
     }
 
     private boolean verifyKeysInRange(int idx) {

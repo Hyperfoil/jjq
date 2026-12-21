@@ -111,8 +111,8 @@ public class JqDocumentSerializeBenchmark {
         jsonbSpacedSmallSubtree = ((JqObject) jsonbSpacedLazyRoot).get("rhivos_config");
 
         // Same jsonb-spaced payload with a valid non-ASCII UTF-8 value near the front
-        // so isAllPrintableAscii returns false and every key hits isCleanCopyableKey().
-        String jsonbSpacedUtf8Text = jsonbSpacedText.replaceFirst("\"ci-user\"", "\"ci-caf\\u00e9\"");
+        // (baseline isAllPrintableAscii returns false; parse-time #332 scanCleanKey keeps KEYS_CLEAN).
+        String jsonbSpacedUtf8Text = jsonbSpacedText.replaceFirst("\"ci-user\"", "\"ci-caf\u00e9\"");
         jsonbSpacedUtf8Bytes = jsonbSpacedUtf8Text.getBytes(java.nio.charset.StandardCharsets.UTF_8);
         jsonbSpacedUtf8LazyRoot = JqValues.parseDocument(jsonbSpacedUtf8Bytes).toLazyJqValue();
 

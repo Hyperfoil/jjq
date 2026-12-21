@@ -488,7 +488,7 @@ class JqDocumentCompactSerializeTest {
 
     @Test
     void nonCompactJsonbCleanKeysAndSwarKeyValidation() throws Exception {
-        // 1. PostgreSQL jsonb-spaced ASCII doc across key lengths 0..32 (writeQuotedKey + SWAR)
+        // 1. PostgreSQL jsonb-spaced ASCII doc across key lengths 0..32 (parse-time KEYS_CLEAN, #332)
         StringBuilder spaced = new StringBuilder("{");
         for (int len = 0; len <= 32; len++) {
             if (len > 0) spaced.append(", ");
@@ -499,12 +499,11 @@ class JqDocumentCompactSerializeTest {
         byte[] spacedBytes = utf8(spaced.toString());
         JqDocument spacedDoc = JqValues.parseDocument(spacedBytes);
         assertFalse(spacedDoc.compactLayout, "jsonb spacing disables compactLayout");
-        assertEquals(JqDocument.KEYS_UNKNOWN, spacedDoc.cleanKeysState);
-        assertAllSerializationApisMatch(spacedDoc, spacedDoc.toJqValue(), "jsonb-spaced-ascii");
         assertEquals(JqDocument.KEYS_CLEAN, spacedDoc.cleanKeysState,
-                "single-line ASCII jsonb doc must cache KEYS_CLEAN despite !compactLayout");
+                "single-pass TapeParser must prove KEYS_CLEAN at parse time without rescan");
+        assertAllSerializationApisMatch(spacedDoc, spacedDoc.toJqValue(), "jsonb-spaced-ascii");
 
-        // 2. Small extracted subtree from a large non-compact jsonb doc must NOT scan whole doc
+        // 2. Small extracted subtree from a large non-compact jsonb doc also sees parse-time KEYS_CLEAN
         StringBuilder bigSpaced = new StringBuilder("{\"small\": {\"x\": 1}, \"rest\": [");
         for (int i = 0; i < 100; i++) {
             if (i > 0) bigSpaced.append(", ");
@@ -513,16 +512,13 @@ class JqDocumentCompactSerializeTest {
         bigSpaced.append("]}");
         JqDocument bigDoc = JqValues.parseDocument(utf8(bigSpaced.toString()));
         assertFalse(bigDoc.compactLayout);
-        assertEquals(JqDocument.KEYS_UNKNOWN, bigDoc.cleanKeysState);
+        assertEquals(JqDocument.KEYS_CLEAN, bigDoc.cleanKeysState);
         JqObject bigLazy = (JqObject) bigDoc.toLazyJqValue();
         JqValue smallSub = bigLazy.get("small");
         assertEquals("{\"x\":1}", new String(JqValues.serializeToBytes(smallSub), StandardCharsets.UTF_8));
-        assertEquals(JqDocument.KEYS_UNKNOWN, bigDoc.cleanKeysState,
-                "small extracted subtree must not trigger whole-document ASCII scan");
         assertAllSerializationApisMatch(bigDoc, bigDoc.toJqValue(), "big-jsonb-root");
-        assertEquals(JqDocument.KEYS_CLEAN, bigDoc.cleanKeysState);
 
-        // 3. Non-compact doc with valid UTF-8 keys and values (lenient + strict) exercises isCleanCopyableKey
+        // 3. Non-compact doc with valid UTF-8 keys and values (lenient + strict) starts KEYS_UNCLEAN
         String utf8Spaced = "{\"café\": \"😀\", \"short\": 1, \"long_ascii_key_name\": \"ok\", "
                 + "\"long_utf8_key_café_1234\": 2, \"escaped\\u0041\": \"val\"}";
         for (boolean strict : new boolean[]{false, true}) {
@@ -530,37 +526,141 @@ class JqDocumentCompactSerializeTest {
                     ? JqValues.parseDocumentStrict(utf8(utf8Spaced), ParseOptions.defaults())
                     : JqValues.parseDocument(utf8(utf8Spaced));
             assertFalse(doc.compactLayout);
+            assertEquals(JqDocument.KEYS_UNCLEAN, doc.cleanKeysState);
             assertAllSerializationApisMatch(doc, doc.toJqValue(), "utf8-spaced-" + strict);
             assertEquals(JqDocument.KEYS_UNCLEAN, doc.cleanKeysState);
         }
 
         // 4. Non-compact docs with raw control bytes (< 0x20) or invalid UTF-8 at SWAR & tail positions
-        int[] badOffsets = {0, 1, 7, 8, 15, 16};
+        int[] badOffsets = {0, 1, 6, 7, 8, 9, 15, 16, 17};
         for (int off : badOffsets) {
             for (byte badByte : new byte[]{'\n', '\t', 0x01, (byte) 0xFF}) {
                 String prefix = "a".repeat(off);
-                String suffix = "b".repeat(4);
-                byte[] pre = ("{ \"" + prefix).getBytes(StandardCharsets.UTF_8);
-                byte[] suf = (suffix + "\": 1 }").getBytes(StandardCharsets.UTF_8);
-                byte[] raw = new byte[pre.length + 1 + suf.length];
-                System.arraycopy(pre, 0, raw, 0, pre.length);
-                raw[pre.length] = badByte;
-                System.arraycopy(suf, 0, raw, pre.length + 1, suf.length);
+                for (String suffix : new String[]{"bbbb", ""}) {
+                    byte[] pre = ("{ \"" + prefix).getBytes(StandardCharsets.UTF_8);
+                    byte[] suf = (suffix + "\":1}").getBytes(StandardCharsets.UTF_8);
+                    byte[] raw = new byte[pre.length + 1 + suf.length];
+                    System.arraycopy(pre, 0, raw, 0, pre.length);
+                    raw[pre.length] = badByte;
+                    System.arraycopy(suf, 0, raw, pre.length + 1, suf.length);
 
-                JqDocument doc = JqValues.parseDocument(raw);
-                assertFalse(doc.compactLayout);
-                assertAllSerializationApisMatch(doc, doc.toJqValue(),
-                        "noncompact-bad-key off=" + off + " b=" + (badByte & 0xFF));
+                    JqDocument doc = JqValues.parseDocument(raw);
+                    assertFalse(doc.compactLayout);
+                    assertEquals(JqDocument.KEYS_UNCLEAN, doc.cleanKeysState,
+                            "bad byte in key must clear allKeysClean: off=" + off + " suf=" + suffix.length());
+                    assertAllSerializationApisMatch(doc, doc.toJqValue(),
+                            "noncompact-bad-key off=" + off + " suf=" + suffix.length() + " b=" + (badByte & 0xFF));
+                }
             }
         }
 
-        // 5. Non-compact KEEP_LAST ASCII doc caches KEYS_CLEAN and matches eager
+        // 5. Non-compact KEEP_LAST ASCII doc gets KEYS_CLEAN at parse time and matches eager
         ParseOptions keepLast = ParseOptions.defaults()
                 .withDuplicatePolicy(ParseOptions.DuplicatePolicy.KEEP_LAST);
         JqDocument klDoc = JqValues.parseDocumentStrict(
                 utf8("{\"a\": 1, \"b\": 2, \"a\": 3}"), keepLast);
         assertFalse(klDoc.compactLayout);
-        assertAllSerializationApisMatch(klDoc, klDoc.toJqValue(), "keep-last-spaced");
         assertEquals(JqDocument.KEYS_CLEAN, klDoc.cleanKeysState);
+        assertAllSerializationApisMatch(klDoc, klDoc.toJqValue(), "keep-last-spaced");
+    }
+
+    @Test
+    void parseTimeCleanKeyMaskingIgnoresPostQuoteBytesAndHandlesCompactUtf8Keys() throws Exception {
+        // Pretty-printed newlines/tabs AND UTF-8 values immediately following closing quote
+        // across key lengths 0..17 must NOT falsely clear KEYS_CLEAN.
+        StringBuilder sb = new StringBuilder("{\n");
+        for (int len = 0; len <= 17; len++) {
+            if (len > 0) sb.append(",\n");
+            sb.append("  \"").append("k".repeat(len)).append("\":\n\t\"café-😀-").append(len).append("\"");
+        }
+        sb.append("\n}");
+        JqDocument prettyUtf8Vals = JqValues.parseDocument(utf8(sb.toString()));
+        assertFalse(prettyUtf8Vals.compactLayout);
+        assertEquals(JqDocument.KEYS_CLEAN, prettyUtf8Vals.cleanKeysState,
+                "newlines and UTF-8 bytes after closing quote must not taint ASCII keys");
+        assertAllSerializationApisMatch(prettyUtf8Vals, prettyUtf8Vals.toJqValue(), "pretty-utf8-values");
+
+        // Compact ASCII keys with adjacent UTF-8 values: compact parse stays KEYS_UNKNOWN
+        // (zero parse-time overhead on compact docs), verifies lazily -> KEYS_CLEAN on serialize.
+        JqDocument compactUtf8Val = JqValues.parseDocument(utf8("{\"\":\"é\",\"a\":\"é\",\"ab\":\"é\",\"abcdefg\":\"é\"}"));
+        assertTrue(compactUtf8Val.compactLayout);
+        assertEquals(JqDocument.KEYS_UNKNOWN, compactUtf8Val.cleanKeysState);
+        assertAllSerializationApisMatch(compactUtf8Val, compactUtf8Val.toJqValue(), "compact-utf8-values");
+        assertEquals(JqDocument.KEYS_CLEAN, compactUtf8Val.cleanKeysState);
+
+        // Compact valid UTF-8 key: starts KEYS_UNKNOWN, verifies via verifyKeysInRange -> KEYS_CLEAN zero-copy
+        byte[] compactUtf8KeyBytes = utf8("{\"café\":1,\"ok\":2}");
+        JqDocument compactUtf8Key = JqValues.parseDocument(compactUtf8KeyBytes);
+        assertTrue(compactUtf8Key.compactLayout);
+        assertEquals(JqDocument.KEYS_UNKNOWN, compactUtf8Key.cleanKeysState);
+        JqValues.SerializedBytes sbOut = JqValues.serializeToByteOutput(compactUtf8Key.toLazyJqValue());
+        assertSame(compactUtf8KeyBytes, sbOut.data(), "compact valid UTF-8 key must still use zero-copy fast path");
+        assertEquals(JqDocument.KEYS_CLEAN, compactUtf8Key.cleanKeysState);
+        assertAllSerializationApisMatch(compactUtf8Key, compactUtf8Key.toJqValue(), "compact-utf8-key");
+
+        // Compact raw control byte in key (lenient): starts KEYS_UNKNOWN, fails verifyKeysInRange -> KEYS_UNCLEAN
+        byte[] compactCtrlKeyBytes = utf8("{\"a\u0001b\":1}");
+        JqDocument compactCtrlKey = JqValues.parseDocument(compactCtrlKeyBytes);
+        assertTrue(compactCtrlKey.compactLayout);
+        assertEquals(JqDocument.KEYS_UNKNOWN, compactCtrlKey.cleanKeysState);
+        assertAllSerializationApisMatch(compactCtrlKey, compactCtrlKey.toJqValue(), "compact-ctrl-key");
+        assertEquals(JqDocument.KEYS_UNCLEAN, compactCtrlKey.cleanKeysState);
+
+        // Escaped key containing raw control/non-ASCII before backslash after compact disables
+        // still parses as TAG_STRING_ESC without tainting TAG_STRING_CLEAN keys
+        JqDocument escAfterUtf8 = JqValues.parseDocument(utf8("{\"first\": 1, \"café\\nkey\": 2, \"ok\": 3}"));
+        assertEquals(JqDocument.KEYS_CLEAN, escAfterUtf8.cleanKeysState,
+                "non-ASCII bytes inside TAG_STRING_ESC keys must not taint TAG_STRING_CLEAN keys");
+        assertAllSerializationApisMatch(escAfterUtf8, escAfterUtf8.toJqValue(), "esc-after-utf8");
+
+        // Bad key BEFORE the very first space (before compactLayout disables) must be caught
+        // by the prefix isAllPrintableAscii check on [valueStart, compactDisabledAt)
+        JqDocument badFirstKeyBeforeSpace = JqValues.parseDocument(utf8("{\"bad\u0001key\": 1, \"ok\": 2}"));
+        assertFalse(badFirstKeyBeforeSpace.compactLayout);
+        assertEquals(JqDocument.KEYS_UNCLEAN, badFirstKeyBeforeSpace.cleanKeysState,
+                "raw control byte in first key before first space must not be marked KEYS_CLEAN");
+        assertAllSerializationApisMatch(badFirstKeyBeforeSpace, badFirstKeyBeforeSpace.toJqValue(), "bad-first-key-before-space");
+
+        JqDocument utf8FirstKeyBeforeSpace = JqValues.parseDocument(utf8("{\"café\": 1, \"ok\": 2}"));
+        assertFalse(utf8FirstKeyBeforeSpace.compactLayout);
+        assertEquals(JqDocument.KEYS_UNCLEAN, utf8FirstKeyBeforeSpace.cleanKeysState);
+        assertAllSerializationApisMatch(utf8FirstKeyBeforeSpace, utf8FirstKeyBeforeSpace.toJqValue(), "utf8-first-key-before-space");
+
+        // PostgreSQL jsonb-spaced payload with UTF-8 value immediately after the first ": "
+        // (compactDisabledAt lands before the value, so ASCII keys stay KEYS_CLEAN)
+        JqDocument jsonbUtf8Val = JqValues.parseDocument(utf8("{\"user\": \"ci-caf\u00e9\", \"ok\": 2}"));
+        assertFalse(jsonbUtf8Val.compactLayout);
+        assertEquals(JqDocument.KEYS_CLEAN, jsonbUtf8Val.cleanKeysState,
+                "UTF-8 string value after first jsonb space must not taint ASCII keys");
+        assertAllSerializationApisMatch(jsonbUtf8Val, jsonbUtf8Val.toJqValue(), "jsonb-utf8-val");
+
+        // Large >8 KB compact ASCII doc exercises the 8 KB autovectorized chunk loop in isAllPrintableAscii
+        StringBuilder largeCompact = new StringBuilder("{");
+        for (int i = 0; i < 600; i++) {
+            if (i > 0) largeCompact.append(',');
+            largeCompact.append("\"field_").append(i).append("\":\"value_").append(i).append("_abcdefghij\"");
+        }
+        largeCompact.append('}');
+        byte[] largeCompactBytes = utf8(largeCompact.toString());
+        assertTrue(largeCompactBytes.length > 16384);
+        JqDocument largeDoc = JqValues.parseDocument(largeCompactBytes);
+        assertTrue(largeDoc.compactLayout);
+        assertEquals(JqDocument.KEYS_UNKNOWN, largeDoc.cleanKeysState);
+        assertSame(largeCompactBytes, JqValues.serializeToByteOutput(largeDoc.toLazyJqValue()).data());
+        assertEquals(JqDocument.KEYS_CLEAN, largeDoc.cleanKeysState);
+
+        // Same >8 KB compact doc with a single non-ASCII byte deep past the 8 KB chunk boundary
+        byte[] largeCompactLateUtf8 = utf8(largeCompact.substring(0, largeCompact.length() - 2) + "é\"}");
+        JqDocument lateUtf8Doc = JqValues.parseDocument(largeCompactLateUtf8);
+        assertTrue(lateUtf8Doc.compactLayout);
+        assertFalse(JqDocument.isAllPrintableAscii(largeCompactLateUtf8, 0, largeCompactLateUtf8.length));
+        assertSame(largeCompactLateUtf8, JqValues.serializeToByteOutput(lateUtf8Doc.toLazyJqValue()).data(),
+                "compact doc with valid late UTF-8 value still passes verifyKeysInRange -> zero-copy");
+        assertEquals(JqDocument.KEYS_CLEAN, lateUtf8Doc.cleanKeysState);
+
+        // Empty / whitespace-only / BOM-only documents start KEYS_CLEAN
+        assertEquals(JqDocument.KEYS_CLEAN, JqValues.parseDocument(utf8("")).cleanKeysState);
+        assertEquals(JqDocument.KEYS_CLEAN, JqValues.parseDocument(utf8("   ")).cleanKeysState);
+        assertEquals(JqDocument.KEYS_CLEAN, JqValues.parseDocument(new byte[]{(byte) 0xEF, (byte) 0xBB, (byte) 0xBF}).cleanKeysState);
     }
 }
