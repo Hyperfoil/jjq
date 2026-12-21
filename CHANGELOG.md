@@ -88,7 +88,15 @@
     faster and -63.8% allocation on non-compact 1 MB `numbers-1mb`, -15.9% on
     pretty `twitter.json`, -42.7% / 1.74x faster on small `jsonb`-spaced
     subtrees, and -26.7% / 1.36x faster on `jsonb`-spaced 2-field overlays;
-    #335).
+    #335); fused quote and raw byte writes in `JqString.appendToBytes` via
+    `BytOutput.writeQuotedBytes` (collapsing 3 capacity checks and 3 `out.pos`
+    round-trips into 1 using direct `System.arraycopy`), short-circuited
+    `JqString.EMPTY` via `writeTwoBytes('"', '"')` (avoiding lazy 16 KB
+    `charScratch` allocation in `writeUTF8("")`), and routed escaped deferred
+    and `cleanMemo == 2` strings plus non-interned `JqObject` keys through
+    `BytOutput.writeJsonString` (-11.0% latency and -7.6% allocation on mixed
+    deferred string arrays, -6.3% on eager 14 MB production upload
+    serialization, and -6.7% on uncached 14 MB `appendUncachedToBytes`; #336).
   - `jjq-cli`: implemented `-c -S` sorted compact output, `-c -C` compact container
     colors, `--` end-of-options separator, argument bounds checks, `-f` positional
     file handling, `-e` exit-code truthiness on last output (`0`/`1`/`4`), `-R` CRLF

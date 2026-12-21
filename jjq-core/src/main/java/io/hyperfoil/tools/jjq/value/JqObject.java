@@ -2724,7 +2724,7 @@ public final class JqObject implements JqValue {
             }
             return;
         }
-        if (size == 0) { out.writeByte('{'); out.writeByte('}'); return; }
+        if (size == 0) { out.writeTwoBytes('{', '}'); return; }
         BytOutput.KeyPrefixes prefixes = null;
         if (keys == out.hotKeys) {
             prefixes = out.hotPrefixes;
@@ -2770,9 +2770,7 @@ public final class JqObject implements JqValue {
         if (k0 != null) {
             out.writeKey(k0);
         } else {
-            out.writeByte('"');
-            out.escapeJsonToBytes(keys[0]);
-            out.writeByte('"');
+            out.writeJsonString(keys[0]);
             out.writeByte(':');
         }
         appendValueBytes(out, values[0]);
@@ -2782,9 +2780,7 @@ public final class JqObject implements JqValue {
                 out.writeKey(ki);
             } else {
                 out.writeByte(',');
-                out.writeByte('"');
-                out.escapeJsonToBytes(keys[i]);
-                out.writeByte('"');
+                out.writeJsonString(keys[i]);
                 out.writeByte(':');
             }
             appendValueBytes(out, values[i]);
@@ -2807,9 +2803,7 @@ public final class JqObject implements JqValue {
             out.writeKey(kb);
         } else {
             if (comma) out.writeByte(',');
-            out.writeByte('"');
-            out.escapeJsonToBytes(key);
-            out.writeByte('"');
+            out.writeJsonString(key);
             out.writeByte(':');
         }
         appendValueBytes(out, value);

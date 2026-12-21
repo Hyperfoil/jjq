@@ -3,6 +3,7 @@ package io.hyperfoil.tools.jjq.benchmark;
 import io.hyperfoil.tools.jjq.value.JqArray;
 import io.hyperfoil.tools.jjq.value.JqNumber;
 import io.hyperfoil.tools.jjq.value.JqObject;
+import io.hyperfoil.tools.jjq.value.JqString;
 import io.hyperfoil.tools.jjq.value.JqValue;
 import io.hyperfoil.tools.jjq.value.JqValues;
 import org.openjdk.jmh.annotations.Benchmark;
@@ -17,6 +18,8 @@ import org.openjdk.jmh.annotations.Setup;
 import org.openjdk.jmh.annotations.State;
 import org.openjdk.jmh.annotations.Warmup;
 
+import java.io.IOException;
+import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.TimeUnit;
 
@@ -47,9 +50,13 @@ public class JqObjectByteSerializeBenchmark {
     private JqValue wide2000Interned;
     private JqValue wide2000NonInterned;
     private JqValue smallObject;
+    private JqValue prod14mbEager;
+    private JqValue prod14mbUncached;
+    private JqValue wideStrings2000Deferred;
+    private JqValue deferredStringArrayMixed;
 
     @Setup(Level.Trial)
-    public void setup() {
+    public void setup() throws IOException {
         // 1. 500 homogeneous 127-key objects parsed from bytes (shares String[] keys)
         StringBuilder pcp = new StringBuilder(1 << 20);
         pcp.append('[');
@@ -111,6 +118,73 @@ public class JqObjectByteSerializeBenchmark {
         smallObject = JqValues.parse(
                 "{\"id\":42,\"name\":\"hero\",\"level\":99,\"active\":true,\"tag\":\"fast\"}"
                         .getBytes(StandardCharsets.UTF_8));
+
+        // 6. Real-world 14 MB production upload parsed eagerly (327K clean deferred JqStrings + 24K empty)
+        byte[] prodBytes;
+        try (InputStream in = JqObjectByteSerializeBenchmark.class.getClassLoader()
+                .getResourceAsStream("benchmark-data/production-upload-14mb.json")) {
+            if (in == null) throw new IOException("Missing production-upload-14mb.json");
+            prodBytes = in.readAllBytes();
+        }
+        prod14mbEager = JqValues.parse(prodBytes);
+        prod14mbUncached = cloneWithDistinctKeyArrays(prod14mbEager);
+
+        // 7. 20 distinct-key objects x 100 keys with 4..16 B deferred clean JqString values (appendUncachedToBytes)
+        StringBuilder wsBuf = new StringBuilder(1 << 16);
+        wsBuf.append('[');
+        for (int o = 0; o < 20; o++) {
+            if (o > 0) wsBuf.append(',');
+            wsBuf.append('{');
+            for (int k = 0; k < 100; k++) {
+                if (k > 0) wsBuf.append(',');
+                int id = o * 100 + k;
+                wsBuf.append("\"telemetry.node_").append(id / 50).append(".str_").append(id).append("\":\"");
+                int len = 4 + (k % 13); // 4..16 bytes
+                for (int c = 0; c < len; c++) wsBuf.append((char) ('a' + ((id + c) % 26)));
+                wsBuf.append('"');
+            }
+            wsBuf.append('}');
+        }
+        wsBuf.append(']');
+        wideStrings2000Deferred = JqValues.parse(wsBuf.toString().getBytes(StandardCharsets.UTF_8));
+
+        // 8. Array of 10,000 clean deferred JqStrings spanning 0..80 bytes
+        int[] lens = {0, 1, 3, 4, 7, 8, 10, 12, 16, 24, 40, 80};
+        StringBuilder saBuf = new StringBuilder(1 << 19);
+        saBuf.append('[');
+        for (int i = 0; i < 10_000; i++) {
+            if (i > 0) saBuf.append(',');
+            saBuf.append('"');
+            int len = lens[i % lens.length];
+            for (int c = 0; c < len; c++) saBuf.append((char) ('a' + ((i + c) % 26)));
+            saBuf.append('"');
+        }
+        saBuf.append(']');
+        deferredStringArrayMixed = JqValues.parse(saBuf.toString().getBytes(StandardCharsets.UTF_8));
+    }
+
+    private static JqValue cloneWithDistinctKeyArrays(JqValue v) {
+        if (v instanceof JqObject obj) {
+            int n = obj.size();
+            if (n == 0) return JqObject.EMPTY;
+            String[] keys = new String[n];
+            JqValue[] vals = new JqValue[n];
+            for (int i = 0; i < n; i++) {
+                keys[i] = obj.keyAt(i);
+                vals[i] = cloneWithDistinctKeyArrays(obj.valueAt(i));
+            }
+            return JqObject.ofArrays(keys, vals, n);
+        }
+        if (v instanceof JqArray arr) {
+            int n = arr.size();
+            if (n == 0) return JqArray.EMPTY;
+            JqValue[] elems = new JqValue[n];
+            for (int i = 0; i < n; i++) {
+                elems[i] = cloneWithDistinctKeyArrays(arr.elementAt(i));
+            }
+            return JqArray.ofTrusted(elems);
+        }
+        return v;
     }
 
     @Benchmark
@@ -136,5 +210,25 @@ public class JqObjectByteSerializeBenchmark {
     @Benchmark
     public JqValues.SerializedBytes smallSingleObject() {
         return JqValues.serializeToByteOutput(smallObject);
+    }
+
+    @Benchmark
+    public JqValues.SerializedBytes prod14mb_eager_serialize() {
+        return JqValues.serializeToByteOutput(prod14mbEager);
+    }
+
+    @Benchmark
+    public JqValues.SerializedBytes prod14mb_uncached_serialize() {
+        return JqValues.serializeToByteOutput(prod14mbUncached);
+    }
+
+    @Benchmark
+    public JqValues.SerializedBytes wideStrings2000_deferred() {
+        return JqValues.serializeToByteOutput(wideStrings2000Deferred);
+    }
+
+    @Benchmark
+    public JqValues.SerializedBytes deferredStringArray_mixed() {
+        return JqValues.serializeToByteOutput(deferredStringArrayMixed);
     }
 }

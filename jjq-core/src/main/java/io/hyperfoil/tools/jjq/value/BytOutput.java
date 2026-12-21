@@ -448,6 +448,24 @@ public final class BytOutput {
         pos = p;
     }
 
+    /**
+     * Write raw clean UTF-8 string bytes wrapped in JSON double quotes
+     * ({@code "src[off..off+len)"}) with a single capacity check and one
+     * {@code buf}/{@code pos} round-trip (issue #336).
+     */
+    void writeQuotedBytes(byte[] src, int off, int len) {
+        ensureCapacity(len + 2);
+        int p = pos;
+        byte[] dst = buf;
+        dst[p++] = '"';
+        if (len > 0) {
+            System.arraycopy(src, off, dst, p, len);
+            p += len;
+        }
+        dst[p++] = '"';
+        pos = p;
+    }
+
     public void writeNull() {
         ensureCapacity(4);
         int p = pos;

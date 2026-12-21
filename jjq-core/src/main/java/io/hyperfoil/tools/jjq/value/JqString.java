@@ -662,31 +662,40 @@ public final class JqString implements JqValue {
 
     @Override
     public void appendToBytes(BytOutput out) {
-        out.writeByte('"');
         String v = value;
-        if (v != null) {
-            // Materialized — encode directly when a previous output proved
-            // the value clean, else escape (same memo as appendTo).
-            // Otherwise the escape run below reports the verdict and fuses
-            // it into the memo — no separate pre-scan.
-            byte m = cleanMemo;
-            if (m == 1) out.writeUTF8(v);
-            else if (m == 2) out.escapeJsonToBytes(v);
-            else memoClean(out.escapeJsonToBytes(v));
-        } else if (source != null) {
-            if ((hasEscapes & FLAG_HAS_ESCAPES) == 0) {
-                // Deferred from bytes, no escapes — ZERO-COPY: raw byte copy
-                // Source bytes are already valid UTF-8 JSON content (no escape sequences).
-                // This is the key optimization: for the parse→query→serialize round-trip,
-                // most strings are never touched by jq filters, so their original bytes
-                // can be copied directly to the output without ever constructing a Java String.
-                out.writeBytes(source, start, end - start);
-            } else {
+        if (v == null) {
+            byte[] src = source;
+            if (src != null) {
+                if ((hasEscapes & FLAG_HAS_ESCAPES) == 0) {
+                    // Deferred from bytes, no escapes — fused quote + raw byte copy (#336)
+                    out.writeQuotedBytes(src, start, end - start);
+                    return;
+                }
                 // Deferred with escapes — materialize first, then re-escape to bytes
-                out.escapeJsonToBytes(stringValue());
+                out.writeJsonString(stringValue());
+                return;
             }
+            out.writeTwoBytes('"', '"');
+            return;
         }
-        out.writeByte('"');
+        if (v.isEmpty()) {
+            out.writeTwoBytes('"', '"');
+            return;
+        }
+        // Materialized — encode directly when a previous output proved
+        // the value clean, else escape (same memo as appendTo).
+        byte m = cleanMemo;
+        if (m == 1) {
+            out.writeByte('"');
+            out.writeUTF8(v);
+            out.writeByte('"');
+        } else if (m == 2) {
+            out.writeJsonString(v);
+        } else {
+            out.writeByte('"');
+            memoClean(out.escapeJsonToBytes(v));
+            out.writeByte('"');
+        }
     }
 
     /**

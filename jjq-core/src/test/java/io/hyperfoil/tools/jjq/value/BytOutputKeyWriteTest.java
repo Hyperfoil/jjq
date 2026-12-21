@@ -189,4 +189,113 @@ class BytOutputKeyWriteTest {
             }
         }
     }
+
+    @Test
+    void writeQuotedBytesCoversAllLengthsAndNonQuotedNeighbors() {
+        byte[] prefix = {'x', ':'};
+        for (int len = 0; len <= 72; len++) {
+            // Non-quote sentinels right before/after slice prove writeQuotedBytes
+            // never reads src[off - 1] or src[off + len].
+            byte[] src = new byte[len + 6];
+            Arrays.fill(src, (byte) '!');
+            for (int i = 0; i < len; i++) {
+                src[3 + i] = (byte) ('a' + (i % 26));
+            }
+            byte[] exp = new byte[prefix.length + len + 2];
+            System.arraycopy(prefix, 0, exp, 0, prefix.length);
+            exp[prefix.length] = '"';
+            System.arraycopy(src, 3, exp, prefix.length + 1, len);
+            exp[prefix.length + 1 + len] = '"';
+
+            byte[] backing = new byte[exp.length + 8];
+            Arrays.fill(backing, (byte) 0x7E);
+            var out = new BytOutput(backing);
+            out.writeBytes(prefix);
+            out.writeQuotedBytes(src, 3, len);
+            assertEquals(exp.length, out.size(), "size len=" + len);
+            assertArrayEquals(exp, Arrays.copyOf(backing, exp.length), "bytes len=" + len);
+            for (int i = exp.length; i < backing.length; i++) {
+                assertEquals((byte) 0x7E, backing[i], "overrun len=" + len + " i=" + i);
+            }
+
+            // Tight growth + parkOnFirstGrow overflow
+            for (int cap : new int[]{1, prefix.length, prefix.length + len + 1, exp.length}) {
+                var grow = new BytOutput(cap);
+                grow.writeBytes(prefix);
+                grow.writeQuotedBytes(src, 3, len);
+                assertArrayEquals(exp, grow.toByteArray(), "grow cap=" + cap + " len=" + len);
+
+                var parked = BytOutput.forExactSize(cap);
+                parked.writeBytes(prefix);
+                parked.writeQuotedBytes(src, 3, len);
+                assertArrayEquals(exp, parked.toByteArray(), "parked cap=" + cap + " len=" + len);
+            }
+        }
+    }
+
+    @Test
+    void jqStringAppendToBytesCoversAllRepresentations() {
+        // 1. Clean deferred bytes across lengths 0..80 (including non-quote neighbors & UTF-8)
+        String[] cleanSamples = {
+                "", "a", "ab", "abc", "abcd", "abcdefg", "abcdefgh", "abcdefghi",
+                "0123456789abcdef", "0123456789abcdefg", "x".repeat(32), "y".repeat(65),
+                "café", "日本語", "hi😀!"
+        };
+        for (String s : cleanSamples) {
+            byte[] utf8 = s.getBytes(StandardCharsets.UTF_8);
+            byte[] padded = new byte[utf8.length + 4];
+            Arrays.fill(padded, (byte) '#');
+            System.arraycopy(utf8, 0, padded, 2, utf8.length);
+            JqString deferred = JqString.deferredBytes(padded, 2, 2 + utf8.length, false);
+            byte[] expected = ("\"" + s + "\"").getBytes(StandardCharsets.UTF_8);
+
+            var out = new BytOutput(4);
+            deferred.appendToBytes(out);
+            assertArrayEquals(expected, out.toByteArray(), "clean deferred: " + s);
+
+            var exact = BytOutput.forExactSize(Math.max(1, expected.length - 1));
+            deferred.appendToBytes(exact);
+            assertArrayEquals(expected, exact.toByteArray(), "clean deferred parked: " + s);
+        }
+
+        // 2. Escaped deferred strings (must canonicalize, e.g. \/ -> /, \u0041 -> A)
+        String[] rawEscaped = {"a\\/b", "line1\\nline2", "\\u0041\\uD83D\\uDE00", "\\\"q\\\"\\\\"};
+        for (String raw : rawEscaped) {
+            byte[] rawBytes = raw.getBytes(StandardCharsets.UTF_8);
+            JqString esc = JqString.deferredBytes(rawBytes, 0, rawBytes.length, true);
+            byte[] expected = esc.toJsonString().getBytes(StandardCharsets.UTF_8);
+            var out = new BytOutput(2);
+            esc.appendToBytes(out);
+            assertArrayEquals(expected, out.toByteArray(), "escaped deferred: " + raw);
+        }
+
+        // 3. Eager strings exercising cleanMemo transitions (0 -> 1 and 0 -> 2) and EMPTY
+        String[] eagerSamples = {"", "ok", "café", "line1\nline2", "a\"b\\c\u0001"};
+        for (String s : eagerSamples) {
+            JqString eager = JqString.of(s);
+            byte[] expected = eager.toJsonString().getBytes(StandardCharsets.UTF_8);
+            for (int pass = 0; pass < 2; pass++) {
+                var out = new BytOutput(2);
+                eager.appendToBytes(out);
+                assertArrayEquals(expected, out.toByteArray(), "eager pass=" + pass + " s=" + s);
+            }
+        }
+
+        // 4. JqObject uncached path with non-interned keys + empty/deferred/escaped values
+        byte[] src = "hello-world-12345".getBytes(StandardCharsets.UTF_8);
+        String[] keys = {new String("k\"0".toCharArray()), new String("k1".toCharArray()),
+                new String("k2".toCharArray()), new String("k3".toCharArray())};
+        JqValue[] vals = {
+                JqString.deferredBytes(src, 0, src.length, false),
+                JqString.EMPTY,
+                JqString.of("a\nb"),
+                JqObject.EMPTY
+        };
+        JqObject obj = JqObject.ofArrays(keys, vals, keys.length);
+        byte[] expectedObj = obj.toJsonString().getBytes(StandardCharsets.UTF_8);
+        assertArrayEquals(expectedObj, JqValues.serializeToBytes(obj));
+        var parkedObj = BytOutput.forExactSize(8);
+        obj.appendToBytes(parkedObj);
+        assertArrayEquals(expectedObj, parkedObj.toByteArray());
+    }
 }
