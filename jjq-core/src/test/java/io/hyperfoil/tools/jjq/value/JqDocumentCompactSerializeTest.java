@@ -663,4 +663,123 @@ class JqDocumentCompactSerializeTest {
         assertEquals(JqDocument.KEYS_CLEAN, JqValues.parseDocument(utf8("   ")).cleanKeysState);
         assertEquals(JqDocument.KEYS_CLEAN, JqValues.parseDocument(new byte[]{(byte) 0xEF, (byte) 0xBB, (byte) 0xBF}).cleanKeysState);
     }
+
+    @Test
+    void nonCompactTapeWalkScalarAndNumberBoundaries() throws Exception {
+        // Non-compact (spaced) objects & arrays exercise appendTapeObjectToBytes,
+        // appendTapeArrayToBytes, appendTapeScalarToBytes, isCanonicalNumber,
+        // and BytOutput.copySlice across every boundary (issue #335).
+        String[] numbers = {
+                "0", "-0", "1", "-1", "9", "10", "99", "100", "-128", "1023", "1024",
+                "999999999999999999", "9223372036854775807", "-9223372036854775808",
+                "9999999999999999999", "10000000000000000000", "100000000000000000000",
+                "1000000000000000000000", "1234567890123456789012", "-1000000000000000000000",
+                "0.0", "-0.0", "1.0", "-1.0", "0.50", "12.3400",
+                "0.5", "-0.5", "0.001", "-0.001", "0.00099999999999", "0.0001",
+                "0.00000000000001", "0.000000000000001", "0.0000000000000001",
+                "0.00000000000000000001", "0.000000000000000000001",
+                "9999999.5", "9999999.99999999", "10000000.5", "-10000000.5",
+                "100000000000000.1", "1234567890123456.5", "100000000000000.0",
+                "1e5", "1.5e-4", "1E+20", "0e0"
+        };
+        StringBuilder objJson = new StringBuilder("{ ");
+        StringBuilder arrJson = new StringBuilder("[ ");
+        for (int i = 0; i < numbers.length; i++) {
+            if (i > 0) {
+                objJson.append(", ");
+                arrJson.append(", ");
+            }
+            objJson.append("\"n").append(i).append("\": ").append(numbers[i]);
+            arrJson.append(numbers[i]);
+        }
+        // Key & string lengths spanning 0..32 (all copySlice branches: 1, 2..3, 4..7, 8..16, >16)
+        int[] lengths = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 13, 14, 15, 16, 17, 18, 32};
+        for (int len : lengths) {
+            String k = "k".repeat(len);
+            String v = "v".repeat(len);
+            objJson.append(", \"").append(k).append("\": \"").append(v).append("\"");
+            arrJson.append(", \"").append(v).append("\"");
+        }
+        objJson.append(", \"t\": true, \"f\": false, \"z\": null");
+        objJson.append(", \"emptyObj\": {}, \"emptyArr\": []");
+        objJson.append(", \"esc\": \"line1\\n\\u0041\\uD83D\\uDE00\", \"esc\\tKey\": \"ok\"");
+        objJson.append(", \"nested\": [ true, false, null, {}, [], { \"inner\": [ 1, 2.5, 10000000.5, \"x\", \"a\\nb\" ] } ]");
+        objJson.append(", \"arr\": ").append(arrJson).append(" ]");
+        objJson.append(" }");
+
+        JqDocument strictDoc = JqValues.parseDocumentStrict(utf8(objJson.toString()), ParseOptions.defaults());
+        assertFalse(strictDoc.compactLayout);
+        assertAllSerializationApisMatch(strictDoc, strictDoc.toJqValue(), "non-compact-strict-boundaries");
+
+        // Lenient specials and leading-zero numbers in both object and array
+        String lenientJson = "{ \"a\": NaN, \"b\": -NaN, \"c\": Infinity, \"d\": -Infinity, "
+                + "\"e\": 01, \"f\": -01, \"g\": 00, \"h\": [ NaN, Infinity, -Infinity, 01, 42, 0.5, 1.0 ] }";
+        JqDocument lenientDoc = JqValues.parseDocument(utf8(lenientJson));
+        assertFalse(lenientDoc.compactLayout);
+        assertAllSerializationApisMatch(lenientDoc, lenientDoc.toJqValue(), "non-compact-lenient-numbers");
+
+        // KEEP_LAST duplicates (TAG_SKIP at first/middle/last + TAG_REDIRECT to scalar/object/array)
+        String dupJson = "{ \"a\": 1, \"b\": { \"x\": 10 }, \"c\": [ 1, 2 ], "
+                + "\"a\": \"replaced\", \"b\": [ true, false, null ], \"c\": { \"k\": 3.5 }, \"d\": 99 }";
+        ParseOptions keepLast = ParseOptions.defaults()
+                .withDuplicatePolicy(ParseOptions.DuplicatePolicy.KEEP_LAST);
+        JqDocument dupDoc = JqValues.parseDocumentStrict(utf8(dupJson), keepLast);
+        assertFalse(dupDoc.compactLayout);
+        assertAllSerializationApisMatch(dupDoc, dupDoc.toJqValue(), "non-compact-keep-last");
+
+        // Unclean keys (allKeysClean == false: raw control byte and invalid UTF-8 bytes)
+        byte[] uncleanBytes = concat(
+                utf8("{ \"ok\": 1, \"ctrl\u0001k\": 2, \""),
+                new byte[]{(byte) 0xFF, (byte) 0xFE},
+                utf8("\": \"val\", \"after\": [ true, false, null, 123, 1.0 ] }"));
+        JqDocument uncleanDoc = JqValues.parseDocument(uncleanBytes);
+        assertFalse(uncleanDoc.compactLayout);
+        assertEquals(JqDocument.KEYS_UNCLEAN, uncleanDoc.cleanKeysState);
+        assertAllSerializationApisMatch(uncleanDoc, uncleanDoc.toJqValue(), "non-compact-unclean-keys");
+
+        // Root scalars (with leading space to exercise appendTapeScalarToBytes)
+        String[] rootScalars = {
+                " null", " true", " false", " \"\"", " \"a\"", " \"hello\"", " \"a\\nb\"",
+                " 0", " -0", " 42", " 1.0", " 0.25", " 10000000.5", " 1e5"
+        };
+        for (String rs : rootScalars) {
+            JqDocument doc = JqValues.parseDocument(utf8(rs));
+            assertAllSerializationApisMatch(doc, doc.toJqValue(), "root-scalar:" + rs);
+        }
+    }
+
+    @Test
+    void nonCompactTapeWalkGrowAndParkOnFirstGrow() {
+        String payload = "{ \"\": \"\", \"a\": 1, \"bb\": 12, \"ccc\": 123, \"dddd\": 1234, "
+                + "\"longKeyName1234567\": \"longStringValue1234567890\", "
+                + "\"t\": true, \"f\": false, \"n\": null, \"nonCanon\": 10000000.5, "
+                + "\"esc\\nkey\": \"esc\\tval\", \"empty\": {}, \"emptyA\": [], "
+                + "\"arr\": [ 0, 1, 22, 333, 4444, 123456789, 1.0, 0.75, true, false, null, \"\", \"x\", \"hello\", \"a\\nb\", { \"k\": \"v\" }, [] ] }";
+        JqDocument doc = JqValues.parseDocument(utf8(payload));
+        assertFalse(doc.compactLayout);
+        byte[] expected = JqValues.serializeToBytes(doc.toJqValue());
+
+        int[] capacities = {1, 2, 3, 4, 5, 6, 7, 8, 9, 13, 16, 24, 31, 48, 64, 128, expected.length - 1, expected.length};
+        for (int cap : capacities) {
+            BytOutput exact = BytOutput.forExactSize(cap);
+            doc.appendValueToBytes(exact, 0);
+            assertArrayEquals(expected, exact.toByteArray(), "forExactSize(" + cap + ") mismatch");
+
+            BytOutput growing = new BytOutput(cap);
+            doc.appendValueToBytes(growing, 0);
+            assertArrayEquals(expected, growing.toByteArray(), "new BytOutput(" + cap + ") mismatch");
+        }
+    }
+
+    private static byte[] concat(byte[]... parts) {
+        int total = 0;
+        for (byte[] p : parts) total += p.length;
+        byte[] out = new byte[total];
+        int pos = 0;
+        for (byte[] p : parts) {
+            System.arraycopy(p, 0, out, pos, p.length);
+            pos += p.length;
+        }
+        return out;
+    }
 }

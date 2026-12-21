@@ -74,7 +74,21 @@
     14 MB `pcp_time_series` objects, -79.0% / 4.76x faster end-to-end with
     serialization, -80.6% / 5.16x faster on mixed override+remove+add, -56.2% /
     2.28x faster on PostgreSQL `jsonb`-spaced tapes, and -63.7% / 2.76x faster
-    with -66.5% allocation on 14 MB root mutations; #334).
+    with -66.5% allocation on 14 MB root mutations; #334); split
+    `JqDocument.appendTapeToBytes` into dedicated `appendTapeObjectToBytes` and
+    `appendTapeArrayToBytes` container loops that inline hot scalar values
+    (`TAG_STRING_CLEAN`, canonical `TAG_NUMBER` via verbatim byte copy without
+    `JqNumber` materialization, `TAG_NULL`, `TAG_TRUE`, `TAG_FALSE`), hoist
+    `tape`/`data`/`dst`/`pos` into locals across sibling scalar fields with a
+    single capacity check, two direct `System.arraycopy` intrinsics, and one
+    cold/nested slow-path call (also reused by pure-addition non-compact
+    `appendTapeOverlayToBytes`), and upgraded `BytOutput.writeNull`/`writeTrue`/
+    `writeFalse` to direct `INT_BE` stores (-30.0% / 1.43x faster on PostgreSQL
+    `jsonb`-spaced 14 MB documents, -29.4% with UTF-8 present, -64.5% / 2.82x
+    faster and -63.8% allocation on non-compact 1 MB `numbers-1mb`, -15.9% on
+    pretty `twitter.json`, -42.7% / 1.74x faster on small `jsonb`-spaced
+    subtrees, and -26.7% / 1.36x faster on `jsonb`-spaced 2-field overlays;
+    #335).
   - `jjq-cli`: implemented `-c -S` sorted compact output, `-c -C` compact container
     colors, `--` end-of-options separator, argument bounds checks, `-f` positional
     file handling, `-e` exit-code truthiness on last output (`0`/`1`/`4`), `-R` CRLF

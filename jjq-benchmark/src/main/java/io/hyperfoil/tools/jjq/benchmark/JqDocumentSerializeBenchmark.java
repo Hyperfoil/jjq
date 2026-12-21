@@ -49,6 +49,7 @@ public class JqDocumentSerializeBenchmark {
     private JqValue jsonbSpacedLazyRoot;
     private JqValue jsonbSpacedSmallSubtree;
     private JqValue jsonbSpacedUtf8LazyRoot;
+    private JqValue jsonbSpacedNumbersLazyRoot;
 
     private JqValue numbersLazyRoot;
     private JqValue twitterLazyRoot;
@@ -115,6 +116,11 @@ public class JqDocumentSerializeBenchmark {
         String jsonbSpacedUtf8Text = jsonbSpacedText.replaceFirst("\"ci-user\"", "\"ci-caf\u00e9\"");
         jsonbSpacedUtf8Bytes = jsonbSpacedUtf8Text.getBytes(java.nio.charset.StandardCharsets.UTF_8);
         jsonbSpacedUtf8LazyRoot = JqValues.parseDocument(jsonbSpacedUtf8Bytes).toLazyJqValue();
+
+        // Non-compact jsonb-spaced numbers-1mb (dense arrays & objects of integers/floats)
+        String numbersText = new String(numbersBytes, java.nio.charset.StandardCharsets.UTF_8);
+        byte[] jsonbSpacedNumbersBytes = addJsonbSpacing(numbersText).getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        jsonbSpacedNumbersLazyRoot = JqValues.parseDocument(jsonbSpacedNumbersBytes).toLazyJqValue();
 
         sink = new CountingOutputStream();
     }
@@ -262,6 +268,11 @@ public class JqDocumentSerializeBenchmark {
     @Benchmark
     public JqValues.SerializedBytes serializeToByteOutput_jsonbSpacedUtf8_14mb_lazyRoot() {
         return JqValues.serializeToByteOutput(jsonbSpacedUtf8LazyRoot);
+    }
+
+    @Benchmark
+    public JqValues.SerializedBytes serializeToByteOutput_jsonbSpacedNumbers1mb_lazyRoot() {
+        return JqValues.serializeToByteOutput(jsonbSpacedNumbersLazyRoot);
     }
 
     // --- Non-compact pretty-printed control (twitter.json) ---

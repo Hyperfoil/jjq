@@ -21,9 +21,6 @@ import java.util.Objects;
 public final class BytOutput {
 
     private static final byte[] EMPTY_BYTES = new byte[0];
-    private static final byte[] NULL_BYTES = {'n', 'u', 'l', 'l'};
-    private static final byte[] TRUE_BYTES = {'t', 'r', 'u', 'e'};
-    private static final byte[] FALSE_BYTES = {'f', 'a', 'l', 's', 'e'};
 
     /** VarHandle for writing a 2-byte ASCII digit pair into {@code buf} in a single store. */
     private static final VarHandle SHORT_NATIVE =
@@ -385,68 +382,94 @@ public final class BytOutput {
     }
 
     /**
+     * Copy {@code len} bytes from {@code src[srcOff..)} to {@code dst[dstOff..)},
+     * handling all slices up to 16 bytes with loop-free overlapping native-order
+     * loads/stores and delegating larger slices to {@code System.arraycopy}.
+     */
+    private static void copySlice(byte[] src, int srcOff, byte[] dst, int dstOff, int len) {
+        if (len <= 16) {
+            if (len >= 8) {
+                long first = (long) LONG_NATIVE_VIEW.get(src, srcOff);
+                long last = (long) LONG_NATIVE_VIEW.get(src, srcOff + len - 8);
+                LONG_NATIVE_VIEW.set(dst, dstOff, first);
+                LONG_NATIVE_VIEW.set(dst, dstOff + len - 8, last);
+            } else if (len >= 4) {
+                int first = (int) INT_NATIVE_VIEW.get(src, srcOff);
+                int last = (int) INT_NATIVE_VIEW.get(src, srcOff + len - 4);
+                INT_NATIVE_VIEW.set(dst, dstOff, first);
+                INT_NATIVE_VIEW.set(dst, dstOff + len - 4, last);
+            } else if (len >= 2) {
+                short first = (short) SHORT_NATIVE.get(src, srcOff);
+                byte last = src[srcOff + len - 1];
+                SHORT_NATIVE.set(dst, dstOff, first);
+                dst[dstOff + len - 1] = last;
+            } else if (len == 1) {
+                dst[dstOff] = src[srcOff];
+            }
+        } else {
+            System.arraycopy(src, srcOff, dst, dstOff, len);
+        }
+    }
+
+    /** Write two ASCII bytes (e.g. {@code "{}"} or {@code "[]"}) with a single capacity check. */
+    void writeTwoBytes(int a, int b) {
+        ensureCapacity(2);
+        int p = pos;
+        byte[] dst = buf;
+        dst[p] = (byte) a;
+        dst[p + 1] = (byte) b;
+        pos = p + 2;
+    }
+
+    /**
      * Write a slice of pre-formatted JSON key bytes, using overlapping native-order
-     * {@code int}/{@code long} {@link VarHandle} views for 4..16 byte slices.
+     * {@code short}/{@code int}/{@code long} {@link VarHandle} views for slices up to 16 bytes.
      */
     void writeKeySlice(byte[] src, int off, int len) {
         ensureCapacity(len);
         int p = pos;
-        byte[] dst = buf;
-        if (len >= 8 && len <= 16) {
-            long first = (long) LONG_NATIVE_VIEW.get(src, off);
-            LONG_NATIVE_VIEW.set(dst, p, first);
-            if (len > 8) {
-                long last = (long) LONG_NATIVE_VIEW.get(src, off + len - 8);
-                LONG_NATIVE_VIEW.set(dst, p + len - 8, last);
-            }
-        } else if (len >= 4 && len <= 7) {
-            int first = (int) INT_NATIVE_VIEW.get(src, off);
-            INT_NATIVE_VIEW.set(dst, p, first);
-            if (len > 4) {
-                int last = (int) INT_NATIVE_VIEW.get(src, off + len - 4);
-                INT_NATIVE_VIEW.set(dst, p + len - 4, last);
-            }
-        } else if (len > 0) {
-            System.arraycopy(src, off, dst, p, len);
-        }
+        copySlice(src, off, buf, p, len);
         pos = p + len;
     }
 
     /**
      * Write an already-quoted clean JSON key slice ({@code "key"}) followed by
      * {@code ':'}, optionally preceded by {@code ','}, with a single capacity
-     * check and overlapping {@link VarHandle} views for 4..16 byte slices.
+     * check and overlapping {@link VarHandle} views for slices up to 16 bytes.
      */
     void writeQuotedKey(byte[] src, int off, int len, boolean comma) {
         ensureCapacity(len + 2);
         int p = pos;
         byte[] dst = buf;
         if (comma) dst[p++] = ',';
-        if (len >= 8 && len <= 16) {
-            long first = (long) LONG_NATIVE_VIEW.get(src, off);
-            LONG_NATIVE_VIEW.set(dst, p, first);
-            if (len > 8) {
-                long last = (long) LONG_NATIVE_VIEW.get(src, off + len - 8);
-                LONG_NATIVE_VIEW.set(dst, p + len - 8, last);
-            }
-        } else if (len >= 4 && len <= 7) {
-            int first = (int) INT_NATIVE_VIEW.get(src, off);
-            INT_NATIVE_VIEW.set(dst, p, first);
-            if (len > 4) {
-                int last = (int) INT_NATIVE_VIEW.get(src, off + len - 4);
-                INT_NATIVE_VIEW.set(dst, p + len - 4, last);
-            }
-        } else if (len > 0) {
-            System.arraycopy(src, off, dst, p, len);
-        }
+        copySlice(src, off, dst, p, len);
         p += len;
         dst[p++] = ':';
         pos = p;
     }
 
-    public void writeNull() { writeBytes(NULL_BYTES); }
-    public void writeTrue() { writeBytes(TRUE_BYTES); }
-    public void writeFalse() { writeBytes(FALSE_BYTES); }
+    public void writeNull() {
+        ensureCapacity(4);
+        int p = pos;
+        INT_BE.set(buf, p, SwarUtil.NULL_INT);
+        pos = p + 4;
+    }
+
+    public void writeTrue() {
+        ensureCapacity(4);
+        int p = pos;
+        INT_BE.set(buf, p, SwarUtil.TRUE_INT);
+        pos = p + 4;
+    }
+
+    public void writeFalse() {
+        ensureCapacity(5);
+        int p = pos;
+        byte[] dst = buf;
+        dst[p] = 'f';
+        INT_BE.set(dst, p + 1, SwarUtil.ALSE_INT);
+        pos = p + 5;
+    }
 
     // --- ASCII string write (field names, number formatting) ---
 
@@ -1239,7 +1262,7 @@ public final class BytOutput {
     }
 
     /** Out-of-line cold path so ensureCapacity stays under C2's MaxInlineSize (35 bytes). */
-    private void grow(int needed) {
+    void grow(int needed) {
         if (parkOnFirstGrow && overflowHead == null && pos > 0) {
             // Park the filled primary buffer without copying it into a 2x array;
             // spill the tail into a small secondary buffer and assemble once in toByteArray().

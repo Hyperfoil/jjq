@@ -450,8 +450,22 @@ public final class JqDocument {
         var reader = lazyReader();
         boolean allKeysClean = ensureCleanKeysForTapeWalk(idx);
         int resolved = deref(tape, idx);
-        int endIdx = (int) (tape[resolved] & MASK_30);
+        long header = tape[resolved];
+        int endIdx = (int) (header & MASK_30);
         int editCount = editBaseKeyIdx == null ? 0 : editBaseKeyIdx.length;
+        if (editCount == 0) {
+            appendTapeObjectToBytes(out, reader, resolved, endIdx, allKeysClean);
+            if (addedCount > 0) {
+                boolean emittedAny = ((int) ((header >>> 30) & MASK_30)) != 0;
+                out.pos--; // strip closing '}' emitted by appendTapeObjectToBytes
+                for (int a = 0; a < addedCount; a++) {
+                    JqObject.appendKeyAndValueBytes(out, addedKeys[a], addedValues[a], emittedAny);
+                    emittedAny = true;
+                }
+                out.writeByte('}');
+            }
+            return;
+        }
         int editPos = 0;
         boolean emittedAny = false;
         out.writeByte('{');
@@ -917,6 +931,237 @@ public final class JqDocument {
         int resolved = deref(tape, idx);
         long w = tape[resolved];
         int tag = (int) (w >>> 60);
+        if (tag == TAG_OBJECT) {
+            appendTapeObjectToBytes(out, reader, resolved, (int) (w & MASK_30), allKeysClean);
+            return;
+        }
+        if (tag == TAG_ARRAY) {
+            appendTapeArrayToBytes(out, reader, resolved, (int) (w & MASK_30), allKeysClean);
+            return;
+        }
+        appendTapeScalarToBytes(out, reader, resolved, w, tag);
+    }
+
+    private static byte[] growBuffer(BytOutput out, int pos, int need) {
+        out.pos = pos;
+        out.grow(need);
+        return out.buf;
+    }
+
+    /**
+     * Serialize a tape {@code TAG_OBJECT} subtree with hot scalar values inlined
+     * directly inside the loop (issue #335). Consolidates all hot clean-key +
+     * scalar-value pairs into a single capacity check, two direct
+     * {@code System.arraycopy} intrinsics (avoiding {@code VarHandle} bounds-check
+     * register pressure while leveraging AVX-512 masked inline copies on modern CPUs),
+     * and a single cold/nested slow-path call so C2 keeps loop state and
+     * {@code dst}/{@code pos} in registers across sibling scalar fields.
+     */
+    private void appendTapeObjectToBytes(BytOutput out, JqValues.JsonByteReader reader,
+                                         int objIdx, int endIdx, boolean allKeysClean) {
+        final long[] tape = this.tape;
+        final byte[] data = this.data;
+        int i = objIdx + 1;
+        if (i >= endIdx) {
+            out.writeTwoBytes('{', '}');
+            return;
+        }
+        if (i < 0 || endIdx > tape.length) {
+            throw new IndexOutOfBoundsException(endIdx);
+        }
+        byte[] dst = out.buf;
+        int pos = out.pos;
+        byte sep = '{';
+        while (i < endIdx) {
+            long kw = tape[i];
+            int kTag = (int) (kw >>> 60);
+            if (kTag == TAG_STRING_CLEAN) {
+                int kStart = (int) ((kw >>> 29) & MASK_31);
+                int kLen = (int) (kw & MASK_29);
+                if (allKeysClean || isCleanCopyableKey(kStart, kLen)) {
+                    long vw = tape[i + 1];
+                    int vTag = (int) (vw >>> 60);
+                    int vOff = -2;
+                    int vLen = 0;
+                    if (vTag == TAG_STRING_CLEAN) {
+                        vOff = (int) ((vw >>> 29) & MASK_31) - 1;
+                        vLen = (int) (vw & MASK_29) + 2;
+                    } else if (vTag == TAG_NUMBER) {
+                        int ns = (int) ((vw >>> 29) & MASK_31);
+                        int nl = (int) (vw & MASK_29);
+                        if (isCanonicalNumber(data, ns, nl)) {
+                            vOff = ns;
+                            vLen = nl;
+                        }
+                    } else if (vTag <= TAG_TRUE) {
+                        vOff = -1;
+                        vLen = vTag == TAG_FALSE ? 5 : 4;
+                    }
+                    if (vOff >= -1) {
+                        int kBytes = kLen + 2;
+                        int need = kBytes + vLen + 2;
+                        if (need > dst.length - pos) {
+                            dst = growBuffer(out, pos, need);
+                            pos = out.pos;
+                        }
+                        dst[pos] = sep;
+                        System.arraycopy(data, kStart - 1, dst, pos + 1, kBytes);
+                        int vp = pos + 1 + kBytes;
+                        dst[vp] = ':';
+                        if (vOff >= 0) {
+                            System.arraycopy(data, vOff, dst, vp + 1, vLen);
+                        } else if (vTag == TAG_NULL) {
+                            dst[vp + 1] = 'n';
+                            dst[vp + 2] = 'u';
+                            dst[vp + 3] = 'l';
+                            dst[vp + 4] = 'l';
+                        } else if (vTag == TAG_TRUE) {
+                            dst[vp + 1] = 't';
+                            dst[vp + 2] = 'r';
+                            dst[vp + 3] = 'u';
+                            dst[vp + 4] = 'e';
+                        } else {
+                            dst[vp + 1] = 'f';
+                            dst[vp + 2] = 'a';
+                            dst[vp + 3] = 'l';
+                            dst[vp + 4] = 's';
+                            dst[vp + 5] = 'e';
+                        }
+                        pos += need;
+                        sep = ',';
+                        i += 2;
+                        continue;
+                    }
+                }
+            } else if (kTag == TAG_SKIP) {
+                i = (int) (kw & MASK_30);
+                continue;
+            }
+            out.pos = pos;
+            i = appendTapeFieldSlow(out, reader, i, sep, allKeysClean);
+            dst = out.buf;
+            pos = out.pos;
+            sep = ',';
+        }
+        if (sep == '{') {
+            out.pos = pos;
+            out.writeTwoBytes('{', '}');
+            return;
+        }
+        if (1 > dst.length - pos) {
+            dst = growBuffer(out, pos, 1);
+            pos = out.pos;
+        }
+        dst[pos] = '}';
+        out.pos = pos + 1;
+    }
+
+    /**
+     * Cold / nested-container path for {@link #appendTapeObjectToBytes}, keeping
+     * all slow key handling and recursive container calls behind a single call site
+     * outside the scalar fast path.
+     */
+    private int appendTapeFieldSlow(BytOutput out, JqValues.JsonByteReader reader,
+                                    int keyIdx, byte sep, boolean allKeysClean) {
+        out.writeByte(sep);
+        appendKeyWithColonToBytes(out, keyIdx, false, allKeysClean);
+        int valIdx = skip(tape, keyIdx);
+        appendTapeToBytes(out, reader, valIdx, allKeysClean);
+        return skip(tape, valIdx);
+    }
+
+    /**
+     * Serialize a tape {@code TAG_ARRAY} subtree with hot scalar elements inlined
+     * directly inside the loop (issue #335).
+     */
+    private void appendTapeArrayToBytes(BytOutput out, JqValues.JsonByteReader reader,
+                                        int arrIdx, int endIdx, boolean allKeysClean) {
+        final long[] tape = this.tape;
+        final byte[] data = this.data;
+        int i = arrIdx + 1;
+        if (i >= endIdx) {
+            out.writeTwoBytes('[', ']');
+            return;
+        }
+        if (i < 0 || endIdx > tape.length) {
+            throw new IndexOutOfBoundsException(endIdx);
+        }
+        byte[] dst = out.buf;
+        int pos = out.pos;
+        byte sep = '[';
+        while (i < endIdx) {
+            long vw = tape[i];
+            int vTag = (int) (vw >>> 60);
+            int vOff = -2;
+            int vLen = 0;
+            if (vTag == TAG_STRING_CLEAN) {
+                vOff = (int) ((vw >>> 29) & MASK_31) - 1;
+                vLen = (int) (vw & MASK_29) + 2;
+            } else if (vTag == TAG_NUMBER) {
+                int ns = (int) ((vw >>> 29) & MASK_31);
+                int nl = (int) (vw & MASK_29);
+                if (isCanonicalNumber(data, ns, nl)) {
+                    vOff = ns;
+                    vLen = nl;
+                }
+            } else if (vTag <= TAG_TRUE) {
+                vOff = -1;
+                vLen = vTag == TAG_FALSE ? 5 : 4;
+            }
+            if (vOff >= -1) {
+                int need = vLen + 1;
+                if (need > dst.length - pos) {
+                    dst = growBuffer(out, pos, need);
+                    pos = out.pos;
+                }
+                dst[pos] = sep;
+                if (vOff >= 0) {
+                    System.arraycopy(data, vOff, dst, pos + 1, vLen);
+                } else if (vTag == TAG_NULL) {
+                    dst[pos + 1] = 'n';
+                    dst[pos + 2] = 'u';
+                    dst[pos + 3] = 'l';
+                    dst[pos + 4] = 'l';
+                } else if (vTag == TAG_TRUE) {
+                    dst[pos + 1] = 't';
+                    dst[pos + 2] = 'r';
+                    dst[pos + 3] = 'u';
+                    dst[pos + 4] = 'e';
+                } else {
+                    dst[pos + 1] = 'f';
+                    dst[pos + 2] = 'a';
+                    dst[pos + 3] = 'l';
+                    dst[pos + 4] = 's';
+                    dst[pos + 5] = 'e';
+                }
+                pos += need;
+                sep = ',';
+                i++;
+                continue;
+            }
+            out.pos = pos;
+            i = appendTapeElementSlow(out, reader, i, sep, allKeysClean);
+            dst = out.buf;
+            pos = out.pos;
+            sep = ',';
+        }
+        if (1 > dst.length - pos) {
+            dst = growBuffer(out, pos, 1);
+            pos = out.pos;
+        }
+        dst[pos] = ']';
+        out.pos = pos + 1;
+    }
+
+    private int appendTapeElementSlow(BytOutput out, JqValues.JsonByteReader reader,
+                                      int idx, byte sep, boolean allKeysClean) {
+        out.writeByte(sep);
+        appendTapeToBytes(out, reader, idx, allKeysClean);
+        return skip(tape, idx);
+    }
+
+    private void appendTapeScalarToBytes(BytOutput out, JqValues.JsonByteReader reader,
+                                         int resolved, long w, int tag) {
         if (tag == TAG_LONG_RANGE) {
             int subTag = (int) ((w >>> 30) & MASK_30);
             int start = (int) (tape[resolved + 1] >>> 32);
@@ -941,42 +1186,66 @@ public final class JqDocument {
             case TAG_NUMBER -> {
                 int start = (int) ((w >>> 29) & MASK_31);
                 int len = (int) (w & MASK_29);
-                materializeNumber(reader, start, len).appendToBytes(out);
-            }
-            case TAG_OBJECT -> {
-                out.writeByte('{');
-                int endIdx = (int) (w & MASK_30);
-                int i = resolved + 1;
-                boolean first = true;
-                while (i < endIdx) {
-                    long kw = tape[i];
-                    if ((int) (kw >>> 60) == TAG_SKIP) {
-                        i = (int) (kw & MASK_30);
-                        continue;
-                    }
-                    appendKeyWithColonToBytes(out, i, !first, allKeysClean);
-                    first = false;
-                    int valIdx = skip(tape, i);
-                    appendTapeToBytes(out, reader, valIdx, allKeysClean);
-                    i = skip(tape, valIdx);
+                if (isCanonicalNumber(data, start, len)) {
+                    out.writeKeySlice(data, start, len);
+                } else {
+                    appendSlowNumberToBytes(out, reader, start, len);
                 }
-                out.writeByte('}');
-            }
-            case TAG_ARRAY -> {
-                out.writeByte('[');
-                int endIdx = (int) (w & MASK_30);
-                int i = resolved + 1;
-                boolean first = true;
-                while (i < endIdx) {
-                    if (!first) out.writeByte(',');
-                    first = false;
-                    appendTapeToBytes(out, reader, i, allKeysClean);
-                    i = skip(tape, i);
-                }
-                out.writeByte(']');
             }
             default -> out.writeNull();
         }
+    }
+
+    private void appendSlowNumberToBytes(BytOutput out, JqValues.JsonByteReader reader, int start, int len) {
+        materializeNumber(reader, start, len).appendToBytes(out);
+    }
+
+    /**
+     * Check whether {@code d[start..start+len)} is already in exact canonical
+     * serialized form (matching {@link JqValues#parseNumberBytes} followed by
+     * {@link JqNumber#appendToBytes}), allowing direct verbatim byte copy
+     * without allocating a {@link JqNumber} or re-formatting digits.
+     * Single-digit integers short-circuit inline without introducing nested loops
+     * into the caller's container serializer.
+     */
+    private static boolean isCanonicalNumber(byte[] d, int start, int len) {
+        if (len == 1) {
+            return Integer.compareUnsigned(d[start] - '0', 9) <= 0;
+        }
+        return isCanonicalNumberMulti(d, start, len);
+    }
+
+    private static boolean isCanonicalNumberMulti(byte[] d, int start, int len) {
+        if (len <= 0) return false;
+        int end = start + len;
+        int p = start;
+        byte b = d[p];
+        if (b == '-') {
+            p++;
+            if (p >= end) return false;
+            b = d[p];
+        }
+        int intStart = p;
+        if (b == '0') {
+            p++;
+        } else if (Integer.compareUnsigned(b - '1', 8) <= 0) {
+            p++;
+            while (p < end && Integer.compareUnsigned(d[p] - '0', 9) <= 0) p++;
+        } else {
+            return false;
+        }
+        int intDigits = p - intStart;
+        if (p == end) {
+            return intDigits <= 21;
+        }
+        if (d[p] != '.') return false;
+        p++;
+        int fracStart = p;
+        while (p < end && Integer.compareUnsigned(d[p] - '0', 9) <= 0) p++;
+        int fracDigits = p - fracStart;
+        if (p != end || fracDigits == 0 || d[end - 1] == '0') return false;
+        int total = intDigits + fracDigits;
+        return total <= 15 ? intDigits <= 7 : fracDigits <= 20;
     }
 
     private void appendRangeToBytes(BytOutput out, JqValues.JsonByteReader reader,
@@ -985,7 +1254,13 @@ public final class JqDocument {
             case TAG_STRING_CLEAN -> out.writeBytes(data, start - 1, len + 2);
             case TAG_STRING_ESC ->
                     JqString.deferredBytes(data, start, start + len, true, loneReplace).appendToBytes(out);
-            case TAG_NUMBER -> materializeNumber(reader, start, len).appendToBytes(out);
+            case TAG_NUMBER -> {
+                if (isCanonicalNumber(data, start, len)) {
+                    out.writeBytes(data, start, len);
+                } else {
+                    materializeNumber(reader, start, len).appendToBytes(out);
+                }
+            }
             default -> out.writeNull();
         }
     }
