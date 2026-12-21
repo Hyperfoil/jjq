@@ -30,7 +30,12 @@
     `serialize`) with `jjq-vector` parity — returning zero-copy views in O(1)
     for pure compact roots (0.002 µs vs 9.3 ms on 14 MB), -90.4% (10.4x faster)
     on the real 14 MB production upload (30 sparse `>=1e7` decimals), -75% (4x)
-    on embedded subtrees, and 0% parse-time regression (#328).
+    on embedded subtrees, and 0% parse-time regression (#328); decoupled
+    `JqDocument.cleanKeysState` from `compactLayout`, added SWAR ASCII
+    short-circuiting to `isCleanCopyableKey()`, and fused quoted clean-key/string
+    copies in `appendTapeToBytes()` (-54.5% / 2.20x faster on PostgreSQL
+    `jsonb`-spaced 14 MB documents, -53.8% with UTF-8 present, -16.2% on
+    multi-line pretty JSON; #330).
   - `jjq-cli`: implemented `-c -S` sorted compact output, `-c -C` compact container
     colors, `--` end-of-options separator, argument bounds checks, `-f` positional
     file handling, `-e` exit-code truthiness on last output (`0`/`1`/`4`), `-R` CRLF

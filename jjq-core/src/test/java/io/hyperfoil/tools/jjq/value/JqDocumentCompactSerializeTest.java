@@ -485,4 +485,82 @@ class JqDocumentCompactSerializeTest {
             }
         }
     }
+
+    @Test
+    void nonCompactJsonbCleanKeysAndSwarKeyValidation() throws Exception {
+        // 1. PostgreSQL jsonb-spaced ASCII doc across key lengths 0..32 (writeQuotedKey + SWAR)
+        StringBuilder spaced = new StringBuilder("{");
+        for (int len = 0; len <= 32; len++) {
+            if (len > 0) spaced.append(", ");
+            spaced.append('"').append("k".repeat(len)).append("\": ");
+            spaced.append('"').append("v".repeat(len)).append('"');
+        }
+        spaced.append('}');
+        byte[] spacedBytes = utf8(spaced.toString());
+        JqDocument spacedDoc = JqValues.parseDocument(spacedBytes);
+        assertFalse(spacedDoc.compactLayout, "jsonb spacing disables compactLayout");
+        assertEquals(JqDocument.KEYS_UNKNOWN, spacedDoc.cleanKeysState);
+        assertAllSerializationApisMatch(spacedDoc, spacedDoc.toJqValue(), "jsonb-spaced-ascii");
+        assertEquals(JqDocument.KEYS_CLEAN, spacedDoc.cleanKeysState,
+                "single-line ASCII jsonb doc must cache KEYS_CLEAN despite !compactLayout");
+
+        // 2. Small extracted subtree from a large non-compact jsonb doc must NOT scan whole doc
+        StringBuilder bigSpaced = new StringBuilder("{\"small\": {\"x\": 1}, \"rest\": [");
+        for (int i = 0; i < 100; i++) {
+            if (i > 0) bigSpaced.append(", ");
+            bigSpaced.append("{\"field_").append(i).append("\": ").append(i).append('}');
+        }
+        bigSpaced.append("]}");
+        JqDocument bigDoc = JqValues.parseDocument(utf8(bigSpaced.toString()));
+        assertFalse(bigDoc.compactLayout);
+        assertEquals(JqDocument.KEYS_UNKNOWN, bigDoc.cleanKeysState);
+        JqObject bigLazy = (JqObject) bigDoc.toLazyJqValue();
+        JqValue smallSub = bigLazy.get("small");
+        assertEquals("{\"x\":1}", new String(JqValues.serializeToBytes(smallSub), StandardCharsets.UTF_8));
+        assertEquals(JqDocument.KEYS_UNKNOWN, bigDoc.cleanKeysState,
+                "small extracted subtree must not trigger whole-document ASCII scan");
+        assertAllSerializationApisMatch(bigDoc, bigDoc.toJqValue(), "big-jsonb-root");
+        assertEquals(JqDocument.KEYS_CLEAN, bigDoc.cleanKeysState);
+
+        // 3. Non-compact doc with valid UTF-8 keys and values (lenient + strict) exercises isCleanCopyableKey
+        String utf8Spaced = "{\"café\": \"😀\", \"short\": 1, \"long_ascii_key_name\": \"ok\", "
+                + "\"long_utf8_key_café_1234\": 2, \"escaped\\u0041\": \"val\"}";
+        for (boolean strict : new boolean[]{false, true}) {
+            JqDocument doc = strict
+                    ? JqValues.parseDocumentStrict(utf8(utf8Spaced), ParseOptions.defaults())
+                    : JqValues.parseDocument(utf8(utf8Spaced));
+            assertFalse(doc.compactLayout);
+            assertAllSerializationApisMatch(doc, doc.toJqValue(), "utf8-spaced-" + strict);
+            assertEquals(JqDocument.KEYS_UNCLEAN, doc.cleanKeysState);
+        }
+
+        // 4. Non-compact docs with raw control bytes (< 0x20) or invalid UTF-8 at SWAR & tail positions
+        int[] badOffsets = {0, 1, 7, 8, 15, 16};
+        for (int off : badOffsets) {
+            for (byte badByte : new byte[]{'\n', '\t', 0x01, (byte) 0xFF}) {
+                String prefix = "a".repeat(off);
+                String suffix = "b".repeat(4);
+                byte[] pre = ("{ \"" + prefix).getBytes(StandardCharsets.UTF_8);
+                byte[] suf = (suffix + "\": 1 }").getBytes(StandardCharsets.UTF_8);
+                byte[] raw = new byte[pre.length + 1 + suf.length];
+                System.arraycopy(pre, 0, raw, 0, pre.length);
+                raw[pre.length] = badByte;
+                System.arraycopy(suf, 0, raw, pre.length + 1, suf.length);
+
+                JqDocument doc = JqValues.parseDocument(raw);
+                assertFalse(doc.compactLayout);
+                assertAllSerializationApisMatch(doc, doc.toJqValue(),
+                        "noncompact-bad-key off=" + off + " b=" + (badByte & 0xFF));
+            }
+        }
+
+        // 5. Non-compact KEEP_LAST ASCII doc caches KEYS_CLEAN and matches eager
+        ParseOptions keepLast = ParseOptions.defaults()
+                .withDuplicatePolicy(ParseOptions.DuplicatePolicy.KEEP_LAST);
+        JqDocument klDoc = JqValues.parseDocumentStrict(
+                utf8("{\"a\": 1, \"b\": 2, \"a\": 3}"), keepLast);
+        assertFalse(klDoc.compactLayout);
+        assertAllSerializationApisMatch(klDoc, klDoc.toJqValue(), "keep-last-spaced");
+        assertEquals(JqDocument.KEYS_CLEAN, klDoc.cleanKeysState);
+    }
 }

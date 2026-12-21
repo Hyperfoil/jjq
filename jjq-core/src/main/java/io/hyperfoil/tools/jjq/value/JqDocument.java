@@ -52,9 +52,9 @@ public final class JqDocument {
     static final long MASK_31 = (1L << 31) - 1;
     static final long MASK_32 = 0xFFFF_FFFFL;
 
-    private static final byte KEYS_UNKNOWN = 0;
-    private static final byte KEYS_CLEAN = 1;
-    private static final byte KEYS_UNCLEAN = 2;
+    static final byte KEYS_UNKNOWN = 0;
+    static final byte KEYS_CLEAN = 1;
+    static final byte KEYS_UNCLEAN = 2;
 
     final byte[] data;
     final int sourceOffset;
@@ -70,7 +70,7 @@ public final class JqDocument {
     final int dirtyCount;
     // Lazy verification that no TAG_STRING_CLEAN object key holds raw < 0x20 or
     // invalid UTF-8 (kept off the TapeParser hot key loop; pre-proven by SIMD kernel).
-    private byte cleanKeysState;
+    byte cleanKeysState;
 
     JqDocument(byte[] data, int sourceOffset, int sourceLength,
                long[] tape, int size, boolean loneReplace, boolean uniqueKeys,
@@ -88,8 +88,7 @@ public final class JqDocument {
         this.compactLayout = compactLayout && valueEnd >= valueStart;
         this.dirtyTokens = this.compactLayout && dirtyCount > 0 ? dirtyTokens : null;
         this.dirtyCount = this.compactLayout ? dirtyCount : 0;
-        this.cleanKeysState = !this.compactLayout ? KEYS_UNCLEAN
-                : (keysPreVerified ? KEYS_CLEAN : KEYS_UNKNOWN);
+        this.cleanKeysState = keysPreVerified ? KEYS_CLEAN : KEYS_UNKNOWN;
     }
 
     /**
@@ -105,6 +104,31 @@ public final class JqDocument {
         boolean ok = isAllPrintableAscii(data, valueStart, valueEnd) || verifyKeysInRange(0);
         cleanKeysState = ok ? KEYS_CLEAN : KEYS_UNCLEAN;
         return ok;
+    }
+
+    /**
+     * Decoupled clean-key check for {@link #appendTapeToBytes} (issue #330):
+     * runs the one-shot 32-byte SWAR {@link #isAllPrintableAscii} scan even when
+     * {@code compactLayout == false} (e.g. PostgreSQL {@code jsonb} payloads with
+     * ASCII spaces after {@code :} and {@code ,}) so {@link #appendKeyWithColonToBytes}
+     * skips per-key validation entirely. Skips scanning the whole buffer when
+     * serializing a small extracted subtree ({@code < 25%} of tape words).
+     */
+    boolean ensureCleanKeysForTapeWalk(int idx) {
+        byte state = cleanKeysState;
+        if (state == KEYS_CLEAN) return true;
+        if (state == KEYS_UNCLEAN) return false;
+        if (idx != 0 && (skip(tape, idx) - idx) < (size >>> 2)) {
+            return false;
+        }
+        if (valueEnd >= valueStart && isAllPrintableAscii(data, valueStart, valueEnd)) {
+            cleanKeysState = KEYS_CLEAN;
+            return true;
+        }
+        if (!compactLayout) {
+            cleanKeysState = KEYS_UNCLEAN;
+        }
+        return false;
     }
 
     private static boolean isAllPrintableAscii(byte[] d, int start, int end) {
@@ -240,7 +264,7 @@ public final class JqDocument {
         }
         BytOutput out = BytOutput.forExactSize(Math.max(32, sourceLength));
         var reader = new JqValues.JsonByteReader(data, sourceOffset, sourceOffset + sourceLength);
-        appendTapeToBytes(out, reader, 0);
+        appendTapeToBytes(out, reader, 0, ensureCleanKeysForTapeWalk(0));
         return out.toByteArray();
     }
 
@@ -264,7 +288,7 @@ public final class JqDocument {
         }
         BytOutput buf = new BytOutput(new byte[JqValues.withSerializeHeadroom(Math.max(32, sourceLength))]);
         var reader = new JqValues.JsonByteReader(data, sourceOffset, sourceOffset + sourceLength);
-        appendTapeToBytes(buf, reader, 0);
+        appendTapeToBytes(buf, reader, 0, ensureCleanKeysForTapeWalk(0));
         out.write(buf.buf, 0, buf.pos);
     }
 
@@ -399,7 +423,7 @@ public final class JqDocument {
             }
         }
         var reader = lazyReader();
-        appendTapeToBytes(out, reader, idx);
+        appendTapeToBytes(out, reader, idx, ensureCleanKeysForTapeWalk(idx));
     }
 
     /**
@@ -722,7 +746,7 @@ public final class JqDocument {
         };
     }
 
-    private void appendTapeToBytes(BytOutput out, JqValues.JsonByteReader reader, int idx) {
+    private void appendTapeToBytes(BytOutput out, JqValues.JsonByteReader reader, int idx, boolean allKeysClean) {
         int resolved = deref(tape, idx);
         long w = tape[resolved];
         int tag = (int) (w >>> 60);
@@ -740,9 +764,7 @@ public final class JqDocument {
             case TAG_STRING_CLEAN -> {
                 int start = (int) ((w >>> 29) & MASK_31);
                 int len = (int) (w & MASK_29);
-                out.writeByte('"');
-                out.writeBytes(data, start, len);
-                out.writeByte('"');
+                out.writeKeySlice(data, start - 1, len + 2);
             }
             case TAG_STRING_ESC -> {
                 int start = (int) ((w >>> 29) & MASK_31);
@@ -765,12 +787,10 @@ public final class JqDocument {
                         i = (int) (kw & MASK_30);
                         continue;
                     }
-                    if (!first) out.writeByte(',');
+                    appendKeyWithColonToBytes(out, i, !first, allKeysClean);
                     first = false;
-                    appendKeyToBytes(out, i);
-                    out.writeByte(':');
                     int valIdx = skip(tape, i);
-                    appendTapeToBytes(out, reader, valIdx);
+                    appendTapeToBytes(out, reader, valIdx, allKeysClean);
                     i = skip(tape, valIdx);
                 }
                 out.writeByte('}');
@@ -783,7 +803,7 @@ public final class JqDocument {
                 while (i < endIdx) {
                     if (!first) out.writeByte(',');
                     first = false;
-                    appendTapeToBytes(out, reader, i);
+                    appendTapeToBytes(out, reader, i, allKeysClean);
                     i = skip(tape, i);
                 }
                 out.writeByte(']');
@@ -795,11 +815,7 @@ public final class JqDocument {
     private void appendRangeToBytes(BytOutput out, JqValues.JsonByteReader reader,
                                     int subTag, int start, int len) {
         switch (subTag) {
-            case TAG_STRING_CLEAN -> {
-                out.writeByte('"');
-                out.writeBytes(data, start, len);
-                out.writeByte('"');
-            }
+            case TAG_STRING_CLEAN -> out.writeBytes(data, start - 1, len + 2);
             case TAG_STRING_ESC ->
                     JqString.deferredBytes(data, start, start + len, true, loneReplace).appendToBytes(out);
             case TAG_NUMBER -> materializeNumber(reader, start, len).appendToBytes(out);
@@ -807,7 +823,7 @@ public final class JqDocument {
         }
     }
 
-    private void appendKeyToBytes(BytOutput out, int keyIdx) {
+    private void appendKeyWithColonToBytes(BytOutput out, int keyIdx, boolean comma, boolean allKeysClean) {
         long kw = tape[keyIdx];
         int tag = (int) (kw >>> 60);
         int start, len;
@@ -819,25 +835,52 @@ public final class JqDocument {
             start = (int) ((kw >>> 29) & MASK_31);
             len = (int) (kw & MASK_29);
         }
-        if (tag == TAG_STRING_CLEAN && isCleanCopyableKey(start, len)) {
-            out.writeByte('"');
-            out.writeBytes(data, start, len);
-            out.writeByte('"');
+        if (tag == TAG_STRING_CLEAN && (allKeysClean || isCleanCopyableKey(start, len))) {
+            out.writeQuotedKey(data, start - 1, len + 2, comma);
             return;
         }
         // Escaped, control-bearing, or invalid-UTF-8 keys canonicalize through
         // the intern/unescape path so byte output matches eager JqObject
         // serialization (and lazy.toJsonString()).
+        if (comma) out.writeByte(',');
         out.writeJsonString(internKeyAt(keyIdx));
+        out.writeByte(':');
     }
 
+    /**
+     * Check whether a {@code TAG_STRING_CLEAN} key slice (already guaranteed free
+     * of {@code '"'} and {@code '\\'}) contains no raw control bytes
+     * ({@code < 0x20}) and is valid UTF-8. Printable ASCII keys short-circuit via
+     * SWAR + signed {@code b < 0x20} without calling {@link Utf8#validate}.
+     */
     private boolean isCleanCopyableKey(int start, int len) {
         final byte[] d = data;
-        for (int i = start; i < start + len; i++) {
-            int b = d[i] & 0xFF;
-            if (b < 0x20 || b == '"' || b == '\\') return false;
+        int lim = start + len;
+        int p = start;
+        long dirty = 0L;
+        while (p + 8 <= lim) {
+            long w = SwarUtil.loadLong(d, p);
+            dirty |= (w | ~((w & 0x6060_6060_6060_6060L) + 0x6060_6060_6060_6060L))
+                    & 0x8080_8080_8080_8080L;
+            p += 8;
         }
-        return Utf8.validate(d, start, len) < 0;
+        while (p < lim) {
+            if (d[p++] < 0x20) {
+                dirty = 1L;
+                break;
+            }
+        }
+        if (dirty == 0L) return true;
+        return isCleanNonAsciiKey(start, len);
+    }
+
+    private boolean isCleanNonAsciiKey(int start, int len) {
+        final byte[] d = data;
+        for (int i = start, lim = start + len; i < lim; i++) {
+            int b = d[i] & 0xFF;
+            if (b < 0x20) return false;
+        }
+        return uniqueKeys || Utf8.validate(d, start, len) < 0;
     }
 
     // ==================================================================

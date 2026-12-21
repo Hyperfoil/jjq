@@ -370,6 +370,38 @@ public final class BytOutput {
         pos = p + len;
     }
 
+    /**
+     * Write an already-quoted clean JSON key slice ({@code "key"}) followed by
+     * {@code ':'}, optionally preceded by {@code ','}, with a single capacity
+     * check and overlapping {@link VarHandle} views for 4..16 byte slices.
+     */
+    void writeQuotedKey(byte[] src, int off, int len, boolean comma) {
+        ensureCapacity(len + 2);
+        int p = pos;
+        byte[] dst = buf;
+        if (comma) dst[p++] = ',';
+        if (len >= 8 && len <= 16) {
+            long first = (long) LONG_NATIVE_VIEW.get(src, off);
+            LONG_NATIVE_VIEW.set(dst, p, first);
+            if (len > 8) {
+                long last = (long) LONG_NATIVE_VIEW.get(src, off + len - 8);
+                LONG_NATIVE_VIEW.set(dst, p + len - 8, last);
+            }
+        } else if (len >= 4 && len <= 7) {
+            int first = (int) INT_NATIVE_VIEW.get(src, off);
+            INT_NATIVE_VIEW.set(dst, p, first);
+            if (len > 4) {
+                int last = (int) INT_NATIVE_VIEW.get(src, off + len - 4);
+                INT_NATIVE_VIEW.set(dst, p + len - 4, last);
+            }
+        } else if (len > 0) {
+            System.arraycopy(src, off, dst, p, len);
+        }
+        p += len;
+        dst[p++] = ':';
+        pos = p;
+    }
+
     public void writeNull() { writeBytes(NULL_BYTES); }
     public void writeTrue() { writeBytes(TRUE_BYTES); }
     public void writeFalse() { writeBytes(FALSE_BYTES); }

@@ -32,6 +32,8 @@ public class JqDocumentSerializeBenchmark {
     private byte[] prodBytes;
     private byte[] pureCompactBytes;
     private byte[] pureCompactTrailingNlBytes;
+    private byte[] jsonbSpacedBytes;
+    private byte[] jsonbSpacedUtf8Bytes;
     private byte[] numbersBytes;
     private byte[] twitterBytes;
 
@@ -43,6 +45,10 @@ public class JqDocumentSerializeBenchmark {
     private JqValue pureCompactLazyRoot;
     private JqValue pureCompactTrailingNlLazyRoot;
     private JqObject pureCompactDerivedWithSubtree;
+
+    private JqValue jsonbSpacedLazyRoot;
+    private JqValue jsonbSpacedSmallSubtree;
+    private JqValue jsonbSpacedUtf8LazyRoot;
 
     private JqValue numbersLazyRoot;
     private JqValue twitterLazyRoot;
@@ -97,7 +103,46 @@ public class JqDocumentSerializeBenchmark {
 
         numbersLazyRoot = JqValues.parseDocument(numbersBytes).toLazyJqValue();
         twitterLazyRoot = JqValues.parseDocument(twitterBytes).toLazyJqValue();
+
+        // PostgreSQL jsonb::text spacing (": " and ", " outside strings, compactLayout == false)
+        String jsonbSpacedText = addJsonbSpacing(prodText);
+        jsonbSpacedBytes = jsonbSpacedText.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        jsonbSpacedLazyRoot = JqValues.parseDocument(jsonbSpacedBytes).toLazyJqValue();
+        jsonbSpacedSmallSubtree = ((JqObject) jsonbSpacedLazyRoot).get("rhivos_config");
+
+        // Same jsonb-spaced payload with a valid non-ASCII UTF-8 value near the front
+        // so isAllPrintableAscii returns false and every key hits isCleanCopyableKey().
+        String jsonbSpacedUtf8Text = jsonbSpacedText.replaceFirst("\"ci-user\"", "\"ci-caf\\u00e9\"");
+        jsonbSpacedUtf8Bytes = jsonbSpacedUtf8Text.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        jsonbSpacedUtf8LazyRoot = JqValues.parseDocument(jsonbSpacedUtf8Bytes).toLazyJqValue();
+
         sink = new CountingOutputStream();
+    }
+
+    private static String addJsonbSpacing(String compact) {
+        StringBuilder sb = new StringBuilder(compact.length() + (compact.length() >>> 3));
+        boolean inStr = false;
+        boolean esc = false;
+        for (int i = 0; i < compact.length(); i++) {
+            char c = compact.charAt(i);
+            sb.append(c);
+            if (inStr) {
+                if (esc) {
+                    esc = false;
+                } else if (c == '\\') {
+                    esc = true;
+                } else if (c == '"') {
+                    inStr = false;
+                }
+            } else {
+                if (c == '"') {
+                    inStr = true;
+                } else if (c == ':' || c == ',') {
+                    sb.append(' ');
+                }
+            }
+        }
+        return sb.toString();
     }
 
     private static byte[] loadResource(String path) throws IOException {
@@ -195,6 +240,28 @@ public class JqDocumentSerializeBenchmark {
     @Benchmark
     public JqValues.SerializedBytes serializeToByteOutput_numbers1mb_lazyRoot() {
         return JqValues.serializeToByteOutput(numbersLazyRoot);
+    }
+
+    // --- Non-compact PostgreSQL jsonb-spaced 14 MB (issue #330) ---
+
+    @Benchmark
+    public JqValues.SerializedBytes serializeToByteOutput_jsonbSpaced14mb_lazyRoot() {
+        return JqValues.serializeToByteOutput(jsonbSpacedLazyRoot);
+    }
+
+    @Benchmark
+    public JqValues.SerializedBytes parseAndSerializeToByteOutput_jsonbSpaced14mb() {
+        return JqValues.serializeToByteOutput(JqValues.parseDocument(jsonbSpacedBytes).toLazyJqValue());
+    }
+
+    @Benchmark
+    public JqValues.SerializedBytes serialize_jsonbSpaced14mb_smallSubtree() {
+        return JqValues.serializeToByteOutput(jsonbSpacedSmallSubtree);
+    }
+
+    @Benchmark
+    public JqValues.SerializedBytes serializeToByteOutput_jsonbSpacedUtf8_14mb_lazyRoot() {
+        return JqValues.serializeToByteOutput(jsonbSpacedUtf8LazyRoot);
     }
 
     // --- Non-compact pretty-printed control (twitter.json) ---
