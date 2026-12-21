@@ -74,6 +74,7 @@ final class TapeNavigator {
             if (count == 0) return JqArray.EMPTY;
             int endIdx = (int) (w & MASK_30);
             String[] keys = new String[count];
+            JqValues.InternSlot[] l1 = JqValues.internL1();
             int out = 0;
             int i = resolved + 1;
             while (i < endIdx) {
@@ -82,7 +83,7 @@ final class TapeNavigator {
                     i = (int) (kw & MASK_30);
                     continue;
                 }
-                keys[out++] = doc.internKeyAt(i);
+                keys[out++] = doc.internKeyAt(i, l1);
                 int valIdx = skip(doc.tape, i);
                 i = skip(doc.tape, valIdx);
             }

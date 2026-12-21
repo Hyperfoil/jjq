@@ -130,9 +130,10 @@ public final class JqObject implements JqValue {
         int n = keyOffsets.length;
         String[] ks = new String[n];
         JqValue[] vs = new JqValue[n];
+        JqValues.InternSlot[] l1 = JqValues.internL1();
         for (int i = 0; i < n; i++) {
             int keyIdx = keyOffsets[i];
-            ks[i] = doc.internKeyAt(keyIdx);
+            ks[i] = doc.internKeyAt(keyIdx, l1);
             vs[i] = doc.materializeLazyAt(JqDocument.skip(tape, keyIdx));
         }
         return JqObject.ofArrays(ks, vs, n);
@@ -213,8 +214,9 @@ public final class JqObject implements JqValue {
         int[] tmp = new int[capacity];
         Arrays.fill(tmp, -1);
         JqDocument doc = c.tapeDoc;
+        JqValues.InternSlot[] l1 = JqValues.internL1();
         for (int ord = 0; ord < count; ord++) {
-            String k = doc.internKeyAt(keyOffsets[ord]);
+            String k = doc.internKeyAt(keyOffsets[ord], l1);
             int slot = mix(k.hashCode()) & mask;
             while (tmp[slot] >= 0) slot = (slot + 1) & mask;
             tmp[slot] = ord;
@@ -1110,8 +1112,9 @@ public final class JqObject implements JqValue {
             if (c.tapeDoc != null) {
                 JqDocument doc = c.tapeDoc;
                 long[] tape = doc.tape;
+                JqValues.InternSlot[] l1 = JqValues.internL1();
                 for (int keyIdx : tapeKeyOffsets(c)) {
-                    String key = doc.internKeyAt(keyIdx);
+                    String key = doc.internKeyAt(keyIdx, l1);
                     action.accept(key, doc.materializeLazyAt(JqDocument.skip(tape, keyIdx)));
                 }
             } else {
@@ -1534,8 +1537,9 @@ public final class JqObject implements JqValue {
                     int[] keyOffsets = tapeKeyOffsets(tc);
                     String[] arr = new String[keyOffsets.length];
                     JqDocument doc = tc.tapeDoc;
+                    JqValues.InternSlot[] l1 = JqValues.internL1();
                     for (int k = 0; k < keyOffsets.length; k++) {
-                        arr[k] = doc.internKeyAt(keyOffsets[k]);
+                        arr[k] = doc.internKeyAt(keyOffsets[k], l1);
                     }
                     cached = arr;
                 } else {
@@ -1691,6 +1695,7 @@ public final class JqObject implements JqValue {
         JqDocument doc = c.tapeDoc;
         long[] tape = doc.tape;
         int end = c.tapeEnd;
+        JqValues.InternSlot[] l1 = JqValues.internL1();
         boolean first = true;
         int i = c.tapeIdx + 1;
         while (i < end) {
@@ -1701,7 +1706,7 @@ public final class JqObject implements JqValue {
             }
             if (!first) sb.append(',');
             first = false;
-            String key = doc.internKeyAt(i);
+            String key = doc.internKeyAt(i, l1);
             String jsonKey = JqValues.internedJsonKey(key);
             if (jsonKey != null) {
                 sb.append(jsonKey);
@@ -1899,6 +1904,19 @@ public final class JqObject implements JqValue {
         public boolean isEmpty() { return cold.tapeCount == 0; }
 
         @Override
+        public void forEach(java.util.function.BiConsumer<? super String, ? super JqValue> action) {
+            java.util.Objects.requireNonNull(action);
+            JqObject.this.forEach(action::accept);
+        }
+
+        private static int skipDead(long[] tape, int pos, int end) {
+            while (pos < end && JqDocument.tagOf(tape[pos]) == JqDocument.TAG_SKIP) {
+                pos = (int) (tape[pos] & JqDocument.MASK_30);
+            }
+            return pos;
+        }
+
+        @Override
         public Set<Entry<String, JqValue>> entrySet() {
             return new AbstractSet<>() {
                 @Override
@@ -1907,26 +1925,22 @@ public final class JqObject implements JqValue {
                         final JqDocument doc = cold.tapeDoc;
                         final long[] tape = doc.tape;
                         final int end = cold.tapeEnd;
-                        int pos = cold.tapeIdx + 1;
-
-                        private void skipDead() {
-                            while (pos < end && JqDocument.tagOf(tape[pos]) == JqDocument.TAG_SKIP) {
-                                pos = (int) (tape[pos] & JqDocument.MASK_30);
-                            }
-                        }
+                        final JqValues.InternSlot[] l1 = JqValues.internL1();
+                        int pos = skipDead(doc.tape, cold.tapeIdx + 1, cold.tapeEnd);
 
                         @Override public boolean hasNext() {
-                            skipDead();
                             return pos < end;
                         }
 
                         @Override public Entry<String, JqValue> next() {
-                            skipDead();
-                            if (pos >= end) throw new java.util.NoSuchElementException();
-                            String key = doc.internKeyAt(pos);
-                            int valIdx = JqDocument.skip(tape, pos);
+                            int p = pos;
+                            if (p >= end) throw new java.util.NoSuchElementException();
+                            String key = doc.internKeyAt(p, l1);
+                            int valIdx = JqDocument.skip(tape, p);
                             JqValue value = doc.materializeLazyAt(valIdx);
-                            pos = JqDocument.skip(tape, valIdx);
+                            int next = JqDocument.skip(tape, valIdx);
+                            pos = (next < end && JqDocument.tagOf(tape[next]) == JqDocument.TAG_SKIP)
+                                    ? skipDead(tape, next, end) : next;
                             return Map.entry(key, value);
                         }
                     };
@@ -1945,25 +1959,21 @@ public final class JqObject implements JqValue {
                         final JqDocument doc = cold.tapeDoc;
                         final long[] tape = doc.tape;
                         final int end = cold.tapeEnd;
-                        int pos = cold.tapeIdx + 1;
-
-                        private void skipDead() {
-                            while (pos < end && JqDocument.tagOf(tape[pos]) == JqDocument.TAG_SKIP) {
-                                pos = (int) (tape[pos] & JqDocument.MASK_30);
-                            }
-                        }
+                        final JqValues.InternSlot[] l1 = JqValues.internL1();
+                        int pos = skipDead(doc.tape, cold.tapeIdx + 1, cold.tapeEnd);
 
                         @Override public boolean hasNext() {
-                            skipDead();
                             return pos < end;
                         }
 
                         @Override public String next() {
-                            skipDead();
-                            if (pos >= end) throw new java.util.NoSuchElementException();
-                            String key = doc.internKeyAt(pos);
-                            int valIdx = JqDocument.skip(tape, pos);
-                            pos = JqDocument.skip(tape, valIdx);
+                            int p = pos;
+                            if (p >= end) throw new java.util.NoSuchElementException();
+                            String key = doc.internKeyAt(p, l1);
+                            int valIdx = JqDocument.skip(tape, p);
+                            int next = JqDocument.skip(tape, valIdx);
+                            pos = (next < end && JqDocument.tagOf(tape[next]) == JqDocument.TAG_SKIP)
+                                    ? skipDead(tape, next, end) : next;
                             return key;
                         }
                     };
@@ -1983,25 +1993,20 @@ public final class JqObject implements JqValue {
                         final JqDocument doc = cold.tapeDoc;
                         final long[] tape = doc.tape;
                         final int end = cold.tapeEnd;
-                        int pos = cold.tapeIdx + 1;
-
-                        private void skipDead() {
-                            while (pos < end && JqDocument.tagOf(tape[pos]) == JqDocument.TAG_SKIP) {
-                                pos = (int) (tape[pos] & JqDocument.MASK_30);
-                            }
-                        }
+                        int pos = skipDead(doc.tape, cold.tapeIdx + 1, cold.tapeEnd);
 
                         @Override public boolean hasNext() {
-                            skipDead();
                             return pos < end;
                         }
 
                         @Override public JqValue next() {
-                            skipDead();
-                            if (pos >= end) throw new java.util.NoSuchElementException();
-                            int valIdx = JqDocument.skip(tape, pos);
+                            int p = pos;
+                            if (p >= end) throw new java.util.NoSuchElementException();
+                            int valIdx = JqDocument.skip(tape, p);
                             JqValue value = doc.materializeLazyAt(valIdx);
-                            pos = JqDocument.skip(tape, valIdx);
+                            int next = JqDocument.skip(tape, valIdx);
+                            pos = (next < end && JqDocument.tagOf(tape[next]) == JqDocument.TAG_SKIP)
+                                    ? skipDead(tape, next, end) : next;
                             return value;
                         }
                     };

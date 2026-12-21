@@ -51,7 +51,18 @@
     L1D cache misses, -18.3% dTLB misses, and -1.5% to -3.7% end-to-end on 14 MB
     `jsonb`/compact parse+serialize, -13.7% on multi-line pretty `twitter.json`,
     preserving `KEYS_CLEAN` even with non-ASCII UTF-8 string values, and avoiding
-    the +5–9% compact parse-only tax of always-on key checking; #332).
+    the +5–9% compact parse-only tax of always-on key checking; #332); stored
+    `w1` (bytes `[8..15]`) directly on `JqValues.InternSlot` (keeping each slot
+    within one 64-byte cache line and dropping `keyBytes` allocation for
+    `<= 24 B` keys), upgraded the per-thread `INTERN_L1` cache from 256×1 to
+    2-way set-associative 1024×2 (8 KB/platform thread, skipped on virtual
+    threads; 99.95% hit rate vs 61.8% on 981-key schemas), added a SWAR
+    `packShortBytes` fast path and compact `matchMiddleLongs` (splitting cold
+    L2 miss/creation paths for C2 inlining), and hoisted `JqValues.internL1()`
+    across multi-key tape loops in `JqDocument`, `JqObject`, and `TapeNavigator`
+    (-29.2% on short keys, -23.6% on wide `17..24 B` keys, -15.0% to -16.0% on
+    `25..48 B` keys, -18.5% on 14 MB `JqDocument.toJqValue()`, and -17.0% to
+    -18.5% on lazy `JqObject` `forEach`/`keySet`/`keyAt` iteration; #333).
   - `jjq-cli`: implemented `-c -S` sorted compact output, `-c -C` compact container
     colors, `--` end-of-options separator, argument bounds checks, `-f` positional
     file handling, `-e` exit-code truthiness on last output (`0`/`1`/`4`), `-R` CRLF

@@ -46,33 +46,30 @@ public final class JqValues {
     private static final int INTERN_MAX_PROBES = 8; // linear probing depth before eviction
 
     /**
-     * Immutable snapshot of all interned data for a single field name slot.
-     * Stored as a single reference in the intern table — atomic writes prevent
-     * torn reads under concurrent parsing (see issue #50).
-     */
-    /**
      * All interned data for a single field name slot. Key identity fields are
      * final (safe publication via the table's atomic reference stores, issue
      * #50); the JSON serialization forms are computed lazily on first
      * {@link #internedJsonKey} use so parse-only workloads never pay for them.
      * Duplicate lazy computation under races is benign (identical content).
      */
-    private static final class InternSlot {
+    static final class InternSlot {
         final String key;
         final byte[] keyBytes;
         final int hash;
         final long w0;
+        final long w1;
         final long wLast;
         final int qlen;
         volatile String jsonKey;
         volatile byte[] jsonKeyBytes;
         volatile byte[] commaJsonKeyBytes;
 
-        InternSlot(String key, byte[] keyBytes, int hash, long w0, long wLast, int qlen) {
+        InternSlot(String key, byte[] keyBytes, int hash, long w0, long w1, long wLast, int qlen) {
             this.key = key;
             this.keyBytes = keyBytes;
             this.hash = hash;
             this.w0 = w0;
+            this.w1 = w1;
             this.wLast = wLast;
             this.qlen = qlen;
         }
@@ -120,12 +117,24 @@ public final class JqValues {
     private static final int JSON_KEY_BUCKET_MASK = JSON_KEY_BUCKETS - 1;
     private static final InternSlot[] JSON_KEY_SLOTS = new InternSlot[JSON_KEY_BUCKETS << 1];
 
-    // Per-thread L1 intern cache — eliminates cross-thread eviction (issue #55).
-    // Direct-mapped 256-slot cache: single probe per lookup, single write on miss.
-    private static final int L1_SIZE = 256;
-    private static final int L1_MASK = L1_SIZE - 1;
+    // Per-thread 2-way set-associative L1 intern cache — eliminates cross-thread
+    // eviction (issue #55) and wide-schema thrashing (issue #333). 1024 buckets x 2
+    // adjacent ways (8 KB per platform thread, skipped on virtual threads): both ways
+    // share one 64-byte cache line and read hits are store-free.
+    private static final int L1_BUCKETS = 1024;
+    private static final int L1_BUCKET_MASK = L1_BUCKETS - 1;
+    private static final int L1_SIZE = L1_BUCKETS << 1;
     private static final ThreadLocal<InternSlot[]> INTERN_L1 =
             ThreadLocal.withInitial(() -> new InternSlot[L1_SIZE]);
+
+    private static void storeL1(InternSlot[] l1, int hash, InternSlot slot) {
+        int b = (hash & L1_BUCKET_MASK) << 1;
+        InternSlot prev = l1[b];
+        if (prev != slot) {
+            if (prev != null) l1[b + 1] = prev;
+            l1[b] = slot;
+        }
+    }
 
     private static int hashKeyWords(long w0, long w1, long wLast, int keyLen) {
         long h = (w0 * 0x9E3779B97F4A7C15L)
@@ -145,6 +154,14 @@ public final class JqValues {
     }
 
     private static long packShortBytes(byte[] data, int start, int len) {
+        if (len == 0) return 0L;
+        if (start + 8 <= data.length) {
+            return SwarUtil.loadLong(data, start) & (-1L >>> (64 - (len << 3)));
+        }
+        return packShortBytesTail(data, start, len);
+    }
+
+    private static long packShortBytesTail(byte[] data, int start, int len) {
         long w = 0L;
         for (int i = 0; i < len; i++) {
             w |= (data[start + i] & 0xFFL) << (i << 3);
@@ -232,12 +249,18 @@ public final class JqValues {
      * (worst case: one write is lost, no corruption or torn reads).
      */
     public static String internFieldName(String name) {
+        return internFieldName(name, internL1());
+    }
+
+    static String internFieldName(String name, InternSlot[] l1) {
         int hash = hashKeyString(name);
         // L1 lookup (platform thread-local, skipped on virtual threads -> L2 directly)
-        InternSlot[] l1 = internL1();
         if (l1 != null) {
-            InternSlot cached = l1[hash & L1_MASK];
-            if (cached != null && name.equals(cached.key)) return cached.key;
+            int b = (hash & L1_BUCKET_MASK) << 1;
+            InternSlot c0 = l1[b];
+            if (c0 != null && name.equals(c0.key)) return c0.key;
+            InternSlot c1 = l1[b + 1];
+            if (c1 != null && name.equals(c1.key)) return c1.key;
         }
         // L2 lookup (global, atomic snapshots)
         for (int probe = 0; probe < INTERN_MAX_PROBES; probe++) {
@@ -246,11 +269,11 @@ public final class JqValues {
             if (slot == null) {
                 InternSlot newSlot = createInternSlot(name, hash);
                 INTERN_SLOTS[s] = newSlot;
-                if (l1 != null) l1[hash & L1_MASK] = newSlot; // promote to L1
+                if (l1 != null) storeL1(l1, hash, newSlot); // promote to L1
                 return name;
             }
             if (name.equals(slot.key)) {
-                if (l1 != null) l1[hash & L1_MASK] = slot; // promote to L1
+                if (l1 != null) storeL1(l1, hash, slot); // promote to L1
                 return slot.key;
             }
         }
@@ -258,7 +281,7 @@ public final class JqValues {
         int s = hash & INTERN_MASK;
         InternSlot newSlot = createInternSlot(name, hash);
         INTERN_SLOTS[s] = newSlot;
-        if (l1 != null) l1[hash & L1_MASK] = newSlot; // promote to L1
+        if (l1 != null) storeL1(l1, hash, newSlot); // promote to L1
         return name;
     }
 
@@ -281,11 +304,12 @@ public final class JqValues {
         // An unpaired surrogate encodes as '?': a length no key has keeps byte lookups off this slot.
         int byteLength = hasUnpairedSurrogate(name) ? -1 : qlen;
         if (qlen < 8) {
-            return new InternSlot(name, keyBytes, hash, packShortBytes(keyBytes, 0, qlen), 0L, byteLength);
+            return new InternSlot(name, null, hash, packShortBytes(keyBytes, 0, qlen), 0L, 0L, byteLength);
         }
         long w0 = SwarUtil.loadLong(keyBytes, 0);
+        long w1 = qlen > 16 ? SwarUtil.loadLong(keyBytes, 8) : 0L;
         long wLast = SwarUtil.loadLong(keyBytes, qlen - 8);
-        return new InternSlot(name, keyBytes, hash, w0, wLast, byteLength);
+        return new InternSlot(name, qlen > 24 ? keyBytes : null, hash, w0, w1, wLast, byteLength);
     }
 
     private static InternSlot findJsonKeySlot(String key) {
@@ -306,10 +330,16 @@ public final class JqValues {
         int hash = hashKeyString(key);
         InternSlot[] l1 = internL1();
         if (l1 != null) {
-            InternSlot cached = l1[hash & L1_MASK];
-            if (cached != null && (cached.key == key || cached.key.equals(key))) {
-                storeJsonKeySlot(b, s0, s1, cached);
-                return cached;
+            int l1b = (hash & L1_BUCKET_MASK) << 1;
+            InternSlot c0 = l1[l1b];
+            if (c0 != null && (c0.key == key || c0.key.equals(key))) {
+                storeJsonKeySlot(b, s0, s1, c0);
+                return c0;
+            }
+            InternSlot c1 = l1[l1b + 1];
+            if (c1 != null && (c1.key == key || c1.key.equals(key))) {
+                storeJsonKeySlot(b, s0, s1, c1);
+                return c1;
             }
         }
         for (int probe = 0; probe < INTERN_MAX_PROBES; probe++) {
@@ -317,7 +347,7 @@ public final class JqValues {
             InternSlot slot = INTERN_SLOTS[s];
             if (slot == null) break;
             if (slot.key == key || slot.key.equals(key)) {
-                if (l1 != null) l1[hash & L1_MASK] = slot;
+                if (l1 != null) storeL1(l1, hash, slot);
                 storeJsonKeySlot(b, s0, s1, slot);
                 return slot;
             }
@@ -411,7 +441,7 @@ public final class JqValues {
             out -> out.buf.length <= SERIALIZE_BUFFER_MAX_RETAINED && out.poolCompatible());
 
     /** Returns the per-thread L1 intern cache on platform threads, or null on virtual threads. */
-    private static InternSlot[] internL1() {
+    static InternSlot[] internL1() {
         return Thread.currentThread().isVirtual() ? null : INTERN_L1.get();
     }
 
@@ -5571,12 +5601,9 @@ public final class JqValues {
         return null;
     }
 
-    /** Parse a JSON string from bytes and return the raw Java String (for object keys). */
     /**
-     * Parse a JSON object key from bytes with fused SWAR scanning + hash computation.
-     * Single-pass approach: hash is computed during the SWAR scan, eliminating
-     * a separate pass over the key bytes. Cache verification uses byte-level
-     * comparison via stored key bytes (quad-style, avoids char-by-char crossing).
+     * Parse a JSON object key from bytes with fused SWAR quote/backslash scanning
+     * and word-based interning ({@code w0}, {@code w1}, {@code wLast}).
      */
     private static String parseAndInternKeyBytes(JsonByteReader r) {
         final byte[] d = r.data;
@@ -5661,23 +5688,18 @@ public final class JqValues {
     }
 
     /**
-     * Intern a key using a pre-computed hash and quad-based verification.
-     * The hash was computed during the SWAR scan (fused, no separate pass).
-     *
-     * <p>Verification strategy (Jackson-inspired):</p>
+     * Intern a UTF-8 key slice using 64-bit word hashing and verification:
      * <ul>
-     *   <li>Fast reject: compare hash (1 int) and length (1 int)</li>
-     *   <li>Keys ≤ 12 bytes: compare 1-3 quads (int comparisons, no byte crossing)</li>
-     *   <li>Keys &gt; 12 bytes: compare first 3 quads + matchBytes for remainder</li>
+     *   <li>Keys &lt; 8 bytes: packed {@code w0} + length uniquely identify the key</li>
+     *   <li>Keys 8..24 bytes: {@code w0} (0..7), {@code w1} (8..15 if len &gt; 16), and {@code wLast} (len-8..len-1) cover all bytes without reading {@code keyBytes}</li>
+     *   <li>Keys &gt; 24 bytes: {@code w0}/{@code w1}/{@code wLast} fast reject followed by {@link #matchMiddleLongs} on bytes {@code [16, len - 8)}</li>
      * </ul>
-     *
-     * <p>Multi-slot linear probing (max 4 probes) replaces single-slot eviction.</p>
      */
     static String internKeyBytes(byte[] data, int start, int end) {
         return internKeyBytes(data, start, end, internL1());
     }
 
-    private static String internKeyBytes(byte[] data, int start, int end, InternSlot[] l1) {
+    static String internKeyBytes(byte[] data, int start, int end, InternSlot[] l1) {
         int keyLen = end - start;
         if (keyLen < 8) {
             return internShortKey(data, start, keyLen, packShortBytes(data, start, keyLen), l1);
@@ -5689,11 +5711,21 @@ public final class JqValues {
     private static String internShortKey(byte[] data, int start, int keyLen, long w0, InternSlot[] l1) {
         int hash = hashShortWord(w0, keyLen);
         if (l1 != null) {
-            InternSlot cached = l1[hash & L1_MASK];
-            if (cached != null && cached.hash == hash && cached.qlen == keyLen && cached.w0 == w0) {
-                return cached.key;
+            int b = (hash & L1_BUCKET_MASK) << 1;
+            InternSlot c0 = l1[b];
+            if (c0 != null && c0.hash == hash && c0.qlen == keyLen && c0.w0 == w0) {
+                return c0.key;
+            }
+            InternSlot c1 = l1[b + 1];
+            if (c1 != null && c1.hash == hash && c1.qlen == keyLen && c1.w0 == w0) {
+                return c1.key;
             }
         }
+        return internShortKeyMiss(data, start, keyLen, w0, hash, l1);
+    }
+
+    private static String internShortKeyMiss(byte[] data, int start, int keyLen, long w0,
+                                             int hash, InternSlot[] l1) {
         int firstEmpty = -1;
         for (int probe = 0; probe < INTERN_MAX_PROBES; probe++) {
             int s = (hash + probe) & INTERN_MASK;
@@ -5703,20 +5735,20 @@ public final class JqValues {
                 break;
             }
             if (slot.hash != hash || slot.qlen != keyLen || slot.w0 != w0) continue;
-            if (l1 != null) l1[hash & L1_MASK] = slot;
+            if (l1 != null) storeL1(l1, hash, slot);
             return slot.key;
         }
         String result = new String(data, start, keyLen, java.nio.charset.StandardCharsets.UTF_8);
         result.hashCode();
         int storeSlot = firstEmpty >= 0 ? firstEmpty : (hash & INTERN_MASK);
-        // keyBytes is only ever read for keys > 16 bytes (w0 + keyLen uniquely identify < 8 bytes).
-        InternSlot newSlot = new InternSlot(result, null, hash, w0, 0L, keyLen);
+        // keyBytes is only ever read for keys > 24 bytes (w0 + keyLen uniquely identify < 8 bytes).
+        InternSlot newSlot = new InternSlot(result, null, hash, w0, 0L, 0L, keyLen);
         INTERN_SLOTS[storeSlot] = newSlot;
-        if (l1 != null) l1[hash & L1_MASK] = newSlot;
+        if (l1 != null) storeL1(l1, hash, newSlot);
         return result;
     }
 
-    /** Path for keys >= 8 bytes: w0 (0..7), wLast (len-8..len-1), and middle longs if len > 16. */
+    /** Path for keys >= 8 bytes: w0 (0..7), w1 (8..15 if len > 16), wLast (len-8..len-1), and middle if len > 24. */
     private static String internLongKey(byte[] data, int start, int end, long w0, InternSlot[] l1) {
         int keyLen = end - start;
         long wLast = SwarUtil.loadLong(data, end - 8);
@@ -5724,14 +5756,35 @@ public final class JqValues {
         int hash = hashKeyWords(w0, w1, wLast, keyLen);
 
         if (l1 != null) {
-            InternSlot cached = l1[hash & L1_MASK];
-            if (cached != null && cached.hash == hash && cached.qlen == keyLen
-                    && cached.w0 == w0 && cached.wLast == wLast
-                    && (keyLen <= 16 || matchMiddleLongs(cached.keyBytes, data, start, keyLen))) {
+            int b = (hash & L1_BUCKET_MASK) << 1;
+            InternSlot cached = l1[b];
+            if (cached == null || cached.hash != hash || cached.qlen != keyLen
+                    || ((cached.w0 ^ w0) | (cached.w1 ^ w1) | (cached.wLast ^ wLast)) != 0L) {
+                cached = l1[b + 1];
+                if (cached == null || cached.hash != hash || cached.qlen != keyLen
+                        || ((cached.w0 ^ w0) | (cached.w1 ^ w1) | (cached.wLast ^ wLast)) != 0L) {
+                    cached = null;
+                }
+            }
+            if (cached != null && (keyLen <= 24 || matchMiddleLongs(cached.keyBytes, data, start, keyLen))) {
                 return cached.key;
             }
         }
+        return internLongKeyMiss(data, start, end, keyLen, w0, w1, wLast, hash, l1);
+    }
 
+    private static String internLongKeyMiss(byte[] data, int start, int end, int keyLen,
+                                            long w0, long w1, long wLast, int hash, InternSlot[] l1) {
+        if (l1 != null) {
+            // Handles the rare case where way 0 matched (hash, keyLen, w0, w1, wLast)
+            // but failed middle-byte verification while way 1 holds the matching key.
+            InternSlot c1 = l1[((hash & L1_BUCKET_MASK) << 1) + 1];
+            if (c1 != null && c1.hash == hash && c1.qlen == keyLen
+                    && ((c1.w0 ^ w0) | (c1.w1 ^ w1) | (c1.wLast ^ wLast)) == 0L
+                    && (keyLen <= 24 || matchMiddleLongs(c1.keyBytes, data, start, keyLen))) {
+                return c1.key;
+            }
+        }
         int firstEmpty = -1;
         for (int probe = 0; probe < INTERN_MAX_PROBES; probe++) {
             int s = (hash + probe) & INTERN_MASK;
@@ -5741,20 +5794,20 @@ public final class JqValues {
                 break;
             }
             if (slot.hash != hash || slot.qlen != keyLen) continue;
-            if (slot.w0 != w0 || slot.wLast != wLast) continue;
-            if (keyLen > 16 && !matchMiddleLongs(slot.keyBytes, data, start, keyLen)) continue;
-            if (l1 != null) l1[hash & L1_MASK] = slot;
+            if (((slot.w0 ^ w0) | (slot.w1 ^ w1) | (slot.wLast ^ wLast)) != 0L) continue;
+            if (keyLen > 24 && !matchMiddleLongs(slot.keyBytes, data, start, keyLen)) continue;
+            if (l1 != null) storeL1(l1, hash, slot);
             return slot.key;
         }
 
         String result = new String(data, start, keyLen, java.nio.charset.StandardCharsets.UTF_8);
         result.hashCode();
         int storeSlot = firstEmpty >= 0 ? firstEmpty : (hash & INTERN_MASK);
-        // keyBytes is only needed for keys > 16 bytes (w0 + wLast + keyLen uniquely identify 8..16 bytes).
-        byte[] storedBytes = keyLen > 16 ? java.util.Arrays.copyOfRange(data, start, end) : null;
-        InternSlot newSlot = new InternSlot(result, storedBytes, hash, w0, wLast, keyLen);
+        // keyBytes is only needed for keys > 24 bytes (w0 + w1 + wLast + keyLen uniquely identify 8..24 bytes).
+        byte[] storedBytes = keyLen > 24 ? java.util.Arrays.copyOfRange(data, start, end) : null;
+        InternSlot newSlot = new InternSlot(result, storedBytes, hash, w0, w1, wLast, keyLen);
         INTERN_SLOTS[storeSlot] = newSlot;
-        if (l1 != null) l1[hash & L1_MASK] = newSlot;
+        if (l1 != null) storeL1(l1, hash, newSlot);
         return result;
     }
 
@@ -5766,26 +5819,34 @@ public final class JqValues {
     public static String probeFieldName(byte[] data, int start, int end) {
         int keyLen = end - start;
         if (!SwarUtil.isAscii(data, start, keyLen)) return null;
-        long w0, wLast;
+        long w0, w1, wLast;
         int hash;
         if (keyLen < 8) {
             w0 = packShortBytes(data, start, keyLen);
+            w1 = 0L;
             wLast = 0L;
             hash = hashShortWord(w0, keyLen);
         } else {
             w0 = SwarUtil.loadLong(data, start);
             wLast = SwarUtil.loadLong(data, end - 8);
-            long w1 = keyLen > 16 ? SwarUtil.loadLong(data, start + 8) : 0L;
+            w1 = keyLen > 16 ? SwarUtil.loadLong(data, start + 8) : 0L;
             hash = hashKeyWords(w0, w1, wLast, keyLen);
         }
 
         InternSlot[] l1 = internL1();
         if (l1 != null) {
-            InternSlot cached = l1[hash & L1_MASK];
-            if (cached != null && cached.hash == hash && cached.qlen == keyLen && cached.w0 == w0
-                    && (keyLen < 8 || (cached.wLast == wLast
-                        && (keyLen <= 16 || matchMiddleLongs(cached.keyBytes, data, start, keyLen))))) {
-                return cached.key;
+            int b = (hash & L1_BUCKET_MASK) << 1;
+            InternSlot c0 = l1[b];
+            if (c0 != null && c0.hash == hash && c0.qlen == keyLen && c0.w0 == w0
+                    && (keyLen < 8 || (((c0.w1 ^ w1) | (c0.wLast ^ wLast)) == 0L
+                        && (keyLen <= 24 || matchMiddleLongs(c0.keyBytes, data, start, keyLen))))) {
+                return c0.key;
+            }
+            InternSlot c1 = l1[b + 1];
+            if (c1 != null && c1.hash == hash && c1.qlen == keyLen && c1.w0 == w0
+                    && (keyLen < 8 || (((c1.w1 ^ w1) | (c1.wLast ^ wLast)) == 0L
+                        && (keyLen <= 24 || matchMiddleLongs(c1.keyBytes, data, start, keyLen))))) {
+                return c1.key;
             }
         }
         for (int probe = 0; probe < INTERN_MAX_PROBES; probe++) {
@@ -5794,10 +5855,10 @@ public final class JqValues {
             if (slot == null) return null;
             if (slot.hash != hash || slot.qlen != keyLen || slot.w0 != w0) continue;
             if (keyLen >= 8) {
-                if (slot.wLast != wLast) continue;
-                if (keyLen > 16 && !matchMiddleLongs(slot.keyBytes, data, start, keyLen)) continue;
+                if (((slot.w1 ^ w1) | (slot.wLast ^ wLast)) != 0L) continue;
+                if (keyLen > 24 && !matchMiddleLongs(slot.keyBytes, data, start, keyLen)) continue;
             }
-            if (l1 != null) l1[hash & L1_MASK] = slot;
+            if (l1 != null) storeL1(l1, hash, slot);
             return slot.key;
         }
         return null;
@@ -5815,27 +5876,35 @@ public final class JqValues {
      */
     public static String probeFieldName(byte[] data, int start, int end, int[] hashOut) {
         int keyLen = end - start;
-        long w0, wLast;
+        long w0, w1, wLast;
         int hash;
         if (keyLen < 8) {
             w0 = packShortBytes(data, start, keyLen);
+            w1 = 0L;
             wLast = 0L;
             hash = hashShortWord(w0, keyLen);
         } else {
             w0 = SwarUtil.loadLong(data, start);
             wLast = SwarUtil.loadLong(data, end - 8);
-            long w1 = keyLen > 16 ? SwarUtil.loadLong(data, start + 8) : 0L;
+            w1 = keyLen > 16 ? SwarUtil.loadLong(data, start + 8) : 0L;
             hash = hashKeyWords(w0, w1, wLast, keyLen);
         }
         hashOut[0] = hash;
 
         InternSlot[] l1 = internL1();
         if (l1 != null) {
-            InternSlot cached = l1[hash & L1_MASK];
-            if (cached != null && cached.hash == hash && cached.qlen == keyLen && cached.w0 == w0
-                    && (keyLen < 8 || (cached.wLast == wLast
-                        && (keyLen <= 16 || matchMiddleLongs(cached.keyBytes, data, start, keyLen))))) {
-                return cached.key;
+            int b = (hash & L1_BUCKET_MASK) << 1;
+            InternSlot c0 = l1[b];
+            if (c0 != null && c0.hash == hash && c0.qlen == keyLen && c0.w0 == w0
+                    && (keyLen < 8 || (((c0.w1 ^ w1) | (c0.wLast ^ wLast)) == 0L
+                        && (keyLen <= 24 || matchMiddleLongs(c0.keyBytes, data, start, keyLen))))) {
+                return c0.key;
+            }
+            InternSlot c1 = l1[b + 1];
+            if (c1 != null && c1.hash == hash && c1.qlen == keyLen && c1.w0 == w0
+                    && (keyLen < 8 || (((c1.w1 ^ w1) | (c1.wLast ^ wLast)) == 0L
+                        && (keyLen <= 24 || matchMiddleLongs(c1.keyBytes, data, start, keyLen))))) {
+                return c1.key;
             }
         }
         for (int probe = 0; probe < INTERN_MAX_PROBES; probe++) {
@@ -5844,23 +5913,37 @@ public final class JqValues {
             if (slot == null) return null;
             if (slot.hash != hash || slot.qlen != keyLen || slot.w0 != w0) continue;
             if (keyLen >= 8) {
-                if (slot.wLast != wLast) continue;
-                if (keyLen > 16 && !matchMiddleLongs(slot.keyBytes, data, start, keyLen)) continue;
+                if (((slot.w1 ^ w1) | (slot.wLast ^ wLast)) != 0L) continue;
+                if (keyLen > 24 && !matchMiddleLongs(slot.keyBytes, data, start, keyLen)) continue;
             }
-            if (l1 != null) l1[hash & L1_MASK] = slot;
+            if (l1 != null) storeL1(l1, hash, slot);
             return slot.key;
         }
         return null;
     }
 
-    /** Compare bytes [8, keyLen - 8) using 8-byte loads (caller guarantees keyLen > 16). */
+    /** Compare bytes [16, keyLen - 8) (caller guarantees keyLen > 24; w0, w1, wLast already matched). */
     private static boolean matchMiddleLongs(byte[] cached, byte[] data, int dataStart, int keyLen) {
-        int limit = keyLen - 8;
-        for (int i = 8; i + 8 <= limit; i += 8) {
-            if (SwarUtil.loadLong(cached, i) != SwarUtil.loadLong(data, dataStart + i)) return false;
+        if (SwarUtil.loadLong(cached, 16) != SwarUtil.loadLong(data, dataStart + 16)) {
+            return false;
         }
-        int tail = limit - 8;
-        return SwarUtil.loadLong(cached, tail) == SwarUtil.loadLong(data, dataStart + tail);
+        if (keyLen <= 32) return true;
+        int tail = keyLen - 16;
+        if (SwarUtil.loadLong(cached, tail) != SwarUtil.loadLong(data, dataStart + tail)) {
+            return false;
+        }
+        if (keyLen <= 40) return true;
+        return matchMiddleLongsWide(cached, data, dataStart, tail);
+    }
+
+    /** Compare remaining bytes [24, tail) for keys > 40 bytes (tail = keyLen - 16, so off + 8 < keyLen). */
+    private static boolean matchMiddleLongsWide(byte[] cached, byte[] data, int dataStart, int tail) {
+        for (int off = 24; off < tail; off += 8) {
+            if (SwarUtil.loadLong(cached, off) != SwarUtil.loadLong(data, dataStart + off)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     // Kept as a single method above C2's FreqInlineSize (325 B): splitting the

@@ -1038,6 +1038,7 @@ public final class JqDocument {
         int endIdx = (int) (header & MASK_30);
         String[] keys = new String[count];
         JqValue[] values = new JqValue[count];
+        JqValues.InternSlot[] l1 = reader.readerL1();
         int out = 0;
         int i = objIdx + 1;
         while (i < endIdx) {
@@ -1047,7 +1048,7 @@ public final class JqDocument {
                 i = (int) (kw & MASK_30);
                 continue;
             }
-            keys[out] = internKeyAt(i);
+            keys[out] = internKeyAt(i, l1);
             int valIdx = skip(tape, i);
             values[out] = materialize(reader, valIdx);
             out++;
@@ -1071,22 +1072,36 @@ public final class JqDocument {
 
     /** Decode and intern the object key at tape index {@code keyIdx}. */
     String internKeyAt(int keyIdx) {
+        return internKeyAt(keyIdx, JqValues.internL1());
+    }
+
+    /** Decode and intern the object key at tape index {@code keyIdx} using a hoisted L1 cache. */
+    String internKeyAt(int keyIdx, JqValues.InternSlot[] l1) {
         long kw = tape[keyIdx];
+        if ((int) (kw >>> 60) == TAG_STRING_CLEAN) {
+            int start = (int) ((kw >>> 29) & MASK_31);
+            int len = (int) (kw & MASK_29);
+            return JqValues.internKeyBytes(data, start, start + len, l1);
+        }
+        return internKeyAtSlow(keyIdx, kw, l1);
+    }
+
+    private String internKeyAtSlow(int keyIdx, long kw, JqValues.InternSlot[] l1) {
         int tag = (int) (kw >>> 60);
         int start, len;
         if (tag == TAG_LONG_RANGE) {
             tag = (int) ((kw >>> 30) & MASK_30);
             start = (int) (tape[keyIdx + 1] >>> 32);
             len = (int) (tape[keyIdx + 1] & MASK_32);
+            if (tag == TAG_STRING_CLEAN) {
+                return JqValues.internKeyBytes(data, start, start + len, l1);
+            }
         } else {
             start = (int) ((kw >>> 29) & MASK_31);
             len = (int) (kw & MASK_29);
         }
-        if (tag == TAG_STRING_CLEAN) {
-            return JqValues.internKeyBytes(data, start, start + len);
-        }
         String raw = new String(data, start, len, StandardCharsets.UTF_8);
-        return JqValues.internFieldName(JqString.unescapeJson(raw, 0, raw.length()));
+        return JqValues.internFieldName(JqString.unescapeJson(raw, 0, raw.length()), l1);
     }
 
     @Override
