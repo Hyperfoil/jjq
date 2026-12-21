@@ -62,7 +62,19 @@
     across multi-key tape loops in `JqDocument`, `JqObject`, and `TapeNavigator`
     (-29.2% on short keys, -23.6% on wide `17..24 B` keys, -15.0% to -16.0% on
     `25..48 B` keys, -18.5% on 14 MB `JqDocument.toJqValue()`, and -17.0% to
-    -18.5% on lazy `JqObject` `forEach`/`keySet`/`keyAt` iteration; #333).
+    -18.5% on lazy `JqObject` `forEach`/`keySet`/`keyAt` iteration; #333); added
+    tape-preserving copy-on-write overlays via `JqObject.withOverlay(...)` and
+    routed `JqObject.with()`, `without()`, and `merge()` on tape-backed objects
+    through the same flat depth-1 `TapeOverlay` (keeping `JqObject` at 32 bytes,
+    resolving overlay keys in a single length-bitmask pass without interning or
+    materializing untouched fields, propagating root `estimatedSizeInBytes()`,
+    and streaming untouched spans directly in `JqDocument.appendTapeOverlayToBytes`
+    via bulk compact span-copy/splicing or zero-materialization tape walks:
+    -84.7% / 6.53x faster and -94.0% allocation on 2-field additions to real
+    14 MB `pcp_time_series` objects, -79.0% / 4.76x faster end-to-end with
+    serialization, -80.6% / 5.16x faster on mixed override+remove+add, -56.2% /
+    2.28x faster on PostgreSQL `jsonb`-spaced tapes, and -63.7% / 2.76x faster
+    with -66.5% allocation on 14 MB root mutations; #334).
   - `jjq-cli`: implemented `-c -S` sorted compact output, `-c -C` compact container
     colors, `--` end-of-options separator, argument bounds checks, `-f` positional
     file handling, `-e` exit-code truthiness on last output (`0`/`1`/`4`), `-R` CRLF

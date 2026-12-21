@@ -427,6 +427,159 @@ public final class JqDocument {
     }
 
     /**
+     * Serialize a tape-backed {@link JqObject} with an overlay of base-tape
+     * overrides/removals and appended keys without materializing untouched
+     * fields (issue #334).
+     *
+     * @param editBaseKeyIdx sorted ascending tape key indices of overridden/removed
+     *                       base entries, or {@code null} when none
+     * @param editValues     replacement value per edited base entry, or {@code null}
+     *                       entry for removal (parallel to {@code editBaseKeyIdx})
+     */
+    void appendTapeOverlayToBytes(BytOutput out, int idx,
+                                  int[] editBaseKeyIdx, JqValue[] editValues,
+                                  String[] addedKeys, JqValue[] addedValues, int addedCount) {
+        if (canUseCompactFastPath()) {
+            long span = tryCompactSpan(idx);
+            if (span >= 0) {
+                appendCompactOverlayToBytes(out, idx, (int) (span >>> 32), (int) span,
+                        editBaseKeyIdx, editValues, addedKeys, addedValues, addedCount);
+                return;
+            }
+        }
+        var reader = lazyReader();
+        boolean allKeysClean = ensureCleanKeysForTapeWalk(idx);
+        int resolved = deref(tape, idx);
+        int endIdx = (int) (tape[resolved] & MASK_30);
+        int editCount = editBaseKeyIdx == null ? 0 : editBaseKeyIdx.length;
+        int editPos = 0;
+        boolean emittedAny = false;
+        out.writeByte('{');
+        int i = resolved + 1;
+        while (i < endIdx) {
+            long kw = tape[i];
+            if ((int) (kw >>> 60) == TAG_SKIP) {
+                i = (int) (kw & MASK_30);
+                continue;
+            }
+            int valIdx = skip(tape, i);
+            if (editPos < editCount && i == editBaseKeyIdx[editPos]) {
+                JqValue repl = editValues[editPos++];
+                if (repl != null) {
+                    appendKeyWithColonToBytes(out, i, emittedAny, allKeysClean);
+                    JqObject.appendValueBytes(out, repl);
+                    emittedAny = true;
+                }
+            } else {
+                appendKeyWithColonToBytes(out, i, emittedAny, allKeysClean);
+                appendTapeToBytes(out, reader, valIdx, allKeysClean);
+                emittedAny = true;
+            }
+            i = skip(tape, valIdx);
+        }
+        for (int a = 0; a < addedCount; a++) {
+            JqObject.appendKeyAndValueBytes(out, addedKeys[a], addedValues[a], emittedAny);
+            emittedAny = true;
+        }
+        out.writeByte('}');
+    }
+
+    private void appendCompactOverlayToBytes(BytOutput out, int idx, int spanStart, int spanEnd,
+                                             int[] editBaseKeyIdx, JqValue[] editValues,
+                                             String[] addedKeys, JqValue[] addedValues, int addedCount) {
+        int lo = dirtyRangeStart(idx);
+        int hi = dirtyRangeEnd(idx, lo);
+        // Fast path: pure additions (no base overrides or removals) — one bulk
+        // copy of the entire base object up to (excluding) its closing '}'.
+        if (editBaseKeyIdx == null) {
+            int bodyEnd = spanEnd - 1;
+            if (lo == hi) {
+                out.writeBytes(data, spanStart, bodyEnd - spanStart);
+            } else {
+                appendCompactPatched(out, spanStart, bodyEnd, lo, hi);
+            }
+            for (int a = 0; a < addedCount; a++) {
+                JqObject.appendKeyAndValueBytes(out, addedKeys[a], addedValues[a], true);
+            }
+            out.writeByte('}');
+            return;
+        }
+        // Compact span-splicing with overrides and/or removals.
+        // Invariant: cursor always points at the opening '"' of the next un-emitted
+        // entry, or at spanEnd - 1 (the closing '}').
+        final long[] t = this.tape;
+        int endIdx = (int) (t[idx] & MASK_30);
+        int bodyEnd = spanEnd - 1;
+        int cursor = spanStart + 1;
+        int dk = lo;
+        boolean emittedAny = false;
+        out.writeByte('{');
+        for (int e = 0; e < editBaseKeyIdx.length; e++) {
+            int keyIdx = editBaseKeyIdx[e];
+            int valIdx = skip(t, keyIdx);
+            int nextIdx = skip(t, valIdx);
+            int rStart = rangeStart(t, keyIdx);
+            int rLen = rangeLen(t, keyIdx);
+            int keyTokStart = rStart - 1;
+            int nextStart = nextIdx < endIdx ? rangeStart(t, nextIdx) - 1 : bodyEnd;
+            JqValue repl = editValues[e];
+            if (repl != null) {
+                // Override in place: copy untouched prefix + this key + ':'
+                int valTokStart = rStart + rLen + 2;
+                if (emittedAny) out.writeByte(',');
+                dk = appendCompactRange(out, cursor, valTokStart, dk, hi);
+                JqObject.appendValueBytes(out, repl);
+                emittedAny = true;
+            } else if (keyTokStart > cursor) {
+                // Removal: flush untouched entries before this entry (stripping comma at keyTokStart - 1)
+                if (emittedAny) out.writeByte(',');
+                dk = appendCompactRange(out, cursor, keyTokStart - 1, dk, hi);
+                emittedAny = true;
+            }
+            // Skip any dirty tokens inside the removed/overridden entry
+            while (dk < hi && dirtyTokenStart(dk) < nextStart) {
+                dk++;
+            }
+            cursor = nextStart;
+        }
+        if (cursor < bodyEnd) {
+            if (emittedAny) out.writeByte(',');
+            appendCompactRange(out, cursor, bodyEnd, dk, hi);
+            emittedAny = true;
+        }
+        for (int a = 0; a < addedCount; a++) {
+            JqObject.appendKeyAndValueBytes(out, addedKeys[a], addedValues[a], emittedAny);
+            emittedAny = true;
+        }
+        out.writeByte('}');
+    }
+
+    private int dirtyTokenStart(int dirtyIdx) {
+        int tIdx = dirtyTokens[dirtyIdx] >>> 1;
+        int tag = effectiveTag(tape, tIdx);
+        int rStart = rangeStart(tape, tIdx);
+        return tag == TAG_NUMBER ? rStart : rStart - 1;
+    }
+
+    /** Copy compact range {@code [from, to)}, patching any dirty tokens in {@code [dk, dirtyHi)}. */
+    private int appendCompactRange(BytOutput out, int from, int to, int dk, int dirtyHi) {
+        if (dk >= dirtyHi) {
+            if (to > from) out.writeBytes(data, from, to - from);
+            return dk;
+        }
+        int endDk = dk;
+        while (endDk < dirtyHi && dirtyTokenStart(endDk) < to) {
+            endDk++;
+        }
+        if (endDk == dk) {
+            if (to > from) out.writeBytes(data, from, to - from);
+        } else {
+            appendCompactPatched(out, from, to, dk, endDk);
+        }
+        return endDk;
+    }
+
+    /**
      * O(1) proportional byte-size estimate for a tape subtree without
      * materializing any child values (issue #331).
      */

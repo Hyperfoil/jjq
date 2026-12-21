@@ -55,6 +55,125 @@ public final class JqObject implements JqValue {
     // sourceLengthBytes). Null on nearly every parsed object to keep JqObject at 32 B.
     private transient ColdState cold;
 
+    private static final class TapeOverlay {
+        // Base tape entries that are overridden (editValues[i] != null) or removed
+        // (editValues[i] == null), sorted strictly ascending by editBaseKeyIdx.
+        // All three arrays are null when no base tape entry is edited or removed.
+        final int[] editBaseKeyIdx;
+        final String[] editKeys;
+        final JqValue[] editValues;
+        final int removedCount;
+
+        // Newly added keys (not present as live base-tape entries), in insertion order.
+        // Both arrays are null when addedCount == 0.
+        final String[] addedKeys;
+        final JqValue[] addedValues;
+        final int addedCount;
+
+        // Lazy caches built only on indexed access (when removedCount > 0) or
+        // lookup on large overlays (> HASH_THRESHOLD keys).
+        volatile int[] liveBaseKeyOffsets;
+        volatile int[] editHashSlots;
+        volatile int[] addedHashSlots;
+
+        TapeOverlay(int[] editBaseKeyIdx, String[] editKeys, JqValue[] editValues, int removedCount,
+                    String[] addedKeys, JqValue[] addedValues, int addedCount) {
+            this.editBaseKeyIdx = editBaseKeyIdx;
+            this.editKeys = editKeys;
+            this.editValues = editValues;
+            this.removedCount = removedCount;
+            this.addedKeys = addedKeys;
+            this.addedValues = addedValues;
+            this.addedCount = addedCount;
+        }
+
+        int editCount() {
+            return editBaseKeyIdx == null ? 0 : editBaseKeyIdx.length;
+        }
+
+        int findAdded(String key) {
+            int n = addedCount;
+            if (n == 0) return -1;
+            String[] ks = addedKeys;
+            if (n <= HASH_THRESHOLD) {
+                for (int i = 0; i < n; i++) {
+                    if (key == ks[i]) return i;
+                }
+                for (int i = 0; i < n; i++) {
+                    if (key.equals(ks[i])) return i;
+                }
+                return -1;
+            }
+            int[] slots = addedHashSlots;
+            if (slots == null) {
+                slots = buildOverlayHashSlots(ks, n);
+                addedHashSlots = slots;
+            }
+            return lookupOverlayHashSlots(slots, ks, key);
+        }
+
+        int findEdit(String key) {
+            int n = editCount();
+            if (n == 0) return -1;
+            String[] ks = editKeys;
+            if (n <= HASH_THRESHOLD) {
+                for (int i = 0; i < n; i++) {
+                    if (key == ks[i]) return i;
+                }
+                for (int i = 0; i < n; i++) {
+                    if (key.equals(ks[i])) return i;
+                }
+                return -1;
+            }
+            int[] slots = editHashSlots;
+            if (slots == null) {
+                slots = buildOverlayHashSlots(ks, n);
+                editHashSlots = slots;
+            }
+            return lookupOverlayHashSlots(slots, ks, key);
+        }
+
+        int findEditByBaseKeyIdx(int keyIdx) {
+            int[] idxs = editBaseKeyIdx;
+            if (idxs == null) return -1;
+            int n = idxs.length;
+            if (n <= 8) {
+                for (int i = 0; i < n; i++) {
+                    int v = idxs[i];
+                    if (v == keyIdx) return i;
+                    if (v > keyIdx) return -1;
+                }
+                return -1;
+            }
+            int pos = Arrays.binarySearch(idxs, keyIdx);
+            return pos >= 0 ? pos : -1;
+        }
+
+        private static int[] buildOverlayHashSlots(String[] ks, int n) {
+            int capacity = Integer.highestOneBit(n * 2 - 1) << 1;
+            int mask = capacity - 1;
+            int[] slots = new int[capacity];
+            Arrays.fill(slots, -1);
+            for (int i = 0; i < n; i++) {
+                int slot = mix(ks[i].hashCode()) & mask;
+                while (slots[slot] >= 0) slot = (slot + 1) & mask;
+                slots[slot] = i;
+            }
+            return slots;
+        }
+
+        private static int lookupOverlayHashSlots(int[] slots, String[] ks, String key) {
+            int mask = slots.length - 1;
+            int slot = mix(key.hashCode()) & mask;
+            while (true) {
+                int idx = slots[slot];
+                if (idx < 0) return -1;
+                if (key == ks[idx] || key.equals(ks[idx])) return idx;
+                slot = (slot + 1) & mask;
+            }
+        }
+    }
+
     private static final class ColdState {
         final Map<String, JqValue> externalMap;
         // Tape-backed lazy view state (issue #315); null for normal/map-backed objects.
@@ -62,6 +181,8 @@ public final class JqObject implements JqValue {
         final int tapeIdx;
         final int tapeCount;
         final int tapeEnd;
+        // Tape-preserving copy-on-write overlay (issue #334); null for plain tape views.
+        final TapeOverlay overlay;
         // Lazy tape lookup caches (issue #315 review): entry offsets in insertion
         // order and an open-addressing ordinal index for wide objects (>32 keys).
         volatile int[] tapeKeyOffsets;
@@ -80,14 +201,20 @@ public final class JqObject implements JqValue {
             this.tapeIdx = 0;
             this.tapeCount = 0;
             this.tapeEnd = 0;
+            this.overlay = null;
         }
 
         ColdState(JqDocument tapeDoc, int tapeIdx, int tapeCount, int tapeEnd) {
+            this(tapeDoc, tapeIdx, tapeCount, tapeEnd, null);
+        }
+
+        ColdState(JqDocument tapeDoc, int tapeIdx, int tapeCount, int tapeEnd, TapeOverlay overlay) {
             this.externalMap = null;
             this.tapeDoc = tapeDoc;
             this.tapeIdx = tapeIdx;
             this.tapeCount = tapeCount;
             this.tapeEnd = tapeEnd;
+            this.overlay = overlay;
         }
     }
 
@@ -111,6 +238,13 @@ public final class JqObject implements JqValue {
         this.cold = new ColdState(doc, resolvedIdx, count, endIdx);
     }
 
+    private JqObject(int visibleSize, ColdState tapeCold) {
+        this.keys = null;
+        this.values = null;
+        this.size = visibleSize;
+        this.cold = tapeCold;
+    }
+
     /** Create a tape-backed lazy object view (issue #315). */
     static JqObject fromTape(JqDocument doc, int resolvedIdx, int count, int endIdx) {
         if (count == 0) return EMPTY;
@@ -121,22 +255,88 @@ public final class JqObject implements JqValue {
         return keys == null && cold != null && cold.tapeDoc != null;
     }
 
-    /** Convert a tape-backed lazy object to a one-level array-backed object. */
+    /** Convert a tape-backed lazy object (plain or overlaid) to a one-level array-backed object. */
     private JqObject toArrayBacked() {
         ColdState c = this.cold;
         JqDocument doc = c.tapeDoc;
         long[] tape = doc.tape;
-        int[] keyOffsets = tapeKeyOffsets(c);
-        int n = keyOffsets.length;
-        String[] ks = new String[n];
-        JqValue[] vs = new JqValue[n];
-        JqValues.InternSlot[] l1 = JqValues.internL1();
-        for (int i = 0; i < n; i++) {
-            int keyIdx = keyOffsets[i];
-            ks[i] = doc.internKeyAt(keyIdx, l1);
-            vs[i] = doc.materializeLazyAt(JqDocument.skip(tape, keyIdx));
+        TapeOverlay ov = c.overlay;
+        if (ov == null) {
+            int[] keyOffsets = tapeKeyOffsets(c);
+            int n = keyOffsets.length;
+            String[] ks = new String[n];
+            JqValue[] vs = new JqValue[n];
+            JqValues.InternSlot[] l1 = JqValues.internL1();
+            for (int i = 0; i < n; i++) {
+                int keyIdx = keyOffsets[i];
+                ks[i] = doc.internKeyAt(keyIdx, l1);
+                vs[i] = doc.materializeLazyAt(JqDocument.skip(tape, keyIdx));
+            }
+            return JqObject.ofArrays(ks, vs, n);
         }
-        return JqObject.ofArrays(ks, vs, n);
+        int total = this.size;
+        if (total == 0) return EMPTY;
+        String[] ks = new String[total];
+        JqValue[] vs = new JqValue[total];
+        JqValues.InternSlot[] l1 = JqValues.internL1();
+        int[] editIdxs = ov.editBaseKeyIdx;
+        int editCount = editIdxs == null ? 0 : editIdxs.length;
+        int editPos = 0;
+        int out = 0;
+        int i = c.tapeIdx + 1;
+        int end = c.tapeEnd;
+        while (i < end) {
+            long kw = tape[i];
+            if (JqDocument.tagOf(kw) == JqDocument.TAG_SKIP) {
+                i = (int) (kw & JqDocument.MASK_30);
+                continue;
+            }
+            int valIdx = JqDocument.skip(tape, i);
+            if (editPos < editCount && i == editIdxs[editPos]) {
+                JqValue repl = ov.editValues[editPos];
+                if (repl != null) {
+                    ks[out] = ov.editKeys[editPos];
+                    vs[out] = repl;
+                    out++;
+                }
+                editPos++;
+            } else {
+                ks[out] = doc.internKeyAt(i, l1);
+                vs[out] = doc.materializeLazyAt(valIdx);
+                out++;
+            }
+            i = JqDocument.skip(tape, valIdx);
+        }
+        for (int a = 0; a < ov.addedCount; a++) {
+            ks[out] = ov.addedKeys[a];
+            vs[out] = ov.addedValues[a];
+            out++;
+        }
+        return JqObject.ofArrays(ks, vs, out);
+    }
+
+    /** Resolve live base-tape key offsets excluding any removed overlay keys. */
+    private int[] liveBaseKeyOffsets(ColdState c, TapeOverlay ov) {
+        if (ov.removedCount == 0) return tapeKeyOffsets(c);
+        int[] live = ov.liveBaseKeyOffsets;
+        if (live != null) return live;
+        int[] all = tapeKeyOffsets(c);
+        int[] editIdxs = ov.editBaseKeyIdx;
+        JqValue[] editVals = ov.editValues;
+        int editCount = editIdxs.length;
+        int editPos = 0;
+        int[] filtered = new int[all.length - ov.removedCount];
+        int out = 0;
+        for (int keyIdx : all) {
+            while (editPos < editCount && editIdxs[editPos] < keyIdx) editPos++;
+            if (editPos < editCount && editIdxs[editPos] == keyIdx && editVals[editPos] == null) {
+                editPos++;
+                continue;
+            }
+            filtered[out++] = keyIdx;
+        }
+        ov.liveBaseKeyOffsets = filtered;
+        return filtered;
     }
 
     /** Resolve live tape key offsets once (TAG_SKIP entries excluded). */
@@ -315,13 +515,49 @@ public final class JqObject implements JqValue {
         return keyIdx < 0 ? -1 : JqDocument.skip(c.tapeDoc.tape, keyIdx);
     }
 
-    private JqValue tapeGet(String key, ColdState c) {
+    private JqValue tapeGetOrNull(String key, ColdState c) {
+        TapeOverlay ov = c.overlay;
+        if (ov != null) {
+            int a = ov.findAdded(key);
+            if (a >= 0) return ov.addedValues[a];
+            int e = ov.findEdit(key);
+            if (e >= 0) return ov.editValues[e]; // null if removed, replacement if overridden
+        }
         int idx = findTapeValueIdx(key, c);
-        return idx >= 0 ? c.tapeDoc.materializeLazyAt(idx) : JqNull.NULL;
+        return idx >= 0 ? c.tapeDoc.materializeLazyAt(idx) : null;
+    }
+
+    private JqValue tapeGet(String key, ColdState c) {
+        JqValue v = tapeGetOrNull(key, c);
+        return v != null ? v : JqNull.NULL;
+    }
+
+    private boolean tapeHas(String key, ColdState c) {
+        TapeOverlay ov = c.overlay;
+        if (ov != null) {
+            if (ov.findAdded(key) >= 0) return true;
+            int e = ov.findEdit(key);
+            if (e >= 0) return ov.editValues[e] != null;
+        }
+        return findTapeValueIdx(key, c) >= 0;
     }
 
     private int findTapeEntryIndex(String key, ColdState c) {
-        return findTapeOrdinal(key, c);
+        TapeOverlay ov = c.overlay;
+        if (ov == null) return findTapeOrdinal(key, c);
+        int a = ov.findAdded(key);
+        if (a >= 0) return (c.tapeCount - ov.removedCount) + a;
+        int e = ov.findEdit(key);
+        if (e >= 0) {
+            if (ov.editValues[e] == null) return -1;
+            int baseKeyIdx = ov.editBaseKeyIdx[e];
+            int[] live = liveBaseKeyOffsets(c, ov);
+            return Arrays.binarySearch(live, baseKeyIdx);
+        }
+        int baseOrd = findTapeOrdinal(key, c);
+        if (baseOrd < 0 || ov.removedCount == 0) return baseOrd;
+        int baseKeyIdx = tapeKeyOffsets(c)[baseOrd];
+        return Arrays.binarySearch(liveBaseKeyOffsets(c, ov), baseKeyIdx);
     }
 
     private ColdState ensureCold() {
@@ -513,11 +749,16 @@ public final class JqObject implements JqValue {
      * Returns a new JqObject with the field added or replaced.
      * If the key already exists, the value is replaced at its current position
      * (preserving insertion order). If the key is new, it is appended.
+     *
+     * <p>For tape-backed objects, preserves the underlying tape via a lightweight
+     * copy-on-write overlay without materializing unchanged fields (issue #334).</p>
      */
     public JqObject with(String key, JqValue value) {
         Objects.requireNonNull(key, "key");
         Objects.requireNonNull(value, "value");
-        if (isTapeBacked()) return toArrayBacked().with(key, value);
+        if (isTapeBacked()) {
+            return withOverlayResolved(new String[]{key}, new JqValue[]{value}, 1, null, 0);
+        }
         if (keys == null) {
             var map = new LinkedHashMap<>(cold.externalMap);
             map.put(key, value);
@@ -543,13 +784,18 @@ public final class JqObject implements JqValue {
      * Returns a new JqObject with the field removed.
      * No-op (returns this) if the key doesn't exist.
      *
-     * <p>For bulk removal of multiple keys, prefer building a new object
-     * with selective inclusion via {@link Builder} instead of chaining
-     * {@code without()} calls (each call copies arrays).</p>
+     * <p>For tape-backed objects, preserves the underlying tape via a lightweight
+     * copy-on-write overlay without materializing unchanged fields (issue #334).</p>
+     *
+     * <p>For bulk removal of multiple keys, prefer {@link #withOverlay} or building
+     * a new object with selective inclusion via {@link Builder} instead of chaining
+     * {@code without()} calls.</p>
      */
     public JqObject without(String key) {
         Objects.requireNonNull(key, "key");
-        if (isTapeBacked()) return toArrayBacked().without(key);
+        if (isTapeBacked()) {
+            return withOverlayResolved(null, null, 0, new String[]{key}, 1);
+        }
         if (keys == null) {
             Map<String, JqValue> ext = cold.externalMap;
             if (!ext.containsKey(key)) return this;
@@ -575,6 +821,716 @@ public final class JqObject implements JqValue {
     }
 
     /**
+     * Return a new {@code JqObject} applying the given key additions/overrides
+     * and removals on top of this object (issue #334).
+     *
+     * <p>When this object is tape-backed (from {@link JqDocument#toLazyJqValue()}),
+     * untouched fields stay on the {@link JqDocument} tape with no key interning or
+     * value materialization, and {@link #appendToBytes(BytOutput)} streams untouched
+     * spans directly from the tape. Caller-supplied arrays and sets are defensively
+     * copied so subsequent caller mutation never affects the returned object.</p>
+     *
+     * <p>Insertion order matches {@link #with(String, JqValue)} / {@link #without(String)}:
+     * keys already present in this object are updated in place, removed keys are
+     * omitted, and new keys are appended in overlay order. If {@code overlayKeys}
+     * contains duplicates, the last value wins at the first-seen position; if a key
+     * appears in both {@code overlayKeys} and {@code removedKeys}, {@code overlayKeys}
+     * takes precedence.</p>
+     *
+     * @param overlayKeys   added or overridden field names (may be {@code null} when {@code overlayCount == 0})
+     * @param overlayValues corresponding values (non-null elements; may be {@code null} when {@code overlayCount == 0})
+     * @param overlayCount  number of valid entries in {@code overlayKeys}/{@code overlayValues} ({@code >= 0})
+     * @param removedKeys   field names to remove (may be {@code null} or empty)
+     * @return an immutable {@code JqObject} reflecting the updates (may return {@code this} on no-op or {@link #EMPTY})
+     */
+    public JqObject withOverlay(String[] overlayKeys, JqValue[] overlayValues,
+                                int overlayCount, Set<String> removedKeys) {
+        if (overlayCount < 0) {
+            throw new IllegalArgumentException("overlayCount must be >= 0: " + overlayCount);
+        }
+        if (overlayCount > 0) {
+            Objects.requireNonNull(overlayKeys, "overlayKeys");
+            Objects.requireNonNull(overlayValues, "overlayValues");
+            if (overlayKeys.length < overlayCount || overlayValues.length < overlayCount) {
+                throw new IllegalArgumentException(
+                        "overlay arrays shorter than overlayCount (" + overlayCount + ")");
+            }
+            for (int i = 0; i < overlayCount; i++) {
+                Objects.requireNonNull(overlayKeys[i], "overlayKeys element");
+                Objects.requireNonNull(overlayValues[i], "overlayValues element");
+            }
+        }
+        boolean hasRem = removedKeys != null && !removedKeys.isEmpty();
+        if (overlayCount == 0 && !hasRem) return this;
+
+        // Deduplicate overlayKeys (last value wins, first-seen position preserved)
+        String[] uKeys = null;
+        JqValue[] uVals = null;
+        int uCount = 0;
+        if (overlayCount == 1) {
+            uKeys = new String[]{overlayKeys[0]};
+            uVals = new JqValue[]{overlayValues[0]};
+            uCount = 1;
+        } else if (overlayCount == 2) {
+            String k0 = overlayKeys[0], k1 = overlayKeys[1];
+            if (k0 == k1 || k0.equals(k1)) {
+                uKeys = new String[]{k0};
+                uVals = new JqValue[]{overlayValues[1]};
+                uCount = 1;
+            } else {
+                uKeys = new String[]{k0, k1};
+                uVals = new JqValue[]{overlayValues[0], overlayValues[1]};
+                uCount = 2;
+            }
+        } else if (overlayCount > 2) {
+            uKeys = new String[overlayCount];
+            uVals = new JqValue[overlayCount];
+            if (overlayCount <= HASH_THRESHOLD) {
+                for (int i = 0; i < overlayCount; i++) {
+                    String k = overlayKeys[i];
+                    JqValue v = overlayValues[i];
+                    int dup = -1;
+                    for (int j = 0; j < uCount; j++) {
+                        if (k == uKeys[j] || k.equals(uKeys[j])) { dup = j; break; }
+                    }
+                    if (dup >= 0) {
+                        uVals[dup] = v;
+                    } else {
+                        uKeys[uCount] = k;
+                        uVals[uCount] = v;
+                        uCount++;
+                    }
+                }
+            } else {
+                var dedup = new LinkedHashMap<String, JqValue>(overlayCount * 2);
+                for (int i = 0; i < overlayCount; i++) {
+                    dedup.put(overlayKeys[i], overlayValues[i]);
+                }
+                for (var e : dedup.entrySet()) {
+                    uKeys[uCount] = e.getKey();
+                    uVals[uCount] = e.getValue();
+                    uCount++;
+                }
+            }
+        }
+
+        // Collect effective removals (overlayKeys take precedence over removedKeys)
+        String[] remKeys = null;
+        int remCount = 0;
+        if (hasRem) {
+            remKeys = new String[removedKeys.size()];
+            Set<String> uKeySet = null;
+            if (uCount > HASH_THRESHOLD) {
+                uKeySet = new HashSet<>(uCount * 2);
+                for (int i = 0; i < uCount; i++) uKeySet.add(uKeys[i]);
+            }
+            for (String rk : removedKeys) {
+                Objects.requireNonNull(rk, "removedKeys element");
+                boolean overridden = false;
+                if (uKeySet != null) {
+                    overridden = uKeySet.contains(rk);
+                } else {
+                    for (int i = 0; i < uCount; i++) {
+                        if (rk == uKeys[i] || rk.equals(uKeys[i])) {
+                            overridden = true;
+                            break;
+                        }
+                    }
+                }
+                if (!overridden) {
+                    remKeys[remCount++] = rk;
+                }
+            }
+        }
+
+        if (uCount == 0 && remCount == 0) return this;
+        return withOverlayResolved(uKeys, uVals, uCount, remKeys, remCount);
+    }
+
+    /** Apply already-validated, deduplicated, disjoint updates and removals. */
+    private JqObject withOverlayResolved(String[] uKeys, JqValue[] uVals, int uCount,
+                                         String[] remKeys, int remCount) {
+        if (isTapeBacked()) {
+            ColdState c = this.cold;
+            return c.overlay == null
+                    ? withOverlayOnPlainTape(c, uKeys, uVals, uCount, remKeys, remCount)
+                    : withOverlayOnOverlaidTape(c, uKeys, uVals, uCount, remKeys, remCount);
+        }
+        return withOverlayNonTape(uKeys, uVals, uCount, remKeys, remCount);
+    }
+
+    private JqObject withOverlayNonTape(String[] uKeys, JqValue[] uVals, int uCount,
+                                        String[] remKeys, int remCount) {
+        if (keys != null && size == 0) {
+            if (uCount == 0) return EMPTY;
+            return JqObject.ofArrays(Arrays.copyOf(uKeys, uCount), Arrays.copyOf(uVals, uCount), uCount);
+        }
+        Set<String> remSet = null;
+        if (remCount > 4) {
+            remSet = new HashSet<>(remCount * 2);
+            for (int i = 0; i < remCount; i++) remSet.add(remKeys[i]);
+        }
+        Map<String, Integer> updMap = null;
+        if (uCount > 8) {
+            updMap = new HashMap<>(uCount * 2);
+            for (int i = 0; i < uCount; i++) updMap.put(uKeys[i], i);
+        }
+        boolean[] updUsed = uCount > 0 ? new boolean[uCount] : null;
+        int origSize = size();
+        String[] outKeys = new String[origSize + uCount];
+        JqValue[] outVals = new JqValue[origSize + uCount];
+        int outPos = 0;
+        boolean anyRemoved = false;
+
+        if (keys != null) {
+            for (int i = 0; i < size; i++) {
+                String k = keys[i];
+                if (containsKey(remKeys, remCount, remSet, k)) {
+                    anyRemoved = true;
+                    continue;
+                }
+                int ui = findKeyIndex(uKeys, uCount, updMap, k);
+                outKeys[outPos] = k;
+                if (ui >= 0) {
+                    updUsed[ui] = true;
+                    outVals[outPos] = uVals[ui];
+                } else {
+                    outVals[outPos] = values[i];
+                }
+                outPos++;
+            }
+        } else {
+            for (var entry : cold.externalMap.entrySet()) {
+                String k = entry.getKey();
+                if (containsKey(remKeys, remCount, remSet, k)) {
+                    anyRemoved = true;
+                    continue;
+                }
+                int ui = findKeyIndex(uKeys, uCount, updMap, k);
+                outKeys[outPos] = k;
+                if (ui >= 0) {
+                    updUsed[ui] = true;
+                    outVals[outPos] = uVals[ui];
+                } else {
+                    outVals[outPos] = entry.getValue();
+                }
+                outPos++;
+            }
+        }
+        if (uCount == 0 && !anyRemoved) return this;
+        for (int i = 0; i < uCount; i++) {
+            if (!updUsed[i]) {
+                outKeys[outPos] = uKeys[i];
+                outVals[outPos] = uVals[i];
+                outPos++;
+            }
+        }
+        if (outPos == 0) return EMPTY;
+        if (outPos != outKeys.length) {
+            outKeys = Arrays.copyOf(outKeys, outPos);
+            outVals = Arrays.copyOf(outVals, outPos);
+        }
+        return JqObject.ofArrays(outKeys, outVals, outPos);
+    }
+
+    private static boolean containsKey(String[] arr, int count, Set<String> set, String key) {
+        if (count == 0) return false;
+        if (set != null) return set.contains(key);
+        for (int i = 0; i < count; i++) {
+            if (key == arr[i] || key.equals(arr[i])) return true;
+        }
+        return false;
+    }
+
+    private static int findKeyIndex(String[] arr, int count, Map<String, Integer> map, String key) {
+        if (count == 0) return -1;
+        if (map != null) {
+            Integer idx = map.get(key);
+            return idx != null ? idx : -1;
+        }
+        for (int i = 0; i < count; i++) {
+            if (key == arr[i] || key.equals(arr[i])) return i;
+        }
+        return -1;
+    }
+
+    private JqObject withOverlayOnPlainTape(ColdState c, String[] uKeys, JqValue[] uVals, int uCount,
+                                            String[] remKeys, int remCount) {
+        int[] uBaseIdx = uCount > 0 ? new int[uCount] : null;
+        int[] rBaseIdx = remCount > 0 ? new int[remCount] : null;
+        resolveKeysOnTape(c, uKeys, uCount, uBaseIdx, remKeys, remCount, rBaseIdx);
+
+        int matchedUpd = 0;
+        for (int i = 0; i < uCount; i++) {
+            if (uBaseIdx[i] >= 0) matchedUpd++;
+        }
+        int matchedRem = 0;
+        for (int i = 0; i < remCount; i++) {
+            if (rBaseIdx[i] >= 0) matchedRem++;
+        }
+        if (uCount == 0 && matchedRem == 0) return this;
+
+        int editCount = matchedUpd + matchedRem;
+        int addedCount = uCount - matchedUpd;
+        int visibleSize = (c.tapeCount - matchedRem) + addedCount;
+        if (visibleSize == 0) return EMPTY;
+
+        int[] editIdxs = null;
+        String[] editKs = null;
+        JqValue[] editVs = null;
+        if (editCount > 0) {
+            editIdxs = new int[editCount];
+            editKs = new String[editCount];
+            editVs = new JqValue[editCount];
+            int ep = 0;
+            for (int i = 0; i < uCount; i++) {
+                if (uBaseIdx[i] >= 0) {
+                    editIdxs[ep] = uBaseIdx[i];
+                    editKs[ep] = uKeys[i];
+                    editVs[ep] = uVals[i];
+                    ep++;
+                }
+            }
+            for (int i = 0; i < remCount; i++) {
+                if (rBaseIdx[i] >= 0) {
+                    editIdxs[ep] = rBaseIdx[i];
+                    editKs[ep] = remKeys[i];
+                    editVs[ep] = null;
+                    ep++;
+                }
+            }
+            sortEditsByBaseKeyIdx(editIdxs, editKs, editVs, editCount);
+        }
+
+        String[] addedKs = null;
+        JqValue[] addedVs = null;
+        if (addedCount > 0) {
+            addedKs = new String[addedCount];
+            addedVs = new JqValue[addedCount];
+            int ap = 0;
+            for (int i = 0; i < uCount; i++) {
+                if (uBaseIdx[i] < 0) {
+                    addedKs[ap] = uKeys[i];
+                    addedVs[ap] = uVals[i];
+                    ap++;
+                }
+            }
+        }
+
+        // If every base tape key was overridden or removed, materialize cleanly so
+        // the backing JqDocument can be garbage-collected.
+        if (editCount == c.tapeCount) {
+            return buildArrayFromFullEdits(editKs, editVs, editCount, addedKs, addedVs, addedCount, visibleSize);
+        }
+
+        var ov = new TapeOverlay(editIdxs, editKs, editVs, matchedRem, addedKs, addedVs, addedCount);
+        return createOverlaidTapeObject(c, ov, visibleSize);
+    }
+
+    private JqObject withOverlayOnOverlaidTape(ColdState c, String[] uKeys, JqValue[] uVals, int uCount,
+                                               String[] remKeys, int remCount) {
+        TapeOverlay prev = c.overlay;
+        int prevEditCount = prev.editCount();
+        int prevAddedCount = prev.addedCount;
+
+        // Mutable working copies of previous edits and additions (small)
+        int[] wEditIdxs = prevEditCount > 0 ? Arrays.copyOf(prev.editBaseKeyIdx, prevEditCount) : null;
+        String[] wEditKs = prevEditCount > 0 ? Arrays.copyOf(prev.editKeys, prevEditCount) : null;
+        JqValue[] wEditVs = prevEditCount > 0 ? Arrays.copyOf(prev.editValues, prevEditCount) : null;
+
+        String[] wAddKs = prevAddedCount > 0 ? Arrays.copyOf(prev.addedKeys, prevAddedCount) : null;
+        JqValue[] wAddVs = prevAddedCount > 0 ? Arrays.copyOf(prev.addedValues, prevAddedCount) : null;
+        boolean[] wAddDeleted = prevAddedCount > 0 ? new boolean[prevAddedCount] : null;
+        int survivingPrevAdded = prevAddedCount;
+
+        // Pending keys that were not already tracked in prev and must be checked against base tape
+        String[] pendRemKs = null;
+        int pendRemCount = 0;
+        String[] pendUpdKs = null;
+        JqValue[] pendUpdVs = null;
+        int pendUpdCount = 0;
+        // New keys appended because they were previously removed from base (preserve remove-then-add order)
+        String[] reAddKs = null;
+        JqValue[] reAddVs = null;
+        int reAddCount = 0;
+
+        boolean changed = false;
+
+        // Apply removals against prev overlay first
+        for (int i = 0; i < remCount; i++) {
+            String k = remKeys[i];
+            int ai = prev.findAdded(k);
+            if (ai >= 0 && !wAddDeleted[ai]) {
+                wAddDeleted[ai] = true;
+                survivingPrevAdded--;
+                changed = true;
+                continue;
+            }
+            int ei = prev.findEdit(k);
+            if (ei >= 0) {
+                if (wEditVs[ei] != null) {
+                    wEditVs[ei] = null;
+                    changed = true;
+                }
+                // Already removed from base — no-op
+                continue;
+            }
+            if (pendRemKs == null) pendRemKs = new String[remCount - i];
+            pendRemKs[pendRemCount++] = k;
+        }
+
+        // Apply updates against prev overlay
+        for (int i = 0; i < uCount; i++) {
+            String k = uKeys[i];
+            JqValue v = uVals[i];
+            int ai = prev.findAdded(k);
+            if (ai >= 0 && !wAddDeleted[ai]) {
+                wAddVs[ai] = v;
+                changed = true;
+                continue;
+            }
+            int ei = prev.findEdit(k);
+            if (ei >= 0) {
+                if (wEditVs[ei] != null) {
+                    // Already overridden in place — update value in place
+                    wEditVs[ei] = v;
+                    changed = true;
+                } else {
+                    // Previously removed from base: keep suppressed at old base position
+                    // and append at the end (matches array-backed without(k).with(k, v)).
+                    if (reAddKs == null) {
+                        reAddKs = new String[uCount - i];
+                        reAddVs = new JqValue[uCount - i];
+                    }
+                    reAddKs[reAddCount] = k;
+                    reAddVs[reAddCount] = v;
+                    reAddCount++;
+                    changed = true;
+                }
+                continue;
+            }
+            if (pendUpdKs == null) {
+                pendUpdKs = new String[uCount - i];
+                pendUpdVs = new JqValue[uCount - i];
+            }
+            pendUpdKs[pendUpdCount] = k;
+            pendUpdVs[pendUpdCount] = v;
+            pendUpdCount++;
+        }
+
+        // Resolve only pending keys against base tape
+        int[] pUpdIdx = pendUpdCount > 0 ? new int[pendUpdCount] : null;
+        int[] pRemIdx = pendRemCount > 0 ? new int[pendRemCount] : null;
+        if (pendUpdCount > 0 || pendRemCount > 0) {
+            resolveKeysOnTape(c, pendUpdKs, pendUpdCount, pUpdIdx, pendRemKs, pendRemCount, pRemIdx);
+        }
+
+        int newBaseUpd = 0;
+        for (int i = 0; i < pendUpdCount; i++) {
+            if (pUpdIdx[i] >= 0) newBaseUpd++;
+        }
+        int newBaseRem = 0;
+        for (int i = 0; i < pendRemCount; i++) {
+            if (pRemIdx[i] >= 0) newBaseRem++;
+        }
+        int newAdded = pendUpdCount - newBaseUpd;
+        if (!changed && newBaseUpd == 0 && newBaseRem == 0 && newAdded == 0) {
+            return this;
+        }
+
+        // Merge edits (prev + new base overrides + new base removals)
+        int totalEdits = prevEditCount + newBaseUpd + newBaseRem;
+        int[] mergedEditIdxs = null;
+        String[] mergedEditKs = null;
+        JqValue[] mergedEditVs = null;
+        int totalRemoved = 0;
+        if (totalEdits > 0) {
+            mergedEditIdxs = new int[totalEdits];
+            mergedEditKs = new String[totalEdits];
+            mergedEditVs = new JqValue[totalEdits];
+            int ep = 0;
+            for (int i = 0; i < prevEditCount; i++) {
+                mergedEditIdxs[ep] = wEditIdxs[i];
+                mergedEditKs[ep] = wEditKs[i];
+                mergedEditVs[ep] = wEditVs[i];
+                if (wEditVs[i] == null) totalRemoved++;
+                ep++;
+            }
+            for (int i = 0; i < pendUpdCount; i++) {
+                if (pUpdIdx[i] >= 0) {
+                    mergedEditIdxs[ep] = pUpdIdx[i];
+                    mergedEditKs[ep] = pendUpdKs[i];
+                    mergedEditVs[ep] = pendUpdVs[i];
+                    ep++;
+                }
+            }
+            for (int i = 0; i < pendRemCount; i++) {
+                if (pRemIdx[i] >= 0) {
+                    mergedEditIdxs[ep] = pRemIdx[i];
+                    mergedEditKs[ep] = pendRemKs[i];
+                    mergedEditVs[ep] = null;
+                    totalRemoved++;
+                    ep++;
+                }
+            }
+            sortEditsByBaseKeyIdx(mergedEditIdxs, mergedEditKs, mergedEditVs, totalEdits);
+        }
+
+        // Merge additions (surviving prev additions + re-added removed base keys + newly added keys)
+        int totalAdded = survivingPrevAdded + reAddCount + newAdded;
+        String[] mergedAddKs = null;
+        JqValue[] mergedAddVs = null;
+        if (totalAdded > 0) {
+            mergedAddKs = new String[totalAdded];
+            mergedAddVs = new JqValue[totalAdded];
+            int ap = 0;
+            for (int i = 0; i < prevAddedCount; i++) {
+                if (!wAddDeleted[i]) {
+                    mergedAddKs[ap] = wAddKs[i];
+                    mergedAddVs[ap] = wAddVs[i];
+                    ap++;
+                }
+            }
+            // Emit re-added and new keys in their original uKeys order?
+            // Notice reAddKs and unmatched pendUpdKs are disjoint subsets of uKeys; if both are
+            // non-empty, preserve caller order in uKeys so insertion order matches sequential puts.
+            if (reAddCount > 0 && newAdded > 0) {
+                for (int i = 0; i < uCount; i++) {
+                    String k = uKeys[i];
+                    boolean added = false;
+                    for (int r = 0; r < reAddCount; r++) {
+                        if (reAddKs[r] == k) {
+                            mergedAddKs[ap] = k;
+                            mergedAddVs[ap] = uVals[i];
+                            ap++;
+                            added = true;
+                            break;
+                        }
+                    }
+                    if (!added) {
+                        for (int p = 0; p < pendUpdCount; p++) {
+                            if (pUpdIdx[p] < 0 && pendUpdKs[p] == k) {
+                                mergedAddKs[ap] = k;
+                                mergedAddVs[ap] = uVals[i];
+                                ap++;
+                                break;
+                            }
+                        }
+                    }
+                }
+            } else {
+                for (int r = 0; r < reAddCount; r++) {
+                    mergedAddKs[ap] = reAddKs[r];
+                    mergedAddVs[ap] = reAddVs[r];
+                    ap++;
+                }
+                for (int p = 0; p < pendUpdCount; p++) {
+                    if (pUpdIdx[p] < 0) {
+                        mergedAddKs[ap] = pendUpdKs[p];
+                        mergedAddVs[ap] = pendUpdVs[p];
+                        ap++;
+                    }
+                }
+            }
+        }
+
+        int visibleSize = (c.tapeCount - totalRemoved) + totalAdded;
+        if (visibleSize == 0) return EMPTY;
+        if (totalEdits == 0 && totalAdded == 0) {
+            // All overlays cancelled out — restore un-overlaid tape view (compact zero-copy eligible)
+            return createOverlaidTapeObject(c, null, visibleSize);
+        }
+        if (totalEdits == c.tapeCount) {
+            return buildArrayFromFullEdits(mergedEditKs, mergedEditVs, totalEdits,
+                    mergedAddKs, mergedAddVs, totalAdded, visibleSize);
+        }
+        var ov = new TapeOverlay(mergedEditIdxs, mergedEditKs, mergedEditVs, totalRemoved,
+                mergedAddKs, mergedAddVs, totalAdded);
+        return createOverlaidTapeObject(c, ov, visibleSize);
+    }
+
+    private static JqObject createOverlaidTapeObject(ColdState baseCold, TapeOverlay ov, int visibleSize) {
+        ColdState next = new ColdState(baseCold.tapeDoc, baseCold.tapeIdx, baseCold.tapeCount, baseCold.tapeEnd, ov);
+        next.sourceLengthBytes = baseCold.sourceLengthBytes;
+        // Share immutable base tape offset/hash caches when already computed
+        next.tapeKeyOffsets = baseCold.tapeKeyOffsets;
+        next.tapeHashSlots = baseCold.tapeHashSlots;
+        return new JqObject(visibleSize, next);
+    }
+
+    private static JqObject buildArrayFromFullEdits(String[] editKs, JqValue[] editVs, int editCount,
+                                                    String[] addKs, JqValue[] addVs, int addCount,
+                                                    int visibleSize) {
+        String[] ks = new String[visibleSize];
+        JqValue[] vs = new JqValue[visibleSize];
+        int out = 0;
+        for (int i = 0; i < editCount; i++) {
+            if (editVs[i] != null) {
+                ks[out] = editKs[i];
+                vs[out] = editVs[i];
+                out++;
+            }
+        }
+        for (int i = 0; i < addCount; i++) {
+            ks[out] = addKs[i];
+            vs[out] = addVs[i];
+            out++;
+        }
+        return out == 0 ? EMPTY : JqObject.ofArrays(ks, vs, out);
+    }
+
+    /** Insertion-sort small edit arrays in place by ascending {@code idxs}. */
+    private static void sortEditsByBaseKeyIdx(int[] idxs, String[] ks, JqValue[] vs, int n) {
+        for (int i = 1; i < n; i++) {
+            int idx = idxs[i];
+            String k = ks[i];
+            JqValue v = vs[i];
+            int j = i - 1;
+            while (j >= 0 && idxs[j] > idx) {
+                idxs[j + 1] = idxs[j];
+                ks[j + 1] = ks[j];
+                vs[j + 1] = vs[j];
+                j--;
+            }
+            idxs[j + 1] = idx;
+            ks[j + 1] = k;
+            vs[j + 1] = v;
+        }
+    }
+
+    /**
+     * Resolve query keys against a base tape object without interning or
+     * materializing untouched entries. Writes each matched base tape key index
+     * (or {@code -1} if absent) into {@code uOut}/{@code rOut}.
+     */
+    private void resolveKeysOnTape(ColdState c,
+                                   String[] uKeys, int uCount, int[] uOut,
+                                   String[] rKeys, int rCount, int[] rOut) {
+        int totalQueries = uCount + rCount;
+        if (totalQueries == 0) return;
+
+        // Reuse existing hash index, or build it for large overlays on wide tape objects
+        if (c.tapeHashSlots != null || (totalQueries > 16 && c.tapeCount > 128)) {
+            int[] keyOffsets = tapeKeyOffsets(c);
+            int[] slots = tapeHashSlots(c, keyOffsets);
+            for (int i = 0; i < uCount; i++) {
+                uOut[i] = findTapeKeyIdxIndexed(uKeys[i], c, keyOffsets, slots);
+            }
+            for (int i = 0; i < rCount; i++) {
+                rOut[i] = findTapeKeyIdxIndexed(rKeys[i], c, keyOffsets, slots);
+            }
+            return;
+        }
+
+        // Fast single-pass linear tape scan with 64-bit length bitmask:
+        // skips non-matching clean ASCII keys in 3 instructions without touching doc.data.
+        if (uCount > 0) Arrays.fill(uOut, -1);
+        if (rCount > 0) Arrays.fill(rOut, -1);
+        long lenMask = 0L;
+        boolean hasLongQuery = false;
+        boolean allAscii = true;
+        for (int i = 0; i < uCount; i++) {
+            String k = uKeys[i];
+            int kl = k.length();
+            if (kl < 64) lenMask |= 1L << kl;
+            else hasLongQuery = true;
+            if (allAscii) {
+                for (int j = 0; j < kl; j++) {
+                    if (k.charAt(j) >= 0x80) { allAscii = false; break; }
+                }
+            }
+        }
+        for (int i = 0; i < rCount; i++) {
+            String k = rKeys[i];
+            int kl = k.length();
+            if (kl < 64) lenMask |= 1L << kl;
+            else hasLongQuery = true;
+            if (allAscii) {
+                for (int j = 0; j < kl; j++) {
+                    if (k.charAt(j) >= 0x80) { allAscii = false; break; }
+                }
+            }
+        }
+
+        JqDocument doc = c.tapeDoc;
+        long[] tape = doc.tape;
+        byte[] data = doc.data;
+        JqValues.InternSlot[] l1 = null;
+        int remaining = totalQueries;
+        int i = c.tapeIdx + 1;
+        int end = c.tapeEnd;
+        while (i < end && remaining > 0) {
+            long kw = tape[i];
+            int tag = (int) (kw >>> 60);
+            if (tag == JqDocument.TAG_SKIP) {
+                i = (int) (kw & JqDocument.MASK_30);
+                continue;
+            }
+            if (tag == JqDocument.TAG_STRING_CLEAN) {
+                int len = (int) (kw & JqDocument.MASK_29);
+                if (allAscii) {
+                    if (len < 64 ? ((lenMask >>> len) & 1L) == 0L : !hasLongQuery) {
+                        i = JqDocument.skip(tape, i + 1);
+                        continue;
+                    }
+                    int start = (int) ((kw >>> 29) & JqDocument.MASK_31);
+                    boolean matched = false;
+                    for (int q = 0; q < uCount; q++) {
+                        if (uOut[q] < 0 && asciiBytesEqual(uKeys[q], data, start, len)) {
+                            uOut[q] = i;
+                            remaining--;
+                            matched = true;
+                            break;
+                        }
+                    }
+                    if (!matched) {
+                        for (int q = 0; q < rCount; q++) {
+                            if (rOut[q] < 0 && asciiBytesEqual(rKeys[q], data, start, len)) {
+                                rOut[q] = i;
+                                remaining--;
+                                break;
+                            }
+                        }
+                    }
+                    i = JqDocument.skip(tape, i + 1);
+                    continue;
+                }
+            }
+            // Escaped key, TAG_LONG_RANGE, or non-ASCII query key: decode canonical key
+            if (l1 == null) l1 = JqValues.internL1();
+            String tk = doc.internKeyAt(i, l1);
+            boolean matched = false;
+            for (int q = 0; q < uCount; q++) {
+                if (uOut[q] < 0 && (tk == uKeys[q] || tk.equals(uKeys[q]))) {
+                    uOut[q] = i;
+                    remaining--;
+                    matched = true;
+                    break;
+                }
+            }
+            if (!matched) {
+                for (int q = 0; q < rCount; q++) {
+                    if (rOut[q] < 0 && (tk == rKeys[q] || tk.equals(rKeys[q]))) {
+                        rOut[q] = i;
+                        remaining--;
+                        break;
+                    }
+                }
+            }
+            int valIdx = JqDocument.skip(tape, i);
+            i = JqDocument.skip(tape, valIdx);
+        }
+    }
+
+    private static boolean asciiBytesEqual(String key, byte[] data, int start, int len) {
+        if (key.length() != len) return false;
+        for (int j = 0; j < len; j++) {
+            if ((byte) key.charAt(j) != data[start + j]) return false;
+        }
+        return true;
+    }
+
+    /**
      * Returns a new JqObject with all fields from {@code other} merged in.
      * Shallow merge: overlapping keys take the value from {@code other},
      * preserving their position from {@code this}. New keys from {@code other}
@@ -587,7 +1543,27 @@ public final class JqObject implements JqValue {
      * ({@link JqValue#multiply}).</p>
      */
     public JqObject merge(JqObject other) {
-        if (isTapeBacked()) return toArrayBacked().merge(other);
+        if (isTapeBacked()) {
+            if (other.size() == 0) return this;
+            if (other.keys != null) {
+                return withOverlay(other.keys, other.values, other.size, null);
+            }
+            if (other.isTapeBacked()) {
+                JqObject arr = other.toArrayBacked();
+                return withOverlay(arr.keys, arr.values, arr.size, null);
+            }
+            Map<String, JqValue> ext = other.cold.externalMap;
+            int n = ext.size();
+            String[] ks = new String[n];
+            JqValue[] vs = new JqValue[n];
+            int idx = 0;
+            for (var e : ext.entrySet()) {
+                ks[idx] = e.getKey();
+                vs[idx] = e.getValue();
+                idx++;
+            }
+            return withOverlay(ks, vs, n, null);
+        }
         if (other.isTapeBacked()) other = other.toArrayBacked();
         if (other.keys != null ? other.size == 0 : other.cold.externalMap.isEmpty()) return this;
         if (this.keys != null ? this.size == 0 : this.cold.externalMap.isEmpty()) return other;
@@ -984,7 +1960,7 @@ public final class JqObject implements JqValue {
     public int size() {
         if (keys != null) return size;
         ColdState c = cold;
-        return c.tapeDoc != null ? c.tapeCount : c.externalMap.size();
+        return c.tapeDoc != null ? size : c.externalMap.size();
     }
 
     /**
@@ -995,12 +1971,19 @@ public final class JqObject implements JqValue {
      * @throws IndexOutOfBoundsException if index is out of range
      */
     public String keyAt(int index) {
-        if (keys != null) return keys[index];
+        if (keys != null) return keys[Objects.checkIndex(index, size)];
         ColdState c = cold;
         if (c.tapeDoc != null) {
-            int[] keyOffsets = tapeKeyOffsets(c);
-            if (index < 0 || index >= keyOffsets.length) throw new IndexOutOfBoundsException(index);
-            return c.tapeDoc.internKeyAt(keyOffsets[index]);
+            if (index < 0 || index >= size) throw new IndexOutOfBoundsException(index);
+            TapeOverlay ov = c.overlay;
+            if (ov == null) {
+                return c.tapeDoc.internKeyAt(tapeKeyOffsets(c)[index]);
+            }
+            int liveBase = c.tapeCount - ov.removedCount;
+            if (index >= liveBase) return ov.addedKeys[index - liveBase];
+            int keyIdx = liveBaseKeyOffsets(c, ov)[index];
+            int e = ov.findEditByBaseKeyIdx(keyIdx);
+            return e >= 0 ? ov.editKeys[e] : c.tapeDoc.internKeyAt(keyIdx);
         }
         // Map-backed: iterate to index (rare path — only for adapter-wrapped objects)
         int i = 0;
@@ -1019,13 +2002,21 @@ public final class JqObject implements JqValue {
      * @throws IndexOutOfBoundsException if index is out of range
      */
     public JqValue valueAt(int index) {
-        if (values != null) return values[index];
+        if (values != null) return values[Objects.checkIndex(index, size)];
         ColdState c = cold;
         if (c.tapeDoc != null) {
-            int[] keyOffsets = tapeKeyOffsets(c);
-            if (index < 0 || index >= keyOffsets.length) throw new IndexOutOfBoundsException(index);
-            long[] tape = c.tapeDoc.tape;
-            return c.tapeDoc.materializeLazyAt(JqDocument.skip(tape, keyOffsets[index]));
+            if (index < 0 || index >= size) throw new IndexOutOfBoundsException(index);
+            TapeOverlay ov = c.overlay;
+            if (ov == null) {
+                int keyIdx = tapeKeyOffsets(c)[index];
+                return c.tapeDoc.materializeLazyAt(JqDocument.skip(c.tapeDoc.tape, keyIdx));
+            }
+            int liveBase = c.tapeCount - ov.removedCount;
+            if (index >= liveBase) return ov.addedValues[index - liveBase];
+            int keyIdx = liveBaseKeyOffsets(c, ov)[index];
+            int e = ov.findEditByBaseKeyIdx(keyIdx);
+            if (e >= 0) return ov.editValues[e];
+            return c.tapeDoc.materializeLazyAt(JqDocument.skip(c.tapeDoc.tape, keyIdx));
         }
         // Map-backed: iterate to index (rare path — only for adapter-wrapped objects)
         int i = 0;
@@ -1051,6 +2042,30 @@ public final class JqObject implements JqValue {
      */
     long estimateSerializedBytes(int depth) {
         ColdState c = this.cold;
+        if (c != null && c.tapeDoc != null && c.overlay != null) {
+            long baseEst = c.sourceLengthBytes > 0
+                    ? c.sourceLengthBytes : c.tapeDoc.estimateTapeBytes(c.tapeIdx);
+            TapeOverlay ov = c.overlay;
+            long delta = 0L;
+            int nextDepth = depth > 0 ? depth - 1 : 0;
+            for (int i = 0; i < ov.addedCount; i++) {
+                delta += ov.addedKeys[i].length() + 4L + JqValues.estimateBytes(ov.addedValues[i], nextDepth);
+            }
+            if (ov.editBaseKeyIdx != null) {
+                long[] tape = c.tapeDoc.tape;
+                for (int i = 0; i < ov.editBaseKeyIdx.length; i++) {
+                    int keyIdx = ov.editBaseKeyIdx[i];
+                    long oldEst = c.tapeDoc.estimateTapeBytes(JqDocument.skip(tape, keyIdx));
+                    JqValue repl = ov.editValues[i];
+                    if (repl != null) {
+                        delta += JqValues.estimateBytes(repl, nextDepth) - oldEst;
+                    } else {
+                        delta -= (ov.editKeys[i].length() + 4L + oldEst);
+                    }
+                }
+            }
+            return Math.max(2L, baseEst + delta);
+        }
         if (c != null && c.sourceLengthBytes > 0) return c.sourceLengthBytes;
         if (keys == null) {
             if (c != null && c.tapeDoc != null) {
@@ -1094,7 +2109,8 @@ public final class JqObject implements JqValue {
     JqDocument compactTapeDoc() {
         if (keys != null) return null;
         ColdState c = cold;
-        return c != null && c.tapeDoc != null && c.tapeDoc.compactLayout ? c.tapeDoc : null;
+        return c != null && c.tapeDoc != null && c.overlay == null && c.tapeDoc.compactLayout
+                ? c.tapeDoc : null;
     }
 
     /** Package-private: tape index when {@link #compactTapeDoc()} is non-null. */
@@ -1113,9 +2129,37 @@ public final class JqObject implements JqValue {
                 JqDocument doc = c.tapeDoc;
                 long[] tape = doc.tape;
                 JqValues.InternSlot[] l1 = JqValues.internL1();
-                for (int keyIdx : tapeKeyOffsets(c)) {
-                    String key = doc.internKeyAt(keyIdx, l1);
-                    action.accept(key, doc.materializeLazyAt(JqDocument.skip(tape, keyIdx)));
+                TapeOverlay ov = c.overlay;
+                if (ov == null) {
+                    for (int keyIdx : tapeKeyOffsets(c)) {
+                        String key = doc.internKeyAt(keyIdx, l1);
+                        action.accept(key, doc.materializeLazyAt(JqDocument.skip(tape, keyIdx)));
+                    }
+                } else {
+                    int[] editIdxs = ov.editBaseKeyIdx;
+                    int editCount = editIdxs == null ? 0 : editIdxs.length;
+                    int editPos = 0;
+                    int i = c.tapeIdx + 1;
+                    int end = c.tapeEnd;
+                    while (i < end) {
+                        long kw = tape[i];
+                        if (JqDocument.tagOf(kw) == JqDocument.TAG_SKIP) {
+                            i = (int) (kw & JqDocument.MASK_30);
+                            continue;
+                        }
+                        int valIdx = JqDocument.skip(tape, i);
+                        if (editPos < editCount && i == editIdxs[editPos]) {
+                            JqValue repl = ov.editValues[editPos];
+                            if (repl != null) action.accept(ov.editKeys[editPos], repl);
+                            editPos++;
+                        } else {
+                            action.accept(doc.internKeyAt(i, l1), doc.materializeLazyAt(valIdx));
+                        }
+                        i = JqDocument.skip(tape, valIdx);
+                    }
+                    for (int a = 0; a < ov.addedCount; a++) {
+                        action.accept(ov.addedKeys[a], ov.addedValues[a]);
+                    }
                 }
             } else {
                 c.externalMap.forEach(action);
@@ -1141,12 +2185,41 @@ public final class JqObject implements JqValue {
         if (keys == null) {
             ColdState c = cold;
             if (c.tapeDoc != null) {
-                int[] keyOffsets = tapeKeyOffsets(c);
-                var list = new java.util.ArrayList<JqValue>(keyOffsets.length);
                 JqDocument doc = c.tapeDoc;
                 long[] tape = doc.tape;
-                for (int keyIdx : keyOffsets) {
-                    list.add(doc.materializeLazyAt(JqDocument.skip(tape, keyIdx)));
+                TapeOverlay ov = c.overlay;
+                if (ov == null) {
+                    int[] keyOffsets = tapeKeyOffsets(c);
+                    var list = new java.util.ArrayList<JqValue>(keyOffsets.length);
+                    for (int keyIdx : keyOffsets) {
+                        list.add(doc.materializeLazyAt(JqDocument.skip(tape, keyIdx)));
+                    }
+                    return list;
+                }
+                var list = new java.util.ArrayList<JqValue>(this.size);
+                int[] editIdxs = ov.editBaseKeyIdx;
+                int editCount = editIdxs == null ? 0 : editIdxs.length;
+                int editPos = 0;
+                int i = c.tapeIdx + 1;
+                int end = c.tapeEnd;
+                while (i < end) {
+                    long kw = tape[i];
+                    if (JqDocument.tagOf(kw) == JqDocument.TAG_SKIP) {
+                        i = (int) (kw & JqDocument.MASK_30);
+                        continue;
+                    }
+                    int valIdx = JqDocument.skip(tape, i);
+                    if (editPos < editCount && i == editIdxs[editPos]) {
+                        JqValue repl = ov.editValues[editPos];
+                        if (repl != null) list.add(repl);
+                        editPos++;
+                    } else {
+                        list.add(doc.materializeLazyAt(valIdx));
+                    }
+                    i = JqDocument.skip(tape, valIdx);
+                }
+                for (int a = 0; a < ov.addedCount; a++) {
+                    list.add(ov.addedValues[a]);
                 }
                 return list;
             }
@@ -1247,8 +2320,8 @@ public final class JqObject implements JqValue {
         if (ks == null) {
             ColdState c = cold;
             if (c.tapeDoc != null) {
-                int idx = findTapeValueIdx(key, c);
-                return idx >= 0 ? Optional.of(c.tapeDoc.materializeLazyAt(idx)) : Optional.empty();
+                JqValue v = tapeGetOrNull(key, c);
+                return v != null ? Optional.of(v) : Optional.empty();
             }
             // External maps (lazy adapters) never store Java null — JqNull.NULL is used instead.
             // If get() returns null, the key does not exist.
@@ -1266,7 +2339,7 @@ public final class JqObject implements JqValue {
         String[] ks = this.keys;
         if (ks == null) {
             ColdState c = cold;
-            if (c.tapeDoc != null) return findTapeValueIdx(key, c) >= 0;
+            if (c.tapeDoc != null) return tapeHas(key, c);
             return c.externalMap.containsKey(key);
         }
         if (size == 0) return false;
@@ -1534,14 +2607,45 @@ public final class JqObject implements JqValue {
             if (keys == null) {
                 ColdState tc = this.cold;
                 if (tc != null && tc.tapeDoc != null) {
-                    int[] keyOffsets = tapeKeyOffsets(tc);
-                    String[] arr = new String[keyOffsets.length];
                     JqDocument doc = tc.tapeDoc;
                     JqValues.InternSlot[] l1 = JqValues.internL1();
-                    for (int k = 0; k < keyOffsets.length; k++) {
-                        arr[k] = doc.internKeyAt(keyOffsets[k], l1);
+                    TapeOverlay ov = tc.overlay;
+                    if (ov == null) {
+                        int[] keyOffsets = tapeKeyOffsets(tc);
+                        String[] arr = new String[keyOffsets.length];
+                        for (int k = 0; k < keyOffsets.length; k++) {
+                            arr[k] = doc.internKeyAt(keyOffsets[k], l1);
+                        }
+                        cached = arr;
+                    } else {
+                        String[] arr = new String[this.size];
+                        int[] editIdxs = ov.editBaseKeyIdx;
+                        int editCount = editIdxs == null ? 0 : editIdxs.length;
+                        int editPos = 0;
+                        int out = 0;
+                        long[] tape = doc.tape;
+                        int i = tc.tapeIdx + 1;
+                        int end = tc.tapeEnd;
+                        while (i < end) {
+                            long kw = tape[i];
+                            if (JqDocument.tagOf(kw) == JqDocument.TAG_SKIP) {
+                                i = (int) (kw & JqDocument.MASK_30);
+                                continue;
+                            }
+                            if (editPos < editCount && i == editIdxs[editPos]) {
+                                if (ov.editValues[editPos] != null) arr[out++] = ov.editKeys[editPos];
+                                editPos++;
+                            } else {
+                                arr[out++] = doc.internKeyAt(i, l1);
+                            }
+                            int valIdx = JqDocument.skip(tape, i);
+                            i = JqDocument.skip(tape, valIdx);
+                        }
+                        for (int a = 0; a < ov.addedCount; a++) {
+                            arr[out++] = ov.addedKeys[a];
+                        }
+                        cached = arr;
                     }
-                    cached = arr;
                 } else {
                     cached = c.externalMap.keySet().toArray(new String[0]);
                 }
@@ -1561,7 +2665,7 @@ public final class JqObject implements JqValue {
     @Override
     public String toJsonString() {
         if (keys != null ? size == 0
-                : (cold.tapeDoc != null ? cold.tapeCount == 0 : cold.externalMap.isEmpty())) return "{}";
+                : (cold.tapeDoc != null ? size == 0 : cold.externalMap.isEmpty())) return "{}";
         return JqValues.serialize(this);
     }
 
@@ -1607,7 +2711,14 @@ public final class JqObject implements JqValue {
         if (keys == null) {
             ColdState c = cold;
             if (c.tapeDoc != null) {
-                c.tapeDoc.appendValueToBytes(out, c.tapeIdx);
+                TapeOverlay ov = c.overlay;
+                if (ov == null) {
+                    c.tapeDoc.appendValueToBytes(out, c.tapeIdx);
+                } else {
+                    c.tapeDoc.appendTapeOverlayToBytes(out, c.tapeIdx,
+                            ov.editBaseKeyIdx, ov.editValues,
+                            ov.addedKeys, ov.addedValues, ov.addedCount);
+                }
             } else {
                 appendFromMapBytes(out);
             }
@@ -1681,7 +2792,7 @@ public final class JqObject implements JqValue {
         out.writeByte('}');
     }
 
-    private static void appendValueBytes(BytOutput out, JqValue v) {
+    static void appendValueBytes(BytOutput out, JqValue v) {
         // Type-specialized dispatch (same pattern as appendTo)
         if (v instanceof JqString s) s.appendToBytes(out);
         else if (v instanceof JqNumber n) n.appendToBytes(out);
@@ -1690,13 +2801,43 @@ public final class JqObject implements JqValue {
         else v.appendToBytes(out);
     }
 
+    static void appendKeyAndValueBytes(BytOutput out, String key, JqValue value, boolean comma) {
+        byte[] kb = comma ? JqValues.internedCommaJsonKeyBytes(key) : JqValues.internedJsonKeyBytes(key);
+        if (kb != null) {
+            out.writeKey(kb);
+        } else {
+            if (comma) out.writeByte(',');
+            out.writeByte('"');
+            out.escapeJsonToBytes(key);
+            out.writeByte('"');
+            out.writeByte(':');
+        }
+        appendValueBytes(out, value);
+    }
+
+    private static void appendKeyTo(StringBuilder sb, String key, boolean comma) {
+        if (comma) sb.append(',');
+        String jsonKey = JqValues.internedJsonKey(key);
+        if (jsonKey != null) {
+            sb.append(jsonKey);
+        } else {
+            sb.append('"');
+            JqString.escapeJson(key, sb);
+            sb.append("\":");
+        }
+    }
+
     private void appendTapeTo(StringBuilder sb, ColdState c) {
         sb.append('{');
         JqDocument doc = c.tapeDoc;
         long[] tape = doc.tape;
         int end = c.tapeEnd;
         JqValues.InternSlot[] l1 = JqValues.internL1();
-        boolean first = true;
+        TapeOverlay ov = c.overlay;
+        int[] editIdxs = ov == null ? null : ov.editBaseKeyIdx;
+        int editCount = editIdxs == null ? 0 : editIdxs.length;
+        int editPos = 0;
+        boolean emittedAny = false;
         int i = c.tapeIdx + 1;
         while (i < end) {
             long kw = tape[i];
@@ -1704,20 +2845,28 @@ public final class JqObject implements JqValue {
                 i = (int) (kw & JqDocument.MASK_30);
                 continue;
             }
-            if (!first) sb.append(',');
-            first = false;
-            String key = doc.internKeyAt(i, l1);
-            String jsonKey = JqValues.internedJsonKey(key);
-            if (jsonKey != null) {
-                sb.append(jsonKey);
-            } else {
-                sb.append('"');
-                JqString.escapeJson(key, sb);
-                sb.append("\":");
-            }
             int valIdx = JqDocument.skip(tape, i);
-            doc.materializeLazyAt(valIdx).appendTo(sb);
+            if (editPos < editCount && i == editIdxs[editPos]) {
+                JqValue repl = ov.editValues[editPos];
+                if (repl != null) {
+                    appendKeyTo(sb, ov.editKeys[editPos], emittedAny);
+                    repl.appendTo(sb);
+                    emittedAny = true;
+                }
+                editPos++;
+            } else {
+                appendKeyTo(sb, doc.internKeyAt(i, l1), emittedAny);
+                doc.materializeLazyAt(valIdx).appendTo(sb);
+                emittedAny = true;
+            }
             i = JqDocument.skip(tape, valIdx);
+        }
+        if (ov != null) {
+            for (int a = 0; a < ov.addedCount; a++) {
+                appendKeyTo(sb, ov.addedKeys[a], emittedAny);
+                ov.addedValues[a].appendTo(sb);
+                emittedAny = true;
+            }
         }
         sb.append('}');
     }
@@ -1886,22 +3035,21 @@ public final class JqObject implements JqValue {
         @Override
         public JqValue get(Object key) {
             if (key instanceof String k) {
-                int idx = findTapeValueIdx(k, cold);
-                if (idx >= 0) return cold.tapeDoc.materializeLazyAt(idx);
+                return tapeGetOrNull(k, cold);
             }
             return null; // Map contract: null for missing, not JqNull
         }
 
         @Override
         public boolean containsKey(Object key) {
-            return key instanceof String k && findTapeValueIdx(k, cold) >= 0;
+            return key instanceof String k && tapeHas(k, cold);
         }
 
         @Override
-        public int size() { return cold.tapeCount; }
+        public int size() { return JqObject.this.size; }
 
         @Override
-        public boolean isEmpty() { return cold.tapeCount == 0; }
+        public boolean isEmpty() { return JqObject.this.size == 0; }
 
         @Override
         public void forEach(java.util.function.BiConsumer<? super String, ? super JqValue> action) {
@@ -1921,32 +3069,91 @@ public final class JqObject implements JqValue {
             return new AbstractSet<>() {
                 @Override
                 public Iterator<Entry<String, JqValue>> iterator() {
+                    TapeOverlay ov = cold.overlay;
+                    if (ov == null) {
+                        return new Iterator<>() {
+                            final JqDocument doc = cold.tapeDoc;
+                            final long[] tape = doc.tape;
+                            final int end = cold.tapeEnd;
+                            final JqValues.InternSlot[] l1 = JqValues.internL1();
+                            int pos = skipDead(doc.tape, cold.tapeIdx + 1, cold.tapeEnd);
+
+                            @Override public boolean hasNext() {
+                                return pos < end;
+                            }
+
+                            @Override public Entry<String, JqValue> next() {
+                                int p = pos;
+                                if (p >= end) throw new java.util.NoSuchElementException();
+                                String key = doc.internKeyAt(p, l1);
+                                int valIdx = JqDocument.skip(tape, p);
+                                JqValue value = doc.materializeLazyAt(valIdx);
+                                int next = JqDocument.skip(tape, valIdx);
+                                pos = (next < end && JqDocument.tagOf(tape[next]) == JqDocument.TAG_SKIP)
+                                        ? skipDead(tape, next, end) : next;
+                                return Map.entry(key, value);
+                            }
+                        };
+                    }
                     return new Iterator<>() {
                         final JqDocument doc = cold.tapeDoc;
                         final long[] tape = doc.tape;
                         final int end = cold.tapeEnd;
                         final JqValues.InternSlot[] l1 = JqValues.internL1();
-                        int pos = skipDead(doc.tape, cold.tapeIdx + 1, cold.tapeEnd);
+                        final int[] editIdxs = ov.editBaseKeyIdx;
+                        final int editCount = editIdxs == null ? 0 : editIdxs.length;
+                        int editPos;
+                        int pos = advanceToLive(cold.tapeIdx + 1);
+                        int addedPos;
+
+                        private int advanceToLive(int p) {
+                            while (p < end) {
+                                long kw = tape[p];
+                                if (JqDocument.tagOf(kw) == JqDocument.TAG_SKIP) {
+                                    p = (int) (kw & JqDocument.MASK_30);
+                                    continue;
+                                }
+                                if (editPos < editCount && p == editIdxs[editPos] && ov.editValues[editPos] == null) {
+                                    editPos++;
+                                    p = JqDocument.skip(tape, JqDocument.skip(tape, p));
+                                    continue;
+                                }
+                                break;
+                            }
+                            return p;
+                        }
 
                         @Override public boolean hasNext() {
-                            return pos < end;
+                            return pos < end || addedPos < ov.addedCount;
                         }
 
                         @Override public Entry<String, JqValue> next() {
-                            int p = pos;
-                            if (p >= end) throw new java.util.NoSuchElementException();
-                            String key = doc.internKeyAt(p, l1);
-                            int valIdx = JqDocument.skip(tape, p);
-                            JqValue value = doc.materializeLazyAt(valIdx);
-                            int next = JqDocument.skip(tape, valIdx);
-                            pos = (next < end && JqDocument.tagOf(tape[next]) == JqDocument.TAG_SKIP)
-                                    ? skipDead(tape, next, end) : next;
-                            return Map.entry(key, value);
+                            if (pos < end) {
+                                int p = pos;
+                                int valIdx = JqDocument.skip(tape, p);
+                                String key;
+                                JqValue value;
+                                if (editPos < editCount && p == editIdxs[editPos]) {
+                                    key = ov.editKeys[editPos];
+                                    value = ov.editValues[editPos];
+                                    editPos++;
+                                } else {
+                                    key = doc.internKeyAt(p, l1);
+                                    value = doc.materializeLazyAt(valIdx);
+                                }
+                                pos = advanceToLive(JqDocument.skip(tape, valIdx));
+                                return Map.entry(key, value);
+                            }
+                            if (addedPos < ov.addedCount) {
+                                int a = addedPos++;
+                                return Map.entry(ov.addedKeys[a], ov.addedValues[a]);
+                            }
+                            throw new java.util.NoSuchElementException();
                         }
                     };
                 }
 
-                @Override public int size() { return cold.tapeCount; }
+                @Override public int size() { return JqObject.this.size; }
             };
         }
 
@@ -1955,32 +3162,87 @@ public final class JqObject implements JqValue {
             return new AbstractSet<>() {
                 @Override
                 public Iterator<String> iterator() {
+                    TapeOverlay ov = cold.overlay;
+                    if (ov == null) {
+                        return new Iterator<>() {
+                            final JqDocument doc = cold.tapeDoc;
+                            final long[] tape = doc.tape;
+                            final int end = cold.tapeEnd;
+                            final JqValues.InternSlot[] l1 = JqValues.internL1();
+                            int pos = skipDead(doc.tape, cold.tapeIdx + 1, cold.tapeEnd);
+
+                            @Override public boolean hasNext() {
+                                return pos < end;
+                            }
+
+                            @Override public String next() {
+                                int p = pos;
+                                if (p >= end) throw new java.util.NoSuchElementException();
+                                String key = doc.internKeyAt(p, l1);
+                                int valIdx = JqDocument.skip(tape, p);
+                                int next = JqDocument.skip(tape, valIdx);
+                                pos = (next < end && JqDocument.tagOf(tape[next]) == JqDocument.TAG_SKIP)
+                                        ? skipDead(tape, next, end) : next;
+                                return key;
+                            }
+                        };
+                    }
                     return new Iterator<>() {
                         final JqDocument doc = cold.tapeDoc;
                         final long[] tape = doc.tape;
                         final int end = cold.tapeEnd;
                         final JqValues.InternSlot[] l1 = JqValues.internL1();
-                        int pos = skipDead(doc.tape, cold.tapeIdx + 1, cold.tapeEnd);
+                        final int[] editIdxs = ov.editBaseKeyIdx;
+                        final int editCount = editIdxs == null ? 0 : editIdxs.length;
+                        int editPos;
+                        int pos = advanceToLive(cold.tapeIdx + 1);
+                        int addedPos;
+
+                        private int advanceToLive(int p) {
+                            while (p < end) {
+                                long kw = tape[p];
+                                if (JqDocument.tagOf(kw) == JqDocument.TAG_SKIP) {
+                                    p = (int) (kw & JqDocument.MASK_30);
+                                    continue;
+                                }
+                                if (editPos < editCount && p == editIdxs[editPos] && ov.editValues[editPos] == null) {
+                                    editPos++;
+                                    p = JqDocument.skip(tape, JqDocument.skip(tape, p));
+                                    continue;
+                                }
+                                break;
+                            }
+                            return p;
+                        }
 
                         @Override public boolean hasNext() {
-                            return pos < end;
+                            return pos < end || addedPos < ov.addedCount;
                         }
 
                         @Override public String next() {
-                            int p = pos;
-                            if (p >= end) throw new java.util.NoSuchElementException();
-                            String key = doc.internKeyAt(p, l1);
-                            int valIdx = JqDocument.skip(tape, p);
-                            int next = JqDocument.skip(tape, valIdx);
-                            pos = (next < end && JqDocument.tagOf(tape[next]) == JqDocument.TAG_SKIP)
-                                    ? skipDead(tape, next, end) : next;
-                            return key;
+                            if (pos < end) {
+                                int p = pos;
+                                int valIdx = JqDocument.skip(tape, p);
+                                String key;
+                                if (editPos < editCount && p == editIdxs[editPos]) {
+                                    key = ov.editKeys[editPos];
+                                    editPos++;
+                                } else {
+                                    key = doc.internKeyAt(p, l1);
+                                }
+                                pos = advanceToLive(JqDocument.skip(tape, valIdx));
+                                return key;
+                            }
+                            if (addedPos < ov.addedCount) {
+                                return ov.addedKeys[addedPos++];
+                            }
+                            throw new java.util.NoSuchElementException();
                         }
                     };
                 }
 
-                @Override public int size() { return cold.tapeCount; }
-                @Override public boolean contains(Object o) { return o instanceof String k && findTapeValueIdx(k, cold) >= 0; }
+                @Override public int size() { return JqObject.this.size; }
+                @Override public boolean contains(Object o) { return o instanceof String k && tapeHas(k, cold); }
             };
         }
 
@@ -1989,30 +3251,84 @@ public final class JqObject implements JqValue {
             return new AbstractCollection<>() {
                 @Override
                 public Iterator<JqValue> iterator() {
+                    TapeOverlay ov = cold.overlay;
+                    if (ov == null) {
+                        return new Iterator<>() {
+                            final JqDocument doc = cold.tapeDoc;
+                            final long[] tape = doc.tape;
+                            final int end = cold.tapeEnd;
+                            int pos = skipDead(doc.tape, cold.tapeIdx + 1, cold.tapeEnd);
+
+                            @Override public boolean hasNext() {
+                                return pos < end;
+                            }
+
+                            @Override public JqValue next() {
+                                int p = pos;
+                                if (p >= end) throw new java.util.NoSuchElementException();
+                                int valIdx = JqDocument.skip(tape, p);
+                                JqValue value = doc.materializeLazyAt(valIdx);
+                                int next = JqDocument.skip(tape, valIdx);
+                                pos = (next < end && JqDocument.tagOf(tape[next]) == JqDocument.TAG_SKIP)
+                                        ? skipDead(tape, next, end) : next;
+                                return value;
+                            }
+                        };
+                    }
                     return new Iterator<>() {
                         final JqDocument doc = cold.tapeDoc;
                         final long[] tape = doc.tape;
                         final int end = cold.tapeEnd;
-                        int pos = skipDead(doc.tape, cold.tapeIdx + 1, cold.tapeEnd);
+                        final int[] editIdxs = ov.editBaseKeyIdx;
+                        final int editCount = editIdxs == null ? 0 : editIdxs.length;
+                        int editPos;
+                        int pos = advanceToLive(cold.tapeIdx + 1);
+                        int addedPos;
+
+                        private int advanceToLive(int p) {
+                            while (p < end) {
+                                long kw = tape[p];
+                                if (JqDocument.tagOf(kw) == JqDocument.TAG_SKIP) {
+                                    p = (int) (kw & JqDocument.MASK_30);
+                                    continue;
+                                }
+                                if (editPos < editCount && p == editIdxs[editPos] && ov.editValues[editPos] == null) {
+                                    editPos++;
+                                    p = JqDocument.skip(tape, JqDocument.skip(tape, p));
+                                    continue;
+                                }
+                                break;
+                            }
+                            return p;
+                        }
 
                         @Override public boolean hasNext() {
-                            return pos < end;
+                            return pos < end || addedPos < ov.addedCount;
                         }
 
                         @Override public JqValue next() {
-                            int p = pos;
-                            if (p >= end) throw new java.util.NoSuchElementException();
-                            int valIdx = JqDocument.skip(tape, p);
-                            JqValue value = doc.materializeLazyAt(valIdx);
-                            int next = JqDocument.skip(tape, valIdx);
-                            pos = (next < end && JqDocument.tagOf(tape[next]) == JqDocument.TAG_SKIP)
-                                    ? skipDead(tape, next, end) : next;
-                            return value;
+                            if (pos < end) {
+                                int p = pos;
+                                int valIdx = JqDocument.skip(tape, p);
+                                JqValue value;
+                                if (editPos < editCount && p == editIdxs[editPos]) {
+                                    value = ov.editValues[editPos];
+                                    editPos++;
+                                } else {
+                                    value = doc.materializeLazyAt(valIdx);
+                                }
+                                pos = advanceToLive(JqDocument.skip(tape, valIdx));
+                                return value;
+                            }
+                            if (addedPos < ov.addedCount) {
+                                return ov.addedValues[addedPos++];
+                            }
+                            throw new java.util.NoSuchElementException();
                         }
                     };
                 }
 
-                @Override public int size() { return cold.tapeCount; }
+                @Override public int size() { return JqObject.this.size; }
             };
         }
     }
@@ -2057,6 +3373,7 @@ public final class JqObject implements JqValue {
                         int pos = 0;
                         @Override public boolean hasNext() { return pos < size; }
                         @Override public Entry<String, JqValue> next() {
+                            if (pos >= size) throw new java.util.NoSuchElementException();
                             var e = Map.entry(keys[pos], values[pos]);
                             pos++;
                             return e;
@@ -2075,7 +3392,10 @@ public final class JqObject implements JqValue {
                     return new Iterator<>() {
                         int pos = 0;
                         @Override public boolean hasNext() { return pos < size; }
-                        @Override public String next() { return keys[pos++]; }
+                        @Override public String next() {
+                            if (pos >= size) throw new java.util.NoSuchElementException();
+                            return keys[pos++];
+                        }
                     };
                 }
                 @Override public int size() { return size; }
@@ -2091,7 +3411,10 @@ public final class JqObject implements JqValue {
                     return new Iterator<>() {
                         int pos = 0;
                         @Override public boolean hasNext() { return pos < size; }
-                        @Override public JqValue next() { return values[pos++]; }
+                        @Override public JqValue next() {
+                            if (pos >= size) throw new java.util.NoSuchElementException();
+                            return values[pos++];
+                        }
                     };
                 }
                 @Override public int size() { return size; }
