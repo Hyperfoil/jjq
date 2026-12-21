@@ -20,6 +20,7 @@ import java.util.Objects;
  */
 public final class BytOutput {
 
+    private static final byte[] EMPTY_BYTES = new byte[0];
     private static final byte[] NULL_BYTES = {'n', 'u', 'l', 'l'};
     private static final byte[] TRUE_BYTES = {'t', 'r', 'u', 'e'};
     private static final byte[] FALSE_BYTES = {'f', 'a', 'l', 's', 'e'};
@@ -160,6 +161,47 @@ public final class BytOutput {
         hotKeys = null;
         hotPrefixes = null;
         keyPrefixRing = null;
+    }
+
+    /**
+     * Reset a pooled buffer and lazily restore a default backing array if a
+     * previous oversized zero-copy handoff detached {@code buf} via
+     * {@link #detachBuffer()}.
+     */
+    void resetPooled(int defaultCapacity) {
+        if (buf.length == 0) {
+            buf = new byte[defaultCapacity];
+        }
+        reset();
+    }
+
+    /**
+     * Swap the backing array for a caller-owned target while keeping retained
+     * scratches ({@code charScratch}, {@code numberScratch}) warm; returns the
+     * previous backing array for {@link #restoreBuffer(byte[])}.
+     */
+    byte[] swapBuffer(byte[] target) {
+        byte[] prev = this.buf;
+        this.buf = target;
+        reset();
+        return prev;
+    }
+
+    /** Restore a previously swapped backing array and clear per-call caches. */
+    void restoreBuffer(byte[] prev) {
+        this.buf = prev;
+        reset();
+    }
+
+    /**
+     * Detach an oversized backing array handed off zero-copy to a caller,
+     * replacing {@code buf} with a zero-length sentinel so this
+     * {@code BytOutput} (and its warm {@code charScratch}/{@code numberScratch})
+     * stays pooled without allocating an eager replacement buffer.
+     */
+    void detachBuffer() {
+        this.buf = EMPTY_BYTES;
+        reset();
     }
 
     /** Promote the first-seen {@code hotKeys} array on its second sighting. */
@@ -586,7 +628,7 @@ public final class BytOutput {
      * constant divisions (multiply-shift after JIT), zero for values
      * below 100. Does not modify the argument.
      */
-    private static int longDigitCount(long v) {
+    static int longDigitCount(long v) {
         int digits = 1;
         if (v >= 100_000_000_000_000L) { v /= 100_000_000_000_000L; digits += 14; }
         if (v >= 100_000_000L)         { v /= 100_000_000L;         digits += 8; }

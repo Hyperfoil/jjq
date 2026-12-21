@@ -28,6 +28,11 @@ public final class JqValues {
     private static final int MAX_SERIALIZE_DEPTH = 10001;
     private static final int SERIALIZE_BUFFER_INIT = 8192;
     private static final int SERIALIZE_BUFFER_MAX_RETAINED = 1024 * 1024; // 1MB
+    // Cap on extrapolated structural size hints (issue #331) so skewed or
+    // adversarial arrays cannot trigger excessive pre-allocation while still
+    // sizing typical 1-16 MB programmatic payloads in a single allocation.
+    private static final long MAX_EXTRAPOLATED_HINT = 16L * 1024 * 1024;
+    private static final int MAX_STRUCTURAL_HINT = Integer.MAX_VALUE - 64;
 
     // ========================================================================
     //  Field name interning (issue #10)
@@ -785,7 +790,7 @@ public final class JqValues {
      */
     public static BytOutput acquireByteBuffer() {
         BytOutput out = BYTE_SERIALIZER_BUFFER.acquireExclusive();
-        out.reset();
+        out.resetPooled(SERIALIZE_BUFFER_INIT);
         return out;
     }
 
@@ -999,6 +1004,75 @@ public final class JqValues {
     }
 
     /**
+     * Add headroom (+6.25%, min 64 B) to a sampled structural size hint so
+     * normal sampling variance, double formatting, and speculative string
+     * reservations do not trigger a late 2x doubling (issue #331).
+     */
+    static int withHintHeadroom(int hint) {
+        int slack = Math.max(64, hint >>> 4);
+        int cap = hint + slack;
+        return cap > 0 ? cap : hint;
+    }
+
+    private static int pooledHintCapacity(int hint) {
+        int cap = withHintHeadroom(hint);
+        return cap > SERIALIZE_BUFFER_MAX_RETAINED ? SERIALIZE_BUFFER_MAX_RETAINED : cap;
+    }
+
+    /**
+     * O(1) allocation-free structural byte estimate for programmatic containers
+     * and non-compact subtrees when {@link JqValue#estimatedSizeInBytes()} is
+     * unset ({@code <= 1}). Preserves the public {@code estimatedSizeInBytes()}
+     * contract while giving internal serialization paths a pre-sizing target
+     * (issue #331).
+     */
+    static int structuralSizeHint(JqValue value) {
+        if (!(value instanceof JqArray || value instanceof JqObject)) {
+            return 1;
+        }
+        long est = estimateBytes(value, 3);
+        if (est <= 1L) return 1;
+        return est > MAX_STRUCTURAL_HINT ? MAX_STRUCTURAL_HINT : (int) est;
+    }
+
+    static long estimateBytes(JqValue v, int depth) {
+        if (v instanceof JqString s) return s.estimatedSerializedBytes();
+        if (v instanceof JqNumber n) return n.estimatedSerializedBytes();
+        if (v instanceof JqBoolean b) return b.booleanValue() ? 4L : 5L;
+        if (v instanceof JqNull) return 4L;
+        if (v instanceof JqArray a) return a.estimateSerializedBytes(depth);
+        if (v instanceof JqObject o) return o.estimateSerializedBytes(depth);
+        return 1L;
+    }
+
+    static long medianOf3(long a, long b, long c) {
+        return Math.max(Math.min(a, b), Math.min(Math.max(a, b), c));
+    }
+
+    /** Allocation-free 6-compare median of 5 values (exact for all permutations and ties). */
+    static long medianOf5(long a, long b, long c, long d, long e) {
+        long t;
+        if (a > b) { t = a; a = b; b = t; }
+        if (c > d) { t = c; c = d; d = t; }
+        if (a > c) {
+            t = a; a = c; c = t;
+            t = b; b = d; d = t;
+        }
+        // `a` is <= {b, c, d} so it is rank 1 or 2; discard it and take the 2nd smallest of {e, b, c, d}.
+        a = e;
+        if (a > b) { t = a; a = b; b = t; }
+        return a < c ? Math.min(b, c) : Math.min(a, d);
+    }
+
+    static long capExtrapolated(int remaining, long perElem, long minPerElem) {
+        long floor = remaining * minPerElem;
+        long limit = Math.max(floor, MAX_EXTRAPOLATED_HINT);
+        if (perElem <= 0L) return floor;
+        if (perElem > limit / remaining) return limit;
+        return remaining * perElem;
+    }
+
+    /**
      * Capacity for pooled {@link StringBuilder} serialization. When
      * {@code estimate <= SERIALIZE_BUFFER_MAX_RETAINED}, headroom is clamped at
      * {@code SERIALIZE_BUFFER_MAX_RETAINED} so exact-1 MB documents stay retained
@@ -1051,11 +1125,22 @@ public final class JqValues {
             value.appendTo(sb);
             return sb.toString();
         }
+        int hint = estimate > 1 ? 0 : structuralSizeHint(value);
+        if (hint > SERIALIZE_BUFFER_MAX_RETAINED) {
+            StringBuilder sb = new StringBuilder(withHintHeadroom(hint));
+            value.appendTo(sb);
+            return sb.toString();
+        }
         StringBuilder sb = SERIALIZER_BUFFER.acquireExclusive();
         try {
             sb.setLength(0);
             if (estimate > 1) {
                 int cap = stringBuilderCapacity(estimate);
+                if (cap > sb.capacity()) {
+                    sb.ensureCapacity(cap);
+                }
+            } else if (hint > SERIALIZE_BUFFER_INIT) {
+                int cap = pooledHintCapacity(hint);
                 if (cap > sb.capacity()) {
                     sb.ensureCapacity(cap);
                 }
@@ -1098,8 +1183,44 @@ public final class JqValues {
             JqDocument doc = arr.compactTapeDoc();
             if (doc != null && doc.writeCompactTo(arr.compactTapeIdx(), out)) return;
         }
-        SerializedBytes result = serializeToByteOutput(value);
-        out.write(result.data, 0, result.length);
+        int estimate = value.estimatedSizeInBytes();
+        byte[] target = null;
+        int reserveCap = 0;
+        if (estimate > 1) {
+            if (estimate > SERIALIZE_BUFFER_MAX_RETAINED) {
+                target = new byte[withSerializeHeadroom(estimate)];
+            } else if (estimate > SERIALIZE_BUFFER_INIT) {
+                reserveCap = byteBufferCapacity(estimate);
+            }
+        } else {
+            int hint = structuralSizeHint(value);
+            if (hint > SERIALIZE_BUFFER_MAX_RETAINED) {
+                target = new byte[withHintHeadroom(hint)];
+            } else if (hint > SERIALIZE_BUFFER_INIT) {
+                reserveCap = pooledHintCapacity(hint);
+            }
+        }
+        BytOutput buf = BYTE_SERIALIZER_BUFFER.acquireExclusive();
+        byte[] saved = null;
+        try {
+            if (target != null) {
+                saved = buf.swapBuffer(target);
+            } else {
+                buf.resetPooled(SERIALIZE_BUFFER_INIT);
+                if (reserveCap > 0) {
+                    buf.reserveReset(reserveCap);
+                }
+            }
+            value.appendToBytes(buf);
+            out.write(buf.buf, 0, buf.pos);
+        } finally {
+            if (saved != null) {
+                buf.restoreBuffer(saved);
+            } else if (buf.buf.length > SERIALIZE_BUFFER_MAX_RETAINED) {
+                buf.detachBuffer();
+            }
+            BYTE_SERIALIZER_BUFFER.releaseExclusive(buf);
+        }
     }
 
     /**
@@ -1142,11 +1263,34 @@ public final class JqValues {
             value.appendToBytes(out);
             return out.toByteArray();
         }
+        int hint = structuralSizeHint(value);
+        if (hint > SERIALIZE_BUFFER_MAX_RETAINED) {
+            // Exceeds pool retention cap — pre-size a transient buffer while
+            // reusing the pooled BytOutput's warm charScratch/numberScratch.
+            byte[] target = new byte[withHintHeadroom(hint)];
+            BytOutput out = BYTE_SERIALIZER_BUFFER.acquireExclusive();
+            byte[] saved = out.swapBuffer(target);
+            try {
+                value.appendToBytes(out);
+                return out.pos == out.buf.length ? out.buf : java.util.Arrays.copyOf(out.buf, out.pos);
+            } finally {
+                out.restoreBuffer(saved);
+                BYTE_SERIALIZER_BUFFER.releaseExclusive(out);
+            }
+        }
         // Unknown size — use pooled buffer with defensive copy
         BytOutput out = BYTE_SERIALIZER_BUFFER.acquireExclusive();
         try {
-            out.reset();
+            out.resetPooled(SERIALIZE_BUFFER_INIT);
+            if (hint > SERIALIZE_BUFFER_INIT) {
+                out.reserveReset(pooledHintCapacity(hint));
+            }
             value.appendToBytes(out);
+            if (out.buf.length > SERIALIZE_BUFFER_MAX_RETAINED) {
+                byte[] result = out.pos == out.buf.length ? out.buf : java.util.Arrays.copyOf(out.buf, out.pos);
+                out.detachBuffer();
+                return result;
+            }
             return java.util.Arrays.copyOf(out.buf, out.pos);
         } finally {
             BYTE_SERIALIZER_BUFFER.releaseExclusive(out);
@@ -1178,8 +1322,10 @@ public final class JqValues {
      * without allocating or walking the tape. For values with known size
      * ({@link JqValue#estimatedSizeInBytes()} > 1), allocates a pre-sized buffer
      * with modest headroom to avoid 2x doubling on near-exact expansions. For
-     * others, uses the thread-local buffer and copies (same as
-     * {@link #serializeToBytes(JqValue)}).</p>
+     * programmatic containers above {@code 8 KB} or outputs that grow past the
+     * pool retention cap ({@code 1 MB}), hands off the backing buffer directly
+     * without a final {@code Arrays.copyOf} while keeping the pooled
+     * {@link BytOutput} scratches warm.</p>
      *
      * @param value the JqValue to serialize
      * @return read-only buffer and length — the buffer may be larger than length
@@ -1205,9 +1351,41 @@ public final class JqValues {
             value.appendToBytes(out);
             return new SerializedBytes(out.buf, out.pos);
         }
-        // Unknown size — serialize and copy (can't return thread-local buffer)
-        byte[] result = serializeToBytes(value);
-        return new SerializedBytes(result, result.length);
+        int hint = structuralSizeHint(value);
+        if (hint > SERIALIZE_BUFFER_INIT) {
+            // Programmatic container above the default 8 KB pooled size (issue #331):
+            // swap in a pre-sized caller-owned array so we reuse the pooled BytOutput's
+            // warm charScratch/numberScratch, skip repeated doublings and the final
+            // Arrays.copyOf, and keep the thread's small pooled buffer intact.
+            byte[] target = new byte[withHintHeadroom(hint)];
+            BytOutput out = BYTE_SERIALIZER_BUFFER.acquireExclusive();
+            byte[] saved = out.swapBuffer(target);
+            try {
+                value.appendToBytes(out);
+                return new SerializedBytes(out.buf, out.pos);
+            } finally {
+                out.restoreBuffer(saved);
+                BYTE_SERIALIZER_BUFFER.releaseExclusive(out);
+            }
+        }
+        // Small unknown-size values (or opaque lazy wrappers): use pooled buffer.
+        // If output unexpectedly grows past the retention cap, hand off out.buf
+        // zero-copy instead of copying and discarding it on release.
+        BytOutput out = BYTE_SERIALIZER_BUFFER.acquireExclusive();
+        try {
+            out.resetPooled(SERIALIZE_BUFFER_INIT);
+            value.appendToBytes(out);
+            if (!out.poolCompatible() || out.buf.length > SERIALIZE_BUFFER_MAX_RETAINED) {
+                byte[] data = out.buf;
+                int len = out.pos;
+                out.detachBuffer();
+                return new SerializedBytes(data, len);
+            }
+            byte[] copy = java.util.Arrays.copyOf(out.buf, out.pos);
+            return new SerializedBytes(copy, copy.length);
+        } finally {
+            BYTE_SERIALIZER_BUFFER.releaseExclusive(out);
+        }
     }
 
     // ========================================================================

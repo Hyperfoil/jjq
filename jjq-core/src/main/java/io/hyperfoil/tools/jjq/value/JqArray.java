@@ -295,6 +295,49 @@ public final class JqArray implements JqValue, Iterable<JqValue> {
     /** Package-private — called by JqValues.parse() to set source byte length on root values. */
     void setSourceLengthBytes(int len) { this.sourceLengthBytes = len; }
 
+    /**
+     * O(1) allocation-free structural byte estimate for serialization buffer
+     * pre-sizing when {@link #estimatedSizeInBytes()} is unset (issue #331).
+     */
+    long estimateSerializedBytes(int depth) {
+        if (sourceLengthBytes > 0) return sourceLengthBytes;
+        if (raw == null) {
+            if (externalList instanceof TapeList tl) {
+                return tl.doc.estimateTapeBytes(tl.arrIdx);
+            }
+            int n = externalList.size();
+            return n == 0 ? 2L : 2L + n * 2L;
+        }
+        int n = raw.length;
+        if (n == 0) return 2L;
+        if (depth <= 0) return 2L + n * 2L;
+        int exactLimit = depth >= 3 ? 8 : (depth == 2 ? 5 : 3);
+        if (n <= exactLimit) {
+            long sum = 2L + (n - 1);
+            for (int i = 0; i < n; i++) {
+                sum += JqValues.estimateBytes((JqValue) raw[i], depth - 1);
+            }
+            return sum;
+        }
+        if (depth == 1) {
+            long e0 = JqValues.estimateBytes((JqValue) raw[0], 0) + 1L;
+            long e1 = JqValues.estimateBytes((JqValue) raw[n >>> 1], 0) + 1L;
+            long e2 = JqValues.estimateBytes((JqValue) raw[n - 1], 0) + 1L;
+            long med = JqValues.medianOf3(e0, e1, e2);
+            return 1L + e0 + e1 + e2 + JqValues.capExtrapolated(n - 3, med, 2L);
+        }
+        int q1 = n >>> 2;
+        int q2 = n >>> 1;
+        int q3 = n - 1 - q1;
+        long e0 = JqValues.estimateBytes((JqValue) raw[0], depth - 1) + 1L;
+        long e1 = JqValues.estimateBytes((JqValue) raw[q1], depth - 1) + 1L;
+        long e2 = JqValues.estimateBytes((JqValue) raw[q2], depth - 1) + 1L;
+        long e3 = JqValues.estimateBytes((JqValue) raw[q3], depth - 1) + 1L;
+        long e4 = JqValues.estimateBytes((JqValue) raw[n - 1], depth - 1) + 1L;
+        long med = JqValues.medianOf5(e0, e1, e2, e3, e4);
+        return 1L + e0 + e1 + e2 + e3 + e4 + JqValues.capExtrapolated(n - 5, med, 2L);
+    }
+
     /** Package-private: backing document when tape-backed and compact-serializable, else null. */
     JqDocument compactTapeDoc() {
         if (externalList instanceof TapeList tl && tl.doc.compactLayout) {

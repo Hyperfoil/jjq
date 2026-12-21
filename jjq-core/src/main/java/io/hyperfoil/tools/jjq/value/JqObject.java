@@ -1043,6 +1043,51 @@ public final class JqObject implements JqValue {
     /** Package-private — called by JqValues.parse() to set source byte length on root values. */
     void setSourceLengthBytes(int len) { ensureCold().sourceLengthBytes = len; }
 
+    /**
+     * O(1) allocation-free structural byte estimate for serialization buffer
+     * pre-sizing when {@link #estimatedSizeInBytes()} is unset (issue #331).
+     */
+    long estimateSerializedBytes(int depth) {
+        ColdState c = this.cold;
+        if (c != null && c.sourceLengthBytes > 0) return c.sourceLengthBytes;
+        if (keys == null) {
+            if (c != null && c.tapeDoc != null) {
+                return c.tapeDoc.estimateTapeBytes(c.tapeIdx);
+            }
+            int n = c != null && c.externalMap != null ? c.externalMap.size() : size;
+            return n == 0 ? 2L : 2L + n * 6L;
+        }
+        int n = size;
+        if (n == 0) return 2L;
+        if (depth <= 0) return 2L + n * 8L;
+        int exactLimit = depth >= 2 ? 16 : 4;
+        if (n <= exactLimit) {
+            long sum = 2L + (n - 1);
+            for (int i = 0; i < n; i++) {
+                sum += keys[i].length() + 3L + JqValues.estimateBytes(values[i], depth - 1);
+            }
+            return sum;
+        }
+        if (depth == 1) {
+            int mid = n >>> 1;
+            long e0 = keys[0].length() + 4L + JqValues.estimateBytes(values[0], 0);
+            long e1 = keys[mid].length() + 4L + JqValues.estimateBytes(values[mid], 0);
+            long e2 = keys[n - 1].length() + 4L + JqValues.estimateBytes(values[n - 1], 0);
+            long med = JqValues.medianOf3(e0, e1, e2);
+            return 1L + e0 + e1 + e2 + JqValues.capExtrapolated(n - 3, med, 6L);
+        }
+        int q1 = n >>> 2;
+        int q2 = n >>> 1;
+        int q3 = n - 1 - q1;
+        long e0 = keys[0].length() + 4L + JqValues.estimateBytes(values[0], depth - 1);
+        long e1 = keys[q1].length() + 4L + JqValues.estimateBytes(values[q1], depth - 1);
+        long e2 = keys[q2].length() + 4L + JqValues.estimateBytes(values[q2], depth - 1);
+        long e3 = keys[q3].length() + 4L + JqValues.estimateBytes(values[q3], depth - 1);
+        long e4 = keys[n - 1].length() + 4L + JqValues.estimateBytes(values[n - 1], depth - 1);
+        long med = JqValues.medianOf5(e0, e1, e2, e3, e4);
+        return 1L + e0 + e1 + e2 + e3 + e4 + JqValues.capExtrapolated(n - 5, med, 6L);
+    }
+
     /** Package-private: backing document when tape-backed and compact-serializable, else null. */
     JqDocument compactTapeDoc() {
         if (keys != null) return null;

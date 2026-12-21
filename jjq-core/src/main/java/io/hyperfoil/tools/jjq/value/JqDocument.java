@@ -427,6 +427,20 @@ public final class JqDocument {
     }
 
     /**
+     * O(1) proportional byte-size estimate for a tape subtree without
+     * materializing any child values (issue #331).
+     */
+    long estimateTapeBytes(int idx) {
+        int endIdx = skip(tape, idx);
+        int words = endIdx - idx;
+        if (words <= 0 || size <= 0) return 2L;
+        int span = valueEnd >= valueStart ? (valueEnd - valueStart) : sourceLength;
+        if (span <= 0) return words * 2L;
+        long scaled = ((long) span * words) / size;
+        return Math.max(words * 2L, Math.min(span, scaled));
+    }
+
+    /**
      * Fast path for {@link JqValues#serializeToByteOutput(JqValue)} on a
      * compact tape-backed container: returns a zero-copy view of {@code data}
      * for clean zero-offset roots, a single slice copy for clean subtrees or

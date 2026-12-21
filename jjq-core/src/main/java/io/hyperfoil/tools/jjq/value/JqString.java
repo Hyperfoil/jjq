@@ -689,6 +689,18 @@ public final class JqString implements JqValue {
         out.writeByte('"');
     }
 
+    /**
+     * O(1) allocation-free estimate of this string's serialized JSON byte length
+     * (including quotes) for serialization buffer pre-sizing (issue #331).
+     */
+    int estimatedSerializedBytes() {
+        String v = value;
+        if (v != null) {
+            return v.length() + 2;
+        }
+        return source != null ? (end - start) + 2 : 2;
+    }
+
     @Override
     public String toString() { return toJsonString(); }
 

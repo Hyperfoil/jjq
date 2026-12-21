@@ -35,7 +35,14 @@
     short-circuiting to `isCleanCopyableKey()`, and fused quoted clean-key/string
     copies in `appendTapeToBytes()` (-54.5% / 2.20x faster on PostgreSQL
     `jsonb`-spaced 14 MB documents, -53.8% with UTF-8 present, -16.2% on
-    multi-line pretty JSON; #330).
+    multi-line pretty JSON; #330); added zero-copy oversized buffer handoff
+    (preserving pooled `BytOutput` scratches via buffer swap/detach) and O(1)
+    allocation-free structural size hints (exact small-container sums + 5-point
+    median sampling, keeping `estimatedSizeInBytes()` unchanged) across
+    `JqValues.serializeToByteOutput`, `serializeToBytes`, `serializeTo(OutputStream)`,
+    and `serialize` (-16.2% to -20.3% latency and -65% to -72% allocation on
+    1.5–4 MB programmatic leaf arrays, -7.4% / -31.3% alloc on opaque lazy
+    wrappers; #331).
   - `jjq-cli`: implemented `-c -S` sorted compact output, `-c -C` compact container
     colors, `--` end-of-options separator, argument bounds checks, `-f` positional
     file handling, `-e` exit-code truthiness on last output (`0`/`1`/`4`), `-R` CRLF

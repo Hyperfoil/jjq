@@ -708,6 +708,40 @@ public final class JqNumber implements JqValue {
         }
     }
 
+    /**
+     * O(1) allocation-free estimate of this number's serialized JSON byte length
+     * for serialization buffer pre-sizing (issue #331).
+     */
+    int estimatedSerializedBytes() {
+        ColdText c = cold;
+        if (c != null) {
+            if (c.wireText != null) return c.wireText.length();
+            if (c.deferredDigits != null) return c.deferredDigits.length();
+        }
+        if (isLong) {
+            return signedLongLength(bits);
+        }
+        if (decimalVal == null) {
+            double d = Double.longBitsToDouble(bits);
+            if (!Double.isFinite(d)) return 4; // "null"
+            if (bits == Long.MIN_VALUE) return 2; // "-0"
+            long asLong = (long) d;
+            if ((double) asLong == d) {
+                return signedLongLength(asLong);
+            }
+        }
+        return 10;
+    }
+
+    private static int signedLongLength(long v) {
+        if (v == 0) return 1;
+        if (v == Long.MIN_VALUE) return 20;
+        if (v < 0) {
+            return 1 + BytOutput.longDigitCount(-v);
+        }
+        return BytOutput.longDigitCount(v);
+    }
+
     @Override
     public String toString() { return toJsonString(); }
 
