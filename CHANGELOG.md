@@ -8,6 +8,11 @@
   with `U+FFFD` in object keys as well as string values across all strict parsers (tree,
   tape/document, streaming, and `JqCursor`), applying `DuplicatePolicy` to the replaced keys
   (#337).
+- `jjq-core`: reduced C2 register spilling in `BytOutput.writeJsonString` / `escapeJsonToBytes`
+  and `TapeParser` (`parseObjectNoDup` / `parseObjectTrackDup` split, out-of-line duplicate
+  table probing, `emitRangeChecked`, and passing local `d`/`end` to `keysEqual`) — up to
+  -11.9% latency on clean 100-char string escaping and -9.8% / -5.2% on strict/lenient tape
+  parsing on Temurin 27 (#340).
 
 ## [Unreleased] - 0.3.1
 

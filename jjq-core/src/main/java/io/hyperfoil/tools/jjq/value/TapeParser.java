@@ -340,6 +340,17 @@ final class TapeParser {
             return JsonDiagnostics.error(d, baseOffset, end, Math.min(pos, end), msg, expected);
         }
 
+        /** Emit a range token when the caller already ensured {@code curTi + 2 <= t.length}. */
+        private static int emitRangeChecked(long[] t, int curTi, int tag, int start, int len) {
+            if ((len & ~MASK_29) == 0) {
+                t[curTi] = packRange(tag, start, len);
+                return curTi + 1;
+            }
+            t[curTi] = packContainer(TAG_LONG_RANGE, tag, curTi + 2);
+            t[curTi + 1] = ((long) start << 32) | (len & MASK_32);
+            return curTi + 2;
+        }
+
         private int emitRange(long[] t, int curTi, int tag, int start, int len, int curP) {
             if ((len & ~MASK_29) == 0) {
                 t[curTi] = packRange(tag, start, len);
@@ -468,11 +479,24 @@ final class TapeParser {
         }
 
         private void parseObject(int depth) {
+            if (trackDup) {
+                parseObjectTrackDup(depth);
+            } else {
+                parseObjectNoDup(depth);
+            }
+        }
+
+        /**
+         * Object parser without duplicate-key tracking (lenient mode and strict
+         * {@link ParseOptions.DuplicatePolicy#TRUST_UNIQUE}). Kept separate from
+         * {@link #parseObjectTrackDup} so C2 does not allocate stack slots for
+         * duplicate-tracking state on the no-dup path (#340).
+         */
+        private void parseObjectNoDup(int depth) {
             if (depth > maxDepth) throw parseError("Exceeds depth limit for parsing", this.p);
             final byte[] d = this.d;
             final int end = this.end;
             final boolean strict = this.strict;
-            final boolean trackDup = this.trackDup;
             long[] tape = this.tape;
             int ti = this.ti;
             if (ti >= tape.length) tape = grow(tape, this.p);
@@ -486,33 +510,17 @@ final class TapeParser {
                 return;
             }
             int count = 0;
-            int[] linearKeys = null;
-            long[] dupSlots = null;
-            int dupSize = 0;
-            int[] exemptKeys = null;
-            int exemptCount = 0;
-            boolean exempt = false;
-            boolean hadDup = false;
-            if (trackDup) {
-                linearKeys = checkoutLinearKeys(depth);
-                if (depth < 32 && prevExemptCountByDepth != null) {
-                    exemptCount = prevExemptCountByDepth[depth];
-                    if (exemptCount > 2) exemptKeys = prevExemptKeysByDepth[depth];
-                }
-            }
             while (true) {
                 if (p < end && d[p] <= ' ') p = skipInternalWs(d, p, end);
                 if (p >= end || d[p] != '"') {
                     throw parseError("Expected '\"' for object key", p);
                 }
                 if (ti + 4 > tape.length) tape = grow(tape, p);
-                int keyByteStart = p;
                 int keyTapeIdx = ti;
                 int kStart = p + 1;
                 int kClose = compactLayout ? scanCleanString(d, kStart, end) : scanCleanKey(d, kStart, end);
                 if (kClose >= 0) {
-                    ti = emitRange(tape, ti, TAG_STRING_CLEAN, kStart, kClose - kStart, p);
-                    tape = this.tape;
+                    ti = emitRangeChecked(tape, ti, TAG_STRING_CLEAN, kStart, kClose - kStart);
                     p = kClose + 1;
                 } else if (kClose != Integer.MIN_VALUE) {
                     this.ti = ti;
@@ -521,78 +529,6 @@ final class TapeParser {
                     tape = this.tape;
                 } else {
                     throw parseError("Unterminated string", end);
-                }
-
-                // Duplicate detection (strict REJECT / KEEP_LAST only)
-                int dupOrigKeyIdx = -1;
-                if (trackDup) {
-                    // Adopt this depth's previous validated unique shape once 2 keys match
-                    if (count == 2 && !hadDup && exemptKeys != null
-                            && keysEqual(tape, exemptKeys[0], linearKeys[0])
-                            && keysEqual(tape, exemptKeys[1], linearKeys[1])) {
-                        exempt = true;
-                    }
-                    if (exempt) {
-                        if (count < exemptCount
-                                && keysEqual(tape, exemptKeys[count], keyTapeIdx)) {
-                            // Prefix still matches the proven-unique shape: skip tracking
-                        } else {
-                            // Diverged: recover THIS object's prior keys from the tape
-                            exempt = false;
-                            if (count <= DUP_LINEAR_MAX) {
-                                fillOwnKeysFromTape(tape, headerIdx, keyTapeIdx, linearKeys, count);
-                            } else {
-                                dupSlots = promoteFromTape(depth, tape, headerIdx, keyTapeIdx, count);
-                                dupSize = count;
-                            }
-                        }
-                    }
-                    if (!exempt) {
-                        if (dupSlots != null) {
-                            int hash = hashKeyAt(tape, keyTapeIdx);
-                            int mask = dupSlots.length - 1;
-                            int slot = hash & mask;
-                            while (true) {
-                                long entry = dupSlots[slot];
-                                if (entry == 0) {
-                                    dupSlots[slot] = ((long) hash << 32) | (keyTapeIdx + 1);
-                                    if (++dupSize * 4 >= dupSlots.length * 3) {
-                                        dupSlots = growDupSlots(dupSlots, tape);
-                                    }
-                                    break;
-                                }
-                                int existingKeyIdx = (int) entry - 1;
-                                if ((int) (entry >>> 32) == hash
-                                        && keysEqual(tape, existingKeyIdx, keyTapeIdx)) {
-                                    dupOrigKeyIdx = existingKeyIdx;
-                                    break;
-                                }
-                                slot = (slot + 1) & mask;
-                            }
-                        } else {
-                            for (int i = 0; i < count; i++) {
-                                if (keysEqual(tape, linearKeys[i], keyTapeIdx)) {
-                                    dupOrigKeyIdx = linearKeys[i];
-                                    break;
-                                }
-                            }
-                            if (dupOrigKeyIdx < 0) {
-                                if (count < DUP_LINEAR_MAX) {
-                                    linearKeys[count] = keyTapeIdx;
-                                } else {
-                                    dupSlots = promoteDupTable(depth, linearKeys, count, keyTapeIdx, tape);
-                                    dupSize = count + 1;
-                                }
-                            }
-                        }
-                    }
-                    if (dupOrigKeyIdx >= 0) {
-                        hadDup = true;
-                        disableCompact();
-                        if (dupPolicy == ParseOptions.DuplicatePolicy.REJECT) {
-                            throw duplicateKeyError(tape, keyTapeIdx, keyByteStart);
-                        }
-                    }
                 }
 
                 if (p < end && d[p] <= ' ') p = skipInternalWs(d, p, end);
@@ -606,11 +542,7 @@ final class TapeParser {
                     if (strict) throw strictError("Unexpected end of input", p);
                     disableCompact();
                     tape[ti++] = (long) TAG_NULL << 60;
-                    if (dupOrigKeyIdx >= 0) {
-                        patchKeepLast(tape, dupOrigKeyIdx, keyTapeIdx, ti - 1, ti);
-                    } else {
-                        count++;
-                    }
+                    count++;
                     break;
                 }
 
@@ -620,28 +552,25 @@ final class TapeParser {
                     int vStart = p + 1;
                     int vClose = scanCleanString(d, vStart, end);
                     if (vClose >= 0) {
-                        ti = emitRange(tape, ti, TAG_STRING_CLEAN, vStart, vClose - vStart, p);
-                        tape = this.tape;
+                        ti = emitRangeChecked(tape, ti, TAG_STRING_CLEAN, vStart, vClose - vStart);
                         p = vClose + 1;
                     } else if (vClose != Integer.MIN_VALUE) {
                         int escClose = scanEscapedString(d, ~vClose, end);
                         if (compactLayout && !isCanonicalEscapedString(d, vStart, escClose, strict)) {
                             markDirty(valTapeIdx, false);
                         }
-                        ti = emitRange(tape, ti, TAG_STRING_ESC, vStart, escClose - vStart, p);
-                        tape = this.tape;
+                        ti = emitRangeChecked(tape, ti, TAG_STRING_ESC, vStart, escClose - vStart);
                         p = escClose + 1;
                     } else {
                         throw parseError("Unterminated string", end);
                     }
                 } else if ((vb >= '0' && vb <= '9') || vb == '-') {
                     int numEnd = scanNumber(p, valTapeIdx);
-                    ti = emitRange(tape, ti, TAG_NUMBER, p, numEnd - p, p);
-                    tape = this.tape;
+                    ti = emitRangeChecked(tape, ti, TAG_NUMBER, p, numEnd - p);
                     p = numEnd;
                 } else if (vb == '{') {
                     this.p = p; this.ti = ti;
-                    parseObject(depth + 1);
+                    parseObjectNoDup(depth + 1);
                     p = this.p; ti = this.ti; tape = this.tape;
                 } else if (vb == '[') {
                     this.p = p; this.ti = ti;
@@ -656,8 +585,7 @@ final class TapeParser {
                 } else if (vb == 'n') {
                     if (!strict && p + 2 < end && d[p + 1] == 'a' && d[p + 2] == 'n') {
                         markDirty(valTapeIdx, false);
-                        ti = emitRange(tape, ti, TAG_NUMBER, p, 3, p);
-                        tape = this.tape;
+                        ti = emitRangeChecked(tape, ti, TAG_NUMBER, p, 3);
                         p += 3;
                     } else {
                         p = expectNull(p);
@@ -667,16 +595,11 @@ final class TapeParser {
                     throw JqValues.singleQuoteError(d, baseOffset, end, p);
                 } else {
                     int numEnd = scanNumber(p, valTapeIdx);
-                    ti = emitRange(tape, ti, TAG_NUMBER, p, numEnd - p, p);
-                    tape = this.tape;
+                    ti = emitRangeChecked(tape, ti, TAG_NUMBER, p, numEnd - p);
                     p = numEnd;
                 }
 
-                if (dupOrigKeyIdx >= 0) {
-                    patchKeepLast(tape, dupOrigKeyIdx, keyTapeIdx, valTapeIdx, ti);
-                } else {
-                    count++;
-                }
+                count++;
 
                 if (p < end && d[p] <= ' ') p = skipInternalWs(d, p, end);
                 if (p >= end) {
@@ -696,13 +619,225 @@ final class TapeParser {
                 }
                 p++; // skip ','
             }
+            tape[headerIdx] = packContainer(TAG_OBJECT, count, ti);
+            this.p = p;
+            this.ti = ti;
+        }
+
+        private void parseObjectTrackDup(int depth) {
+            if (depth > maxDepth) throw parseError("Exceeds depth limit for parsing", this.p);
+            final byte[] d = this.d;
+            final int end = this.end;
+            long[] tape = this.tape;
+            int ti = this.ti;
+            if (ti >= tape.length) tape = grow(tape, this.p);
+            int headerIdx = ti++;
+            int p = this.p + 1; // skip '{'
+            if (p < end && d[p] <= ' ') p = skipInternalWs(d, p, end);
+            if (p < end && d[p] == '}') {
+                tape[headerIdx] = packContainer(TAG_OBJECT, 0, ti);
+                this.p = p + 1;
+                this.ti = ti;
+                return;
+            }
+            int count = 0;
+            int[] linearKeys = checkoutLinearKeys(depth);
+            long[] dupSlots = null;
+            int dupSize = 0;
+            int[] exemptKeys = null;
+            int exemptCount = 0;
+            boolean exempt = false;
+            boolean hadDup = false;
+            if (depth < 32 && prevExemptCountByDepth != null) {
+                exemptCount = prevExemptCountByDepth[depth];
+                if (exemptCount > 2) exemptKeys = prevExemptKeysByDepth[depth];
+            }
+            while (true) {
+                if (p < end && d[p] <= ' ') p = skipInternalWs(d, p, end);
+                if (p >= end || d[p] != '"') {
+                    throw parseError("Expected '\"' for object key", p);
+                }
+                if (ti + 4 > tape.length) tape = grow(tape, p);
+                int keyByteStart = p;
+                int keyTapeIdx = ti;
+                int kStart = p + 1;
+                int kClose = compactLayout ? scanCleanString(d, kStart, end) : scanCleanKey(d, kStart, end);
+                if (kClose >= 0) {
+                    ti = emitRangeChecked(tape, ti, TAG_STRING_CLEAN, kStart, kClose - kStart);
+                    p = kClose + 1;
+                } else if (kClose != Integer.MIN_VALUE) {
+                    this.ti = ti;
+                    p = finishSlowKey(~kClose, kStart, keyTapeIdx, p);
+                    ti = this.ti;
+                    tape = this.tape;
+                } else {
+                    throw parseError("Unterminated string", end);
+                }
+
+                // Duplicate detection (strict REJECT / KEEP_LAST only; strict == true here)
+                int dupOrigKeyIdx = -1;
+                if (count == 2 && !hadDup && exemptKeys != null
+                        && keysEqual(tape, d, end, exemptKeys[0], linearKeys[0])
+                        && keysEqual(tape, d, end, exemptKeys[1], linearKeys[1])) {
+                    exempt = true;
+                }
+                if (exempt) {
+                    if (count < exemptCount
+                            && keysEqual(tape, d, end, exemptKeys[count], keyTapeIdx)) {
+                        // Prefix still matches the proven-unique shape: skip tracking
+                    } else {
+                        // Diverged: recover THIS object's prior keys from the tape
+                        exempt = false;
+                        if (count <= DUP_LINEAR_MAX) {
+                            fillOwnKeysFromTape(tape, headerIdx, keyTapeIdx, linearKeys, count);
+                        } else {
+                            dupSlots = promoteFromTape(depth, tape, headerIdx, keyTapeIdx, count);
+                            dupSize = count;
+                        }
+                    }
+                }
+                if (!exempt) {
+                    if (dupSlots != null) {
+                        dupOrigKeyIdx = probeOrInsertDupTable(dupSlots, tape, d, end, keyTapeIdx);
+                        if (dupOrigKeyIdx < 0 && ++dupSize * 4 >= dupSlots.length * 3) {
+                            dupSlots = growDupSlots(dupSlots, tape);
+                        }
+                    } else {
+                        dupOrigKeyIdx = findLinearDup(tape, d, end, linearKeys, count, keyTapeIdx);
+                        if (dupOrigKeyIdx < 0) {
+                            if (count < DUP_LINEAR_MAX) {
+                                linearKeys[count] = keyTapeIdx;
+                            } else {
+                                dupSlots = promoteDupTable(depth, linearKeys, count, keyTapeIdx, tape);
+                                dupSize = count + 1;
+                            }
+                        }
+                    }
+                }
+                if (dupOrigKeyIdx >= 0) {
+                    hadDup = true;
+                    onDuplicateKey(tape, keyTapeIdx, keyByteStart);
+                }
+
+                if (p < end && d[p] <= ' ') p = skipInternalWs(d, p, end);
+                if (p >= end || d[p] != ':') {
+                    throw strictError("Expected ':' in object", p);
+                }
+                p++; // skip ':'
+                if (p < end && d[p] <= ' ') p = skipInternalWs(d, p, end);
+                if (p >= end) {
+                    throw strictError("Unexpected end of input", p);
+                }
+
+                int valTapeIdx = ti;
+                byte vb = d[p];
+                if (vb == '"') {
+                    int vStart = p + 1;
+                    int vClose = scanCleanString(d, vStart, end);
+                    if (vClose >= 0) {
+                        ti = emitRangeChecked(tape, ti, TAG_STRING_CLEAN, vStart, vClose - vStart);
+                        p = vClose + 1;
+                    } else if (vClose != Integer.MIN_VALUE) {
+                        int escClose = scanEscapedString(d, ~vClose, end);
+                        if (compactLayout && !isCanonicalEscapedString(d, vStart, escClose, true)) {
+                            markDirty(valTapeIdx, false);
+                        }
+                        ti = emitRangeChecked(tape, ti, TAG_STRING_ESC, vStart, escClose - vStart);
+                        p = escClose + 1;
+                    } else {
+                        throw parseError("Unterminated string", end);
+                    }
+                } else if ((vb >= '0' && vb <= '9') || vb == '-') {
+                    int numEnd = scanNumber(p, valTapeIdx);
+                    ti = emitRangeChecked(tape, ti, TAG_NUMBER, p, numEnd - p);
+                    p = numEnd;
+                } else if (vb == '{') {
+                    this.p = p; this.ti = ti;
+                    parseObjectTrackDup(depth + 1);
+                    p = this.p; ti = this.ti; tape = this.tape;
+                } else if (vb == '[') {
+                    this.p = p; this.ti = ti;
+                    parseArray(depth + 1);
+                    p = this.p; ti = this.ti; tape = this.tape;
+                } else if (vb == 't') {
+                    p = expectTrue(p);
+                    tape[ti++] = (long) TAG_TRUE << 60;
+                } else if (vb == 'f') {
+                    p = expectFalse(p);
+                    tape[ti++] = (long) TAG_FALSE << 60;
+                } else if (vb == 'n') {
+                    p = expectNull(p);
+                    tape[ti++] = (long) TAG_NULL << 60;
+                } else {
+                    int numEnd = scanNumber(p, valTapeIdx);
+                    ti = emitRangeChecked(tape, ti, TAG_NUMBER, p, numEnd - p);
+                    p = numEnd;
+                }
+
+                if (dupOrigKeyIdx >= 0) {
+                    patchKeepLast(tape, dupOrigKeyIdx, keyTapeIdx, valTapeIdx, ti);
+                } else {
+                    count++;
+                }
+
+                if (p < end && d[p] <= ' ') p = skipInternalWs(d, p, end);
+                if (p >= end) {
+                    throw strictError("Unterminated object", p);
+                }
+                byte sep = d[p];
+                if (sep == '}') {
+                    p++;
+                    break;
+                }
+                if (sep != ',') {
+                    throw strictError("Expected ',' or '}' in object", p);
+                }
+                p++; // skip ','
+            }
             if (dupSlots != null) retainDupTable(depth, dupSlots, count);
             tape[headerIdx] = packContainer(TAG_OBJECT, count, ti);
-            if (trackDup && !hadDup && !exempt && count > 2 && depth < 32) {
+            if (!hadDup && !exempt && count > 2 && depth < 32) {
                 rememberExemptShape(depth, tape, headerIdx, ti, count);
             }
             this.p = p;
             this.ti = ti;
+        }
+
+        private int findLinearDup(long[] tape, byte[] d, int end,
+                                  int[] linearKeys, int count, int keyTapeIdx) {
+            for (int i = 0; i < count; i++) {
+                if (keysEqual(tape, d, end, linearKeys[i], keyTapeIdx)) {
+                    return linearKeys[i];
+                }
+            }
+            return -1;
+        }
+
+        private int probeOrInsertDupTable(long[] dupSlots, long[] tape, byte[] d, int end,
+                                          int keyTapeIdx) {
+            int hash = hashKeyAt(tape, keyTapeIdx);
+            int mask = dupSlots.length - 1;
+            int slot = hash & mask;
+            while (true) {
+                long entry = dupSlots[slot];
+                if (entry == 0) {
+                    dupSlots[slot] = ((long) hash << 32) | (keyTapeIdx + 1);
+                    return -1;
+                }
+                int existingKeyIdx = (int) entry - 1;
+                if ((int) (entry >>> 32) == hash
+                        && keysEqual(tape, d, end, existingKeyIdx, keyTapeIdx)) {
+                    return existingKeyIdx;
+                }
+                slot = (slot + 1) & mask;
+            }
+        }
+
+        private void onDuplicateKey(long[] tape, int keyTapeIdx, int keyByteStart) {
+            disableCompact();
+            if (dupPolicy == ParseOptions.DuplicatePolicy.REJECT) {
+                throw duplicateKeyError(tape, keyTapeIdx, keyByteStart);
+            }
         }
 
         private void parseArray(int depth) {
@@ -757,24 +892,21 @@ final class TapeParser {
                         int vStart = p + 1;
                         int vClose = scanCleanString(d, vStart, end);
                         if (vClose >= 0) {
-                            ti = emitRange(tape, ti, TAG_STRING_CLEAN, vStart, vClose - vStart, p);
-                            tape = this.tape;
+                            ti = emitRangeChecked(tape, ti, TAG_STRING_CLEAN, vStart, vClose - vStart);
                             p = vClose + 1;
                         } else if (vClose != Integer.MIN_VALUE) {
                             int escClose = scanEscapedString(d, ~vClose, end);
                             if (compactLayout && !isCanonicalEscapedString(d, vStart, escClose, strict)) {
                                 markDirty(elemTapeIdx, false);
                             }
-                            ti = emitRange(tape, ti, TAG_STRING_ESC, vStart, escClose - vStart, p);
-                            tape = this.tape;
+                            ti = emitRangeChecked(tape, ti, TAG_STRING_ESC, vStart, escClose - vStart);
                             p = escClose + 1;
                         } else {
                             throw parseError("Unterminated string", end);
                         }
                     } else if ((vb >= '0' && vb <= '9') || vb == '-') {
                         int numEnd = scanNumber(p, elemTapeIdx);
-                        ti = emitRange(tape, ti, TAG_NUMBER, p, numEnd - p, p);
-                        tape = this.tape;
+                        ti = emitRangeChecked(tape, ti, TAG_NUMBER, p, numEnd - p);
                         p = numEnd;
                     } else if (vb == 't') {
                         p = expectTrue(p);
@@ -785,8 +917,7 @@ final class TapeParser {
                     } else if (vb == 'n') {
                         if (!strict && p + 2 < end && d[p + 1] == 'a' && d[p + 2] == 'n') {
                             markDirty(elemTapeIdx, false);
-                            ti = emitRange(tape, ti, TAG_NUMBER, p, 3, p);
-                            tape = this.tape;
+                            ti = emitRangeChecked(tape, ti, TAG_NUMBER, p, 3);
                             p += 3;
                         } else {
                             p = expectNull(p);
@@ -796,8 +927,7 @@ final class TapeParser {
                         throw JqValues.singleQuoteError(d, baseOffset, end, p);
                     } else {
                         int numEnd = scanNumber(p, elemTapeIdx);
-                        ti = emitRange(tape, ti, TAG_NUMBER, p, numEnd - p, p);
-                        tape = this.tape;
+                        ti = emitRangeChecked(tape, ti, TAG_NUMBER, p, numEnd - p);
                         p = numEnd;
                     }
                 }
@@ -1299,7 +1429,7 @@ final class TapeParser {
             return hashBytes(decoded, 0, decoded.length, decoded.length);
         }
 
-        private boolean keysEqual(long[] tape, int idx1, int idx2) {
+        private boolean keysEqual(long[] tape, byte[] d, int end, int idx1, int idx2) {
             long w1 = tape[idx1];
             long w2 = tape[idx2];
             int t1 = (int) (w1 >>> 60);

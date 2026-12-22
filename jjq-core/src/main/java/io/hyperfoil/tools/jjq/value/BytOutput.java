@@ -709,41 +709,68 @@ public final class BytOutput {
         if (len <= CHAR_SCRATCH_SIZE) {
             char[] scratch = charScratch();
             s.getChars(0, len, scratch, 0);
-            byte[] dst = buf; // read after getChars so dst & p stay in GPRs
-            int p = pos;
-            dst[p++] = '"';
             int i = 0;
+            byte[] dst;
+            int p;
             if (len < ESCAPE_CHAR_MIN_LEN) {
                 // Below 16 chars, fuse the clean-ASCII store into the scan loop
                 // instead of calling String.getBytes (which invokes an
                 // arraycopy stub on JDK < 27 Zen 4, JDK-8376794).
+                dst = buf;
+                p = pos;
+                dst[p++] = '"';
                 i = writeShortAscii(scratch, len, dst, p);
                 p += i;
-            } else {
-                if (ESCAPE_KERNEL_PRESENT) {
-                    long res = escapeCharsVector(scratch, len, dst, p);
-                    if (res >= 0L) {
-                        i = (int) res;
-                        p += i;
-                        if (i == len) {
-                            dst[p++] = '"';
-                            pos = p;
-                            return;
-                        }
-                    } else {
-                        finishVectorEscapedQuoted(scratch, len, p, res);
+            } else if (ESCAPE_KERNEL_PRESENT) {
+                dst = buf;
+                p = pos;
+                dst[p++] = '"';
+                long res = escapeCharsVector(scratch, len, dst, p);
+                if (res >= 0L) {
+                    i = (int) res;
+                    p += i;
+                    if (i == len) {
+                        dst[p++] = '"';
+                        pos = p;
                         return;
                     }
+                    final int start = i;
+                    i = scanCleanAscii(scratch, start, len);
+                    if (i > start) {
+                        s.getBytes(start, i, dst, p);
+                        p += i - start;
+                    }
+                } else {
+                    finishVectorEscapedQuoted(scratch, len, p, res);
+                    return;
                 }
-                // [start, i) is all < 0x80, so getBytes' low-byte copy is exact.
-                // Call String.getBytes directly (no wrapper) so C2 sees this
-                // method's own Tier-3 MDO count when deciding to inline it.
-                final int start = i;
-                i = scanCleanAscii(scratch, start, len);
-                if (i > start) {
-                    s.getBytes(start, i, dst, p);
-                    p += i - start;
+            } else {
+                // Scan clean ASCII before loading dst/p so C2 keeps scratch
+                // and loop index in GPRs throughout scanCleanAscii (#340).
+                // Split the all-clean return so scratch dies before getBytes
+                // and does not displace callee-saved registers across calls.
+                i = scanCleanAscii(scratch, 0, len);
+                dst = buf;
+                p = pos;
+                dst[p++] = '"';
+                if (i == len) {
+                    s.getBytes(0, len, dst, p);
+                    p += len;
+                    dst[p++] = '"';
+                    pos = p;
+                    return;
                 }
+                if (i > 0) {
+                    s.getBytes(0, i, dst, p);
+                    p += i;
+                }
+                pos = p;
+                if (escapeWindow(scratch, i, len)) {
+                    writeByte('"');
+                } else {
+                    buf[pos++] = '"';
+                }
+                return;
             }
             if (i == len) {
                 dst[p++] = '"';
@@ -827,36 +854,54 @@ public final class BytOutput {
         if (len <= CHAR_SCRATCH_SIZE) {
             char[] scratch = charScratch();
             s.getChars(0, len, scratch, 0);
-            byte[] dst = buf; // capture after ensureCapacity, which may replace it
-            int p = pos;
             int i = 0;
+            byte[] dst;
+            int p;
             if (len < ESCAPE_CHAR_MIN_LEN) {
                 // Below 16 chars, fuse the clean-ASCII store into the scan loop
                 // instead of calling String.getBytes (which invokes an
                 // arraycopy stub on JDK < 27 Zen 4, JDK-8376794).
+                dst = buf; // capture after ensureCapacity, which may replace it
+                p = pos;
                 i = writeShortAscii(scratch, len, dst, p);
                 p += i;
-            } else {
-                if (ESCAPE_KERNEL_PRESENT) {
-                    long res = escapeCharsVector(scratch, len, dst, p);
-                    if (res >= 0L) {
-                        i = (int) res;
-                        p += i;
-                        if (i == len) {
-                            pos = p;
-                            return false;
-                        }
-                    } else {
-                        return finishVectorEscapedBody(scratch, len, p, res);
+            } else if (ESCAPE_KERNEL_PRESENT) {
+                dst = buf;
+                p = pos;
+                long res = escapeCharsVector(scratch, len, dst, p);
+                if (res >= 0L) {
+                    i = (int) res;
+                    p += i;
+                    if (i == len) {
+                        pos = p;
+                        return false;
                     }
+                    final int start = i;
+                    i = scanCleanAscii(scratch, start, len);
+                    if (i > start) {
+                        s.getBytes(start, i, dst, p);
+                        p += i - start;
+                    }
+                } else {
+                    return finishVectorEscapedBody(scratch, len, p, res);
                 }
-                // [start, i) is all < 0x80, so getBytes' low-byte copy is exact.
-                final int start = i;
-                i = scanCleanAscii(scratch, start, len);
-                if (i > start) {
-                    s.getBytes(start, i, dst, p);
-                    p += i - start;
+            } else {
+                // Scan clean ASCII before loading dst/p so C2 keeps scratch
+                // and loop index in GPRs throughout scanCleanAscii (#340).
+                i = scanCleanAscii(scratch, 0, len);
+                dst = buf;
+                p = pos;
+                if (i == len) {
+                    s.getBytes(0, len, dst, p);
+                    pos = p + len;
+                    return false;
                 }
+                if (i > 0) {
+                    s.getBytes(0, i, dst, p);
+                    p += i;
+                }
+                pos = p;
+                return escapeWindow(scratch, i, len);
             }
             pos = p;
             if (i == len) {
