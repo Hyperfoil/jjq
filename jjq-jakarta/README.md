@@ -66,7 +66,16 @@ Note: `serializeToByteOutput` returns `SerializedBytes(data, length)` where `dat
 may be oversized — always use `length`, never `data.length`, when writing.
 
 **Read path:**
-- `ResultSet.getBytes()` → `JqValues.parse(byte[])` — SWAR-optimized byte parser with field name interning
+- Default (eager): `ResultSet.getBytes()` → `JqValues.parse(byte[])` — SWAR-optimized byte parser with field name interning
+- Opt-in lazy tape-backed deserialization (ideal for multi-MB payloads where only a subset of fields are read or updated before re-persisting): `ResultSet.getBytes()` → `JqValues.parseDocument(byte[]).toLazyJqValue()`, avoiding eager object-tree allocation on untouched subtrees and hitting zero-copy compact serialization / tape-preserving `JqObject` overlays on write-back:
+  - Per column via `@JqValueColumn(lazy = true)` (or explicit `@org.hibernate.annotations.JavaType(JqValueLazyJavaType.class)`)
+  - Globally via system property `-Djjq.hibernate.lazy-parse=true` (applies to `@JqValueColumn`, `JqValueJavaType`, and `JqValueFormatMapper`; in Quarkus, set build-time `quarkus.jjq.hibernate.lazy-parse=true`)
+
+```java
+@JqValueColumn(lazy = true)
+@Column(columnDefinition = "BYTEA")
+public JqValue largePayload;
+```
 
 **Benefits:**
 - **2LC compatible:** `JqValue` implements `Serializable` with proper singleton preservation

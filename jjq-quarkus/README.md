@@ -60,6 +60,7 @@ dependency order.
 | `quarkus.jjq.fail-on-empty-beans` | `false` | Fail serialization for property-less beans (Jackson `FAIL_ON_EMPTY_BEANS`). |
 | `quarkus.jjq.default-view-inclusion` | `true` | Include properties without `@JqView`/`@JsonView` when an endpoint activates a view (Jackson `DEFAULT_VIEW_INCLUSION`). |
 | `quarkus.jjq.duplicate-key-policy` | `reject` | Strict REST duplicate-key handling: `reject` (default, keeps direct readers), `keep-last` (Jackson parity; disables the fast paths), or `trust-unique`. |
+| `quarkus.jjq.hibernate.lazy-parse` | `false` | Parse loaded Hibernate `JqValue` columns lazily via `JqValues.parseDocument(...).toLazyJqValue()` across `@JqValueColumn`, `@JavaType(JqValueJavaType.class)`, and JSON `JqValue` columns (avoids eager tree allocation on untouched subtrees and hits zero-copy compact serialization on re-persist). |
 
 ## Customizing the mapper
 

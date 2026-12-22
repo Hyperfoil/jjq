@@ -8,7 +8,7 @@ Compile-time JSONata-to-jq transpiler for jjq. Parses [JSONata](https://jsonata.
 <dependency>
     <groupId>io.hyperfoil.tools</groupId>
     <artifactId>jjq-jsonata</artifactId>
-    <version>0.3.0</version>
+    <version>0.3.1</version>
 </dependency>
 ```
 

@@ -41,12 +41,13 @@ metadata:
 | Extract a few fields from a large raw `byte[]` (trusted input) | `program.apply(byte[])` or `program.applyToBytes(byte[])` | Skips unvisited subtrees directly on UTF-8 bytes without allocating a `JqValue` tree. |
 | Same sparse extraction on **untrusted / HTTP** input | `program.applyStrict(byte[], ParseOptions.defaults())` or `applyStrictToBytes(...)` | Validates entire RFC 8259 grammar, UTF-8, depth, and duplicate keys while staying tree-free. |
 | Run **multiple** queries on the same large JSON payload | `JqDocument doc = JqValues.parseDocument(byte[])` (or `parseDocumentStrict`) → `program.apply(doc)` | Single-pass flat `long[]` tape; lazily materializes only touched fields across queries. |
-| Mutate, diff, schema-validate, or read most fields in memory | `JqValue v = JqValues.parse(byte[])` (or `parseStrict`) | Immutable tree with deferred strings; zero-alloc VM execution via `program.apply(v)`. |
+| Add/override/remove a few keys on a large tape-backed object & re-serialize | `JqObject.with(...)`, `without(...)`, `merge(...)`, or `withOverlay(...)` on `doc.toLazyJqValue()` | Tape-preserving copy-on-write overlay skips materializing untouched fields and splices raw spans directly on byte serialization. |
+| Mutate heavily, diff, schema-validate, or read most fields in memory | `JqValue v = JqValues.parse(byte[])` (or `parseStrict`) | Immutable tree with deferred strings; zero-alloc VM execution via `program.apply(v)`. |
 | Single-output query (`.a.b`, `[...]`, `reduce`, `{...}`) | `program.apply(input)` | Zero-allocation VM fast path — always prefer over `applyAll` for 1 result. |
 | Multi-output query (`.[]`, `.a, .b`, `range(n)`) | `program.applyAll(input)` or `program.apply(input, consumer)` | Collects all outputs or streams without allocating a `List`. |
 | Large **NDJSON / JSONL** stream in O(1) memory | `program.applyStreamStrict(in, opts, consumer)` / `applyStreamStrictToBytes(in, opts, out)` | Processes one JSON record at a time. |
 | Large top-level **JSON array** (`[{...}, ...]`) in O(1) memory | `program.applyArrayStreamStrict(in, opts, consumer)` / `applyArrayStreamStrictToBytes(...)` | Streams array elements without buffering the whole array. |
-| Serialize `JqValue` to UTF-8 bytes / stream / `Writer` | `JqValues.serializeToBytes(v)`, `JqValues.serializeTo(v, out)`, `JqValues.serializeTo(v, writer)` | Copies deferred UTF-8 slices directly without building `String`s. |
+| Serialize `JqDocument` / `JqValue` to UTF-8 bytes / stream / `Writer` | `doc.toJsonBytes()`, `JqValues.serializeToBytes(v)`, `serializeToByteOutput(v)`, `serializeTo(v, out\|writer)` | Zero-copy O(1) view for compact canonical tapes, zero-materialization walk for spaced tapes, and raw UTF-8 slice copies for deferred strings. |
 
 ## Core Patterns
 

@@ -9,94 +9,78 @@
   byte/tape/streaming APIs, added root `llms.txt`, and published three
   `agentskills.io`-compliant Agent Skills under `skills/` (`jjq`,
   `jjq-mapper`, `jjq-quarkus`, installable via `npx skills add Hyperfoil/jjq`).
-- `jjq-core` / `jjq-cli` / `jjq-vector`: pre-0.3.1 correctness fixes and API additions.
-  - `jjq-core`: stripped leading UTF-8 BOM in `JqValues.parseAll(byte[], int, int)`;
-    added `parseStrict(byte[], int, int)`, `parseStrict(InputStream[, ParseOptions])`,
-    `parseDocument(InputStream)`, and `parseDocumentStrict(String|InputStream[, ParseOptions])`;
-    fixed `abs` and `length` across all VM and registry dispatch paths (`Long.MIN_VALUE`
-    overflow, >64-bit `BigInteger`, non-number passthrough for `map(abs)`, and exact
-    upstream `jq` negative-zero parity: `abs(-0.0) == -0.0`, `length(-0.0) == 0.0`);
-    fixed `BytOutput.toByteArray()` aliasing on reusable buffers; fixed post-0.3.0
-    performance regressions (#316, #317); reduced `JqValues.findJsonKeySlot()`
-    contention and repeated key lookups during `JqObject.appendToBytes()` via a
-    2-way set-associative `JSON_KEY_SLOTS` table (8192×2) with `equals` fallback,
-    lazy comma-prefixed key bytes, and a per-`BytOutput` contiguous shared-keys
-    prefix cache (-24.6% on 4-thread 127-key homogeneous arrays, -31.2% on 2,000
-    distinct interned keys, -45.9% on 2,000 non-interned keys; #327); added a
-    zero-copy compact fast path, sparse non-canonical scalar patching, and
-    zero-extra-tape subtree span copy for `JqDocument` (`toJsonBytes`, `writeTo`,
-    `toJsonString`) and tape-backed `JqObject`/`JqArray` via `JqValues`
-    (`serializeToByteOutput`, `serializeToBytes`, `serializeTo(OutputStream)`,
-    `serialize`) with `jjq-vector` parity — returning zero-copy views in O(1)
-    for pure compact roots (0.002 µs vs 9.3 ms on 14 MB), -90.4% (10.4x faster)
-    on the real 14 MB production upload (30 sparse `>=1e7` decimals), -75% (4x)
-    on embedded subtrees, and 0% parse-time regression (#328); decoupled
-    `JqDocument.cleanKeysState` from `compactLayout`, added SWAR ASCII
-    short-circuiting to `isCleanCopyableKey()`, and fused quoted clean-key/string
-    copies in `appendTapeToBytes()` (-54.5% / 2.20x faster on PostgreSQL
-    `jsonb`-spaced 14 MB documents, -53.8% with UTF-8 present, -16.2% on
-    multi-line pretty JSON; #330); added zero-copy oversized buffer handoff
-    (preserving pooled `BytOutput` scratches via buffer swap/detach) and O(1)
-    allocation-free structural size hints (exact small-container sums + 5-point
-    median sampling, keeping `estimatedSizeInBytes()` unchanged) across
-    `JqValues.serializeToByteOutput`, `serializeToBytes`, `serializeTo(OutputStream)`,
-    and `serialize` (-16.2% to -20.3% latency and -65% to -72% allocation on
-    1.5–4 MB programmatic leaf arrays, -7.4% / -31.3% alloc on opaque lazy
-    wrappers; #331); eliminated the full-document `isAllPrintableAscii()` rescan
-    on non-compact PostgreSQL `jsonb`-spaced and pretty-printed payloads by gating
-    a 3-constant shift-fused `TapeParser.scanCleanKey()` on `!compactLayout`
-    (checking only the tiny `[valueStart, compactDisabledAt)` prefix before the
-    first whitespace byte) while upgrading lazy `JqDocument.isAllPrintableAscii()`
-    on compact documents to 8 KB-chunked C2 SuperWord autovectorization (-17.0%
-    L1D cache misses, -18.3% dTLB misses, and -1.5% to -3.7% end-to-end on 14 MB
-    `jsonb`/compact parse+serialize, -13.7% on multi-line pretty `twitter.json`,
-    preserving `KEYS_CLEAN` even with non-ASCII UTF-8 string values, and avoiding
-    the +5–9% compact parse-only tax of always-on key checking; #332); stored
-    `w1` (bytes `[8..15]`) directly on `JqValues.InternSlot` (keeping each slot
-    within one 64-byte cache line and dropping `keyBytes` allocation for
-    `<= 24 B` keys), upgraded the per-thread `INTERN_L1` cache from 256×1 to
-    2-way set-associative 1024×2 (8 KB/platform thread, skipped on virtual
-    threads; 99.95% hit rate vs 61.8% on 981-key schemas), added a SWAR
-    `packShortBytes` fast path and compact `matchMiddleLongs` (splitting cold
-    L2 miss/creation paths for C2 inlining), and hoisted `JqValues.internL1()`
-    across multi-key tape loops in `JqDocument`, `JqObject`, and `TapeNavigator`
-    (-29.2% on short keys, -23.6% on wide `17..24 B` keys, -15.0% to -16.0% on
-    `25..48 B` keys, -18.5% on 14 MB `JqDocument.toJqValue()`, and -17.0% to
-    -18.5% on lazy `JqObject` `forEach`/`keySet`/`keyAt` iteration; #333); added
-    tape-preserving copy-on-write overlays via `JqObject.withOverlay(...)` and
-    routed `JqObject.with()`, `without()`, and `merge()` on tape-backed objects
-    through the same flat depth-1 `TapeOverlay` (keeping `JqObject` at 32 bytes,
-    resolving overlay keys in a single length-bitmask pass without interning or
-    materializing untouched fields, propagating root `estimatedSizeInBytes()`,
-    and streaming untouched spans directly in `JqDocument.appendTapeOverlayToBytes`
-    via bulk compact span-copy/splicing or zero-materialization tape walks:
-    -84.7% / 6.53x faster and -94.0% allocation on 2-field additions to real
-    14 MB `pcp_time_series` objects, -79.0% / 4.76x faster end-to-end with
-    serialization, -80.6% / 5.16x faster on mixed override+remove+add, -56.2% /
-    2.28x faster on PostgreSQL `jsonb`-spaced tapes, and -63.7% / 2.76x faster
-    with -66.5% allocation on 14 MB root mutations; #334); split
-    `JqDocument.appendTapeToBytes` into dedicated `appendTapeObjectToBytes` and
-    `appendTapeArrayToBytes` container loops that inline hot scalar values
-    (`TAG_STRING_CLEAN`, canonical `TAG_NUMBER` via verbatim byte copy without
-    `JqNumber` materialization, `TAG_NULL`, `TAG_TRUE`, `TAG_FALSE`), hoist
-    `tape`/`data`/`dst`/`pos` into locals across sibling scalar fields with a
-    single capacity check, two direct `System.arraycopy` intrinsics, and one
-    cold/nested slow-path call (also reused by pure-addition non-compact
-    `appendTapeOverlayToBytes`), and upgraded `BytOutput.writeNull`/`writeTrue`/
-    `writeFalse` to direct `INT_BE` stores (-30.0% / 1.43x faster on PostgreSQL
-    `jsonb`-spaced 14 MB documents, -29.4% with UTF-8 present, -64.5% / 2.82x
-    faster and -63.8% allocation on non-compact 1 MB `numbers-1mb`, -15.9% on
-    pretty `twitter.json`, -42.7% / 1.74x faster on small `jsonb`-spaced
-    subtrees, and -26.7% / 1.36x faster on `jsonb`-spaced 2-field overlays;
-    #335); fused quote and raw byte writes in `JqString.appendToBytes` via
-    `BytOutput.writeQuotedBytes` (collapsing 3 capacity checks and 3 `out.pos`
-    round-trips into 1 using direct `System.arraycopy`), short-circuited
-    `JqString.EMPTY` via `writeTwoBytes('"', '"')` (avoiding lazy 16 KB
-    `charScratch` allocation in `writeUTF8("")`), and routed escaped deferred
-    and `cleanMemo == 2` strings plus non-interned `JqObject` keys through
-    `BytOutput.writeJsonString` (-11.0% latency and -7.6% allocation on mixed
-    deferred string arrays, -6.3% on eager 14 MB production upload
-    serialization, and -6.7% on uncached 14 MB `appendUncachedToBytes`; #336).
+- `jjq-core` / `jjq-cli` / `jjq-vector`: pre-0.3.1 correctness fixes, API additions, and tape/byte serialization optimizations.
+  - `jjq-core` correctness & API additions:
+    - Stripped leading UTF-8 BOM in `JqValues.parseAll(byte[], int, int)`; added
+      `parseStrict(byte[], int, int)`, `parseStrict(InputStream[, ParseOptions])`,
+      `parseDocument(InputStream)`, and `parseDocumentStrict(String|InputStream[, ParseOptions])`.
+    - Fixed `abs` and `length` across all VM and registry dispatch paths (`Long.MIN_VALUE`
+      overflow, >64-bit `BigInteger`, non-number passthrough for `map(abs)`, and exact
+      upstream `jq` negative-zero parity: `abs(-0.0) == -0.0`, `length(-0.0) == 0.0`).
+    - Fixed `BytOutput.toByteArray()` aliasing on reusable buffers and fixed post-0.3.0
+      performance regressions (#316, #317).
+  - `jjq-core` eager & programmatic byte serialization:
+    - Reduced `JqValues.findJsonKeySlot()` contention and repeated key lookups during
+      `JqObject.appendToBytes()` via a 2-way set-associative `JSON_KEY_SLOTS` table
+      (8192×2) with `equals` fallback, lazy comma-prefixed key bytes, and a per-`BytOutput`
+      contiguous shared-keys prefix cache (-24.6% on 4-thread 127-key homogeneous arrays,
+      -31.2% on 2,000 distinct interned keys, -45.9% on 2,000 non-interned keys; #327).
+    - Added zero-copy oversized buffer handoff (preserving pooled `BytOutput` scratches via
+      buffer swap/detach) and O(1) allocation-free structural size hints across
+      `JqValues.serializeToByteOutput`, `serializeToBytes`, `serializeTo(OutputStream)`,
+      and `serialize` (-16.2% to -20.3% latency and -65% to -72% allocation on 1.5–4 MB
+      programmatic leaf arrays, -7.4% / -31.3% alloc on opaque lazy wrappers; #331).
+    - Fused quote and raw byte writes in `JqString.appendToBytes` via
+      `BytOutput.writeQuotedBytes`, short-circuited `JqString.EMPTY` via
+      `writeTwoBytes('"', '"')` (avoiding lazy 16 KB `charScratch` allocation), and routed
+      escaped deferred / `cleanMemo == 2` strings and non-interned keys through
+      `BytOutput.writeJsonString` (-11.0% latency and -7.6% allocation on mixed deferred
+      string arrays, -6.3% on eager 14 MB production upload serialization, -6.7% on uncached
+      14 MB `appendUncachedToBytes`; #336).
+    - Replaced manual multi-width `VarHandle` `BytOutput.copySlice` in `writeKey`,
+      `writeQuotedKey`, and `JqObject`/`JqDocument` key/scalar writes with direct
+      `System.arraycopy` via `BytOutput.writeBytes` (caching `pos` locally), eliminating
+      redundant bounds traps in C2 loops (-6.1% on eager 14 MB serialization, -6.2% on
+      uncached 14 MB serialization, -13.7% on small objects, zero regression on wide
+      127-key shared schemas).
+  - `jjq-core` `JqDocument` tape serialization, overlays, and interning:
+    - Added zero-copy compact serialization fast path, sparse non-canonical scalar patching,
+      and zero-extra-tape subtree span copy for `JqDocument` (`toJsonBytes`, `writeTo`,
+      `toJsonString`) and tape-backed `JqObject`/`JqArray` via `JqValues` with `jjq-vector`
+      parity — O(1) zero-copy views for pure compact roots (0.002 µs vs 9.3 ms on 14 MB),
+      -90.4% (10.4x faster) on the real 14 MB production upload (30 sparse `>=1e7` decimals),
+      -75% (4x) on embedded subtrees, and 0% parse-time regression (#328).
+    - Decoupled `JqDocument.cleanKeysState` from `compactLayout`, added SWAR ASCII
+      short-circuiting to `isCleanCopyableKey()`, and fused quoted clean-key/string copies
+      in `appendTapeToBytes()` (-54.5% / 2.20x faster on PostgreSQL `jsonb`-spaced 14 MB
+      documents, -53.8% with UTF-8 present, -16.2% on multi-line pretty JSON; #330).
+    - Eliminated full-document `isAllPrintableAscii()` rescans on non-compact `jsonb`-spaced
+      and pretty payloads via a `!compactLayout`-gated 3-constant shift-fused
+      `TapeParser.scanCleanKey()` while upgrading compact `isAllPrintableAscii()` to 8 KB
+      C2 SuperWord autovectorization (-17.0% L1D misses, -18.3% dTLB misses, -1.5% to -3.7%
+      on 14 MB parse+serialize, -13.7% on pretty `twitter.json`, keeping `KEYS_CLEAN` even
+      with non-ASCII UTF-8 string values; #332).
+    - Stored `w1` (bytes `[8..15]`) inline on `JqValues.InternSlot` (single 64-byte cache
+      line, zero `keyBytes` allocation for `<= 24 B` keys), upgraded per-thread `INTERN_L1`
+      to 2-way set-associative 1024×2 (99.95% vs 61.8% hit rate on 981-key schemas), added
+      SWAR `packShortBytes`, and hoisted `internL1()` across multi-key tape loops (-29.2% on
+      short keys, -23.6% on `17..24 B` keys, -18.5% on 14 MB `toJqValue()`, -17.0% to -18.5%
+      on lazy `JqObject` `forEach`/`keySet`/`keyAt`; #333).
+    - Added tape-preserving copy-on-write overlays via `JqObject.withOverlay(...)` and routed
+      `JqObject.with()`, `without()`, and `merge()` on tape-backed objects through flat
+      depth-1 `TapeOverlay` (keeping `JqObject` at 32 bytes, resolving keys in one
+      length-bitmask pass without interning/materializing untouched fields, and splicing or
+      streaming untouched spans directly in `JqDocument.appendTapeOverlayToBytes`: -84.7% /
+      6.53x faster and -94.0% allocation on 2-field additions to 14 MB `pcp_time_series`,
+      -79.0% / 4.76x end-to-end with serialization, -80.6% on mixed override+remove+add,
+      -56.2% on `jsonb`-spaced tapes, and -63.7% / -66.5% alloc on 14 MB root mutations; #334).
+    - Split `JqDocument.appendTapeToBytes` into `appendTapeObjectToBytes` and
+      `appendTapeArrayToBytes` inlining hot scalars (`TAG_STRING_CLEAN`, canonical
+      `TAG_NUMBER`, `null`/`true`/`false`) with hoisted locals, single capacity checks,
+      direct `System.arraycopy`, and `INT_BE` boolean/null stores (-30.0% / 1.43x faster on
+      `jsonb`-spaced 14 MB, -64.5% / 2.82x and -63.8% alloc on spaced `numbers-1mb`, -15.9%
+      on pretty `twitter.json`, -42.7% on small subtrees, -26.7% on `jsonb`-spaced overlays;
+      #335).
   - `jjq-cli`: implemented `-c -S` sorted compact output, `-c -C` compact container
     colors, `--` end-of-options separator, argument bounds checks, `-f` positional
     file handling, `-e` exit-code truthiness on last output (`0`/`1`/`4`), `-R` CRLF

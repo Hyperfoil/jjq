@@ -64,28 +64,28 @@ jjq provides a complete jq filter engine with zero native dependencies, making i
 <dependency>
     <groupId>io.hyperfoil.tools</groupId>
     <artifactId>jjq-core</artifactId>
-    <version>0.3.0</version>
+    <version>0.3.1</version>
 </dependency>
 
 <!-- For Jackson integration -->
 <dependency>
     <groupId>io.hyperfoil.tools</groupId>
     <artifactId>jjq-jackson</artifactId>
-    <version>0.3.0</version>
+    <version>0.3.1</version>
 </dependency>
 
 <!-- For Hibernate/JAX-RS integration -->
 <dependency>
     <groupId>io.hyperfoil.tools</groupId>
     <artifactId>jjq-jakarta</artifactId>
-    <version>0.3.0</version>
+    <version>0.3.1</version>
 </dependency>
 
 <!-- For JSONata support -->
 <dependency>
     <groupId>io.hyperfoil.tools</groupId>
     <artifactId>jjq-jsonata</artifactId>
-    <version>0.3.0</version>
+    <version>0.3.1</version>
 </dependency>
 ```
 
@@ -359,17 +359,23 @@ JqValue len = JqProgram.compile(".items | length").apply(doc);
 JqValue groups = JqProgram.compile(
         ".items | group_by(.kind) | map({kind: .[0].kind, n: length})").apply(doc);
 
-// Direct tape-to-bytes serialization, eager tree, or lazy tape-backed view
+// Direct tape-to-bytes serialization (zero-copy view for compact canonical roots,
+// sparse patching/span-copy for non-canonical tokens, zero-materialization walk for spaced JSON)
 byte[] compact = doc.toJsonBytes();
 JqValue tree = doc.toJqValue();
 JqValue lazyView = doc.toLazyJqValue();
+
+// Tape-preserving copy-on-write mutations: with/without/merge/withOverlay avoid
+// materializing untouched fields and splice/stream raw spans on serialization
+JqObject updated = ((JqObject) lazyView).with("processed", JqBoolean.TRUE);
+byte[] updatedBytes = JqValues.serializeToBytes(updated);
 ```
 
 **Choosing the right parsing path:**
 - **1 sparse query per payload** → `JqProgram.apply(byte[])` / `applyStrict(byte[], ParseOptions)` (no parse tree, near-zero allocation)
-- **Many queries or cached read-only documents** → `JqDocument` (`JqValues.parseDocument*` + `JqProgram.apply(JqDocument)`): on the 14 MB production upload, parsing + 10 queries runs in **4.9 ms** pure scalar (**2.8–2.9 ms** with `jjq-vector`) vs **9.8 ms** eager tree and **7.1 ms** repeated scalar `apply(byte[])`, with 1 primitive array and 0 GC object references. General queries use tape-backed lazy containers: on a 5-query mix (`group_by`, `map` + arithmetic, string interpolation, `sort_by`, multi-condition `select`), `apply(JqDocument)` takes **0.19 ms** vs **31.5 ms** for the old full-materialization fallback on the 14 MB upload, **7.7 ms** vs **13.3 ms** on the 1 MB numbers fixture, and **0.12 ms** vs **1.11 ms** on `twitter.json`
+- **Many queries, cached read-only documents, or light mutations + re-serialization** → `JqDocument` (`JqValues.parseDocument*` + `JqProgram.apply(JqDocument)` / `doc.toLazyJqValue()`): on the 14 MB production upload, parsing + 10 queries runs in **4.9 ms** pure scalar (**2.8–2.9 ms** with `jjq-vector`) vs **9.8 ms** eager tree and **7.1 ms** repeated scalar `apply(byte[])`, with 1 primitive array and 0 GC object references. General queries use tape-backed lazy containers: on a 5-query mix (`group_by`, `map` + arithmetic, string interpolation, `sort_by`, multi-condition `select`), `apply(JqDocument)` takes **0.19 ms** vs **31.5 ms** for the old full-materialization fallback on the 14 MB upload, **7.7 ms** vs **13.3 ms** on the 1 MB numbers fixture, and **0.12 ms** vs **1.11 ms** on `twitter.json`. Re-serializing unmodified compact roots returns a zero-copy byte view in O(1), and `JqObject.with`/`without`/`merge`/`withOverlay` preserve the backing tape for untouched subtrees
 - **Large NDJSON streams or huge top-level JSON arrays (`InputStream`)** → `JsonStreamReader` (`JqValues.stream*` / `streamArray*`) or `JqProgram.applyStream*` / `applyArrayStream*` (bounded O(single-record) memory, no `readAllBytes()`)
-- **Tree mutation, programmatic building, or queries that need an eager `JqValue` tree** → `JqValue` (`JqValues.parse` / `parseStrict`)
+- **Heavy structural mutation, programmatic building, or queries that need an eager `JqValue` tree** → `JqValue` (`JqValues.parse` / `parseStrict`)
 
 ### Streaming from InputStream (NDJSON & large arrays)
 
