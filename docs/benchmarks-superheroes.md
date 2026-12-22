@@ -94,6 +94,55 @@ fixed 30,000 req/s for 20 s steady (0 errors on both):
    generated mappers from over-inlining one escape loop per String field and
    spilling loop state.
 
+### 2.4 Quarkus REST JSON-B (`quarkus-rest-jsonb` + `jjq-quarkus`) vs Yasson & Jackson 3
+
+Measured on the same `rest-heroes` setup (Quarkus 4.0.1, `MockHeroService`,
+Temurin 27, 2 dedicated SUT cores, 0 errors across all runs) using `jjq 0.3.1`
+as a zero-code drop-in replacement for Eclipse Yasson behind standard
+`quarkus-rest-jsonb` (all **42/42** Jakarta JSON-B 3.0.4 TCK classes passing,
+no `@JqMapped` annotations or model changes required).
+
+#### Stage 1 — Clean host runs (before direct-buffer/codegen JSON-B REST providers)
+
+Even when still going through Quarkus's default `JsonbMessageBodyWriter`/`Reader`
+(`OutputStream`/`InputStream`) and reflective `ClassMapping`, swapping Yasson
+for `jjq-jsonb` (`b72e3ecb`) beat both Yasson and Jackson 3:
+
+| Workload | Variant | Req/s | vs Yasson | vs Jackson 3 | Mean | p50 | p90 | p99 |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| `get-all-heroes-max` (81 KB, 64u, 60 s) | Eclipse Yasson (`rest-jsonb`) | 13,630 | 1.00× | 0.87× | 4.69 ms | 5.08 ms | 6.06 ms | 10.09 ms |
+| `get-all-heroes-max` (81 KB, 64u, 60 s) | Jackson 3 (`rest-jackson`) | 15,637 | 1.15× | 1.00× | 4.09 ms | 3.85 ms | 4.69 ms | 7.93 ms |
+| `get-all-heroes-max` (81 KB, 64u, 60 s) | **jjq JSON-B** (pre-codegen) | **28,596** | **2.10×** | **1.83×** | **2.24 ms** | **2.13 ms** | **2.70 ms** | **4.42 ms** |
+| `get-all-heroes-max` (81 KB, 64u, 60 s) | jjq native REST (`0.3.1`) | **40,634** | **2.98×** | **2.60×** | **1.57 ms** | **1.65 ms** | **2.11 ms** | **3.42 ms** |
+| `put-all-heroes-max` (100 heroes, 30 s) | Jackson 3 (`rest-jackson`) | 15,150 | — | 1.00× | 2.11 ms | 1.88 ms | 3.16 ms | 5.73 ms |
+| `put-all-heroes-max` (100 heroes, 30 s) | **jjq JSON-B** (pre-codegen) | **16,049** | — | **+5.9%** | **1.99 ms** | **1.77 ms** | **2.98 ms** | **5.64 ms** |
+| `post-hero-max` (1 hero, 32u, 30 s) | Jackson 3 (`rest-jackson`) | 81,541 | — | 1.00× | 0.391 ms | 0.262 ms | 0.440 ms | 3.277 ms |
+| `post-hero-max` (1 hero, 32u, 30 s) | **jjq JSON-B** (pre-codegen) | **82,251** | — | **+0.9%** | **0.388 ms** | **0.250 ms** | **0.414 ms** | **3.260 ms** |
+
+#### Stage 2 — Direct Netty `ByteBuf` + build-time Gizmo 2 JSON-B codegen (`0.3.1`, `509a9f86`)
+
+Adding `JjqJsonbServerMessageBodyWriter`/`Reader` (direct pooled Netty `ByteBuf`
++ zero-copy Vert.x request slices) and `JsonbBytecodeGenerator` (`*_JjqJsonbMapping`
++ `*_JsonbDirectReader`, automatically deactivated if a `JsonbConfigCustomizer`
+alters default semantics) closed the remaining gap to native `jjq-quarkus` REST
+(back-to-back paired runs on a moderately loaded host; compare relative ratios):
+
+| Workload | Variant | Throughput | Mean | p50 | p90 | p99 | vs Jackson 3 |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `get-all-heroes-max` (2-run avg, 64u, 60 s) | Jackson 3 (`rest-jackson`) | 14,524 req/s | 4.40 ms | 4.28 ms | 6.41 ms | 9.27 ms | baseline |
+| `get-all-heroes-max` (2-run avg, 64u, 60 s) | **jjq JSON-B** (`0.3.1`) | **37,094 req/s** | **1.72 ms** | **1.87 ms** | **2.98 ms** | **4.48 ms** | **2.55× (+155%)** *(~2.9× Yasson)* |
+| `put-all-heroes-max` (100 heroes, 30 s) | Jackson 3 (`rest-jackson`) | 13,670 req/s | 2.34 ms | 1.94 ms | 3.62 ms | 6.88 ms | baseline |
+| `put-all-heroes-max` (100 heroes, 30 s) | **jjq JSON-B** (`0.3.1`) | **14,935 req/s** | **2.14 ms** | **1.77 ms** | **3.23 ms** | **6.29 ms** | **+9.3%** |
+| `post-hero-max` (1 hero, 32u, 30 s) | Jackson 3 (`rest-jackson`) | 75,538 req/s | 0.422 ms | 0.268 ms | 0.514 ms | 3.359 ms | baseline |
+| `post-hero-max` (1 hero, 32u, 30 s) | **jjq JSON-B** (`0.3.1`) | **75,758 req/s** | **0.420 ms** | **0.274 ms** | **0.508 ms** | **3.310 ms** | **+0.3%** *(parity)* |
+
+- On response-heavy `GET /api/heroes`, `quarkus-rest-jsonb` + `jjq-quarkus` jumps
+  from **1.83× → 2.55× Jackson 3** (`~2.9×` Yasson), landing within **~1.8%** of
+  native `jjq-quarkus` REST (`2.60×`) with zero changes to standard JSON-B models.
+- On `PUT` (100 heroes) and single-hero `POST`, Bean Validation, MapStruct, and
+  HTTP framing dominate total request cost, leaving `+9.3%` on `PUT` and parity
+  on `POST`.
+
 ---
 
 ## 3. Small-Object Serialization (< 1 KB) & Hero-List JMH
@@ -231,6 +280,26 @@ End-to-end deserialization from `byte[]`:
 | `simple` | **140.8 ns** | 158 ns | 363 ns | **2.3–2.6×** |
 | `nested` | **187.9 ns** | 205 ns | 468 ns | **2.3–2.5×** |
 | `list` | **493.7 ns** | 477 ns | 954 ns | **2.0×** |
+
+### 4.5 Jakarta JSON-B 3.0 Provider (`jjq-jsonb` vs Eclipse Yasson 3 & Jackson 3)
+
+Standalone JMH (`JsonbProviderBenchmark`, `-prof gc`, JDK 25.0.4, `0.3.1` / `b72e3ecb`)
+comparing `JjqJsonb` (no codegen, full JSON-B 3.0 spec compliance), `JqMapper`
+(reflective Jackson bridge), `@JqMapped` generated (`jjq_gen`), Jackson 3.2.3,
+and Eclipse Yasson 3.0.x across a 6-field POJO (`Payload` with `double`, `String`,
+`int`, `boolean`, `List<String>`), an integer-only twin (`PayloadInt`), and a
+50-element `List<Payload>` (ns/op and B/op, lower is better):
+
+| Workload | `jjq-jsonb` | `jjq-mapper` (refl.) | `jjq` (`@JqMapped`) | Jackson 3 | Eclipse Yasson 3 | `jjq-jsonb` vs Jackson 3 / Yasson |
+|---|---:|---:|---:|---:|---:|---|
+| Single `Payload` — UTF-8 bytes/stream **write** | **191.8 ns** / **24 B** | 171.1 ns / 176 B | 107.5 ns / 152 B | 239.3 ns / 768 B | 449.1 ns / 1,928 B | **1.25×** / **2.34×** *(32× / 80× less alloc)* |
+| Single `Payload` — UTF-8 bytes/stream **read** | **239.9 ns** / **728 B** | 289.7 ns / 576 B | 219.2 ns / 512 B | 351.5 ns / 1,232 B | 1,214.2 ns / 10,392 B | **1.47×** / **5.06×** *(1.7× / 14× less alloc)* |
+| Single `Payload` — `String` **write** | **212.6 ns** / **200 B** | 204.9 ns / 200 B | — | 244.2 ns / 816 B | 353.8 ns / 1,280 B | **1.15×** / **1.66×** *(4.1× / 6.4× less alloc)* |
+| Single `Payload` — `String` **read** | **242.2 ns** / **728 B** | 294.4 ns / 728 B | — | 485.2 ns / 1,136 B | 747.3 ns / 1,992 B | **2.00×** / **3.09×** *(1.6× / 2.7× less alloc)* |
+| Single `PayloadInt` — UTF-8 bytes **write** | **149.2 ns** / **0 B** | 135.8 ns / 152 B | — | — | — | *zero-alloc stream write* |
+| Single `PayloadInt` — UTF-8 bytes **read** | **238.5 ns** / **704 B** | 278.4 ns / 552 B | — | — | — | *matches `ReflectionDirectRead`* |
+| 50-element `List<Payload>` — bytes/stream **write** | **9,634 ns** / **1.2 KB** | 9,515 ns / 8.2 KB | 6,105 ns / 7.0 KB | 10,169 ns / 19.0 KB | 17,574 ns / 29.8 KB | **1.06×** / **1.82×** *(16× / 25× less alloc)* |
+| 50-element `List<Payload>` — bytes/stream **read** | **11,417 ns** / **30.8 KB** | 12,736 ns / 23.8 KB | 9,949 ns / 20.6 KB | 15,127 ns / 22.7 KB | 32,982 ns / 93.2 KB | **1.32×** / **2.89×** *(3.0× less alloc vs Yasson)* |
 
 ---
 
@@ -393,6 +462,10 @@ taskset -c 6 java -cp "$VEC_JAR:$JAR" org.openjdk.jmh.Main \
 
 # 4) Production 14 MB queries & on-demand apply(byte[]) (requires 14 MB corpus)
 taskset -c 6 java -jar "$JAR" "JjqProductionQueryBenchmark" \
+  -f 3 -wi 5 -i 5 -prof gc
+
+# 5) Jakarta JSON-B 3.0 provider vs Eclipse Yasson 3 & Jackson 3
+taskset -c 6 java -jar "$JAR" "JsonbProviderBenchmark" \
   -f 3 -wi 5 -i 5 -prof gc
 ```
 

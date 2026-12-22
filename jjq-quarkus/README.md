@@ -332,6 +332,10 @@ models are registered for native image, while the CDI `JqMapper` bean and its
 generated mappings/direct readers stay on their existing fast path for
 `@JqMapped` types.
 
+See [docs/benchmarks-superheroes.md](../docs/benchmarks-superheroes.md#24-quarkus-rest-json-b-quarkus-rest-jsonb--jjq-quarkus-vs-yasson--jackson-3)
+for `quarkus-rest-jsonb` + `jjq-quarkus` vs Eclipse Yasson and Jackson 3
+Superheroes HTTP results (`2.55×` Jackson 3 / `~2.9×` Yasson on `GET /api/heroes`).
+
 ## Capabilities and OpenAPI
 
 The extension provides `io.quarkus.json`, `io.quarkus.rest.json`, and

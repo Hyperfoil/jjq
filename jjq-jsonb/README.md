@@ -76,6 +76,41 @@ Standard Jakarta CDI support (`CDI.current().getBeanManager()`, with
 `jakarta.enterprise.inject.spi.CDI` is present on the classpath, keeping
 `jjq-jsonb` free of any runtime CDI dependency in standalone applications.
 
+## Performance
+
+### Standalone JMH (`JsonbProviderBenchmark`, JDK 25.0.4, `-prof gc`)
+
+Apples-to-apples comparison on a 6-field POJO (`Payload`, with `double`,
+`String`, `int`, `boolean`, `List<String>`) and a 50-element `List<Payload>`
+with no code generation (ns/op and heap bytes/op, lower is better):
+
+| Workload | `jjq-jsonb` | Jackson 3.2.3 | Eclipse Yasson 3 | vs Jackson 3 | vs Yasson 3 |
+|---|---:|---:|---:|---:|---:|
+| Single POJO — UTF-8 bytes/stream write | **191.8 ns** / 24 B | 239.3 ns / 768 B | 449.1 ns / 1,928 B | **1.25×** | **2.34×** |
+| Single POJO — UTF-8 bytes/stream read | **239.9 ns** / 728 B | 351.5 ns / 1,232 B | 1,214.2 ns / 10,392 B | **1.47×** | **5.06×** |
+| Single POJO — `String` write | **212.6 ns** / 200 B | 244.2 ns / 816 B | 353.8 ns / 1,280 B | **1.15×** | **1.66×** |
+| Single POJO — `String` read | **242.2 ns** / 728 B | 485.2 ns / 1,136 B | 747.3 ns / 1,992 B | **2.00×** | **3.09×** |
+| 50-element `List<Payload>` — bytes/stream write | **9,634 ns** / 1.2 KB | 10,169 ns / 19.0 KB | 17,574 ns / 29.8 KB | **1.06×** | **1.82×** |
+| 50-element `List<Payload>` — bytes/stream read | **11,417 ns** / 30.8 KB | 15,127 ns / 22.7 KB | 32,982 ns / 93.2 KB | **1.32×** | **2.89×** |
+
+### Quarkus 4 `rest-heroes` (`quarkus-rest-jsonb` + `jjq-quarkus`)
+
+On Quarkus 4.0.1 `rest-heroes` (Temurin 27, 2 pinned cores, `MockHeroService`,
+zero changes to standard JSON-B models), pairing `quarkus-rest-jsonb` with
+`jjq-quarkus` (direct Netty `ByteBuf` + build-time Gizmo 2 codegen) reaches:
+
+- **`GET /api/heroes` (81 KB / 100 heroes, max throughput):** **2.55× Jackson 3**
+  (`37,094` vs `14,524 req/s`, **~2.9× Yasson**), within ~1.8% of native
+  `jjq-quarkus` REST (`1.83×` Jackson 3 / `2.10×` Yasson even without the
+  direct-buffer/codegen REST providers).
+- **`PUT /api/heroes` (100 heroes + Bean Validation + MapStruct):** **+9.3%**
+  over Jackson 3 (`14,935` vs `13,670 req/s`).
+- **`POST /api/heroes` (single hero):** parity with Jackson 3 (`75,758` vs
+  `75,538 req/s`).
+
+See [docs/benchmarks-superheroes.md](../docs/benchmarks-superheroes.md#24-quarkus-rest-json-b-quarkus-rest-jsonb--jjq-quarkus-vs-yasson--jackson-3)
+for full latency percentiles, pre-/post-codegen tables, and reproduction steps.
+
 ## Quarkus drop-in
 
 `jjq-quarkus` includes this provider and registers a CDI `Jsonb` producer
