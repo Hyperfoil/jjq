@@ -141,6 +141,17 @@ class JqDocumentLazyValueTest {
         }
         assertLazyMatches("{\"s\":\"a\\ud800b\"}", lr);
         assertLazyMatches("{\"s\":\"\\ud83d\\ude00\"}", lr);
+        assertLazyMatches("{\"\\ud83d\":1,\"\\ud83d\\u0041\":2,\"ok\":\"\\udc00\"}", lr);
+
+        // Lazy object lookups and overlay mutations on replaced lone-surrogate keys
+        String loneKeyJson = "{\"\\ud83d\":1,\"b\":2}";
+        JqValue eagerLone = JqValues.parseStrict(loneKeyJson, lr);
+        JqValue lazyLone = JqValues.parseDocumentStrict(loneKeyJson, lr).toLazyJqValue();
+        assertEquals(JqNumber.of(1), lazyLone.getField("\uFFFD"));
+        assertTrue(((JqObject) lazyLone).has("\uFFFD"));
+        assertEquals(eagerLone.withField("\uFFFD", JqNumber.of(99)),
+                lazyLone.withField("\uFFFD", JqNumber.of(99)));
+        assertEquals(((JqObject) eagerLone).without("\uFFFD"), ((JqObject) lazyLone).without("\uFFFD"));
     }
 
     @Test

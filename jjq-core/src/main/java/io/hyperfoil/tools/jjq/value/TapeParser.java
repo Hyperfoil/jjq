@@ -429,7 +429,7 @@ final class TapeParser {
                     p = close + 1;
                 } else if (close != Integer.MIN_VALUE) {
                     int strTapeIdx = ti;
-                    int escClose = scanEscapedString(d, ~close, end, false);
+                    int escClose = scanEscapedString(d, ~close, end);
                     if (compactLayout && !isCanonicalEscapedString(d, start, escClose, strict)) {
                         markDirty(strTapeIdx, false);
                     }
@@ -624,7 +624,7 @@ final class TapeParser {
                         tape = this.tape;
                         p = vClose + 1;
                     } else if (vClose != Integer.MIN_VALUE) {
-                        int escClose = scanEscapedString(d, ~vClose, end, false);
+                        int escClose = scanEscapedString(d, ~vClose, end);
                         if (compactLayout && !isCanonicalEscapedString(d, vStart, escClose, strict)) {
                             markDirty(valTapeIdx, false);
                         }
@@ -761,7 +761,7 @@ final class TapeParser {
                             tape = this.tape;
                             p = vClose + 1;
                         } else if (vClose != Integer.MIN_VALUE) {
-                            int escClose = scanEscapedString(d, ~vClose, end, false);
+                            int escClose = scanEscapedString(d, ~vClose, end);
                             if (compactLayout && !isCanonicalEscapedString(d, vStart, escClose, strict)) {
                                 markDirty(elemTapeIdx, false);
                             }
@@ -854,7 +854,7 @@ final class TapeParser {
                 }
                 escPos = ~close;
             }
-            int escClose = scanEscapedString(d, escPos, end, true);
+            int escClose = scanEscapedString(d, escPos, end);
             if (compactLayout && !isCanonicalEscapedString(d, kStart, escClose, strict)) {
                 markDirty(keyTapeIdx, true);
             }
@@ -862,7 +862,7 @@ final class TapeParser {
             return escClose + 1;
         }
 
-        private int scanEscapedString(byte[] d, int p, int end, boolean forKey) {
+        private int scanEscapedString(byte[] d, int p, int end) {
             while (p < end) {
                 byte b = d[p];
                 if (b == '"') return p;
@@ -873,7 +873,7 @@ final class TapeParser {
                         throw parseError("Unterminated string", p);
                     }
                     if (strict) {
-                        p = validateEscape(p, forKey);
+                        p = validateEscape(p);
                         continue;
                     }
                     if (d[p] == 'u') p += 4;
@@ -883,7 +883,7 @@ final class TapeParser {
             throw parseError("Unterminated string", p);
         }
 
-        private int validateEscape(int p, boolean forKey) {
+        private int validateEscape(int p) {
             int e = d[p] & 0xFF;
             switch (e) {
                 case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
@@ -919,14 +919,14 @@ final class TapeParser {
                                 return p + 11;
                             }
                         }
-                        if (!loneReplace || forKey) {
+                        if (!loneReplace) {
                             throw JsonDiagnostics.error(d, baseOffset, end, p,
                                     "Unpaired surrogate escape");
                         }
                         return p + 5;
                     }
                     if (unit >= 0xDC00 && unit <= 0xDFFF) {
-                        if (!loneReplace || forKey) {
+                        if (!loneReplace) {
                             throw JsonDiagnostics.error(d, baseOffset, end, p,
                                     "Unpaired surrogate escape");
                         }
@@ -1341,12 +1341,12 @@ final class TapeParser {
 
         private String decodeKeyString(int tag, int start, int len) {
             String raw = new String(d, start, len, StandardCharsets.UTF_8);
-            return tag == TAG_STRING_CLEAN ? raw : JqString.unescapeJson(raw, 0, raw.length());
+            return tag == TAG_STRING_CLEAN ? raw : JqString.unescapeJson(raw, 0, raw.length(), loneReplace);
         }
 
         private byte[] decodeKeyBytes(int start, int len) {
             String raw = new String(d, start, len, StandardCharsets.UTF_8);
-            return JqString.unescapeJson(raw, 0, raw.length()).getBytes(StandardCharsets.UTF_8);
+            return JqString.unescapeJson(raw, 0, raw.length(), loneReplace).getBytes(StandardCharsets.UTF_8);
         }
 
         private IllegalArgumentException duplicateKeyError(long[] tape, int keyIdx, int keyByteStart) {
@@ -1355,7 +1355,7 @@ final class TapeParser {
             int len = rangeLen(tape, keyIdx);
             String key = new String(d, start, len, StandardCharsets.UTF_8);
             if (tag == TAG_STRING_ESC) {
-                key = JqString.unescapeJson(key, 0, key.length());
+                key = JqString.unescapeJson(key, 0, key.length(), loneReplace);
             }
             StringBuilder sb = new StringBuilder("Duplicate key \"");
             sb.append(key.replace("\\", "\\\\").replace("\"", "\\\""));

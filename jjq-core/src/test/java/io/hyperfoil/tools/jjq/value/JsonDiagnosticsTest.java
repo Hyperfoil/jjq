@@ -220,17 +220,38 @@ class JsonDiagnosticsTest {
     }
 
     @Test
-    void replacePolicyRejectsLoneSurrogateInEscapedKeyLikeTape() {
-        ParseOptions replace = ParseOptions.defaults()
-                .withLoneSurrogatePolicy(ParseOptions.LoneSurrogatePolicy.REPLACE);
+    void loneSurrogateInEscapedKeyDiagnosticsMatchBetweenTreeAndTape() {
+        ParseOptions reject = ParseOptions.defaults();
+        ParseOptions replace = reject.withLoneSurrogatePolicy(ParseOptions.LoneSurrogatePolicy.REPLACE);
+
+        // Default REJECT: tree and tape report the exact same column and message on an escaped key.
         byte[] doc = utf8("{\"\\uD800\\u0041\":1}");
         IllegalArgumentException tree = assertThrows(IllegalArgumentException.class,
-                () -> JqValues.parseStrict(doc, replace));
+                () -> JqValues.parseStrict(doc, reject));
         IllegalArgumentException tape = assertThrows(IllegalArgumentException.class,
-                () -> JqValues.parseDocumentStrict(doc, replace));
+                () -> JqValues.parseDocumentStrict(doc, reject));
         assertEquals(tree.getMessage(), tape.getMessage());
         assertTrue(tree.getMessage().contains("at line 1, column 4"), tree.getMessage());
         assertTrue(tree.getMessage().contains("Unpaired surrogate"), tree.getMessage());
+
+        // REPLACE accepts the key as U+FFFD + 'A', and reports matching Duplicate key diagnostics
+        // when two lone-surrogate escapes (or a lone surrogate and U+FFFD) collide.
+        JqValue treeVal = JqValues.parseStrict(doc, replace);
+        JqValue tapeVal = JqValues.parseDocumentStrict(doc, replace).toJqValue();
+        assertEquals(treeVal, tapeVal);
+        assertEquals(JqNumber.of(1), treeVal.getField("\uFFFDA"));
+
+        for (String dupJson : new String[]{
+                "{\"\\uD83D\":1,\"\\uD83E\":2}",
+                "{\"\\uD83D\":1,\"\\uFFFD\":2}"}) {
+            byte[] dup = utf8(dupJson);
+            IllegalArgumentException treeDup = assertThrows(IllegalArgumentException.class,
+                    () -> JqValues.parseStrict(dup, replace));
+            IllegalArgumentException tapeDup = assertThrows(IllegalArgumentException.class,
+                    () -> JqValues.parseDocumentStrict(dup, replace));
+            assertEquals(treeDup.getMessage(), tapeDup.getMessage());
+            assertTrue(treeDup.getMessage().contains("Duplicate key \"\uFFFD\""), treeDup.getMessage());
+        }
     }
 
     @Test

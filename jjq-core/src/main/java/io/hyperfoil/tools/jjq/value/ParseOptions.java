@@ -76,8 +76,13 @@ public final class ParseOptions {
     public enum LoneSurrogatePolicy {
         /** Fail with a positioned error (current behavior). */
         REJECT,
-        /** Decode each lone surrogate escape as U+FFFD (WHATWG/Unicode
-         *  recommendation; the character was unrecoverable anyway). */
+        /**
+         * Decode each lone surrogate escape as U+FFFD in both object keys and
+         * string values (WHATWG/Unicode recommendation; the character was
+         * unrecoverable anyway). {@link DuplicatePolicy} applies to the
+         * replaced keys, so two distinct lone-surrogate escapes (or a lone
+         * surrogate and U+FFFD) collide on U+FFFD.
+         */
         REPLACE
     }
 
@@ -273,8 +278,12 @@ public final class ParseOptions {
 
     /**
      * Lone-surrogate-escape handling (opt-in; default stays rejecting).
-     * Applies to every strict entry point (text and bytes), with
-     * {@link LoneSurrogatePolicy#REPLACE} decoding each unpaired escape as U+FFFD.
+     * Applies to both object keys and string values across every strict entry
+     * point (text and bytes), with {@link LoneSurrogatePolicy#REPLACE} decoding
+     * each unpaired escape as U+FFFD. When {@link LoneSurrogatePolicy#REPLACE}
+     * is active, {@link DuplicatePolicy} applies to the replaced object keys
+     * (so two distinct lone-surrogate escapes, or a lone surrogate and U+FFFD,
+     * both collide on U+FFFD).
      *
      * @param loneSurrogatePolicy the policy (non-null)
      * @return new options with this policy

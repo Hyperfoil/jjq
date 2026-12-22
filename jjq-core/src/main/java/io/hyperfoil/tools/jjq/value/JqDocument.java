@@ -1529,7 +1529,7 @@ public final class JqDocument {
             len = (int) (kw & MASK_29);
         }
         String raw = new String(data, start, len, StandardCharsets.UTF_8);
-        return JqValues.internFieldName(JqString.unescapeJson(raw, 0, raw.length()), l1);
+        return JqValues.internFieldName(JqString.unescapeJson(raw, 0, raw.length(), loneReplace), l1);
     }
 
     @Override

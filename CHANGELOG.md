@@ -1,5 +1,14 @@
 # Changelog
 
+## [Unreleased] - 0.3.2
+
+### Changes
+
+- `jjq-core`: `ParseOptions.LoneSurrogatePolicy.REPLACE` now replaces lone surrogate escapes
+  with `U+FFFD` in object keys as well as string values across all strict parsers (tree,
+  tape/document, streaming, and `JqCursor`), applying `DuplicatePolicy` to the replaced keys
+  (#337).
+
 ## [Unreleased] - 0.3.1
 
 ### Changes

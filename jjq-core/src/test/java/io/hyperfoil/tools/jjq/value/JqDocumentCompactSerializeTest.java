@@ -211,13 +211,19 @@ class JqDocumentCompactSerializeTest {
             }
         }
 
-        // LoneSurrogatePolicy.REPLACE
+        // LoneSurrogatePolicy.REPLACE (string values and object keys)
         ParseOptions loneReplace = ParseOptions.defaults()
                 .withLoneSurrogatePolicy(ParseOptions.LoneSurrogatePolicy.REPLACE);
         JqDocument lrDoc = JqValues.parseDocumentStrict(utf8("{\"s\":\"a\\ud800b\",\"n\":1}"), loneReplace);
         assertTrue(lrDoc.compactLayout);
         assertEquals(1, lrDoc.dirtyCount);
         assertAllSerializationApisMatch(lrDoc, lrDoc.toJqValue(), "lone-replace");
+
+        JqDocument lrKeyDoc = JqValues.parseDocumentStrict(utf8("{\"\\ud83d\":1,\"n\":2}"), loneReplace);
+        assertTrue(lrKeyDoc.compactLayout);
+        assertEquals(1, lrKeyDoc.dirtyCount);
+        assertAllSerializationApisMatch(lrKeyDoc, lrKeyDoc.toJqValue(), "lone-replace-key");
+        assertEquals("{\"\uFFFD\":1,\"n\":2}", lrKeyDoc.toJsonString());
 
         // Raw control bytes and invalid UTF-8 in keys & escaped values
         byte[][] rawCases = {

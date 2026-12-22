@@ -2041,11 +2041,6 @@ public final class JqValues {
      * mirroring the lenient path's landing positions on valid input.
      */
     private static void validateEscapeBytes(JsonByteReader r) {
-        validateEscapeBytes(r, false);
-    }
-
-    /** Strict validation; keys always reject lone surrogates regardless of policy. */
-    private static void validateEscapeBytes(JsonByteReader r, boolean forKey) {
         if (r.pos >= r.end) throw strictError(r, "Unterminated escape sequence");
         int e = r.data[r.pos] & 0xFF;
         // Simple escapes: validate only. The caller advances past the escape
@@ -2075,7 +2070,7 @@ public final class JqValues {
                     if (lowBackslash + 2 > r.end
                             || (r.data[lowBackslash] & 0xFF) != '\\'
                             || (r.data[lowBackslash + 1] & 0xFF) != 'u') {
-                        if (r.loneReplace && !forKey) {
+                        if (r.loneReplace) {
                             r.pos = hexStart + 3;
                             break; // decode as U+FFFD later
                         }
@@ -2094,7 +2089,7 @@ public final class JqValues {
                                 "Invalid \\u escape sequence");
                     }
                     if (low < 0xDC00 || low > 0xDFFF) {
-                        if (r.loneReplace && !forKey) {
+                        if (r.loneReplace) {
                             r.pos = hexStart + 3;
                             break; // not a pair; decode as U+FFFD later
                         }
@@ -2103,7 +2098,7 @@ public final class JqValues {
                     }
                     r.pos = lowHexStart + 3;
                 } else if (unit >= 0xDC00 && unit <= 0xDFFF) {
-                    if (!r.loneReplace || forKey) {
+                    if (!r.loneReplace) {
                         throw JsonDiagnostics.error(r.data, r.base, r.end, escapePos,
                                 "Unpaired surrogate escape");
                     }
@@ -5999,7 +5994,7 @@ public final class JqValues {
             }
             if (b == '\\') {
                 r.pos = p + 1;
-                if (r.strict) validateEscapeBytes(r, true); // keys always strict
+                if (r.strict) validateEscapeBytes(r);
                 else if (r.pos < e && (d[r.pos] & 0xFF) == 'u') r.pos += 4;
                 p = r.pos + 1;
                 if (++streak >= 2) {
@@ -6033,7 +6028,7 @@ public final class JqValues {
         // On unterminated input, contentEnd == e so r.pos = e + 1 signals
         // overrun to JqCursor callers, which fall back to the shared error path.
         r.pos = contentEnd + 1;
-        return JqString.unescapeJsonBytes(d, start, contentEnd, false);
+        return JqString.unescapeJsonBytes(d, start, contentEnd, r.loneReplace);
     }
 
     /**
@@ -6048,7 +6043,7 @@ public final class JqValues {
             if (b == '"') return ~p;
             if (b == '\\') {
                 r.pos = p + 1;
-                if (r.strict) validateEscapeBytes(r, true);
+                if (r.strict) validateEscapeBytes(r);
                 else if (r.pos < e && (d[r.pos] & 0xFF) == 'u') r.pos += 4;
                 p = r.pos;
             }

@@ -143,12 +143,18 @@ class JqDocumentTest {
         // UTF-8 invalid
         assertStrictRejectsBoth(new byte[]{'"', (byte) 0xFF, '"'}, def, "bad-utf8");
 
-        // Lone surrogates: reject vs replace (keys always reject)
+        // Lone surrogates: reject vs replace (both values and object keys)
         assertStrictRejectsBoth(utf8("\"\\ud800\""), def, "lone-high");
         assertStrictRejectsBoth(utf8("\"\\udc00\""), def, "lone-low");
-        assertStrictRejectsBoth(utf8("{\"\\ud800\":1}"), loneReplace, "lone-key");
+        assertStrictRejectsBoth(utf8("{\"\\ud800\":1}"), def, "lone-key-high-reject");
+        assertStrictRejectsBoth(utf8("{\"\\udc00\":1}"), def, "lone-key-low-reject");
         assertStrictParity("\"\\ud800\"", loneReplace);
         assertStrictParity("\"\\udc00\"", loneReplace);
+        assertStrictParity("{\"\\ud800\":1}", loneReplace);
+        assertStrictParity("{\"\\udc00\":1}", loneReplace);
+        assertStrictParity("{\"\\ud83d\\u0041\":1}", loneReplace);
+        assertStrictParity("{\"\\ud83d\\ud83e\":1}", loneReplace);
+        assertStrictParity("{\"\\ud83d\\ud83d\\ude00\":1}", loneReplace);
 
         // Depth limit
         String deepArr = "[".repeat(100) + "]".repeat(100);
@@ -272,10 +278,89 @@ class JqDocumentTest {
         JqDocument klDoc = JqValues.parseDocumentStrict(utf8(dup), keepLast);
         assertArrayEquals(JqValues.serializeToBytes(klDoc.toJqValue()), klDoc.toJsonBytes());
 
-        // LoneSurrogatePolicy.REPLACE serialization parity
-        String lone = "{\"s\":\"a\\ud800b\"}";
-        JqDocument lrDoc = JqValues.parseDocumentStrict(utf8(lone), loneReplace);
-        assertArrayEquals(JqValues.serializeToBytes(lrDoc.toJqValue()), lrDoc.toJsonBytes());
+        // LoneSurrogatePolicy.REPLACE serialization parity (values and keys)
+        for (String lone : new String[]{"{\"s\":\"a\\ud800b\"}", "{\"\\ud83d\":\"a\\ud800b\"}"}) {
+            JqDocument lrDoc = JqValues.parseDocumentStrict(utf8(lone), loneReplace);
+            assertArrayEquals(JqValues.serializeToBytes(lrDoc.toJqValue()), lrDoc.toJsonBytes(), lone);
+        }
+    }
+
+    @Test
+    void loneSurrogateKeyDuplicatePoliciesMatchEager() {
+        ParseOptions reject = ParseOptions.defaults()
+                .withLoneSurrogatePolicy(ParseOptions.LoneSurrogatePolicy.REPLACE);
+        ParseOptions keepLast = reject.withDuplicatePolicy(ParseOptions.DuplicatePolicy.KEEP_LAST);
+        ParseOptions trust = reject.withDuplicatePolicy(ParseOptions.DuplicatePolicy.TRUST_UNIQUE);
+
+        // Linear-scan collisions: two distinct lone surrogates, lone + escaped U+FFFD,
+        // lone + literal UTF-8 U+FFFD in both orders.
+        String[] smallCollisions = {
+                "{\"\\ud83d\":1,\"\\ud83e\":2}",
+                "{\"\\ud83d\":1,\"\\ude00\":2}",
+                "{\"\\ud83d\":1,\"\\ufffd\":2}",
+                "{\"\\ud83d\":1,\"\uFFFD\":2}",
+                "{\"\uFFFD\":1,\"\\ud83d\":2}",
+        };
+        for (String json : smallCollisions) {
+            byte[] raw = utf8(json);
+            IllegalArgumentException treeErr = assertThrows(IllegalArgumentException.class,
+                    () -> JqValues.parseStrict(raw, reject), "tree REJECT: " + json);
+            IllegalArgumentException tapeErr = assertThrows(IllegalArgumentException.class,
+                    () -> JqValues.parseDocumentStrict(raw, reject), "tape REJECT: " + json);
+            assertEquals(treeErr.getMessage(), tapeErr.getMessage(), "error parity: " + json);
+            assertTrue(treeErr.getMessage().contains("Duplicate key \"\uFFFD\""), treeErr.getMessage());
+
+            assertStrictParity(json, keepLast);
+            JqObject kl = (JqObject) JqValues.parseDocumentStrict(raw, keepLast).toJqValue();
+            assertEquals(1, kl.size(), "KEEP_LAST size: " + json);
+            assertEquals(JqNumber.of(2), kl.get("\uFFFD"), "KEEP_LAST value: " + json);
+            assertArrayEquals(JqValues.serializeToBytes(kl),
+                    JqValues.parseDocumentStrict(raw, keepLast).toJsonBytes(), "KEEP_LAST serialize: " + json);
+
+            assertStrictParity(json, trust);
+        }
+
+        // Wide-object collisions (> DUP_LINEAR_MAX=32) exercise hash-table dupSlots
+        // (decodeKeyBytes / hashKeyAt) in both escaped-first and literal-U+FFFD-first orders.
+        StringBuilder pad = new StringBuilder();
+        for (int i = 0; i < 40; i++) {
+            pad.append("\"k").append(i).append("\":").append(i).append(',');
+        }
+        String[] wideCollisions = {
+                "{\"\\ud83d\":1," + pad + "\"\\ud83e\":2}",
+                "{\"\\ud83d\":1," + pad + "\"\uFFFD\":2}",
+                "{\"\uFFFD\":1," + pad + "\"\\ud83d\":2}",
+                "{" + pad + "\"\\ud83d\":1,\"\\ufffd\":2}",
+        };
+        for (String json : wideCollisions) {
+            byte[] raw = utf8(json);
+            IllegalArgumentException treeErr = assertThrows(IllegalArgumentException.class,
+                    () -> JqValues.parseStrict(raw, reject), "wide tree REJECT: " + json);
+            IllegalArgumentException tapeErr = assertThrows(IllegalArgumentException.class,
+                    () -> JqValues.parseDocumentStrict(raw, reject), "wide tape REJECT: " + json);
+            assertEquals(treeErr.getMessage(), tapeErr.getMessage(), "wide error parity: " + json);
+            assertTrue(treeErr.getMessage().contains("Duplicate key \"\uFFFD\""), treeErr.getMessage());
+
+            assertStrictParity(json, keepLast);
+            JqDocument klDoc = JqValues.parseDocumentStrict(raw, keepLast);
+            JqObject kl = (JqObject) klDoc.toJqValue();
+            assertEquals(41, kl.size(), "wide KEEP_LAST size: " + json);
+            assertEquals(JqNumber.of(2), kl.get("\uFFFD"), "wide KEEP_LAST value: " + json);
+            assertArrayEquals(JqValues.serializeToBytes(kl), klDoc.toJsonBytes(), "wide KEEP_LAST serialize");
+
+            assertStrictParity(json, trust);
+        }
+
+        // Sibling shape-exemption path: first object establishes unique shape with replaced key;
+        // second object shares the prefix and then collides via a different lone surrogate escape.
+        String siblingDup = "[{\"\\ud83d\":1," + pad + "\"end\":0},{\"\\ude00\":1," + pad + "\"\\ud83e\":2}]";
+        byte[] siblingRaw = utf8(siblingDup);
+        IllegalArgumentException treeSib = assertThrows(IllegalArgumentException.class,
+                () -> JqValues.parseStrict(siblingRaw, reject));
+        IllegalArgumentException tapeSib = assertThrows(IllegalArgumentException.class,
+                () -> JqValues.parseDocumentStrict(siblingRaw, reject));
+        assertEquals(treeSib.getMessage(), tapeSib.getMessage());
+        assertStrictParity(siblingDup, keepLast);
     }
 
     @Test

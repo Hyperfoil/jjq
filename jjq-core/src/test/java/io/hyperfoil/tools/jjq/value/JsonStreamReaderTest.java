@@ -428,15 +428,18 @@ class JsonStreamReaderTest {
             assertNull(r.nextValue());
         }
 
-        // LoneSurrogatePolicy.REPLACE must stay active after promotion
+        // LoneSurrogatePolicy.REPLACE must stay active after promotion (values and keys)
         ParseOptions replace = ParseOptions.defaults()
                 .withLoneSurrogatePolicy(ParseOptions.LoneSurrogatePolicy.REPLACE);
-        byte[] loneAfterPromote = utf8(valid5 + "{\"a\":\"\\uD800\",\"b\":2}\n");
+        byte[] loneAfterPromote = utf8(valid5 + "{\"a\":\"\\uD800\",\"b\":2}\n{\"\\uD83D\":1,\"b\":2}\n");
         try (var r = JqValues.streamStrict(new ByteArrayInputStream(loneAfterPromote), replace)) {
             for (int i = 0; i < 5; i++) assertNotNull(r.nextValue());
             assertEquals(1, r.promotedShapeCount());
-            JqValue last = r.nextValue();
-            assertEquals("\uFFFD", last.getField("a").stringValue());
+            JqValue loneVal = r.nextValue();
+            assertEquals("\uFFFD", loneVal.getField("a").stringValue());
+            JqValue loneKey = r.nextValue();
+            assertEquals(1L, loneKey.getField("\uFFFD").longValue());
+            assertEquals(2L, loneKey.getField("b").longValue());
         }
 
         // Trailing garbage on a framed scalar must fail strict parse after promotion

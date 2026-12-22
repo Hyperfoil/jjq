@@ -1,7 +1,9 @@
 package io.hyperfoil.tools.jjq.value;
 
+import io.hyperfoil.tools.jjq.JqProgram;
 import org.junit.jupiter.api.Test;
 
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
 
@@ -108,14 +110,19 @@ class JsonEscapeExhaustiveTest {
     }
 
     @Test
-    void loneSurrogatePolicy() {
-        // Default (REJECT) unchanged everywhere.
+    void loneSurrogatePolicy() throws Exception {
+        // Default (REJECT) unchanged everywhere, including object keys.
         for (String doc : new String[]{
                 "{\"a\":\"\\uD83D\"}",
                 "{\"a\":\"\\uDC00\"}",
-                "{\"a\":\"\\uD83D\\u0041\"}"}) {
+                "{\"a\":\"\\uD83D\\u0041\"}",
+                "{\"\\uD83D\":1}",
+                "{\"\\uDE00\":1}",
+                "{\"\\uD83D\\u0041\":1}"}) {
             assertThrows(IllegalArgumentException.class,
                     () -> JqValues.parseStrict(doc));
+            assertThrows(IllegalArgumentException.class,
+                    () -> JqValues.parseStrict(doc.getBytes(StandardCharsets.UTF_8)));
         }
         // REPLACE decodes as U+FFFD, preserving everything else.
         var opts = ParseOptions.defaults()
@@ -136,9 +143,60 @@ class JsonEscapeExhaustiveTest {
         String big = "{\"a\":\"" + "x".repeat(10000) + "\\uD83D\"}";
         assertEquals("x".repeat(10000) + "�",
                 ((io.hyperfoil.tools.jjq.value.JqObject) JqValues.parseStrict(big, opts)).get("a").stringValue());
-        // Keys stay strict — a lone surrogate in a key is still an error.
+
+        // Object keys under REPLACE across String, byte[], and InputStream strict entry points.
+        String[][] keyCases = {
+                {"{\"\\ud83d\":1}", "\uFFFD"},
+                {"{\"\\ude00\":1}", "\uFFFD"},
+                {"{\"\\ud83d\\u0041\":1}", "\uFFFDA"},
+                {"{\"\\ud83d\\ud83e\":1}", "\uFFFD\uFFFD"},
+                {"{\"\\ud83d\\ud83d\\ude00\":1}", "\uFFFD\uD83D\uDE00"},
+                {"{\"\\ud83d\\ude00\":1}", "\uD83D\uDE00"},
+                {"{\"" + "k".repeat(100) + "\\ud83d\":1}", "k".repeat(100) + "\uFFFD"},
+                {"{\"" + "k".repeat(9000) + "\\ude00\":1}", "k".repeat(9000) + "\uFFFD"},
+        };
+        for (String[] tc : keyCases) {
+            String json = tc[0];
+            String expectedKey = tc[1];
+            byte[] bytes = json.getBytes(StandardCharsets.UTF_8);
+            for (JqValue parsed : new JqValue[]{
+                    JqValues.parseStrict(json, opts),
+                    JqValues.parseStrict(bytes, opts),
+                    JqValues.parseStrict(new ByteArrayInputStream(bytes), opts),
+                    JqValues.parseDocumentStrict(json, opts).toJqValue(),
+                    JqValues.parseDocumentStrict(bytes, opts).toJqValue()
+            }) {
+                JqObject obj = assertInstanceOf(JqObject.class, parsed);
+                assertEquals(1, obj.size(), json);
+                assertEquals(JqNumber.of(1), obj.get(expectedKey), json);
+            }
+        }
+
+        // JqProgram.applyStrict / applyStrictToBytes honors REPLACE in object keys.
+        byte[] loneKeyBytes = "{\"\\ud83d\":1}".getBytes(StandardCharsets.UTF_8);
+        assertEquals(JqArray.of(JqString.of("\uFFFD")),
+                JqProgram.compile("keys").applyStrict(loneKeyBytes, opts));
+        assertEquals("{\"\uFFFD\":1}",
+                new String(JqProgram.compile(".").applyStrictToBytes(loneKeyBytes, opts), StandardCharsets.UTF_8));
         assertThrows(IllegalArgumentException.class,
-                () -> JqValues.parseStrict("{\"\\uD83D\":1}", opts));
+                () -> JqProgram.compile(".").applyStrict(loneKeyBytes, ParseOptions.defaults()));
+
+        // JqCursor honors REPLACE in both readObjectKey() and readString(), and rejects under default.
+        byte[] cursorDoc = "{\"\\ud83d\":\"\\ude00\"}".getBytes(StandardCharsets.UTF_8);
+        JqValues.JqCursor cursor = JqValues.strictCursor(cursorDoc, opts);
+        assertTrue(cursor.beginDocument());
+        assertTrue(cursor.beginObject());
+        assertTrue(cursor.nextField());
+        assertEquals("\uFFFD", cursor.readObjectKey());
+        assertTrue(cursor.expectColon());
+        assertEquals("\uFFFD", cursor.readString());
+        assertFalse(cursor.nextField());
+
+        JqValues.JqCursor rejectCursor = JqValues.strictCursor(cursorDoc, ParseOptions.defaults());
+        assertTrue(rejectCursor.beginDocument());
+        assertTrue(rejectCursor.beginObject());
+        assertTrue(rejectCursor.nextField());
+        assertThrows(IllegalArgumentException.class, rejectCursor::readObjectKey);
     }
 
     @Test
