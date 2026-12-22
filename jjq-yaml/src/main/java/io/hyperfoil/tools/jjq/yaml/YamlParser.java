@@ -1561,8 +1561,7 @@ final class YamlParser {
                 // A tab between `-` and a nested `- ` entry is illegal
                 // separation (suite Y79Y/004 `/-\t-` and /005; `-` + tab +
                 // content stays legal, suite 6BCT parity).
-                if (tabSeparated && (rest.equals("-") || rest.startsWith("- ")
-                        || rest.startsWith("-\t"))) {
+                if (tabSeparated && isNestedSeqRest(rest)) {
                     throw new YamlParseException("tabs cannot separate nested sequence entries",
                             line - 1);
                 }
@@ -1636,18 +1635,49 @@ final class YamlParser {
             rest = "";
         }
         if (rest.isEmpty()) {
-            return nestedBlockOrNull(indent, false);
+            return nestedBlockOrNull(foldSeqIndent, false);
+        }
+        // `- - a` nested sequence: must be checked before inlineMapStart so
+        // `- - 'a: b'` and `- - k: v` open the inner sequence instead of
+        // mistaking the leading `-` and inner colon for a mapping key (#338).
+        // Tab separation counts too (suite A2M4: `-` TAB `c` nests).
+        if (isNestedSeqRest(rest)) {
+            return parseNestedInlineSeq(rest, indent, dashCol, commented);
         }
         // `- key: value` opens an inline mapping at the key's column
         if (inlineMapStart(rest)) {
             return parseInlineMap(rest, dashCol, indent, commented);
         }
-        // `- - a` nested sequence: the inner dash sits at our content column.
-        // Tab separation counts too (suite A2M4: `-` TAB `c` nests).
-        if (rest.equals("-") || rest.startsWith("- ") || rest.startsWith("-\t")) {
-            return parseInlineSeq(rest.substring(1).stripLeading(), indent, dashCol, commented);
-        }
         return parseValueText(rest, indent, false, commented, foldSeqIndent);
+    }
+
+    private static boolean isNestedSeqRest(String s) {
+        int len = s.length();
+        if (len == 0 || s.charAt(0) != '-') return false;
+        if (len == 1) return true;
+        char c1 = s.charAt(1);
+        return c1 == ' ' || c1 == '\t';
+    }
+
+    /**
+     * Strip the leading `-` and separating spaces/tabs from a nested inline
+     * sequence entry at {@code dashCol}, rejecting tab separation before a
+     * deeper `-` entry (suite Y79Y/004 & /005 parity), then parse the inner
+     * sequence with the exact column of its first item.
+     */
+    private JqValue parseNestedInlineSeq(String dashRest, int indent, int dashCol, boolean commented) {
+        int p = 1;
+        boolean tabSep = false;
+        int len = dashRest.length();
+        while (p < len && (dashRest.charAt(p) == ' ' || dashRest.charAt(p) == '\t')) {
+            if (dashRest.charAt(p) == '\t') tabSep = true;
+            p++;
+        }
+        String inner = dashRest.substring(p);
+        if (tabSep && isNestedSeqRest(inner)) {
+            throw new YamlParseException("tabs cannot separate nested sequence entries", line - 1);
+        }
+        return parseInlineSeq(inner, indent, dashCol, dashCol + p, commented);
     }
 
     /**
@@ -1663,14 +1693,16 @@ final class YamlParser {
     }
 
     /** Parse `- - a` style nested sequences (rare but legal).
-     * {@code dashCol} is the column of this level's `-` dashes; item content
-     * sits two further (single `- ` prefix). `- ` lines at {@code dashCol}
-     * belong to this loop; only deeper ones may fold as item text. */
-    private JqValue parseInlineSeq(String rest, int indent, int dashCol, boolean firstCommented) {
+     * {@code dashCol} is the column of this level's `-` dashes;
+     * {@code firstContentCol} is the column of the first item's content.
+     * `- ` lines at {@code dashCol} belong to this loop; only deeper ones may
+     * fold as item text. */
+    private JqValue parseInlineSeq(String rest, int indent, int dashCol, int firstContentCol,
+            boolean firstCommented) {
         enterDepth();
         try {
         var elems = JqArray.arrayBuilder(4);
-        elems.add(parseSeqItemContent(rest, indent, dashCol + 2, firstCommented, dashCol));
+        elems.add(parseSeqItemContent(rest, indent, firstContentCol, firstCommented, dashCol));
         // Following `- ...` lines at the same dash column continue the sequence
         for (;;) {
             int saved = pos;
@@ -1694,8 +1726,7 @@ final class YamlParser {
                 int col = pos - lineStart;
                 String rawNext = readLine();
                 String next = stripLine(rawNext);
-                if (tabSeparated && (next.equals("-") || next.startsWith("- ")
-                        || next.startsWith("-\t"))) {
+                if (tabSeparated && isNestedSeqRest(next)) {
                     throw new YamlParseException("tabs cannot separate nested sequence entries",
                             line - 1);
                 }
@@ -1708,7 +1739,7 @@ final class YamlParser {
                 }
             } else {
                 advanceLinePastEol();
-                elems.add(JqNull.NULL);
+                elems.add(nestedBlockOrNull(dashCol, false));
             }
         }
         return elems.build();
@@ -2276,17 +2307,7 @@ final class YamlParser {
      * value dash and a nested dash is illegal separation (Y79Y/004 parity).
      */
     private JqValue parseExplicitSeqValue(String vtext, int indent, int dashCol, boolean commented) {
-        String rest;
-        if (vtext.length() == 1) {
-            rest = "";
-        } else {
-            char sep = vtext.charAt(1);
-            rest = vtext.substring(1).stripLeading();
-            if (sep == '\t' && (rest.equals("-") || rest.startsWith("- ") || rest.startsWith("-\t"))) {
-                throw new YamlParseException("tabs cannot separate nested sequence entries", line - 1);
-            }
-        }
-        return parseInlineSeq(rest, indent, dashCol, commented);
+        return parseNestedInlineSeq(vtext, indent, dashCol, commented);
     }
 
     /**

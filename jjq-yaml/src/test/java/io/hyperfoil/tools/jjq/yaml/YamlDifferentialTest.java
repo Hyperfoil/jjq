@@ -75,9 +75,24 @@ class YamlDifferentialTest {
                 "- a # item comment\n- b\n",
                 // indented root sequence (suite 2AUY/93JH/F2C7)
                 " - a\n - b\n",
-                // nested dash columns (suite 3ALJ/7ZZ5/W42U)
+                // nested dash columns (suite 3ALJ/7ZZ5/W42U + issue #338)
                 "- - s1\n  - s2\n- s3\n",
                 "- - - []\n- - - {}\n",
+                "- - 'a: b'\n",
+                "- - \"a: b\"\n",
+                "k:\n  - - 'a: b'\n    - c\n",
+                "- - k: v\n",
+                "- - a: 1\n    b: 2\n  - c: 3\n",
+                "- -   k: v\n      k2: v2\n",
+                "- - 'a: b': c\n",
+                "- - - 'a: b'\n",
+                "- -   - a\n      - b\n",
+                "- -foo: bar\n",
+                "- -\n  - b\n",
+                "- -\n    - b\n",
+                "- - a\n  -\n    - b\n",
+                "- - a\n  -\n  - b\n",
+                "- - a\n  -\n    k: v\n",
                 "- # Empty\n- |\n block node\n",
                 // sequence value with following sibling (suite 57H4/AZ63/RLU9)
                 "one:\n- 2\nfour: 5\n",
@@ -290,7 +305,11 @@ class YamlDifferentialTest {
                 "key: a\n  continued: x\n",
                 // issue #319: malformed plain-scalar mappings
                 "- sed -n 's/^Main-Class: *//p' f\n",
-                "k: it's a: b, isn't it\n"
+                "k: it's a: b, isn't it\n",
+                // issue #338: tabs cannot separate chained nested sequence dashes (Y79Y/004 & /005)
+                "- -\t- a\n",
+                "- - \t- a\n",
+                "? k\n: - \t- a\n"
                 // NOTE: `? complex` keys parse in SnakeYAML but are rejected here
                 // (documented limitation, matching today's effective behavior)
         };

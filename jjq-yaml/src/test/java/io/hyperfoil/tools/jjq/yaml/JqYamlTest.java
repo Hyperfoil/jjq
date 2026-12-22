@@ -1511,4 +1511,47 @@ class JqYamlTest {
         // Tab-indented mapping key remains a parse error
         assertThrows(YamlParseException.class, () -> JqYaml.parse("parent:\n\tchild: 1\n"));
     }
+
+    @Test
+    void inlineNestedSequencesWithColonsMappingsAndEmptyItems() {
+        // Issue #338: `- - 'a: b'` and `- - "a: b"` must open a nested sequence, not a mapping
+        assertEquals("[[\"a: b\"]]", JqYaml.parse("- - 'a: b'\n").toJsonString());
+        assertEquals("[[\"a: b\"]]", JqYaml.parse("- - \"a: b\"\n").toJsonString());
+        assertEquals("{\"k\":[[\"a: b\",\"c\"]]}",
+                JqYaml.parse("k:\n  - - 'a: b'\n    - c\n").toJsonString());
+        assertEquals("[[[\"a: b\"]]]", JqYaml.parse("- - - 'a: b'\n").toJsonString());
+
+        // Nested sequence containing an inline mapping (including multi-space dash column)
+        assertEquals("[[{\"k\":\"v\"}]]", JqYaml.parse("- - k: v\n").toJsonString());
+        assertEquals("[[{\"a\":1,\"b\":2},{\"c\":3}]]",
+                JqYaml.parse("- - a: 1\n    b: 2\n  - c: 3\n").toJsonString());
+        assertEquals("[[{\"k\":\"v\",\"k2\":\"v2\"}]]",
+                JqYaml.parse("- -   k: v\n      k2: v2\n").toJsonString());
+        assertEquals("[[{\"a: b\":\"c\"}]]", JqYaml.parse("- - 'a: b': c\n").toJsonString());
+        assertEquals("[[[\"a\",\"b\"]]]",
+                JqYaml.parse("- -   - a\n      - b\n").toJsonString());
+
+        // Plain keys starting with '-' (not a nested dash) remain mappings
+        assertEquals("[{\"-foo\":\"bar\"}]", JqYaml.parse("- -foo: bar\n").toJsonString());
+        assertEquals("[{\"--flag\":true}]", JqYaml.parse("- --flag: true\n").toJsonString());
+        assertEquals("[{\"-1\":\"neg\"}]", JqYaml.parse("- -1: neg\n").toJsonString());
+        assertEquals("[{\"-\":\"dash\"}]", JqYaml.parse("- '-': dash\n").toJsonString());
+
+        // Bare inner dashes: sibling vs deeper nested block
+        assertEquals("[[null,\"b\"]]", JqYaml.parse("- -\n  - b\n").toJsonString());
+        assertEquals("[[[\"b\"]]]", JqYaml.parse("- -\n    - b\n").toJsonString());
+        assertEquals("[[\"a\",[\"b\"]]]", JqYaml.parse("- - a\n  -\n    - b\n").toJsonString());
+        assertEquals("[[\"a\",null,\"b\"]]", JqYaml.parse("- - a\n  -\n  - b\n").toJsonString());
+        assertEquals("[[\"a\",{\"k\":\"v\"}]]",
+                JqYaml.parse("- - a\n  -\n    k: v\n").toJsonString());
+        assertEquals("{\"k\":[null,\"b\"]}", JqYaml.parse("? k\n: -\n  - b\n").toJsonString());
+        assertEquals("{\"k\":[[\"b\"]]}", JqYaml.parse("? k\n: -\n    - b\n").toJsonString());
+
+        // Tab separation rules on chained inline dashes (Y79Y/004 & /005 parity)
+        assertEquals("[[\"a: b\"]]", JqYaml.parse("- -\t'a: b'\n").toJsonString());
+        assertEquals("[[-1]]", JqYaml.parse("- -\t-1\n").toJsonString());
+        assertThrows(YamlParseException.class, () -> JqYaml.parse("- -\t- a\n"));
+        assertThrows(YamlParseException.class, () -> JqYaml.parse("- - \t- a\n"));
+        assertThrows(YamlParseException.class, () -> JqYaml.parse("? k\n: - \t- a\n"));
+    }
 }

@@ -13,6 +13,11 @@
   table probing, `emitRangeChecked`, and passing local `d`/`end` to `keysEqual`) — up to
   -11.9% latency on clean 100-char string escaping and -9.8% / -5.2% on strict/lenient tape
   parsing on Temurin 27 (#340).
+- `jjq-yaml`: fixed inline nested sequence parsing (`- - 'a: b'`, `- - "a: b"`, `- - k: v`)
+  by checking nested `- ` / `-\t` / `-` entries before `inlineMapStart` in
+  `YamlParser.parseSeqItemContent`, preserving exact inner item column widths (e.g.
+  `- -   k: v`), enforcing tab-separation rejection on chained dashes, and using the inner
+  dash column for bare `-` nested blocks (#338).
 
 ## [Unreleased] - 0.3.1
 
