@@ -1176,7 +1176,7 @@ public final class JqDocument {
             case TAG_STRING_CLEAN -> {
                 int start = (int) ((w >>> 29) & MASK_31);
                 int len = (int) (w & MASK_29);
-                out.writeKeySlice(data, start - 1, len + 2);
+                out.writeBytes(data, start - 1, len + 2);
             }
             case TAG_STRING_ESC -> {
                 int start = (int) ((w >>> 29) & MASK_31);
@@ -1187,7 +1187,7 @@ public final class JqDocument {
                 int start = (int) ((w >>> 29) & MASK_31);
                 int len = (int) (w & MASK_29);
                 if (isCanonicalNumber(data, start, len)) {
-                    out.writeKeySlice(data, start, len);
+                    out.writeBytes(data, start, len);
                 } else {
                     appendSlowNumberToBytes(out, reader, start, len);
                 }

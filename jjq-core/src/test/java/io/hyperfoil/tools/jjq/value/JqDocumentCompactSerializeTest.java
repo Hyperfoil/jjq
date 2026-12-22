@@ -668,7 +668,7 @@ class JqDocumentCompactSerializeTest {
     void nonCompactTapeWalkScalarAndNumberBoundaries() throws Exception {
         // Non-compact (spaced) objects & arrays exercise appendTapeObjectToBytes,
         // appendTapeArrayToBytes, appendTapeScalarToBytes, isCanonicalNumber,
-        // and BytOutput.copySlice across every boundary (issue #335).
+        // and BytOutput byte-slice writes across every boundary (issue #335).
         String[] numbers = {
                 "0", "-0", "1", "-1", "9", "10", "99", "100", "-128", "1023", "1024",
                 "999999999999999999", "9223372036854775807", "-9223372036854775808",
@@ -692,7 +692,7 @@ class JqDocumentCompactSerializeTest {
             objJson.append("\"n").append(i).append("\": ").append(numbers[i]);
             arrJson.append(numbers[i]);
         }
-        // Key & string lengths spanning 0..32 (all copySlice branches: 1, 2..3, 4..7, 8..16, >16)
+        // Key & string lengths spanning 0..32 (exercising all byte-copy size tiers)
         int[] lengths = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 13, 14, 15, 16, 17, 18, 32};
         for (int len : lengths) {
             String k = "k".repeat(len);

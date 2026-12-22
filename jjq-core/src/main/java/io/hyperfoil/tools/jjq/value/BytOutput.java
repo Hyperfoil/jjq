@@ -32,12 +32,6 @@ public final class BytOutput {
     private static final VarHandle LONG_BE =
             MethodHandles.byteArrayViewVarHandle(long[].class, ByteOrder.BIG_ENDIAN);
 
-    /** Native-order views for copying constant-key bytes without byte swaps. */
-    private static final VarHandle INT_NATIVE_VIEW =
-            MethodHandles.byteArrayViewVarHandle(int[].class, ByteOrder.nativeOrder());
-    private static final VarHandle LONG_NATIVE_VIEW =
-            MethodHandles.byteArrayViewVarHandle(long[].class, ByteOrder.nativeOrder());
-
     /** Native-order 64-bit load layout for the pure-core char[] clean-ASCII SWAR scan. */
     private static final ValueLayout.OfLong LONG_NATIVE =
             ValueLayout.JAVA_LONG_UNALIGNED.withOrder(ByteOrder.nativeOrder());
@@ -313,8 +307,9 @@ public final class BytOutput {
 
     public void writeBytes(byte[] src, int off, int len) {
         ensureCapacity(len);
-        System.arraycopy(src, off, buf, pos, len);
-        pos += len;
+        int p = pos;
+        System.arraycopy(src, off, buf, p, len);
+        pos = p + len;
     }
 
     public void writeBytes(byte[] src) {
@@ -373,42 +368,10 @@ public final class BytOutput {
     /**
      * Write a precomputed constant JSON key prefix of any length: a quoted
      * name and trailing colon, optionally preceded by <code>{</code> or
-     * <code>,</code>. Keys of 4..16 bytes use overlapping native-order
-     * {@code int}/{@code long} {@link VarHandle} views; other lengths fall
-     * back to an array copy.
+     * <code>,</code>.
      */
     public void writeKey(byte[] key) {
-        writeKeySlice(key, 0, key.length);
-    }
-
-    /**
-     * Copy {@code len} bytes from {@code src[srcOff..)} to {@code dst[dstOff..)},
-     * handling all slices up to 16 bytes with loop-free overlapping native-order
-     * loads/stores and delegating larger slices to {@code System.arraycopy}.
-     */
-    private static void copySlice(byte[] src, int srcOff, byte[] dst, int dstOff, int len) {
-        if (len <= 16) {
-            if (len >= 8) {
-                long first = (long) LONG_NATIVE_VIEW.get(src, srcOff);
-                long last = (long) LONG_NATIVE_VIEW.get(src, srcOff + len - 8);
-                LONG_NATIVE_VIEW.set(dst, dstOff, first);
-                LONG_NATIVE_VIEW.set(dst, dstOff + len - 8, last);
-            } else if (len >= 4) {
-                int first = (int) INT_NATIVE_VIEW.get(src, srcOff);
-                int last = (int) INT_NATIVE_VIEW.get(src, srcOff + len - 4);
-                INT_NATIVE_VIEW.set(dst, dstOff, first);
-                INT_NATIVE_VIEW.set(dst, dstOff + len - 4, last);
-            } else if (len >= 2) {
-                short first = (short) SHORT_NATIVE.get(src, srcOff);
-                byte last = src[srcOff + len - 1];
-                SHORT_NATIVE.set(dst, dstOff, first);
-                dst[dstOff + len - 1] = last;
-            } else if (len == 1) {
-                dst[dstOff] = src[srcOff];
-            }
-        } else {
-            System.arraycopy(src, srcOff, dst, dstOff, len);
-        }
+        writeBytes(key, 0, key.length);
     }
 
     /** Write two ASCII bytes (e.g. {@code "{}"} or {@code "[]"}) with a single capacity check. */
@@ -422,28 +385,18 @@ public final class BytOutput {
     }
 
     /**
-     * Write a slice of pre-formatted JSON key bytes, using overlapping native-order
-     * {@code short}/{@code int}/{@code long} {@link VarHandle} views for slices up to 16 bytes.
-     */
-    void writeKeySlice(byte[] src, int off, int len) {
-        ensureCapacity(len);
-        int p = pos;
-        copySlice(src, off, buf, p, len);
-        pos = p + len;
-    }
-
-    /**
      * Write an already-quoted clean JSON key slice ({@code "key"}) followed by
-     * {@code ':'}, optionally preceded by {@code ','}, with a single capacity
-     * check and overlapping {@link VarHandle} views for slices up to 16 bytes.
+     * {@code ':'}, optionally preceded by {@code ','}, with a single capacity check.
      */
     void writeQuotedKey(byte[] src, int off, int len, boolean comma) {
         ensureCapacity(len + 2);
         int p = pos;
         byte[] dst = buf;
         if (comma) dst[p++] = ',';
-        copySlice(src, off, dst, p, len);
-        p += len;
+        if (len > 0) {
+            System.arraycopy(src, off, dst, p, len);
+            p += len;
+        }
         dst[p++] = ':';
         pos = p;
     }

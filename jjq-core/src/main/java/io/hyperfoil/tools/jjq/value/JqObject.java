@@ -2757,7 +2757,7 @@ public final class JqObject implements JqValue {
         int off = 0;
         for (int i = 0; i < size; i++) {
             int end = ends[i];
-            out.writeKeySlice(blob, off, end - off);
+            out.writeBytes(blob, off, end - off);
             off = end;
             appendValueBytes(out, values[i]);
         }
