@@ -327,7 +327,11 @@ JqValue user = extractUser.applyStrict(jsonBytes, options);
 
 With the default `REJECT` policy (or `KEEP_LAST`), `applyStrict` always
 composes a full strict parse — duplicate detection requires touching
-every key.
+every key. Under `TRUST_UNIQUE`, duplicate keys are not detected; without
+`jjq-vector`, the extra full-document validation pass still saves memory
+(near-zero allocation) everywhere, and beats `parseStrict` on latency on
+structurally dense documents, while string-heavy documents with few nodes
+can be faster with `parseStrict`.
 
 **Optional SIMD acceleration** — adding the `jjq-vector` module (JDK 27+)
 and the `--add-modules jdk.incubator.vector` JVM flag accelerates subtree
@@ -372,7 +376,7 @@ byte[] updatedBytes = JqValues.serializeToBytes(updated);
 ```
 
 **Choosing the right parsing path:**
-- **1 sparse query per payload** → `JqProgram.apply(byte[])` / `applyStrict(byte[], ParseOptions)` (no parse tree, near-zero allocation)
+- **1 sparse query per payload** → `JqProgram.apply(byte[])` (trusted) or `applyStrict(byte[], opts)` with `DuplicatePolicy.TRUST_UNIQUE` (no parse tree, near-zero allocation; duplicate keys not detected — default `REJECT` builds a full strict parse)
 - **Many queries, cached read-only documents, or light mutations + re-serialization** → `JqDocument` (`JqValues.parseDocument*` + `JqProgram.apply(JqDocument)` / `doc.toLazyJqValue()`): on the 14 MB production upload, parsing + 10 queries runs in **4.9 ms** pure scalar (**2.8–2.9 ms** with `jjq-vector`) vs **9.8 ms** eager tree and **7.1 ms** repeated scalar `apply(byte[])`, with 1 primitive array and 0 GC object references. General queries use tape-backed lazy containers: on a 5-query mix (`group_by`, `map` + arithmetic, string interpolation, `sort_by`, multi-condition `select`), `apply(JqDocument)` takes **0.19 ms** vs **31.5 ms** for the old full-materialization fallback on the 14 MB upload, **7.7 ms** vs **13.3 ms** on the 1 MB numbers fixture, and **0.12 ms** vs **1.11 ms** on `twitter.json`. Re-serializing unmodified compact roots returns a zero-copy byte view in O(1), and `JqObject.with`/`without`/`merge`/`withOverlay` preserve the backing tape for untouched subtrees
 - **Large NDJSON streams or huge top-level JSON arrays (`InputStream`)** → `JsonStreamReader` (`JqValues.stream*` / `streamArray*`) or `JqProgram.applyStream*` / `applyArrayStream*` (bounded O(single-record) memory, no `readAllBytes()`)
 - **Heavy structural mutation, programmatic building, or queries that need an eager `JqValue` tree** → `JqValue` (`JqValues.parse` / `parseStrict`)

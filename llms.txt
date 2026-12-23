@@ -4,7 +4,7 @@
 
 ## Quick Decision Map
 
-- **Sparse field extraction from large raw JSON `byte[]`**: `jjq-core` — `JqProgram.apply(byte[])` (trusted) or `applyStrict(byte[], ParseOptions.defaults())` (untrusted).
+- **Sparse field extraction from large raw JSON `byte[]`**: `jjq-core` — `JqProgram.apply(byte[])` (trusted); for tree-free strict grammar/UTF-8/depth validation use `applyStrict(byte[], ParseOptions.defaults().withDuplicatePolicy(DuplicatePolicy.TRUST_UNIQUE))` (duplicate keys not detected; saves memory, fastest on structurally dense payloads or with `jjq-vector`, while string-heavy payloads without `jjq-vector` can be slower than `parseStrict`); default `ParseOptions.defaults()` (`REJECT`) detects duplicates via a full strict parse.
 - **Multiple queries over one large JSON payload**: `jjq-core` — `JqDocument doc = JqValues.parseDocument(byte[])` (or `parseDocumentStrict`), then `program.apply(doc)`.
 - **Full in-memory JSON tree / mutation / RFC 6902 diff**: `jjq-core` — `JqValues.parse(byte[])` / `parseStrict(byte[])`, `JqValues.serializeToBytes(v)`, `JqDiff.diff(a, b)`, `JqPatch.apply(doc, patch)`.
 - **O(1)-memory NDJSON or giant JSON array streaming**: `jjq-core` — `applyStreamStrict*` / `applyArrayStreamStrict*` (or `jjq-mapper` `streamFromJsonStrict` / `streamArrayFromJsonStrict`).

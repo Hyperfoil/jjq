@@ -382,7 +382,7 @@ List<JqValue> all = program.applyAll(input);   // all results
 | **`applyAll(JqValue)`** | Pre-parsed tree | `List<JqValue>` | Multi-output filters (`.[]`, generators, comma expressions). |
 | **`apply(JqValue, Consumer)`** | Pre-parsed tree | void | Streaming results without collecting into a `List`. |
 | **`apply(byte[])` / `applyToBytes(byte[])`** | Raw UTF-8 JSON | `JqValue` / `byte[]` | Sparse extraction on large payloads — skips unvisited subtrees without building a tree. |
-| **`applyStrict(byte[], ParseOptions)`** | Untrusted UTF-8 JSON | `JqValue` | Full RFC 8259 + UTF-8 + depth + duplicate-key validation with on-demand extraction. |
+| **`applyStrict(byte[], ParseOptions)`** | Untrusted UTF-8 JSON | `JqValue` | Full RFC 8259 + UTF-8 + depth validation. Default `DuplicatePolicy.REJECT` (and `KEEP_LAST`) detects duplicate keys via a full strict parse; tree-free on-demand extraction requires `DuplicatePolicy.TRUST_UNIQUE` (duplicate keys not detected; saves memory, fastest on structurally dense payloads or with `jjq-vector`, while string-heavy payloads without `jjq-vector` can be slower than `parseStrict`). |
 | **`apply(JqDocument)` / `applyAll(JqDocument)`** | Tape (`JqValues.parseDocument`) | `JqValue` / `List<JqValue>` | Running multiple queries over the same large JSON payload with lazy materialization. |
 | **`applyStreamStrict(in, opts, out)`** | `InputStream` (NDJSON) | void | O(1)-memory streaming over large NDJSON files (`applyArrayStreamStrict` for top-level arrays). |
 
@@ -885,7 +885,7 @@ public class JqService {
     JqValue input = JqValues.parse(jsonString);
     ```
 
-4. **Stay on `byte[]` end-to-end for network, file, and DB payloads.** Use `JqProgram.apply(byte[])` / `applyStrict(byte[], ParseOptions)` for sparse extraction without building a tree, `JqValues.parseDocument(byte[])` when running multiple queries on one large document, `JqValues.parse(byte[])` for full-tree access with deferred strings, and `JqValues.serializeToBytes(value)` / `JqValues.serializeTo(value, outputStream)` for zero-`String` serialization.
+4. **Stay on `byte[]` end-to-end for network, file, and DB payloads.** Use `JqProgram.apply(byte[])` (trusted) or `applyStrict(byte[], opts)` with `DuplicatePolicy.TRUST_UNIQUE` (tree-free grammar/UTF-8/depth validation, no duplicate-key detection; default `REJECT` builds a full tree) for sparse extraction without building a tree, `JqValues.parseDocument(byte[])` when running multiple queries on one large document, `JqValues.parse(byte[])` for full-tree access with deferred strings, and `JqValues.serializeToBytes(value)` / `JqValues.serializeTo(value, outputStream)` for zero-`String` serialization.
 
 5. **Reuse pooled buffers in tight loops.** Use `JqValues.acquireByteBuffer()` (always paired with `discardByteBuffer` on exceptions) or `try (CharOutput out = CharOutput.acquire())`. Add `jjq-vector` with `--add-modules jdk.incubator.vector` on JDK 27+ for SIMD-accelerated skipping, strict validation, and tape parsing.
 
