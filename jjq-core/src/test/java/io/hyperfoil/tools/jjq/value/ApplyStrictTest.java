@@ -347,4 +347,182 @@ class ApplyStrictTest {
                 () -> JqValues.parseStrict(padded, 4, doc.length, ParseOptions.defaults()));
         assertEquals(alone.getMessage(), region.getMessage());
     }
+
+    // ------------------------------------------------------------------
+    // Single-walk strict extraction (issue #341)
+    // ------------------------------------------------------------------
+
+    private static void assertAllStrictApisParity(String expr, String json, ParseOptions options) {
+        JqProgram prog = JqProgram.compile(expr);
+        byte[] bytes = utf8(json);
+        JqValue expected = prog.apply(JqValues.parseStrict(bytes, options));
+        String expectedJson = expected.toJsonString();
+
+        // applyStrict
+        JqValue actual = prog.applyStrict(bytes, options);
+        assertEquals(expected, actual, "applyStrict value mismatch for: " + expr);
+        assertEquals(expectedJson, actual.toJsonString(), "applyStrict JSON mismatch for: " + expr);
+
+        // applyAllStrict
+        java.util.List<JqValue> allActual = prog.applyAllStrict(bytes, options);
+        assertEquals(java.util.List.of(expected), allActual, "applyAllStrict mismatch for: " + expr);
+
+        // applyStrictToBytes (fresh buffer + slice + appending to non-empty BytOutput)
+        assertEquals(expectedJson,
+                new String(prog.applyStrictToBytes(bytes, options), StandardCharsets.UTF_8),
+                "applyStrictToBytes mismatch for: " + expr);
+        byte[] padded = ("PAD" + json + "END").getBytes(StandardCharsets.UTF_8);
+        assertEquals(expectedJson,
+                new String(prog.applyStrictToBytes(padded, 3, bytes.length, options), StandardCharsets.UTF_8),
+                "applyStrictToBytes slice mismatch for: " + expr);
+        assertEquals(expected, prog.applyStrict(padded, 3, bytes.length, options),
+                "applyStrict slice mismatch for: " + expr);
+
+        BytOutput appended = new BytOutput(64);
+        appended.writeBytes(utf8("0"));
+        prog.applyStrictToBytes(bytes, options, appended);
+        assertEquals("0\n" + expectedJson,
+                new String(appended.toByteArray(), StandardCharsets.UTF_8),
+                "applyStrictToBytes append mismatch for: " + expr);
+    }
+
+    @Test
+    void singleWalkStrictNestedProjectionsAndSharedPaths() {
+        String apiNoMessage = "{\"model\":\"m-1\",\"content\":["
+                + "{\"type\":\"text\",\"text\":\"prose with \\\"quotes\\\" and \\n escapes\"},"
+                + "{\"type\":\"text\",\"text\":\"unicode café 日本語 😀\"}"
+                + "],\"usage\":{\"input\":12,\"output\":34}}";
+        String apiWithMessage = "{\"message\":{\"model\":\"m-2\",\"content\":[\"hello\"],"
+                + "\"usage\":{\"input\":5,\"output\":9}},\"extra\":\"ignored\"}";
+        String apiNullMessage = "{\"model\":\"m-3\",\"message\":null,\"usage\":{\"input\":1}}";
+        String apiMulti = "{\"model\":\"m-4\",\"items\":[\"a\",\"b\",\"c\",\"d\"],"
+                + "\"message\":{\"model\":\"m-5\",\"usage\":{\"input\":7,\"output\":8}},"
+                + "\"usage\":{\"input\":10,\"output\":20},\"\":\"empty-key\","
+                + "\"" + "k".repeat(70) + "\":\"long-key\"}";
+
+        String query341 = "{model, m: .message.model, usage, mu: .message.usage}";
+        assertAllStrictApisParity(query341, apiNoMessage, TRUST_UNIQUE);
+        assertAllStrictApisParity(query341, apiWithMessage, TRUST_UNIQUE);
+        assertAllStrictApisParity(query341, apiNullMessage, TRUST_UNIQUE);
+        assertAllStrictApisParity(query341, apiMulti, TRUST_UNIQUE);
+
+        // Parent + child both captured, duplicate source slot, nested output, array indices out-of-order
+        assertAllStrictApisParity("{msg: .message, m: .message.model, u: .message.usage}",
+                apiWithMessage, TRUST_UNIQUE);
+        assertAllStrictApisParity("{msg: .message, m: .message.model}",
+                apiNullMessage, TRUST_UNIQUE);
+        assertAllStrictApisParity("{a: .model, b: .model, c: \"lit\", n: 42}",
+                apiMulti, TRUST_UNIQUE);
+        assertAllStrictApisParity("{meta: {model, in: .usage.input}, arr: [.items[2], .items[0], .items[9], \"end\"], eo: {}, ea: []}",
+                apiMulti, TRUST_UNIQUE);
+        assertAllStrictApisParity(".message | {model, in: .usage.input}", apiWithMessage, TRUST_UNIQUE);
+        assertAllStrictApisParity(".message | {model, in: .usage.input}", apiNoMessage, TRUST_UNIQUE);
+        assertAllStrictApisParity(".message | {model, in: .usage.input}", apiNullMessage, TRUST_UNIQUE);
+        assertAllStrictApisParity("{self: ., m: .model}", apiNoMessage, TRUST_UNIQUE);
+        assertAllStrictApisParity(".[\"\"]", apiMulti, TRUST_UNIQUE);
+        assertAllStrictApisParity(".[\"" + "k".repeat(70) + "\"]", apiMulti, TRUST_UNIQUE);
+
+        // Escaped key at active trie node declines cleanly to parseStrict; escaped tail key stays valid
+        assertAllStrictApisParity(query341,
+                "{\"\\u006dodel\":\"m-esc\",\"usage\":{\"input\":1}}", TRUST_UNIQUE);
+        assertAllStrictApisParity("{model, usage}",
+                "{\"model\":\"m-1\",\"usage\":1,\"\\u0078\":\"tail-esc\"}", TRUST_UNIQUE);
+
+        // Duplicate keys under TRUST_UNIQUE keep first-match semantics on nested objects too
+        assertAllStrictApisParity(query341,
+                "{\"message\":{\"model\":\"first\",\"usage\":1},\"message\":{\"model\":\"second\",\"usage\":2}}",
+                TRUST_UNIQUE);
+
+        // Array index on null root/intermediate
+        assertAllStrictApisParity(".items[0]", "{\"items\":null}", TRUST_UNIQUE);
+        assertAllStrictApisParity(".[1]", "null", TRUST_UNIQUE);
+    }
+
+    @Test
+    void singleWalkStrictTypeErrorsAndMalformedInputParity() throws Exception {
+        String query341 = "{model, m: .message.model, usage, mu: .message.usage}";
+        JqProgram prog = JqProgram.compile(query341);
+
+        // Non-object intermediate -> exact jq error parity
+        for (String badType : new String[]{
+                "{\"model\":\"m-1\",\"message\":42,\"usage\":1}",
+                "{\"model\":\"m-1\",\"message\":[1,2],\"usage\":1}",
+                "{\"model\":\"m-1\",\"message\":\"str\",\"usage\":1}",
+                "[1,2,3]"
+        }) {
+            byte[] b = utf8(badType);
+            RuntimeException eager = assertThrows(RuntimeException.class,
+                    () -> prog.apply(JqValues.parseStrict(b, TRUST_UNIQUE)));
+            RuntimeException actual = assertThrows(RuntimeException.class,
+                    () -> prog.applyStrict(b, TRUST_UNIQUE));
+            assertEquals(eager.getClass(), actual.getClass(), "Exception type mismatch for: " + badType);
+            assertEquals(eager.getMessage(), actual.getMessage(), "Exception message mismatch for: " + badType);
+        }
+
+        // Prefix type error even when projection body only has literals
+        JqProgram litAfterPrefix = JqProgram.compile(".a.b | {k: 1}");
+        byte[] prefixBad = utf8("{\"a\":42}");
+        RuntimeException eagerPrefix = assertThrows(RuntimeException.class,
+                () -> litAfterPrefix.apply(JqValues.parseStrict(prefixBad, TRUST_UNIQUE)));
+        RuntimeException actualPrefix = assertThrows(RuntimeException.class,
+                () -> litAfterPrefix.applyStrict(prefixBad, TRUST_UNIQUE));
+        assertEquals(eagerPrefix.getClass(), actualPrefix.getClass());
+        assertEquals(eagerPrefix.getMessage(), actualPrefix.getMessage());
+        assertAllStrictApisParity(".a.b | {k: 1}", "{\"a\":{\"b\":42}}", TRUST_UNIQUE);
+        assertAllStrictApisParity(".a.b | {k: 1}", "{}", TRUST_UNIQUE);
+
+        // Malformed JSON AFTER all target keys matched (and after a type-mismatch intermediate)
+        for (String malformed : new String[]{
+                "{\"model\":\"m-1\",\"usage\":1,\"broken\":}",
+                "{\"model\":\"m-1\",\"usage\":1,}",
+                "{\"model\":\"m-1\",\"message\":42,\"broken\":",
+                "{\"model\":\"m-1\",\"content\":\"\\ud800\",\"usage\":1}",
+                "{\"model\":\"m-1\",\"usage\":1} trailing",
+                "[1,2,]"
+        }) {
+            String expr = malformed.startsWith("[") ? ".[0]" : query341;
+            assertStrictErrorParity(expr, malformed, TRUST_UNIQUE);
+            // applyStrictToBytes must also throw identically and leave BytOutput untouched
+            JqProgram p = JqProgram.compile(expr);
+            BytOutput out = new BytOutput(32);
+            out.writeBytes(utf8("keep"));
+            assertThrows(IllegalArgumentException.class,
+                    () -> p.applyStrictToBytes(utf8(malformed), TRUST_UNIQUE, out));
+            assertEquals("keep", new String(out.toByteArray(), StandardCharsets.UTF_8));
+        }
+
+        // Lone surrogate REPLACE policy works through fallback
+        ParseOptions replaceTrust = TRUST_UNIQUE.withLoneSurrogatePolicy(
+                ParseOptions.LoneSurrogatePolicy.REPLACE);
+        assertAllStrictApisParity(query341,
+                "{\"model\":\"m-1\",\"content\":\"\\ud800\",\"usage\":{\"input\":1}}", replaceTrust);
+
+        // Streaming applyStreamStrict under TRUST_UNIQUE
+        String ndjson = "{\"model\":\"m-1\",\"usage\":1}\n{\"message\":{\"model\":\"m-2\"},\"usage\":2}\n";
+        java.util.List<JqValue> streamed = new java.util.ArrayList<>();
+        prog.applyStreamStrict(new java.io.ByteArrayInputStream(utf8(ndjson)), TRUST_UNIQUE, streamed::add);
+        assertEquals(2, streamed.size());
+        assertEquals("{\"model\":\"m-1\",\"m\":null,\"usage\":1,\"mu\":null}", streamed.get(0).toJsonString());
+        assertEquals("{\"model\":null,\"m\":\"m-2\",\"usage\":2,\"mu\":null}", streamed.get(1).toJsonString());
+    }
+
+    @Test
+    void strictExtractPlanDeclinesUnsupportedConstructs() {
+        assertNotNull(StrictExtractPlan.compile(
+                io.hyperfoil.tools.jjq.parser.Parser.parse("{model, m: .message.model, usage, mu: .message.usage}")));
+        assertNotNull(StrictExtractPlan.compile(
+                io.hyperfoil.tools.jjq.parser.Parser.parse(".items[0].name")));
+        assertNull(StrictExtractPlan.compile(
+                io.hyperfoil.tools.jjq.parser.Parser.parse(".")));
+        assertNull(StrictExtractPlan.compile(
+                io.hyperfoil.tools.jjq.parser.Parser.parse("{m: .message?.model}")));
+        assertNull(StrictExtractPlan.compile(
+                io.hyperfoil.tools.jjq.parser.Parser.parse("[.items[] | .id]")));
+        assertNull(StrictExtractPlan.compile(
+                io.hyperfoil.tools.jjq.parser.Parser.parse("{a: .x, a: .y}")));
+        assertNull(StrictExtractPlan.compile(
+                io.hyperfoil.tools.jjq.parser.Parser.parse("{a: .x, b: .[0]}")));
+        assertNull(StrictExtractPlan.compile(
+                io.hyperfoil.tools.jjq.parser.Parser.parse(".[-1]")));
+    }
 }

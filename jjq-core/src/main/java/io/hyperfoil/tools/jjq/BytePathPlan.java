@@ -7,6 +7,8 @@ import io.hyperfoil.tools.jjq.value.JqString;
 import io.hyperfoil.tools.jjq.value.JqValue;
 import io.hyperfoil.tools.jjq.value.JqValues;
 import io.hyperfoil.tools.jjq.value.OnDemandPlan;
+import io.hyperfoil.tools.jjq.value.ParseOptions;
+import io.hyperfoil.tools.jjq.value.StrictExtractPlan;
 import io.hyperfoil.tools.jjq.value.BytOutput;
 
 import java.util.ArrayList;
@@ -102,8 +104,10 @@ final class BytePathPlan {
     final int reduceOp;
     // Composable v2 plan for direct bytes output and wider queries (issue #313).
     private OnDemandPlan composable;
+    // Single-walk strict extraction plan for TRUST_UNIQUE on scalar JVMs (issue #341).
+    private StrictExtractPlan strictExtract;
 
-    private BytePathPlan(OnDemandPlan composable) {
+    private BytePathPlan(OnDemandPlan composable, StrictExtractPlan strictExtract) {
         this.kind = null;
         this.fields = null;
         this.indices = null;
@@ -118,6 +122,7 @@ final class BytePathPlan {
         this.predStringBytes = null;
         this.reduceOp = REDUCE_NONE;
         this.composable = composable;
+        this.strictExtract = strictExtract;
     }
 
     private BytePathPlan(Kind kind, byte[][] fields, int[] indices,
@@ -212,15 +217,30 @@ final class BytePathPlan {
     static BytePathPlan compile(JqExpr ast) {
         BytePathPlan legacy = compileLegacy(ast);
         OnDemandPlan onDemand = OnDemandPlan.compile(ast);
+        StrictExtractPlan strictExtract = StrictExtractPlan.compile(ast);
         if (legacy == null) {
-            return onDemand == null ? null : new BytePathPlan(onDemand);
+            return (onDemand == null && strictExtract == null)
+                    ? null : new BytePathPlan(onDemand, strictExtract);
         }
         legacy.composable = onDemand;
+        legacy.strictExtract = strictExtract;
         return legacy;
     }
 
     boolean hasComposable() {
         return composable != null;
+    }
+
+    boolean hasStrictExtract() {
+        return strictExtract != null;
+    }
+
+    JqValue extractStrict(byte[] json, int offset, int length, ParseOptions options) {
+        return strictExtract == null ? null : strictExtract.extract(json, offset, length, options);
+    }
+
+    boolean emitStrictToBytes(byte[] json, int offset, int length, ParseOptions options, BytOutput out) {
+        return strictExtract != null && strictExtract.emitToBytes(json, offset, length, options, out);
     }
 
     int emitToBytes(byte[] json, int offset, int length, BytOutput out, boolean previousOutput) {

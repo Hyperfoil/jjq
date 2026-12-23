@@ -18,6 +18,14 @@
   `YamlParser.parseSeqItemContent`, preserving exact inner item column widths (e.g.
   `- -   k: v`), enforcing tab-separation rejection on chained dashes, and using the inner
   dash column for bare `-` nested blocks (#338).
+- `jjq-core`: fused on-demand extraction and strict validation into a single walk
+  (`StrictExtractPlan` + `StrictByteValidator.validateAndExtract`) for static path chains,
+  flat/nested object projections (e.g. `{model, m: .message.model, usage, mu: .message.usage}`),
+  static array projections, and literals under `DuplicatePolicy.TRUST_UNIQUE` on scalar JVMs
+  across `applyStrict`, `applyAllStrict`, `applyStrictToBytes`, and `applyStreamStrict` —
+  cutting latency by 31–52% (1.45–2.07× faster, matching or beating `parseStrict` on
+  prose-heavy 1.8 KB–1 MiB ASCII/UTF-8 payloads with ~488 B allocated vs ~983 KB) while
+  keeping the `jjq-vector` SIMD fast path untouched when enabled (#341).
 
 ## [Unreleased] - 0.3.1
 

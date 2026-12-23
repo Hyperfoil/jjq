@@ -4668,6 +4668,11 @@ public final class JqValues {
     }
 
     /** @hidden */
+    public static boolean hasActiveStrictKernel() {
+        return StrictByteValidator.hasActiveStrictKernel();
+    }
+
+    /** @hidden */
     public static JqValue lengthFromBytes(byte[] bytes, int offset, int length,
                                           byte[][] prefixFields, int[] prefixIndices) {
         return JsonByteSkipper.extractLength(bytes, offset, length, prefixFields, prefixIndices);

@@ -327,11 +327,11 @@ JqValue user = extractUser.applyStrict(jsonBytes, options);
 
 With the default `REJECT` policy (or `KEEP_LAST`), `applyStrict` always
 composes a full strict parse — duplicate detection requires touching
-every key. Under `TRUST_UNIQUE`, duplicate keys are not detected; without
-`jjq-vector`, the extra full-document validation pass still saves memory
-(near-zero allocation) everywhere, and beats `parseStrict` on latency on
-structurally dense documents, while string-heavy documents with few nodes
-can be faster with `parseStrict`.
+every key. Under `TRUST_UNIQUE`, duplicate keys are not detected; static
+path and object/array projection queries extract and validate in a single
+walk on scalar JVMs (matching or beating `parseStrict` even on prose-heavy
+documents with near-zero allocation), while iterative shapes benefit most
+on structurally dense documents or with `jjq-vector`.
 
 **Optional SIMD acceleration** — adding the `jjq-vector` module (JDK 27+)
 and the `--add-modules jdk.incubator.vector` JVM flag accelerates subtree

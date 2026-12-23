@@ -287,15 +287,22 @@ public final class JqProgram {
                 && options.duplicatePolicy()
                 == io.hyperfoil.tools.jjq.value.ParseOptions.DuplicatePolicy.TRUST_UNIQUE) {
             try {
-                List<JqValue> values = null;
-                if (plan.hasComposable()) {
-                    values = plan.emitValues(json, offset, length, 0);
-                } else if (plan.kind != null) {
-                    JqValue extracted = plan.execute(json, offset, length);
-                    if (extracted != null) values = List.of(extracted);
-                }
-                if (values != null && JqValues.strictValidate(json, offset, length, options)) {
-                    return values;
+                if (plan.hasStrictExtract() && !JqValues.hasActiveStrictKernel()) {
+                    JqValue extracted = plan.extractStrict(json, offset, length, options);
+                    if (extracted != null) {
+                        return List.of(extracted);
+                    }
+                } else {
+                    List<JqValue> values = null;
+                    if (plan.hasComposable()) {
+                        values = plan.emitValues(json, offset, length, 0);
+                    } else if (plan.kind != null) {
+                        JqValue extracted = plan.execute(json, offset, length);
+                        if (extracted != null) values = List.of(extracted);
+                    }
+                    if (values != null && JqValues.strictValidate(json, offset, length, options)) {
+                        return values;
+                    }
                 }
             } catch (RuntimeException | StackOverflowError ignored) {
                 // fall through to the full strict parse below for exact errors/output
@@ -409,10 +416,19 @@ public final class JqProgram {
         Objects.requireNonNull(out, "out");
         Objects.checkFromIndexSize(offset, length, json.length);
         BytePathPlan plan = this.bytePathPlan;
-        if (shape != ProgramShape.IDENTITY && plan != null && plan.hasComposable()) {
-            boolean previousOutput = out.size() > 0;
-            if (plan.emitToBytesStrict(json, offset, length, out, previousOutput, options) >= 0) {
-                return;
+        if (shape != ProgramShape.IDENTITY && plan != null) {
+            if (options.duplicatePolicy()
+                            == io.hyperfoil.tools.jjq.value.ParseOptions.DuplicatePolicy.TRUST_UNIQUE
+                    && plan.hasStrictExtract()
+                    && !JqValues.hasActiveStrictKernel()) {
+                if (plan.emitStrictToBytes(json, offset, length, options, out)) {
+                    return;
+                }
+            } else if (plan.hasComposable()) {
+                boolean previousOutput = out.size() > 0;
+                if (plan.emitToBytesStrict(json, offset, length, out, previousOutput, options) >= 0) {
+                    return;
+                }
             }
         }
         List<JqValue> results = applyAll(JqValues.parseStrict(json, offset, length, options));
@@ -503,19 +519,26 @@ public final class JqProgram {
                 && options.duplicatePolicy()
                         == io.hyperfoil.tools.jjq.value.ParseOptions.DuplicatePolicy.TRUST_UNIQUE) {
             try {
-                JqValue extracted = null;
-                if (bytePathPlan.kind != null) {
-                    extracted = bytePathPlan.execute(json, offset, length);
-                }
-                if (extracted == null && bytePathPlan.hasComposable()) {
-                    List<JqValue> values = bytePathPlan.emitValues(json, offset, length, 1);
-                    if (values != null) {
-                        extracted = values.isEmpty() ? JqNull.NULL : values.getFirst();
+                if (bytePathPlan.hasStrictExtract() && !JqValues.hasActiveStrictKernel()) {
+                    JqValue extracted = bytePathPlan.extractStrict(json, offset, length, options);
+                    if (extracted != null) {
+                        return extracted;
                     }
-                }
-                if (extracted != null
-                        && JqValues.strictValidate(json, offset, length, options)) {
-                    return extracted;
+                } else {
+                    JqValue extracted = null;
+                    if (bytePathPlan.kind != null) {
+                        extracted = bytePathPlan.execute(json, offset, length);
+                    }
+                    if (extracted == null && bytePathPlan.hasComposable()) {
+                        List<JqValue> values = bytePathPlan.emitValues(json, offset, length, 1);
+                        if (values != null) {
+                            extracted = values.isEmpty() ? JqNull.NULL : values.getFirst();
+                        }
+                    }
+                    if (extracted != null
+                            && JqValues.strictValidate(json, offset, length, options)) {
+                        return extracted;
+                    }
                 }
             } catch (RuntimeException | StackOverflowError ignored) {
                 // Gate only: the full strict parse below produces the exact
@@ -804,11 +827,13 @@ public final class JqProgram {
         BytePathPlan plan = this.bytePathPlan;
         boolean legacy = shape != ProgramShape.IDENTITY && plan != null && plan.kind != null;
         boolean composable = shape != ProgramShape.IDENTITY && plan != null && plan.hasComposable();
+        boolean strictSingleWalk = shape != ProgramShape.IDENTITY && plan != null
+                && plan.hasStrictExtract() && !JqValues.hasActiveStrictKernel();
         boolean fastLenient = strictOptions == null && (legacy || composable);
         boolean fastStrict = strictOptions != null
                 && strictOptions.duplicatePolicy()
                         == io.hyperfoil.tools.jjq.value.ParseOptions.DuplicatePolicy.TRUST_UNIQUE
-                && (legacy || composable);
+                && (strictSingleWalk || legacy || composable);
         VirtualMachine vm = null;
         try {
             if (!fastLenient && !fastStrict) {
@@ -866,18 +891,22 @@ public final class JqProgram {
                     JqValue extracted = null;
                     List<JqValue> values = null;
                     try {
-                        if (legacy) {
-                            JqValue candidate = plan.execute(raw, 0, raw.length);
-                            if (candidate != null
-                                    && JqValues.strictValidate(raw, 0, raw.length, strictOptions)) {
-                                extracted = candidate;
+                        if (strictSingleWalk) {
+                            extracted = plan.extractStrict(raw, 0, raw.length, strictOptions);
+                        } else {
+                            if (legacy) {
+                                JqValue candidate = plan.execute(raw, 0, raw.length);
+                                if (candidate != null
+                                        && JqValues.strictValidate(raw, 0, raw.length, strictOptions)) {
+                                    extracted = candidate;
+                                }
                             }
-                        }
-                        if (extracted == null && composable) {
-                            List<JqValue> candidate = plan.emitValues(raw, 0, raw.length, 0);
-                            if (candidate != null
-                                    && JqValues.strictValidate(raw, 0, raw.length, strictOptions)) {
-                                values = candidate;
+                            if (extracted == null && composable) {
+                                List<JqValue> candidate = plan.emitValues(raw, 0, raw.length, 0);
+                                if (candidate != null
+                                        && JqValues.strictValidate(raw, 0, raw.length, strictOptions)) {
+                                    values = candidate;
+                                }
                             }
                         }
                     } catch (RuntimeException | StackOverflowError ignored) {

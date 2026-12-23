@@ -1674,7 +1674,7 @@ public final class OnDemandPlan {
      * their raw input slices without allocating; escaped strings and unusual
      * numbers use the single-value parser/serializer for byte-exact parity.
      */
-    private static int writeValueAt(byte[] d, int pos, int end, BytOutput out) {
+    static int writeValueAt(byte[] d, int pos, int end, BytOutput out) {
         if (pos < 0) {
             out.writeNull();
             return pos;
