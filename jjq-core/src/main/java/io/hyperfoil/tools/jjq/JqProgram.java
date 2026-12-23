@@ -793,7 +793,7 @@ public final class JqProgram {
      * tree. Does not close {@code in}.</p>
      */
     public void applyStream(java.io.InputStream in, Consumer<JqValue> output) throws java.io.IOException {
-        applyReader(JqValues.stream(in), null, output);
+        applyReader(JqValues.stream(in), null, output, null);
     }
 
     /**
@@ -805,7 +805,58 @@ public final class JqProgram {
                                   io.hyperfoil.tools.jjq.value.ParseOptions options,
                                   Consumer<JqValue> output) throws java.io.IOException {
         java.util.Objects.requireNonNull(options, "options");
-        applyReader(JqValues.streamStrict(in, options), options, output);
+        applyReader(JqValues.streamStrict(in, options), options, output, null);
+    }
+
+    /**
+     * Stream newline-delimited JSON (JSON Lines / NDJSON) records from
+     * {@code in}, applying this program to each non-blank line in
+     * O(single-line) memory. Does not close {@code in}.
+     */
+    public void applyLineStream(java.io.InputStream in,
+                                Consumer<JqValue> output) throws java.io.IOException {
+        applyReader(JqValues.streamLines(in), null, output, null);
+    }
+
+    /**
+     * Stream newline-delimited JSON (JSON Lines / NDJSON) records from
+     * {@code in}, reporting any damaged line to {@code onError} and continuing
+     * with subsequent lines unless {@code onError} throws. Does not close {@code in}.
+     */
+    public void applyLineStream(java.io.InputStream in,
+                                Consumer<JqValue> output,
+                                io.hyperfoil.tools.jjq.value.JsonStreamReader.LineErrorHandler onError)
+            throws java.io.IOException {
+        Objects.requireNonNull(onError, "onError");
+        applyReader(JqValues.streamLines(in), null, output, onError);
+    }
+
+    /**
+     * Strict variant of {@link #applyLineStream(java.io.InputStream, Consumer)}
+     * honoring full {@link io.hyperfoil.tools.jjq.value.ParseOptions}. Fails on
+     * the first damaged line with its 1-based line number. Does not close {@code in}.
+     */
+    public void applyLineStreamStrict(java.io.InputStream in,
+                                      io.hyperfoil.tools.jjq.value.ParseOptions options,
+                                      Consumer<JqValue> output) throws java.io.IOException {
+        Objects.requireNonNull(options, "options");
+        applyReader(JqValues.streamLinesStrict(in, options), options, output, null);
+    }
+
+    /**
+     * Strict newline-delimited JSON streaming with per-line error recovery:
+     * each damaged or truncated line is reported to {@code onError} with its
+     * 1-based line number and skipped unless {@code onError} throws (#345).
+     * Does not close {@code in}.
+     */
+    public void applyLineStreamStrict(java.io.InputStream in,
+                                      io.hyperfoil.tools.jjq.value.ParseOptions options,
+                                      Consumer<JqValue> output,
+                                      io.hyperfoil.tools.jjq.value.JsonStreamReader.LineErrorHandler onError)
+            throws java.io.IOException {
+        Objects.requireNonNull(options, "options");
+        Objects.requireNonNull(onError, "onError");
+        applyReader(JqValues.streamLinesStrict(in, options), options, output, onError);
     }
 
     /**
@@ -814,7 +865,7 @@ public final class JqProgram {
      * memory. Does not close {@code in}.
      */
     public void applyArrayStream(java.io.InputStream in, Consumer<JqValue> output) throws java.io.IOException {
-        applyReader(JqValues.streamArray(in), null, output);
+        applyReader(JqValues.streamArray(in), null, output, null);
     }
 
     /**
@@ -826,12 +877,14 @@ public final class JqProgram {
                                        io.hyperfoil.tools.jjq.value.ParseOptions options,
                                        Consumer<JqValue> output) throws java.io.IOException {
         java.util.Objects.requireNonNull(options, "options");
-        applyReader(JqValues.streamArrayStrict(in, options), options, output);
+        applyReader(JqValues.streamArrayStrict(in, options), options, output, null);
     }
 
     private void applyReader(io.hyperfoil.tools.jjq.value.JsonStreamReader reader,
                              io.hyperfoil.tools.jjq.value.ParseOptions strictOptions,
-                             Consumer<JqValue> output) throws java.io.IOException {
+                             Consumer<JqValue> output,
+                             io.hyperfoil.tools.jjq.value.JsonStreamReader.LineErrorHandler onError)
+            throws java.io.IOException {
         Objects.requireNonNull(output, "output");
         BytePathPlan plan = this.bytePathPlan;
         boolean legacy = shape != ProgramShape.IDENTITY && plan != null && plan.kind != null;
@@ -848,10 +901,22 @@ public final class JqProgram {
                 && supportsStrictFastPath(strictOptions)
                 && (strictSingleWalk || legacy || composable);
         VirtualMachine vm = null;
+        io.hyperfoil.tools.jjq.value.StrictExtractPlan.Session strictSession =
+                strictSingleWalk ? plan.newStrictSession() : null;
         try {
             if (!fastLenient && !fastStrict) {
-                JqValue val;
-                while ((val = reader.nextValue()) != null) {
+                while (true) {
+                    JqValue val;
+                    try {
+                        val = reader.nextValue();
+                    } catch (IllegalArgumentException e) {
+                        if (onError != null) {
+                            onError.onError(reader.currentLineNumber(), e);
+                            continue;
+                        }
+                        throw e;
+                    }
+                    if (val == null) return;
                     if (shape == ProgramShape.IDENTITY) {
                         output.accept(val);
                         continue;
@@ -861,17 +926,31 @@ public final class JqProgram {
                         output.accept(v);
                     }
                 }
-                return;
             }
-            byte[] raw;
-            while ((raw = reader.nextRawBytes()) != null) {
+            while (true) {
+                byte[] raw;
+                try {
+                    raw = reader.nextRawBytes();
+                } catch (IllegalArgumentException e) {
+                    if (onError != null) {
+                        onError.onError(reader.currentLineNumber(), e);
+                        continue;
+                    }
+                    throw e;
+                }
+                if (raw == null) return;
                 if (strictOptions == null) {
                     if (legacy) {
                         JqValue extracted;
                         try {
                             extracted = plan.execute(raw, 0, raw.length);
                         } catch (IllegalArgumentException e) {
-                            throw reader.rebaseCurrentRecordError(e);
+                            IllegalArgumentException rebased = reader.rebaseCurrentRecordError(e);
+                            if (onError != null) {
+                                onError.onError(reader.currentLineNumber(), rebased);
+                                continue;
+                            }
+                            throw rebased;
                         }
                         if (extracted != null) {
                             output.accept(extracted);
@@ -883,7 +962,12 @@ public final class JqProgram {
                         try {
                             values = plan.emitValues(raw, 0, raw.length, 0);
                         } catch (IllegalArgumentException e) {
-                            throw reader.rebaseCurrentRecordError(e);
+                            IllegalArgumentException rebased = reader.rebaseCurrentRecordError(e);
+                            if (onError != null) {
+                                onError.onError(reader.currentLineNumber(), rebased);
+                                continue;
+                            }
+                            throw rebased;
                         }
                         if (values != null) {
                             for (JqValue v : values) output.accept(v);
@@ -894,7 +978,12 @@ public final class JqProgram {
                     try {
                         val = JqValues.parse(raw);
                     } catch (IllegalArgumentException e) {
-                        throw reader.rebaseCurrentRecordError(e);
+                        IllegalArgumentException rebased = reader.rebaseCurrentRecordError(e);
+                        if (onError != null) {
+                            onError.onError(reader.currentLineNumber(), rebased);
+                            continue;
+                        }
+                        throw rebased;
                     }
                     if (vm == null) vm = vmPool.acquire();
                     for (JqValue v : vm.execute(val)) {
@@ -905,7 +994,7 @@ public final class JqProgram {
                     List<JqValue> values = null;
                     try {
                         if (strictSingleWalk) {
-                            extracted = plan.extractStrict(raw, 0, raw.length, strictOptions);
+                            extracted = plan.extractStrict(raw, 0, raw.length, strictOptions, strictSession);
                         } else {
                             if (legacy) {
                                 JqValue candidate = plan.execute(raw, 0, raw.length);
@@ -937,7 +1026,12 @@ public final class JqProgram {
                     try {
                         val = JqValues.parseStrict(raw, strictOptions);
                     } catch (IllegalArgumentException e) {
-                        throw reader.rebaseCurrentRecordError(e);
+                        IllegalArgumentException rebased = reader.rebaseCurrentRecordError(e);
+                        if (onError != null) {
+                            onError.onError(reader.currentLineNumber(), rebased);
+                            continue;
+                        }
+                        throw rebased;
                     }
                     if (vm == null) vm = vmPool.acquire();
                     for (JqValue v : vm.execute(val)) {
@@ -971,7 +1065,7 @@ public final class JqProgram {
             applyStreamToBytesFast(in, out, plan, null);
             return;
         }
-        applyStreamReaderBytes(JqValues.stream(in), null, out);
+        applyStreamReaderBytes(JqValues.stream(in), null, out, null);
     }
 
     /**
@@ -994,7 +1088,86 @@ public final class JqProgram {
             applyStreamToBytesFast(in, out, plan, options);
             return;
         }
-        applyStreamReaderBytes(JqValues.streamStrict(in, options), options, out);
+        applyStreamReaderBytes(JqValues.streamStrict(in, options), options, out, null);
+    }
+
+    /**
+     * Apply this program to each non-blank newline-delimited JSON line from
+     * {@code in}, writing newline-separated compact outputs directly to
+     * {@code out} without per-line copies. Does not close {@code in}.
+     *
+     * @param in  newline-delimited JSON input stream
+     * @param out destination byte buffer
+     * @throws java.io.IOException if reading the stream fails
+     */
+    public void applyLineStreamToBytes(java.io.InputStream in, BytOutput out) throws java.io.IOException {
+        Objects.requireNonNull(in, "in");
+        Objects.requireNonNull(out, "out");
+        applyStreamReaderBytes(JqValues.streamLines(in), null, out, null);
+    }
+
+    /**
+     * Apply this program to each non-blank newline-delimited JSON line from
+     * {@code in}, writing compact outputs directly to {@code out} and reporting
+     * any damaged line to {@code onError} to continue with subsequent lines.
+     * Does not close {@code in}.
+     *
+     * @param in      newline-delimited JSON input stream
+     * @param out     destination byte buffer
+     * @param onError callback invoked on damaged lines
+     * @throws java.io.IOException if reading the stream fails
+     */
+    public void applyLineStreamToBytes(java.io.InputStream in, BytOutput out,
+                                       io.hyperfoil.tools.jjq.value.JsonStreamReader.LineErrorHandler onError)
+            throws java.io.IOException {
+        Objects.requireNonNull(in, "in");
+        Objects.requireNonNull(out, "out");
+        Objects.requireNonNull(onError, "onError");
+        applyStreamReaderBytes(JqValues.streamLines(in), null, out, onError);
+    }
+
+    /**
+     * Strict variant of {@link #applyLineStreamToBytes(java.io.InputStream, BytOutput)}.
+     * Runs tree-free and zero-copy for composable plans under both default
+     * {@link io.hyperfoil.tools.jjq.value.ParseOptions.DuplicatePolicy#REJECT}
+     * and {@code TRUST_UNIQUE}. Does not close {@code in}.
+     *
+     * @param in      newline-delimited JSON input stream
+     * @param options strict parsing options
+     * @param out     destination byte buffer
+     * @throws java.io.IOException if reading the stream fails
+     */
+    public void applyLineStreamStrictToBytes(java.io.InputStream in,
+                                             io.hyperfoil.tools.jjq.value.ParseOptions options,
+                                             BytOutput out) throws java.io.IOException {
+        Objects.requireNonNull(in, "in");
+        Objects.requireNonNull(options, "options");
+        Objects.requireNonNull(out, "out");
+        applyStreamReaderBytes(JqValues.streamLinesStrict(in, options), options, out, null);
+    }
+
+    /**
+     * Strict newline-delimited byte-to-byte streaming with per-line error
+     * recovery: damaged or truncated lines are rolled back cleanly, reported to
+     * {@code onError} with their 1-based line number, and skipped unless
+     * {@code onError} throws (#345). Does not close {@code in}.
+     *
+     * @param in      newline-delimited JSON input stream
+     * @param options strict parsing options
+     * @param out     destination byte buffer
+     * @param onError callback invoked on damaged lines
+     * @throws java.io.IOException if reading the stream fails
+     */
+    public void applyLineStreamStrictToBytes(java.io.InputStream in,
+                                             io.hyperfoil.tools.jjq.value.ParseOptions options,
+                                             BytOutput out,
+                                             io.hyperfoil.tools.jjq.value.JsonStreamReader.LineErrorHandler onError)
+            throws java.io.IOException {
+        Objects.requireNonNull(in, "in");
+        Objects.requireNonNull(options, "options");
+        Objects.requireNonNull(out, "out");
+        Objects.requireNonNull(onError, "onError");
+        applyStreamReaderBytes(JqValues.streamLinesStrict(in, options), options, out, onError);
     }
 
     private static boolean supportsStrictFastPath(io.hyperfoil.tools.jjq.value.ParseOptions options) {
@@ -1231,7 +1404,7 @@ public final class JqProgram {
     public void applyArrayStreamToBytes(java.io.InputStream in, BytOutput out) throws java.io.IOException {
         Objects.requireNonNull(in, "in");
         Objects.requireNonNull(out, "out");
-        applyStreamReaderBytes(JqValues.streamArray(in), null, out);
+        applyStreamReaderBytes(JqValues.streamArray(in), null, out, null);
     }
 
     /**
@@ -1248,7 +1421,7 @@ public final class JqProgram {
         Objects.requireNonNull(in, "in");
         Objects.requireNonNull(options, "options");
         Objects.requireNonNull(out, "out");
-        applyStreamReaderBytes(JqValues.streamArrayStrict(in, options), options, out);
+        applyStreamReaderBytes(JqValues.streamArrayStrict(in, options), options, out, null);
     }
 
     private void applyBufferedTail(java.io.InputStream tail, BytOutput out,
@@ -1258,27 +1431,43 @@ public final class JqProgram {
         io.hyperfoil.tools.jjq.value.JsonStreamReader reader =
                 new io.hyperfoil.tools.jjq.value.JsonStreamReader(
                         tail, strictOptions, false, startPosition);
-        applyStreamReaderBytes(reader, strictOptions, out);
+        applyStreamReaderBytes(reader, strictOptions, out, null);
     }
 
     private void applyStreamReaderBytes(io.hyperfoil.tools.jjq.value.JsonStreamReader reader,
                                         io.hyperfoil.tools.jjq.value.ParseOptions strictOptions,
-                                        BytOutput out) throws java.io.IOException {
+                                        BytOutput out,
+                                        io.hyperfoil.tools.jjq.value.JsonStreamReader.LineErrorHandler onError)
+            throws java.io.IOException {
         Objects.requireNonNull(out, "out");
         BytePathPlan plan = this.bytePathPlan;
+        boolean strictSingleWalk = strictOptions != null
+                && shape != ProgramShape.IDENTITY
+                && plan != null
+                && plan.hasStrictExtract()
+                && supportsStrictFastPath(strictOptions)
+                && (strictOptions.duplicatePolicy()
+                        == io.hyperfoil.tools.jjq.value.ParseOptions.DuplicatePolicy.REJECT
+                    || !JqValues.hasActiveStrictKernel());
         boolean fastLenient = strictOptions == null
                 && shape != ProgramShape.IDENTITY
                 && plan != null && plan.hasComposable();
         boolean fastStrict = strictOptions != null
+                && !strictSingleWalk
                 && shape != ProgramShape.IDENTITY
                 && plan != null && plan.hasComposable()
-                && strictOptions.duplicatePolicy()
-                        == io.hyperfoil.tools.jjq.value.ParseOptions.DuplicatePolicy.TRUST_UNIQUE;
+                && supportsStrictFastPath(strictOptions);
+        io.hyperfoil.tools.jjq.value.StrictExtractPlan.Session strictSession =
+                strictSingleWalk ? plan.newStrictSession() : null;
         io.hyperfoil.tools.jjq.value.OnDemandPlan.Session session =
                 (fastLenient || fastStrict) ? plan.newByteSession() : null;
-        reader.forEachSlice((data, off, len) -> {
-            boolean previousOutput = out.size() > 0;
-            if (fastLenient || fastStrict) {
+        io.hyperfoil.tools.jjq.value.JsonStreamReader.SliceConsumer sliceHandler = (data, off, len) -> {
+            if (strictSingleWalk) {
+                if (plan.emitStrictToBytes(data, off, len, strictOptions, out, strictSession)) {
+                    return;
+                }
+            } else if (fastLenient || fastStrict) {
+                boolean previousOutput = out.size() > 0;
                 int emitted;
                 try {
                     emitted = fastLenient
@@ -1286,7 +1475,12 @@ public final class JqProgram {
                             : plan.emitToBytesStrict(data, off, len, out, previousOutput,
                                     strictOptions, session);
                 } catch (IllegalArgumentException e) {
-                    throw reader.rebaseCurrentRecordError(e);
+                    IllegalArgumentException rebased = reader.rebaseCurrentRecordError(e);
+                    if (onError != null) {
+                        onError.onError(reader.currentLineNumber(), rebased);
+                        return;
+                    }
+                    throw rebased;
                 }
                 if (emitted >= 0) return;
             }
@@ -1296,10 +1490,20 @@ public final class JqProgram {
                         ? JqValues.parse(data, off, len)
                         : JqValues.parseStrict(data, off, len, strictOptions);
             } catch (IllegalArgumentException e) {
-                throw reader.rebaseCurrentRecordError(e);
+                IllegalArgumentException rebased = reader.rebaseCurrentRecordError(e);
+                if (onError != null) {
+                    onError.onError(reader.currentLineNumber(), rebased);
+                    return;
+                }
+                throw rebased;
             }
             appendResultsToBytes(out, applyAll(value));
-        });
+        };
+        if (onError != null) {
+            reader.forEachSlice(sliceHandler, onError);
+        } else {
+            reader.forEachSlice(sliceHandler);
+        }
     }
 
     /**

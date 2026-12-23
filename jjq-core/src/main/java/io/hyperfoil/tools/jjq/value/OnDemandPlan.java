@@ -72,6 +72,7 @@ public final class OnDemandPlan {
     public static final class Session {
         final Eval eval = new Eval();
         final ByteSink sink = new ByteSink();
+        final StrictByteValidator.DupScratch dup = new StrictByteValidator.DupScratch();
     }
 
     /** Allocate a reusable session for streaming emission on this plan. */
@@ -166,7 +167,8 @@ public final class OnDemandPlan {
         int markHeadLen = out.overflowHeadLen;
         try {
             int count = emitBytesInternal(data, offset, length, out, previousOutput, session, false);
-            if (count >= 0 && JqValues.strictValidate(data, offset, length, options)) {
+            if (count >= 0 && StrictByteValidator.validate(data, offset, length, options,
+                    session != null ? session.dup : null)) {
                 return count;
             }
         } catch (RuntimeException | StackOverflowError ignored) {
@@ -205,7 +207,7 @@ public final class OnDemandPlan {
                     requireTerminator);
             int end = count >= 0 ? session.eval.consumedEnd : -1;
             if (count >= 0 && end > offset
-                    && JqValues.strictValidate(data, offset, end - offset, options)) {
+                    && StrictByteValidator.validate(data, offset, end - offset, options, session.dup)) {
                 endOut[0] = end;
                 return count;
             }

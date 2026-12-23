@@ -79,11 +79,36 @@ public final class StrictExtractPlan {
     }
 
     /**
+     * Reusable per-stream scratch for {@link #extract} and {@link #emitToBytes}
+     * (eliminates per-record duplicate-tracking scratch, offset array, and
+     * reader allocations across streaming lines). Confined to one thread.
+     */
+    public static final class Session {
+        final StrictByteValidator.DupScratch dup = new StrictByteValidator.DupScratch();
+        final int[] starts;
+        final JqValues.JsonByteReader reader = new JqValues.JsonByteReader(null, 0, 0);
+
+        Session(int slotCount) {
+            this.starts = slotCount > 0 ? new int[slotCount] : null;
+        }
+    }
+
+    /** Allocate a reusable session for streaming strict extraction on this plan. */
+    public Session newSession() {
+        return new Session(slotCount);
+    }
+
+    /**
      * Validate the entire JSON slice strictly and extract the projected
      * {@link JqValue} in one walk. Returns {@code null} on any strict failure
      * or fallback condition (callers then run {@code apply(parseStrict(...))}).
      */
     public JqValue extract(byte[] json, int offset, int length, ParseOptions options) {
+        return extract(json, offset, length, options, null);
+    }
+
+    /** Session variant of {@link #extract} reusing scratch across stream records. */
+    public JqValue extract(byte[] json, int offset, int length, ParseOptions options, Session session) {
         Objects.requireNonNull(json, "json");
         Objects.requireNonNull(options, "options");
         Objects.checkFromIndexSize(offset, length, json.length);
@@ -92,20 +117,21 @@ public final class StrictExtractPlan {
                 && dupPolicy != ParseOptions.DuplicatePolicy.REJECT) {
             return null;
         }
+        StrictByteValidator.DupScratch dup = session != null ? session.dup : null;
         int[] starts;
         if (slotCount == 0) {
-            if (!StrictByteValidator.validateAndExtract(json, offset, length, options, root, null)) {
+            if (!StrictByteValidator.validateAndExtract(json, offset, length, options, root, null, dup)) {
                 return null;
             }
             starts = null;
         } else {
-            starts = new int[slotCount];
+            starts = session != null ? session.starts : new int[slotCount];
             Arrays.fill(starts, -1);
-            if (!StrictByteValidator.validateAndExtract(json, offset, length, options, root, starts)) {
+            if (!StrictByteValidator.validateAndExtract(json, offset, length, options, root, starts, dup)) {
                 return null;
             }
         }
-        return materialize(json, offset + length, starts);
+        return materialize(json, offset + length, starts, session != null ? session.reader : null);
     }
 
     /**
@@ -116,6 +142,12 @@ public final class StrictExtractPlan {
      */
     public boolean emitToBytes(byte[] json, int offset, int length, ParseOptions options,
                                BytOutput out) {
+        return emitToBytes(json, offset, length, options, out, null);
+    }
+
+    /** Session variant of {@link #emitToBytes} reusing scratch across stream records. */
+    public boolean emitToBytes(byte[] json, int offset, int length, ParseOptions options,
+                               BytOutput out, Session session) {
         Objects.requireNonNull(json, "json");
         Objects.requireNonNull(options, "options");
         Objects.requireNonNull(out, "out");
@@ -125,16 +157,17 @@ public final class StrictExtractPlan {
                 && dupPolicy != ParseOptions.DuplicatePolicy.REJECT) {
             return false;
         }
+        StrictByteValidator.DupScratch dup = session != null ? session.dup : null;
         int[] starts;
         if (slotCount == 0) {
-            if (!StrictByteValidator.validateAndExtract(json, offset, length, options, root, null)) {
+            if (!StrictByteValidator.validateAndExtract(json, offset, length, options, root, null, dup)) {
                 return false;
             }
             starts = null;
         } else {
-            starts = new int[slotCount];
+            starts = session != null ? session.starts : new int[slotCount];
             Arrays.fill(starts, -1);
-            if (!StrictByteValidator.validateAndExtract(json, offset, length, options, root, starts)) {
+            if (!StrictByteValidator.validateAndExtract(json, offset, length, options, root, starts, dup)) {
                 return false;
             }
         }
@@ -157,10 +190,18 @@ public final class StrictExtractPlan {
         }
     }
 
-    private JqValue materialize(byte[] json, int end, int[] starts) {
+    private JqValue materialize(byte[] json, int end, int[] starts, JqValues.JsonByteReader reusedReader) {
         if (singleSlot >= 0) {
             int pos = starts[singleSlot];
             if (pos < 0) return JqNull.NULL;
+            if (reusedReader != null) {
+                reusedReader.reset(json, pos, end);
+                try {
+                    return JqValues.parseValueBytes(reusedReader, 0);
+                } finally {
+                    reusedReader.clearInput();
+                }
+            }
             var reader = new JqValues.JsonByteReader(json, pos, end);
             return JqValues.parseValueBytes(reader, 0);
         }
@@ -168,43 +209,59 @@ public final class StrictExtractPlan {
             OutNode[] valueNodes = flatObject.values;
             int n = valueNodes.length;
             JqValue[] vals = new JqValue[n];
-            JqValues.JsonByteReader reader = null;
-            for (int i = 0; i < n; i++) {
-                OutNode node = valueNodes[i];
-                if (node instanceof OutNode.Slot s) {
-                    int pos = starts[s.slot];
-                    if (pos < 0) {
-                        vals[i] = JqNull.NULL;
-                    } else {
-                        if (reader == null) {
-                            reader = new JqValues.JsonByteReader(json, pos, end);
+            JqValues.JsonByteReader reader = reusedReader;
+            boolean usedReused = false;
+            try {
+                for (int i = 0; i < n; i++) {
+                    OutNode node = valueNodes[i];
+                    if (node instanceof OutNode.Slot s) {
+                        int pos = starts[s.slot];
+                        if (pos < 0) {
+                            vals[i] = JqNull.NULL;
                         } else {
-                            reader.pos = pos;
+                            if (reader == null) {
+                                reader = new JqValues.JsonByteReader(json, pos, end);
+                            } else if (!usedReused && reader == reusedReader) {
+                                reader.reset(json, pos, end);
+                                usedReused = true;
+                            } else {
+                                reader.pos = pos;
+                            }
+                            vals[i] = JqValues.parseValueBytes(reader, 0);
                         }
-                        vals[i] = JqValues.parseValueBytes(reader, 0);
+                    } else {
+                        vals[i] = ((OutNode.Lit) node).value;
                     }
-                } else {
-                    vals[i] = ((OutNode.Lit) node).value;
                 }
+            } finally {
+                if (usedReused) reusedReader.clearInput();
             }
             return JqObject.ofArrays(flatObject.keys, vals, n);
         }
         JqValue[] slotValues = null;
         if (slotCount > 0) {
             slotValues = new JqValue[slotCount];
-            JqValues.JsonByteReader reader = null;
-            for (int i = 0; i < slotCount; i++) {
-                int pos = starts[i];
-                if (pos < 0) {
-                    slotValues[i] = JqNull.NULL;
-                } else {
-                    if (reader == null) {
-                        reader = new JqValues.JsonByteReader(json, pos, end);
+            JqValues.JsonByteReader reader = reusedReader;
+            boolean usedReused = false;
+            try {
+                for (int i = 0; i < slotCount; i++) {
+                    int pos = starts[i];
+                    if (pos < 0) {
+                        slotValues[i] = JqNull.NULL;
                     } else {
-                        reader.pos = pos;
+                        if (reader == null) {
+                            reader = new JqValues.JsonByteReader(json, pos, end);
+                        } else if (!usedReused && reader == reusedReader) {
+                            reader.reset(json, pos, end);
+                            usedReused = true;
+                        } else {
+                            reader.pos = pos;
+                        }
+                        slotValues[i] = JqValues.parseValueBytes(reader, 0);
                     }
-                    slotValues[i] = JqValues.parseValueBytes(reader, 0);
                 }
+            } finally {
+                if (usedReused) reusedReader.clearInput();
             }
         }
         return buildOutput(output, slotValues);

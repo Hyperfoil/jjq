@@ -4454,6 +4454,39 @@ public final class JqValues {
     }
 
     /**
+     * Open a lenient newline-delimited JSON (JSON Lines / NDJSON) reader over
+     * {@code in}. Every raw {@code '\n'} (or {@code "\r\n"}) ends a record and
+     * blank lines are skipped; damaged lines are consumed before parsing so
+     * subsequent calls continue on the next line (#345).
+     */
+    public static JsonStreamReader streamLines(InputStream in) {
+        return new JsonStreamReader(in, null, JsonStreamReader.MODE_LINES,
+                JsonStreamReader.DEFAULT_BUFFER_SIZE);
+    }
+
+    /**
+     * Open a strict newline-delimited JSON (JSON Lines / NDJSON) reader over
+     * {@code in} with {@link ParseOptions#defaults()}. A damaged or truncated
+     * line is consumed, reports its own 1-based line number, and the next call
+     * resumes cleanly on the following line (#345).
+     */
+    public static JsonStreamReader streamLinesStrict(InputStream in) {
+        return streamLinesStrict(in, ParseOptions.defaults());
+    }
+
+    /**
+     * Open a strict newline-delimited JSON (JSON Lines / NDJSON) reader over
+     * {@code in} with explicit {@link ParseOptions}. A damaged or truncated
+     * line is consumed, reports its own 1-based line number, and the next call
+     * resumes cleanly on the following line (#345).
+     */
+    public static JsonStreamReader streamLinesStrict(InputStream in, ParseOptions options) {
+        java.util.Objects.requireNonNull(options, "options");
+        return new JsonStreamReader(in, options, JsonStreamReader.MODE_LINES,
+                JsonStreamReader.DEFAULT_BUFFER_SIZE);
+    }
+
+    /**
      * Open a lenient streaming JSON reader over the elements of a single
      * top-level JSON array ({@code [elem0, elem1, ...]}) in O(single-element)
      * memory without buffering the full array.

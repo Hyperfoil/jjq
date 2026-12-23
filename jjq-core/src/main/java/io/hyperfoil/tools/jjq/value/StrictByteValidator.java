@@ -84,6 +84,12 @@ final class StrictByteValidator {
      */
     static boolean validateAndExtract(byte[] d, int offset, int length, ParseOptions options,
                                       StrictExtractPlan.TrieNode root, int[] matchedStarts) {
+        return validateAndExtract(d, offset, length, options, root, matchedStarts, null);
+    }
+
+    static boolean validateAndExtract(byte[] d, int offset, int length, ParseOptions options,
+                                      StrictExtractPlan.TrieNode root, int[] matchedStarts,
+                                      DupScratch dup) {
         int end = offset + length;
         int p = skipWs(d, offset, end);
         if (p >= end) return false; // empty: full parser binds JqNull
@@ -105,7 +111,11 @@ final class StrictByteValidator {
         JsonStringValidateKernel kernel = STRING_KERNEL;
         if (kernel != null && !kernel.isEnabled()) kernel = null;
         if (checkDuplicates) {
-            DupScratch dup = new DupScratch();
+            if (dup == null) {
+                dup = new DupScratch();
+            } else {
+                dup.reset();
+            }
             if (root == null) {
                 p = validateValueReject(d, p, end, 0, maxDepth, kernel,
                         maxNumberLength, maxNumberScale, dup);
@@ -339,6 +349,10 @@ final class StrictByteValidator {
      *         produces the exact result or exception)
      */
     static boolean validate(byte[] d, int offset, int length, ParseOptions options) {
+        return validate(d, offset, length, options, null);
+    }
+
+    static boolean validate(byte[] d, int offset, int length, ParseOptions options, DupScratch dup) {
         int end = offset + length;
         int p = skipWs(d, offset, end);
         if (p >= end) return false; // empty: full parser binds JqNull
@@ -380,8 +394,13 @@ final class StrictByteValidator {
         JsonStringValidateKernel kernel = STRING_KERNEL;
         if (kernel != null && !kernel.isEnabled()) kernel = null;
         if (checkDuplicates) {
+            if (dup == null) {
+                dup = new DupScratch();
+            } else {
+                dup.reset();
+            }
             p = validateValueReject(d, p, end, 0, maxDepth, kernel,
-                    maxNumberLength, maxNumberScale, new DupScratch());
+                    maxNumberLength, maxNumberScale, dup);
         } else {
             p = validateValue(d, p, end, 0, maxDepth, kernel,
                     maxNumberLength, maxNumberScale);
@@ -402,7 +421,7 @@ final class StrictByteValidator {
     private static final long HASH_SEED = 0x517CC1B727220A95L;
     private static final long HASH_MULT = 0x9E3779B97F4A7C15L;
 
-    private static final class DupScratch {
+    static final class DupScratch {
         long lastKeyHash;
         long[] hashStack;
         int top;
@@ -413,6 +432,10 @@ final class StrictByteValidator {
         long[][] prevHashes;
         int[] prevHashLens;
         long[][] orderScratch;
+
+        void reset() {
+            this.top = 0;
+        }
 
         void pushFour(int base, long h0, long h1, long h2, long h3) {
             ensureStack(base + 4);

@@ -45,7 +45,8 @@ metadata:
 | Mutate heavily, diff, schema-validate, or read most fields in memory | `JqValue v = JqValues.parse(byte[])` (or `parseStrict`) | Immutable tree with deferred strings; zero-alloc VM execution via `program.apply(v)`. |
 | Single-output query (`.a.b`, `[...]`, `reduce`, `{...}`) | `program.apply(input)` | Zero-allocation VM fast path — always prefer over `applyAll` for 1 result. |
 | Multi-output query (`.[]`, `.a, .b`, `range(n)`) | `program.applyAll(input)` or `program.apply(input, consumer)` | Collects all outputs or streams without allocating a `List`. |
-| Large **NDJSON / JSONL** stream in O(1) memory | `program.applyStreamStrict(in, opts, consumer)` / `applyStreamStrictToBytes(in, opts, out)` | Processes one JSON record at a time. |
+| Large **NDJSON / concatenated JSON** stream in O(1) memory | `program.applyStreamStrict(in, opts, consumer)` / `applyStreamStrictToBytes(in, opts, out)` | Processes one JSON record at a time (supports multi-line / `{...}{...}`). |
+| **JSON Lines** log with torn/damaged-line recovery | `JqValues.streamLinesStrict(in, opts)` / `program.applyLineStreamStrict*(in, opts, out, onError)` | Frames by newline (`\n` / `\r\n`), reports damaged lines with 1-based line numbers, and continues cleanly on the next line. |
 | Large top-level **JSON array** (`[{...}, ...]`) in O(1) memory | `program.applyArrayStreamStrict(in, opts, consumer)` / `applyArrayStreamStrictToBytes(...)` | Streams array elements without buffering the whole array. |
 | Serialize `JqDocument` / `JqValue` to UTF-8 bytes / stream / `Writer` | `doc.toJsonBytes()`, `JqValues.serializeToBytes(v)`, `serializeToByteOutput(v)`, `serializeTo(v, out\|writer)` | Zero-copy O(1) view for compact canonical tapes, zero-materialization walk for spaced tapes, and raw UTF-8 slice copies for deferred strings. |
 

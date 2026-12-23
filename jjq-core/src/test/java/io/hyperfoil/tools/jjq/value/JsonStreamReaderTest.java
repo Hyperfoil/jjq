@@ -1,5 +1,6 @@
 package io.hyperfoil.tools.jjq.value;
 
+import io.hyperfoil.tools.jjq.evaluator.JqException;
 import io.hyperfoil.tools.jjq.JqProgram;
 import org.junit.jupiter.api.Test;
 
@@ -486,5 +487,353 @@ class JsonStreamReaderTest {
         JqProgram.compile(".").applyStreamStrict(
                 new ByteArrayInputStream(bytes), ParseOptions.defaults(), strictOut::add);
         assertEquals(expected, strictOut);
+    }
+
+    @Test
+    void streamLinesStrictRecoversFromTornLineAndReportsLineNumbers() throws Exception {
+        // Exact reproducer from issue #345
+        String log = "{\"n\":1}\n{\"n\":2,\"s\":\"cut he\n{\"n\":3}\n{\"n\":4}\n";
+        byte[] bytes = utf8(log);
+
+        // nextValue() recovery + currentLineNumber()
+        try (var reader = JqValues.streamLinesStrict(new ByteArrayInputStream(bytes))) {
+            assertEquals(0L, reader.currentLineNumber());
+            assertEquals(1L, reader.nextValue().getField("n").longValue());
+            assertEquals(1L, reader.currentLineNumber());
+
+            IllegalArgumentException err = assertThrows(IllegalArgumentException.class, reader::nextValue);
+            assertEquals(2L, reader.currentLineNumber());
+            assertTrue(err.getMessage().contains("at line 2,"), err.getMessage());
+
+            assertEquals(3L, reader.nextValue().getField("n").longValue());
+            assertEquals(3L, reader.currentLineNumber());
+            assertEquals(4L, reader.nextValue().getField("n").longValue());
+            assertEquals(4L, reader.currentLineNumber());
+            assertNull(reader.nextValue());
+        }
+
+        // nextDocument() recovery
+        try (var reader = JqValues.streamLinesStrict(new ByteArrayInputStream(bytes))) {
+            assertEquals(1L, reader.nextDocument().toJqValue().getField("n").longValue());
+            IllegalArgumentException err = assertThrows(IllegalArgumentException.class, reader::nextDocument);
+            assertEquals(2L, reader.currentLineNumber());
+            assertTrue(err.getMessage().contains("at line 2,"), err.getMessage());
+            assertEquals(3L, reader.nextDocument().toJqValue().getField("n").longValue());
+            assertEquals(4L, reader.nextDocument().toJqValue().getField("n").longValue());
+            assertNull(reader.nextDocument());
+        }
+
+        // Stream<JqValue> and Stream<JqDocument> with LineErrorHandler
+        List<Long> valErrLines = new ArrayList<>();
+        try (var reader = JqValues.streamLinesStrict(new ByteArrayInputStream(bytes))) {
+            List<Long> ids = reader.values((line, e) -> {
+                assertTrue(e.getMessage().contains("at line " + line + ","), e.getMessage());
+                valErrLines.add(line);
+            }).map(v -> v.getField("n").longValue()).toList();
+            assertEquals(List.of(1L, 3L, 4L), ids);
+            assertEquals(List.of(2L), valErrLines);
+        }
+
+        List<Long> docErrLines = new ArrayList<>();
+        try (var reader = JqValues.streamLinesStrict(new ByteArrayInputStream(bytes))) {
+            List<Long> ids = reader.documents((line, e) -> docErrLines.add(line))
+                    .map(d -> d.toJqValue().getField("n").longValue()).toList();
+            assertEquals(List.of(1L, 3L, 4L), ids);
+            assertEquals(List.of(2L), docErrLines);
+        }
+    }
+
+    @Test
+    void streamLinesStrictHandlesAllFailureKindsBlankLinesCrlfAndChunkSplits() throws Exception {
+        // Line numbers:
+        // 1: {"n":1}
+        // 2: (blank)
+        // 3:   \t\r  (whitespace-only CRLF)
+        // 4:   {"n":oops}   -> column 8
+        // 5: {"n":2,"a":1,"a":2}  (duplicate key)
+        // 6: {"a":1}{"b":2}  (two JSON values on one line -> trailing content)
+        // 7: {"n":3}\r\n  (CRLF valid)
+        // 8: [1,2   (torn array)
+        // 9: }      (stray closing brace)
+        // 10: {"n":4,"pad":"xxx..."} (long line exceeding 16B initial buffer)
+        // 11: {"n":5} (no trailing newline at EOF)
+        String longVal = "x".repeat(80);
+        String log = "{\"n\":1}\n"
+                + "\n"
+                + "   \t\r\n"
+                + "  {\"n\":oops}\n"
+                + "{\"n\":2,\"a\":1,\"a\":2}\n"
+                + "{\"a\":1}{\"b\":2}\n"
+                + "{\"n\":3}\r\n"
+                + "[1,2\n"
+                + "}\n"
+                + "{\"n\":4,\"pad\":\"" + longVal + "\"}\n"
+                + "{\"n\":5}";
+        byte[] bytes = utf8(log);
+
+        for (int chunk : new int[]{1, 2, 3, 7, 13, bytes.length}) {
+            List<Long> okIds = new ArrayList<>();
+            List<Long> errLines = new ArrayList<>();
+            List<String> errMsgs = new ArrayList<>();
+            try (var reader = new JsonStreamReader(
+                    new ChunkedInputStream(bytes, chunk, chunk == 3),
+                    ParseOptions.defaults(), JsonStreamReader.MODE_LINES, 16)) {
+                while (true) {
+                    try {
+                        JqValue v = reader.nextValue();
+                        if (v == null) break;
+                        okIds.add(v.getField("n").longValue());
+                    } catch (IllegalArgumentException e) {
+                        errLines.add(reader.currentLineNumber());
+                        errMsgs.add(e.getMessage());
+                    }
+                }
+            }
+            assertEquals(List.of(1L, 3L, 4L, 5L), okIds, "okIds chunk=" + chunk);
+            assertEquals(List.of(4L, 5L, 6L, 8L, 9L), errLines, "errLines chunk=" + chunk);
+            assertTrue(errMsgs.get(0).contains("at line 4, column 8"), errMsgs.get(0));
+            assertTrue(errMsgs.get(1).contains("at line 5,"), errMsgs.get(1));
+            assertTrue(errMsgs.get(2).contains("at line 6, column 8"), errMsgs.get(2));
+            assertTrue(errMsgs.get(3).contains("at line 8,"), errMsgs.get(3));
+            assertTrue(errMsgs.get(4).contains("at line 9, column 1"), errMsgs.get(4));
+        }
+
+        // Invalid UTF-8, NUL policy, maxDepth, and torn EOF without trailing newline
+        byte[] rawMixed = concat(
+                utf8("{\"n\":1}\n"),
+                new byte[]{'{', '"', 's', '"', ':', '"', (byte) 0xFF, '"', '}', '\n'},
+                new byte[]{'{', '"', 's', '"', ':', '"', 0x00, '"', '}', '\n'},
+                utf8("{\"a\":{\"b\":{\"c\":1}}}\n"),
+                utf8("{\"n\":9}\n"),
+                utf8("{\"n\":10,\"s\":\"eof-cut"));
+        ParseOptions strictOpts = ParseOptions.defaults()
+                .withNulPolicy(ParseOptions.NulPolicy.REJECT)
+                .withMaxDepth(2);
+        List<Long> good = new ArrayList<>();
+        List<Long> bad = new ArrayList<>();
+        try (var reader = JqValues.streamLinesStrict(new ByteArrayInputStream(rawMixed), strictOpts)) {
+            reader.values((line, e) -> {
+                assertTrue(e.getMessage().contains("at line " + line + ","), e.getMessage());
+                bad.add(line);
+            }).forEach(v -> good.add(v.getField("n").longValue()));
+        }
+        assertEquals(List.of(1L, 9L), good);
+        assertEquals(List.of(2L, 3L, 4L, 6L), bad);
+    }
+
+    @Test
+    void streamLinesBomEmptyAndKeyShapeReuseAfterError() throws Exception {
+        // Empty / blank-only inputs
+        for (String empty : new String[]{"", "\n\n", "  \t\r\n \r", "\uFEFF", "\uFEFF  \n"}) {
+            try (var r = JqValues.streamLinesStrict(new ByteArrayInputStream(utf8(empty)))) {
+                assertNull(r.nextValue());
+                assertEquals(0L, r.currentLineNumber());
+            }
+            try (var r = JqValues.streamLines(new ByteArrayInputStream(utf8(empty)))) {
+                assertNull(r.nextValue());
+                assertEquals(0L, r.currentLineNumber());
+            }
+        }
+
+        // BOM STRIP across 1-byte chunks (both inline and BOM-only line 1)
+        byte[] bomInline = utf8("\uFEFF{\"n\":1}\n{\"n\":2}\n");
+        try (var r = JqValues.streamLinesStrict(new ChunkedInputStream(bomInline, 1, false))) {
+            assertEquals(1L, r.nextValue().getField("n").longValue());
+            assertEquals(1L, r.currentLineNumber());
+            assertEquals(2L, r.nextValue().getField("n").longValue());
+            assertEquals(2L, r.currentLineNumber());
+            assertNull(r.nextValue());
+        }
+        byte[] bomOwnLine = utf8("\uFEFF\n{\"n\":2}\n");
+        try (var r = JqValues.streamLinesStrict(new ChunkedInputStream(bomOwnLine, 1, false))) {
+            assertEquals(2L, r.nextValue().getField("n").longValue());
+            assertEquals(2L, r.currentLineNumber());
+            assertNull(r.nextValue());
+        }
+
+        // BOM REJECT consumes line 1 and continues cleanly on line 2 across all APIs
+        ParseOptions rejectBom = ParseOptions.defaults().withBomPolicy(ParseOptions.BomPolicy.REJECT);
+        try (var r = JqValues.streamLinesStrict(new ChunkedInputStream(bomInline, 1, false), rejectBom)) {
+            IllegalArgumentException e = assertThrows(IllegalArgumentException.class, r::nextValue);
+            assertEquals(1L, r.currentLineNumber());
+            assertTrue(e.getMessage().contains("BOM") && e.getMessage().contains("at line 1, column 1"),
+                    e.getMessage());
+            assertEquals(2L, r.nextValue().getField("n").longValue());
+            assertEquals(2L, r.currentLineNumber());
+            assertNull(r.nextValue());
+        }
+
+        // KeyShape promotion followed by mid-nested-object torn line keeps reader state intact
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < 6; i++) {
+            sb.append("{\"id\":").append(i).append(",\"msg\":\"ok-").append(i).append("\"}\n");
+        }
+        sb.append("{\"id\":6,\"nested\":{\"a\":1,\"b\":\"torn\n");
+        for (int i = 7; i < 10; i++) {
+            sb.append("{\"id\":").append(i).append(",\"msg\":\"ok-").append(i).append("\"}\n");
+        }
+        List<Long> ids = new ArrayList<>();
+        List<Long> errs = new ArrayList<>();
+        try (var r = JqValues.streamLinesStrict(new ByteArrayInputStream(utf8(sb.toString())))) {
+            while (true) {
+                try {
+                    JqValue v = r.nextValue();
+                    if (v == null) break;
+                    ids.add(v.getField("id").longValue());
+                } catch (IllegalArgumentException e) {
+                    errs.add(r.currentLineNumber());
+                }
+            }
+            assertTrue(r.promotedShapeCount() >= 1);
+        }
+        assertEquals(List.of(0L, 1L, 2L, 3L, 4L, 5L, 7L, 8L, 9L), ids);
+        assertEquals(List.of(7L), errs);
+
+        // Non-line-delimited readers reject LineErrorHandler recovery upfront
+        try (var r = JqValues.streamStrict(new ByteArrayInputStream(utf8("{\"a\":1}\n")))) {
+            assertThrows(IllegalStateException.class, () -> r.values((l, e) -> {}));
+            assertThrows(IllegalStateException.class, () -> r.documents((l, e) -> {}));
+            assertThrows(IllegalStateException.class, () -> r.forEachSlice((d, o, len) -> {}, (l, e) -> {}));
+        }
+    }
+
+    @Test
+    void jqProgramApplyLineStreamAndToBytesWithErrorCallback() throws Exception {
+        // Damaged line 1, valid line 2, torn line 3, duplicate-key line 4, valid line 5
+        String log = "{\"n\":bad}\n"
+                + "{\"n\":2,\"k\":\"two\"}\n"
+                + "{\"n\":3,\"k\":\"cut he\n"
+                + "{\"n\":4,\"k\":\"a\",\"k\":\"b\"}\n"
+                + "{\"n\":5,\"k\":\"five\"}\n";
+        byte[] bytes = utf8(log);
+        ParseOptions strictReject = ParseOptions.defaults();
+        ParseOptions strictTrust = strictReject.withDuplicatePolicy(ParseOptions.DuplicatePolicy.TRUST_UNIQUE);
+        ParseOptions strictKeepLast = strictReject.withDuplicatePolicy(ParseOptions.DuplicatePolicy.KEEP_LAST);
+
+        // Test identity, single-walk path, composable projection, and VM-only programs
+        for (String filter : new String[]{".", ".n", "{n, k}", ".n + 10"}) {
+            JqProgram prog = JqProgram.compile(filter);
+
+            // applyLineStreamStrict with REJECT: lines 1, 3, 4 fail; lines 2, 5 emit
+            List<JqValue> outVals = new ArrayList<>();
+            List<Long> errLines = new ArrayList<>();
+            prog.applyLineStreamStrict(new ByteArrayInputStream(bytes), strictReject, outVals::add, (line, e) -> {
+                assertTrue(e.getMessage().contains("at line " + line + ","), e.getMessage());
+                errLines.add(line);
+            });
+            assertEquals(2, outVals.size(), "filter=" + filter);
+            assertEquals(List.of(1L, 3L, 4L), errLines, "filter=" + filter);
+
+            // applyLineStreamStrictToBytes with REJECT: exact byte output with no leading \n
+            BytOutput outBytes = new BytOutput(64);
+            List<Long> byteErrLines = new ArrayList<>();
+            prog.applyLineStreamStrictToBytes(new ByteArrayInputStream(bytes), strictReject, outBytes,
+                    (line, e) -> {
+                        assertTrue(e.getMessage().contains("at line " + line + ","), e.getMessage());
+                        byteErrLines.add(line);
+                    });
+            assertEquals(List.of(1L, 3L, 4L), byteErrLines, "bytes filter=" + filter);
+            String expectedBytes = outVals.get(0).toJsonString() + "\n" + outVals.get(1).toJsonString();
+            assertEquals(expectedBytes, new String(outBytes.toByteArray(), StandardCharsets.UTF_8),
+                    "bytes match filter=" + filter);
+
+            // Fail-fast overload without callback stops on line 1
+            IllegalArgumentException ff = assertThrows(IllegalArgumentException.class,
+                    () -> prog.applyLineStreamStrict(new ByteArrayInputStream(bytes), strictReject, v -> {}));
+            assertTrue(ff.getMessage().contains("at line 1,"), ff.getMessage());
+            IllegalArgumentException ffBytes = assertThrows(IllegalArgumentException.class,
+                    () -> prog.applyLineStreamStrictToBytes(
+                            new ByteArrayInputStream(bytes), strictReject, new BytOutput(64)));
+            assertTrue(ffBytes.getMessage().contains("at line 1,"), ffBytes.getMessage());
+        }
+
+        // TRUST_UNIQUE and KEEP_LAST accept line 4 (duplicate key) while still skipping lines 1 & 3
+        JqProgram proj = JqProgram.compile("{n, k}");
+        for (ParseOptions opts : new ParseOptions[]{strictTrust, strictKeepLast}) {
+            List<JqValue> vals = new ArrayList<>();
+            List<Long> errs = new ArrayList<>();
+            proj.applyLineStreamStrict(new ByteArrayInputStream(bytes), opts, vals::add, (l, e) -> errs.add(l));
+            assertEquals(3, vals.size());
+            assertEquals(List.of(1L, 3L), errs);
+
+            BytOutput out = new BytOutput(64);
+            List<Long> bErrs = new ArrayList<>();
+            proj.applyLineStreamStrictToBytes(new ByteArrayInputStream(bytes), opts, out, (l, e) -> bErrs.add(l));
+            assertEquals(List.of(1L, 3L), bErrs);
+            assertEquals(3, new String(out.toByteArray(), StandardCharsets.UTF_8).split("\n").length);
+        }
+
+        // BOM REJECT in applyLineStreamStrict and applyLineStreamStrictToBytes skips line 1 and emits line 2
+        byte[] bomLines = utf8("\uFEFF{\"n\":1}\n{\"n\":2}\n");
+        ParseOptions rejectBom = strictReject.withBomPolicy(ParseOptions.BomPolicy.REJECT);
+        List<Long> bomOut = new ArrayList<>();
+        List<Long> bomErrs = new ArrayList<>();
+        JqProgram.compile(".n").applyLineStreamStrict(new ByteArrayInputStream(bomLines), rejectBom,
+                v -> bomOut.add(v.longValue()), (l, e) -> bomErrs.add(l));
+        assertEquals(List.of(2L), bomOut);
+        assertEquals(List.of(1L), bomErrs);
+
+        BytOutput bomBytesOut = new BytOutput(32);
+        List<Long> bomBytesErrs = new ArrayList<>();
+        JqProgram.compile(".n").applyLineStreamStrictToBytes(new ByteArrayInputStream(bomLines), rejectBom,
+                bomBytesOut, (l, e) -> bomBytesErrs.add(l));
+        assertEquals("2", new String(bomBytesOut.toByteArray(), StandardCharsets.UTF_8));
+        assertEquals(List.of(1L), bomBytesErrs);
+
+        // Throwing from onError aborts immediately (does not process later lines)
+        List<Long> seenBeforeAbort = new ArrayList<>();
+        IllegalArgumentException aborted = assertThrows(IllegalArgumentException.class,
+                () -> JqProgram.compile(".n").applyLineStreamStrict(
+                        new ByteArrayInputStream(utf8("{\"n\":1}\n{\"n\":cut\n{\"n\":3}\n")),
+                        strictReject,
+                        v -> seenBeforeAbort.add(v.longValue()),
+                        (l, e) -> { throw e; }));
+        assertEquals(List.of(1L), seenBeforeAbort);
+        assertTrue(aborted.getMessage().contains("at line 2,"), aborted.getMessage());
+
+        // User IllegalArgumentException from output consumer is NOT routed to onError
+        AtomicBoolean errCalled = new AtomicBoolean();
+        IllegalArgumentException userErr = assertThrows(IllegalArgumentException.class,
+                () -> JqProgram.compile(".n").applyLineStreamStrict(
+                        new ByteArrayInputStream(utf8("{\"n\":1}\n{\"n\":2}\n")),
+                        strictReject,
+                        v -> { throw new IllegalArgumentException("caller boom"); },
+                        (l, e) -> errCalled.set(true)));
+        assertEquals("caller boom", userErr.getMessage());
+        assertFalse(errCalled.get());
+
+        // JqException from filter execution is NOT routed to onError
+        AtomicBoolean jqErrCalled = new AtomicBoolean();
+        assertThrows(JqException.class,
+                () -> JqProgram.compile("error(\"bad val\")").applyLineStreamStrict(
+                        new ByteArrayInputStream(utf8("{\"n\":1}\n")),
+                        strictReject,
+                        v -> {},
+                        (l, e) -> jqErrCalled.set(true)));
+        assertFalse(jqErrCalled.get());
+
+        // Lenient applyLineStream and applyLineStreamToBytes
+        byte[] lenientLines = utf8("\n{\"n\":1}\r\n\n{\"n\":2}\n");
+        List<Long> lenVals = new ArrayList<>();
+        JqProgram.compile(".n").applyLineStream(new ByteArrayInputStream(lenientLines),
+                v -> lenVals.add(v.longValue()), (l, e) -> fail("unexpected error: " + e));
+        assertEquals(List.of(1L, 2L), lenVals);
+
+        BytOutput lenBytes = new BytOutput(32);
+        JqProgram.compile(".n").applyLineStreamToBytes(new ByteArrayInputStream(lenientLines),
+                lenBytes, (l, e) -> fail("unexpected error: " + e));
+        assertEquals("1\n2", new String(lenBytes.toByteArray(), StandardCharsets.UTF_8));
+    }
+
+    private static byte[] concat(byte[]... parts) {
+        int total = 0;
+        for (byte[] p : parts) total += p.length;
+        byte[] out = new byte[total];
+        int pos = 0;
+        for (byte[] p : parts) {
+            System.arraycopy(p, 0, out, pos, p.length);
+            pos += p.length;
+        }
+        return out;
     }
 }

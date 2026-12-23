@@ -235,12 +235,28 @@ final class BytePathPlan {
         return strictExtract != null;
     }
 
+    StrictExtractPlan.Session newStrictSession() {
+        return strictExtract == null ? null : strictExtract.newSession();
+    }
+
     JqValue extractStrict(byte[] json, int offset, int length, ParseOptions options) {
         return strictExtract == null ? null : strictExtract.extract(json, offset, length, options);
     }
 
+    JqValue extractStrict(byte[] json, int offset, int length, ParseOptions options,
+                          StrictExtractPlan.Session session) {
+        return strictExtract == null ? null
+                : strictExtract.extract(json, offset, length, options, session);
+    }
+
     boolean emitStrictToBytes(byte[] json, int offset, int length, ParseOptions options, BytOutput out) {
         return strictExtract != null && strictExtract.emitToBytes(json, offset, length, options, out);
+    }
+
+    boolean emitStrictToBytes(byte[] json, int offset, int length, ParseOptions options, BytOutput out,
+                              StrictExtractPlan.Session session) {
+        return strictExtract != null
+                && strictExtract.emitToBytes(json, offset, length, options, out, session);
     }
 
     int emitToBytes(byte[] json, int offset, int length, BytOutput out, boolean previousOutput) {

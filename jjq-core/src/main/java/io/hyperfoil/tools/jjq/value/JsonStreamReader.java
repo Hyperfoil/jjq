@@ -17,12 +17,18 @@ import java.util.stream.StreamSupport;
  * sliding byte buffer — never buffers the entire stream via
  * {@code readAllBytes()}.
  *
- * <p>Supports two stream layouts:</p>
+ * <p>Supports three stream layouts:</p>
  * <ul>
  *   <li><b>NDJSON / concatenated JSON</b> ({@link JqValues#stream(InputStream)},
  *       {@link JqValues#streamStrict(InputStream, ParseOptions)}): whitespace-
- *       or delimiter-separated top-level JSON values (e.g. JSON Lines logs or
+ *       or delimiter-separated top-level JSON values (e.g. multi-line JSON or
  *       concatenated objects {@code {...}{...}}).</li>
+ *   <li><b>Newline-delimited JSON / JSON Lines</b>
+ *       ({@link JqValues#streamLines(InputStream)},
+ *       {@link JqValues#streamLinesStrict(InputStream, ParseOptions)}): each
+ *       non-blank line ({@code '\n'} / {@code "\r\n"}) is framed as one record,
+ *       so a damaged or truncated line is consumed, reports its own 1-based line
+ *       number, and subsequent calls continue cleanly on the next line.</li>
  *   <li><b>Top-level JSON array</b> ({@link JqValues#streamArray(InputStream)},
  *       {@link JqValues#streamArrayStrict(InputStream, ParseOptions)}):
  *       streams elements of a single large {@code [...]} array one element at
@@ -42,6 +48,10 @@ public final class JsonStreamReader implements AutoCloseable {
     static final int DEFAULT_BUFFER_SIZE = 64 * 1024;
     private static final int DEFAULT_MAX_DEPTH = 10_000;
 
+    static final byte MODE_VALUES = 0;
+    static final byte MODE_ARRAY = 1;
+    static final byte MODE_LINES = 2;
+
     /**
      * Non-retaining callback for {@link #forEachSlice(SliceConsumer)}.
      *
@@ -54,9 +64,21 @@ public final class JsonStreamReader implements AutoCloseable {
         void accept(byte[] data, int offset, int length) throws IOException;
     }
 
+    /**
+     * Error callback for newline-delimited JSON streams when a line fails
+     * framing, parsing, or strict validation.
+     *
+     * <p>Returning normally skips the damaged line and continues with the next
+     * line; throwing propagates out and aborts the stream.</p>
+     */
+    @FunctionalInterface
+    public interface LineErrorHandler {
+        void onError(long lineNumber, IllegalArgumentException error);
+    }
+
     private final InputStream in;
     private final ParseOptions strictOptions; // null => lenient
-    private final boolean arrayMode;
+    private final byte mode;
     private final int maxDepth;
 
     private byte[] buf;
@@ -71,6 +93,13 @@ public final class JsonStreamReader implements AutoCloseable {
     // prefix is discarded (cold diagnostics helper; see issue #316).
     private JsonDiagnostics.Position bufPosition = JsonDiagnostics.Position.START;
 
+    // 1-based line tracking for MODE_LINES (avoids per-refill advancePosition scans).
+    // In MODE_VALUES/MODE_ARRAY, recordLineNumber is 0 before first record and -1 once framed.
+    private long nextLineNumber = 1;
+    private long recordLineNumber;
+    private int recordStartColumn = 1;
+    private int pendingBomCol;
+
     // Bounds of the most recently framed record inside buf
     private int frameStart;
     private int frameEnd;
@@ -79,17 +108,23 @@ public final class JsonStreamReader implements AutoCloseable {
     private JqValues.JsonByteReader parseReader;
 
     JsonStreamReader(InputStream in, ParseOptions strictOptions, boolean arrayMode, int initialBufferSize) {
-        this(in, strictOptions, arrayMode, initialBufferSize, JsonDiagnostics.Position.START);
+        this(in, strictOptions, arrayMode ? MODE_ARRAY : MODE_VALUES,
+                initialBufferSize, JsonDiagnostics.Position.START);
     }
 
-    JsonStreamReader(InputStream in, ParseOptions strictOptions, boolean arrayMode, int initialBufferSize,
+    JsonStreamReader(InputStream in, ParseOptions strictOptions, byte mode, int initialBufferSize) {
+        this(in, strictOptions, mode, initialBufferSize, JsonDiagnostics.Position.START);
+    }
+
+    JsonStreamReader(InputStream in, ParseOptions strictOptions, byte mode, int initialBufferSize,
                      JsonDiagnostics.Position startPosition) {
         this.in = Objects.requireNonNull(in, "in");
         this.strictOptions = strictOptions;
-        this.arrayMode = arrayMode;
+        this.mode = mode;
         this.maxDepth = strictOptions != null ? strictOptions.maxDepth() : DEFAULT_MAX_DEPTH;
         this.buf = new byte[Math.max(16, initialBufferSize)];
         this.bufPosition = Objects.requireNonNull(startPosition, "startPosition");
+        this.nextLineNumber = startPosition.line();
     }
 
     /**
@@ -105,7 +140,8 @@ public final class JsonStreamReader implements AutoCloseable {
      */
     public JsonStreamReader(InputStream in, ParseOptions strictOptions, boolean arrayMode,
                             JsonDiagnostics.Position startPosition) {
-        this(in, strictOptions, arrayMode, DEFAULT_BUFFER_SIZE, startPosition);
+        this(in, strictOptions, arrayMode ? MODE_ARRAY : MODE_VALUES,
+                DEFAULT_BUFFER_SIZE, startPosition);
     }
 
     /**
@@ -151,6 +187,21 @@ public final class JsonStreamReader implements AutoCloseable {
     }
 
     /**
+     * 1-based line number where the most recently framed record starts, or
+     * {@code 0} before any record has been framed.
+     *
+     * <p>In newline-delimited mode ({@link JqValues#streamLines(InputStream)},
+     * {@link JqValues#streamLinesStrict(InputStream, ParseOptions)}), this
+     * reflects the damaged line even when {@link #nextValue()} or
+     * {@link #nextDocument()} throws an {@link IllegalArgumentException}.</p>
+     */
+    public long currentLineNumber() {
+        if (recordLineNumber > 0) return recordLineNumber;
+        if (recordLineNumber == 0) return 0;
+        return JsonDiagnostics.advance(buf, 0, frameStart, bufPosition).line();
+    }
+
+    /**
      * Re-express a record-relative parse error from the most recently framed
      * record using stream-absolute line and column coordinates. Messages
      * without a diagnostic position suffix are returned unchanged.
@@ -159,8 +210,11 @@ public final class JsonStreamReader implements AutoCloseable {
      * @return an error with stream-absolute coordinates
      */
     public IllegalArgumentException rebaseCurrentRecordError(IllegalArgumentException error) {
-        JsonDiagnostics.Position recordStart =
-                JsonDiagnostics.advance(buf, 0, frameStart, bufPosition);
+        JsonDiagnostics.Position recordStart = mode == MODE_LINES
+                ? new JsonDiagnostics.Position(
+                        (int) Math.min(Integer.MAX_VALUE, recordLineNumber),
+                        recordStartColumn, false)
+                : JsonDiagnostics.advance(buf, 0, frameStart, bufPosition);
         return JsonDiagnostics.rebase(error, recordStart);
     }
 
@@ -188,11 +242,61 @@ public final class JsonStreamReader implements AutoCloseable {
     }
 
     /**
+     * Like {@link #forEachSlice(SliceConsumer)} for newline-delimited readers,
+     * reporting framing errors (such as a rejected BOM on line 1) to
+     * {@code onError} and continuing with subsequent lines. Exceptions thrown
+     * by {@code consumer} or {@code onError} propagate immediately.
+     *
+     * @throws IllegalStateException if this reader is not newline-delimited
+     */
+    public void forEachSlice(SliceConsumer consumer, LineErrorHandler onError) throws IOException {
+        Objects.requireNonNull(consumer, "consumer");
+        Objects.requireNonNull(onError, "onError");
+        requireLineMode();
+        while (true) {
+            boolean hasNext;
+            try {
+                hasNext = frameNext();
+            } catch (IllegalArgumentException e) {
+                onError.onError(currentLineNumber(), e);
+                continue;
+            }
+            if (!hasNext) return;
+            consumer.accept(buf, frameStart, frameEnd - frameStart);
+        }
+    }
+
+    private void requireLineMode() {
+        if (mode != MODE_LINES) {
+            throw new IllegalStateException(
+                    "LineErrorHandler recovery requires a newline-delimited reader "
+                            + "(JqValues.streamLines / JqValues.streamLinesStrict)");
+        }
+    }
+
+    /**
      * Return a sequential {@link Stream} of {@link JqValue} records backed by
      * this reader. {@link IOException}s are wrapped in {@link UncheckedIOException}.
      * Closing the stream closes this reader.
      */
     public Stream<JqValue> values() {
+        return valuesStream(null);
+    }
+
+    /**
+     * Return a sequential {@link Stream} of {@link JqValue} records backed by
+     * this newline-delimited reader, reporting damaged lines to {@code onError}
+     * and continuing with subsequent lines.
+     *
+     * @throws IllegalStateException if this reader is not newline-delimited
+     */
+    public Stream<JqValue> values(LineErrorHandler onError) {
+        Objects.requireNonNull(onError, "onError");
+        requireLineMode();
+        return valuesStream(onError);
+    }
+
+    private Stream<JqValue> valuesStream(LineErrorHandler onError) {
         Iterator<JqValue> it = new Iterator<>() {
             private JqValue next;
             private boolean done;
@@ -201,16 +305,25 @@ public final class JsonStreamReader implements AutoCloseable {
             public boolean hasNext() {
                 if (done) return false;
                 if (next != null) return true;
-                try {
-                    next = nextValue();
-                    if (next == null) {
+                while (true) {
+                    try {
+                        next = nextValue();
+                        if (next == null) {
+                            done = true;
+                            return false;
+                        }
+                        return true;
+                    } catch (IllegalArgumentException e) {
+                        if (onError != null) {
+                            onError.onError(currentLineNumber(), e);
+                            continue;
+                        }
                         done = true;
-                        return false;
+                        throw e;
+                    } catch (IOException e) {
+                        done = true;
+                        throw new UncheckedIOException(e);
                     }
-                    return true;
-                } catch (IOException e) {
-                    done = true;
-                    throw new UncheckedIOException(e);
                 }
             }
 
@@ -233,6 +346,23 @@ public final class JsonStreamReader implements AutoCloseable {
      * Closing the stream closes this reader.
      */
     public Stream<JqDocument> documents() {
+        return documentsStream(null);
+    }
+
+    /**
+     * Return a sequential {@link Stream} of {@link JqDocument} records backed by
+     * this newline-delimited reader, reporting damaged lines to {@code onError}
+     * and continuing with subsequent lines.
+     *
+     * @throws IllegalStateException if this reader is not newline-delimited
+     */
+    public Stream<JqDocument> documents(LineErrorHandler onError) {
+        Objects.requireNonNull(onError, "onError");
+        requireLineMode();
+        return documentsStream(onError);
+    }
+
+    private Stream<JqDocument> documentsStream(LineErrorHandler onError) {
         Iterator<JqDocument> it = new Iterator<>() {
             private JqDocument next;
             private boolean done;
@@ -241,16 +371,25 @@ public final class JsonStreamReader implements AutoCloseable {
             public boolean hasNext() {
                 if (done) return false;
                 if (next != null) return true;
-                try {
-                    next = nextDocument();
-                    if (next == null) {
+                while (true) {
+                    try {
+                        next = nextDocument();
+                        if (next == null) {
+                            done = true;
+                            return false;
+                        }
+                        return true;
+                    } catch (IllegalArgumentException e) {
+                        if (onError != null) {
+                            onError.onError(currentLineNumber(), e);
+                            continue;
+                        }
                         done = true;
-                        return false;
+                        throw e;
+                    } catch (IOException e) {
+                        done = true;
+                        throw new UncheckedIOException(e);
                     }
-                    return true;
-                } catch (IOException e) {
-                    done = true;
-                    throw new UncheckedIOException(e);
                 }
             }
 
@@ -291,6 +430,11 @@ public final class JsonStreamReader implements AutoCloseable {
     private boolean frameNext() throws IOException {
         if (closed || arrayDone) return false;
 
+        if (mode == MODE_LINES) {
+            return frameLine();
+        }
+
+        boolean arrayMode = mode == MODE_ARRAY;
         if (!started) {
             started = true;
             skipWs();
@@ -352,10 +496,189 @@ public final class JsonStreamReader implements AutoCloseable {
         }
 
         frameValue();
+        recordLineNumber = -1;
         if (arrayMode) {
             needArraySep = true;
         }
         return true;
+    }
+
+    /**
+     * Frame one non-blank newline-delimited record using 32-byte SWAR newline
+     * scanning. Always advances {@link #pos} past the line's {@code '\n'} (or
+     * to EOF) before returning so parse failures leave the reader positioned at
+     * the start of the next line (#345).
+     */
+    private boolean frameLine() throws IOException {
+        if (!started) {
+            started = true;
+            if (!ensureByte()) return false;
+            if ((buf[pos] & 0xFF) == 0xEF) {
+                while (limit - pos < 3 && !eof) {
+                    if (!refill(pos)) break;
+                }
+                if (limit - pos >= 3
+                        && (buf[pos] & 0xFF) == 0xEF
+                        && (buf[pos + 1] & 0xFF) == 0xBB
+                        && (buf[pos + 2] & 0xFF) == 0xBF) {
+                    if (strictOptions != null
+                            && strictOptions.bomPolicy() == ParseOptions.BomPolicy.REJECT) {
+                        recordLineNumber = nextLineNumber;
+                        recordStartColumn = 1;
+                        IllegalArgumentException err = JsonDiagnostics.error(
+                                buf, pos, limit, pos,
+                                "Byte-order mark (BOM) rejected", null,
+                                new JsonDiagnostics.Position(
+                                        (int) Math.min(Integer.MAX_VALUE, nextLineNumber), 1, false));
+                        skipRestOfCurrentLine();
+                        throw err;
+                    }
+                    pos += 3;
+                    pendingBomCol = 1;
+                }
+            }
+        }
+
+        int bomCol = this.pendingBomCol;
+        int leadingWs = 0;
+        while (true) {
+            while (true) {
+                byte[] b = this.buf;
+                int p = this.pos;
+                int lim = this.limit;
+                while (p < lim) {
+                    byte c = b[p];
+                    if (c != ' ' && c != '\t' && c != '\r') break;
+                    p++;
+                    leadingWs++;
+                }
+                this.pos = p;
+                if (p < lim) break;
+                if (eof) return false;
+                this.pos = 0;
+                this.limit = 0;
+                int n = readChunk();
+                if (n < 0) {
+                    eof = true;
+                    return false;
+                }
+                this.limit = n;
+            }
+            if (buf[pos] == '\n') {
+                pos++;
+                nextLineNumber++;
+                bomCol = 0;
+                this.pendingBomCol = 0;
+                leadingWs = 0;
+                continue;
+            }
+            break;
+        }
+
+        this.pendingBomCol = 0;
+        int scan = pos;
+        while (true) {
+            int nl = findNewline(buf, scan, limit);
+            if (nl >= 0) {
+                frameStart = pos;
+                frameEnd = (nl > pos && buf[nl - 1] == '\r') ? nl - 1 : nl;
+                recordLineNumber = nextLineNumber;
+                recordStartColumn = 1 + bomCol + leadingWs;
+                pos = nl + 1;
+                nextLineNumber++;
+                return true;
+            }
+            int relScan = limit - pos;
+            if (!refill(pos)) {
+                frameStart = pos;
+                frameEnd = limit;
+                recordLineNumber = nextLineNumber;
+                recordStartColumn = 1 + bomCol + leadingWs;
+                pos = limit;
+                return true;
+            }
+            scan = pos + relScan;
+        }
+    }
+
+    private boolean ensureByte() throws IOException {
+        if (pos < limit) return true;
+        if (eof) return false;
+        pos = 0;
+        limit = 0;
+        int n = readChunk();
+        if (n < 0) {
+            eof = true;
+            return false;
+        }
+        limit = n;
+        return true;
+    }
+
+    private int readChunk() throws IOException {
+        while (true) {
+            int n = in.read(buf, 0, buf.length);
+            if (n != 0) return n;
+        }
+    }
+
+    private void skipRestOfCurrentLine() throws IOException {
+        while (true) {
+            int nl = findNewline(buf, pos, limit);
+            if (nl >= 0) {
+                pos = nl + 1;
+                nextLineNumber++;
+                return;
+            }
+            if (eof) {
+                pos = limit;
+                return;
+            }
+            pos = 0;
+            limit = 0;
+            int n = readChunk();
+            if (n < 0) {
+                eof = true;
+                return;
+            }
+            limit = n;
+        }
+    }
+
+    private static int findNewline(byte[] b, int start, int end) {
+        int i = start;
+        if (end - i >= 32) {
+            Objects.checkFromToIndex(i, end, b.length);
+            int limit32 = end - 32;
+            while (i <= limit32) {
+                long w0 = SwarUtil.loadLong(b, i);
+                long w1 = SwarUtil.loadLong(b, i + 8);
+                long w2 = SwarUtil.loadLong(b, i + 16);
+                long w3 = SwarUtil.loadLong(b, i + 24);
+                long h0 = SwarUtil.applyPattern(w0, SwarUtil.NEWLINE_PATTERN);
+                long h1 = SwarUtil.applyPattern(w1, SwarUtil.NEWLINE_PATTERN);
+                long h2 = SwarUtil.applyPattern(w2, SwarUtil.NEWLINE_PATTERN);
+                long h3 = SwarUtil.applyPattern(w3, SwarUtil.NEWLINE_PATTERN);
+                if ((h0 | h1 | h2 | h3) != 0) {
+                    if (h0 != 0) return i + SwarUtil.getIndex(h0);
+                    if (h1 != 0) return i + 8 + SwarUtil.getIndex(h1);
+                    if (h2 != 0) return i + 16 + SwarUtil.getIndex(h2);
+                    return i + 24 + SwarUtil.getIndex(h3);
+                }
+                i += 32;
+            }
+        }
+        int limit8 = end - 8;
+        while (i <= limit8) {
+            long h = SwarUtil.applyPattern(SwarUtil.loadLong(b, i), SwarUtil.NEWLINE_PATTERN);
+            if (h != 0) return i + SwarUtil.getIndex(h);
+            i += 8;
+        }
+        while (i < end) {
+            if (b[i] == '\n') return i;
+            i++;
+        }
+        return -1;
     }
 
     private IllegalArgumentException streamError(int pos, String message, String expected) {
@@ -617,7 +940,9 @@ public final class JsonStreamReader implements AutoCloseable {
         if (eof) return false;
         int live = limit - keepFrom;
         if (keepFrom > 0) {
-            advancePosition(keepFrom);
+            if (mode != MODE_LINES) {
+                advancePosition(keepFrom);
+            }
             if (live > 0) System.arraycopy(buf, keepFrom, buf, 0, live);
             pos -= keepFrom;
             limit = live;

@@ -9,7 +9,7 @@ jjq provides a complete jq filter engine with zero native dependencies, making i
 ### Query Engine & Core Parsing
 - **Full jq language & bytecode VM** — pipes, field access, iteration, array/object construction, string interpolation, `reduce`, `foreach`, `try-catch`, `label-break`, destructuring bind, user functions, assignment/update operators, and **168 builtin functions** (195 name/arity registrations) compiled to fused VM opcodes with constant folding and peephole optimization
 - **Fast byte-first JSON parsing & serialization** — direct UTF-8 `byte[]` parsing with deferred strings, 64-bit field-name interning, and pooled `BytOutput`/`CharOutput` serialization (**1.7–2.6x faster** than Jackson 3 on 1 MB inputs, **2.5x** on 14 MB production payloads)
-- **On-demand extraction, flat tape & streaming** — skip unparsed subtrees with `JqProgram.apply(byte[])` / `applyStrict(byte[], ParseOptions)` (`.user` on a 14 MB doc in ~14 ns / 32 B), reuse one single-pass `JqDocument` tape across multiple queries with lazy materialization, or stream massive NDJSON files and top-level JSON arrays in O(1) memory (`applyStreamStrict*` / `applyArrayStreamStrict*`)
+- **On-demand extraction, flat tape & streaming** — skip unparsed subtrees with `JqProgram.apply(byte[])` / `applyStrict(byte[], ParseOptions)` (`.user` on a 14 MB doc in ~14 ns / 32 B), reuse one single-pass `JqDocument` tape across multiple queries with lazy materialization, or stream massive NDJSON / JSON Lines files (with damaged-line recovery) and top-level JSON arrays in O(1) memory (`applyStreamStrict*` / `applyLineStreamStrict*` / `applyArrayStreamStrict*`)
 - **Zero-allocation VM queries & thread safety** — field access, deep field chains, `keys`, and `length` on pre-parsed documents allocate zero garbage; `JqProgram`, `JqValue`, `JqDocument`, and `JqSchema` are immutable and safely shared across threads
 - **Optional JDK 27+ SIMD acceleration** — [`jjq-vector`](jjq-vector/README.md) plugs in Vector API kernels (container skipper, single-pass strict validator, string validator, tape parser, escape copier) via `ServiceLoader` while keeping `jjq-core` dependency-free with full scalar fallbacks
 
@@ -378,7 +378,7 @@ byte[] updatedBytes = JqValues.serializeToBytes(updated);
 **Choosing the right parsing path:**
 - **1 sparse query per payload** → `JqProgram.apply(byte[])` (trusted) or `applyStrict(byte[], ParseOptions.defaults())` (untrusted — tree-free grammar, UTF-8, depth, and duplicate-key validation; use `DuplicatePolicy.TRUST_UNIQUE` when keys are known unique to also enable `jjq-vector`'s whole-document SIMD validator)
 - **Many queries, cached read-only documents, or light mutations + re-serialization** → `JqDocument` (`JqValues.parseDocument*` + `JqProgram.apply(JqDocument)` / `doc.toLazyJqValue()`): on the 14 MB production upload, parsing + 10 queries runs in **4.9 ms** pure scalar (**2.8–2.9 ms** with `jjq-vector`) vs **9.8 ms** eager tree and **7.1 ms** repeated scalar `apply(byte[])`, with 1 primitive array and 0 GC object references. General queries use tape-backed lazy containers: on a 5-query mix (`group_by`, `map` + arithmetic, string interpolation, `sort_by`, multi-condition `select`), `apply(JqDocument)` takes **0.19 ms** vs **31.5 ms** for the old full-materialization fallback on the 14 MB upload, **7.7 ms** vs **13.3 ms** on the 1 MB numbers fixture, and **0.12 ms** vs **1.11 ms** on `twitter.json`. Re-serializing unmodified compact roots returns a zero-copy byte view in O(1), and `JqObject.with`/`without`/`merge`/`withOverlay` preserve the backing tape for untouched subtrees
-- **Large NDJSON streams or huge top-level JSON arrays (`InputStream`)** → `JsonStreamReader` (`JqValues.stream*` / `streamArray*`) or `JqProgram.applyStream*` / `applyArrayStream*` (bounded O(single-record) memory, no `readAllBytes()`)
+- **Large NDJSON / JSON Lines streams or huge top-level JSON arrays (`InputStream`)** → `JsonStreamReader` (`JqValues.stream*` / `streamLines*` / `streamArray*`) or `JqProgram.applyStream*` / `applyLineStream*` / `applyArrayStream*` (bounded O(single-record) memory, no `readAllBytes()`; `streamLines*` / `applyLineStream*` recover past torn/damaged lines)
 - **Heavy structural mutation, programmatic building, or queries that need an eager `JqValue` tree** → `JqValue` (`JqValues.parse` / `parseStrict`)
 
 ### Streaming from InputStream (NDJSON & large arrays)
@@ -395,6 +395,12 @@ try (JsonStreamReader reader = JqValues.streamStrict(inputStream, options)) {
     while ((record = reader.nextValue()) != null) { /* ... */ }
 }
 
+// Stream newline-delimited JSON Lines with recovery past torn/damaged lines
+try (JsonStreamReader reader = JqValues.streamLinesStrict(inputStream, options)) {
+    reader.values((line, err) -> log.warn("Skipping bad line {}: {}", line, err.getMessage()))
+          .forEach(record -> { /* ... */ });
+}
+
 // Stream elements of a single huge top-level JSON array ([elem0, elem1, ...])
 try (JsonStreamReader reader = JqValues.streamArray(inputStream)) {
     reader.documents().forEach(doc -> { /* query doc on tape */ });
@@ -403,6 +409,8 @@ try (JsonStreamReader reader = JqValues.streamArray(inputStream)) {
 // Apply a compiled JqProgram directly over a stream (uses on-demand
 // BytePathPlan skipping per record without building full parse trees)
 JqProgram.compile(".name").applyStream(ndjsonStream, out::add);
+JqProgram.compile("{id, name}").applyLineStreamStrict(jsonlStream, options, out::add,
+        (line, err) -> log.warn("Skipping line {}: {}", line, err.getMessage()));
 JqProgram.compile(".id").applyArrayStream(arrayStream, out::add);
 
 // Single-document convenience (reads all bytes, then parses)
@@ -779,7 +787,7 @@ jjq's byte[] parser is **1.7-2.6x faster than Jackson 3** across all input types
 
 Skipped subtrees are never parsed into `JqValue` trees — only the matched values materialize. The same queries through `applyStrict(bytes, TRUST_UNIQUE)` (whole-document strict validation included) run in **~4.7–5.5 ms** on the scalar path and **~1.4–1.7 ms** with `jjq-vector` (**6–7×** over eager strict parse + apply) with the same near-zero allocation. Additional on-demand shapes (`length`, `keys`, `type`, `has("k")`, `[.arr[] | {a, b}]`, and `[.arr[] | select(...) | ...]`) achieve **10–528×** speedups over eager parse + apply on the same 14 MB document.
 
-For multi-output filters and direct bytes-to-bytes output, the composable on-demand plan (`OnDemandPlan`) drives `applyAll(byte[])`, `applyToBytes`, `applyStrictToBytes`, and the streaming `applyStreamToBytes` / `applyStreamStrictToBytes` / `applyArrayStreamToBytes` APIs. It covers `.statuses[] | {id, name: .user.name}`, compound `select(...)` predicates with `has`/`not`/`and`/`or`, nested projections, comma, optional `?`, array construction, literals, and `length`; clean strings and canonical integers are copied straight from the source slices with only per-document fallback rollback on unsupported shapes or invalid JSON. See `JqOnDemandBenchmark` for the twitter.json and NDJSON rows.
+For multi-output filters and direct bytes-to-bytes output, the composable on-demand plan (`OnDemandPlan`) drives `applyAll(byte[])`, `applyToBytes`, `applyStrictToBytes`, and the streaming `applyStreamToBytes` / `applyStreamStrictToBytes` / `applyLineStream*ToBytes` / `applyArrayStream*ToBytes` APIs. It covers `.statuses[] | {id, name: .user.name}`, compound `select(...)` predicates with `has`/`not`/`and`/`or`, nested projections, comma, optional `?`, array construction, literals, and `length`; clean strings and canonical integers are copied straight from the source slices with only per-document fallback rollback on unsupported shapes or invalid JSON. See `JqOnDemandBenchmark` for the twitter.json and NDJSON rows.
 
 ### Production Query Execution on 14MB Document
 

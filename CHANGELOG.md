@@ -49,6 +49,18 @@
   `TapeParser.parseStrict` so compact ASCII strict documents start `KEYS_CLEAN` and
   `docNoControl = 1` with zero extra pass — eliminating the first-serialize clean-key scan
   completely on both JDK 25 and JDK 27 (#344).
+- `jjq-core`: added newline-delimited JSON Lines streaming (`JqValues.streamLines`,
+  `streamLinesStrict`, `JsonStreamReader.currentLineNumber()`, `LineErrorHandler`,
+  `values(LineErrorHandler)`, `documents(LineErrorHandler)`, `forEachSlice(SliceConsumer,
+  LineErrorHandler)`, and `JqProgram.applyLineStream*` / `applyLineStream*ToBytes`) using
+  32-byte SWAR newline framing that consumes each line before parsing so torn/damaged lines
+  report their own 1-based line number and subsequent records continue cleanly; also reused
+  `StrictExtractPlan.Session` / `StrictByteValidator.DupScratch` across stream records and
+  enabled single-walk `DuplicatePolicy.REJECT` in `JqProgram.applyStreamReaderBytes` (cutting
+  16 MiB strict two-field streaming allocation from 107.7 MB `readLine` / 57.4 MB
+  `streamStrict` to 31.9 MB for `applyLineStreamStrict` and 64 KB for
+  `applyLineStreamStrictToBytes`, with `streamLinesStrict` 1.55× faster than `streamStrict`)
+  (#345).
 
 ## [Unreleased] - 0.3.1
 
