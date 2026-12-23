@@ -34,6 +34,14 @@
   keys, declining escaped keys/duplicates to `parseStrict` for exact errors) — cutting
   allocation on 1 MiB prose payloads from ~983 KB to ~528 B (-99.95%) while beating
   `parseStrict` on latency across 300 B–1 MiB ASCII/UTF-8 payloads (#342).
+- `jjq-core`: fused 8-byte SWAR escaped-string scanning (with `#161`-style escape-density
+  scalar bursts and inlined canonical single-char escapes) with compact-layout canonicality
+  and control-byte checking in `TapeParser.scanEscapedString`, eliminating the separate
+  byte-by-byte `isCanonicalEscapedString` second pass (with a ratio-gated 32-byte SWAR
+  control-byte proof for escape-heavy strict compact documents) — cutting
+  `parseDocumentStrict` latency by 49–61% (1.98–2.59× faster) on 1 MiB escaped ASCII/UTF-8
+  and escape-dense payloads, and cutting JSON-RPC parse + `with("id")` + serialize by 38.8%
+  (2.36× faster than eager tree) with zero regression on clean strings (#343).
 
 ## [Unreleased] - 0.3.1
 

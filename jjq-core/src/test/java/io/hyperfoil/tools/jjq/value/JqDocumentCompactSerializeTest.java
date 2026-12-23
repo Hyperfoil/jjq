@@ -777,6 +777,135 @@ class JqDocumentCompactSerializeTest {
         }
     }
 
+    @Test
+    void swarEscapedStringCanonicalAndControlEdgeCases() throws Exception {
+        // 1. Escape-heavy compact ASCII & UTF-8 docs (>= 4 escaped strings triggers docNoControl bulk proof),
+        //    with trailing newline and JSON-RPC overlay mutation (.with("id", ...)).
+        StringBuilder rpc = new StringBuilder("{\"jsonrpc\":\"2.0\",\"id\":1,\"items\":[");
+        for (int i = 0; i < 12; i++) {
+            if (i > 0) rpc.append(',');
+            rpc.append("\"line ").append(i)
+                    .append(" café 日本語 😀 with prose ".repeat(2))
+                    .append("\\n\\t\\\"\\\\\\r\\b\\f tail ").append(i).append('"');
+        }
+        rpc.append("]}\n");
+        byte[] rpcBytes = utf8(rpc.toString());
+        JqDocument rpcDoc = JqValues.parseDocumentStrict(rpcBytes);
+        assertTrue(rpcDoc.compactLayout);
+        assertEquals(0, rpcDoc.dirtyCount);
+        assertAllSerializationApisMatch(rpcDoc, rpcDoc.toJqValue(), "rpc-canonical-utf8");
+        JqObject replacedLazy = ((JqObject) rpcDoc.toLazyJqValue()).with("id", JqNumber.of(999));
+        JqObject replacedEager = ((JqObject) rpcDoc.toJqValue()).with("id", JqNumber.of(999));
+        assertArrayEquals(JqValues.serializeToBytes(replacedEager),
+                JqValues.serializeToBytes(replacedLazy), "rpc-overlay-id");
+
+        // 2. Non-canonical escapes (\/, \u0041, paired surrogate) before and after the 4-string threshold
+        String mixedEsc = "{\"a\":\"prefix \\n suffix\",\"b\":\"x\\/y\",\"c\":\"p\\nq\","
+                + "\"d\":\"r\\ns\",\"e\":\"long prefix ".repeat(1)
+                + "\\u0041 after\",\"f\":\"surrogate \\ud83d\\ude00 end\",\"g\":\"k\\nl\"}";
+        JqDocument mixedDoc = JqValues.parseDocumentStrict(utf8(mixedEsc));
+        assertTrue(mixedDoc.compactLayout);
+        assertEquals(3, mixedDoc.dirtyCount, "only \\/, \\u0041, and surrogate strings should be dirty");
+        assertAllSerializationApisMatch(mixedDoc, mixedDoc.toJqValue(), "mixed-non-canonical-escapes");
+
+        // 3. Raw control bytes (0x01, 0x09, 0x0A, 0x1F) in prefix & suffix across SWAR boundaries,
+        //    including after the 8-string docNoControl threshold (so bulk scan must see it).
+        String escapedLead = "\"s1\\naaaaaaaaa\",\"s2\\nbbbbbbbbb\",\"s3\\nccccccccc\",\"s4\\nddddddddd\","
+                + "\"s5\\neeeeeeeee\",\"s6\\nfffffffff\",\"s7\\nggggggggg\",\"s8\\nhhhhhhhhh\",";
+        for (int ctrl : new int[]{0x01, 0x09, 0x0A, 0x1F}) {
+            for (int padLen : new int[]{0, 3, 7, 8, 15, 31, 32, 45}) {
+                // Control byte in prefix [start..escPos)
+                byte[] inPrefix = concat(
+                        utf8("[" + escapedLead + "\""),
+                        utf8("a".repeat(padLen)),
+                        new byte[]{(byte) ctrl},
+                        utf8("b".repeat(padLen) + "\\nend\"]"));
+                JqDocument preDoc = JqValues.parseDocumentStrict(inPrefix);
+                assertTrue(preDoc.compactLayout);
+                assertEquals(1, preDoc.dirtyCount, "prefix ctrl=" + ctrl + " pad=" + padLen);
+                assertAllSerializationApisMatch(preDoc, preDoc.toJqValue(),
+                        "prefix-ctrl-" + ctrl + "-pad-" + padLen);
+
+                // Control byte in suffix [escPos..escClose) at various offsets before quote / backslash
+                byte[] inSuffix = concat(
+                        utf8("[" + escapedLead + "\"head\\n"),
+                        utf8("x".repeat(padLen)),
+                        new byte[]{(byte) ctrl},
+                        utf8("y".repeat(padLen) + "\"]"));
+                JqDocument sufDoc = JqValues.parseDocumentStrict(inSuffix);
+                assertTrue(sufDoc.compactLayout);
+                assertEquals(1, sufDoc.dirtyCount, "suffix ctrl=" + ctrl + " pad=" + padLen);
+                assertAllSerializationApisMatch(sufDoc, sufDoc.toJqValue(),
+                        "suffix-ctrl-" + ctrl + "-pad-" + padLen);
+            }
+        }
+
+        // 4. Escape-dense strings exercising the streak >= 8 256-byte scalar burst (both fast & ctrl paths)
+        String denseCanon = "{\"a\":\"" + "\\n".repeat(400) + "\",\"b\":\""
+                + "\\\"\\\\\\t\\r\\b\\f\\n".repeat(80) + "\",\"c\":\"1\\n2\",\"d\":\"3\\n4\",\"e\":\""
+                + "\\n".repeat(400) + "\"}";
+        JqDocument denseCanonDoc = JqValues.parseDocumentStrict(utf8(denseCanon));
+        assertTrue(denseCanonDoc.compactLayout);
+        assertEquals(0, denseCanonDoc.dirtyCount);
+        assertAllSerializationApisMatch(denseCanonDoc, denseCanonDoc.toJqValue(), "dense-canon");
+
+        String denseNonCanon = "{\"a\":\"" + "\\n".repeat(120) + "\\u0041" + "\\n".repeat(120)
+                + "\",\"b\":\"1\\n2\",\"c\":\"3\\n4\",\"d\":\"5\\n6\",\"e\":\""
+                + "\\n".repeat(120) + "\\/" + "\\n".repeat(120) + "\"}";
+        JqDocument denseNonCanonDoc = JqValues.parseDocumentStrict(utf8(denseNonCanon));
+        assertTrue(denseNonCanonDoc.compactLayout);
+        assertEquals(2, denseNonCanonDoc.dirtyCount);
+        assertAllSerializationApisMatch(denseNonCanonDoc, denseNonCanonDoc.toJqValue(), "dense-non-canon");
+
+        // Escape-dense with raw control byte inside the scalar burst
+        byte[] denseCtrl = concat(
+                utf8("[\"" + "\\n".repeat(60)),
+                new byte[]{0x09},
+                utf8("\\n".repeat(60) + "\"]"));
+        JqDocument denseCtrlDoc = JqValues.parseDocumentStrict(denseCtrl);
+        assertTrue(denseCtrlDoc.compactLayout);
+        assertEquals(1, denseCtrlDoc.dirtyCount);
+        assertAllSerializationApisMatch(denseCtrlDoc, denseCtrlDoc.toJqValue(), "dense-ctrl-burst");
+
+        // 5. Lenient mode: invalid UTF-8 in prefix or suffix must mark dirty (U+FFFD); valid UTF-8 stays clean
+        byte[] lenientBadPrefix = concat(utf8("[\"" + "a".repeat(20)), new byte[]{(byte) 0xFF}, utf8("bbb\\nccc\"]"));
+        JqDocument lbpDoc = JqValues.parseDocument(lenientBadPrefix);
+        assertTrue(lbpDoc.compactLayout);
+        assertEquals(1, lbpDoc.dirtyCount);
+        assertAllSerializationApisMatch(lbpDoc, lbpDoc.toJqValue(), "lenient-bad-utf8-prefix");
+
+        byte[] lenientBadSuffix = concat(utf8("[\"aaa\\n" + "b".repeat(20)), new byte[]{(byte) 0xFF}, utf8("ccc\"]"));
+        JqDocument lbsDoc = JqValues.parseDocument(lenientBadSuffix);
+        assertTrue(lbsDoc.compactLayout);
+        assertEquals(1, lbsDoc.dirtyCount);
+        assertAllSerializationApisMatch(lbsDoc, lbsDoc.toJqValue(), "lenient-bad-utf8-suffix");
+
+        byte[] lenientGoodUtf8 = utf8("[\"" + "café 日本語 ".repeat(4) + "\\n日本語 😀\"]");
+        JqDocument lguDoc = JqValues.parseDocument(lenientGoodUtf8);
+        assertTrue(lguDoc.compactLayout);
+        assertEquals(0, lguDoc.dirtyCount);
+        assertAllSerializationApisMatch(lguDoc, lguDoc.toJqValue(), "lenient-good-utf8");
+
+        // 6. Strict error parity on malformed escapes across SWAR & scalar burst paths
+        String[] badStrict = {
+                "[\"1\\n2\",\"3\\n4\",\"5\\n6\",\"7\\n8\",\"" + "a".repeat(25) + "\\x\"]",
+                "[\"" + "\\n".repeat(40) + "\\q\"]",
+                "[\"1\\n2\",\"3\\n4\",\"5\\n6\",\"7\\n8\",\"\\u00zz\"]",
+                "[\"1\\n2\",\"3\\n4\",\"5\\n6\",\"7\\n8\",\"\\ud800\"]",
+                "[\"1\\n2\",\"3\\n4\",\"5\\n6\",\"7\\n8\",\"\\udc00\"]",
+                "[\"1\\n2\",\"3\\n4\",\"5\\n6\",\"7\\n8\",\"abc\\",
+                "[\"1\\n2\",\"3\\n4\",\"5\\n6\",\"7\\n8\",\"" + "a".repeat(20) + "\\n" + "b".repeat(20)
+        };
+        for (String bad : badStrict) {
+            byte[] b = utf8(bad);
+            IllegalArgumentException treeErr = assertThrows(IllegalArgumentException.class,
+                    () -> JqValues.parseStrict(b), "tree should throw: " + bad);
+            IllegalArgumentException tapeErr = assertThrows(IllegalArgumentException.class,
+                    () -> JqValues.parseDocumentStrict(b), "tape should throw: " + bad);
+            assertEquals(treeErr.getMessage(), tapeErr.getMessage(), "error mismatch: " + bad);
+        }
+    }
+
     private static byte[] concat(byte[]... parts) {
         int total = 0;
         for (byte[] p : parts) total += p.length;
