@@ -39,8 +39,7 @@ metadata:
 | Scenario | Best API | Why |
 |---|---|---|
 | Extract a few fields from a large raw `byte[]` (trusted input) | `program.apply(byte[])` or `program.applyToBytes(byte[])` | Skips unvisited subtrees directly on UTF-8 bytes without allocating a `JqValue` tree. |
-| Same sparse extraction with **strict grammar/UTF-8/depth validation**, keys known unique | `program.applyStrict(byte[], ParseOptions.defaults().withDuplicatePolicy(DuplicatePolicy.TRUST_UNIQUE))` or `applyStrictToBytes(...)` | Validates entire RFC 8259 grammar, UTF-8, and depth while staying tree-free (**duplicate keys are not detected**). Static path/projection queries extract and validate in one walk (matching or beating `parseStrict` even on prose-heavy docs); iterative shapes benefit most on structurally dense docs or with `jjq-vector`. |
-| Same sparse extraction on **untrusted / HTTP** input needing duplicate-key rejection | `program.applyStrict(byte[], ParseOptions.defaults())` or `JqValues.parseStrict(byte[])` | Default `DuplicatePolicy.REJECT` always builds a full strict parse so duplicate keys are rejected. |
+| Same sparse extraction on **untrusted / HTTP** input | `program.applyStrict(byte[], ParseOptions.defaults())` or `applyStrictToBytes(...)` | Validates entire RFC 8259 grammar, UTF-8, depth, and duplicate keys (`DuplicatePolicy.REJECT`) while staying tree-free (static path/projection queries run in a single walk). Use `DuplicatePolicy.TRUST_UNIQUE` when keys are known unique to skip duplicate checks and enable `jjq-vector`'s whole-document SIMD validator (`KEEP_LAST` builds a full tree). |
 | Run **multiple** queries on the same large JSON payload | `JqDocument doc = JqValues.parseDocument(byte[])` (or `parseDocumentStrict`) → `program.apply(doc)` | Single-pass flat `long[]` tape; lazily materializes only touched fields across queries. |
 | Add/override/remove a few keys on a large tape-backed object & re-serialize | `JqObject.with(...)`, `without(...)`, `merge(...)`, or `withOverlay(...)` on `doc.toLazyJqValue()` | Tape-preserving copy-on-write overlay skips materializing untouched fields and splices raw spans directly on byte serialization. |
 | Mutate heavily, diff, schema-validate, or read most fields in memory | `JqValue v = JqValues.parse(byte[])` (or `parseStrict`) | Immutable tree with deferred strings; zero-alloc VM execution via `program.apply(v)`. |
@@ -61,11 +60,9 @@ import io.hyperfoil.tools.jjq.value.*;
 private static final JqProgram EXTRACT = JqProgram.compile(".items[] | select(.active) | .id");
 private static final JqProgram BY_USER = JqProgram.compile("[.events[] | select(.user == $u)]");
 
-// 2. Tree-free strict extraction (grammar/UTF-8/depth checked; TRUST_UNIQUE skips duplicate-key detection;
-//    use ParseOptions.defaults() to reject duplicates via a full strict parse)
-ParseOptions trustUnique = ParseOptions.defaults()
-        .withDuplicatePolicy(ParseOptions.DuplicatePolicy.TRUST_UNIQUE);
-JqValue id = EXTRACT.applyStrict(rawUtf8Bytes, trustUnique);
+// 2. Untrusted byte[] sparse extraction (tree-free grammar/UTF-8/depth/duplicate-key validation;
+//    use DuplicatePolicy.TRUST_UNIQUE only when keys are known unique)
+JqValue id = EXTRACT.applyStrict(rawUtf8Bytes, ParseOptions.defaults());
 
 // 3. Multi-query reuse over one large document via JqDocument tape
 JqDocument doc = JqValues.parseDocumentStrict(rawUtf8Bytes, ParseOptions.defaults());
@@ -97,7 +94,7 @@ try (CharOutput charOut = CharOutput.acquire()) {
 
 1. **Do not decode `byte[]` to `String` before parsing.** Pass `byte[]` (or `(byte[], offset, length)`) directly to `JqValues.parse*`, `parseDocument*`, `JqProgram.apply*`, `JqYaml.parse`, and `JqXml.parse`.
 2. **Do not mutate pooled `byte[]` arrays after `parse(byte[])` / `parseDocument(byte[])`.** Deferred `JqString` values slice into the input array until materialized. Copy first or consume before recycling.
-3. **Always use `*Strict` APIs on untrusted input.** Lenient `parse`/`apply` accepts trailing tokens and relaxed duplicate keys; `parseStrict`/`applyStrict` enforces `ParseOptions` (RFC 8259, UTF-8, depth limit 10,000, duplicate-key policy, BOM/NUL/surrogate policies). Note: `applyStrict` only stays tree-free under `DuplicatePolicy.TRUST_UNIQUE` (which skips duplicate-key detection).
+3. **Always use `*Strict` APIs on untrusted input.** Lenient `parse`/`apply` accepts trailing tokens and relaxed duplicate keys; `parseStrict`/`applyStrict` with `ParseOptions.defaults()` enforces RFC 8259, UTF-8, depth limit 10,000, BOM/NUL/surrogate policies, and duplicate-key rejection (`applyStrict` stays tree-free under both `REJECT` and `TRUST_UNIQUE`; `TRUST_UNIQUE` skips duplicate-key detection).
 4. **Always discard acquired `BytOutput` on exceptions.** Never call both `discardByteBuffer` and `releaseByteBuffer`/`writeByteBuffer` on the same buffer.
 5. **Never share `Environment` across threads.** `JqProgram`, `JqValue`, `JqDocument`, and `JqSchema` are thread-safe; `Environment` is mutable per-call state.
 6. **`jjq-vector` requires JDK 27+ and `--add-modules jdk.incubator.vector`.** If omitted or on JDK 22–26, `jjq-core` falls back cleanly to scalar SWAR paths. Toggle at runtime with `-Djjq.vector.enabled=false`.

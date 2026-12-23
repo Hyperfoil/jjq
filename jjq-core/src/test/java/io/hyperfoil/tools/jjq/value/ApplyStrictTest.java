@@ -160,7 +160,6 @@ class ApplyStrictTest {
 
     @Test
     void strictParityUnderDefaultRejectPolicy() {
-        // REJECT never takes the fast path; parity must still hold exactly.
         String json = "{\"a\":1,\"b\":[2,3]}";
         assertStrictParity(".a", json, DEFAULTS);
         assertStrictParity("[.b[]]", json, DEFAULTS);
@@ -524,5 +523,223 @@ class ApplyStrictTest {
                 io.hyperfoil.tools.jjq.parser.Parser.parse("{a: .x, b: .[0]}")));
         assertNull(StrictExtractPlan.compile(
                 io.hyperfoil.tools.jjq.parser.Parser.parse(".[-1]")));
+    }
+
+    // ------------------------------------------------------------------
+    // Tree-free DuplicatePolicy.REJECT (issue #342)
+    // ------------------------------------------------------------------
+
+    @Test
+    void validatorRejectModeChecksDuplicatesAcrossAllKeyLengthsAndWidths() {
+        // Unique objects accepted by gate under REJECT
+        assertTrue(StrictByteValidator.validate(utf8("{\"a\":1,\"b\":2,\"c\":3}"), 0, 19, DEFAULTS));
+        assertFalse(StrictByteValidator.validate(utf8("{\"a\":1,\"a\":2}"), 0, 13, DEFAULTS));
+        // Escaped key declines so full strict parser resolves decoded duplicates
+        assertFalse(StrictByteValidator.validate(utf8("{\"a\":1,\"\\u0061\":2}"), 0, 18, DEFAULTS));
+        assertFalse(StrictByteValidator.validate(utf8("{\"a\":1,\"\\u0062\":2}"), 0, 18, DEFAULTS));
+
+        // Key-length boundary sweep (0..17, 64): ensures SWAR and scalar-tail hashes match
+        // bit-for-bit when the second occurrence lands within 7 bytes of buffer end.
+        int[] lengths = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 15, 16, 17, 64};
+        for (int len : lengths) {
+            String k = "k".repeat(len);
+            String dup = "{\"" + k + "\":1,\"" + k + "\":2}";
+            byte[] dupBytes = utf8(dup);
+            assertFalse(StrictByteValidator.validate(dupBytes, 0, dupBytes.length, DEFAULTS),
+                    "Duplicate not caught for key len=" + len);
+            assertStrictErrorParity(".x", dup, DEFAULTS);
+
+            String k2 = len == 0 ? "a" : ("k".repeat(len - 1) + "z");
+            String uniq = "{\"" + k + "\":1,\"" + k2 + "\":2}";
+            byte[] uniqBytes = utf8(uniq);
+            assertTrue(StrictByteValidator.validate(uniqBytes, 0, uniqBytes.length, DEFAULTS),
+                    "Unique rejected for key len=" + len);
+        }
+
+        // Object width sweep crossing register (1..3), linear stack (4..16), and hash table (17..200)
+        for (int width : new int[]{1, 2, 3, 4, 5, 15, 16, 17, 32, 33, 64, 127, 200}) {
+            StringBuilder ok = new StringBuilder("{");
+            for (int i = 0; i < width; i++) {
+                if (i > 0) ok.append(',');
+                ok.append("\"f").append(i).append("\":").append(i);
+            }
+            ok.append('}');
+            byte[] okBytes = utf8(ok.toString());
+            assertTrue(StrictByteValidator.validate(okBytes, 0, okBytes.length, DEFAULTS),
+                    "Unique wide object rejected at width=" + width);
+            assertAllStrictApisParity("{first: .f0, last: .f" + (width - 1) + "}",
+                    ok.toString(), DEFAULTS);
+
+            // Duplicate of first key appended at the very end
+            String dupLast = ok.substring(0, ok.length() - 1) + ",\"f0\":999}";
+            byte[] dupLastBytes = utf8(dupLast);
+            assertFalse(StrictByteValidator.validate(dupLastBytes, 0, dupLastBytes.length, DEFAULTS),
+                    "Duplicate at end not caught at width=" + width);
+            assertStrictErrorParity(".f0", dupLast, DEFAULTS);
+            assertStrictErrorParity("{first: .f0, last: .f" + (width - 1) + "}", dupLast, DEFAULTS);
+        }
+    }
+
+    @Test
+    void rejectModeNestedWideObjectsDeepObjectsAndParity() throws Exception {
+        String query341 = "{model, m: .message.model, usage, mu: .message.usage}";
+
+        // Sibling wide objects (reusing depth-indexed DupScratch tables) + nested wide object
+        StringBuilder wideInner = new StringBuilder("{");
+        for (int i = 0; i < 40; i++) {
+            if (i > 0) wideInner.append(',');
+            wideInner.append("\"k").append(i).append("\":").append(i);
+        }
+        wideInner.append('}');
+        StringBuilder multiWide = new StringBuilder("{\"model\":\"m-1\",\"items\":[");
+        for (int r = 0; r < 5; r++) {
+            if (r > 0) multiWide.append(',');
+            multiWide.append("{\"inner\":").append(wideInner).append(",\"n\":").append(r).append('}');
+        }
+        multiWide.append("],\"usage\":{\"input\":12,\"output\":34}}");
+        assertAllStrictApisParity(query341, multiWide.toString(), DEFAULTS);
+        assertStrictParity("[.items[] | .n]", multiWide.toString(), DEFAULTS);
+        assertStrictParity(".items | length", multiWide.toString(), DEFAULTS);
+        assertStrictParity("keys", multiWide.toString(), DEFAULTS);
+        assertStrictParity("has(\"usage\")", multiWide.toString(), DEFAULTS);
+
+        // Duplicate hidden inside a deep unmatched subtree after matched fields
+        String deepDup = "{\"model\":\"m-1\",\"content\":[{\"type\":\"text\",\"text\":\"ok\"},"
+                + "{\"type\":\"text\",\"text\":\"dup\",\"type\":\"again\"}],\"usage\":{\"output\":34}}";
+        assertStrictErrorParity(query341, deepDup, DEFAULTS);
+        assertStrictErrorParity(".usage", deepDup, DEFAULTS);
+        assertStrictErrorParity("[.content[] | .type]", deepDup, DEFAULTS);
+
+        // Duplicate occurring AFTER all trie target keys have already matched at the same level
+        String tailDup1 = "{\"model\":\"m-1\",\"usage\":1,\"model\":\"m-2\"}";
+        String tailDup2 = "{\"model\":\"m-1\",\"usage\":1,\"x\":1,\"x\":2}";
+        assertStrictErrorParity("{model, usage}", tailDup1, DEFAULTS);
+        assertStrictErrorParity("{model, usage}", tailDup2, DEFAULTS);
+
+        // Escaped duplicate key inside unmatched subtree and at root
+        assertStrictErrorParity(query341,
+                "{\"model\":\"m-1\",\"content\":[{\"a\":1,\"\\u0061\":2}],\"usage\":1}", DEFAULTS);
+        assertStrictErrorParity(query341,
+                "{\"model\":\"m-1\",\"\\u006dodel\":\"m-2\",\"usage\":1}", DEFAULTS);
+
+        // Escaped non-duplicate key still succeeds cleanly via fallback
+        assertAllStrictApisParity(query341,
+                "{\"model\":\"m-1\",\"content\":[{\"\\u0061\":1}],\"usage\":{\"input\":1}}", DEFAULTS);
+
+        // Wide object nested deeper than DUP_TABLE_DEPTHS (depth 36)
+        StringBuilder deepWide = new StringBuilder();
+        for (int i = 0; i < 36; i++) deepWide.append("{\"n\":");
+        deepWide.append(wideInner);
+        for (int i = 0; i < 36; i++) deepWide.append('}');
+        byte[] deepWideBytes = utf8(deepWide.toString());
+        assertTrue(StrictByteValidator.validate(deepWideBytes, 0, deepWideBytes.length, DEFAULTS));
+        assertStrictParity(".n.n.n | type", deepWide.toString(), DEFAULTS);
+
+        // Lone-surrogate key REPLACE + REJECT parity (#337 interaction)
+        ParseOptions replaceReject = ParseOptions.defaults()
+                .withLoneSurrogatePolicy(ParseOptions.LoneSurrogatePolicy.REPLACE);
+        assertStrictErrorParity(".a", "{\"\\ud800\":1,\"\\ud801\":2}", replaceReject);
+        assertAllStrictApisParity("{a}", "{\"a\":1,\"\\ud800\":2}", replaceReject);
+
+        // KEEP_LAST still keeps last value on duplicates
+        ParseOptions keepLast = ParseOptions.defaults()
+                .withDuplicatePolicy(ParseOptions.DuplicatePolicy.KEEP_LAST);
+        assertAllStrictApisParity("{model, usage}",
+                "{\"model\":\"first\",\"usage\":1,\"model\":\"last\"}", keepLast);
+
+        // Streaming applyStreamStrict & applyStreamStrictToBytes under default REJECT
+        JqProgram prog = JqProgram.compile(query341);
+        String ndjson = "{\"model\":\"m-1\",\"usage\":1}\n{\"message\":{\"model\":\"m-2\"},\"usage\":2}\n";
+        java.util.List<JqValue> streamed = new java.util.ArrayList<>();
+        prog.applyStreamStrict(new java.io.ByteArrayInputStream(utf8(ndjson)), DEFAULTS, streamed::add);
+        assertEquals(2, streamed.size());
+        assertEquals("{\"model\":\"m-1\",\"m\":null,\"usage\":1,\"mu\":null}", streamed.get(0).toJsonString());
+        assertEquals("{\"model\":null,\"m\":\"m-2\",\"usage\":2,\"mu\":null}", streamed.get(1).toJsonString());
+
+        BytOutput streamOut = new BytOutput(128);
+        prog.applyStreamStrictToBytes(new java.io.ByteArrayInputStream(utf8(ndjson)), DEFAULTS, streamOut);
+        assertEquals("{\"model\":\"m-1\",\"m\":null,\"usage\":1,\"mu\":null}\n"
+                + "{\"model\":null,\"m\":\"m-2\",\"usage\":2,\"mu\":null}",
+                new String(streamOut.toByteArray(), StandardCharsets.UTF_8));
+
+        // Streaming rejects duplicate in second NDJSON record
+        String badNdjson = "{\"model\":\"m-1\",\"usage\":1}\n{\"model\":\"m-2\",\"model\":\"dup\"}\n";
+        assertThrows(IllegalArgumentException.class, () -> prog.applyStreamStrict(
+                new java.io.ByteArrayInputStream(utf8(badNdjson)), DEFAULTS, v -> {}));
+        assertThrows(IllegalArgumentException.class, () -> prog.applyStreamStrictToBytes(
+                new java.io.ByteArrayInputStream(utf8(badNdjson)), DEFAULTS, new BytOutput(64)));
+
+        // Production 14 MB fixture (127-key objects) under default REJECT
+        Path prod = Path.of("../jjq-benchmark/src/main/resources/benchmark-data/production-upload-14mb.json");
+        if (Files.exists(prod)) {
+            byte[] prodBytes = Files.readAllBytes(prod);
+            for (String expr : new String[]{
+                    ".user",
+                    "{user, uuid, run_id}",
+                    ".rhivos_config | {build, model, kernel, architecture}"
+            }) {
+                JqProgram p = JqProgram.compile(expr);
+                JqValue expected = p.apply(JqValues.parseStrict(prodBytes, DEFAULTS));
+                JqValue actual = p.applyStrict(prodBytes, DEFAULTS);
+                assertEquals(expected, actual, "Prod REJECT parity failed for: " + expr);
+            }
+        }
+    }
+
+    @Test
+    void rejectModeWideSchemaMismatchAtEveryTierCatchesDuplicates() {
+        // First sibling establishes a 20-key schema at depth 2: k0..k19
+        StringBuilder schema = new StringBuilder("{");
+        for (int i = 0; i < 20; i++) {
+            if (i > 0) schema.append(',');
+            schema.append("\"k").append(i).append("\":").append(i);
+        }
+        schema.append('}');
+
+        // Mismatch at counts 0, 1, 2, 3, 5, 16, 20 — both unique and duplicate!
+        for (int divergeAt : new int[]{0, 1, 2, 3, 5, 16, 20}) {
+            StringBuilder uniqSecond = new StringBuilder("{");
+            for (int i = 0; i < divergeAt; i++) {
+                if (i > 0) uniqSecond.append(',');
+                uniqSecond.append("\"k").append(i).append("\":").append(i);
+            }
+            if (divergeAt > 0) uniqSecond.append(',');
+            uniqSecond.append("\"other1\":1,\"other2\":2}");
+            String uniqDoc = "[" + schema + "," + uniqSecond + "]";
+            assertTrue(StrictByteValidator.validate(utf8(uniqDoc), 0, uniqDoc.length(), DEFAULTS),
+                    "Unique mismatch rejected at divergeAt=" + divergeAt);
+            assertAllStrictApisParity(".[0].k0", uniqDoc, DEFAULTS);
+
+            if (divergeAt > 0) {
+                // Duplicate k0 right at divergeAt
+                StringBuilder dupAtDiverge = new StringBuilder("{");
+                for (int i = 0; i < divergeAt; i++) {
+                    if (i > 0) dupAtDiverge.append(',');
+                    dupAtDiverge.append("\"k").append(i).append("\":").append(i);
+                }
+                dupAtDiverge.append(",\"k0\":999}");
+                String dupDoc = "[" + schema + "," + dupAtDiverge + "]";
+                assertFalse(StrictByteValidator.validate(utf8(dupDoc), 0, dupDoc.length(), DEFAULTS),
+                        "Duplicate at divergeAt not caught: " + divergeAt);
+                assertStrictErrorParity(".[0].k0", dupDoc, DEFAULTS);
+            }
+            // Duplicate after divergence
+            String dupLater = "[" + schema + "," + uniqSecond.substring(0, uniqSecond.length() - 1)
+                    + ",\"other1\":999}]";
+            assertFalse(StrictByteValidator.validate(utf8(dupLater), 0, dupLater.length(), DEFAULTS),
+                    "Duplicate after divergence not caught: " + divergeAt);
+            assertStrictErrorParity(".[0].k0", dupLater, DEFAULTS);
+        }
+
+        // Prefix subset of previous wide schema (10 keys matching k0..k9)
+        StringBuilder prefixOnly = new StringBuilder("{");
+        for (int i = 0; i < 10; i++) {
+            if (i > 0) prefixOnly.append(',');
+            prefixOnly.append("\"k").append(i).append("\":").append(i);
+        }
+        prefixOnly.append('}');
+        String subsetDoc = "[" + schema + "," + prefixOnly + "]";
+        assertTrue(StrictByteValidator.validate(utf8(subsetDoc), 0, subsetDoc.length(), DEFAULTS));
+        assertAllStrictApisParity(".[1].k9", subsetDoc, DEFAULTS);
     }
 }

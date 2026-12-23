@@ -283,11 +283,12 @@ public final class JqProgram {
             return List.of(JqValues.parseStrict(json, offset, length, options));
         }
         BytePathPlan plan = this.bytePathPlan;
-        if (plan != null
-                && options.duplicatePolicy()
-                == io.hyperfoil.tools.jjq.value.ParseOptions.DuplicatePolicy.TRUST_UNIQUE) {
+        if (plan != null && supportsStrictFastPath(options)) {
             try {
-                if (plan.hasStrictExtract() && !JqValues.hasActiveStrictKernel()) {
+                if (plan.hasStrictExtract()
+                        && (options.duplicatePolicy()
+                                == io.hyperfoil.tools.jjq.value.ParseOptions.DuplicatePolicy.REJECT
+                            || !JqValues.hasActiveStrictKernel())) {
                     JqValue extracted = plan.extractStrict(json, offset, length, options);
                     if (extracted != null) {
                         return List.of(extracted);
@@ -384,10 +385,12 @@ public final class JqProgram {
 
     /**
      * Strict-mode variant of {@link #applyToBytes(byte[], BytOutput)}.
-     * Fast on-demand emission is gated by
-     * {@link io.hyperfoil.tools.jjq.value.ParseOptions.DuplicatePolicy#TRUST_UNIQUE}
-     * and whole-document strict validation; otherwise the full strict parser
-     * and VM path are used.
+     * Fast on-demand emission engages under
+     * {@link io.hyperfoil.tools.jjq.value.ParseOptions.DuplicatePolicy#REJECT}
+     * (the default, checking duplicate keys without building a tree) and
+     * {@link io.hyperfoil.tools.jjq.value.ParseOptions.DuplicatePolicy#TRUST_UNIQUE},
+     * gated by whole-document strict validation; otherwise (e.g.
+     * {@code KEEP_LAST} or fallback) the full strict parser and VM path run.
      *
      * @param json    UTF-8 encoded JSON bytes
      * @param options strict parsing options
@@ -417,10 +420,11 @@ public final class JqProgram {
         Objects.checkFromIndexSize(offset, length, json.length);
         BytePathPlan plan = this.bytePathPlan;
         if (shape != ProgramShape.IDENTITY && plan != null) {
-            if (options.duplicatePolicy()
-                            == io.hyperfoil.tools.jjq.value.ParseOptions.DuplicatePolicy.TRUST_UNIQUE
+            if (supportsStrictFastPath(options)
                     && plan.hasStrictExtract()
-                    && !JqValues.hasActiveStrictKernel()) {
+                    && (options.duplicatePolicy()
+                            == io.hyperfoil.tools.jjq.value.ParseOptions.DuplicatePolicy.REJECT
+                        || !JqValues.hasActiveStrictKernel())) {
                 if (plan.emitStrictToBytes(json, offset, length, options, out)) {
                     return;
                 }
@@ -484,12 +488,15 @@ public final class JqProgram {
      * document is validated (no early stop), so malformed input anywhere
      * still reports the exact strict error.</p>
      *
-     * <p>The on-demand fast path (skip subtrees, materialize only matches)
-     * engages only when the duplicate-key policy is
+     * <p>The tree-free on-demand fast path engages under both the default
+     * {@link io.hyperfoil.tools.jjq.value.ParseOptions.DuplicatePolicy#REJECT}
+     * policy (checking duplicate keys in-place during whole-document strict
+     * validation without allocating a parse tree) and
      * {@link io.hyperfoil.tools.jjq.value.ParseOptions.DuplicatePolicy#TRUST_UNIQUE}
-     * — the caller's guarantee that keys are unique, which the parser itself
-     * already treats as lenient-identical. With the default REJECT policy
-     * (or KEEP_LAST), every call composes a full strict parse.</p>
+     * (which skips duplicate-key tracking and enables the optional
+     * {@code jjq-vector} whole-document SIMD validator). Static path and
+     * object/array projection queries extract and validate in a single walk.
+     * Under {@code KEEP_LAST}, calls compose a full strict parse.</p>
      *
      * @param json    UTF-8 encoded JSON bytes
      * @param options strict parsing options
@@ -516,10 +523,12 @@ public final class JqProgram {
         java.util.Objects.checkFromIndexSize(offset, length, json.length);
         if (shape != ProgramShape.IDENTITY
                 && bytePathPlan != null
-                && options.duplicatePolicy()
-                        == io.hyperfoil.tools.jjq.value.ParseOptions.DuplicatePolicy.TRUST_UNIQUE) {
+                && supportsStrictFastPath(options)) {
             try {
-                if (bytePathPlan.hasStrictExtract() && !JqValues.hasActiveStrictKernel()) {
+                if (bytePathPlan.hasStrictExtract()
+                        && (options.duplicatePolicy()
+                                == io.hyperfoil.tools.jjq.value.ParseOptions.DuplicatePolicy.REJECT
+                            || !JqValues.hasActiveStrictKernel())) {
                     JqValue extracted = bytePathPlan.extractStrict(json, offset, length, options);
                     if (extracted != null) {
                         return extracted;
@@ -827,12 +836,16 @@ public final class JqProgram {
         BytePathPlan plan = this.bytePathPlan;
         boolean legacy = shape != ProgramShape.IDENTITY && plan != null && plan.kind != null;
         boolean composable = shape != ProgramShape.IDENTITY && plan != null && plan.hasComposable();
-        boolean strictSingleWalk = shape != ProgramShape.IDENTITY && plan != null
-                && plan.hasStrictExtract() && !JqValues.hasActiveStrictKernel();
+        boolean strictSingleWalk = strictOptions != null
+                && shape != ProgramShape.IDENTITY
+                && plan != null
+                && plan.hasStrictExtract()
+                && (strictOptions.duplicatePolicy()
+                        == io.hyperfoil.tools.jjq.value.ParseOptions.DuplicatePolicy.REJECT
+                    || !JqValues.hasActiveStrictKernel());
         boolean fastLenient = strictOptions == null && (legacy || composable);
         boolean fastStrict = strictOptions != null
-                && strictOptions.duplicatePolicy()
-                        == io.hyperfoil.tools.jjq.value.ParseOptions.DuplicatePolicy.TRUST_UNIQUE
+                && supportsStrictFastPath(strictOptions)
                 && (strictSingleWalk || legacy || composable);
         VirtualMachine vm = null;
         try {
@@ -977,12 +990,17 @@ public final class JqProgram {
         Objects.requireNonNull(out, "out");
         BytePathPlan plan = this.bytePathPlan;
         if (shape != ProgramShape.IDENTITY && plan != null && plan.hasComposable()
-                && options.duplicatePolicy()
-                        == io.hyperfoil.tools.jjq.value.ParseOptions.DuplicatePolicy.TRUST_UNIQUE) {
+                && supportsStrictFastPath(options)) {
             applyStreamToBytesFast(in, out, plan, options);
             return;
         }
         applyStreamReaderBytes(JqValues.streamStrict(in, options), options, out);
+    }
+
+    private static boolean supportsStrictFastPath(io.hyperfoil.tools.jjq.value.ParseOptions options) {
+        var policy = options.duplicatePolicy();
+        return policy == io.hyperfoil.tools.jjq.value.ParseOptions.DuplicatePolicy.TRUST_UNIQUE
+                || policy == io.hyperfoil.tools.jjq.value.ParseOptions.DuplicatePolicy.REJECT;
     }
 
     private static final int STREAM_BUFFER_SIZE = 64 * 1024;

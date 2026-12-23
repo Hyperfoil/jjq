@@ -312,26 +312,26 @@ found (trailing bytes are not validated).
 **Strict variant** — `applyStrict(byte[], ParseOptions)` validates the
 whole document and behaves exactly like
 `apply(JqValues.parseStrict(json, options))`, including thrown errors.
-The skip-and-materialize fast path engages when the duplicate-key policy
-is `TRUST_UNIQUE` (the caller's uniqueness guarantee):
+The tree-free on-demand fast path engages under **both** the default
+`REJECT` policy (validating grammar, UTF-8, depth, and duplicate keys
+without building a parse tree — in a single walk for static path and
+object/array projections) and `TRUST_UNIQUE` (skipping duplicate-key
+tracking and enabling `jjq-vector`'s whole-document SIMD validator):
 
 ```java
-ParseOptions options = ParseOptions.defaults()
-    .withDuplicatePolicy(ParseOptions.DuplicatePolicy.TRUST_UNIQUE);
+// Default REJECT: full grammar, UTF-8, depth, and duplicate-key validation,
+// tree-free (~520 B allocated on a 1 MiB prose doc vs ~983 KB full parse)
+JqValue summary = extractSummary.applyStrict(jsonBytes, ParseOptions.defaults());
 
-// 14MB document, whole-document strict validation included:
-// ~4.7-5.5 ms scalar, ~1.4-1.7 ms with jjq-vector
-// (eager strict parse + apply: ~10.3 ms and 12 MB of tree)
-JqValue user = extractUser.applyStrict(jsonBytes, options);
+// TRUST_UNIQUE (when keys are known unique): skips duplicate checks and
+// engages jjq-vector's whole-document SIMD validator (~1.4-1.7 ms on 14 MB)
+ParseOptions trustUnique = ParseOptions.defaults()
+    .withDuplicatePolicy(ParseOptions.DuplicatePolicy.TRUST_UNIQUE);
+JqValue user = extractUser.applyStrict(jsonBytes, trustUnique);
 ```
 
-With the default `REJECT` policy (or `KEEP_LAST`), `applyStrict` always
-composes a full strict parse — duplicate detection requires touching
-every key. Under `TRUST_UNIQUE`, duplicate keys are not detected; static
-path and object/array projection queries extract and validate in a single
-walk on scalar JVMs (matching or beating `parseStrict` even on prose-heavy
-documents with near-zero allocation), while iterative shapes benefit most
-on structurally dense documents or with `jjq-vector`.
+Under `KEEP_LAST`, `applyStrict` composes a full strict parse. Under
+`TRUST_UNIQUE`, duplicate keys are not detected.
 
 **Optional SIMD acceleration** — adding the `jjq-vector` module (JDK 27+)
 and the `--add-modules jdk.incubator.vector` JVM flag accelerates subtree
@@ -376,7 +376,7 @@ byte[] updatedBytes = JqValues.serializeToBytes(updated);
 ```
 
 **Choosing the right parsing path:**
-- **1 sparse query per payload** → `JqProgram.apply(byte[])` (trusted) or `applyStrict(byte[], opts)` with `DuplicatePolicy.TRUST_UNIQUE` (no parse tree, near-zero allocation; duplicate keys not detected — default `REJECT` builds a full strict parse)
+- **1 sparse query per payload** → `JqProgram.apply(byte[])` (trusted) or `applyStrict(byte[], ParseOptions.defaults())` (untrusted — tree-free grammar, UTF-8, depth, and duplicate-key validation; use `DuplicatePolicy.TRUST_UNIQUE` when keys are known unique to also enable `jjq-vector`'s whole-document SIMD validator)
 - **Many queries, cached read-only documents, or light mutations + re-serialization** → `JqDocument` (`JqValues.parseDocument*` + `JqProgram.apply(JqDocument)` / `doc.toLazyJqValue()`): on the 14 MB production upload, parsing + 10 queries runs in **4.9 ms** pure scalar (**2.8–2.9 ms** with `jjq-vector`) vs **9.8 ms** eager tree and **7.1 ms** repeated scalar `apply(byte[])`, with 1 primitive array and 0 GC object references. General queries use tape-backed lazy containers: on a 5-query mix (`group_by`, `map` + arithmetic, string interpolation, `sort_by`, multi-condition `select`), `apply(JqDocument)` takes **0.19 ms** vs **31.5 ms** for the old full-materialization fallback on the 14 MB upload, **7.7 ms** vs **13.3 ms** on the 1 MB numbers fixture, and **0.12 ms** vs **1.11 ms** on `twitter.json`. Re-serializing unmodified compact roots returns a zero-copy byte view in O(1), and `JqObject.with`/`without`/`merge`/`withOverlay` preserve the backing tape for untouched subtrees
 - **Large NDJSON streams or huge top-level JSON arrays (`InputStream`)** → `JsonStreamReader` (`JqValues.stream*` / `streamArray*`) or `JqProgram.applyStream*` / `applyArrayStream*` (bounded O(single-record) memory, no `readAllBytes()`)
 - **Heavy structural mutation, programmatic building, or queries that need an eager `JqValue` tree** → `JqValue` (`JqValues.parse` / `parseStrict`)

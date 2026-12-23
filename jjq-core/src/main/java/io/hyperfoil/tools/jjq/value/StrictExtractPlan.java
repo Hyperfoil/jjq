@@ -12,7 +12,8 @@ import java.util.Objects;
 
 /**
  * Compile-time path trie and output template for single-walk strict extraction
- * under {@link ParseOptions.DuplicatePolicy#TRUST_UNIQUE} (issue #341).
+ * under {@link ParseOptions.DuplicatePolicy#REJECT} (default) and
+ * {@link ParseOptions.DuplicatePolicy#TRUST_UNIQUE} (issues #341, #342).
  *
  * <p>Compiles static field/index chains, flat or nested object projections
  * (including renamed keys and deep paths like
@@ -86,7 +87,9 @@ public final class StrictExtractPlan {
         Objects.requireNonNull(json, "json");
         Objects.requireNonNull(options, "options");
         Objects.checkFromIndexSize(offset, length, json.length);
-        if (options.duplicatePolicy() != ParseOptions.DuplicatePolicy.TRUST_UNIQUE) {
+        var dupPolicy = options.duplicatePolicy();
+        if (dupPolicy != ParseOptions.DuplicatePolicy.TRUST_UNIQUE
+                && dupPolicy != ParseOptions.DuplicatePolicy.REJECT) {
             return null;
         }
         int[] starts;
@@ -117,7 +120,9 @@ public final class StrictExtractPlan {
         Objects.requireNonNull(options, "options");
         Objects.requireNonNull(out, "out");
         Objects.checkFromIndexSize(offset, length, json.length);
-        if (options.duplicatePolicy() != ParseOptions.DuplicatePolicy.TRUST_UNIQUE) {
+        var dupPolicy = options.duplicatePolicy();
+        if (dupPolicy != ParseOptions.DuplicatePolicy.TRUST_UNIQUE
+                && dupPolicy != ParseOptions.DuplicatePolicy.REJECT) {
             return false;
         }
         int[] starts;

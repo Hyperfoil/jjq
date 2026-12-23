@@ -138,9 +138,10 @@ public final class OnDemandPlan {
     }
 
     /**
-     * Strict-validation variant of {@link #emitToBytes}. Fast path is only
-     * attempted under {@code TRUST_UNIQUE}; the emitted document is then gated
-     * by {@link JqValues#strictValidate(byte[], int, int, ParseOptions)}.
+     * Strict-validation variant of {@link #emitToBytes}. Fast path is
+     * attempted under {@code REJECT} (default) and {@code TRUST_UNIQUE}; the
+     * emitted document is then gated by
+     * {@link JqValues#strictValidate(byte[], int, int, ParseOptions)}.
      */
     public int emitToBytesStrict(byte[] data, int offset, int length, BytOutput out,
                                  boolean previousOutput, ParseOptions options) {
@@ -154,7 +155,9 @@ public final class OnDemandPlan {
         Objects.requireNonNull(out, "out");
         Objects.requireNonNull(options, "options");
         Objects.checkFromIndexSize(offset, length, data.length);
-        if (options.duplicatePolicy() != ParseOptions.DuplicatePolicy.TRUST_UNIQUE) {
+        var dupPolicy = options.duplicatePolicy();
+        if (dupPolicy != ParseOptions.DuplicatePolicy.TRUST_UNIQUE
+                && dupPolicy != ParseOptions.DuplicatePolicy.REJECT) {
             return -1;
         }
         byte[] markBuf = out.buf;
@@ -187,7 +190,9 @@ public final class OnDemandPlan {
         Objects.requireNonNull(options, "options");
         Objects.requireNonNull(session, "session");
         Objects.checkFromIndexSize(offset, length, data.length);
-        if (options.duplicatePolicy() != ParseOptions.DuplicatePolicy.TRUST_UNIQUE) {
+        var dupPolicy = options.duplicatePolicy();
+        if (dupPolicy != ParseOptions.DuplicatePolicy.TRUST_UNIQUE
+                && dupPolicy != ParseOptions.DuplicatePolicy.REJECT) {
             endOut[0] = -1;
             return -1;
         }

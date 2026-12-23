@@ -26,6 +26,14 @@
   cutting latency by 31–52% (1.45–2.07× faster, matching or beating `parseStrict` on
   prose-heavy 1.8 KB–1 MiB ASCII/UTF-8 payloads with ~488 B allocated vs ~983 KB) while
   keeping the `jjq-vector` SIMD fast path untouched when enabled (#341).
+- `jjq-core`: enabled tree-free on-demand `applyStrict`, `applyAllStrict`,
+  `applyStrictToBytes`, `applyStreamStrict`, and `applyStreamStrictToBytes` under the default
+  `ParseOptions.DuplicatePolicy.REJECT` via fused SWAR key-hash duplicate detection in
+  `StrictByteValidator` (register-only for 1–3 keys, flat `long[]` stack for 4–16 keys,
+  depth-reused open-addressed hash table + homogeneous wide-schema hash matching for >16
+  keys, declining escaped keys/duplicates to `parseStrict` for exact errors) — cutting
+  allocation on 1 MiB prose payloads from ~983 KB to ~528 B (-99.95%) while beating
+  `parseStrict` on latency across 300 B–1 MiB ASCII/UTF-8 payloads (#342).
 
 ## [Unreleased] - 0.3.1
 
