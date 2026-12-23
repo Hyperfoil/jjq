@@ -906,6 +906,67 @@ class JqDocumentCompactSerializeTest {
         }
     }
 
+    @Test
+    void parseDocumentStrictProvesKeysCleanUpfrontAndSwarIsAllPrintableAscii() throws Exception {
+        // Compact strict ASCII docs (short and >16 KB, with/without trailing newline,
+        // both NulPolicy.ALLOW default and NulPolicy.REJECT) get KEYS_CLEAN straight from
+        // Utf8.validateCheckPrintable / validateNoNulCheckPrintable with zero first-serialize rescan (#344).
+        StringBuilder sb = new StringBuilder("{\"id\":1,\"items\":[");
+        for (int i = 0; i < 400; i++) {
+            if (i > 0) sb.append(',');
+            sb.append("{\"type\":\"text\",\"text\":\"prose line ").append(i).append("\\n\"}");
+        }
+        sb.append("]}\n");
+        byte[] strictAscii = utf8(sb.toString());
+        JqDocument strictDoc = JqValues.parseDocumentStrict(strictAscii);
+        assertTrue(strictDoc.compactLayout);
+        assertEquals(JqDocument.KEYS_CLEAN, strictDoc.cleanKeysState,
+                "compact strict ASCII must prove KEYS_CLEAN during UTF-8 validation");
+        JqObject edited = ((JqObject) strictDoc.toLazyJqValue()).with("id", JqNumber.of(7));
+        JqObject expected = ((JqObject) strictDoc.toJqValue()).with("id", JqNumber.of(7));
+        assertArrayEquals(JqValues.serializeToBytes(expected), JqValues.serializeToBytes(edited));
+
+        ParseOptions rejectNul = ParseOptions.defaults().withNulPolicy(ParseOptions.NulPolicy.REJECT);
+        JqDocument strictRejectNul = JqValues.parseDocumentStrict(strictAscii, rejectNul);
+        assertTrue(strictRejectNul.compactLayout);
+        assertEquals(JqDocument.KEYS_CLEAN, strictRejectNul.cleanKeysState,
+                "compact strict ASCII (NulPolicy.REJECT) must prove KEYS_CLEAN upfront");
+
+        // Short (<64 B) strict compact ASCII also proves KEYS_CLEAN upfront
+        JqDocument shortStrict = JqValues.parseDocumentStrict(utf8("{\"id\":1,\"v\":\"ok\"}\n"));
+        assertTrue(shortStrict.compactLayout);
+        assertEquals(JqDocument.KEYS_CLEAN, shortStrict.cleanKeysState);
+        JqDocument shortStrictRejectNul = JqValues.parseDocumentStrict(utf8("{\"id\":1,\"v\":\"ok\"}\n"), rejectNul);
+        assertEquals(JqDocument.KEYS_CLEAN, shortStrictRejectNul.cleanKeysState);
+
+        // Compact strict with UTF-8, raw control byte, or BOM stays KEYS_UNKNOWN until lazy verify
+        JqDocument strictUtf8 = JqValues.parseDocumentStrict(utf8("{\"id\":1,\"t\":\"café\"}"));
+        assertEquals(JqDocument.KEYS_UNKNOWN, strictUtf8.cleanKeysState);
+        assertAllSerializationApisMatch(strictUtf8, strictUtf8.toJqValue(), "strict-utf8");
+
+        byte[] strictCtrl = concat(utf8("{\"id\":1,\"a"), new byte[]{0x09}, utf8("b\":2}"));
+        JqDocument strictCtrlDoc = JqValues.parseDocumentStrict(strictCtrl);
+        assertEquals(JqDocument.KEYS_UNKNOWN, strictCtrlDoc.cleanKeysState);
+        assertAllSerializationApisMatch(strictCtrlDoc, strictCtrlDoc.toJqValue(), "strict-ctrl");
+
+        // JqDocument.isAllPrintableAscii 32-byte SWAR boundary sweep (head, 32B, 8B, tail)
+        for (int len : new int[]{0, 1, 63, 64, 65, 95, 96, 97, 103, 104, 105, 200}) {
+            byte[] buf = new byte[len];
+            Arrays.fill(buf, (byte) 'a');
+            assertTrue(JqDocument.isAllPrintableAscii(buf, 0, len), "all printable len=" + len);
+            if (len > 0) {
+                for (int bad : new int[]{0x00, 0x1F, 0x80, 0xFF}) {
+                    for (int pos : new int[]{0, Math.min(64, len - 1), len - 1}) {
+                        buf[pos] = (byte) bad;
+                        assertFalse(JqDocument.isAllPrintableAscii(buf, 0, len),
+                                "missed bad=" + bad + " at pos=" + pos + " len=" + len);
+                        buf[pos] = (byte) 'a';
+                    }
+                }
+            }
+        }
+    }
+
     private static byte[] concat(byte[]... parts) {
         int total = 0;
         for (byte[] p : parts) total += p.length;

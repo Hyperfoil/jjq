@@ -335,4 +335,64 @@ class Utf8Test {
         badThenNul[20] = (byte) 0xFF;
         assertEquals(20, Utf8.validateNoNul(badThenNul, 0, badThenNul.length));
     }
+
+    @Test
+    void validateNoNulCheckPrintableBoundariesAndPrecedence() {
+        // Pure printable ASCII across small (<64) and bulk (>=64) lengths, with/without outer JSON ws
+        for (int len : new int[]{0, 1, 7, 8, 31, 32, 63, 64, 65, 95, 96, 103, 104, 200}) {
+            byte[] plain = "a".repeat(len).getBytes(StandardCharsets.US_ASCII);
+            assertEquals(Utf8.VALID_PRINTABLE_ASCII,
+                    Utf8.validateNoNulCheckPrintable(plain, 0, plain.length), "plain len=" + len);
+
+            byte[] wrapped = ("\n\t " + "a".repeat(len) + "\r\n").getBytes(StandardCharsets.US_ASCII);
+            assertEquals(Utf8.VALID_PRINTABLE_ASCII,
+                    Utf8.validateNoNulCheckPrintable(wrapped, 0, wrapped.length), "wrapped len=" + len);
+        }
+
+        // Control bytes (0x01, 0x09, 0x0A, 0x1F) inside interior -> valid (-1), NOT printable
+        for (int ctrl : new int[]{0x01, 0x09, 0x0A, 0x1F}) {
+            for (int len : new int[]{20, 120}) {
+                for (int pos : new int[]{1, len / 2, len - 2}) {
+                    byte[] b = new byte[len];
+                    java.util.Arrays.fill(b, (byte) 'x');
+                    b[pos] = (byte) ctrl;
+                    assertEquals(-1, Utf8.validateNoNulCheckPrintable(b, 0, len),
+                            "ctrl=" + ctrl + " len=" + len + " pos=" + pos);
+                }
+            }
+        }
+
+        // Valid UTF-8 inside interior -> valid (-1), NOT printable
+        byte[] utf8Large = ("a".repeat(80) + "café 日本語 😀" + "b".repeat(40))
+                .getBytes(StandardCharsets.UTF_8);
+        assertEquals(-1, Utf8.validateNoNulCheckPrintable(utf8Large, 0, utf8Large.length));
+
+        // Leading/trailing NUL and interior NUL -> exact -(offset + 2), never trimmed as whitespace
+        byte[] leadNul = ("\0" + "a".repeat(80)).getBytes(StandardCharsets.US_ASCII);
+        assertEquals(-2, Utf8.validateNoNulCheckPrintable(leadNul, 0, leadNul.length));
+        byte[] trailNul = ("a".repeat(80) + "\0").getBytes(StandardCharsets.US_ASCII);
+        assertEquals(-(80 + 2), Utf8.validateNoNulCheckPrintable(trailNul, 0, trailNul.length));
+
+        // UTF-8-before-NUL precedence preserved when NUL precedes malformed UTF-8
+        byte[] nulThenBad = new byte[120];
+        java.util.Arrays.fill(nulThenBad, (byte) 'k');
+        nulThenBad[40] = 0;
+        nulThenBad[100] = (byte) 0xFF;
+        assertEquals(100, Utf8.validateNoNulCheckPrintable(nulThenBad, 0, nulThenBad.length));
+
+        // Non-zero slice offset flanked by invalid/NUL sentinels
+        byte[] slice = new byte[110];
+        java.util.Arrays.fill(slice, (byte) 'z');
+        slice[0] = 0;
+        slice[1] = (byte) 0xFF;
+        slice[108] = 0;
+        slice[109] = (byte) 0xFE;
+        assertEquals(Utf8.VALID_PRINTABLE_ASCII, Utf8.validateNoNulCheckPrintable(slice, 5, 100));
+        assertEquals(Utf8.VALID_PRINTABLE_ASCII, Utf8.validateCheckPrintable(slice, 5, 100));
+        slice[70] = 0;
+        assertEquals(-(70 + 2), Utf8.validateNoNulCheckPrintable(slice, 5, 100));
+        assertEquals(-1, Utf8.validateCheckPrintable(slice, 5, 100));
+        slice[80] = (byte) 0xFF;
+        assertEquals(80, Utf8.validateCheckPrintable(slice, 5, 100));
+    }
 }

@@ -37,6 +37,14 @@ public final class Utf8 {
     }
 
     /**
+     * Sentinel returned by {@link #validateCheckPrintable} and
+     * {@link #validateNoNulCheckPrintable} when the buffer is valid UTF-8
+     * (and NUL-free for the no-NUL variant) and every byte in the
+     * JSON-whitespace-trimmed interior is printable ASCII ({@code 0x20..0x7F}).
+     */
+    static final int VALID_PRINTABLE_ASCII = Integer.MIN_VALUE;
+
+    /**
      * Validate a byte range as UTF-8 and detect raw NUL ({@code 0x00}) bytes
      * in a single SWAR pass. Preserves UTF-8-before-NUL error precedence:
      * returns {@code -1} when valid and NUL-free, {@code >= 0} for the offset
@@ -49,34 +57,7 @@ public final class Utf8 {
         int i = offset;
         if (length >= 64) {
             Objects.checkFromToIndex(i, end, bytes.length);
-            int limit = end - 32;
-            while (i <= limit) {
-                long w0 = SwarUtil.loadLong(bytes, i);
-                long w1 = SwarUtil.loadLong(bytes, i + 8);
-                long w2 = SwarUtil.loadLong(bytes, i + 16);
-                long w3 = SwarUtil.loadLong(bytes, i + 24);
-                long bad = ((w0 | (w0 - 0x0101010101010101L))
-                          | (w1 | (w1 - 0x0101010101010101L)))
-                         | ((w2 | (w2 - 0x0101010101010101L))
-                          | (w3 | (w3 - 0x0101010101010101L)));
-                if ((bad & 0x8080808080808080L) != 0) break;
-                i += 32;
-            }
-            int limit8 = end - 8;
-            while (i <= limit8) {
-                long w = SwarUtil.loadLong(bytes, i);
-                if (((w | (w - 0x0101010101010101L)) & 0x8080808080808080L) != 0) break;
-                i += 8;
-            }
-            while (i < end && bytes[i] > 0) {
-                i++;
-            }
-            if (i >= end) return -1;
-            if (bytes[i] == 0) {
-                int bad = validateBulk(bytes, i + 1, end);
-                return bad >= 0 ? bad : -(i + 2);
-            }
-            return validateNoNulMixed(bytes, i, end);
+            return validateNoNulFrom(bytes, i, end);
         }
         int firstNul = -1;
         while (i < end) {
@@ -91,6 +72,173 @@ public final class Utf8 {
             i = next;
         }
         return firstNul < 0 ? -1 : -(firstNul + 2);
+    }
+
+    /**
+     * Single-pass variant of {@link #validateNoNul} that also proves whether
+     * the JSON-whitespace-trimmed interior is pure printable ASCII
+     * ({@code 0x20..0x7F}), returning {@link #VALID_PRINTABLE_ASCII} when true,
+     * {@code -1} when valid/NUL-free with control or non-ASCII bytes, or the
+     * exact same error encodings as {@link #validateNoNul}. Resumes from the
+     * first non-printable byte without re-scanning any prefix (#344).
+     */
+    static int validateNoNulCheckPrintable(byte[] bytes, int offset, int length) {
+        int end = offset + length;
+        int s = offset;
+        while (s < end) {
+            byte b = bytes[s];
+            if (b != ' ' && b != '\n' && b != '\r' && b != '\t') break;
+            s++;
+        }
+        int e = end;
+        while (e > s) {
+            byte b = bytes[e - 1];
+            if (b != ' ' && b != '\n' && b != '\r' && b != '\t') break;
+            e--;
+        }
+        int i = s;
+        if (e - s >= 64) {
+            Objects.checkFromToIndex(s, e, bytes.length);
+            int limit = e - 32;
+            while (i <= limit) {
+                long w0 = SwarUtil.loadLong(bytes, i);
+                long w1 = SwarUtil.loadLong(bytes, i + 8);
+                long w2 = SwarUtil.loadLong(bytes, i + 16);
+                long w3 = SwarUtil.loadLong(bytes, i + 24);
+                long bad = ((w0 | (w0 - 0x2020_2020_2020_2020L))
+                          | (w1 | (w1 - 0x2020_2020_2020_2020L)))
+                         | ((w2 | (w2 - 0x2020_2020_2020_2020L))
+                          | (w3 | (w3 - 0x2020_2020_2020_2020L)));
+                if ((bad & 0x8080_8080_8080_8080L) != 0) break;
+                i += 32;
+            }
+            int limit8 = e - 8;
+            while (i <= limit8) {
+                long w = SwarUtil.loadLong(bytes, i);
+                if (((w | (w - 0x2020_2020_2020_2020L)) & 0x8080_8080_8080_8080L) != 0) break;
+                i += 8;
+            }
+            while (i < e && bytes[i] >= 0x20) {
+                i++;
+            }
+            if (i >= e) return VALID_PRINTABLE_ASCII;
+            return validateNoNulFrom(bytes, i, e);
+        }
+        boolean allPrintable = true;
+        int firstNul = -1;
+        while (i < e) {
+            int b = bytes[i] & 0xFF;
+            if (b < 0x80) {
+                if (b < 0x20) {
+                    allPrintable = false;
+                    if (b == 0 && firstNul < 0) firstNul = i;
+                }
+                i++;
+                continue;
+            }
+            allPrintable = false;
+            int next = sequenceEnd(bytes, i, e);
+            if (next < 0) return i;
+            i = next;
+        }
+        if (firstNul >= 0) return -(firstNul + 2);
+        return allPrintable ? VALID_PRINTABLE_ASCII : -1;
+    }
+
+    /**
+     * Single-pass variant of {@link #validate} (allowing NUL bytes) that also
+     * proves whether the JSON-whitespace-trimmed interior is pure printable
+     * ASCII ({@code 0x20..0x7F}), returning {@link #VALID_PRINTABLE_ASCII} when
+     * true, {@code -1} when valid with control or non-ASCII bytes, or the
+     * offset of the first malformed UTF-8 sequence (#344).
+     */
+    static int validateCheckPrintable(byte[] bytes, int offset, int length) {
+        int end = offset + length;
+        int s = offset;
+        while (s < end) {
+            byte b = bytes[s];
+            if (b != ' ' && b != '\n' && b != '\r' && b != '\t') break;
+            s++;
+        }
+        int e = end;
+        while (e > s) {
+            byte b = bytes[e - 1];
+            if (b != ' ' && b != '\n' && b != '\r' && b != '\t') break;
+            e--;
+        }
+        int i = s;
+        if (e - s >= 64) {
+            Objects.checkFromToIndex(s, e, bytes.length);
+            int limit = e - 32;
+            while (i <= limit) {
+                long w0 = SwarUtil.loadLong(bytes, i);
+                long w1 = SwarUtil.loadLong(bytes, i + 8);
+                long w2 = SwarUtil.loadLong(bytes, i + 16);
+                long w3 = SwarUtil.loadLong(bytes, i + 24);
+                long bad = ((w0 | (w0 - 0x2020_2020_2020_2020L))
+                          | (w1 | (w1 - 0x2020_2020_2020_2020L)))
+                         | ((w2 | (w2 - 0x2020_2020_2020_2020L))
+                          | (w3 | (w3 - 0x2020_2020_2020_2020L)));
+                if ((bad & 0x8080_8080_8080_8080L) != 0) break;
+                i += 32;
+            }
+            int limit8 = e - 8;
+            while (i <= limit8) {
+                long w = SwarUtil.loadLong(bytes, i);
+                if (((w | (w - 0x2020_2020_2020_2020L)) & 0x8080_8080_8080_8080L) != 0) break;
+                i += 8;
+            }
+            while (i < e && bytes[i] >= 0x20) {
+                i++;
+            }
+            if (i >= e) return VALID_PRINTABLE_ASCII;
+            return validateBulk(bytes, i, e);
+        }
+        boolean allPrintable = true;
+        while (i < e) {
+            int b = bytes[i] & 0xFF;
+            if (b < 0x80) {
+                if (b < 0x20) allPrintable = false;
+                i++;
+                continue;
+            }
+            allPrintable = false;
+            int next = sequenceEnd(bytes, i, e);
+            if (next < 0) return i;
+            i = next;
+        }
+        return allPrintable ? VALID_PRINTABLE_ASCII : -1;
+    }
+
+    private static int validateNoNulFrom(byte[] bytes, int i, int end) {
+        int limit = end - 32;
+        while (i <= limit) {
+            long w0 = SwarUtil.loadLong(bytes, i);
+            long w1 = SwarUtil.loadLong(bytes, i + 8);
+            long w2 = SwarUtil.loadLong(bytes, i + 16);
+            long w3 = SwarUtil.loadLong(bytes, i + 24);
+            long bad = ((w0 | (w0 - 0x0101010101010101L))
+                      | (w1 | (w1 - 0x0101010101010101L)))
+                     | ((w2 | (w2 - 0x0101010101010101L))
+                      | (w3 | (w3 - 0x0101010101010101L)));
+            if ((bad & 0x8080808080808080L) != 0) break;
+            i += 32;
+        }
+        int limit8 = end - 8;
+        while (i <= limit8) {
+            long w = SwarUtil.loadLong(bytes, i);
+            if (((w | (w - 0x0101010101010101L)) & 0x8080808080808080L) != 0) break;
+            i += 8;
+        }
+        while (i < end && bytes[i] > 0) {
+            i++;
+        }
+        if (i >= end) return -1;
+        if (bytes[i] == 0) {
+            int bad = validateBulk(bytes, i + 1, end);
+            return bad >= 0 ? bad : -(i + 2);
+        }
+        return validateNoNulMixed(bytes, i, end);
     }
 
     private static int validateNoNulMixed(byte[] bytes, int i, int end) {

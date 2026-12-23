@@ -42,6 +42,13 @@
   `parseDocumentStrict` latency by 49–61% (1.98–2.59× faster) on 1 MiB escaped ASCII/UTF-8
   and escape-dense payloads, and cutting JSON-RPC parse + `with("id")` + serialize by 38.8%
   (2.36× faster than eager tree) with zero regression on clean strings (#343).
+- `jjq-core`: replaced the 8 KB byte-reduction loop in `JqDocument.isAllPrintableAscii`
+  (which failed to autovectorize on JDK 25, running at ~3.5 GB/s) with a 32-byte unrolled
+  SWAR loop (~30 GB/s across JDK 22–27), and piggybacked printable-ASCII detection onto
+  `Utf8.validateCheckPrintable` / `Utf8.validateNoNulCheckPrintable` during
+  `TapeParser.parseStrict` so compact ASCII strict documents start `KEYS_CLEAN` and
+  `docNoControl = 1` with zero extra pass — eliminating the first-serialize clean-key scan
+  completely on both JDK 25 and JDK 27 (#344).
 
 ## [Unreleased] - 0.3.1
 

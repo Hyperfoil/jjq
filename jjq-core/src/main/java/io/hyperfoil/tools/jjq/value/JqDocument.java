@@ -135,8 +135,8 @@ public final class JqDocument {
     /**
      * Fast printable-ASCII ({@code 0x20..0x7F}) scan over {@code d[start..end)}.
      * Uses a 64-byte scalar head for immediate rejection of pretty-printed JSON
-     * ({@code \n}/{@code \t} at byte 1) followed by 8 KB branch-free reduction
-     * chunks that C2 SuperWord autovectorizes (~43 GB/s on AVX-512/AVX2).
+     * ({@code \n}/{@code \t} at byte 1) followed by a 32-byte unrolled SWAR loop
+     * with hoisted bounds proof (~30 GB/s consistently across JDK 22–27, #344).
      */
     static boolean isAllPrintableAscii(byte[] d, int start, int end) {
         int p = start;
@@ -144,20 +144,32 @@ public final class JqDocument {
         while (p < headEnd) {
             if (d[p++] < 0x20) return false;
         }
-        while (end - p >= 8192) {
-            int bad = 0;
-            int qEnd = p + 8192;
-            for (int q = p; q < qEnd; q++) {
-                bad |= (d[q] - 0x20);
+        if (end - p >= 32) {
+            Objects.checkFromToIndex(p, end, d.length);
+            int limit = end - 32;
+            while (p <= limit) {
+                long w0 = SwarUtil.loadLong(d, p);
+                long w1 = SwarUtil.loadLong(d, p + 8);
+                long w2 = SwarUtil.loadLong(d, p + 16);
+                long w3 = SwarUtil.loadLong(d, p + 24);
+                long hit = ((w0 | (w0 - 0x2020_2020_2020_2020L))
+                          | (w1 | (w1 - 0x2020_2020_2020_2020L)))
+                         | ((w2 | (w2 - 0x2020_2020_2020_2020L))
+                          | (w3 | (w3 - 0x2020_2020_2020_2020L)));
+                if ((hit & 0x8080_8080_8080_8080L) != 0) return false;
+                p += 32;
             }
-            if (bad < 0) return false;
-            p = qEnd;
         }
-        int bad = 0;
-        for (int q = p; q < end; q++) {
-            bad |= (d[q] - 0x20);
+        int limit8 = end - 8;
+        while (p <= limit8) {
+            long w = SwarUtil.loadLong(d, p);
+            if (((w | (w - 0x2020_2020_2020_2020L)) & 0x8080_8080_8080_8080L) != 0) return false;
+            p += 8;
         }
-        return bad >= 0;
+        while (p < end) {
+            if (d[p++] < 0x20) return false;
+        }
+        return true;
     }
 
     private boolean verifyKeysInRange(int idx) {

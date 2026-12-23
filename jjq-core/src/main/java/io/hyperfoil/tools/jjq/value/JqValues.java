@@ -1865,6 +1865,27 @@ public final class JqValues {
     }
 
     /**
+     * Like {@link #validateStrictInput}, and returns {@code true} when the
+     * JSON-whitespace-trimmed interior was simultaneously proven pure printable
+     * ASCII ({@code 0x20..0x7F}) in the same SWAR pass (#344).
+     */
+    static boolean validateStrictInputCheckPrintable(byte[] bytes, int offset, int length,
+                                                     ParseOptions options) {
+        if (options.nulPolicy() == ParseOptions.NulPolicy.REJECT) {
+            int res = Utf8.validateNoNulCheckPrintable(bytes, offset, length);
+            if (res == Utf8.VALID_PRINTABLE_ASCII) return true;
+            if (res == -1) return false;
+            if (res >= 0) throw utf8Error(bytes, offset, offset + length, res);
+            throw JsonDiagnostics.error(bytes, offset, offset + length, -res - 2,
+                    "NUL byte rejected", "no raw NUL character");
+        }
+        int res = Utf8.validateCheckPrintable(bytes, offset, length);
+        if (res == Utf8.VALID_PRINTABLE_ASCII) return true;
+        if (res >= 0) throw utf8Error(bytes, offset, offset + length, res);
+        return false;
+    }
+
+    /**
      * Strict parse of a UTF-8 JSON byte array with a caller-compiled key
      * schema: keys matching the schema by bytes reuse its canonical
      * instances with no hash computation and no table probes; any

@@ -46,7 +46,7 @@ final class TapeParser {
         }
         return new Builder(d, offset, length, false, JqValues.MAX_PARSE_DEPTH,
                 ParseOptions.BomPolicy.STRIP, ParseOptions.DuplicatePolicy.TRUST_UNIQUE, false,
-                -1, -1)
+                -1, -1, false)
                 .parse();
     }
 
@@ -80,11 +80,12 @@ final class TapeParser {
                 }
             }
         }
-        JqValues.validateStrictInput(d, offset, length, options);
+        boolean provenPrintableAscii =
+                JqValues.validateStrictInputCheckPrintable(d, offset, length, options);
         return new Builder(d, offset, length, true, options.maxDepth(),
                 options.bomPolicy(), options.duplicatePolicy(),
                 options.loneSurrogatePolicy() == ParseOptions.LoneSurrogatePolicy.REPLACE,
-                options.maxNumberLength(), options.maxNumberScale())
+                options.maxNumberLength(), options.maxNumberScale(), provenPrintableAscii)
                 .parse();
     }
 
@@ -228,6 +229,7 @@ final class TapeParser {
         final int maxNumberLength;
         final int maxNumberScale;
         final int maxDirty;
+        final boolean provenPrintableAscii;
 
         int base; // positioned-error baseline (after BOM if stripped)
         int p;
@@ -258,7 +260,8 @@ final class TapeParser {
 
         Builder(byte[] d, int offset, int length, boolean strict, int maxDepth,
                 ParseOptions.BomPolicy bomPolicy, ParseOptions.DuplicatePolicy dupPolicy,
-                boolean loneReplace, int maxNumberLength, int maxNumberScale) {
+                boolean loneReplace, int maxNumberLength, int maxNumberScale,
+                boolean provenPrintableAscii) {
             this.d = d;
             this.baseOffset = offset;
             this.sourceLength = length;
@@ -274,6 +277,10 @@ final class TapeParser {
             this.maxNumberLength = maxNumberLength;
             this.maxNumberScale = maxNumberScale;
             this.maxDirty = Math.max(64, length >>> 5);
+            this.provenPrintableAscii = provenPrintableAscii;
+            if (provenPrintableAscii) {
+                this.docNoControl = 1;
+            }
             this.tape = new long[Math.max(16, length >>> 4)];
             this.ti = 0;
         }
@@ -404,7 +411,9 @@ final class TapeParser {
                 }
             }
             byte cleanState;
-            if (compactLayout) {
+            if (provenPrintableAscii) {
+                cleanState = KEYS_CLEAN;
+            } else if (compactLayout) {
                 cleanState = KEYS_UNKNOWN;
             } else if (compactDisabledAt >= 0) {
                 if (allKeysClean && compactDisabledAt > valueStart
