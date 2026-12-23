@@ -415,4 +415,51 @@ public final class Utf8 {
     static boolean isContinuation(byte b) {
         return (b & 0xC0) == 0x80;
     }
+
+    /**
+     * Expected total length (2, 3, or 4) of a valid multi-byte UTF-8 sequence
+     * starting with {@code lead}, or {@code -1} if {@code lead} is not a valid
+     * multi-byte lead byte.
+     */
+    static int expectedSequenceLength(byte lead) {
+        int b = lead & 0xFF;
+        if (b < 0xC2 || b > 0xF4) return -1;
+        if (b < 0xE0) return 2;
+        if (b < 0xF0) return 3;
+        return 4;
+    }
+
+    /**
+     * Return {@code true} iff {@code bytes[pos..end)} (1–3 bytes) is a valid
+     * incomplete prefix of a multi-byte UTF-8 sequence that could be completed
+     * by additional continuation bytes in a subsequent chunk (#346).
+     */
+    static boolean isTruncatedPrefix(byte[] bytes, int pos, int end) {
+        int rem = end - pos;
+        if (rem <= 0 || rem >= 4) return false;
+        int b0 = bytes[pos] & 0xFF;
+        if (b0 < 0xC2 || b0 > 0xF4) return false;
+        if (b0 < 0xE0) {
+            return rem == 1;
+        }
+        if (b0 < 0xF0) {
+            if (rem == 1) return true;
+            if (rem == 2) {
+                int b1 = bytes[pos + 1] & 0xFF;
+                return isContinuation(bytes[pos + 1])
+                        && !(b0 == 0xE0 && b1 < 0xA0)
+                        && !(b0 == 0xED && b1 > 0x9F);
+            }
+            return false;
+        }
+        // 4-byte lead (F0..F4)
+        if (rem == 1) return true;
+        int b1 = bytes[pos + 1] & 0xFF;
+        if (!isContinuation(bytes[pos + 1])
+                || (b0 == 0xF0 && b1 < 0x90)
+                || (b0 == 0xF4 && b1 > 0x8F)) {
+            return false;
+        }
+        return rem == 2 || isContinuation(bytes[pos + 2]);
+    }
 }

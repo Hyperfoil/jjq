@@ -385,6 +385,7 @@ List<JqValue> all = program.applyAll(input);   // all results
 | **`applyStrict(byte[], ParseOptions)`** | Untrusted UTF-8 JSON | `JqValue` | Full RFC 8259 + UTF-8 + depth + duplicate-key validation without building a tree under default `DuplicatePolicy.REJECT` (static path/projection queries run in a single walk); `TRUST_UNIQUE` skips duplicate checks and enables `jjq-vector`'s whole-document SIMD validator (`KEEP_LAST` runs a full strict parse). |
 | **`apply(JqDocument)` / `applyAll(JqDocument)`** | Tape (`JqValues.parseDocument`) | `JqValue` / `List<JqValue>` | Running multiple queries over the same large JSON payload with lazy materialization. |
 | **`applyStreamStrict(in, opts, out)`** | `InputStream` (NDJSON) | void | O(1)-memory streaming over large NDJSON / concatenated JSON files (`applyArrayStreamStrict` for top-level arrays; `applyLineStreamStrict(in, opts, out, onError)` for newline-delimited JSON Lines with damaged-line recovery). |
+| **`JsonChunkReader.strict(opts, handler)`** | Push chunks (`byte[]`) | void | Non-blocking, zero-hold strict RFC 8259 + UTF-8 + key-inspection reader for reactive event loops (Vert.x / Netty). |
 
 **Use `apply()` by default.** It returns a single `JqValue` with zero allocation overhead for programs that produce exactly one output. This covers the vast majority of use cases: field access, arithmetic, object construction, `reduce`, array construction (`[...]`), and any filter wrapped in `[...]`.
 

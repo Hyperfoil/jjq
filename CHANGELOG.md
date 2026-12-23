@@ -61,6 +61,14 @@
   `streamStrict` to 31.9 MB for `applyLineStreamStrict` and 64 KB for
   `applyLineStreamStrictToBytes`, with `streamLinesStrict` 1.55× faster than `streamStrict`)
   (#345).
+- `jjq-core`: added `JsonChunkReader` — a strict, non-blocking, push-fed JSON reader
+  (`strict(ParseOptions, Handler)`, `strictValidator(ParseOptions)`, `feed`, `end`, `reset`)
+  for reactive event loops (Vert.x / Netty) that validates full RFC 8259 syntax, UTF-8 (via
+  32-byte SWAR with 0–3 byte cross-chunk carry), `maxDepth`, `maxNumberLength`/`Scale`
+  (zero-buffer incremental state), `BomPolicy`, `NulPolicy`, `LoneSurrogatePolicy`, and
+  `DuplicatePolicy` (`REJECT` via flat per-open-object primitive stack + `TRUST_UNIQUE`),
+  skipping string values via 8-byte SWAR / escape-density bursts / optional `jjq-vector`
+  SIMD without buffering the document (#346).
 
 ## [Unreleased] - 0.3.1
 

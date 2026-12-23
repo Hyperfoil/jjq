@@ -48,6 +48,7 @@ metadata:
 | Large **NDJSON / concatenated JSON** stream in O(1) memory | `program.applyStreamStrict(in, opts, consumer)` / `applyStreamStrictToBytes(in, opts, out)` | Processes one JSON record at a time (supports multi-line / `{...}{...}`). |
 | **JSON Lines** log with torn/damaged-line recovery | `JqValues.streamLinesStrict(in, opts)` / `program.applyLineStreamStrict*(in, opts, out, onError)` | Frames by newline (`\n` / `\r\n`), reports damaged lines with 1-based line numbers, and continues cleanly on the next line. |
 | Large top-level **JSON array** (`[{...}, ...]`) in O(1) memory | `program.applyArrayStreamStrict(in, opts, consumer)` / `applyArrayStreamStrictToBytes(...)` | Streams array elements without buffering the whole array. |
+| Non-blocking chunk-by-chunk strict validation & key inspection (Vert.x / Netty) | `JsonChunkReader.strict(opts, handler)` (`feed(buf, off, len)` / `end()`) | Push-fed SWAR validator + container/key callbacks without buffering the body. |
 | Serialize `JqDocument` / `JqValue` to UTF-8 bytes / stream / `Writer` | `doc.toJsonBytes()`, `JqValues.serializeToBytes(v)`, `serializeToByteOutput(v)`, `serializeTo(v, out\|writer)` | Zero-copy O(1) view for compact canonical tapes, zero-materialization walk for spaced tapes, and raw UTF-8 slice copies for deferred strings. |
 
 ## Core Patterns

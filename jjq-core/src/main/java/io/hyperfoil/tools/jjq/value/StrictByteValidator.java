@@ -75,6 +75,12 @@ final class StrictByteValidator {
         return strict != null && strict.isEnabled();
     }
 
+    /** Optional clean-string SIMD kernel if present and currently enabled, else {@code null}. */
+    static JsonStringValidateKernel activeStringKernel() {
+        JsonStringValidateKernel kernel = STRING_KERNEL;
+        return kernel != null && kernel.isEnabled() ? kernel : null;
+    }
+
     /**
      * Validate the entire JSON slice strictly while recording the byte start
      * offsets of every value matched by {@code root} in one walk (issue #341).
