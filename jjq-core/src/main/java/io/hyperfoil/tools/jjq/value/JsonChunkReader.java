@@ -1796,7 +1796,10 @@ public final class JsonChunkReader {
         return errorAt(bytesConsumed + (p - baseOff), message);
     }
 
-    private static IllegalArgumentException errorAt(long streamByteOffset, String message) {
-        return new IllegalArgumentException(message + " at byte offset " + streamByteOffset);
+    private static JsonParseException errorAt(long streamByteOffset, String message) {
+        String reason = JsonDiagnostics.sanitizeReason(message);
+        String expected = JsonDiagnostics.expectedFor(message);
+        return new JsonParseException(message + " at byte offset " + streamByteOffset,
+                -1, -1, streamByteOffset, reason, expected, null);
     }
 }

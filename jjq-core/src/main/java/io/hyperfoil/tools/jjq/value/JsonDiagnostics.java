@@ -45,20 +45,42 @@ public final class JsonDiagnostics {
     }
 
     /**
-     * Build a positioned parse error. Public so streaming wrappers outside
-     * this package can share the exact message format and coordinate scan.
+     * Build a positioned parse error ({@link JsonParseException}). Public so
+     * streaming wrappers outside this package can share the exact message
+     * format and coordinate scan.
      */
     public static IllegalArgumentException error(byte[] data, int base, int end, int pos,
                                                   String message, String expected,
                                                   Position basePosition) {
+        Position position = positionAt(data, base, end, pos, basePosition);
         StringBuilder sb = new StringBuilder(message.length() + 80);
-        sb.append(message);
-        appendPosition(sb, data, base, end, pos, basePosition);
+        sb.append(message)
+                .append(" at line ").append(position.line())
+                .append(", column ").append(position.column());
         if (expected != null) {
             sb.append(": expected ").append(expected).append(" but found ");
             appendFoundToken(sb, data, end, pos);
         }
-        return new IllegalArgumentException(sb.toString());
+        return new JsonParseException(sb.toString(), position.line(), position.column(),
+                -1L, sanitizeReason(message), expected, null);
+    }
+
+    static Position positionAt(byte[] data, int base, int end, int pos, Position basePosition) {
+        int len = data == null ? 0 : data.length;
+        int scanStart = Math.max(0, Math.min(base, len));
+        int limit = Math.max(scanStart, Math.min(end, len));
+        int stop = Math.max(scanStart, Math.min(pos, limit));
+        return advance(data, scanStart, stop, basePosition);
+    }
+
+    /** Strip any document-derived text (escape char, key name, number metrics) from a reason. */
+    static String sanitizeReason(String message) {
+        if (message == null) return "Invalid JSON";
+        if (message.startsWith("Invalid escape ")) return "Invalid escape";
+        if (message.startsWith("Duplicate key ")) return "Duplicate key";
+        if (message.startsWith("Number token length ")) return "Number token length exceeds maximum";
+        if (message.startsWith("Number scale ")) return "Number scale exceeds maximum";
+        return message;
     }
 
     /** Append {@code " at line L, column C"} using 1-based code-point columns. */
@@ -74,11 +96,7 @@ public final class JsonDiagnostics {
 
     static void appendPosition(StringBuilder sb, byte[] data, int base, int end, int pos,
                                Position basePosition) {
-        int len = data == null ? 0 : data.length;
-        int scanStart = Math.max(0, Math.min(base, len));
-        int limit = Math.max(scanStart, Math.min(end, len));
-        int stop = Math.max(scanStart, Math.min(pos, limit));
-        Position position = advance(data, scanStart, stop, basePosition);
+        Position position = positionAt(data, base, end, pos, basePosition);
         sb.append(" at line ").append(position.line())
                 .append(", column ").append(position.column());
     }
@@ -284,6 +302,10 @@ public final class JsonDiagnostics {
         String rebased = message.substring(0, marker)
                 + " at line " + line + ", column " + column
                 + message.substring(p);
+        if (error instanceof JsonParseException jpe) {
+            return new JsonParseException(rebased, line, column, -1L,
+                    jpe.reason(), jpe.expected(), jpe);
+        }
         return new IllegalArgumentException(rebased, error);
     }
 
@@ -380,23 +402,35 @@ public final class JsonDiagnostics {
         if (message.startsWith("Expected ',' or ']'")) return "',' or ']'";
         if (message.startsWith("Expected ',' or '}'")) return "',' or '}'";
         if (message.startsWith("Expected ':'")) return "':'";
-        if (message.startsWith("Expected '\"'")) return "'\"'";
+        if (message.startsWith("Expected '\"'")
+                || message.startsWith("Expected object key or '}'")) return message.endsWith("'}'") ? "'\"' or '}'" : "'\"'";
+        if (message.startsWith("Expected object key")) return "'\"'";
         if (message.startsWith("Unterminated array")) return "']'";
         if (message.startsWith("Unterminated object")) return "'}'";
         if (message.startsWith("Unterminated string")) return "'\"'";
-        if (message.startsWith("Unterminated escape")) return "a valid escape character";
+        if (message.startsWith("Unterminated escape")
+                || message.startsWith("Invalid escape character")) return "a valid escape character";
         if (message.startsWith("Incomplete unicode escape")
                 || message.startsWith("Invalid hex digit")
-                || message.startsWith("Invalid \\u escape")) return "four hexadecimal digits";
-        if (message.startsWith("Unpaired surrogate escape")) return "a paired surrogate escape";
+                || message.startsWith("Invalid \\u escape")
+                || message.startsWith("Invalid unicode escape")) return "four hexadecimal digits";
+        if (message.startsWith("Unpaired surrogate escape")
+                || message.startsWith("Unpaired high surrogate")
+                || message.startsWith("Unpaired low surrogate")) return "a paired surrogate escape";
         if (message.startsWith("Invalid escape")) return "a valid escape sequence";
         if (message.startsWith("Invalid literal")) return "a JSON literal";
         if (message.startsWith("Invalid number")
+                || message.startsWith("Invalid JSON number")
+                || message.startsWith("Leading zero in JSON number")
+                || message.startsWith("Incomplete JSON number")
+                || message.startsWith("Expected digit after decimal point")
+                || message.startsWith("Expected exponent digit")
                 || message.startsWith("Number token length")
                 || message.startsWith("Number scale")) return "a valid JSON number";
         if (message.startsWith("NaN is not valid JSON")
                 || message.startsWith("Infinity is not valid JSON")) return "a valid JSON value";
-        if (message.startsWith("Unexpected end of input")) return "a JSON value";
+        if (message.startsWith("Unexpected end of input")
+                || message.startsWith("Unexpected token")) return "a JSON value";
         if (message.startsWith("Invalid JSON value")) return "a JSON value";
         if (message.startsWith("Exceeds depth limit")) return "nesting depth within the configured limit";
         if (message.startsWith("Single-quoted")) return "'\"'";

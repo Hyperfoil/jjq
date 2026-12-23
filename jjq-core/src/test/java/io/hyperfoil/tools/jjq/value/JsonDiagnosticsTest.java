@@ -428,4 +428,119 @@ class JsonDiagnosticsTest {
         assertTrue(e.getMessage().contains("expected a valid JSON number"), e.getMessage());
         assertTrue(e.getMessage().contains("found '}'"), e.getMessage());
     }
+
+    @Test
+    void jsonParseExceptionExposesStructuredFieldsWithoutQuotingInput() throws Exception {
+        // Exact reproducer from issue #347: getMessage() still quotes token, structured fields never do
+        byte[] secretDoc = utf8("{\"token\": sk-secret-abc123}");
+        JsonParseException e = assertThrows(JsonParseException.class,
+                () -> JqValues.parseStrict(secretDoc));
+        assertTrue(e.getMessage().contains("'sk-secret-abc123'"), e.getMessage());
+        assertEquals(1, e.line());
+        assertEquals(11, e.column());
+        assertEquals(-1L, e.byteOffset());
+        assertEquals("Invalid number", e.reason());
+        assertEquals("a valid JSON number", e.expected());
+        assertEquals("Invalid number at line 1, column 11: expected a valid JSON number", e.safeMessage());
+        assertFalse(e.safeMessage().contains("sk-secret"), e.safeMessage());
+
+        // Same on parseDocumentStrict(byte[]) and parseStrict(String)
+        JsonParseException tapeErr = assertThrows(JsonParseException.class,
+                () -> JqValues.parseDocumentStrict(secretDoc));
+        assertEquals(1, tapeErr.line());
+        assertEquals(11, tapeErr.column());
+        assertEquals("Invalid number", tapeErr.reason());
+        assertEquals("a valid JSON number", tapeErr.expected());
+        assertFalse(tapeErr.safeMessage().contains("sk-secret"));
+
+        JsonParseException strErr = assertThrows(JsonParseException.class,
+                () -> JqValues.parseStrict("{\"token\": sk-secret-abc123}"));
+        assertEquals(1, strErr.line());
+        assertEquals(11, strErr.column());
+        assertEquals("Invalid number", strErr.reason());
+        assertFalse(strErr.safeMessage().contains("sk-secret"));
+
+        // Invalid escape: getMessage() keeps '\Z', reason() and safeMessage() omit 'Z'
+        byte[] badEsc = utf8("{\"k\":\"\\Z\"}");
+        for (JsonParseException escErr : new JsonParseException[]{
+                assertThrows(JsonParseException.class, () -> JqValues.parseStrict(badEsc)),
+                assertThrows(JsonParseException.class, () -> JqValues.parseDocumentStrict(badEsc))}) {
+            assertTrue(escErr.getMessage().contains("\\Z"), escErr.getMessage());
+            assertEquals("Invalid escape", escErr.reason());
+            assertEquals("a valid escape sequence", escErr.expected());
+            assertEquals(1, escErr.line());
+            assertEquals(8, escErr.column());
+            assertFalse(escErr.reason().contains("Z"), escErr.reason());
+            assertFalse(escErr.safeMessage().contains("Z"), escErr.safeMessage());
+        }
+
+        // Duplicate key: getMessage() names the key, reason() and safeMessage() never leak it
+        byte[] dupSecret = utf8("{\"sk-secret-key\":1,\n  \"sk-secret-key\":2}");
+        for (JsonParseException dupErr : new JsonParseException[]{
+                assertThrows(JsonParseException.class, () -> JqValues.parseStrict(dupSecret)),
+                assertThrows(JsonParseException.class, () -> JqValues.parseDocumentStrict(dupSecret))}) {
+            assertTrue(dupErr.getMessage().contains("sk-secret-key"), dupErr.getMessage());
+            assertEquals("Duplicate key", dupErr.reason());
+            assertNull(dupErr.expected());
+            assertEquals(2, dupErr.line());
+            assertEquals(3, dupErr.column());
+            assertEquals("Duplicate key at line 2, column 3", dupErr.safeMessage());
+            assertFalse(dupErr.safeMessage().contains("sk-secret-key"), dupErr.safeMessage());
+        }
+
+        // Number token length and scale limits sanitize numeric details in reason()
+        ParseOptions numOpts = ParseOptions.defaults().withMaxNumberLength(4).withMaxNumberScale(2);
+        JsonParseException lenErr = assertThrows(JsonParseException.class,
+                () -> JqValues.parseStrict(utf8("123456789"), numOpts));
+        assertEquals("Number token length exceeds maximum", lenErr.reason());
+        assertEquals("a valid JSON number", lenErr.expected());
+        assertFalse(lenErr.safeMessage().contains("123456789"));
+
+        JsonParseException scaleErr = assertThrows(JsonParseException.class,
+                () -> JqValues.parseStrict(utf8("1e99"), numOpts));
+        assertEquals("Number scale exceeds maximum", scaleErr.reason());
+        assertFalse(scaleErr.safeMessage().contains("99"));
+
+        // NUL character rejected on String entry points (tree & tape) throws JsonParseException
+        ParseOptions rejectNul = ParseOptions.defaults().withNulPolicy(ParseOptions.NulPolicy.REJECT);
+        for (JsonParseException nulErr : new JsonParseException[]{
+                assertThrows(JsonParseException.class,
+                        () -> JqValues.parseStrict("{\n  \"a\":\"x\u0000y\"}", rejectNul)),
+                assertThrows(JsonParseException.class,
+                        () -> JqValues.parseDocumentStrict("{\n  \"a\":\"x\u0000y\"}", rejectNul))}) {
+            assertEquals(2, nulErr.line());
+            assertEquals(9, nulErr.column());
+            assertEquals("NUL character rejected", nulErr.reason());
+            assertEquals("no raw NUL character", nulErr.expected());
+            assertEquals("NUL character rejected at line 2, column 9: expected no raw NUL character",
+                    nulErr.safeMessage());
+        }
+
+        // Stream rebasing (streamStrict and streamLinesStrict) preserves JsonParseException + rebased coords
+        byte[] streamInput = utf8("{\"ok\":1}\n{\"token\": sk-secret-line2}\n{\"ok\":3}\n");
+        try (var reader = JqValues.streamLinesStrict(new ByteArrayInputStream(streamInput))) {
+            assertNotNull(reader.nextValue());
+            JsonParseException line2Err = assertThrows(JsonParseException.class, reader::nextValue);
+            assertEquals(2, line2Err.line());
+            assertEquals(11, line2Err.column());
+            assertEquals("Invalid number", line2Err.reason());
+            assertEquals("a valid JSON number", line2Err.expected());
+            assertEquals("Invalid number at line 2, column 11: expected a valid JSON number",
+                    line2Err.safeMessage());
+            assertFalse(line2Err.safeMessage().contains("sk-secret-line2"));
+            assertEquals(3L, reader.nextValue().getField("ok").longValue());
+        }
+
+        // JsonChunkReader throws JsonParseException with byteOffset() and redacted duplicate key
+        var chunkReader = JsonChunkReader.strictValidator(ParseOptions.defaults());
+        JsonParseException chunkDup = assertThrows(JsonParseException.class,
+                () -> chunkReader.feed(utf8("{\"sk-secret-key\":1,\"sk-secret-key\":2}")));
+        assertEquals(-1, chunkDup.line());
+        assertEquals(-1, chunkDup.column());
+        assertTrue(chunkDup.byteOffset() > 0);
+        assertEquals("Duplicate key", chunkDup.reason());
+        assertNull(chunkDup.expected());
+        assertTrue(chunkDup.safeMessage().startsWith("Duplicate key at byte offset "));
+        assertFalse(chunkDup.safeMessage().contains("sk-secret-key"));
+    }
 }

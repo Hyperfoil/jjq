@@ -69,6 +69,12 @@
   `DuplicatePolicy` (`REJECT` via flat per-open-object primitive stack + `TRUST_UNIQUE`),
   skipping string values via 8-byte SWAR / escape-density bursts / optional `jjq-vector`
   SIMD without buffering the document (#346).
+- `jjq-core`: added `JsonParseException` (subclass of `IllegalArgumentException`) thrown by
+  all JSON parse/validation paths (`JqValues.parse*`, `parseDocument*`, `JsonStreamReader`,
+  `JsonChunkReader`, and `JsonDiagnostics.rebase`), exposing `line()`, `column()`,
+  `byteOffset()`, input-free `reason()`, `expected()`, and `safeMessage()` so callers can
+  log parse errors on credential-bearing payloads without leaking quoted tokens, escape
+  characters, or duplicate key names while keeping `getMessage()` unchanged (#347).
 
 ## [Unreleased] - 0.3.1
 

@@ -1370,6 +1370,8 @@ static void serializeTo(JqValue value, Writer writer) throws IOException
 static String toPrettyJsonString(JqValue value[, PrettyPrintOptions options])
 ```
 
+> **Security note on parse error logging:** Malformed JSON throws `JsonParseException` (a subclass of `IllegalArgumentException`). Its `getMessage()` quotes up to 24 bytes of the offending token (as well as invalid escape characters or duplicate key names) for developer readability. When parsing payloads that may contain credentials, tokens, or PII, catch `JsonParseException` and log `e.safeMessage()`—or format `e.reason()`, `e.line()`, `e.column()` (`e.byteOffset()` for `JsonChunkReader`), and `e.expected()`—none of which ever contain text from the input document.
+
 ### JqValue
 
 ```java

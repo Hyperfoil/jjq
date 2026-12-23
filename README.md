@@ -192,6 +192,8 @@ JqValues.parseStrict(bytes, offset,      // strict byte[] slice
 JqValues.parseAll(jsonString);           // JSONL / multi-document streams
 ```
 
+Parse errors throw `JsonParseException` (a subclass of `IllegalArgumentException`). While `getMessage()` quotes up to 24 bytes of the offending input for readability, `e.safeMessage()` (and `e.reason()`, `e.line()`, `e.column()`, `e.byteOffset()`, `e.expected()`) never include input text—use them when logging errors from credential-bearing payloads.
+
 ### Navigate and extract values
 
 For repeated queries, **always use `JqProgram.compile()`** -- it compiles once and executes in nanoseconds:

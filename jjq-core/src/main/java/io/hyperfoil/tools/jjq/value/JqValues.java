@@ -1741,8 +1741,7 @@ public final class JqValues {
         if (options.nulPolicy() == ParseOptions.NulPolicy.REJECT) {
             int nul = json.indexOf('\0');
             if (nul >= 0) {
-                throw new IllegalArgumentException("NUL character rejected" + lineColOf(json, nul)
-                        + ": expected no raw NUL character but found 0x00");
+                throw nulCharError(json, nul);
             }
         }
         byte[] bytes = json.getBytes(StandardCharsets.UTF_8);
@@ -1993,8 +1992,8 @@ public final class JqValues {
                 "Single-quoted strings are not valid JSON; use double quotes", "'\"'");
     }
 
-    /** ` at line L, column C` for a char index (cold error paths only). */
-    private static String lineColOf(String text, int index) {
+    /** Structured NUL-character parse error for String entry points (cold path). */
+    private static JsonParseException nulCharError(String text, int index) {
         int line = 1;
         int column = 1;
         int stop = Math.min(index, text.length());
@@ -2015,7 +2014,10 @@ public final class JqValues {
                 column++;
             }
         }
-        return " at line " + line + ", column " + column;
+        String msg = "NUL character rejected at line " + line + ", column " + column
+                + ": expected no raw NUL character but found 0x00";
+        return new JsonParseException(msg, line, column, -1L,
+                "NUL character rejected", "no raw NUL character", null);
     }
 
     /** Duplicate-key error naming the key and its position (strict mode). */
@@ -2023,8 +2025,7 @@ public final class JqValues {
         StringBuilder sb = new StringBuilder("Duplicate key \"");
         sb.append(key.replace("\\", "\\\\").replace("\"", "\\\""));
         sb.append('"');
-        appendPosition(sb, r, keyStart);
-        return new IllegalArgumentException(sb.toString());
+        return JsonDiagnostics.error(r.data, r.base, r.end, keyStart, sb.toString(), null);
     }
 
     /** Require an exact literal at the reader position (strict mode). */
@@ -4662,8 +4663,7 @@ public final class JqValues {
         if (options.nulPolicy() == ParseOptions.NulPolicy.REJECT) {
             int nul = json.indexOf('\0');
             if (nul >= 0) {
-                throw new IllegalArgumentException("NUL character rejected" + lineColOf(json, nul)
-                        + ": expected no raw NUL character but found 0x00");
+                throw nulCharError(json, nul);
             }
         }
         byte[] bytes = json.getBytes(StandardCharsets.UTF_8);
