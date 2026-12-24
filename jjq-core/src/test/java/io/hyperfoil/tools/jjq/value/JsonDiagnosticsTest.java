@@ -549,10 +549,11 @@ class JsonDiagnosticsTest {
         String highOnly = "{\n  \"a\":\"x" + '\uD800' + "y\"}";
         String lowOnly = "{\"a\":\"" + '\uDC00' + "\"}";
         String trailingHigh = "{\"a\":\"ok" + '\uD83D' + "\"}";
-        String validAstral = "{\"a\":\"\uD83D\uDE00\"}";
+        String mixedQmarkAndBad = "{\"a\":\"what? " + '\uD800' + " \uD83D\uDE00 ?\"}";
+        String validAstralWithQmark = "{\"a\":\"\uD83D\uDE00?ok?\"}";
 
         // Default LoneSurrogatePolicy.REJECT rejects unpaired UTF-16 surrogates on String APIs (never '?')
-        for (String bad : new String[]{highOnly, lowOnly, trailingHigh}) {
+        for (String bad : new String[]{highOnly, lowOnly, trailingHigh, mixedQmarkAndBad}) {
             JsonParseException treeErr = assertThrows(JsonParseException.class,
                     () -> JqValues.parseStrict(bad));
             JsonParseException tapeErr = assertThrows(JsonParseException.class,
@@ -576,8 +577,12 @@ class JsonDiagnosticsTest {
                 .toJqValue().getField("a").stringValue());
         assertEquals("\uFFFD", JqValues.parseStrict(lowOnly, replace).getField("a").stringValue());
         assertEquals("ok\uFFFD", JqValues.parseStrict(trailingHigh, replace).getField("a").stringValue());
-        assertEquals("\uD83D\uDE00", JqValues.parseStrict(validAstral).getField("a").stringValue());
-        assertEquals("\uD83D\uDE00", JqValues.parseDocumentStrict(validAstral)
+        assertEquals("what? \uFFFD \uD83D\uDE00 ?",
+                JqValues.parseStrict(mixedQmarkAndBad, replace).getField("a").stringValue());
+        assertEquals("what? \uFFFD \uD83D\uDE00 ?",
+                JqValues.parseDocumentStrict(mixedQmarkAndBad, replace).toJqValue().getField("a").stringValue());
+        assertEquals("\uD83D\uDE00?ok?", JqValues.parseStrict(validAstralWithQmark).getField("a").stringValue());
+        assertEquals("\uD83D\uDE00?ok?", JqValues.parseDocumentStrict(validAstralWithQmark)
                 .toJqValue().getField("a").stringValue());
 
         // DuplicatePolicy.KEEP_LAST on wide object (> 32 keys, open-addressed dup table path)

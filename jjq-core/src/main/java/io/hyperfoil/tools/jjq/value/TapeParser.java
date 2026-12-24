@@ -89,6 +89,35 @@ final class TapeParser {
                 .parse();
     }
 
+    /**
+     * Strict tape parse for UTF-8 bytes already proven valid UTF-8 and compliant
+     * with {@link ParseOptions.NulPolicy} (from {@link JqValues#parseDocumentStrict(String, ParseOptions)}),
+     * skipping the redundant upfront UTF-8 validation pass.
+     */
+    static JqDocument parseStrictValidated(byte[] d, ParseOptions options, boolean provenPrintableAscii) {
+        ParseOptions.DuplicatePolicy dupPolicy = options.duplicatePolicy();
+        if (dupPolicy == ParseOptions.DuplicatePolicy.TRUST_UNIQUE
+                || dupPolicy == ParseOptions.DuplicatePolicy.REJECT) {
+            JsonTapeParseKernel kernel = TAPE_KERNEL;
+            if (kernel != null && kernel.isEnabled()) {
+                JqDocument fast = tryVectorParse(kernel, d, 0, d.length, true,
+                        options.maxDepth(), options.bomPolicy(),
+                        options.maxNumberLength(), options.maxNumberScale());
+                if (fast != null) {
+                    if (dupPolicy == ParseOptions.DuplicatePolicy.TRUST_UNIQUE
+                            || new TapeUniqueVerifier(d, d.length, fast.tape).verify(0, 0)) {
+                        return fast;
+                    }
+                }
+            }
+        }
+        return new Builder(d, 0, d.length, true, options.maxDepth(),
+                options.bomPolicy(), options.duplicatePolicy(),
+                options.loneSurrogatePolicy() == ParseOptions.LoneSurrogatePolicy.REPLACE,
+                options.maxNumberLength(), options.maxNumberScale(), provenPrintableAscii)
+                .parse();
+    }
+
     private static JqDocument tryVectorParse(JsonTapeParseKernel kernel, byte[] d,
                                              int offset, int length, boolean strict,
                                              int maxDepth, ParseOptions.BomPolicy bomPolicy,

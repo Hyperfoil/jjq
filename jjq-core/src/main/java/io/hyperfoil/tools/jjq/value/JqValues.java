@@ -1737,6 +1737,10 @@ public final class JqValues {
      * {@code IllegalArgumentException} (positions included) — adapters map
      * invalid input by catch-umbrella instead of matching messages.
      */
+    private static final long QMARK_PATTERN = 0x3F3F_3F3F_3F3F_3F3FL;
+    private static final long PRINTABLE_LOW = 0x2020_2020_2020_2020L;
+    private static final long PRINTABLE_HIGH = 0x8080_8080_8080_8080L;
+
     public static JqValue parseStrict(String json, ParseOptions options) {
         java.util.Objects.requireNonNull(json, "json");
         java.util.Objects.requireNonNull(options, "options");
@@ -1744,13 +1748,23 @@ public final class JqValues {
         return parseStrictBytes(bytes, 0, bytes.length, json, options, null);
     }
 
+    /**
+     * Encode a Java {@code String} to UTF-8 while enforcing {@link ParseOptions.LoneSurrogatePolicy}
+     * and {@link ParseOptions.NulPolicy} without a scalar {@code charAt} pass over the input.
+     *
+     * <p>{@code String.getBytes(UTF_8)} maps every unpaired UTF-16 surrogate to {@code 0x3F}
+     * ({@code '?'}) and never emits {@code 0x3F} for any other non-ASCII sequence, so
+     * {@code count('?' in bytes) == count('?' in json) + count(unpaired surrogates)}. A single
+     * 32-byte SWAR scan of {@code bytes} proves zero unpaired surrogates when no {@code '?'}
+     * byte appears (or when the {@code '?'} counts match via the intrinsic {@code String.indexOf}),
+     * touching {@link #findFirstUnpairedSurrogate} only when an unpaired surrogate is actually
+     * present.</p>
+     */
     private static byte[] encodeStrictUtf8(String json, ParseOptions options) {
-        int badSurr = findFirstUnpairedSurrogate(json);
-        if (badSurr >= 0) {
-            if (options.loneSurrogatePolicy() == ParseOptions.LoneSurrogatePolicy.REJECT) {
-                throw unpairedSurrogateCharError(json, badSurr);
-            }
-            json = replaceUnpairedSurrogates(json, badSurr);
+        byte[] bytes = json.getBytes(StandardCharsets.UTF_8);
+        int qCount = countQuestionMarksSwar(bytes);
+        if (qCount > 0 && qCount != countQuestionMarks(json)) {
+            bytes = handleUnpairedSurrogates(json, options);
         }
         if (options.nulPolicy() == ParseOptions.NulPolicy.REJECT) {
             int nul = json.indexOf('\0');
@@ -1758,7 +1772,129 @@ public final class JqValues {
                 throw nulCharError(json, nul);
             }
         }
+        return bytes;
+    }
+
+    private static byte[] handleUnpairedSurrogates(String json, ParseOptions options) {
+        int badSurr = findFirstUnpairedSurrogate(json);
+        if (badSurr >= 0) {
+            if (options.loneSurrogatePolicy() == ParseOptions.LoneSurrogatePolicy.REJECT) {
+                throw unpairedSurrogateCharError(json, badSurr);
+            }
+            return replaceUnpairedSurrogates(json, badSurr).getBytes(StandardCharsets.UTF_8);
+        }
         return json.getBytes(StandardCharsets.UTF_8);
+    }
+
+    private static int countQuestionMarksSwar(byte[] d) {
+        return countQuestionMarksSwar(d, 0, d.length);
+    }
+
+    private static int countQuestionMarksSwar(byte[] d, int from, int end) {
+        int i = from;
+        int qCount = 0;
+        if (end - i >= 32) {
+            java.util.Objects.checkFromToIndex(i, end, d.length);
+            int lim32 = end - 32;
+            while (i <= lim32) {
+                long m0 = SwarUtil.applyPattern(SwarUtil.loadLong(d, i), QMARK_PATTERN);
+                long m1 = SwarUtil.applyPattern(SwarUtil.loadLong(d, i + 8), QMARK_PATTERN);
+                long m2 = SwarUtil.applyPattern(SwarUtil.loadLong(d, i + 16), QMARK_PATTERN);
+                long m3 = SwarUtil.applyPattern(SwarUtil.loadLong(d, i + 24), QMARK_PATTERN);
+                if ((m0 | m1 | m2 | m3) != 0) {
+                    qCount += Long.bitCount(m0) + Long.bitCount(m1)
+                            + Long.bitCount(m2) + Long.bitCount(m3);
+                }
+                i += 32;
+            }
+        }
+        while (i + 8 <= end) {
+            long m = SwarUtil.applyPattern(SwarUtil.loadLong(d, i), QMARK_PATTERN);
+            if (m != 0) qCount += Long.bitCount(m);
+            i += 8;
+        }
+        while (i < end) {
+            if (d[i] == '?') qCount++;
+            i++;
+        }
+        return qCount;
+    }
+
+    /**
+     * Single 32-byte SWAR pass over UTF-8 bytes encoded from a {@code String}:
+     * counts {@code '?'} ({@code 0x3F}) bytes for unpaired-surrogate detection and
+     * simultaneously proves whether the JSON-whitespace-trimmed interior is pure
+     * printable ASCII ({@code 0x20..0x7F}), letting {@link TapeParser#parseStrictValidated}
+     * skip redundant UTF-8 validation. Once a non-printable byte is seen, drops the
+     * printable arithmetic for the remainder of the buffer.
+     * Returns {@code ((long) qCount << 1) | (printable ? 1L : 0L)}.
+     */
+    private static long scanQmarkAndPrintableSwar(byte[] d) {
+        int s = 0;
+        int e = d.length;
+        while (s < e) {
+            byte b = d[s];
+            if (b != ' ' && b != '\n' && b != '\r' && b != '\t') break;
+            s++;
+        }
+        while (e > s) {
+            byte b = d[e - 1];
+            if (b != ' ' && b != '\n' && b != '\r' && b != '\t') break;
+            e--;
+        }
+        int i = s;
+        int qCount = 0;
+        if (e - i >= 32) {
+            java.util.Objects.checkFromToIndex(s, e, d.length);
+            int lim32 = e - 32;
+            while (i <= lim32) {
+                long w0 = SwarUtil.loadLong(d, i);
+                long w1 = SwarUtil.loadLong(d, i + 8);
+                long w2 = SwarUtil.loadLong(d, i + 16);
+                long w3 = SwarUtil.loadLong(d, i + 24);
+                long nonP = ((w0 | (w0 - PRINTABLE_LOW)) | (w1 | (w1 - PRINTABLE_LOW)))
+                          | ((w2 | (w2 - PRINTABLE_LOW)) | (w3 | (w3 - PRINTABLE_LOW)));
+                if ((nonP & PRINTABLE_HIGH) != 0) {
+                    return (long) (qCount + countQuestionMarksSwar(d, i, e)) << 1;
+                }
+                long m0 = SwarUtil.applyPattern(w0, QMARK_PATTERN);
+                long m1 = SwarUtil.applyPattern(w1, QMARK_PATTERN);
+                long m2 = SwarUtil.applyPattern(w2, QMARK_PATTERN);
+                long m3 = SwarUtil.applyPattern(w3, QMARK_PATTERN);
+                if ((m0 | m1 | m2 | m3) != 0) {
+                    qCount += Long.bitCount(m0) + Long.bitCount(m1)
+                            + Long.bitCount(m2) + Long.bitCount(m3);
+                }
+                i += 32;
+            }
+        }
+        while (i + 8 <= e) {
+            long w = SwarUtil.loadLong(d, i);
+            if (((w | (w - PRINTABLE_LOW)) & PRINTABLE_HIGH) != 0) {
+                return (long) (qCount + countQuestionMarksSwar(d, i, e)) << 1;
+            }
+            long m = SwarUtil.applyPattern(w, QMARK_PATTERN);
+            if (m != 0) qCount += Long.bitCount(m);
+            i += 8;
+        }
+        boolean printable = true;
+        while (i < e) {
+            byte b = d[i];
+            if (b < 0x20) printable = false;
+            if (b == '?') qCount++;
+            i++;
+        }
+        return ((long) qCount << 1) | (printable ? 1L : 0L);
+    }
+
+    private static int countQuestionMarks(String s) {
+        int count = 0;
+        int p = s.indexOf('?');
+        while (p >= 0) {
+            count++;
+            p = s.indexOf('?', p + 1);
+        }
+        return count;
     }
 
     private static int findFirstUnpairedSurrogate(String s) {
@@ -4755,8 +4891,21 @@ public final class JqValues {
     public static JqDocument parseDocumentStrict(String json, ParseOptions options) {
         java.util.Objects.requireNonNull(json, "json");
         java.util.Objects.requireNonNull(options, "options");
-        byte[] bytes = encodeStrictUtf8(json, options);
-        return TapeParser.parseStrict(bytes, 0, bytes.length, options);
+        byte[] bytes = json.getBytes(StandardCharsets.UTF_8);
+        long scan = scanQmarkAndPrintableSwar(bytes);
+        int qCount = (int) (scan >>> 1);
+        boolean provenPrintableAscii = (scan & 1L) != 0;
+        if (qCount > 0 && qCount != countQuestionMarks(json)) {
+            bytes = handleUnpairedSurrogates(json, options);
+            provenPrintableAscii = false;
+        }
+        if (!provenPrintableAscii && options.nulPolicy() == ParseOptions.NulPolicy.REJECT) {
+            int nul = json.indexOf('\0');
+            if (nul >= 0) {
+                throw nulCharError(json, nul);
+            }
+        }
+        return TapeParser.parseStrictValidated(bytes, options, provenPrintableAscii);
     }
 
     /**
