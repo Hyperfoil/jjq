@@ -1738,14 +1738,61 @@ public final class JqValues {
      * invalid input by catch-umbrella instead of matching messages.
      */
     public static JqValue parseStrict(String json, ParseOptions options) {
+        java.util.Objects.requireNonNull(json, "json");
+        java.util.Objects.requireNonNull(options, "options");
+        byte[] bytes = encodeStrictUtf8(json, options);
+        return parseStrictBytes(bytes, 0, bytes.length, json, options, null);
+    }
+
+    private static byte[] encodeStrictUtf8(String json, ParseOptions options) {
+        int badSurr = findFirstUnpairedSurrogate(json);
+        if (badSurr >= 0) {
+            if (options.loneSurrogatePolicy() == ParseOptions.LoneSurrogatePolicy.REJECT) {
+                throw unpairedSurrogateCharError(json, badSurr);
+            }
+            json = replaceUnpairedSurrogates(json, badSurr);
+        }
         if (options.nulPolicy() == ParseOptions.NulPolicy.REJECT) {
             int nul = json.indexOf('\0');
             if (nul >= 0) {
                 throw nulCharError(json, nul);
             }
         }
-        byte[] bytes = json.getBytes(StandardCharsets.UTF_8);
-        return parseStrictBytes(bytes, 0, bytes.length, json, options, null);
+        return json.getBytes(StandardCharsets.UTF_8);
+    }
+
+    private static int findFirstUnpairedSurrogate(String s) {
+        int len = s.length();
+        for (int i = 0; i < len; i++) {
+            char c = s.charAt(i);
+            if (c >= 0xD800 && c <= 0xDFFF) {
+                if (c >= 0xDC00 || i + 1 >= len || !Character.isLowSurrogate(s.charAt(i + 1))) {
+                    return i;
+                }
+                i++;
+            }
+        }
+        return -1;
+    }
+
+    private static String replaceUnpairedSurrogates(String s, int firstBad) {
+        int len = s.length();
+        StringBuilder sb = new StringBuilder(len);
+        sb.append(s, 0, firstBad);
+        for (int i = firstBad; i < len; i++) {
+            char c = s.charAt(i);
+            if (c >= 0xD800 && c <= 0xDFFF) {
+                if (c < 0xDC00 && i + 1 < len && Character.isLowSurrogate(s.charAt(i + 1))) {
+                    sb.append(c).append(s.charAt(i + 1));
+                    i++;
+                } else {
+                    sb.append('\uFFFD');
+                }
+            } else {
+                sb.append(c);
+            }
+        }
+        return sb.toString();
     }
 
     /**
@@ -1994,6 +2041,18 @@ public final class JqValues {
 
     /** Structured NUL-character parse error for String entry points (cold path). */
     private static JsonParseException nulCharError(String text, int index) {
+        return stringCharError(text, index, "NUL character rejected",
+                "no raw NUL character", "0x00");
+    }
+
+    /** Structured unpaired-UTF-16-surrogate parse error for String entry points (cold path). */
+    private static JsonParseException unpairedSurrogateCharError(String text, int index) {
+        return stringCharError(text, index, "Unpaired surrogate character",
+                "valid UTF-16", String.format("U+%04X", (int) text.charAt(index)));
+    }
+
+    private static JsonParseException stringCharError(String text, int index,
+                                                      String reason, String expected, String found) {
         int line = 1;
         int column = 1;
         int stop = Math.min(index, text.length());
@@ -2014,10 +2073,9 @@ public final class JqValues {
                 column++;
             }
         }
-        String msg = "NUL character rejected at line " + line + ", column " + column
-                + ": expected no raw NUL character but found 0x00";
-        return new JsonParseException(msg, line, column, -1L,
-                "NUL character rejected", "no raw NUL character", null);
+        String msg = reason + " at line " + line + ", column " + column
+                + ": expected " + expected + " but found " + found;
+        return new JsonParseException(msg, line, column, -1L, reason, expected, null);
     }
 
     /** Duplicate-key error naming the key and its position (strict mode). */
@@ -3443,11 +3501,10 @@ public final class JqValues {
         /**
          * Decode a canonical JSON number as a {@link java.math.BigDecimal},
          * matching {@link JqNumber#decimalValue()} in both value and scale:
-         * exact {@code <= 18}-digit integers via {@code BigDecimal.valueOf(long)},
-         * canonical decimals within the {@link #readDouble} fast window via
-         * {@code BigDecimal.valueOf(double)} (folding integral doubles to scale 0
-         * exactly like {@link JqNumber#of(double, boolean)}), and {@code null}
-         * fallback for higher precision, large exponents, or non-canonical input.
+         * exact {@code <= 18}-digit integers and decimals (with optional
+         * exponent within {@link ParseOptions#maxNumberScale()}) via
+         * {@code BigDecimal.valueOf(long, int)}, and {@code null} fallback
+         * for higher precision, large exponents, or non-canonical input.
          *
          * @return the decoded decimal, or null to fall back
          */
@@ -3481,15 +3538,53 @@ public final class JqValues {
                 if (neg && acc == 0) return java.math.BigDecimal.valueOf(-0.0);
                 return java.math.BigDecimal.valueOf(neg ? -acc : acc);
             }
-            if (!readDouble()) return null;
-            double v = doubleHolder;
-            if (v == 0.0 && Double.doubleToRawLongBits(v) == Long.MIN_VALUE) {
-                return java.math.BigDecimal.valueOf(v);
+            int fracCount = 0;
+            if (sep == '.') {
+                p++;
+                int fracStart = p;
+                while (p < e) {
+                    int digit = d[p] - '0';
+                    if (Integer.compareUnsigned(digit, 9) > 0) break;
+                    acc = acc * 10 + digit;
+                    p++;
+                }
+                fracCount = p - fracStart;
+                if (fracCount == 0) return null;
             }
-            if (v == Math.floor(v) && v >= Long.MIN_VALUE && v <= Long.MAX_VALUE) {
-                return java.math.BigDecimal.valueOf((long) v);
+            int totalDigits = intDigits + fracCount;
+            if (totalDigits > 18) return null;
+            int expValue = 0;
+            if (p < e && (d[p] == 'e' || d[p] == 'E')) {
+                p++;
+                boolean expNegative = false;
+                if (p < e) {
+                    byte sign = d[p];
+                    if (sign == '-') {
+                        expNegative = true;
+                        p++;
+                    } else if (sign == '+') {
+                        p++;
+                    }
+                }
+                while (p + 1 < e && d[p] == '0'
+                        && Integer.compareUnsigned(d[p + 1] - '0', 9) <= 0) {
+                    p++;
+                }
+                int expStart = p;
+                while (p < e) {
+                    int digit = d[p] - '0';
+                    if (Integer.compareUnsigned(digit, 9) > 0) break;
+                    expValue = expValue * 10 + digit;
+                    p++;
+                }
+                int expDigits = p - expStart;
+                if (expDigits == 0 || expDigits > 9) return null;
+                if (expNegative) expValue = -expValue;
             }
-            return java.math.BigDecimal.valueOf(v);
+            int scale = fracCount - expValue;
+            if (!withinNumberLimits(r, start, p, scale)) return null;
+            r.pos = p;
+            return java.math.BigDecimal.valueOf(neg ? -acc : acc, scale);
         }
 
         /**
@@ -4660,13 +4755,7 @@ public final class JqValues {
     public static JqDocument parseDocumentStrict(String json, ParseOptions options) {
         java.util.Objects.requireNonNull(json, "json");
         java.util.Objects.requireNonNull(options, "options");
-        if (options.nulPolicy() == ParseOptions.NulPolicy.REJECT) {
-            int nul = json.indexOf('\0');
-            if (nul >= 0) {
-                throw nulCharError(json, nul);
-            }
-        }
-        byte[] bytes = json.getBytes(StandardCharsets.UTF_8);
+        byte[] bytes = encodeStrictUtf8(json, options);
         return TapeParser.parseStrict(bytes, 0, bytes.length, options);
     }
 
@@ -5388,6 +5477,7 @@ public final class JqValues {
                     ? parseKeyWithSchema(r, schema, count)
                     : parseAndInternKeyBytes(r);
             boolean dup = false;
+            int dupIdx = -1;
             if (trackDup) {
                 String key = keys[count];
                 // Adopt a previously validated unique schema once two keys are
@@ -5430,6 +5520,7 @@ public final class JqValues {
                             if ((int) (entry >>> 32) == hash
                                     && (keys[idx] == key || keys[idx].equals(key))) {
                                 dup = true;
+                                dupIdx = idx;
                                 break;
                             }
                             slot = (slot + 1) & mask;
@@ -5442,6 +5533,7 @@ public final class JqValues {
                         for (int i = 0; i < count; i++) {
                             if (keys[i] == key || keys[i].equals(key)) {
                                 dup = true;
+                                dupIdx = i;
                                 break;
                             }
                         }
@@ -5483,14 +5575,8 @@ public final class JqValues {
             JqValue parsed = parseValueBytes(r, depth);
             if (dup) {
                 // KEEP_LAST (serde): the later value wins at the first-seen
-                // key position (LinkedHashMap put semantics). The count stays
-                // put, so the trailing slot is simply overwritten next round.
-                for (int i = 0; i < count; i++) {
-                    if (keys[i] == keys[count] || keys[i].equals(keys[count])) {
-                        values[i] = parsed;
-                        break;
-                    }
-                }
+                // key position in O(1) using dupIdx recorded during lookup.
+                values[dupIdx] = parsed;
             } else {
                 values[count] = parsed;
                 count++;

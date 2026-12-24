@@ -855,6 +855,22 @@ class VectorStrictValidateKernelTest {
         assertTrue(JqValues.strictValidate(ok, 0, ok.length, tinyScale));
     }
 
+    @Test
+    void multiDotNumberSplitAcrossBlockBoundariesRejected() {
+        // Sweep every block residue so `1.2` lands in block N (with `,`/`:` earlier
+        // in block N) and `.3` lands in block N+1.
+        for (int pad = 0; pad <= 2 * STEP + 4; pad++) {
+            String p = "p".repeat(pad);
+            String bad = "{\"k0\":\"v0\",\"k1\":\"v1\",\"pad\":\"" + p
+                    + "\",\"a\":1,\"b\":1.2.3,\"c\":4,\"d\":5,\"e\":6,\"f\":7}";
+            byte[] bytes = utf8(bad);
+            assertFalse(kernel.validate(bytes, 0, bytes.length, MAX_DEPTH),
+                    "multi-dot number accepted at pad=" + pad);
+            assertFalse(JqValues.strictValidate(bytes, 0, bytes.length, TRUST_UNIQUE),
+                    "strictValidate accepted multi-dot number at pad=" + pad);
+        }
+    }
+
     private interface BoolCall {
         boolean run();
     }

@@ -126,6 +126,12 @@ final class YamlParser {
             YamlTagConstructors constructors) {
         YamlParser p = new YamlParser(data, offset, length, options, constructors);
         JqValue doc = p.parseDocument(true);
+        if (doc != null && !p.lastDocEnded && p.skipBlankAndComments()) {
+            int c = p.d[p.pos];
+            if (c != '%' && !p.matchMarker("---") && !p.isDocEndAtLineStart()) {
+                throw new YamlParseException("content after document without document marker", p.line);
+            }
+        }
         return doc == null ? JqNull.NULL : doc;
     }
 
@@ -1849,7 +1855,7 @@ final class YamlParser {
             String key = unquoteKey(entry.key());
             if ("<<".equals(key)) {
                 if (strict && explicitKeys == null) explicitKeys = initExplicitKeys(builder);
-                applyMerge(builder::put, entry.value(), indent);
+                applyMerge(builder::putIfAbsent, entry.value(), indent);
                 continue;
             }
             int keyLine = line - 1;
@@ -1985,7 +1991,7 @@ final class YamlParser {
         String key = unquoteKey(first.key());
         if ("<<".equals(key)) {
             if (strict) explicitKeys = new HashSet<>();
-            applyMerge(builder::put, first.value(), parentIndent);
+            applyMerge(builder::putIfAbsent, first.value(), parentIndent);
         } else {
             int keyLine = line - 1;
             JqValue val = parseInlineMapValue(first.value(), keyCol, parentIndent, firstCommented);
@@ -2198,7 +2204,7 @@ final class YamlParser {
             String k = unquoteKey(entry.key());
             if ("<<".equals(k)) {
                 if (strict && explicitKeys == null) explicitKeys = initExplicitKeys(builder);
-                applyMerge(builder::put, entry.value(), parentIndent);
+                applyMerge(builder::putIfAbsent, entry.value(), parentIndent);
                 continue;
             }
             int keyLine = line - 1;
@@ -2284,7 +2290,7 @@ final class YamlParser {
         if ("<<".equals(key)) {
             if (hasValue) {
                 if (strict && explicitKeys == null) explicitKeys = initExplicitKeys(builder);
-                applyMerge(builder::put, vtext, indent);
+                applyMerge(builder::putIfAbsent, vtext, indent);
             }
             return explicitKeys;
         }
@@ -2706,7 +2712,7 @@ final class YamlParser {
         if (t.length() >= 2) {
             char q = t.charAt(0);
             if ((q == '\'' || q == '"') && t.charAt(t.length() - 1) == q) {
-                return unquoteScalar(t.substring(1, t.length() - 1), q);
+                return unquoteScalar(t.substring(1, t.length() - 1), q, line);
             }
         }
         return resolveKeyPrefixes(t);
@@ -2766,7 +2772,7 @@ final class YamlParser {
         if (t.length() >= 2) {
             char q = t.charAt(0);
             if ((q == '\'' || q == '"') && t.charAt(t.length() - 1) == q) {
-                resolved = unquoteScalar(t.substring(1, t.length() - 1), q);
+                resolved = unquoteScalar(t.substring(1, t.length() - 1), q, line);
             }
         }
         String interned = internKey(resolved);
@@ -3539,7 +3545,7 @@ final class YamlParser {
         } else if (t.length() >= 2 && ((t.startsWith("'") && t.endsWith("'"))
                 || (t.startsWith("\"") && t.endsWith("\"")))) {
             value = applyConstructor(tag,
-                    JqString.of(unquoteScalar(t.substring(1, t.length() - 1), t.charAt(0))));
+                    JqString.of(unquoteScalar(t.substring(1, t.length() - 1), t.charAt(0), line)));
         } else {
             value = applyConstructor(tag, convertScalar(t, tag, line));
         }
@@ -3890,11 +3896,11 @@ final class YamlParser {
 
     private void mergeFlowValue(JqObject.Builder builder, JqValue value) {
         if (value instanceof JqObject obj) {
-            obj.forEach(builder::put);
+            obj.forEach(builder::putIfAbsent);
         } else if (value instanceof JqArray arr) {
             for (JqValue item : arr) {
                 if (item instanceof JqObject obj) {
-                    obj.forEach(builder::put);
+                    obj.forEach(builder::putIfAbsent);
                 }
             }
         }
@@ -4051,38 +4057,54 @@ final class YamlParser {
                         return sb.toString();
                     }
                 } else if (c == '\\' && q == '"') {
-                    sb.append(flowEscape());
+                    appendFlowEscape(sb);
                 } else {
                     sb.append(c);
                 }
             }
         }
 
-        private char flowEscape() {
+        private void appendFlowEscape(StringBuilder sb) {
             if (i >= s.length()) throw new YamlParseException("unterminated escape", line);
             char c = s.charAt(i++);
-            return switch (c) {
-                case 'n' -> '\n';
-                case 't' -> '\t';
-                case 'r' -> '\r';
-                case 'b' -> '\b';
-                case 'f' -> '\f';
-                case 'a' -> '\u0007';
-                case 'v' -> '\u000B';
-                case 'e' -> '\u001B';
-                case ' ' -> ' ';
-                case '\t' -> '\t';
-                case '"' -> '"';
+            switch (c) {
+                case 'n' -> sb.append('\n');
+                case 't' -> sb.append('\t');
+                case 'r' -> sb.append('\r');
+                case 'b' -> sb.append('\b');
+                case 'f' -> sb.append('\f');
+                case 'a' -> sb.append('\u0007');
+                case 'v' -> sb.append('\u000B');
+                case 'e' -> sb.append('\u001B');
+                case ' ' -> sb.append(' ');
+                case '\t' -> sb.append('\t');
+                case '"' -> sb.append('"');
                 // No \' arm: invalid in double quotes (suite HRE5)
-                case '\\' -> '\\';
-                case '/' -> '/';
-                case 'N' -> '\u0085';
-                case '_' -> '\u00A0';
-                case 'L' -> '\u2028';
-                case 'P' -> '\u2029';
-                case '0' -> '\0';
+                case '\\' -> sb.append('\\');
+                case '/' -> sb.append('/');
+                case 'N' -> sb.append('\u0085');
+                case '_' -> sb.append('\u00A0');
+                case 'L' -> sb.append('\u2028');
+                case 'P' -> sb.append('\u2029');
+                case '0' -> sb.append('\0');
+                case 'x' -> {
+                    sb.append((char) parseHexEscape(s, i, 2, line));
+                    i += 2;
+                }
+                case 'u' -> {
+                    sb.append((char) parseHexEscape(s, i, 4, line));
+                    i += 4;
+                }
+                case 'U' -> {
+                    int cp = parseHexEscape(s, i, 8, line);
+                    if (!Character.isValidCodePoint(cp)) {
+                        throw new YamlParseException("invalid Unicode code point in \\U escape", line);
+                    }
+                    sb.appendCodePoint(cp);
+                    i += 8;
+                }
                 default -> throw new YamlParseException("invalid escape '\\" + c + "'", line);
-            };
+            }
         }
 
         /**
@@ -4307,14 +4329,14 @@ final class YamlParser {
     // ========================================================================
 
     /** Unquote an already-extracted inner scalar (no surrounding quotes). */
-    private static String unquoteScalar(String inner, char quote) {
+    private static String unquoteScalar(String inner, char quote, int errLine) {
         if (quote == '\'') return inner.replace("''", "'");
         if (inner.indexOf('\\') < 0) return inner;
         StringBuilder sb = new StringBuilder(inner.length());
         for (int k = 0; k < inner.length(); k++) {
             char c = inner.charAt(k);
             if (c == '\\') {
-                if (k + 1 >= inner.length()) throw new YamlParseException("unterminated escape", -1);
+                if (k + 1 >= inner.length()) throw new YamlParseException("unterminated escape", errLine);
                 char e = inner.charAt(++k);
                 switch (e) {
                     case 'n' -> sb.append('\n');
@@ -4337,24 +4359,45 @@ final class YamlParser {
                     case 'P' -> sb.append('\u2029');
                     case '0' -> sb.append('\0');
                     case 'x' -> {
-                        sb.append((char) Integer.parseInt(inner.substring(k + 1, k + 3), 16));
+                        sb.append((char) parseHexEscape(inner, k + 1, 2, errLine));
                         k += 2;
                     }
                     case 'u' -> {
-                        sb.append((char) Integer.parseInt(inner.substring(k + 1, k + 5), 16));
+                        sb.append((char) parseHexEscape(inner, k + 1, 4, errLine));
                         k += 4;
                     }
                     case 'U' -> {
-                        sb.append((char) Integer.parseInt(inner.substring(k + 1, k + 9), 16));
+                        int cp = parseHexEscape(inner, k + 1, 8, errLine);
+                        if (!Character.isValidCodePoint(cp)) {
+                            throw new YamlParseException("invalid Unicode code point in \\U escape", errLine);
+                        }
+                        sb.appendCodePoint(cp);
                         k += 8;
                     }
-                    default -> throw new YamlParseException("invalid escape '\\" + e + "'", -1);
+                    default -> throw new YamlParseException("invalid escape '\\" + e + "'", errLine);
                 }
             } else {
                 sb.append(c);
             }
         }
         return sb.toString();
+    }
+
+    private static int parseHexEscape(String s, int start, int digits, int errLine) {
+        if (start + digits > s.length()) {
+            throw new YamlParseException("incomplete hex escape sequence", errLine);
+        }
+        int val = 0;
+        for (int idx = 0; idx < digits; idx++) {
+            char h = s.charAt(start + idx);
+            int d;
+            if (h >= '0' && h <= '9') d = h - '0';
+            else if (h >= 'a' && h <= 'f') d = 10 + (h - 'a');
+            else if (h >= 'A' && h <= 'F') d = 10 + (h - 'A');
+            else throw new YamlParseException("invalid hex digit in escape", errLine);
+            val = (val << 4) | d;
+        }
+        return val;
     }
 
     /**

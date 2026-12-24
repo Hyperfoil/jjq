@@ -825,6 +825,81 @@ class JsonStreamReaderTest {
         assertEquals("1\n2", new String(lenBytes.toByteArray(), StandardCharsets.UTF_8));
     }
 
+    @Test
+    void midStreamBomRejectedAndArrayStreamEnforcesExactMaxDepth() throws Exception {
+        byte[] bom = {(byte) 0xEF, (byte) 0xBB, (byte) 0xBF};
+
+        // Leading BOM still strips cleanly under default BomPolicy.STRIP
+        byte[] leadBom = concat(bom, utf8("{\"a\":1}\n{\"a\":2}\n"));
+        try (var reader = JqValues.streamStrict(new ByteArrayInputStream(leadBom))) {
+            assertEquals(1L, reader.nextValue().getField("a").longValue());
+            assertEquals(2L, reader.nextValue().getField("a").longValue());
+            assertNull(reader.nextValue());
+        }
+
+        // Mid-stream BOM must throw (never strip into phantom JqNull.NULL)
+        byte[] midBomDoc = concat(utf8("{\"a\":1}\n"), bom, utf8("{\"a\":2}\n"));
+        try (var reader = JqValues.streamStrict(new ByteArrayInputStream(midBomDoc))) {
+            assertEquals(1L, reader.nextValue().getField("a").longValue());
+            assertThrows(JsonParseException.class, reader::nextValue);
+        }
+        byte[] midBomOnly = concat(utf8("{\"a\":1}\n"), bom);
+        try (var reader = JqValues.streamStrict(new ByteArrayInputStream(midBomOnly))) {
+            assertEquals(1L, reader.nextValue().getField("a").longValue());
+            assertThrows(JsonParseException.class, reader::nextValue);
+        }
+        byte[] midBomArray = concat(utf8("[1,"), bom, utf8("2]"));
+        try (var reader = JqValues.streamArrayStrict(new ByteArrayInputStream(midBomArray))) {
+            assertEquals(1L, reader.nextValue().longValue());
+            assertThrows(JsonParseException.class, reader::nextValue);
+        }
+        try (var reader = JqValues.streamLinesStrict(new ByteArrayInputStream(midBomDoc))) {
+            assertEquals(1L, reader.nextValue().getField("a").longValue());
+            assertThrows(JsonParseException.class, reader::nextValue);
+        }
+        assertThrows(JsonParseException.class, () ->
+                JqProgram.compile(".a").applyStreamStrict(
+                        new ByteArrayInputStream(midBomDoc), ParseOptions.defaults(), v -> {}));
+        assertThrows(JsonParseException.class, () ->
+                JqProgram.compile(".a").applyStreamStrictToBytes(
+                        new ByteArrayInputStream(midBomDoc), ParseOptions.defaults(), new BytOutput(32)));
+        assertThrows(JsonParseException.class, () ->
+                JqProgram.compile(".a").applyLineStreamStrict(
+                        new ByteArrayInputStream(midBomDoc), ParseOptions.defaults(), v -> {}));
+        assertThrows(JsonParseException.class, () ->
+                JqProgram.compile(".a").applyLineStreamStrictToBytes(
+                        new ByteArrayInputStream(midBomDoc), ParseOptions.defaults(), new BytOutput(32)));
+
+        // Top-level array stream counts the enclosing '[' toward maxDepth
+        ParseOptions depth1 = ParseOptions.defaults().withMaxDepth(1);
+        try (var reader = JqValues.streamArrayStrict(
+                new ByteArrayInputStream(utf8("[1, \"a\", true, null]")), depth1)) {
+            assertEquals(4, reader.values().count());
+        }
+        for (String tooDeep1 : new String[]{"[{}]", "[[]]"}) {
+            assertThrows(JsonParseException.class, () -> {
+                try (var reader = JqValues.streamArrayStrict(
+                        new ByteArrayInputStream(utf8(tooDeep1)), depth1)) {
+                    reader.nextValue();
+                }
+            }, tooDeep1);
+        }
+
+        ParseOptions depth2 = ParseOptions.defaults().withMaxDepth(2);
+        try (var reader = JqValues.streamArrayStrict(
+                new ByteArrayInputStream(utf8("[{\"a\":1}, [2]]")), depth2)) {
+            assertEquals(2, reader.values().count());
+        }
+        for (String tooDeep2 : new String[]{"[{\"a\":{\"b\":1}}]", "[[[]]]"}) {
+            assertThrows(JsonParseException.class, () -> {
+                try (var reader = JqValues.streamArrayStrict(
+                        new ByteArrayInputStream(utf8(tooDeep2)), depth2)) {
+                    reader.nextValue();
+                }
+            }, tooDeep2);
+        }
+    }
+
     private static byte[] concat(byte[]... parts) {
         int total = 0;
         for (byte[] p : parts) total += p.length;

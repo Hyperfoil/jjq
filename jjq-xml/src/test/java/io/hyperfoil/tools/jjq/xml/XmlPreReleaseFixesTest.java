@@ -147,4 +147,28 @@ class XmlPreReleaseFixesTest {
         // Round-trips back identically
         assertEquals(doc.toJsonString(), JqXml.parse(expected).toJsonString());
     }
+
+    @Test
+    void reusedFrameAfterWideElementCollapsesNonAdjacentDuplicateFirstChild() {
+        // First child element exceeds KID_HASH_THRESHOLD (16 distinct child names), allocating kidHash.
+        // Subsequent sibling reuses the same Frame at depth 2 with non-adjacent duplicates of child 0.
+        StringBuilder xml = new StringBuilder("<root><wide>");
+        for (int i = 0; i < 20; i++) {
+            xml.append("<k").append(i).append('>').append(i).append("</k").append(i).append('>');
+        }
+        xml.append("</wide><small><a>1</a><b>2</b><a>3</a></small><wide2>");
+        for (int i = 0; i < 18; i++) {
+            xml.append("<m").append(i).append('>').append(i).append("</m").append(i).append('>');
+        }
+        xml.append("<m0>again</m0></wide2></root>");
+
+        JqValue root = JqXml.parse(xml.toString()).getField("root");
+        JqObject small = (JqObject) root.getField("small");
+        assertEquals(2, small.size(), "must not emit duplicate 'a' key: " + small.toJsonString());
+        assertEquals("{\"a\":[\"1\",\"3\"],\"b\":\"2\"}", small.toJsonString());
+
+        JqObject wide2 = (JqObject) root.getField("wide2");
+        assertEquals(18, wide2.size());
+        assertEquals("[\"0\",\"again\"]", wide2.getField("m0").toJsonString());
+    }
 }

@@ -520,6 +520,21 @@ class VectorTapeParseKernelTest {
         assertNull(kernel.parse(ctrl, 0, ctrl.length, 10_000));
     }
 
+    @Test
+    void multiDotNumberSplitAcrossBlockBoundariesRejected() {
+        for (int pad = 0; pad <= 2 * STEP + 4; pad++) {
+            String p = "p".repeat(pad);
+            String bad = "{\"k0\":\"v0\",\"k1\":\"v1\",\"pad\":\"" + p
+                    + "\",\"a\":1,\"b\":1.2.3,\"c\":4,\"d\":5,\"e\":6,\"f\":7}";
+            byte[] bytes = utf8(bad);
+            assertNull(kernel.parse(bytes, 0, bytes.length, 10_000),
+                    "vector tape kernel accepted multi-dot number at pad=" + pad);
+            assertThrows(io.hyperfoil.tools.jjq.value.JsonParseException.class,
+                    () -> JqValues.parseDocumentStrict(bytes),
+                    "parseDocumentStrict accepted multi-dot number at pad=" + pad);
+        }
+    }
+
     private interface Supplier<T> {
         T get();
     }

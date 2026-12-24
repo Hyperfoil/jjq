@@ -774,13 +774,28 @@ class JqYamlTest {
     }
 
     @Test
-    void strictMergeAfterExplicitKeepsMergeValue() {
-        // Merge entries replace through put semantics even in strict mode:
-        // no throw, merge value wins (existing behavior, pinned).
+    void strictMergeAfterExplicitAndSequenceOrderFollowYamlSpec() {
+        // Explicit keys take precedence over merged keys even when << appears after them,
+        // and earlier maps in << : [*a, *b] take precedence over later ones (YAML merge spec).
         JqValue result = JqYaml.parse(
-                "base: &b\n  x: 1\nderived:\n  x: 5\n  <<: *b\n",
+                "base: &b\n  x: 1\n  y: 2\nderived:\n  x: 5\n  <<: *b\n",
                 YamlOptions.STRICT);
-        assertEquals(1L, result.getField("derived").getField("x").longValue());
+        assertEquals(5L, result.getField("derived").getField("x").longValue());
+        assertEquals(2L, result.getField("derived").getField("y").longValue());
+
+        JqValue seqMerge = JqYaml.parse(
+                "a: &a\n  x: 1\n  y: 2\nb: &b\n  y: 9\n  z: 3\nmerged:\n  <<: [*a, *b]\n",
+                YamlOptions.STRICT);
+        assertEquals(1L, seqMerge.getField("merged").getField("x").longValue());
+        assertEquals(2L, seqMerge.getField("merged").getField("y").longValue());
+        assertEquals(3L, seqMerge.getField("merged").getField("z").longValue());
+
+        JqValue flowMerge = JqYaml.parse(
+                "a: &a {x: 1, y: 2}\nb: &b {y: 9, z: 3}\nm: {x: 7, <<: [*a, *b]}\n",
+                YamlOptions.STRICT);
+        assertEquals(7L, flowMerge.getField("m").getField("x").longValue());
+        assertEquals(2L, flowMerge.getField("m").getField("y").longValue());
+        assertEquals(3L, flowMerge.getField("m").getField("z").longValue());
     }
 
     @Test
@@ -1553,5 +1568,43 @@ class JqYamlTest {
         assertThrows(YamlParseException.class, () -> JqYaml.parse("- -\t- a\n"));
         assertThrows(YamlParseException.class, () -> JqYaml.parse("- - \t- a\n"));
         assertThrows(YamlParseException.class, () -> JqYaml.parse("? k\n: - \t- a\n"));
+    }
+
+    @Test
+    void hexUnicodeEscapesInFlowAndBlockAndSingleDocTrailingRejection() {
+        // Flow collections support hex, 16-bit, and astral 32-bit unicode escapes (JSON-in-YAML)
+        assertEquals("[\"A\",\"A\",\"😀\"]",
+                JqYaml.parse("[\"\\x41\", \"\\u0041\", \"\\U0001F600\"]\n").toJsonString());
+        assertEquals("{\"A\":\"😀\"}",
+                JqYaml.parse("{\"\\u0041\": \"\\U0001F600\"}\n").toJsonString());
+
+        // Block scalars decode astral \U properly via appendCodePoint (not truncated (char))
+        assertEquals("{\"e\":\"😀\",\"x\":\"A\"}",
+                JqYaml.parse("e: \"\\U0001F600\"\nx: \"\\x41\"\n").toJsonString());
+
+        // Truncated / non-hex / signed / out-of-range escapes throw YamlParseException with real line >= 1
+        for (String bad : new String[]{
+                "a: \"\\x1\"\n",
+                "a: \"\\u12\"\n",
+                "a: \"\\uGGGG\"\n",
+                "a: \"\\u+041\"\n",
+                "a: \"\\U1234\"\n",
+                "a: \"\\UFFFFFFFF\"\n",
+                "[\"\\u12\"]\n",
+                "[\"\\uGGGG\"]\n",
+                "[\"\\UFFFFFFFF\"]\n"
+        }) {
+            YamlParseException e = assertThrows(YamlParseException.class,
+                    () -> JqYaml.parse(bad), "expected YamlParseException for: " + bad);
+            assertTrue(e.line() >= 1, "expected real line >= 1, got " + e.line() + " for: " + bad);
+        }
+
+        // Single-document parse() rejects trailing garbage / dedented sibling without --- marker
+        assertThrows(YamlParseException.class,
+                () -> JqYaml.parse("{a: 1}\n!!broken [unclosed\n", YamlOptions.STRICT));
+        assertThrows(YamlParseException.class,
+                () -> JqYaml.parse("  a: 1\nb: 2\n", YamlOptions.STRICT));
+        // Multi-document stream with --- still returns first document cleanly in single-doc parse()
+        assertEquals("{\"a\":1}", JqYaml.parse("a: 1\n---\nb: 2\n", YamlOptions.STRICT).toJsonString());
     }
 }

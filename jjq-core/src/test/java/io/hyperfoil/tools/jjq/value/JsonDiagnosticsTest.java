@@ -543,4 +543,58 @@ class JsonDiagnosticsTest {
         assertTrue(chunkDup.safeMessage().startsWith("Duplicate key at byte offset "));
         assertFalse(chunkDup.safeMessage().contains("sk-secret-key"));
     }
+
+    @Test
+    void parseStrictStringSurrogatesAndKeepLastWideObject() {
+        String highOnly = "{\n  \"a\":\"x" + '\uD800' + "y\"}";
+        String lowOnly = "{\"a\":\"" + '\uDC00' + "\"}";
+        String trailingHigh = "{\"a\":\"ok" + '\uD83D' + "\"}";
+        String validAstral = "{\"a\":\"\uD83D\uDE00\"}";
+
+        // Default LoneSurrogatePolicy.REJECT rejects unpaired UTF-16 surrogates on String APIs (never '?')
+        for (String bad : new String[]{highOnly, lowOnly, trailingHigh}) {
+            JsonParseException treeErr = assertThrows(JsonParseException.class,
+                    () -> JqValues.parseStrict(bad));
+            JsonParseException tapeErr = assertThrows(JsonParseException.class,
+                    () -> JqValues.parseDocumentStrict(bad));
+            assertEquals("Unpaired surrogate character", treeErr.reason());
+            assertEquals("Unpaired surrogate character", tapeErr.reason());
+            assertTrue(treeErr.line() >= 1 && treeErr.column() >= 1);
+            assertEquals(treeErr.line(), tapeErr.line());
+            assertEquals(treeErr.column(), tapeErr.column());
+        }
+        JsonParseException line2Err = assertThrows(JsonParseException.class,
+                () -> JqValues.parseStrict(highOnly));
+        assertEquals(2, line2Err.line());
+        assertEquals(9, line2Err.column());
+
+        // LoneSurrogatePolicy.REPLACE replaces unpaired surrogates with U+FFFD (never '?')
+        ParseOptions replace = ParseOptions.defaults()
+                .withLoneSurrogatePolicy(ParseOptions.LoneSurrogatePolicy.REPLACE);
+        assertEquals("x\uFFFDy", JqValues.parseStrict(highOnly, replace).getField("a").stringValue());
+        assertEquals("x\uFFFDy", JqValues.parseDocumentStrict(highOnly, replace)
+                .toJqValue().getField("a").stringValue());
+        assertEquals("\uFFFD", JqValues.parseStrict(lowOnly, replace).getField("a").stringValue());
+        assertEquals("ok\uFFFD", JqValues.parseStrict(trailingHigh, replace).getField("a").stringValue());
+        assertEquals("\uD83D\uDE00", JqValues.parseStrict(validAstral).getField("a").stringValue());
+        assertEquals("\uD83D\uDE00", JqValues.parseDocumentStrict(validAstral)
+                .toJqValue().getField("a").stringValue());
+
+        // DuplicatePolicy.KEEP_LAST on wide object (> 32 keys, open-addressed dup table path)
+        StringBuilder sb = new StringBuilder("{");
+        for (int i = 0; i < 64; i++) {
+            if (i > 0) sb.append(',');
+            sb.append("\"k").append(i).append("\":").append(i);
+        }
+        sb.append(",\"k0\":1000,\"k31\":1031,\"k63\":1063,\"k0\":2000}");
+        ParseOptions keepLast = ParseOptions.defaults()
+                .withDuplicatePolicy(ParseOptions.DuplicatePolicy.KEEP_LAST);
+        JqObject obj = (JqObject) JqValues.parseStrict(sb.toString(), keepLast);
+        assertEquals(64, obj.size());
+        assertEquals("k0", obj.keyAt(0));
+        assertEquals(2000L, obj.get("k0").longValue());
+        assertEquals(1031L, obj.get("k31").longValue());
+        assertEquals(1063L, obj.get("k63").longValue());
+        assertEquals(15L, obj.get("k15").longValue());
+    }
 }

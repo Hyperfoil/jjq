@@ -676,6 +676,7 @@ public final class VectorTapeParseKernel implements JsonTapeParseKernel {
                                 return true;
                             }
 
+                            if (delims != 0) delimSinceDot = true;
                             if (dot != 0) {
                                 long lastDelim = Long.highestOneBit(delims);
                                 long dotsAfterLastDelim = lastDelim != 0
@@ -685,7 +686,6 @@ public final class VectorTapeParseKernel implements JsonTapeParseKernel {
                                     delimSinceDot = false;
                                 }
                             }
-                            if (delims != 0) delimSinceDot = true;
                             prevNum = (num & TOP_BIT) != 0;
                             prevDot = (dot & TOP_BIT) != 0;
                             prevSign = (sign & TOP_BIT) != 0;

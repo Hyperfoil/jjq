@@ -75,6 +75,35 @@
   `byteOffset()`, input-free `reason()`, `expected()`, and `safeMessage()` so callers can
   log parse errors on credential-bearing payloads without leaking quoted tokens, escape
   characters, or duplicate key names while keeping `getMessage()` unchanged (#347).
+- Critical parser correctness fixes across modules:
+  - `jjq-vector`: fixed cross-block `delimSinceDot` carry clobbering in
+    `VectorStrictValidateKernel` and `VectorTapeParseKernel` so multi-dot numbers split
+    across 32B/64B SIMD block boundaries (e.g. `1.2.3`) are rejected.
+  - `jjq-xml`: tracked active `Frame.kidHash` state in `XmlParser` so reused frames after
+    wide elements do not leave stale hash slots that drop or corrupt duplicate child keys,
+    avoiding O(M) clearing on every reset.
+  - `jjq-yaml`: added `\x`/`\u`/`\U` escape decoding (with strict hex validation, bounds
+    checks, surrogate/astral `appendCodePoint` handling, and real line numbers) to flow
+    double-quoted scalars; rejected trailing non-comment content after single-document
+    `parse()` (matching `parseAll()`); and fixed `<<` merge precedence (`putIfAbsent`) so
+    explicit keys win over later `<<` merges and earlier aliases in `<<: [*a, *b]` win over
+    later ones.
+  - `jjq-core`: validated unpaired UTF-16 surrogates in `parseStrict(String, ParseOptions)`
+    and `parseDocumentStrict(String, ParseOptions)` before UTF-8 encoding (`REJECT` throws
+    `JsonParseException`, `REPLACE` emits `U+FFFD` instead of `'?'`); preserved exact
+    precision and trailing-zero scale in `JqCursor.readBigDecimal()` (up to 18 digits);
+    fixed O(N²) overwrite on `DuplicatePolicy.KEEP_LAST` in `parseObjectBytesGeneral`;
+    rejected mid-stream BOMs across `JsonStreamReader` and `JqProgram` streaming paths
+    instead of stripping into phantom `JqNull.NULL`; counted the enclosing `[` toward
+    `maxDepth` in `streamArrayStrict`; and fixed `Lexer` nested string interpolation
+    parenthesis stacks, ASCII-only digits / mandatory exponent digits, `\uXXXX` hex
+    validation (`LexerException`), and line tracking across raw newlines in strings.
+  - `jjq-mapper`: rebased record-level strict parse errors to stream-absolute coordinates
+    in `streamFromJsonStrict` and `streamArrayFromJsonStrict`, honored `recordOptions()`
+    (mid-stream BOM rejection and array depth) including on `partialElementFailure`
+    re-validation, aligned `JqNull` streaming binding with `fromJsonStrict` (`Optional` /
+    `OptionalInt` / `JqValue`), and avoided running `DirectReader` twice on lenient stream
+    fallback.
 
 ## [Unreleased] - 0.3.1
 

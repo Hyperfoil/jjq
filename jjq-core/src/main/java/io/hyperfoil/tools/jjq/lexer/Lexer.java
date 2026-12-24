@@ -34,7 +34,7 @@ public final class Lexer {
     private int line;
     private int column;
     private int interpDepth;
-    private int parenDepth;
+    private int[] parenStack = new int[8];
 
     public Lexer(String input) {
         this.input = input;
@@ -42,7 +42,6 @@ public final class Lexer {
         this.line = 1;
         this.column = 1;
         this.interpDepth = 0;
-        this.parenDepth = 0;
     }
 
     public List<Token> tokenize() {
@@ -81,16 +80,16 @@ public final class Lexer {
             case ';' -> { advance(); yield new Token(TokenType.SEMICOLON, startPos, startLine, startCol); }
             case '(' -> {
                 advance();
-                if (interpDepth > 0) parenDepth++;
+                if (interpDepth > 0) parenStack[interpDepth - 1]++;
                 yield new Token(TokenType.LPAREN, startPos, startLine, startCol);
             }
             case ')' -> {
                 advance();
-                if (interpDepth > 0 && parenDepth == 0) {
+                if (interpDepth > 0 && parenStack[interpDepth - 1] == 0) {
                     interpDepth--;
                     yield lexStringAfterInterp(startPos, startLine, startCol);
                 }
-                if (interpDepth > 0) parenDepth--;
+                if (interpDepth > 0) parenStack[interpDepth - 1]--;
                 yield new Token(TokenType.RPAREN, startPos, startLine, startCol);
             }
             case '[' -> { advance(); yield new Token(TokenType.LBRACKET, startPos, startLine, startCol); }
@@ -111,7 +110,7 @@ public final class Lexer {
             case '$' -> lexVariable(startPos, startLine, startCol);
             case '@' -> lexFormat(startPos, startLine, startCol);
             default -> {
-                if (Character.isDigit(c)) {
+                if (isAsciiDigit(c)) {
                     yield lexNumber(startPos, startLine, startCol);
                 } else if (isIdentStart(c)) {
                     yield lexIdentOrKeyword(startPos, startLine, startCol);
@@ -211,18 +210,22 @@ public final class Lexer {
         throw new LexerException("Expected '=' after '!'", startLine, startCol);
     }
 
+    private static boolean isAsciiDigit(char c) {
+        return c >= '0' && c <= '9';
+    }
+
     private Token lexNumber(int startPos, int startLine, int startCol) {
         var sb = new StringBuilder();
-        while (pos < input.length() && Character.isDigit(input.charAt(pos))) {
+        while (pos < input.length() && isAsciiDigit(input.charAt(pos))) {
             sb.append(input.charAt(pos));
             advance();
         }
         if (pos < input.length() && input.charAt(pos) == '.') {
             // Check it's not a field access like 1.foo or range end like [1:2]
-            if (pos + 1 < input.length() && Character.isDigit(input.charAt(pos + 1))) {
+            if (pos + 1 < input.length() && isAsciiDigit(input.charAt(pos + 1))) {
                 sb.append('.');
                 advance();
-                while (pos < input.length() && Character.isDigit(input.charAt(pos))) {
+                while (pos < input.length() && isAsciiDigit(input.charAt(pos))) {
                     sb.append(input.charAt(pos));
                     advance();
                 }
@@ -235,9 +238,14 @@ public final class Lexer {
                 sb.append(input.charAt(pos));
                 advance();
             }
-            while (pos < input.length() && Character.isDigit(input.charAt(pos))) {
+            int expDigits = 0;
+            while (pos < input.length() && isAsciiDigit(input.charAt(pos))) {
                 sb.append(input.charAt(pos));
                 advance();
+                expDigits++;
+            }
+            if (expDigits == 0) {
+                throw new LexerException("Invalid number exponent", startLine, startCol);
             }
         }
         return new Token(TokenType.NUMBER, sb.toString(), startPos, startLine, startCol);
@@ -271,8 +279,10 @@ public final class Lexer {
                 char esc = input.charAt(pos);
                 if (esc == '(') {
                     advance();
-                    interpDepth++;
-                    parenDepth = 0;
+                    if (interpDepth == parenStack.length) {
+                        parenStack = java.util.Arrays.copyOf(parenStack, parenStack.length << 1);
+                    }
+                    parenStack[interpDepth++] = 0;
                     return new Token(interpType, sb.toString(), startPos, startLine, startCol);
                 }
                 sb.append(processEscapeChar(esc));
@@ -280,6 +290,10 @@ public final class Lexer {
             } else {
                 sb.append(c);
                 advance();
+                if (c == '\n') {
+                    line++;
+                    column = 1;
+                }
             }
         }
         throw new LexerException(unterminatedMsg, startLine, startCol);
@@ -300,9 +314,18 @@ public final class Lexer {
                 if (pos + 3 >= input.length()) {
                     throw new LexerException("Invalid unicode escape", line, column);
                 }
-                String hex = input.substring(pos, pos + 4);
+                int code = 0;
+                for (int i = 0; i < 4; i++) {
+                    char h = input.charAt(pos + i);
+                    int d;
+                    if (h >= '0' && h <= '9') d = h - '0';
+                    else if (h >= 'a' && h <= 'f') d = 10 + (h - 'a');
+                    else if (h >= 'A' && h <= 'F') d = 10 + (h - 'A');
+                    else throw new LexerException("Invalid unicode escape", line, column + i);
+                    code = (code << 4) | d;
+                }
                 pos += 3; column += 3;
-                yield (char) Integer.parseInt(hex, 16);
+                yield (char) code;
             }
             default -> throw new LexerException("Invalid escape: \\" + esc, line, column);
         };

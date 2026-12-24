@@ -179,6 +179,120 @@ class IoApiTest {
         }
     }
 
+    @Test
+    void strictStreamsRebaseErrorsPreserveOptionalsEnforceDepthAndSingleDirectRead() {
+        // Record-level parse error on line 3 rebases to stream-absolute line 3 (Class and Type)
+        String badNdjson = "{\"name\":\"a\",\"x\":1}\n{\"name\":\"b\",\"x\":2}\n{\"name\":\"c\",\"x\":bad}\n";
+        io.hyperfoil.tools.jjq.value.JsonParseException classErr = assertThrows(
+                io.hyperfoil.tools.jjq.value.JsonParseException.class, () -> {
+                    try (var s = mapper.streamFromJsonStrict(
+                            new ByteArrayInputStream(badNdjson.getBytes(StandardCharsets.UTF_8)), Point.class)) {
+                        s.toList();
+                    }
+                });
+        assertEquals(3, classErr.line());
+        assertEquals(17, classErr.column());
+
+        java.lang.reflect.Type mapOfObj = new TypeRef<Map<String, Object>>() {}.type();
+        io.hyperfoil.tools.jjq.value.JsonParseException typeErr = assertThrows(
+                io.hyperfoil.tools.jjq.value.JsonParseException.class, () -> {
+                    try (var s = mapper.<Map<String, Object>>streamFromJsonStrict(
+                            new ByteArrayInputStream(badNdjson.getBytes(StandardCharsets.UTF_8)), mapOfObj)) {
+                        s.toList();
+                    }
+                });
+        assertEquals(3, typeErr.line());
+        assertEquals(17, typeErr.column());
+
+        // Null records in strict streams match fromJsonStrict (Optional.empty / OptionalInt.empty / JqNull / null)
+        byte[] nullStream = "null\n\"hi\"\n".getBytes(StandardCharsets.UTF_8);
+        java.lang.reflect.Type optStr = new TypeRef<java.util.Optional<String>>() {}.type();
+        try (var s = mapper.<java.util.Optional<String>>streamFromJsonStrict(
+                new ByteArrayInputStream(nullStream), optStr)) {
+            assertEquals(List.of(java.util.Optional.empty(), java.util.Optional.of("hi")), s.toList());
+        }
+        try (var s = mapper.streamFromJsonStrict(
+                new ByteArrayInputStream("null\n7\n".getBytes(StandardCharsets.UTF_8)),
+                java.util.OptionalInt.class)) {
+            assertEquals(List.of(java.util.OptionalInt.empty(), java.util.OptionalInt.of(7)), s.toList());
+        }
+        try (var s = mapper.streamFromJsonStrict(
+                new ByteArrayInputStream("null\n1\n".getBytes(StandardCharsets.UTF_8)),
+                io.hyperfoil.tools.jjq.value.JqValue.class)) {
+            assertEquals(java.util.Arrays.asList(
+                    mapper.fromJsonStrict("null", io.hyperfoil.tools.jjq.value.JqValue.class),
+                    io.hyperfoil.tools.jjq.value.JqNumber.of(1)), s.toList());
+        }
+        try (var s = mapper.streamArrayFromJsonStrict(
+                new ByteArrayInputStream("[null,{\"name\":\"a\",\"x\":1}]".getBytes(StandardCharsets.UTF_8)),
+                Point.class)) {
+            assertEquals(java.util.Arrays.asList(null, new Point("a", 1)), s.toList());
+        }
+
+        // Top-level array stream enforces exact maxDepth (counting the enclosing '[')
+        ParseOptions depth1 = ParseOptions.defaults().withMaxDepth(1);
+        assertThrows(io.hyperfoil.tools.jjq.value.JsonParseException.class, () -> {
+            try (var s = mapper.streamArrayFromJsonStrict(
+                    new ByteArrayInputStream("[{\"name\":\"a\",\"x\":1}]".getBytes(StandardCharsets.UTF_8)),
+                    Point.class, depth1)) {
+                s.toList();
+            }
+        });
+        try (var s = mapper.streamArrayFromJsonStrict(
+                new ByteArrayInputStream("[1,2]".getBytes(StandardCharsets.UTF_8)),
+                Integer.class, depth1)) {
+            assertEquals(List.of(1, 2), s.toList());
+        }
+
+        // Mid-stream BOM is rejected (no phantom null record)
+        byte[] bomMid = new byte[12];
+        System.arraycopy("1\n".getBytes(StandardCharsets.UTF_8), 0, bomMid, 0, 2);
+        bomMid[2] = (byte) 0xEF;
+        bomMid[3] = (byte) 0xBB;
+        bomMid[4] = (byte) 0xBF;
+        System.arraycopy("2\n     ".getBytes(StandardCharsets.UTF_8), 0, bomMid, 5, 7);
+        assertThrows(io.hyperfoil.tools.jjq.value.JsonParseException.class, () -> {
+            try (var s = mapper.streamFromJsonStrict(new ByteArrayInputStream(bomMid), Integer.class)) {
+                s.toList();
+            }
+        });
+
+        // Lenient stream fallback must not invoke the same DirectReader twice per record,
+        // and strict partialElementFailure re-validation rebases syntax errors.
+        int[] calls = {0};
+        DirectReader<Elem> fallbackReader = new DirectReader<>() {
+            @Override
+            public Class<Elem> type() { return Elem.class; }
+
+            @Override
+            public Elem read(byte[] json, JqMapper m) {
+                calls[0]++;
+                if (new String(json, StandardCharsets.UTF_8).contains("BAD")) {
+                    throw DirectReadFallbackException.partial(null, new JqMapperException("bind boom"));
+                }
+                throw DirectReadFallbackException.INSTANCE;
+            }
+        };
+        JqMapper custom = JqMapper.builder().registerDirectReader(fallbackReader).build();
+        try (var s = custom.streamFromJson(
+                new ByteArrayInputStream("{\"v\":\"a\"}\n{\"v\":\"b\"}\n".getBytes(StandardCharsets.UTF_8)),
+                Elem.class)) {
+            assertEquals(List.of(new Elem("a"), new Elem("b")), s.toList());
+        }
+        assertEquals(2, calls[0], "DirectReader should run at most once per lenient record");
+
+        String partialErrDoc = "{\"v\":\"ok\"}\n{\"v\":\"BAD\",}\n";
+        io.hyperfoil.tools.jjq.value.JsonParseException rebasedPartial = assertThrows(
+                io.hyperfoil.tools.jjq.value.JsonParseException.class, () -> {
+                    try (var s = custom.streamFromJsonStrict(
+                            new ByteArrayInputStream(partialErrDoc.getBytes(StandardCharsets.UTF_8)),
+                            Elem.class)) {
+                        s.toList();
+                    }
+                });
+        assertEquals(2, rebasedPartial.line());
+    }
+
     /** Minimal TypeReference-alike. */
     private abstract static class TypeRef<T> {
         java.lang.reflect.Type type() {

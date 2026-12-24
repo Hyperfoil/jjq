@@ -2044,6 +2044,7 @@ final class XmlParser {
         int kidCount;
         // Optional open-addressed hash table when kidCount > KID_HASH_THRESHOLD
         int[] kidHash;
+        boolean kidHashActive;
 
         // Text accumulation: 0 = empty, 1 = single clean slice in d, 2 = buffered in textBuf
         int textMode;
@@ -2088,7 +2089,7 @@ final class XmlParser {
             this.nsMark = nsMark;
             this.activePrevKeys = prevKeysFor(name);
             this.kidCount = 0;
-            if (kidHash != null) Arrays.fill(kidHash, -1);
+            this.kidHashActive = false;
             this.textMode = 0;
             this.textLen = 0;
             this.hasNonWs = false;
@@ -2128,7 +2129,7 @@ final class XmlParser {
             }
             // Lookup existing key (linear == / equals scan for small elements, hash index beyond)
             int idx;
-            if (kidHash != null) {
+            if (kidHashActive) {
                 idx = findKidHash(key);
             } else {
                 idx = -1;
@@ -2153,7 +2154,7 @@ final class XmlParser {
             kidKeys[kc] = key;
             kidVals[kc] = child;
             kidCount = kc + 1;
-            if (kidHash != null) {
+            if (kidHashActive) {
                 insertKidHash(key, kc);
             } else if (kidCount > KID_HASH_THRESHOLD) {
                 buildKidHash();
@@ -2175,14 +2176,17 @@ final class XmlParser {
         private void buildKidHash() {
             int cap = 64;
             while (cap < kidCount * 2) cap <<= 1;
-            kidHash = new int[cap];
+            if (kidHash == null || kidHash.length < cap) {
+                kidHash = new int[cap];
+            }
             Arrays.fill(kidHash, -1);
-            int mask = cap - 1;
+            int mask = kidHash.length - 1;
             for (int i = 0; i < kidCount; i++) {
                 int slot = kidKeys[i].hashCode() & mask;
                 while (kidHash[slot] >= 0) slot = (slot + 1) & mask;
                 kidHash[slot] = i;
             }
+            kidHashActive = true;
         }
 
         private int findKidHash(String key) {

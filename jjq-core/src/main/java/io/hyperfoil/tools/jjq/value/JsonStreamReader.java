@@ -78,6 +78,7 @@ public final class JsonStreamReader implements AutoCloseable {
 
     private final InputStream in;
     private final ParseOptions strictOptions; // null => lenient
+    private final ParseOptions recordOptions; // strict per-record options (mid-stream BOM rejected; array depth adjusted)
     private final byte mode;
     private final int maxDepth;
 
@@ -120,6 +121,17 @@ public final class JsonStreamReader implements AutoCloseable {
                      JsonDiagnostics.Position startPosition) {
         this.in = Objects.requireNonNull(in, "in");
         this.strictOptions = strictOptions;
+        if (strictOptions != null) {
+            // Stream-start BOM is handled once by handleLeadingBom/frameLine;
+            // mid-stream BOMs must fail instead of stripping into phantom JqNull.
+            ParseOptions rec = strictOptions.withBomPolicy(ParseOptions.BomPolicy.REJECT);
+            if (mode == MODE_ARRAY && rec.maxDepth() > 1) {
+                rec = rec.withMaxDepth(rec.maxDepth() - 1);
+            }
+            this.recordOptions = rec;
+        } else {
+            this.recordOptions = null;
+        }
         this.mode = mode;
         this.maxDepth = strictOptions != null ? strictOptions.maxDepth() : DEFAULT_MAX_DEPTH;
         this.buf = new byte[Math.max(16, initialBufferSize)];
@@ -145,6 +157,19 @@ public final class JsonStreamReader implements AutoCloseable {
     }
 
     /**
+     * Effective {@link ParseOptions} applied to each individual record framed
+     * by this reader, or {@code null} for lenient readers. Mid-stream BOMs are
+     * rejected (a leading BOM at stream start is handled once during framing)
+     * and top-level array streams reduce {@code maxDepth} by one to account
+     * for the enclosing array.
+     *
+     * @return effective per-record strict options, or {@code null} when lenient
+     */
+    public ParseOptions recordOptions() {
+        return recordOptions;
+    }
+
+    /**
      * Read and parse the next JSON value from the stream, or return
      * {@code null} at end of stream.
      */
@@ -153,12 +178,12 @@ public final class JsonStreamReader implements AutoCloseable {
         byte[] record = Arrays.copyOfRange(buf, frameStart, frameEnd);
         JqValues.JsonByteReader r = parseReader;
         if (r == null) {
-            r = JqValues.newStreamRecordReader(strictOptions);
+            r = JqValues.newStreamRecordReader(recordOptions);
             parseReader = r;
         }
         try {
-            return strictOptions != null
-                    ? JqValues.parseStreamRecordStrict(r, record, strictOptions)
+            return recordOptions != null
+                    ? JqValues.parseStreamRecordStrict(r, record, recordOptions)
                     : JqValues.parseStreamRecordLenient(r, record);
         } catch (IllegalArgumentException e) {
             throw rebaseCurrentRecordError(e);
@@ -178,8 +203,8 @@ public final class JsonStreamReader implements AutoCloseable {
         if (!frameNext()) return null;
         byte[] record = Arrays.copyOfRange(buf, frameStart, frameEnd);
         try {
-            return strictOptions != null
-                    ? JqValues.parseDocumentStrict(record, strictOptions)
+            return recordOptions != null
+                    ? JqValues.parseDocumentStrict(record, recordOptions)
                     : JqValues.parseDocument(record);
         } catch (IllegalArgumentException e) {
             throw rebaseCurrentRecordError(e);
@@ -757,6 +782,11 @@ public final class JsonStreamReader implements AutoCloseable {
     }
 
     private void frameContainer() throws IOException {
+        int maxContainerDepth = mode == MODE_ARRAY ? maxDepth - 1 : maxDepth;
+        if (1 > maxContainerDepth) {
+            throw streamError(pos, "Exceeds depth limit for parsing",
+                    "nesting depth within the configured limit");
+        }
         int depth = 1;
         boolean inString = false;
         boolean escaped = false;
@@ -816,7 +846,7 @@ public final class JsonStreamReader implements AutoCloseable {
                         inString = true;
                         break;
                     } else if (c == '{' || c == '[') {
-                        if (++depth > maxDepth) {
+                        if (++depth > maxContainerDepth) {
                             throw streamError(scan - 1, "Exceeds depth limit for parsing",
                                     "nesting depth within the configured limit");
                         }

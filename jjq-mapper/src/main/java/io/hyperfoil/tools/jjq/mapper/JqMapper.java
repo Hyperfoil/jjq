@@ -2680,6 +2680,7 @@ public final class JqMapper {
         if (type instanceof Class<?> cls) {
             return streamMapped(reader, (Class<T>) cls, strictOptions);
         }
+        ParseOptions recordOptions = strictOptions != null ? reader.recordOptions() : null;
         java.util.Iterator<T> it = new java.util.Iterator<>() {
             private boolean hasBuffered;
             private T buffered;
@@ -2695,11 +2696,18 @@ public final class JqMapper {
                         done = true;
                         return false;
                     }
-                    if (strictOptions == null) {
+                    if (recordOptions == null) {
                         buffered = fromJson(raw, type);
                     } else {
-                        JqValue v = JqValues.parseStrict(raw, strictOptions);
-                        buffered = (v instanceof JqNull) ? null : fromJqValueDocument(v, type);
+                        JqValue v;
+                        try {
+                            v = JqValues.parseStrict(raw, recordOptions);
+                        } catch (IllegalArgumentException e) {
+                            throw reader.rebaseCurrentRecordError(e);
+                        }
+                        buffered = (v instanceof JqNull)
+                                ? (T) TypeConverter.missingValue(type)
+                                : fromJqValueDocument(v, type);
                     }
                     hasBuffered = true;
                     return true;
@@ -2729,9 +2737,11 @@ public final class JqMapper {
                 });
     }
 
+    @SuppressWarnings("unchecked")
     private <T> java.util.stream.Stream<T> streamMapped(JsonStreamReader reader, Class<T> type,
                                                         ParseOptions strictOptions) {
         java.util.Objects.requireNonNull(type, "type");
+        ParseOptions recordOptions = strictOptions != null ? reader.recordOptions() : null;
         // Readers decode bytes without parse options and cannot strip root
         // envelopes: only non-unwrapping streams with default options use
         // them (resolveDirectReader still gates custom mapper options).
@@ -2739,6 +2749,8 @@ public final class JqMapper {
                 || strictOptions.equals(ParseOptions.defaults());
         DirectReader<T> direct = !unwrapRootValue && defaultStreamOptions
                 ? resolveDirectReader(type) : null;
+        boolean directConverterNull = !unwrapRootValue
+                && isDirectTypeConverterClass(type, TypeConverter.resolveKind(type, type));
         java.util.Iterator<T> it = new java.util.Iterator<>() {
             private boolean hasBuffered;
             private T buffered;
@@ -2761,25 +2773,45 @@ public final class JqMapper {
                             return true;
                         } catch (DirectReadFallbackException e) {
                             if (e.partialElementFailure() != null) {
-                                if (strictOptions == null) {
+                                if (recordOptions == null) {
                                     JqValues.parse(raw);
                                 } else {
-                                    JqValues.parseStrict(raw);
+                                    try {
+                                        JqValues.parseStrict(raw, recordOptions);
+                                    } catch (IllegalArgumentException parseErr) {
+                                        throw reader.rebaseCurrentRecordError(parseErr);
+                                    }
                                 }
                                 throw e.partialElementFailure();
                             }
                             // Fall through to standard path below.
                         } catch (IllegalArgumentException e) {
-                            if (strictOptions != null) throw e;
+                            if (recordOptions != null) {
+                                throw reader.rebaseCurrentRecordError(e);
+                            }
                             // Lenient quirk: fall through to lenient parse.
                         }
                     }
-                    if (strictOptions == null) {
-                        buffered = fromJson(raw, type);
+                    if (recordOptions == null) {
+                        // Avoid re-invoking the same DirectReader after it already fell back.
+                        buffered = direct != null
+                                ? fromJqValue(JqValues.parse(raw), type)
+                                : fromJson(raw, type);
                     } else {
                         // Caller-supplied options win over the mapper's.
-                        JqValue v = JqValues.parseStrict(raw, strictOptions);
-                        buffered = (v instanceof JqNull) ? null : fromJqValueDocument(v, type);
+                        JqValue v;
+                        try {
+                            v = JqValues.parseStrict(raw, recordOptions);
+                        } catch (IllegalArgumentException e) {
+                            throw reader.rebaseCurrentRecordError(e);
+                        }
+                        if (v instanceof JqNull) {
+                            buffered = directConverterNull
+                                    ? fromJqValue(v, type)
+                                    : (T) TypeConverter.missingValue(type);
+                        } else {
+                            buffered = fromJqValueDocument(v, type);
+                        }
                     }
                     hasBuffered = true;
                     return true;

@@ -886,19 +886,21 @@ public final class JqProgram {
                              io.hyperfoil.tools.jjq.value.JsonStreamReader.LineErrorHandler onError)
             throws java.io.IOException {
         Objects.requireNonNull(output, "output");
+        io.hyperfoil.tools.jjq.value.ParseOptions recordOptions =
+                strictOptions != null ? reader.recordOptions() : null;
         BytePathPlan plan = this.bytePathPlan;
         boolean legacy = shape != ProgramShape.IDENTITY && plan != null && plan.kind != null;
         boolean composable = shape != ProgramShape.IDENTITY && plan != null && plan.hasComposable();
-        boolean strictSingleWalk = strictOptions != null
+        boolean strictSingleWalk = recordOptions != null
                 && shape != ProgramShape.IDENTITY
                 && plan != null
                 && plan.hasStrictExtract()
-                && (strictOptions.duplicatePolicy()
+                && (recordOptions.duplicatePolicy()
                         == io.hyperfoil.tools.jjq.value.ParseOptions.DuplicatePolicy.REJECT
                     || !JqValues.hasActiveStrictKernel());
-        boolean fastLenient = strictOptions == null && (legacy || composable);
-        boolean fastStrict = strictOptions != null
-                && supportsStrictFastPath(strictOptions)
+        boolean fastLenient = recordOptions == null && (legacy || composable);
+        boolean fastStrict = recordOptions != null
+                && supportsStrictFastPath(recordOptions)
                 && (strictSingleWalk || legacy || composable);
         VirtualMachine vm = null;
         io.hyperfoil.tools.jjq.value.StrictExtractPlan.Session strictSession =
@@ -939,7 +941,7 @@ public final class JqProgram {
                     throw e;
                 }
                 if (raw == null) return;
-                if (strictOptions == null) {
+                if (recordOptions == null) {
                     if (legacy) {
                         JqValue extracted;
                         try {
@@ -994,19 +996,19 @@ public final class JqProgram {
                     List<JqValue> values = null;
                     try {
                         if (strictSingleWalk) {
-                            extracted = plan.extractStrict(raw, 0, raw.length, strictOptions, strictSession);
+                            extracted = plan.extractStrict(raw, 0, raw.length, recordOptions, strictSession);
                         } else {
                             if (legacy) {
                                 JqValue candidate = plan.execute(raw, 0, raw.length);
                                 if (candidate != null
-                                        && JqValues.strictValidate(raw, 0, raw.length, strictOptions)) {
+                                        && JqValues.strictValidate(raw, 0, raw.length, recordOptions)) {
                                     extracted = candidate;
                                 }
                             }
                             if (extracted == null && composable) {
                                 List<JqValue> candidate = plan.emitValues(raw, 0, raw.length, 0);
                                 if (candidate != null
-                                        && JqValues.strictValidate(raw, 0, raw.length, strictOptions)) {
+                                        && JqValues.strictValidate(raw, 0, raw.length, recordOptions)) {
                                     values = candidate;
                                 }
                             }
@@ -1024,7 +1026,7 @@ public final class JqProgram {
                     }
                     JqValue val;
                     try {
-                        val = JqValues.parseStrict(raw, strictOptions);
+                        val = JqValues.parseStrict(raw, recordOptions);
                     } catch (IllegalArgumentException e) {
                         IllegalArgumentException rebased = reader.rebaseCurrentRecordError(e);
                         if (onError != null) {
@@ -1287,6 +1289,9 @@ public final class JqProgram {
         io.hyperfoil.tools.jjq.value.OnDemandPlan.Session session = plan.newByteSession();
         byte[] buf = Thread.currentThread().isVirtual()
                 ? new byte[STREAM_BUFFER_SIZE] : STREAM_BUFFER.get();
+        io.hyperfoil.tools.jjq.value.ParseOptions midStreamOptions = strictOptions != null
+                ? strictOptions.withBomPolicy(io.hyperfoil.tools.jjq.value.ParseOptions.BomPolicy.REJECT)
+                : null;
         int pos = 0;
         int limit = 0;
         JsonDiagnostics.Position bufPosition = JsonDiagnostics.Position.START;
@@ -1312,12 +1317,15 @@ public final class JqProgram {
             }
             if (atStart && buf[pos] == (byte) 0xEF) {
                 // Leading BOM (possibly split across reads): let the framed
-                // reader preserve exact BOM policy handling.
+                // reader preserve exact BOM policy handling only at stream byte 0.
                 JsonDiagnostics.Position tailPosition =
                         JsonDiagnostics.advance(buf, 0, pos, bufPosition);
                 java.io.InputStream tail = new java.io.SequenceInputStream(
                         new java.io.ByteArrayInputStream(buf, pos, limit - pos), in);
-                applyBufferedTail(tail, out, strictOptions, tailPosition);
+                io.hyperfoil.tools.jjq.value.ParseOptions tailOpts =
+                        (pos == 0 && bufPosition.line() == 1 && bufPosition.column() == 1)
+                                ? strictOptions : midStreamOptions;
+                applyBufferedTail(tail, out, tailOpts, tailPosition);
                 return;
             }
             boolean midBom = !atStart && buf[pos] == (byte) 0xEF;
@@ -1330,7 +1338,7 @@ public final class JqProgram {
                             previousOutput, session, !eof, endOut);
                 } else {
                     count = plan.emitToBytesStrictAndGetEnd(buf, pos, limit - pos, out,
-                            previousOutput, strictOptions, session, !eof, endOut);
+                            previousOutput, midStreamOptions, session, !eof, endOut);
                 }
                 if (count >= 0) {
                     int end = endOut[0];
@@ -1349,7 +1357,7 @@ public final class JqProgram {
                     JsonDiagnostics.Position tailPosition =
                             JsonDiagnostics.advance(buf, 0, pos, bufPosition);
                     java.io.InputStream tail = new java.io.ByteArrayInputStream(buf, pos, limit - pos);
-                    applyBufferedTail(tail, out, strictOptions, tailPosition);
+                    applyBufferedTail(tail, out, atStart ? strictOptions : midStreamOptions, tailPosition);
                     return;
                 }
                 recordEnd = findStreamRecordEnd(buf, pos, limit, bufPosition);
@@ -1360,7 +1368,7 @@ public final class JqProgram {
                     JsonDiagnostics.Position tailPosition =
                             JsonDiagnostics.advance(buf, 0, pos, bufPosition);
                     java.io.InputStream tail = new java.io.ByteArrayInputStream(buf, pos, limit - pos);
-                    applyBufferedTail(tail, out, strictOptions, tailPosition);
+                    applyBufferedTail(tail, out, atStart ? strictOptions : midStreamOptions, tailPosition);
                     return;
                 }
                 int rem = limit - pos;
@@ -1386,7 +1394,8 @@ public final class JqProgram {
                 }
                 continue;
             }
-            processStreamFallbackRecord(buf, pos, recordEnd, out, strictOptions, bufPosition);
+            processStreamFallbackRecord(buf, pos, recordEnd, out,
+                    atStart ? strictOptions : midStreamOptions, bufPosition);
             pos = recordEnd;
             atStart = false;
         }
@@ -1440,30 +1449,32 @@ public final class JqProgram {
                                         io.hyperfoil.tools.jjq.value.JsonStreamReader.LineErrorHandler onError)
             throws java.io.IOException {
         Objects.requireNonNull(out, "out");
+        io.hyperfoil.tools.jjq.value.ParseOptions recordOptions =
+                strictOptions != null ? reader.recordOptions() : null;
         BytePathPlan plan = this.bytePathPlan;
-        boolean strictSingleWalk = strictOptions != null
+        boolean strictSingleWalk = recordOptions != null
                 && shape != ProgramShape.IDENTITY
                 && plan != null
                 && plan.hasStrictExtract()
-                && supportsStrictFastPath(strictOptions)
-                && (strictOptions.duplicatePolicy()
+                && supportsStrictFastPath(recordOptions)
+                && (recordOptions.duplicatePolicy()
                         == io.hyperfoil.tools.jjq.value.ParseOptions.DuplicatePolicy.REJECT
                     || !JqValues.hasActiveStrictKernel());
-        boolean fastLenient = strictOptions == null
+        boolean fastLenient = recordOptions == null
                 && shape != ProgramShape.IDENTITY
                 && plan != null && plan.hasComposable();
-        boolean fastStrict = strictOptions != null
+        boolean fastStrict = recordOptions != null
                 && !strictSingleWalk
                 && shape != ProgramShape.IDENTITY
                 && plan != null && plan.hasComposable()
-                && supportsStrictFastPath(strictOptions);
+                && supportsStrictFastPath(recordOptions);
         io.hyperfoil.tools.jjq.value.StrictExtractPlan.Session strictSession =
                 strictSingleWalk ? plan.newStrictSession() : null;
         io.hyperfoil.tools.jjq.value.OnDemandPlan.Session session =
                 (fastLenient || fastStrict) ? plan.newByteSession() : null;
         io.hyperfoil.tools.jjq.value.JsonStreamReader.SliceConsumer sliceHandler = (data, off, len) -> {
             if (strictSingleWalk) {
-                if (plan.emitStrictToBytes(data, off, len, strictOptions, out, strictSession)) {
+                if (plan.emitStrictToBytes(data, off, len, recordOptions, out, strictSession)) {
                     return;
                 }
             } else if (fastLenient || fastStrict) {
@@ -1473,7 +1484,7 @@ public final class JqProgram {
                     emitted = fastLenient
                             ? plan.emitToBytes(data, off, len, out, previousOutput, session)
                             : plan.emitToBytesStrict(data, off, len, out, previousOutput,
-                                    strictOptions, session);
+                                    recordOptions, session);
                 } catch (IllegalArgumentException e) {
                     IllegalArgumentException rebased = reader.rebaseCurrentRecordError(e);
                     if (onError != null) {
@@ -1486,9 +1497,9 @@ public final class JqProgram {
             }
             JqValue value;
             try {
-                value = strictOptions == null
+                value = recordOptions == null
                         ? JqValues.parse(data, off, len)
-                        : JqValues.parseStrict(data, off, len, strictOptions);
+                        : JqValues.parseStrict(data, off, len, recordOptions);
             } catch (IllegalArgumentException e) {
                 IllegalArgumentException rebased = reader.rebaseCurrentRecordError(e);
                 if (onError != null) {

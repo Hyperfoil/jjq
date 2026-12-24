@@ -178,4 +178,34 @@ class LexerTest {
         assertEquals(TokenType.AS, tokens.get(4).type());
         assertEquals(TokenType.VARIABLE, tokens.get(5).type());
     }
+
+    @Test
+    void testNestedInterpolationWithParensAndStrictValidation() {
+        // Nested string interpolation containing parenthesized expressions
+        assertEquals(io.hyperfoil.tools.jjq.value.JqString.of("ok"),
+                io.hyperfoil.tools.jjq.JqProgram.compile("\"\\( ( \"\\(.)\" ) )\"")
+                        .apply(io.hyperfoil.tools.jjq.value.JqString.of("ok")));
+        assertEquals(io.hyperfoil.tools.jjq.value.JqString.of("abokcd"),
+                io.hyperfoil.tools.jjq.JqProgram.compile("\"a\\( (\"b\\( (.) )c\") )d\"")
+                        .apply(io.hyperfoil.tools.jjq.value.JqString.of("ok")));
+
+        // Malformed unicode escapes throw LexerException (never NumberFormatException)
+        for (String badEsc : new String[]{"\"\\uGGGG\"", "\"\\u+041\"", "\"\\u-041\"", "\"\\u12\""}) {
+            assertThrows(LexerException.class, () -> tokenize(badEsc), badEsc);
+        }
+
+        // Bare exponent and non-ASCII digits throw LexerException
+        for (String badNum : new String[]{"1e", "1E+", "1e-", "\u0661\u0662\u0663"}) {
+            assertThrows(LexerException.class, () -> tokenize(badNum), badNum);
+        }
+
+        // Raw newline inside a string advances line/column for subsequent tokens
+        var tokens = tokenize("\"a\nb\" .x");
+        assertEquals(TokenType.STRING, tokens.get(0).type());
+        assertEquals(1, tokens.get(0).line());
+        assertEquals(TokenType.DOT, tokens.get(1).type());
+        assertEquals("x", tokens.get(1).value());
+        assertEquals(2, tokens.get(1).line());
+        assertEquals(4, tokens.get(1).column());
+    }
 }
