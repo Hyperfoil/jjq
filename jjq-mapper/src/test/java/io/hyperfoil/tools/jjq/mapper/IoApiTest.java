@@ -293,6 +293,26 @@ class IoApiTest {
         assertEquals(2, rebasedPartial.line());
     }
 
+    public record CyclicNode(CyclicNode next) {}
+
+    @Test
+    void cyclicRecordEnforcesMaxDepthWithoutStackOverflow() {
+        JqMapper shallow = JqMapper.builder()
+                .parseOptions(ParseOptions.defaults().withMaxDepth(4))
+                .build();
+        String ok = "{\"next\":{\"next\":{\"next\":{\"next\":null}}}}";
+        org.junit.jupiter.api.Assertions.assertNotNull(shallow.fromJsonStrict(ok, CyclicNode.class));
+
+        String tooDeep = "{\"next\":".repeat(5) + "null" + "}".repeat(5);
+        assertThrows(io.hyperfoil.tools.jjq.value.JsonParseException.class,
+                () -> shallow.fromJsonStrict(tooDeep, CyclicNode.class));
+
+        // Even default maxDepth (1000) stops deep cyclic payloads before StackOverflowError
+        String veryDeep = "{\"next\":".repeat(1_050) + "null" + "}".repeat(1_050);
+        assertThrows(io.hyperfoil.tools.jjq.value.JsonParseException.class,
+                () -> mapper.fromJsonStrict(veryDeep, CyclicNode.class));
+    }
+
     /** Minimal TypeReference-alike. */
     private abstract static class TypeRef<T> {
         java.lang.reflect.Type type() {

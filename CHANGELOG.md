@@ -104,6 +104,21 @@
     re-validation, aligned `JqNull` streaming binding with `fromJsonStrict` (`Optional` /
     `OptionalInt` / `JqValue`), and avoided running `DirectReader` twice on lenient stream
     fallback.
+- Parser security and DoS hardening across modules:
+  - `jjq-core`: added a `256`-level nesting depth guard, iterative balanced folding for
+    long flat `|` / `,` chains, and safe `BigDecimal` digit-length bounds in jq
+    `Parser`; enforced combined object+array `maxDepth` across `JqCursor` (`beginObject`,
+    `beginArray`, `skipUnknownField`) so direct readers and cyclic `@JqMapped` types cannot
+    bypass depth limits; capped static `INTERN_SLOTS` key caching at `256` bytes and
+    skipped interning unterminated keys; added a per-JVM randomized hash seed (and full
+    middle-word hashing for keys > 24 bytes in `TapeParser`) across duplicate-key tables;
+    and fixed `int`-overflow capacity doubling in `JsonChunkReader` key/duplicate buffers.
+  - `jjq-yaml`: added a total expanded-entry budget alongside `maxAliasExpansion` to stop
+    wide scalar-only anchor amplification bombs, and bounded `BigDecimal` construction on
+    extreme exponents / digit runs.
+  - `jjq-xml`: promoted `XmlParser` duplicate-attribute checks past 16 attributes to a
+    reusable per-frame open-addressed hash set (fixing `O(N²)` attribute DoS) and bounded
+    `BigDecimal` coercion under `XmlOptions.COERCE_NUMBERS`.
 
 ## [Unreleased] - 0.3.1
 

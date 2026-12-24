@@ -604,7 +604,7 @@ final class XmlParser {
         String elemName = resolveChildName(parent, nameStart, nameEnd);
         Frame targetFrame = ensureFrame(depth);
         String[] specKeys = targetFrame.prevKeysFor(elemName);
-        targetFrame.attrCount = 0;
+        targetFrame.clearAttrs();
         openNsCount = 0;
         openSpecMatched = specKeys != null;
 
@@ -646,7 +646,7 @@ final class XmlParser {
             } else {
                 built = buildAttrOnlyObject(targetFrame, elemName, specKeys);
             }
-            targetFrame.attrCount = 0;
+            targetFrame.clearAttrs();
             nsStackSize = nsMark;
             if (parent == null) {
                 return JqObject.of(elemName, built);
@@ -891,13 +891,10 @@ final class XmlParser {
 
         if (!matchedSpec) {
             openSpecMatched = false;
-            // Duplicate attribute check (skipped when every attr matches a previously validated schema)
-            String[] aKeys = frame.attrKeys;
-            for (int i = 0; i < curCount; i++) {
-                String existing = aKeys[i];
-                if (existing == key || existing.equals(key)) {
-                    throw error("Duplicate attribute: " + key.substring(1), attrStart);
-                }
+            // Duplicate attribute check (skipped when every attr matches a previously validated schema).
+            // Linear scan for <= ATTR_HASH_THRESHOLD attrs; promoted open-addressed hash set beyond.
+            if (!frame.checkAndRecordAttr(key, curCount)) {
+                throw error("Duplicate attribute: " + key.substring(1), attrStart);
             }
         }
 
@@ -1770,6 +1767,10 @@ final class XmlParser {
         // Pure integer fast path
         if (i == end) {
             if (overflow) {
+                if (len > 1_000) {
+                    return allowDeferred ? JqString.deferredBytes(buf, start, end, false)
+                            : JqString.of(new String(buf, start, len, StandardCharsets.UTF_8));
+                }
                 return JqNumber.of(new BigDecimal(new String(buf, start, len, StandardCharsets.ISO_8859_1)));
             }
             if (sigDigits == 19 && neg && acc == Long.MIN_VALUE) {
@@ -1830,6 +1831,10 @@ final class XmlParser {
         String raw = new String(buf, start, len, StandardCharsets.ISO_8859_1);
         double dv = Double.parseDouble(raw);
         if (Double.isInfinite(dv)) {
+            if (exceedsSafeDecimalBounds(raw)) {
+                return allowDeferred ? JqString.deferredBytes(buf, start, end, false)
+                        : JqString.of(raw);
+            }
             try {
                 return JqNumber.of(new BigDecimal(raw));
             } catch (NumberFormatException e) {
@@ -1838,6 +1843,27 @@ final class XmlParser {
             }
         }
         return JqNumber.of(dv);
+    }
+
+    private static boolean exceedsSafeDecimalBounds(String raw) {
+        int len = raw.length();
+        if (len > 1_000) return true;
+        int eIdx = raw.indexOf('e');
+        if (eIdx < 0) eIdx = raw.indexOf('E');
+        if (eIdx >= 0) {
+            int p = eIdx + 1;
+            if (p < len && (raw.charAt(p) == '+' || raw.charAt(p) == '-')) p++;
+            while (p + 1 < len && raw.charAt(p) == '0') p++;
+            if (len - p > 5) return true;
+            long exp = 0;
+            for (int i = p; i < len; i++) {
+                int d = raw.charAt(i) - '0';
+                if (d < 0 || d > 9) return true;
+                exp = exp * 10 + d;
+            }
+            if (exp > 10_000) return true;
+        }
+        return false;
     }
 
     // ========================================================================
@@ -2037,6 +2063,12 @@ final class XmlParser {
         String[] attrKeys;
         JqValue[] attrVals;
         int attrCount;
+        // Optional open-addressed hash set when attrCount >= ATTR_HASH_THRESHOLD
+        private static final int ATTR_HASH_THRESHOLD = 16;
+        private static final int ATTR_HASH_SEED = new java.util.Random().nextInt();
+        String[] attrHashKeys;
+        int attrHashSize;
+        boolean attrHashActive;
 
         // Flat child arrays (kidVals holds JqValue or JqArray.ArrayBuilder)
         String[] kidKeys;
@@ -2077,9 +2109,96 @@ final class XmlParser {
             }
         }
 
-        void reset(String name, int nameStart, int nameEnd, int nsMark) {
+        void clearAttrs() {
             this.attrCount = 0;
+            this.attrHashActive = false;
+            this.attrHashSize = 0;
+        }
+
+        void reset(String name, int nameStart, int nameEnd, int nsMark) {
+            clearAttrs();
             resetKeepAttrs(name, nameStart, nameEnd, nsMark);
+        }
+
+        /**
+         * Check whether {@code key} duplicates an existing attribute in {@code attrKeys[0..curCount-1]}
+         * and record it in the promoted hash set once {@code curCount >= ATTR_HASH_THRESHOLD}.
+         * Returns {@code true} if unique, {@code false} if duplicate.
+         */
+        boolean checkAndRecordAttr(String key, int curCount) {
+            if (!attrHashActive) {
+                if (curCount < ATTR_HASH_THRESHOLD) {
+                    String[] aKeys = this.attrKeys;
+                    for (int i = 0; i < curCount; i++) {
+                        String existing = aKeys[i];
+                        if (existing == key || existing.equals(key)) return false;
+                    }
+                    return true;
+                }
+                buildAttrHash(curCount);
+            }
+            return insertAttrHash(key);
+        }
+
+        private void buildAttrHash(int count) {
+            int cap = 64;
+            while (cap < count * 2) cap <<= 1;
+            String[] table = this.attrHashKeys;
+            if (table == null || table.length < cap) {
+                table = new String[cap];
+                this.attrHashKeys = table;
+            } else {
+                Arrays.fill(table, null);
+            }
+            int mask = table.length - 1;
+            String[] aKeys = this.attrKeys;
+            for (int i = 0; i < count; i++) {
+                String k = aKeys[i];
+                int slot = attrMix(k) & mask;
+                while (table[slot] != null) slot = (slot + 1) & mask;
+                table[slot] = k;
+            }
+            this.attrHashSize = count;
+            this.attrHashActive = true;
+        }
+
+        private boolean insertAttrHash(String key) {
+            String[] table = this.attrHashKeys;
+            if ((attrHashSize + 1) * 4 >= table.length * 3) {
+                String[] grown = new String[table.length << 1];
+                int gMask = grown.length - 1;
+                for (String existing : table) {
+                    if (existing != null) {
+                        int s = attrMix(existing) & gMask;
+                        while (grown[s] != null) s = (s + 1) & gMask;
+                        grown[s] = existing;
+                    }
+                }
+                table = grown;
+                this.attrHashKeys = grown;
+            }
+            int mask = table.length - 1;
+            int slot = attrMix(key) & mask;
+            while (true) {
+                String existing = table[slot];
+                if (existing == null) {
+                    table[slot] = key;
+                    attrHashSize++;
+                    return true;
+                }
+                if (existing == key || existing.equals(key)) {
+                    return false;
+                }
+                slot = (slot + 1) & mask;
+            }
+        }
+
+        private static int attrMix(String key) {
+            int h = key.hashCode() ^ ATTR_HASH_SEED;
+            h ^= h >>> 16;
+            h *= 0x7FEB352D;
+            h ^= h >>> 15;
+            return h;
         }
 
         void resetKeepAttrs(String name, int nameStart, int nameEnd, int nsMark) {

@@ -424,7 +424,7 @@ final class StrictByteValidator {
     private static final int DUP_TABLE_DEPTHS = 32;
     private static final int DUP_TABLE_MAX_CACHED = 4096;
     private static final int DUP_SCHEMA_MAX_KEYS = 512;
-    private static final long HASH_SEED = 0x517CC1B727220A95L;
+    private static final long HASH_SEED = JqValues.DUP_HASH_SEED;
     private static final long HASH_MULT = 0x9E3779B97F4A7C15L;
 
     static final class DupScratch {

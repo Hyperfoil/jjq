@@ -223,4 +223,50 @@ class ParserTest {
         var expr = parse("label $out | .foo");
         assertInstanceOf(LabelExpr.class, expr);
     }
+
+    @Test
+    void testFlatChainsAndDepthAndBigDecimalHardening() {
+        // Long flat pipe chain (5,000 pipes) parses, compiles, and evaluates without StackOverflowError
+        StringBuilder pipes = new StringBuilder(".");
+        for (int i = 0; i < 5_000; i++) pipes.append(" | .");
+        assertEquals(io.hyperfoil.tools.jjq.value.JqNumber.of(42),
+                io.hyperfoil.tools.jjq.JqProgram.compile(pipes.toString())
+                        .apply(io.hyperfoil.tools.jjq.value.JqNumber.of(42)));
+
+        // Long flat comma chain (3,000 items) parses, compiles, and evaluates without StackOverflowError
+        StringBuilder commas = new StringBuilder("0");
+        for (int i = 1; i < 3_000; i++) commas.append(", ").append(i);
+        var commaOut = io.hyperfoil.tools.jjq.JqProgram.compile(commas.toString())
+                .applyAll(io.hyperfoil.tools.jjq.value.JqNull.NULL);
+        assertEquals(3_000, commaOut.size());
+        assertEquals(2_999L, commaOut.get(2_999).longValue());
+
+        // Long pipe chain inside object value
+        StringBuilder objPipes = new StringBuilder("{a: .");
+        for (int i = 0; i < 500; i++) objPipes.append(" | .");
+        objPipes.append('}');
+        assertEquals("{\"a\":7}", io.hyperfoil.tools.jjq.JqProgram.compile(objPipes.toString())
+                .apply(io.hyperfoil.tools.jjq.value.JqNumber.of(7)).toJsonString());
+
+        // Deep nesting hits ParseException cleanly instead of StackOverflowError
+        for (String deep : new String[]{
+                "(".repeat(400) + "." + ")".repeat(400),
+                "[".repeat(400) + "." + "]".repeat(400),
+                "-".repeat(400) + "1",
+                ".a".repeat(400),
+                "try ".repeat(400) + ".",
+                ". as " + "[".repeat(400) + "$x" + "]".repeat(400) + " | $x"
+        }) {
+            assertThrows(ParseException.class, () -> parse(deep), "expected ParseException for deep expr");
+        }
+
+        // Huge digit runs do not hang BigDecimal; short scientific literals preserve exact jq parity
+        var sciExpr = assertTimeoutPreemptively(java.time.Duration.ofSeconds(1),
+                () -> parse("1E-999999999"));
+        assertInstanceOf(LiteralExpr.class, sciExpr);
+        assertEquals("1E-999999999", ((LiteralExpr) sciExpr).value().toJsonString());
+        var hugeIntExpr = assertTimeoutPreemptively(java.time.Duration.ofSeconds(1),
+                () -> parse("9".repeat(5_000)));
+        assertInstanceOf(LiteralExpr.class, hugeIntExpr);
+    }
 }

@@ -248,11 +248,20 @@ public final class JqValues {
      * as a single atomic reference. Concurrent writes to the same slot are benign
      * (worst case: one write is lost, no corruption or torn reads).
      */
+    // Per-JVM randomized hash seed for duplicate-key open-addressed tables
+    // (breaks offline hash-flooding attacks without affecting deterministic
+    // compile-time hashFieldName() constants; avoids SecureRandom for GraalVM).
+    static final long DUP_HASH_SEED = new java.util.Random().nextLong() | 1L;
+    private static final int DUP_HASH_SEED_32 = (int) (DUP_HASH_SEED ^ (DUP_HASH_SEED >>> 32));
+    /** Maximum key length (in bytes/chars) eligible for static INTERN_SLOTS caching. */
+    private static final int INTERN_MAX_KEY_LEN = 256;
+
     public static String internFieldName(String name) {
         return internFieldName(name, internL1());
     }
 
     static String internFieldName(String name, InternSlot[] l1) {
+        if (name.length() > INTERN_MAX_KEY_LEN) return name;
         int hash = hashKeyString(name);
         // L1 lookup (platform thread-local, skipped on virtual threads -> L2 directly)
         if (l1 != null) {
@@ -2561,6 +2570,7 @@ public final class JqValues {
         /** True once a missing delimiter poisoned the cursor for fallback. */
         private boolean malformed;
         private int objectDepth;
+        private int arrayDepth;
         private long longHolder;
         private int intHolder;
         private boolean boolHolder;
@@ -2635,8 +2645,10 @@ public final class JqValues {
             JsonByteReader r = this.r;
             r.skipWs();
             if (r.pos >= r.end || (r.data[r.pos] & 0xFF) != '[') return false;
+            if (objectDepth + arrayDepth >= r.maxDepth) return false;
             r.pos++;
             arrayCommaRequired = false;
+            arrayDepth++;
             return true;
         }
 
@@ -2658,6 +2670,7 @@ public final class JqValues {
             r.skipWs();
             if (r.pos < r.end && (r.data[r.pos] & 0xFF) == ']') {
                 r.pos++;
+                if (arrayDepth > 0) arrayDepth--;
                 // A completed array restores the separator expectation an
                 // ENCLOSING array loop suspended when it entered this value:
                 // nested collection-field decodes run on the same cursor,
@@ -2697,6 +2710,7 @@ public final class JqValues {
             JsonByteReader r = this.r;
             r.skipWs();
             if (r.pos >= r.end || (r.data[r.pos] & 0xFF) != '{') return false;
+            if (objectDepth + arrayDepth >= r.maxDepth) return false;
             r.pos++;
             commaRequired = false;
             positionalHint = 0;
@@ -3080,7 +3094,7 @@ public final class JqValues {
                 u.deepCounts[depth] = count + 1;
             }
             if (!expectColon()) return false;
-            return skipStrictValue(depth);
+            return skipStrictValue(depth + arrayDepth);
         }
 
         private static boolean sameSpan(byte[] d, long packed, int start, int len) {
@@ -5319,7 +5333,7 @@ public final class JqValues {
         long[] grown = new long[slots.length * 2];
         int mask = grown.length - 1;
         for (int i = 0; i <= count; i++) {
-            int hash = JqObject.mix(keys[i].hashCode());
+            int hash = JqObject.mix(keys[i].hashCode() ^ DUP_HASH_SEED_32);
             int slot = hash & mask;
             while (grown[slot] != 0) slot = (slot + 1) & mask;
             grown[slot] = ((long) hash << 32) | (i + 1);
@@ -5653,7 +5667,7 @@ public final class JqValues {
                 }
                 if (exemptShape == null) {
                     if (dupSlots != null) {
-                        int hash = JqObject.mix(key.hashCode());
+                        int hash = JqObject.mix(key.hashCode() ^ DUP_HASH_SEED_32);
                         int mask = dupSlots.length - 1;
                         int slot = hash & mask;
                         while (true) {
@@ -5699,7 +5713,7 @@ public final class JqValues {
                             }
                             int mask = dupSlots.length - 1;
                             for (int i = 0; i <= count; i++) {
-                                int hash = JqObject.mix(keys[i].hashCode());
+                                int hash = JqObject.mix(keys[i].hashCode() ^ DUP_HASH_SEED_32);
                                 int slot = hash & mask;
                                 while (dupSlots[slot] != 0) slot = (slot + 1) & mask;
                                 dupSlots[slot] = ((long) hash << 32) | (i + 1);
@@ -5947,7 +5961,10 @@ public final class JqValues {
     /** Cold path: escape inside the key. Kept out of the scan loop. */
     private static String internKeyEscaped(JsonByteReader r, int start) {
         r.pos = start - 1;
-        return internFieldName(parseStringRawBytes(r));
+        String raw = parseStringRawBytes(r);
+        // Never pin unterminated keys into static INTERN_SLOTS before caller reports error.
+        if (r.pos > r.end) return raw;
+        return internFieldName(raw, r.readerL1());
     }
 
     /**
@@ -6040,6 +6057,9 @@ public final class JqValues {
     /** Path for keys >= 8 bytes: w0 (0..7), w1 (8..15 if len > 16), wLast (len-8..len-1), and middle if len > 24. */
     private static String internLongKey(byte[] data, int start, int end, long w0, InternSlot[] l1) {
         int keyLen = end - start;
+        if (keyLen > INTERN_MAX_KEY_LEN) {
+            return new String(data, start, keyLen, java.nio.charset.StandardCharsets.UTF_8);
+        }
         long wLast = SwarUtil.loadLong(data, end - 8);
         long w1 = keyLen > 16 ? SwarUtil.loadLong(data, start + 8) : 0L;
         int hash = hashKeyWords(w0, w1, wLast, keyLen);

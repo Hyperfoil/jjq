@@ -13,7 +13,10 @@ import java.util.ArrayList;
 import java.util.List;
 
 public final class Parser {
+    private static final int MAX_PARSE_DEPTH = 256;
+    private static final int BALANCED_CHAIN_THRESHOLD = 32;
     private int destrCounter = 0;
+    private int depth = 0;
     // Precedence levels (low to high)
     private static final int PREC_PIPE = 1;
     private static final int PREC_COMMA = 2;
@@ -49,28 +52,38 @@ public final class Parser {
         return expr;
     }
 
-    private JqExpr parseExpr(int minPrec) {
-        JqExpr left = parsePrefixExpr();
-        outer:
-        while (true) {
-            // Handle postfix ? and continued postfix operations before checking infix
-            while (peek().type() == TokenType.QUESTION
-                    || (peek().type() == TokenType.DOT && peekIsPostfixDot())
-                    || peek().type() == TokenType.LBRACKET) {
-                if (peek().type() == TokenType.QUESTION) {
-                    advance();
-                    left = new OptionalExpr(left);
-                } else {
-                    left = parsePostfix(left);
-                }
-            }
-            Token t = peek();
-            int prec = infixPrecedence(t);
-            if (prec < minPrec) break;
-
-            left = parseInfixExpr(left, prec, t);
+    private void enterDepth() {
+        if (++depth > MAX_PARSE_DEPTH) {
+            throw new ParseException("Expression exceeds maximum nesting depth (" + MAX_PARSE_DEPTH + ")", peek());
         }
-        return left;
+    }
+
+    private JqExpr parseExpr(int minPrec) {
+        enterDepth();
+        try {
+            JqExpr left = parsePrefixExpr();
+            while (true) {
+                // Handle postfix ? and continued postfix operations before checking infix
+                while (peek().type() == TokenType.QUESTION
+                        || (peek().type() == TokenType.DOT && peekIsPostfixDot())
+                        || peek().type() == TokenType.LBRACKET) {
+                    if (peek().type() == TokenType.QUESTION) {
+                        advance();
+                        left = new OptionalExpr(left);
+                    } else {
+                        left = parsePostfix(left);
+                    }
+                }
+                Token t = peek();
+                int prec = infixPrecedence(t);
+                if (prec < minPrec) break;
+
+                left = parseInfixExpr(left, prec, t);
+            }
+            return left;
+        } finally {
+            depth--;
+        }
     }
 
     private int infixPrecedence(Token t) {
@@ -92,11 +105,73 @@ public final class Parser {
         };
     }
 
+    private static boolean isAssignToken(TokenType type) {
+        return switch (type) {
+            case ASSIGN, UPDATE_ASSIGN, PLUS_ASSIGN, MINUS_ASSIGN, STAR_ASSIGN,
+                 SLASH_ASSIGN, PERCENT_ASSIGN, ALTERNATIVE_ASSIGN -> true;
+            default -> false;
+        };
+    }
+
+    private static JqExpr foldPipes(List<JqExpr> stages, List<SourceLocation> locs, int from, int to) {
+        int n = to - from;
+        if (n <= BALANCED_CHAIN_THRESHOLD) {
+            JqExpr acc = stages.get(to - 1);
+            for (int i = to - 2; i >= from; i--) {
+                acc = new PipeExpr(stages.get(i), acc, locs.get(i));
+            }
+            return acc;
+        }
+        int mid = (from + to) >>> 1;
+        return new PipeExpr(foldPipes(stages, locs, from, mid),
+                foldPipes(stages, locs, mid, to), locs.get(mid - 1));
+    }
+
+    private static JqExpr foldCommas(List<JqExpr> items, int from, int to) {
+        int n = to - from;
+        if (n <= BALANCED_CHAIN_THRESHOLD) {
+            JqExpr acc = items.get(to - 1);
+            for (int i = to - 2; i >= from; i--) {
+                acc = new CommaExpr(items.get(i), acc);
+            }
+            return acc;
+        }
+        int mid = (from + to) >>> 1;
+        return new CommaExpr(foldCommas(items, from, mid), foldCommas(items, mid, to));
+    }
+
     private JqExpr parseInfixExpr(JqExpr left, int prec, Token t) {
         var loc = SourceLocation.from(t);
         return switch (t.type()) {
-            case PIPE -> { advance(); yield new PipeExpr(left, parseExpr(PREC_PIPE), loc); }
-            case COMMA -> { advance(); yield new CommaExpr(left, parseExpr(PREC_COMMA)); }
+            case PIPE -> {
+                var stages = new ArrayList<JqExpr>();
+                var locs = new ArrayList<SourceLocation>();
+                stages.add(left);
+                locs.add(loc);
+                advance();
+                stages.add(parseExpr(PREC_PIPE + 1));
+                while (peek().type() == TokenType.PIPE) {
+                    locs.add(SourceLocation.from(peek()));
+                    advance();
+                    stages.add(parseExpr(PREC_PIPE + 1));
+                }
+                yield foldPipes(stages, locs, 0, stages.size());
+            }
+            case COMMA -> {
+                var items = new ArrayList<JqExpr>();
+                items.add(left);
+                advance();
+                while (true) {
+                    JqExpr item = parseExpr(PREC_COMMA + 1);
+                    while (isAssignToken(peek().type())) {
+                        item = parseInfixExpr(item, PREC_COMMA, peek());
+                    }
+                    items.add(item);
+                    if (peek().type() != TokenType.COMMA) break;
+                    advance();
+                }
+                yield foldCommas(items, 0, items.size());
+            }
             case AS -> {
                 advance();
                 if (peek().type() == TokenType.VARIABLE) {
@@ -159,7 +234,15 @@ public final class Parser {
             case LBRACKET -> parseArrayConstruct();
             case LBRACE -> parseObjectConstruct();
             case LPAREN -> { advance(); var e = parseExpr(0); expect(TokenType.RPAREN); yield e; }
-            case MINUS -> { advance(); yield new NegateExpr(parsePrefixExpr()); }
+            case MINUS -> {
+                advance();
+                enterDepth();
+                try {
+                    yield new NegateExpr(parsePrefixExpr());
+                } finally {
+                    depth--;
+                }
+            }
             case IF -> parseIf();
             case TRY -> parseTryCatch();
             case REDUCE -> parseReduce();
@@ -196,10 +279,14 @@ public final class Parser {
     }
 
     private JqExpr parsePostfix(JqExpr expr) {
+        int chain = 0;
         while (true) {
             Token t = peek();
             switch (t.type()) {
                 case DOT -> {
+                    if (++chain > MAX_PARSE_DEPTH) {
+                        throw new ParseException("Expression exceeds maximum nesting depth (" + MAX_PARSE_DEPTH + ")", t);
+                    }
                     if (t.value() != null) {
                         // .field access
                         advance();
@@ -418,13 +505,17 @@ public final class Parser {
      * In jq, {a: f | g, b: h} means entry a=(f|g), entry b=h.
      */
     private JqExpr parseObjectValue() {
-        JqExpr expr = parseExpr(PREC_COMMA + 1);
+        JqExpr first = parseExpr(PREC_COMMA + 1);
+        if (peek().type() != TokenType.PIPE) return first;
+        var stages = new ArrayList<JqExpr>();
+        var locs = new ArrayList<SourceLocation>();
+        stages.add(first);
         while (peek().type() == TokenType.PIPE) {
+            locs.add(SourceLocation.from(peek()));
             advance();
-            JqExpr right = parseExpr(PREC_COMMA + 1);
-            expr = new PipeExpr(expr, right, SourceLocation.UNKNOWN);
+            stages.add(parseExpr(PREC_COMMA + 1));
         }
-        return expr;
+        return foldPipes(stages, locs, 0, stages.size());
     }
 
     private boolean isKeywordToken(Token t) {
@@ -461,14 +552,19 @@ public final class Parser {
     }
 
     private JqExpr parseTryCatch() {
-        advance(); // skip 'try'
-        JqExpr tryExpr = parsePrefixExpr();
-        JqExpr catchExpr = null;
-        if (peek().type() == TokenType.CATCH) {
-            advance();
-            catchExpr = parsePrefixExpr();
+        enterDepth();
+        try {
+            advance(); // skip 'try'
+            JqExpr tryExpr = parsePrefixExpr();
+            JqExpr catchExpr = null;
+            if (peek().type() == TokenType.CATCH) {
+                advance();
+                catchExpr = parsePrefixExpr();
+            }
+            return new TryCatchExpr(tryExpr, catchExpr);
+        } finally {
+            depth--;
         }
-        return new TryCatchExpr(tryExpr, catchExpr);
     }
 
     private JqExpr parseReduce() {
@@ -617,6 +713,15 @@ public final class Parser {
 
     /** Parse a binding pattern: $var, [$a, $b, ...], or {a: $a, b: $b, ...} (recursive) */
     private DestructurePattern parseBindingPattern() {
+        enterDepth();
+        try {
+            return parseBindingPatternInner();
+        } finally {
+            depth--;
+        }
+    }
+
+    private DestructurePattern parseBindingPatternInner() {
         if (peek().type() == TokenType.VARIABLE) {
             advance();
             return new SimplePattern(previous().value());
@@ -892,6 +997,11 @@ public final class Parser {
 
     private JqNumber parseNumber(Token t) {
         String val = t.value();
+        // Bound huge digit runs (> 1000 chars) so untrusted filters cannot trigger O(N^2) BigDecimal parsing.
+        // Short scientific literals (e.g. 1E-999999999) construct BigDecimal in O(1) and preserve jq parity.
+        if (val.length() > 1_000) {
+            return JqNumber.of(Double.parseDouble(val));
+        }
         if (val.contains(".") || val.contains("e") || val.contains("E")) {
             try {
                 return JqNumber.of(new BigDecimal(val));

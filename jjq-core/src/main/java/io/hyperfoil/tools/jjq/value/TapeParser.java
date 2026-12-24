@@ -219,23 +219,29 @@ final class TapeParser {
         return p;
     }
 
-    /** Fast 64-bit word hash over a raw UTF-8 slice (zero allocation). */
+    /** Fast seeded 64-bit word hash over a raw UTF-8 slice (zero allocation). */
     private static int hashBytes(byte[] d, int start, int len, int end) {
-        long h;
+        long h = JqValues.DUP_HASH_SEED ^ ((long) len * 0x9E3779B97F4A7C15L);
         if (len >= 8) {
             long w0 = SwarUtil.loadLong(d, start);
             long wLast = SwarUtil.loadLong(d, start + len - 8);
             long w1 = len > 16 ? SwarUtil.loadLong(d, start + 8) : 0L;
-            h = w0 ^ Long.rotateLeft(wLast, 17) ^ Long.rotateLeft(w1, 33) ^ ((long) len * 0x9E3779B97F4A7C15L);
+            h ^= w0 ^ Long.rotateLeft(wLast, 17) ^ Long.rotateLeft(w1, 33);
+            if (len > 24) {
+                int midEnd = start + len - 8;
+                for (int m = start + 16; m + 8 <= midEnd; m += 8) {
+                    h = (h ^ SwarUtil.loadLong(d, m)) * 0x9E3779B97F4A7C15L;
+                }
+            }
         } else if (len > 0 && start + 8 <= end) {
             long w = SwarUtil.loadLong(d, start) & (-1L >>> (64 - (len << 3)));
-            h = w ^ ((long) len * 0x9E3779B97F4A7C15L);
+            h ^= w;
         } else {
             long w = 0L;
             for (int i = 0; i < len; i++) {
                 w |= (d[start + i] & 0xFFL) << (i << 3);
             }
-            h = w ^ ((long) len * 0x9E3779B97F4A7C15L);
+            h ^= w;
         }
         h ^= h >>> 33;
         h *= 0xFF51AFD7ED558CCDL;

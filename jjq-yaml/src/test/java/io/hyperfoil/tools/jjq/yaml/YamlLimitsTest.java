@@ -219,4 +219,30 @@ class YamlLimitsTest {
         JqValue chain = JqYaml.parse(billionLaughs(6), raised);
         assertNotNull(JqYaml.toYaml(chain));
     }
+
+    @Test
+    void wideScalarAnchorAmplificationAndExtremeExponentsBounded() {
+        // Wide flat anchor (10,000 scalar entries) referenced 10 times has collection cost 10 <= 50,
+        // but expanded scalar entries (100,010) exceed the entry budget (50,000).
+        StringBuilder wide = new StringBuilder("a: &a [");
+        for (int i = 0; i < 10_000; i++) {
+            if (i > 0) wide.append(',');
+            wide.append(1);
+        }
+        wide.append("]\n");
+        for (int i = 0; i < 10; i++) {
+            wide.append("r").append(i).append(": *a\n");
+        }
+        assertTimeoutPreemptively(Duration.ofSeconds(2), () -> {
+            JqYamlException e = assertThrows(JqYamlException.class, () -> JqYaml.parse(wide.toString()));
+            assertTrue(e.getMessage().contains("alias"), e.getMessage());
+        });
+
+        // Extreme exponents and huge digit runs do not hang BigDecimal construction
+        String hugeNums = "a: 1e99999999\nb: 1e-99999999\nc: " + "9".repeat(5_000) + "\n";
+        JqValue parsed = assertTimeoutPreemptively(Duration.ofSeconds(1), () -> JqYaml.parse(hugeNums));
+        assertTrue(Double.isInfinite(parsed.getField("a").doubleValue()));
+        assertEquals(0.0, parsed.getField("b").doubleValue());
+        assertTrue(Double.isInfinite(parsed.getField("c").doubleValue()));
+    }
 }

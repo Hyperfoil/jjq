@@ -405,4 +405,13 @@ class JsonChunkReaderTest {
         reader.end();
         assertEquals(List.of("ok"), keys);
     }
+
+    @Test
+    void growCapacityDoesNotInfiniteLoopPastOneGigabyte() {
+        int maxArr = Integer.MAX_VALUE - 8;
+        assertEquals(maxArr, JsonChunkReader.growCapacity(1 << 29, (1 << 30) + 123));
+        assertEquals(maxArr, JsonChunkReader.growCapacity(1 << 30, maxArr));
+        assertThrows(IllegalStateException.class, () -> JsonChunkReader.growCapacity(1024, -1));
+        assertThrows(IllegalStateException.class, () -> JsonChunkReader.growCapacity(1024, Integer.MAX_VALUE));
+    }
 }

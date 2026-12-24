@@ -171,4 +171,38 @@ class XmlPreReleaseFixesTest {
         assertEquals(18, wide2.size());
         assertEquals("[\"0\",\"again\"]", wide2.getField("m0").toJsonString());
     }
+
+    @Test
+    void wideAttributesHashDetectionReuseAndBoundedCoerceNumbers() {
+        // 2,000 unique attributes parse fast via promoted Frame.attrHashKeys and reuse frame cleanly
+        StringBuilder xml = new StringBuilder("<root><wide");
+        for (int i = 0; i < 2_000; i++) {
+            xml.append(" a").append(i).append("=\"").append(i).append('"');
+        }
+        xml.append("/><next a0=\"x\" a1=\"y\"/></root>");
+        JqValue parsed = assertTimeoutPreemptively(java.time.Duration.ofSeconds(2),
+                () -> JqXml.parse(xml.toString()));
+        JqObject wide = (JqObject) parsed.getField("root").getField("wide");
+        assertEquals(2_000, wide.size());
+        assertEquals("1999", wide.get("@a1999").stringValue());
+        JqObject next = (JqObject) parsed.getField("root").getField("next");
+        assertEquals("x", next.get("@a0").stringValue());
+        assertEquals("y", next.get("@a1").stringValue());
+
+        // Duplicate attribute past promotion threshold is rejected
+        StringBuilder dupXml = new StringBuilder("<wide");
+        for (int i = 0; i < 40; i++) {
+            dupXml.append(" a").append(i).append("=\"").append(i).append('"');
+        }
+        dupXml.append(" a0=\"dup\"/>");
+        assertThrows(JqXmlException.class, () -> JqXml.parse(dupXml.toString()));
+
+        // COERCE_NUMBERS bounds BigDecimal construction on extreme exponents / digit runs
+        String huge = "<r><a v=\"1e99999999\">" + "9".repeat(5_000) + "</a></r>";
+        JqValue coerced = assertTimeoutPreemptively(java.time.Duration.ofSeconds(1),
+                () -> JqXml.parse(huge, XmlOptions.COERCE_NUMBERS));
+        JqObject a = (JqObject) coerced.getField("r").getField("a");
+        assertEquals("1e99999999", a.get("@v").stringValue());
+        assertEquals(5_000, a.get("#text").stringValue().length());
+    }
 }

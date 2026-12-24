@@ -601,5 +601,20 @@ class JsonDiagnosticsTest {
         assertEquals(1031L, obj.get("k31").longValue());
         assertEquals(1063L, obj.get("k63").longValue());
         assertEquals(15L, obj.get("k15").longValue());
+
+        // Oversized keys (> 256 bytes) and unterminated keys are never pinned into static INTERN_SLOTS
+        String longKey = "oversized_key_" + "z".repeat(512);
+        byte[] longKeyBytes = utf8(longKey);
+        JqObject longObj = (JqObject) JqValues.parseStrict(utf8("{\"" + longKey + "\":1}"));
+        assertEquals(1L, longObj.get(longKey).longValue());
+        assertNull(JqValues.probeFieldName(longKeyBytes, 0, longKeyBytes.length),
+                "keys > 256 bytes must not be pinned in static INTERN_SLOTS");
+
+        String untermKey = "unterminated_unique_key_938471";
+        byte[] untermKeyBytes = utf8(untermKey);
+        assertThrows(JsonParseException.class,
+                () -> JqValues.parseStrict(utf8("{\"" + untermKey)));
+        assertNull(JqValues.probeFieldName(untermKeyBytes, 0, untermKeyBytes.length),
+                "unterminated keys must not be pinned in static INTERN_SLOTS");
     }
 }

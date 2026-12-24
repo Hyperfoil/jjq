@@ -45,8 +45,12 @@ final class YamlParser {
     private int blockNodeDepth;
     /** Collection nodes materialized through aliases in the current document. */
     private long aliasExpansionUsed;
+    /** Total expanded entries (collections + scalars) materialized through collection aliases. */
+    private long aliasEntryExpansionUsed;
     /** Memoized per-collection expanded-node costs for alias budgeting (lazy). */
     private IdentityHashMap<JqValue, Long> aliasCostCache;
+    /** Memoized per-collection total-entry costs (collections + scalars) for wide-anchor DoS defense. */
+    private IdentityHashMap<JqValue, Long> aliasEntryCostCache;
     /** `%TAG` handles defined by the current document's directives (lazy). */
     private Map<String, String> tagHandles;
     /** Custom constructors for explicitly tagged nodes (issue #165). */
@@ -217,14 +221,73 @@ final class YamlParser {
         JqValue aliased = getAnchor(name);
         if (aliased == null) return null;
         if (aliased.isArray() || aliased.isObject()) {
-            long cost = aliasCollectionCost(aliased);
             int limit = options.maxAliasExpansion();
+            long cost = aliasCollectionCost(aliased);
             if (cost > limit - aliasExpansionUsed) {
                 throw JqYamlException.aliasLimit(limit, line);
             }
+            long entryLimit = Math.max(10_000L, (long) limit * 1_000L);
+            long entryCost = aliasEntryCost(aliased, entryLimit);
+            if (entryCost > entryLimit - aliasEntryExpansionUsed) {
+                throw JqYamlException.aliasLimit(limit, line);
+            }
             aliasExpansionUsed += cost;
+            aliasEntryExpansionUsed += entryCost;
         }
         return aliased;
+    }
+
+    /**
+     * Total expanded entries (collections + direct scalar elements/values) in
+     * the subtree rooted at {@code root}, capped at {@code entryLimit + 1}.
+     * Prevents wide scalar-only anchors (e.g. 10,000 scalars aliased 50 times)
+     * from amplifying memory/CPU while staying under the collection-node budget.
+     */
+    private long aliasEntryCost(JqValue root, long entryLimit) {
+        IdentityHashMap<JqValue, Long> cache = aliasEntryCostCache;
+        if (cache == null) {
+            cache = new IdentityHashMap<>();
+            aliasEntryCostCache = cache;
+        }
+        Long cached = cache.get(root);
+        if (cached != null) return cached;
+        long cap = entryLimit + 1;
+        ArrayDeque<AliasCostFrame> stack = new ArrayDeque<>();
+        stack.push(new AliasCostFrame(root));
+        long result = 0;
+        while (!stack.isEmpty()) {
+            AliasCostFrame frame = stack.peek();
+            if (!frame.started) {
+                Long known = cache.get(frame.value);
+                if (known != null) {
+                    stack.pop();
+                    if (stack.isEmpty()) result = known;
+                    else stack.peek().add(known, cap);
+                    continue;
+                }
+                frame.started = true;
+                frame.sum = 1;
+            }
+            if (frame.sum >= cap) {
+                long value = cap;
+                cache.put(frame.value, value);
+                stack.pop();
+                if (stack.isEmpty()) result = value;
+                else stack.peek().add(value, cap);
+                continue;
+            }
+            JqValue child = frame.nextChildCountingScalars(cap);
+            if (child != null) {
+                stack.push(new AliasCostFrame(child));
+                continue;
+            }
+            long value = Math.min(frame.sum, cap);
+            cache.put(frame.value, value);
+            stack.pop();
+            if (stack.isEmpty()) result = value;
+            else stack.peek().add(value, cap);
+        }
+        return result;
     }
 
     /**
@@ -310,6 +373,26 @@ final class YamlParser {
             return null;
         }
 
+        JqValue nextChildCountingScalars(long cap) {
+            if (value instanceof JqArray arr) {
+                int size = arr.size();
+                while (index < size) {
+                    JqValue child = arr.elementAt(index++);
+                    if (child.isArray() || child.isObject()) return child;
+                    if (++sum >= cap) return null;
+                }
+            } else {
+                JqObject obj = (JqObject) value;
+                int size = obj.size();
+                while (index < size) {
+                    JqValue child = obj.valueAt(index++);
+                    if (child.isArray() || child.isObject()) return child;
+                    if (++sum >= cap) return null;
+                }
+            }
+            return null;
+        }
+
         void add(long cost, long cap) {
             if (sum < cap) sum = Math.min(cap, sum + cost);
         }
@@ -324,7 +407,9 @@ final class YamlParser {
         depth = 0;
         blockNodeDepth = 0;
         aliasExpansionUsed = 0;
+        aliasEntryExpansionUsed = 0;
         if (aliasCostCache != null) aliasCostCache.clear();
+        if (aliasEntryCostCache != null) aliasEntryCostCache.clear();
         boolean sawDirectives = skipDocPreamble();
         // Directives mid-stream need a `...` footer on the previous document
         // (suite 9HCY/EB22 parity).
@@ -4810,10 +4895,35 @@ final class YamlParser {
         }
     }
 
-    /** Overflow/malformed fallback: BigDecimal, else keep the string. */
+    private static boolean exceedsSafeDecimalBounds(String s) {
+        int len = s.length();
+        if (len > 1_000) return true;
+        int eIdx = s.indexOf('e');
+        if (eIdx < 0) eIdx = s.indexOf('E');
+        if (eIdx >= 0) {
+            int p = eIdx + 1;
+            if (p < len && (s.charAt(p) == '+' || s.charAt(p) == '-')) p++;
+            while (p + 1 < len && s.charAt(p) == '0') p++;
+            if (len - p > 5) return true;
+            long exp = 0;
+            for (int i = p; i < len; i++) {
+                int d = s.charAt(i) - '0';
+                if (d < 0 || d > 9) return true;
+                exp = exp * 10 + d;
+            }
+            if (exp > 10_000) return true;
+        }
+        return false;
+    }
+
+    /** Overflow/malformed fallback: BigDecimal (bounded), else double/string. */
     private static JqValue convertIntegerFallback(String value) {
         try {
-            return JqNumber.of(new BigDecimal(value.replace("_", "")));
+            String clean = value.indexOf('_') < 0 ? value : value.replace("_", "");
+            if (clean.length() > 1_000) {
+                return JqNumber.of(Double.parseDouble(clean));
+            }
+            return JqNumber.of(new BigDecimal(clean));
         } catch (NumberFormatException e2) {
             return JqString.of(value); // fallback
         }
@@ -4835,6 +4945,9 @@ final class YamlParser {
             // (trailing zeros and long digit runs survive); doubles cannot
             // hold them, and Double.parseDouble silently truncates.
             String clean = value.indexOf('_') < 0 ? value : value.replace("_", "");
+            if (exceedsSafeDecimalBounds(clean)) {
+                return JqNumber.of(Double.parseDouble(clean), true);
+            }
             try {
                 BigDecimal parsed = new BigDecimal(clean);
                 // Explicit negative zero is a float (matches JSON parsing).

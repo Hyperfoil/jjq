@@ -152,7 +152,8 @@ public final class JsonChunkReader {
     private static final int DUP_CACHE_DEPTHS = 32;
     private static final int DUP_TABLE_MAX_CACHED = 8192;
     private static final int SCRATCH_SHRINK_THRESHOLD = 64 * 1024;
-    private static final long HASH_SEED = 0x517CC1B727220A95L;
+    private static final int MAX_ARRAY_SIZE = Integer.MAX_VALUE - 8;
+    private static final long HASH_SEED = JqValues.DUP_HASH_SEED;
     private static final long HASH_MULT = 0x9E3779B97F4A7C15L;
 
     // Options & handler
@@ -1210,27 +1211,55 @@ public final class JsonChunkReader {
         return p;
     }
 
+    static int growCapacity(int current, int needed) {
+        if (needed < 0 || needed > MAX_ARRAY_SIZE) {
+            throw new IllegalStateException("JSON key buffer exceeds maximum array size");
+        }
+        int cap = current;
+        while (cap < needed) {
+            if (cap >= (MAX_ARRAY_SIZE >>> 1)) {
+                return MAX_ARRAY_SIZE;
+            }
+            cap <<= 1;
+        }
+        return cap;
+    }
+
     private void ensureKeyBuf(int needed) {
+        if (needed < 0 || needed > MAX_ARRAY_SIZE) {
+            failed = true;
+            throw errorAt(bytesConsumed, "JSON key exceeds maximum buffer size");
+        }
         if (needed > keyBuf.length) {
-            int cap = keyBuf.length << 1;
-            while (cap < needed) cap <<= 1;
-            keyBuf = Arrays.copyOf(keyBuf, cap);
+            keyBuf = Arrays.copyOf(keyBuf, growCapacity(keyBuf.length, needed));
         }
     }
 
     private void appendKeyByte(byte b) {
+        if (keyBufLen >= MAX_ARRAY_SIZE) {
+            failed = true;
+            throw errorAt(bytesConsumed, "JSON key exceeds maximum buffer size");
+        }
         ensureKeyBuf(keyBufLen + 1);
         keyBuf[keyBufLen++] = b;
     }
 
     private void appendKeyBytes(byte[] src, int off, int len) {
         if (len <= 0) return;
+        if (len > MAX_ARRAY_SIZE - keyBufLen) {
+            failed = true;
+            throw errorAt(bytesConsumed, "JSON key exceeds maximum buffer size");
+        }
         ensureKeyBuf(keyBufLen + len);
         System.arraycopy(src, off, keyBuf, keyBufLen, len);
         keyBufLen += len;
     }
 
     private void appendKeyCodePoint(int cp) {
+        if (4 > MAX_ARRAY_SIZE - keyBufLen) {
+            failed = true;
+            throw errorAt(bytesConsumed, "JSON key exceeds maximum buffer size");
+        }
         ensureKeyBuf(keyBufLen + 4);
         byte[] kb = keyBuf;
         int n = keyBufLen;
@@ -1350,15 +1379,18 @@ public final class JsonChunkReader {
     private int appendDupKey(byte[] utf8, int off, int len, long hash) {
         int keyIdx = dupKeyCount;
         if (keyIdx >= dupKeyHashes.length) {
-            int newCap = dupKeyHashes.length << 1;
+            int newCap = growCapacity(dupKeyHashes.length, keyIdx + 1);
+            if (newCap > MAX_ARRAY_SIZE - 1) newCap = MAX_ARRAY_SIZE - 1;
             dupKeyHashes = Arrays.copyOf(dupKeyHashes, newCap);
             dupKeyStarts = Arrays.copyOf(dupKeyStarts, newCap + 1);
         }
+        if (len > MAX_ARRAY_SIZE - dupBytePos) {
+            failed = true;
+            throw errorAt(bytesConsumed, "Open object keys exceed maximum buffer size");
+        }
         int neededBytes = dupBytePos + len;
         if (neededBytes > dupKeyBytes.length) {
-            int newCap = dupKeyBytes.length << 1;
-            while (newCap < neededBytes) newCap <<= 1;
-            dupKeyBytes = Arrays.copyOf(dupKeyBytes, newCap);
+            dupKeyBytes = Arrays.copyOf(dupKeyBytes, growCapacity(dupKeyBytes.length, neededBytes));
         }
         if (len > 0) {
             System.arraycopy(utf8, off, dupKeyBytes, dupBytePos, len);
@@ -1371,8 +1403,12 @@ public final class JsonChunkReader {
     }
 
     private void promoteDupTable(int d, int fromIdx, int toIdx) {
-        int minCap = 32;
         int entries = toIdx - fromIdx;
+        if (entries > (1 << 29)) {
+            failed = true;
+            throw errorAt(bytesConsumed, "Object key count exceeds duplicate-tracking capacity");
+        }
+        int minCap = 32;
         while (minCap < entries * 2) minCap <<= 1;
         int[] table = null;
         if (d < DUP_CACHE_DEPTHS) {
@@ -1396,6 +1432,10 @@ public final class JsonChunkReader {
     }
 
     private int[] growDupTable(int[] old, int d) {
+        if (old.length >= (1 << 30)) {
+            failed = true;
+            throw errorAt(bytesConsumed, "Object key count exceeds duplicate-tracking capacity");
+        }
         int[] grown = new int[old.length << 1];
         long[] hashes = dupKeyHashes;
         for (int entry : old) {

@@ -1156,4 +1156,46 @@ class JqCursorTest {
             assertNull(cursor.readBigDecimal(), "expected fallback for " + fallback);
         }
     }
+
+    @Test
+    void cursorEnforcesCombinedMaxDepthAcrossObjectsArraysAndUnknownSkips() {
+        ParseOptions depth2 = ParseOptions.defaults().withMaxDepth(2);
+
+        // [ { "a": [1] } ] is depth 3 -> third container (inner '[') must return false
+        JqValues.JqCursor c1 = JqValues.strictCursor(bytes("[{\"a\":[1]}]"), depth2);
+        assertTrue(c1.beginDocument());
+        assertTrue(c1.beginArray());    // depth 1
+        assertTrue(c1.nextElement());
+        assertTrue(c1.beginObject());   // depth 2
+        assertTrue(c1.nextField());
+        assertEquals("a", c1.readObjectKey());
+        assertTrue(c1.expectColon());
+        assertFalse(c1.beginArray(), "depth 3 array must decline when maxDepth=2");
+
+        // Nested objects exceeding maxDepth=2 decline cleanly
+        JqValues.JqCursor c2 = JqValues.strictCursor(bytes("{\"a\":{\"b\":{\"c\":1}}}"), depth2);
+        assertTrue(c2.beginDocument());
+        assertTrue(c2.beginObject());   // depth 1
+        assertTrue(c2.nextField());
+        assertEquals("a", c2.readObjectKey());
+        assertTrue(c2.expectColon());
+        assertTrue(c2.beginObject());   // depth 2
+        assertTrue(c2.nextField());
+        assertEquals("b", c2.readObjectKey());
+        assertTrue(c2.expectColon());
+        assertFalse(c2.beginObject(), "depth 3 object must decline when maxDepth=2");
+
+        // skipUnknownField inside an array element counts enclosing arrayDepth toward maxDepth
+        byte[][] known = wires("x");
+        int[] hashes = { JqValues.hashFieldName(known[0], 0, known[0].length) };
+        JqValues.JqCursor c3 = JqValues.strictCursor(bytes("[{\"unknown\":{\"deep\":1},\"x\":2}]"), depth2);
+        assertTrue(c3.beginDocument());
+        assertTrue(c3.beginArray());    // depth 1
+        assertTrue(c3.nextElement());
+        assertTrue(c3.beginObject());   // depth 2
+        assertTrue(c3.nextField());
+        assertEquals(JqValues.JqCursor.UNKNOWN_FIELD, c3.fieldIndexHashed(known, hashes));
+        assertTrue(c3.expectColon());
+        assertFalse(c3.skipUnknownField(), "unknown object at depth 3 must decline when maxDepth=2");
+    }
 }
