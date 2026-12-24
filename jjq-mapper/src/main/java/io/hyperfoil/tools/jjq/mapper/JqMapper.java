@@ -2044,6 +2044,10 @@ public final class JqMapper {
                 // Fall through to the generic route below.
             }
         }
+        return fromJsonStrictPostDirect(json, type, mapping);
+    }
+
+    private <T> T fromJsonStrictPostDirect(byte[] json, Class<T> type, Mapping<T> mapping) {
         // Sparse @JqField projection records: parse strictly into a zero-ref
         // JqDocument tape (SIMD-accelerated with jjq-vector) and extract fields
         // directly off the tape instead of building a full JqValue tree.
@@ -2131,7 +2135,25 @@ public final class JqMapper {
                 // retry, preserving the single-invocation contract.
             }
         }
-        return fromJsonStrictTail(copySlice(json, offset, length), type, mapping);
+        if (mapping == null && !type.isPrimitive() && !type.isArray()
+                && !type.isInterface() && !type.isEnum()) {
+            mapping = getMapping(type);
+        }
+        // Reflection direct read decodes slices zero-copy in place, avoiding
+        // copySlice() completely on the canonical happy path.
+        if (reflectionDirectReadAllowed
+                && mapping instanceof ClassMapping<T> cm && cm.supportsDirectRead()) {
+            try {
+                return cm.readDirect(json, offset, length, this);
+            } catch (DirectReadFallbackException e) {
+                if (e.partialElementFailure() != null) {
+                    JqValues.parseStrict(json, offset, length, strictParseOptions());
+                    throw e.partialElementFailure();
+                }
+                // Fall through to the retaining routes below.
+            }
+        }
+        return fromJsonStrictPostDirect(copySlice(json, offset, length), type, mapping);
     }
 
     /**
@@ -2751,6 +2773,21 @@ public final class JqMapper {
                 ? resolveDirectReader(type) : null;
         boolean directConverterNull = !unwrapRootValue
                 && isDirectTypeConverterClass(type, TypeConverter.resolveKind(type, type));
+        ClassMapping<T> reflectionDirect = null;
+        if (direct == null && !unwrapRootValue && defaultStreamOptions && reflectionDirectReadAllowed
+                && !directConverterNull && !type.isPrimitive() && !type.isArray()
+                && !type.isInterface() && !type.isEnum()) {
+            Mapping<T> m = null;
+            try {
+                m = getMapping(type);
+            } catch (JqMapperException ignored) {
+                // Unmappable target falls through to standard path.
+            }
+            if (m instanceof ClassMapping<T> cm && cm.supportsDirectRead()) {
+                reflectionDirect = cm;
+            }
+        }
+        final ClassMapping<T> cmDirect = reflectionDirect;
         java.util.Iterator<T> it = new java.util.Iterator<>() {
             private boolean hasBuffered;
             private T buffered;
@@ -2761,23 +2798,50 @@ public final class JqMapper {
                 if (done) return false;
                 if (hasBuffered) return true;
                 try {
-                    byte[] raw = reader.nextRawBytes();
-                    if (raw == null) {
+                    if (!reader.nextSlice()) {
                         done = true;
                         return false;
                     }
+                    byte[] sliceBuf = reader.sliceBuffer();
+                    int sliceOff = reader.sliceOffset();
+                    int sliceLen = reader.sliceLength();
                     if (direct != null) {
                         try {
-                            buffered = direct.read(raw, JqMapper.this);
+                            buffered = direct.read(sliceBuf, sliceOff, sliceLen, JqMapper.this);
                             hasBuffered = true;
                             return true;
                         } catch (DirectReadFallbackException e) {
                             if (e.partialElementFailure() != null) {
                                 if (recordOptions == null) {
-                                    JqValues.parse(raw);
+                                    JqValues.parse(sliceBuf, sliceOff, sliceLen);
                                 } else {
                                     try {
-                                        JqValues.parseStrict(raw, recordOptions);
+                                        JqValues.parseStrict(sliceBuf, sliceOff, sliceLen, recordOptions);
+                                    } catch (IllegalArgumentException parseErr) {
+                                        throw reader.rebaseCurrentRecordError(parseErr);
+                                    }
+                                }
+                                throw e.partialElementFailure();
+                            }
+                            // Fall through to standard path below.
+                        } catch (IllegalArgumentException e) {
+                            if (recordOptions != null) {
+                                throw reader.rebaseCurrentRecordError(e);
+                            }
+                            // Lenient quirk: fall through to lenient parse.
+                        }
+                    } else if (cmDirect != null) {
+                        try {
+                            buffered = cmDirect.readDirect(sliceBuf, sliceOff, sliceLen, JqMapper.this);
+                            hasBuffered = true;
+                            return true;
+                        } catch (DirectReadFallbackException e) {
+                            if (e.partialElementFailure() != null) {
+                                if (recordOptions == null) {
+                                    JqValues.parse(sliceBuf, sliceOff, sliceLen);
+                                } else {
+                                    try {
+                                        JqValues.parseStrict(sliceBuf, sliceOff, sliceLen, recordOptions);
                                     } catch (IllegalArgumentException parseErr) {
                                         throw reader.rebaseCurrentRecordError(parseErr);
                                     }
@@ -2792,9 +2856,10 @@ public final class JqMapper {
                             // Lenient quirk: fall through to lenient parse.
                         }
                     }
+                    byte[] raw = reader.copyCurrentSlice();
                     if (recordOptions == null) {
-                        // Avoid re-invoking the same DirectReader after it already fell back.
-                        buffered = direct != null
+                        // Avoid re-invoking the same DirectReader / ClassMapping after it already fell back.
+                        buffered = (direct != null || cmDirect != null)
                                 ? fromJqValue(JqValues.parse(raw), type)
                                 : fromJson(raw, type);
                     } else {

@@ -53,4 +53,29 @@ public interface JsonStringValidateKernel {
      *         {@link #DECLINED}
      */
     int findCleanStringEnd(byte[] bytes, int pos, int end);
+
+    /**
+     * Scan string content starting at {@code start} (already inside a JSON
+     * string, without requiring {@code bytes[start - 1] == '"'}) for the first
+     * {@code '"'} or {@code '\\'} byte in {@code [start, end)}.
+     *
+     * <p>Contract:</p>
+     * <ul>
+     *   <li>Returns {@code >= 0}: offset just past the closing {@code '"'}</li>
+     *   <li>Returns {@link Integer#MIN_VALUE}: reached {@code end} with neither
+     *       quote nor backslash</li>
+     *   <li>Returns {@code ~backslashPos} ({@code < 0, != Integer.MIN_VALUE}):
+     *       exact offset of the first {@code '\\'}, letting the caller resume
+     *       scalar escape validation without re-scanning the clean prefix</li>
+     * </ul>
+     *
+     * @param bytes the UTF-8 JSON buffer
+     * @param start first content byte to scan
+     * @param end   one past the last byte of the range
+     * @return closing quote end ({@code >= 0}), {@code ~backslashPos}, or
+     *         {@link Integer#MIN_VALUE}
+     */
+    default int findQuoteOrBackslash(byte[] bytes, int start, int end) {
+        return ~start;
+    }
 }

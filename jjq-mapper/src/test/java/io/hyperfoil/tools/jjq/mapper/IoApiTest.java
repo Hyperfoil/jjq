@@ -311,6 +311,22 @@ class IoApiTest {
         String veryDeep = "{\"next\":".repeat(1_050) + "null" + "}".repeat(1_050);
         assertThrows(io.hyperfoil.tools.jjq.value.JsonParseException.class,
                 () -> mapper.fromJsonStrict(veryDeep, CyclicNode.class));
+
+        // Zero-copy slice fromJsonStrict on reflection-direct-read record with surrounding garbage
+        byte[] padded = "XXXX{\"name\":\"slice\",\"x\":99}YYYY".getBytes(StandardCharsets.UTF_8);
+        assertEquals(new Point("slice", 99), mapper.fromJsonStrict(padded, 4, padded.length - 8, Point.class));
+        // Reflection-direct-read zero-copy streaming over many records
+        StringBuilder nd = new StringBuilder();
+        for (int i = 0; i < 200; i++) {
+            nd.append("{\"name\":\"p").append(i).append("\",\"x\":").append(i).append("}\n");
+        }
+        try (var s = mapper.streamFromJsonStrict(
+                new ByteArrayInputStream(nd.toString().getBytes(StandardCharsets.UTF_8)), Point.class)) {
+            List<Point> pts = s.toList();
+            assertEquals(200, pts.size());
+            assertEquals(new Point("p0", 0), pts.get(0));
+            assertEquals(new Point("p199", 199), pts.get(199));
+        }
     }
 
     /** Minimal TypeReference-alike. */

@@ -898,6 +898,31 @@ class JsonStreamReaderTest {
                 }
             }, tooDeep2);
         }
+
+        // Pull-based zero-copy nextSlice() across values, array, and lines modes
+        byte[] multi = utf8("{\"a\":1}\n{\"a\":2}\n{\"a\":3}\n");
+        try (var reader = JqValues.streamStrict(new ByteArrayInputStream(multi))) {
+            List<String> seen = new ArrayList<>();
+            while (reader.nextSlice()) {
+                seen.add(new String(reader.sliceBuffer(), reader.sliceOffset(),
+                        reader.sliceLength(), StandardCharsets.UTF_8));
+                assertArrayEquals(
+                        seen.get(seen.size() - 1).getBytes(StandardCharsets.UTF_8),
+                        reader.copyCurrentSlice());
+            }
+            assertEquals(List.of("{\"a\":1}", "{\"a\":2}", "{\"a\":3}"), seen);
+        }
+        try (var reader = JqValues.streamLinesStrict(new ByteArrayInputStream(multi))) {
+            int count = 0;
+            while (reader.nextSlice()) {
+                count++;
+                assertEquals(count, reader.currentLineNumber());
+                assertEquals("{\"a\":" + count + "}",
+                        new String(reader.sliceBuffer(), reader.sliceOffset(),
+                                reader.sliceLength(), StandardCharsets.UTF_8));
+            }
+            assertEquals(3, count);
+        }
     }
 
     private static byte[] concat(byte[]... parts) {

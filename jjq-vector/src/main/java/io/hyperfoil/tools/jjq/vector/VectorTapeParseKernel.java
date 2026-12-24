@@ -311,7 +311,10 @@ public final class VectorTapeParseKernel implements JsonTapeParseKernel {
                 if (p == e) return -1;
             }
             if (((p - start) & ~MASK_29) != 0) return -1;
-            if (JqValues.numberLimitViolation(d, start, p,
+            if (!hasExponent) {
+                if (maxNumberLength >= 0 && p - start > maxNumberLength) return -1;
+                if (maxNumberScale >= 0 && fracDigits > maxNumberScale) return -1;
+            } else if (JqValues.numberLimitViolation(d, start, p,
                     maxNumberLength, maxNumberScale) != null) {
                 return -1;
             }

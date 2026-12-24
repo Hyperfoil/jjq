@@ -62,20 +62,16 @@ final class TapeParser {
                 || dupPolicy == ParseOptions.DuplicatePolicy.REJECT) {
             JsonTapeParseKernel kernel = TAPE_KERNEL;
             if (kernel != null && kernel.isEnabled()) {
-                boolean nulOk = true;
-                if (options.nulPolicy() == ParseOptions.NulPolicy.REJECT
-                        && SwarUtil.findZeroByte(d, offset, offset + length) >= 0) {
-                    nulOk = false;
-                }
-                if (nulOk) {
-                    JqDocument fast = tryVectorParse(kernel, d, offset, length, true,
-                            options.maxDepth(), options.bomPolicy(),
-                            options.maxNumberLength(), options.maxNumberScale());
-                    if (fast != null) {
-                        if (dupPolicy == ParseOptions.DuplicatePolicy.TRUST_UNIQUE
-                                || new TapeUniqueVerifier(d, offset + length, fast.tape).verify(0, 0)) {
-                            return fast;
-                        }
+                // VectorTapeParseKernel rejects all control bytes (< 0x20, including 0x00)
+                // everywhere inside strings and only skips JSON whitespace outside strings,
+                // so a non-null result already proves NulPolicy.REJECT without an upfront scan.
+                JqDocument fast = tryVectorParse(kernel, d, offset, length, true,
+                        options.maxDepth(), options.bomPolicy(),
+                        options.maxNumberLength(), options.maxNumberScale());
+                if (fast != null) {
+                    if (dupPolicy == ParseOptions.DuplicatePolicy.TRUST_UNIQUE
+                            || new TapeUniqueVerifier(d, offset + length, fast.tape).verify(0, 0)) {
+                        return fast;
                     }
                 }
             }

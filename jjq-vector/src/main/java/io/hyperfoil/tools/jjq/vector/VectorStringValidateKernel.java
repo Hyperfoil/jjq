@@ -35,7 +35,14 @@ public final class VectorStringValidateKernel implements JsonStringValidateKerne
 
     @Override
     public int findCleanStringEnd(byte[] d, int pos, int end) {
-        int p = pos + 1;
+        int r = findQuoteOrBackslash(d, pos + 1, end);
+        if (r >= 0) return r;
+        return r == Integer.MIN_VALUE ? -1 : DECLINED;
+    }
+
+    @Override
+    public int findQuoteOrBackslash(byte[] d, int start, int end) {
+        int p = start;
         while (p + STEP <= end) {
             ByteVector v = ByteVector.fromArray(SPECIES, d, p);
             // One mask-level OR feeds a single toLong (the per-call
@@ -45,7 +52,8 @@ public final class VectorStringValidateKernel implements JsonStringValidateKerne
                     .toLong();
             if (hit != 0) {
                 int idx = Long.numberOfTrailingZeros(hit);
-                return d[p + idx] == '"' ? p + idx + 1 : DECLINED;
+                int hitPos = p + idx;
+                return d[hitPos] == '"' ? hitPos + 1 : ~hitPos;
             }
             p += STEP;
         }
@@ -53,9 +61,9 @@ public final class VectorStringValidateKernel implements JsonStringValidateKerne
         while (p < end) {
             byte b = d[p];
             if (b == '"') return p + 1;
-            if (b == '\\') return DECLINED;
+            if (b == '\\') return ~p;
             p++;
         }
-        return -1; // unterminated, no escapes
+        return Integer.MIN_VALUE; // unterminated, no escapes
     }
 }

@@ -871,6 +871,36 @@ class VectorStrictValidateKernelTest {
         }
     }
 
+    @Test
+    void lateEscapeUtf8AndStringOnlySmallNumberScaleStayValid() {
+        // Long string with late escape / UTF-8 resumes at hit offset cleanly
+        String longClean = "a".repeat(1024);
+        byte[] lateEsc = utf8("{\"s\":\"" + longClean + "\\nend\"}");
+        assertTrue(kernel.validate(lateEsc, 0, lateEsc.length, MAX_DEPTH));
+        assertTrue(JqValues.strictValidate(lateEsc, 0, lateEsc.length, TRUST_UNIQUE));
+
+        byte[] lateBadEsc = utf8("{\"s\":\"" + longClean + "\\z\"}");
+        assertFalse(kernel.validate(lateBadEsc, 0, lateBadEsc.length, MAX_DEPTH));
+
+        byte[] lateUtf8 = utf8("{\"s\":\"" + longClean + "caf\u00e9\"}");
+        assertTrue(kernel.validate(lateUtf8, 0, lateUtf8.length, MAX_DEPTH));
+
+        // VectorStringValidateKernel.findQuoteOrBackslash returns exact ~backslashPos
+        VectorStringValidateKernel sk = new VectorStringValidateKernel();
+        int slashPos = 6 + 1024;
+        assertEquals(~slashPos, sk.findQuoteOrBackslash(lateEsc, 6, lateEsc.length));
+        assertEquals(lateUtf8.length - 1, sk.findQuoteOrBackslash(lateUtf8, 6, lateUtf8.length));
+
+        // Pure string-only object stays valid under small maxNumberScale while oversized numbers fail
+        ParseOptions tinyScale = TRUST_UNIQUE.withMaxNumberScale(2);
+        byte[] strOnly = utf8("{\"k0\":\"" + "x".repeat(200) + "\",\"k1\":\"" + "y".repeat(200) + "\"}");
+        assertTrue(kernel.validate(strOnly, 0, strOnly.length, MAX_DEPTH, -1, 2));
+        assertTrue(JqValues.strictValidate(strOnly, 0, strOnly.length, tinyScale));
+        byte[] badScaleAfterStrings = utf8("{\"k0\":\"" + "x".repeat(200) + "\",\"n\":1.234}");
+        assertFalse(kernel.validate(badScaleAfterStrings, 0, badScaleAfterStrings.length, MAX_DEPTH, -1, 2));
+        assertFalse(JqValues.strictValidate(badScaleAfterStrings, 0, badScaleAfterStrings.length, tinyScale));
+    }
+
     private interface BoolCall {
         boolean run();
     }

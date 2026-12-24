@@ -119,6 +119,24 @@
   - `jjq-xml`: promoted `XmlParser` duplicate-attribute checks past 16 attributes to a
     reusable per-frame open-addressed hash set (fixing `O(N²)` attribute DoS) and bounded
     `BigDecimal` coercion under `XmlOptions.COERCE_NUMBERS`.
+- Parser performance improvements across modules:
+  - `jjq-core` & `jjq-mapper`: added pull-based zero-copy slice framing on
+    `JsonStreamReader` (`nextSlice()`, `sliceBuffer()`, `sliceOffset()`, `sliceLength()`,
+    `copyCurrentSlice()`), enabled zero-copy `DirectReader` and reflection direct-read
+    (`ClassMapping.readDirect`) streaming in `JqMapper.streamFromJson*` /
+    `streamArrayFromJson*`, and eliminated eager `copySlice()` before reflection direct
+    reads in `JqMapper.fromJsonStrict(byte[], int, int, Class)`.
+  - `jjq-core` & `jjq-vector`: added `JsonStringValidateKernel.findQuoteOrBackslash` so
+    `StrictByteValidator`, `JsonChunkReader`, and `VectorStrictValidateKernel` resume
+    scalar string validation directly at the first backslash or non-ASCII byte instead of
+    rescanning from byte 0 (also accelerating continuation chunks in `JsonChunkReader`);
+    kept pure string-only SIMD runs in `VectorStrictValidateKernel` unthrottled by small
+    `maxNumberScale`; skipped `numberLimitViolation` byte rescans for exponent-free numbers
+    in `VectorTapeParseKernel.scanStrictNumber`; and removed the redundant upfront
+    `findZeroByte` scan before `tryVectorParse` under `NulPolicy.REJECT` in `TapeParser`.
+  - `jjq-yaml`: tracked pending flow-entry start offset incrementally in `scanFlowNesting`,
+    reducing multi-line `:`-continuation flow checks (`isPendingKeyQuoted`) from `O(N²)` to
+    `O(1)`.
 
 ## [Unreleased] - 0.3.1
 

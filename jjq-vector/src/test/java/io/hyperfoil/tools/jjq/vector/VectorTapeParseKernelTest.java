@@ -535,6 +535,19 @@ class VectorTapeParseKernelTest {
         }
     }
 
+    @Test
+    void nulPolicyRejectWorksWithoutUpfrontScanWhenVectorKernelActive() {
+        ParseOptions rejectNul = ParseOptions.defaults().withNulPolicy(ParseOptions.NulPolicy.REJECT);
+        byte[] clean = utf8("{\"a\":\"hello\",\"b\":123.45,\"c\":1e2,\"d\":\"world_padding_for_vector_kernel\"}");
+        assertEquals(JqValues.parseStrict(clean, rejectNul),
+                JqValues.parseDocumentStrict(clean, rejectNul).toJqValue());
+
+        byte[] withNul = utf8("{\"a\":\"hel\u0000lo\",\"b\":123,\"c\":\"world_padding_for_vector_kernel\"}");
+        assertNull(kernel.parse(withNul, 0, withNul.length, 10_000));
+        assertThrows(io.hyperfoil.tools.jjq.value.JsonParseException.class,
+                () -> JqValues.parseDocumentStrict(withNul, rejectNul));
+    }
+
     private interface Supplier<T> {
         T get();
     }

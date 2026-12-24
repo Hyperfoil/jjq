@@ -341,8 +341,7 @@ public final class VectorStrictValidateKernel implements JsonStrictValidateKerne
                     if (maxNumberScale >= 0) segmentLimit = Math.min(segmentLimit, maxNumberScale);
                 }
 
-                while (fp + STEP <= end
-                        && ((long) fp + STEP - runStart) <= segmentLimit) {
+                while (fp + STEP <= end) {
                     ByteVector v = ByteVector.fromArray(SPECIES, d, fp);
                     long stop = v.compare(VectorOperators.LT, (byte) 0)
                             .or(v.compare(VectorOperators.EQ, (byte) '\\'))
@@ -363,15 +362,14 @@ public final class VectorStrictValidateKernel implements JsonStrictValidateKerne
 
                     if (!numeric && delims == outside) {
                         // === STRING RUN: the original rigid-cycle
-                        // equalities, byte-identical cost. (prevNum is
-                        // always false here, so the carry is the original
-                        // prevCloseQ form.)
+                        // equalities, byte-identical cost (unthrottled by number limits).
                         if ((((closeQ << 1) & BLOCK_MASK) | (prevCloseQ ? 1L : 0L)) != delims) break;
                         if ((((delims << 1) & BLOCK_MASK)
                                 | ((prevColon || prevComma) ? 1L : 0L)) != openQ) break;
                         long pfx = prefixXor(delims);
                         if (colons != (expColon ? (delims & pfx) : (delims & ~pfx))) break;
                     } else {
+                        if (!fastTokenCheck && ((long) fp + STEP - runStart) > segmentLimit) break;
                         // === NUMERIC RUN: unified subset conditions over
                         // string and numeric values. Entered when a block
                         // has non-delim content (digits, sign, dot, or the
@@ -654,16 +652,15 @@ public final class VectorStrictValidateKernel implements JsonStrictValidateKerne
             if (hit != 0) {
                 int idx = Long.numberOfTrailingZeros(hit);
                 if (d[p + idx] == '"') return p + idx + 1;
-                // Backslash or non-ASCII: revalidate scalar (escapes
-                // and UTF-8 sequences).
-                return validateStringScalar(d, pos, end);
+                // Backslash or non-ASCII: resume scalar right at the hit offset (no prefix rescan).
+                return validateStringScalarFrom(d, p + idx, end);
             }
             p += STEP;
         }
         while (p < end) {
             byte b = d[p];
             if (b == '"') return p + 1;
-            if (b == '\\' || b < 0) return validateStringScalar(d, pos, end);
+            if (b == '\\' || b < 0) return validateStringScalarFrom(d, p, end);
             p++;
         }
         return -1; // unterminated
@@ -680,7 +677,10 @@ public final class VectorStrictValidateKernel implements JsonStrictValidateKerne
      * without any whole-document UTF-8 pass.
      */
     static int validateStringScalar(byte[] d, int pos, int end) {
-        int p = pos + 1;
+        return validateStringScalarFrom(d, pos + 1, end);
+    }
+
+    private static int validateStringScalarFrom(byte[] d, int p, int end) {
         while (p + 8 <= end) {
             long word = loadLong(d, p);
             long quoteHits = applyPattern(word, QUOTE_PATTERN);

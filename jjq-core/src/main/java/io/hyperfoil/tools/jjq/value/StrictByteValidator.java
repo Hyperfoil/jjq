@@ -1241,18 +1241,18 @@ final class StrictByteValidator {
      * @return the offset past the closing quote, or -1
      */
     static int validateString(byte[] d, int pos, int end, JsonStringValidateKernel kernel) {
+        int start = pos + 1;
         if (kernel != null) {
-            int fast = kernel.findCleanStringEnd(d, pos, end);
-            // DECLINED (-2): escapes present — revalidate scalar. Any
-            // other result is definitive: the closing quote was found
-            // with no backslash before it, or the range ended clean.
-            if (fast != JsonStringValidateKernel.DECLINED) return fast;
+            int fast = kernel.findQuoteOrBackslash(d, start, end);
+            if (fast >= 0) return fast;
+            if (fast == Integer.MIN_VALUE) return -1;
+            // Resume scalar escape validation right at the first backslash (no prefix rescan).
+            start = ~fast;
         }
-        return validateStringScalar(d, pos, end);
+        return validateStringScalarFrom(d, start, end);
     }
 
-    private static int validateStringScalar(byte[] d, int pos, int end) {
-        int p = pos + 1;
+    private static int validateStringScalarFrom(byte[] d, int p, int end) {
         while (p + 8 <= end) {
             long word = SwarUtil.loadLong(d, p);
             long quoteHits = SwarUtil.applyPattern(word, SwarUtil.QUOTE_PATTERN);

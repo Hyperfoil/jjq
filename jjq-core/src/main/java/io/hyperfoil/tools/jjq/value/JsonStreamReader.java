@@ -255,6 +255,41 @@ public final class JsonStreamReader implements AutoCloseable {
     }
 
     /**
+     * Advance to the next framed record in the internal sliding buffer without
+     * copying its bytes. When this returns {@code true}, the current record's
+     * UTF-8 bytes occupy {@link #sliceBuffer()}{@code [}{@link #sliceOffset()}{@code , }
+     * {@link #sliceOffset()}{@code + }{@link #sliceLength()}{@code )} until the
+     * next call to any advance method on this reader. Callers that need to retain
+     * the slice (or pass it to a retaining parser) should call {@link #copyCurrentSlice()}.
+     *
+     * @return {@code true} if a record was framed, or {@code false} at end of stream
+     * @throws IOException if reading the underlying stream fails
+     */
+    public boolean nextSlice() throws IOException {
+        return frameNext();
+    }
+
+    /** Internal buffer backing the most recently framed slice (non-retaining). */
+    public byte[] sliceBuffer() {
+        return buf;
+    }
+
+    /** Start offset within {@link #sliceBuffer()} of the most recently framed slice. */
+    public int sliceOffset() {
+        return frameStart;
+    }
+
+    /** Length in bytes of the most recently framed slice. */
+    public int sliceLength() {
+        return frameEnd - frameStart;
+    }
+
+    /** Owned copy of the most recently framed slice. */
+    public byte[] copyCurrentSlice() {
+        return Arrays.copyOfRange(buf, frameStart, frameEnd);
+    }
+
+    /**
      * Invoke {@code consumer} with each framed record's slice in the internal
      * sliding buffer (zero per-record copy). Callers must consume the slice
      * immediately without retaining {@code data} across invocations.

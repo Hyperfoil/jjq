@@ -1607,4 +1607,20 @@ class JqYamlTest {
         // Multi-document stream with --- still returns first document cleanly in single-doc parse()
         assertEquals("{\"a\":1}", JqYaml.parse("a: 1\n---\nb: 2\n", YamlOptions.STRICT).toJsonString());
     }
+
+    @Test
+    void multilineFlowManyColonContinuationsIsLinearTime() {
+        StringBuilder yaml = new StringBuilder("{\n");
+        for (int i = 0; i < 2_000; i++) {
+            yaml.append("  \"k").append(i).append("\"\n  : ").append(i);
+            if (i < 1_999) yaml.append(',');
+            yaml.append('\n');
+        }
+        yaml.append("}\n");
+        JqValue parsed = assertTimeoutPreemptively(java.time.Duration.ofSeconds(2),
+                () -> JqYaml.parse(yaml.toString()));
+        assertEquals(2_000, parsed.size());
+        assertEquals(0L, parsed.getField("k0").longValue());
+        assertEquals(1_999L, parsed.getField("k1999").longValue());
+    }
 }

@@ -3377,9 +3377,9 @@ final class YamlParser {
     private String gatherFlow(String first, int indent) {
         int maxFlowDepth = options.maxDepth() - depth;
         boolean[] quoteState = new boolean[3]; // single, double, escape
-        int[] bracketDepth = new int[1];
-        scanFlowNesting(first, first.length(), maxFlowDepth, quoteState, bracketDepth);
-        if (bracketDepth[0] == 0) return first;
+        int[] flowState = new int[2]; // [0] = bracketDepth, [1] = pending fragStart in sb
+        scanFlowNesting(first, first.length(), 0, maxFlowDepth, quoteState, flowState);
+        if (flowState[0] == 0) return first;
         StringBuilder sb = new StringBuilder(first);
         for (;;) {
             if (pos >= end) {
@@ -3432,7 +3432,7 @@ final class YamlParser {
             if (joined.startsWith(":")) {
                 boolean bare = joined.length() == 1;
                 boolean seqOuter = sb.length() > 0 && sb.charAt(0) == '[';
-                boolean quotedKey = isPendingKeyQuoted(sb);
+                boolean quotedKey = isPendingKeyQuoted(sb, flowState[1]);
                 if (quotedKey) {
                     if (!bare && seqOuter
                             && joined.charAt(1) != ' ' && joined.charAt(1) != '\t') {
@@ -3453,31 +3453,37 @@ final class YamlParser {
                 }
             }
             int scanEnd = joined.length();
+            int baseOffset;
             if (joined.endsWith("\\")) {
                 scanEnd--;
+                baseOffset = sb.length();
                 sb.append(joined, 0, scanEnd);
             } else {
-                sb.append(' ').append(joined);
+                sb.append(' ');
+                baseOffset = sb.length();
+                sb.append(joined);
                 // The folding separator space consumes any pending escape
                 // (exact parity with scanning the assembled text).
                 quoteState[2] = false;
             }
-            scanFlowNesting(joined, scanEnd, maxFlowDepth, quoteState, bracketDepth);
-            if (bracketDepth[0] == 0) return sb.toString();
+            scanFlowNesting(joined, scanEnd, baseOffset, maxFlowDepth, quoteState, flowState);
+            if (flowState[0] == 0) return sb.toString();
         }
     }
 
     /**
      * Incrementally scan a flow-text fragment for bracket nesting depth and
-     * reject early when it would exceed the remaining depth budget. Quote and
-     * escape state carries across multi-line fragments.
+     * pending top-level entry start offset ({@code flowState[1]}), rejecting
+     * early when it would exceed the remaining depth budget. Quote and escape
+     * state carries across multi-line fragments.
      */
-    private void scanFlowNesting(String text, int end, int maxFlowDepth,
-            boolean[] quoteState, int[] bracketDepth) {
+    private void scanFlowNesting(String text, int end, int baseOffset, int maxFlowDepth,
+            boolean[] quoteState, int[] flowState) {
         boolean sq = quoteState[0];
         boolean dq = quoteState[1];
         boolean esc = quoteState[2];
-        int fd = bracketDepth[0];
+        int fd = flowState[0];
+        int fragStart = flowState[1];
         for (int i = 0; i < end; i++) {
             char c = text.charAt(i);
             if (esc) {
@@ -3494,18 +3500,22 @@ final class YamlParser {
                 dq = !dq;
             } else if (!sq && !dq) {
                 if (c == '[' || c == '{') {
+                    if (fd == 0) fragStart = baseOffset + i + 1;
                     if (++fd > maxFlowDepth) {
                         throw JqYamlException.depthLimit(options.maxDepth(), line);
                     }
                 } else if (c == ']' || c == '}') {
                     fd--;
+                } else if (c == ',' && fd == 1) {
+                    fragStart = baseOffset + i + 1;
                 }
             }
         }
         quoteState[0] = sq;
         quoteState[1] = dq;
         quoteState[2] = esc;
-        bracketDepth[0] = fd;
+        flowState[0] = fd;
+        flowState[1] = fragStart;
     }
 
     /** True when the text holds only flow brackets/commas (tab-tolerant lines). */
@@ -3517,33 +3527,8 @@ final class YamlParser {
         return !content.isEmpty();
     }
 
-    /** True when the pending flow key (since the last top-level comma or the
-     * opener) starts with a quote (suite 4MUZ vs DK4H). */
-    private static boolean isPendingKeyQuoted(StringBuilder sb) {
-        int depth = 0;
-        boolean sq = false, dq = false, esc = false;
-        int fragStart = 0;
-        for (int i = 0; i < sb.length(); i++) {
-            char c = sb.charAt(i);
-            if (esc) {
-                esc = false;
-            } else if (c == '\\' && dq) {
-                esc = true;
-            } else if (c == '\'' && !dq) {
-                sq = !sq;
-            } else if (c == '"' && !sq) {
-                dq = !dq;
-            } else if (!sq && !dq) {
-                if (c == '[' || c == '{') {
-                    if (depth == 0) fragStart = i + 1;
-                    depth++;
-                } else if (c == ']' || c == '}') {
-                    depth--;
-                } else if (c == ',' && depth == 1) {
-                    fragStart = i + 1;
-                }
-            }
-        }
+    /** True when the pending flow key (since {@code fragStart}) starts with a quote (suite 4MUZ vs DK4H). */
+    private static boolean isPendingKeyQuoted(StringBuilder sb, int fragStart) {
         int k = fragStart;
         while (k < sb.length() && (sb.charAt(k) == ' ' || sb.charAt(k) == '\t')) k++;
         return k < sb.length() && (sb.charAt(k) == '\'' || sb.charAt(k) == '"');

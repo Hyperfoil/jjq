@@ -779,11 +779,12 @@ public final class JsonChunkReader {
         if (escState != ESC_NONE) {
             p = stepEscape(chunk, p, end, baseOff, false);
             if (p < 0) return -1;
-        } else if (freshQuote && kernel != null && end - p >= 32) {
-            int fast = kernel.findCleanStringEnd(chunk, p - 1, end);
+        } else if (kernel != null && end - p >= 32) {
+            int fast = kernel.findQuoteOrBackslash(chunk, p, end);
             if (fast >= 0) return fast;
-            if (fast == -1) return -1;
-            // DECLINED (-2): contains backslash -> fall through to SWAR
+            if (fast == Integer.MIN_VALUE) return -1;
+            // Jump directly to the first backslash without re-scanning the clean prefix.
+            p = ~fast;
         }
 
         if (p < end) {
