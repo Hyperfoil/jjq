@@ -4768,10 +4768,11 @@ public final class JqMapper {
      * Strict InputStream read (issue #294). The stream is fully consumed
      * but never closed.
      *
-     * <p><strong>Security:</strong> this overload buffers the entire input
-     * ({@code readAllBytes()}/{@code StringBuilder}) with no size limit.
-     * Bound the source upstream (HTTP body limit, file size check, or stream
-     * the records with {@code streamFromJson*}) when it is untrusted.</p>
+     * <p><strong>Security:</strong> by default {@link ParseOptions#maxRecordSize()}
+     * is unlimited ({@code -1}), so this overload buffers the entire input
+     * unless {@link ParseOptions#withMaxRecordSize(long)} is configured on the
+     * mapper, the source is bounded upstream, or records are streamed with
+     * {@code streamFromJsonStrict*}.</p>
      *
      * @param in   the JSON source
      * @param type the target class
@@ -4779,16 +4780,17 @@ public final class JqMapper {
      * @return the bound value
      */
     public <T> T fromJsonStrict(java.io.InputStream in, Class<T> type) {
-        return fromJsonStrict(readAll(in), type);
+        return fromJsonStrict(readAllStrict(in), type);
     }
 
     /**
      * Strict InputStream read with a generic target.
      *
-     * <p><strong>Security:</strong> this overload buffers the entire input
-     * ({@code readAllBytes()}/{@code StringBuilder}) with no size limit.
-     * Bound the source upstream (HTTP body limit, file size check, or stream
-     * the records with {@code streamFromJson*}) when it is untrusted.</p>
+     * <p><strong>Security:</strong> by default {@link ParseOptions#maxRecordSize()}
+     * is unlimited ({@code -1}), so this overload buffers the entire input
+     * unless {@link ParseOptions#withMaxRecordSize(long)} is configured on the
+     * mapper, the source is bounded upstream, or records are streamed with
+     * {@code streamFromJsonStrict*}.</p>
      *
      * @param in   the JSON source
      * @param type the target type
@@ -4796,7 +4798,7 @@ public final class JqMapper {
      * @return the bound value
      */
     public <T> T fromJsonStrict(java.io.InputStream in, Type type) {
-        return fromJsonStrict(readAll(in), type);
+        return fromJsonStrict(readAllStrict(in), type);
     }
 
     /**
@@ -4838,10 +4840,10 @@ public final class JqMapper {
      * Strict Reader read (issue #294). The reader is fully consumed but
      * never closed.
      *
-     * <p><strong>Security:</strong> this overload buffers the entire input
-     * ({@code readAllBytes()}/{@code StringBuilder}) with no size limit.
-     * Bound the source upstream (HTTP body limit, file size check, or stream
-     * the records with {@code streamFromJson*}) when it is untrusted.</p>
+     * <p><strong>Security:</strong> by default {@link ParseOptions#maxRecordSize()}
+     * is unlimited ({@code -1}), so this overload buffers the entire input
+     * unless {@link ParseOptions#withMaxRecordSize(long)} is configured on the
+     * mapper or the source is bounded upstream.</p>
      *
      * @param reader the JSON source
      * @param type   the target class
@@ -4849,16 +4851,16 @@ public final class JqMapper {
      * @return the bound value
      */
     public <T> T fromJsonStrict(java.io.Reader reader, Class<T> type) {
-        return fromJsonStrict(readAll(reader), type);
+        return fromJsonStrict(readAllStrict(reader), type);
     }
 
     /**
      * Strict Reader read with a generic target.
      *
-     * <p><strong>Security:</strong> this overload buffers the entire input
-     * ({@code readAllBytes()}/{@code StringBuilder}) with no size limit.
-     * Bound the source upstream (HTTP body limit, file size check, or stream
-     * the records with {@code streamFromJson*}) when it is untrusted.</p>
+     * <p><strong>Security:</strong> by default {@link ParseOptions#maxRecordSize()}
+     * is unlimited ({@code -1}), so this overload buffers the entire input
+     * unless {@link ParseOptions#withMaxRecordSize(long)} is configured on the
+     * mapper or the source is bounded upstream.</p>
      *
      * @param reader the JSON source
      * @param type   the target type
@@ -4866,7 +4868,41 @@ public final class JqMapper {
      * @return the bound value
      */
     public <T> T fromJsonStrict(java.io.Reader reader, Type type) {
-        return fromJsonStrict(readAll(reader), type);
+        return fromJsonStrict(readAllStrict(reader), type);
+    }
+
+    private byte[] readAllStrict(java.io.InputStream in) {
+        java.util.Objects.requireNonNull(in, "in");
+        try {
+            return JqValues.readBoundedStream(in, strictParseOptions().maxRecordSize());
+        } catch (java.io.IOException e) {
+            throw new JqMapperException("Cannot read JSON input stream", e);
+        }
+    }
+
+    private String readAllStrict(java.io.Reader reader) {
+        java.util.Objects.requireNonNull(reader, "reader");
+        ParseOptions opts = strictParseOptions();
+        long maxRec = opts.maxRecordSize();
+        if (maxRec < 0) {
+            return readAll(reader);
+        }
+        try {
+            var out = new StringBuilder(256);
+            char[] buf = new char[4096];
+            int n;
+            while ((n = reader.read(buf)) >= 0) {
+                if (n > maxRec - out.length()) {
+                    // Every UTF-16 char encodes to >= 1 UTF-8 byte; fail fast without buffering more.
+                    out.append(buf, 0, (int) Math.min(n, (maxRec - out.length()) + 1));
+                    JqValues.parseStrict(out.toString(), opts);
+                }
+                out.append(buf, 0, n);
+            }
+            return out.toString();
+        } catch (java.io.IOException e) {
+            throw new JqMapperException("Cannot read JSON reader", e);
+        }
     }
 
     private static byte[] readAll(java.io.InputStream in) {

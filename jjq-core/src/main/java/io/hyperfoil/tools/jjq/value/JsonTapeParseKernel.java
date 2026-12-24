@@ -94,4 +94,27 @@ public interface JsonTapeParseKernel {
                          int maxNumberLength, int maxNumberScale) {
         return null;
     }
+
+    /**
+     * Full resource-limit variant of {@link #parse(byte[], int, int, int)}.
+     *
+     * <p>All limits use negative values to mean unlimited. Implementations
+     * that cannot enforce the limits must return {@code null} so the caller
+     * falls back to the scalar parser.</p>
+     *
+     * @param bytes           the UTF-8 JSON buffer
+     * @param start           first non-whitespace byte of the value
+     * @param end             one past the last byte of the range
+     * @param maxDepth        maximum tolerated nesting depth
+     * @param maxNumberLength maximum number token length, or negative for unlimited
+     * @param maxNumberScale  maximum absolute exponent/scale, or negative for unlimited
+     * @param maxStringLength maximum decoded string value length in UTF-8 bytes, or negative for unlimited
+     * @param maxKeyLength    maximum decoded object key length in UTF-8 bytes, or negative for unlimited
+     * @return built tape result, or {@code null} to fall back to scalar
+     */
+    default Result parse(byte[] bytes, int start, int end, int maxDepth,
+                         int maxNumberLength, int maxNumberScale,
+                         int maxStringLength, int maxKeyLength) {
+        return null;
+    }
 }

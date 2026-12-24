@@ -19,12 +19,16 @@ public final class CompiledKeys {
 
     final String[] keys;
     final byte[][] bytes;
+    /** Maximum UTF-8 byte length among clean compiled keys (used to guard KeyShape against maxKeyLength). */
+    final int maxKeyByteLength;
     /** Pre-built word-level matcher when keys are non-empty, unique, <= MAX_SPECULATIVE_KEYS, and key 0 is plain. */
     final JqValues.JsonByteReader.KeyShape shape;
 
-    private CompiledKeys(String[] keys, byte[][] bytes, JqValues.JsonByteReader.KeyShape shape) {
+    private CompiledKeys(String[] keys, byte[][] bytes, int maxKeyByteLength,
+                         JqValues.JsonByteReader.KeyShape shape) {
         this.keys = keys;
         this.bytes = bytes;
+        this.maxKeyByteLength = maxKeyByteLength;
         this.shape = shape;
     }
 
@@ -43,6 +47,7 @@ public final class CompiledKeys {
         byte[][] encodings = new byte[n][];
         boolean unique = n > 0 && n <= JqValues.JsonByteReader.MAX_SPECULATIVE_KEYS;
         java.util.HashSet<String> seen = (unique && n > 8) ? new java.util.HashSet<>(n * 2) : null;
+        int maxLen = 0;
         for (int i = 0; i < n; i++) {
             Objects.requireNonNull(keys[i], "keys[" + i + "]");
             String canon = JqValues.internFieldName(keys[i]);
@@ -62,12 +67,16 @@ public final class CompiledKeys {
             // Any key containing '"', '\\', an unescaped control byte or an
             // unpaired surrogate cannot match raw JSON bytes directly; mark
             // null so KeyShape and parseKeyWithSchema fall back to parseAndInternKeyBytes.
-            encodings[i] = JsonByteSkipper.cleanUtf8Key(keys[i]);
+            byte[] enc = JsonByteSkipper.cleanUtf8Key(keys[i]);
+            encodings[i] = enc;
+            if (enc != null && enc.length > maxLen) {
+                maxLen = enc.length;
+            }
         }
         JqValues.JsonByteReader.KeyShape shape = unique
                 ? JqValues.JsonByteReader.KeyShape.of(canonical, encodings)
                 : null;
-        return new CompiledKeys(canonical, encodings, shape);
+        return new CompiledKeys(canonical, encodings, maxLen, shape);
     }
 
     /** @return the number of compiled keys */

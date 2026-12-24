@@ -84,14 +84,28 @@ public final class VectorStrictValidateKernel implements JsonStrictValidateKerne
 
     @Override
     public boolean validate(byte[] d, int start, int end, int maxDepth) {
+        ParseOptions defaults = ParseOptions.defaults();
         return validate(d, start, end, maxDepth,
-                ParseOptions.defaults().maxNumberLength(),
-                ParseOptions.defaults().maxNumberScale());
+                defaults.maxNumberLength(),
+                defaults.maxNumberScale(),
+                defaults.maxStringLength(),
+                defaults.maxKeyLength());
     }
 
     @Override
     public boolean validate(byte[] d, int start, int end, int maxDepth,
                             int maxNumberLength, int maxNumberScale) {
+        ParseOptions defaults = ParseOptions.defaults();
+        return validate(d, start, end, maxDepth,
+                maxNumberLength, maxNumberScale,
+                defaults.maxStringLength(),
+                defaults.maxKeyLength());
+    }
+
+    @Override
+    public boolean validate(byte[] d, int start, int end, int maxDepth,
+                            int maxNumberLength, int maxNumberScale,
+                            int maxStringLength, int maxKeyLength) {
         // Compactness probe: the KV-run fast path only pays on compact
         // input, and this kernel's general walk is marginally slower
         // than the caller's walk on pretty-printed or escape-bearing
@@ -101,7 +115,7 @@ public final class VectorStrictValidateKernel implements JsonStrictValidateKerne
         // caller re-walks and produces the definitive answer.
         if (!compactHead(d, start, end)) return false;
         int p = validateValue(d, start, end, 0, maxDepth,
-                maxNumberLength, maxNumberScale);
+                maxNumberLength, maxNumberScale, maxStringLength, maxKeyLength);
         return p >= 0 && skipWs(d, p, end) == end;
     }
 
@@ -162,15 +176,16 @@ public final class VectorStrictValidateKernel implements JsonStrictValidateKerne
     // ==================================================================
 
     private static int validateValue(byte[] d, int p, int end, int level, int maxDepth,
-                                     int maxNumberLength, int maxNumberScale) {
+                                     int maxNumberLength, int maxNumberScale,
+                                     int maxStringLength, int maxKeyLength) {
         if (p >= end) return -1;
         byte b = d[p];
         switch (b) {
             case '{': return validateObject(d, p, end, level + 1, maxDepth,
-                    maxNumberLength, maxNumberScale);
+                    maxNumberLength, maxNumberScale, maxStringLength, maxKeyLength);
             case '[': return validateArray(d, p, end, level + 1, maxDepth,
-                    maxNumberLength, maxNumberScale);
-            case '"': return validateString(d, p, end);
+                    maxNumberLength, maxNumberScale, maxStringLength, maxKeyLength);
+            case '"': return validateString(d, p, end, maxStringLength);
             case 't': return p + 4 <= end && loadInt(d, p) == TRUE_INT ? p + 4 : -1;
             case 'f': return p + 5 <= end && loadInt(d, p + 1) == ALSE_INT ? p + 5 : -1;
             case 'n': return p + 4 <= end && loadInt(d, p) == NULL_INT ? p + 4 : -1;
@@ -185,19 +200,25 @@ public final class VectorStrictValidateKernel implements JsonStrictValidateKerne
     // ==================================================================
 
     private static int validateObject(byte[] d, int p, int end, int level, int maxDepth,
-                                      int maxNumberLength, int maxNumberScale) {
+                                      int maxNumberLength, int maxNumberScale,
+                                      int maxStringLength, int maxKeyLength) {
         if (level > maxDepth) return -1;
         p++; // consume '{'
         p = skipWs(d, p, end);
         if (p >= end) return -1;
         if (d[p] == '}') return p + 1;
+        // Any string/key opening and closing within one STEP-byte block has length <= STEP - 2.
+        // When both limits are >= STEP (always true for defaults), only cross-block open strings
+        // can exceed limits and intra-block strings need zero extra checks.
+        boolean fastStrCheck = (maxKeyLength < 0 || maxKeyLength >= STEP)
+                && (maxStringLength < 0 || maxStringLength >= STEP);
 
         while (true) {
             // === KV-RUN FAST PATH ===
             // Gate: only attempt when compact (prev byte ',' and current '"').
             // Fused into this method on purpose: extracting it made the
             // run non-inlinable and cost 15-20% on both fixtures.
-            if (p > 0 && d[p - 1] == ',' && d[p] == '"' && p + STEP <= end) {
+            if (fastStrCheck && p > 0 && d[p - 1] == ',' && d[p] == '"' && p + STEP <= end) {
                 boolean inStr = false, prevCloseQ = false, prevDelim = true, expColon = true;
                 int strOpen = -1;
                 int fp = p;
@@ -240,6 +261,16 @@ public final class VectorStrictValidateKernel implements JsonStrictValidateKerne
                     long pfx = prefixXor(delims);
                     if (colons != (expColon ? (delims & pfx) : (delims & ~pfx))) break;
 
+                    if (inStr) {
+                        int lim = expColon ? maxKeyLength : maxStringLength;
+                        if (lim >= 0) {
+                            int closeEnd = closeQ != 0
+                                    ? fp + Long.numberOfTrailingZeros(closeQ)
+                                    : fp + STEP;
+                            if (closeEnd - strOpen - 1 > lim) return -1;
+                        }
+                    }
+
                     // Block proven — update carries.
                     if (openQ != 0) {
                         // Highest set bit: numberOfLeadingZeros counts
@@ -264,7 +295,8 @@ public final class VectorStrictValidateKernel implements JsonStrictValidateKerne
                     if (inStr) {
                         // A string is still open: its opening quote is at
                         // strOpen (tracked through the fast-path blocks).
-                        p = validateString(d, strOpen, end);
+                        p = validateString(d, strOpen, end,
+                                expColon ? maxKeyLength : maxStringLength);
                         if (p < 0) return -1;
                         prevCloseQ = true;
                     }
@@ -298,7 +330,7 @@ public final class VectorStrictValidateKernel implements JsonStrictValidateKerne
                     }
                     // At "expect value": validate it, then handle ',' or '}'.
                     p = validateValue(d, p, end, level, maxDepth,
-                            maxNumberLength, maxNumberScale);
+                            maxNumberLength, maxNumberScale, maxStringLength, maxKeyLength);
                     if (p < 0) return -1;
                     p = skipWs(d, p, end);
                     if (p >= end) return -1;
@@ -316,7 +348,7 @@ public final class VectorStrictValidateKernel implements JsonStrictValidateKerne
             // compact objects with integer or decimal values (and mixed
             // string values — the unified subset conditions generalize).
             // Fresh carries per run: the gate's comma seeds prevComma.
-            if (p > 0 && d[p - 1] == ',' && d[p] == '"' && p + STEP <= end) {
+            if (fastStrCheck && p > 0 && d[p - 1] == ',' && d[p] == '"' && p + STEP <= end) {
                 int runStart = p;
                 boolean inStr = false, prevCloseQ = false, prevColon = false;
                 boolean prevComma = true; // the gate's comma
@@ -368,6 +400,15 @@ public final class VectorStrictValidateKernel implements JsonStrictValidateKerne
                                 | ((prevColon || prevComma) ? 1L : 0L)) != openQ) break;
                         long pfx = prefixXor(delims);
                         if (colons != (expColon ? (delims & pfx) : (delims & ~pfx))) break;
+                        if (inStr) {
+                            int lim = expColon ? maxKeyLength : maxStringLength;
+                            if (lim >= 0) {
+                                int closeEnd = closeQ != 0
+                                        ? fp + Long.numberOfTrailingZeros(closeQ)
+                                        : fp + STEP;
+                                if (closeEnd - strOpen - 1 > lim) return -1;
+                            }
+                        }
                     } else {
                         if (!fastTokenCheck && ((long) fp + STEP - runStart) > segmentLimit) break;
                         // === NUMERIC RUN: unified subset conditions over
@@ -460,6 +501,17 @@ public final class VectorStrictValidateKernel implements JsonStrictValidateKerne
                             if (tokenEnd - valStart > maxNumberLength) return -1;
                         }
 
+                        if (inStr) {
+                            int lim = expColon ? maxKeyLength : maxStringLength;
+                            if (lim >= 0) {
+                                long validCloseQ = closeQ & vm;
+                                int closeEnd = validCloseQ != 0
+                                        ? fp + Long.numberOfTrailingZeros(validCloseQ)
+                                        : (closing ? fp + stopPos : fp + STEP);
+                                if (closeEnd - strOpen - 1 > lim) return -1;
+                            }
+                        }
+
                         if (closing) {
                             // Only a prefix ending at a completed value (after
                             // ':', never after a bare key string) may close.
@@ -512,7 +564,8 @@ public final class VectorStrictValidateKernel implements JsonStrictValidateKerne
                     // whole value from its start (valStart).
                     boolean declined = false;
                     if (inStr) {
-                        p = validateString(d, strOpen, end);
+                        p = validateString(d, strOpen, end,
+                                expColon ? maxKeyLength : maxStringLength);
                         if (p < 0) return -1;
                         prevCloseQ = true;
                     }
@@ -563,7 +616,7 @@ public final class VectorStrictValidateKernel implements JsonStrictValidateKerne
                     if (!declined) {
                         // At "expect value": validate it, then handle ',' or '}'.
                         p = validateValue(d, p, end, level, maxDepth,
-                            maxNumberLength, maxNumberScale);
+                            maxNumberLength, maxNumberScale, maxStringLength, maxKeyLength);
                         if (p < 0) return -1;
                         p = skipWs(d, p, end);
                         if (p >= end) return -1;
@@ -580,14 +633,14 @@ public final class VectorStrictValidateKernel implements JsonStrictValidateKerne
 
             // === GENERAL PATH ===
             if (p >= end || d[p] != '"') return -1;
-            p = validateString(d, p, end);
+            p = validateString(d, p, end, maxKeyLength);
             if (p < 0) return -1;
             p = skipWs(d, p, end);
             if (p >= end || d[p] != ':') return -1;
             p = skipWs(d, p + 1, end);
             if (p >= end) return -1;
             p = validateValue(d, p, end, level, maxDepth,
-                    maxNumberLength, maxNumberScale);
+                    maxNumberLength, maxNumberScale, maxStringLength, maxKeyLength);
             if (p < 0) return -1;
             p = skipWs(d, p, end);
             if (p >= end) return -1;
@@ -604,7 +657,8 @@ public final class VectorStrictValidateKernel implements JsonStrictValidateKerne
     // ==================================================================
 
     private static int validateArray(byte[] d, int p, int end, int level, int maxDepth,
-                                     int maxNumberLength, int maxNumberScale) {
+                                     int maxNumberLength, int maxNumberScale,
+                                     int maxStringLength, int maxKeyLength) {
         if (level > maxDepth) return -1;
         p++; // consume '['
         p = skipWs(d, p, end);
@@ -612,7 +666,7 @@ public final class VectorStrictValidateKernel implements JsonStrictValidateKerne
         if (d[p] == ']') return p + 1;
         while (true) {
             p = validateValue(d, p, end, level, maxDepth,
-                    maxNumberLength, maxNumberScale);
+                    maxNumberLength, maxNumberScale, maxStringLength, maxKeyLength);
             if (p < 0) return -1;
             p = skipWs(d, p, end);
             if (p >= end) return -1;
@@ -642,7 +696,12 @@ public final class VectorStrictValidateKernel implements JsonStrictValidateKerne
      *         invalid UTF-8, or unterminated)
      */
     static int validateString(byte[] d, int pos, int end) {
-        int p = pos + 1;
+        return validateString(d, pos, end, -1);
+    }
+
+    static int validateString(byte[] d, int pos, int end, int maxLen) {
+        int contentStart = pos + 1;
+        int p = contentStart;
         while (p + STEP <= end) {
             ByteVector v = ByteVector.fromArray(SPECIES, d, p);
             long hit = v.compare(VectorOperators.EQ, (byte) '"')
@@ -651,16 +710,24 @@ public final class VectorStrictValidateKernel implements JsonStrictValidateKerne
                     .toLong();
             if (hit != 0) {
                 int idx = Long.numberOfTrailingZeros(hit);
-                if (d[p + idx] == '"') return p + idx + 1;
+                int close = p + idx;
+                if (d[close] == '"') {
+                    return (maxLen >= 0 && close - contentStart > maxLen) ? -1 : close + 1;
+                }
                 // Backslash or non-ASCII: resume scalar right at the hit offset (no prefix rescan).
-                return validateStringScalarFrom(d, p + idx, end);
+                return validateStringScalarFrom(d, contentStart, close, end, maxLen,
+                        d[close] == '\\');
             }
             p += STEP;
         }
         while (p < end) {
             byte b = d[p];
-            if (b == '"') return p + 1;
-            if (b == '\\' || b < 0) return validateStringScalarFrom(d, p, end);
+            if (b == '"') {
+                return (maxLen >= 0 && p - contentStart > maxLen) ? -1 : p + 1;
+            }
+            if (b == '\\' || b < 0) {
+                return validateStringScalarFrom(d, contentStart, p, end, maxLen, b == '\\');
+            }
             p++;
         }
         return -1; // unterminated
@@ -677,10 +744,11 @@ public final class VectorStrictValidateKernel implements JsonStrictValidateKerne
      * without any whole-document UTF-8 pass.
      */
     static int validateStringScalar(byte[] d, int pos, int end) {
-        return validateStringScalarFrom(d, pos + 1, end);
+        return validateStringScalarFrom(d, pos + 1, pos + 1, end, -1, false);
     }
 
-    private static int validateStringScalarFrom(byte[] d, int p, int end) {
+    private static int validateStringScalarFrom(byte[] d, int contentStart, int p, int end,
+                                                int maxLen, boolean hadEscape) {
         while (p + 8 <= end) {
             long word = loadLong(d, p);
             long quoteHits = applyPattern(word, QUOTE_PATTERN);
@@ -689,8 +757,15 @@ public final class VectorStrictValidateKernel implements JsonStrictValidateKerne
             if (hit != 0) {
                 p += Long.numberOfTrailingZeros(hit) >>> 3;
                 long first = hit & -hit;
-                if ((quoteHits & first) != 0) return p + 1;
+                if ((quoteHits & first) != 0) {
+                    if (maxLen >= 0 && p - contentStart > maxLen
+                            && (!hadEscape || JqValues.decodedUtf8Length(d, contentStart, p) > maxLen)) {
+                        return -1;
+                    }
+                    return p + 1;
+                }
                 if ((bsHits & first) != 0) {
+                    hadEscape = true;
                     p = validateEscape(d, p + 1, end);
                 } else {
                     p = Utf8.sequenceEnd(d, p, end);
@@ -702,8 +777,15 @@ public final class VectorStrictValidateKernel implements JsonStrictValidateKerne
         }
         while (p < end) {
             byte b = d[p];
-            if (b == '"') return p + 1;
+            if (b == '"') {
+                if (maxLen >= 0 && p - contentStart > maxLen
+                        && (!hadEscape || JqValues.decodedUtf8Length(d, contentStart, p) > maxLen)) {
+                    return -1;
+                }
+                return p + 1;
+            }
             if (b == '\\') {
+                hadEscape = true;
                 p = validateEscape(d, p + 1, end);
             } else if (b < 0) {
                 p = Utf8.sequenceEnd(d, p, end);

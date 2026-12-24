@@ -80,6 +80,9 @@ public final class JsonDiagnostics {
         if (message.startsWith("Duplicate key ")) return "Duplicate key";
         if (message.startsWith("Number token length ")) return "Number token length exceeds maximum";
         if (message.startsWith("Number scale ")) return "Number scale exceeds maximum";
+        if (message.startsWith("String length ")) return "String length exceeds maximum";
+        if (message.startsWith("Object key length ")) return "Object key length exceeds maximum";
+        if (message.startsWith("Record size ")) return "Record size exceeds maximum";
         return message;
     }
 
@@ -433,6 +436,9 @@ public final class JsonDiagnostics {
                 || message.startsWith("Unexpected token")) return "a JSON value";
         if (message.startsWith("Invalid JSON value")) return "a JSON value";
         if (message.startsWith("Exceeds depth limit")) return "nesting depth within the configured limit";
+        if (message.startsWith("String length ")) return "string length within the configured limit";
+        if (message.startsWith("Object key length ")) return "object key length within the configured limit";
+        if (message.startsWith("Record size ")) return "record size within the configured limit";
         if (message.startsWith("Single-quoted")) return "'\"'";
         if (message.startsWith("Unexpected trailing")
                 || message.startsWith("Trailing content")) return "end of input";

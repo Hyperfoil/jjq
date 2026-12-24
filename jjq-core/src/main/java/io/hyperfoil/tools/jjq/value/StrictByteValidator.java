@@ -97,6 +97,8 @@ final class StrictByteValidator {
                                       StrictExtractPlan.TrieNode root, int[] matchedStarts,
                                       DupScratch dup) {
         int end = offset + length;
+        long maxRecordSize = options.maxRecordSize();
+        if (maxRecordSize >= 0 && length > maxRecordSize) return false;
         int p = skipWs(d, offset, end);
         if (p >= end) return false; // empty: full parser binds JqNull
         if (end - p >= 3 && (d[p] & 0xFF) == 0xEF
@@ -107,8 +109,6 @@ final class StrictByteValidator {
                 options.duplicatePolicy() != ParseOptions.DuplicatePolicy.TRUST_UNIQUE;
         boolean rejectNul = options.nulPolicy() == ParseOptions.NulPolicy.REJECT;
         int maxDepth = options.maxDepth();
-        int maxNumberLength = options.maxNumberLength();
-        int maxNumberScale = options.maxNumberScale();
         if (rejectNul) {
             if (Utf8.validateNoNul(d, offset, length) != -1) return false;
         } else {
@@ -123,18 +123,16 @@ final class StrictByteValidator {
                 dup.reset();
             }
             if (root == null) {
-                p = validateValueReject(d, p, end, 0, maxDepth, kernel,
-                        maxNumberLength, maxNumberScale, dup);
+                p = validateValueReject(d, p, end, 0, maxDepth, kernel, options, dup);
             } else {
                 p = validateValueWithTrieReject(d, p, end, 0, maxDepth, kernel,
-                        maxNumberLength, maxNumberScale, root, matchedStarts, dup);
+                        options, root, matchedStarts, dup);
             }
         } else if (root == null) {
-            p = validateValue(d, p, end, 0, maxDepth, kernel,
-                    maxNumberLength, maxNumberScale);
+            p = validateValue(d, p, end, 0, maxDepth, kernel, options);
         } else {
             p = validateValueWithTrie(d, p, end, 0, maxDepth, kernel,
-                    maxNumberLength, maxNumberScale, root, matchedStarts);
+                    options, root, matchedStarts);
         }
         if (p < 0) return false;
         p = skipWs(d, p, end);
@@ -142,7 +140,7 @@ final class StrictByteValidator {
     }
 
     private static int validateValueWithTrie(byte[] d, int p, int end, int level, int maxDepth,
-            JsonStringValidateKernel kernel, int maxNumberLength, int maxNumberScale,
+            JsonStringValidateKernel kernel, ParseOptions options,
             StrictExtractPlan.TrieNode node, int[] matchedStarts) {
         if (p >= end) return -1;
         if (node.captureSlot >= 0 && matchedStarts[node.captureSlot] < 0) {
@@ -150,14 +148,13 @@ final class StrictByteValidator {
         }
         int kind = node.kind;
         if (kind == StrictExtractPlan.TrieNode.KIND_LEAF) {
-            return validateValue(d, p, end, level, maxDepth, kernel,
-                    maxNumberLength, maxNumberScale);
+            return validateValue(d, p, end, level, maxDepth, kernel, options);
         }
         byte b = d[p];
         if (kind == StrictExtractPlan.TrieNode.KIND_OBJECT) {
             if (b == '{') {
                 return validateObjectWithTrie(d, p, end, level + 1, maxDepth, kernel,
-                        maxNumberLength, maxNumberScale, node, matchedStarts);
+                        options, node, matchedStarts);
             }
             if (b == 'n') {
                 return p + 4 <= end && SwarUtil.loadInt(d, p) == SwarUtil.NULL_INT ? p + 4 : -1;
@@ -167,7 +164,7 @@ final class StrictByteValidator {
         // KIND_ARRAY
         if (b == '[') {
             return validateArrayWithTrie(d, p, end, level + 1, maxDepth, kernel,
-                    maxNumberLength, maxNumberScale, node, matchedStarts);
+                    options, node, matchedStarts);
         }
         if (b == 'n') {
             return p + 4 <= end && SwarUtil.loadInt(d, p) == SwarUtil.NULL_INT ? p + 4 : -1;
@@ -176,7 +173,7 @@ final class StrictByteValidator {
     }
 
     private static int validateObjectWithTrie(byte[] d, int p, int end, int level, int maxDepth,
-            JsonStringValidateKernel kernel, int maxNumberLength, int maxNumberScale,
+            JsonStringValidateKernel kernel, ParseOptions options,
             StrictExtractPlan.TrieNode node, int[] matchedStarts) {
         if (level > maxDepth) return -1;
         p = skipWs(d, p + 1, end);
@@ -189,6 +186,7 @@ final class StrictByteValidator {
         boolean hasLongKey = node.hasLongKey;
         int remaining = keys.length;
         long matchedMask = 0L;
+        int maxKeyLength = options.maxKeyLength();
 
         while (true) {
             if (p >= end || d[p] != '"') return -1;
@@ -196,6 +194,7 @@ final class StrictByteValidator {
             int afterKey = validateUnescapedKey(d, p, end);
             if (afterKey < 0) return -1;
             int keyLen = (afterKey - 1) - keyStart;
+            if (maxKeyLength >= 0 && keyLen > maxKeyLength) return -1;
 
             p = skipWs(d, afterKey, end);
             if (p >= end || d[p] != ':') return -1;
@@ -221,10 +220,9 @@ final class StrictByteValidator {
 
             if (child != null) {
                 p = validateValueWithTrie(d, p, end, level, maxDepth, kernel,
-                        maxNumberLength, maxNumberScale, child, matchedStarts);
+                        options, child, matchedStarts);
             } else {
-                p = validateValue(d, p, end, level, maxDepth, kernel,
-                        maxNumberLength, maxNumberScale);
+                p = validateValue(d, p, end, level, maxDepth, kernel, options);
             }
             if (p < 0) return -1;
             p = skipWs(d, p, end);
@@ -235,24 +233,23 @@ final class StrictByteValidator {
             p = skipWs(d, p + 1, end);
             if (p >= end) return -1;
             if (remaining == 0) {
-                return validateObjectTail(d, p, end, level, maxDepth, kernel,
-                        maxNumberLength, maxNumberScale);
+                return validateObjectTail(d, p, end, level, maxDepth, kernel, options);
             }
         }
     }
 
     private static int validateObjectTail(byte[] d, int p, int end, int level, int maxDepth,
-            JsonStringValidateKernel kernel, int maxNumberLength, int maxNumberScale) {
+            JsonStringValidateKernel kernel, ParseOptions options) {
+        int maxKeyLength = options.maxKeyLength();
         while (true) {
             if (p >= end || d[p] != '"') return -1;
-            p = validateString(d, p, end, kernel);
+            p = validateString(d, p, end, kernel, maxKeyLength);
             if (p < 0) return -1;
             p = skipWs(d, p, end);
             if (p >= end || d[p] != ':') return -1;
             p = skipWs(d, p + 1, end);
             if (p >= end) return -1;
-            p = validateValue(d, p, end, level, maxDepth, kernel,
-                    maxNumberLength, maxNumberScale);
+            p = validateValue(d, p, end, level, maxDepth, kernel, options);
             if (p < 0) return -1;
             p = skipWs(d, p, end);
             if (p >= end) return -1;
@@ -265,7 +262,7 @@ final class StrictByteValidator {
     }
 
     private static int validateArrayWithTrie(byte[] d, int p, int end, int level, int maxDepth,
-            JsonStringValidateKernel kernel, int maxNumberLength, int maxNumberScale,
+            JsonStringValidateKernel kernel, ParseOptions options,
             StrictExtractPlan.TrieNode node, int[] matchedStarts) {
         if (level > maxDepth) return -1;
         p = skipWs(d, p + 1, end);
@@ -281,12 +278,11 @@ final class StrictByteValidator {
         while (true) {
             if (elemIdx == nextTarget) {
                 p = validateValueWithTrie(d, p, end, level, maxDepth, kernel,
-                        maxNumberLength, maxNumberScale, children[nextIdx], matchedStarts);
+                        options, children[nextIdx], matchedStarts);
                 nextIdx++;
                 nextTarget = nextIdx < indices.length ? indices[nextIdx] : -1;
             } else {
-                p = validateValue(d, p, end, level, maxDepth, kernel,
-                        maxNumberLength, maxNumberScale);
+                p = validateValue(d, p, end, level, maxDepth, kernel, options);
             }
             if (p < 0) return -1;
             p = skipWs(d, p, end);
@@ -298,17 +294,15 @@ final class StrictByteValidator {
             if (p >= end || d[p] == ']') return -1;
             elemIdx++;
             if (nextTarget < 0) {
-                return validateArrayTail(d, p, end, level, maxDepth, kernel,
-                        maxNumberLength, maxNumberScale);
+                return validateArrayTail(d, p, end, level, maxDepth, kernel, options);
             }
         }
     }
 
     private static int validateArrayTail(byte[] d, int p, int end, int level, int maxDepth,
-            JsonStringValidateKernel kernel, int maxNumberLength, int maxNumberScale) {
+            JsonStringValidateKernel kernel, ParseOptions options) {
         while (true) {
-            p = validateValue(d, p, end, level, maxDepth, kernel,
-                    maxNumberLength, maxNumberScale);
+            p = validateValue(d, p, end, level, maxDepth, kernel, options);
             if (p < 0) return -1;
             p = skipWs(d, p, end);
             if (p >= end) return -1;
@@ -360,6 +354,8 @@ final class StrictByteValidator {
 
     static boolean validate(byte[] d, int offset, int length, ParseOptions options, DupScratch dup) {
         int end = offset + length;
+        long maxRecordSize = options.maxRecordSize();
+        if (maxRecordSize >= 0 && length > maxRecordSize) return false;
         int p = skipWs(d, offset, end);
         if (p >= end) return false; // empty: full parser binds JqNull
         if (end - p >= 3 && (d[p] & 0xFF) == 0xEF
@@ -370,8 +366,6 @@ final class StrictByteValidator {
                 options.duplicatePolicy() != ParseOptions.DuplicatePolicy.TRUST_UNIQUE;
         boolean rejectNul = options.nulPolicy() == ParseOptions.NulPolicy.REJECT;
         int maxDepth = options.maxDepth();
-        int maxNumberLength = options.maxNumberLength();
-        int maxNumberScale = options.maxNumberScale();
         // Whole-document kernel FIRST (TRUST_UNIQUE only; the SIMD kernel does
         // not track duplicate keys): for compact input it proves UTF-8 validity
         // and grammar in ONE pass over the bytes. Declines (pretty-printed,
@@ -381,7 +375,8 @@ final class StrictByteValidator {
             JsonStrictValidateKernel strict = STRICT_KERNEL;
             if (strict != null && strict.isEnabled()
                     && strict.validate(d, p, end, maxDepth,
-                            maxNumberLength, maxNumberScale)) {
+                            options.maxNumberLength(), options.maxNumberScale(),
+                            options.maxStringLength(), options.maxKeyLength())) {
                 // The kernel treats raw NULs inside strings as grammar-legal
                 // ASCII; mirror the parser's upfront check under REJECT via
                 // SWAR. Running it only after kernel acceptance avoids a wasted
@@ -405,11 +400,9 @@ final class StrictByteValidator {
             } else {
                 dup.reset();
             }
-            p = validateValueReject(d, p, end, 0, maxDepth, kernel,
-                    maxNumberLength, maxNumberScale, dup);
+            p = validateValueReject(d, p, end, 0, maxDepth, kernel, options, dup);
         } else {
-            p = validateValue(d, p, end, 0, maxDepth, kernel,
-                    maxNumberLength, maxNumberScale);
+            p = validateValue(d, p, end, 0, maxDepth, kernel, options);
         }
         if (p < 0) return false;
         p = skipWs(d, p, end);
@@ -612,7 +605,7 @@ final class StrictByteValidator {
      * collide. Returns the offset past the closing quote, or {@code -1} on
      * unterminated string or backslash escape.
      */
-    private static int scanUnescapedKeyHash(byte[] d, int pos, int end, DupScratch dup) {
+    private static int scanUnescapedKeyHash(byte[] d, int pos, int end, DupScratch dup, int maxKeyLength) {
         int keyStart = pos + 1;
         int p = keyStart;
         if (p + 8 <= end) {
@@ -623,6 +616,7 @@ final class StrictByteValidator {
             if (hit != 0) {
                 int idx = SwarUtil.getIndex(hit);
                 if ((bsHits & (hit & -hit)) != 0) return -1;
+                if (maxKeyLength >= 0 && idx > maxKeyLength) return -1;
                 long mask = (1L << (idx << 3)) - 1L;
                 dup.lastKeyHash = ((long) (idx + 1) << 56) | (word & mask);
                 return p + idx + 1;
@@ -639,6 +633,7 @@ final class StrictByteValidator {
                     if ((bsHits & (hit & -hit)) != 0) return -1;
                     long tailWord = word & ((1L << (idx << 3)) - 1L);
                     int totalLen = (p - keyStart) + idx;
+                    if (maxKeyLength >= 0 && totalLen > maxKeyLength) return -1;
                     dup.lastKeyHash = mix64(h ^ tailWord ^ ((long) totalLen << 56))
                             | 0x8000000000000000L;
                     return p + idx + 1;
@@ -652,6 +647,7 @@ final class StrictByteValidator {
                 byte b = d[p];
                 if (b == '"') {
                     int totalLen = p - keyStart;
+                    if (maxKeyLength >= 0 && totalLen > maxKeyLength) return -1;
                     dup.lastKeyHash = mix64(h ^ tailWord ^ ((long) totalLen << 56))
                             | 0x8000000000000000L;
                     return p + 1;
@@ -669,6 +665,7 @@ final class StrictByteValidator {
             byte b = d[p];
             if (b == '"') {
                 int len = p - keyStart;
+                if (maxKeyLength >= 0 && len > maxKeyLength) return -1;
                 dup.lastKeyHash = ((long) (len + 1) << 56) | packed;
                 return p + 1;
             }
@@ -681,28 +678,24 @@ final class StrictByteValidator {
     }
 
     private static int validateValueReject(byte[] d, int p, int end, int level, int maxDepth,
-            JsonStringValidateKernel kernel, int maxNumberLength, int maxNumberScale,
-            DupScratch dup) {
+            JsonStringValidateKernel kernel, ParseOptions options, DupScratch dup) {
         if (p >= end) return -1;
         byte b = d[p];
         switch (b) {
-            case '{': return validateObjectReject(d, p, end, level + 1, maxDepth, kernel,
-                    maxNumberLength, maxNumberScale, dup);
-            case '[': return validateArrayReject(d, p, end, level + 1, maxDepth, kernel,
-                    maxNumberLength, maxNumberScale, dup);
-            case '"': return validateString(d, p, end, kernel);
+            case '{': return validateObjectReject(d, p, end, level + 1, maxDepth, kernel, options, dup);
+            case '[': return validateArrayReject(d, p, end, level + 1, maxDepth, kernel, options, dup);
+            case '"': return validateString(d, p, end, kernel, options.maxStringLength());
             case 't': return p + 4 <= end && SwarUtil.loadInt(d, p) == SwarUtil.TRUE_INT ? p + 4 : -1;
             case 'f': return p + 5 <= end && SwarUtil.loadInt(d, p + 1) == SwarUtil.ALSE_INT ? p + 5 : -1;
             case 'n': return p + 4 <= end && SwarUtil.loadInt(d, p) == SwarUtil.NULL_INT ? p + 4 : -1;
             default:
                 return (b == '-' || (b >= '0' && b <= '9'))
-                        ? validateNumber(d, p, end, maxNumberLength, maxNumberScale) : -1;
+                        ? validateNumber(d, p, end, options.maxNumberLength(), options.maxNumberScale()) : -1;
         }
     }
 
     private static int validateObjectReject(byte[] d, int p, int end, int level, int maxDepth,
-            JsonStringValidateKernel kernel, int maxNumberLength, int maxNumberScale,
-            DupScratch dup) {
+            JsonStringValidateKernel kernel, ParseOptions options, DupScratch dup) {
         if (level > maxDepth) return -1;
         p = skipWs(d, p + 1, end);
         if (p >= end) return -1;
@@ -712,7 +705,7 @@ final class StrictByteValidator {
             long[] prev = dup.prevHashes[level];
             if (prev != null) {
                 return validateObjectRejectWithPrev(d, p, end, level, maxDepth, kernel,
-                        maxNumberLength, maxNumberScale, dup, prev, dup.prevHashLens[level]);
+                        options, dup, prev, dup.prevHashLens[level]);
             }
         }
 
@@ -721,10 +714,11 @@ final class StrictByteValidator {
         long[] table = null;
         long[] order = null;
         int count = 0;
+        int maxKeyLength = options.maxKeyLength();
 
         while (true) {
             if (p >= end || d[p] != '"') return -1;
-            p = scanUnescapedKeyHash(d, p, end, dup);
+            p = scanUnescapedKeyHash(d, p, end, dup, maxKeyLength);
             if (p < 0) return -1;
             long h = dup.lastKeyHash;
             if (count == 0) {
@@ -773,8 +767,7 @@ final class StrictByteValidator {
             if (p >= end || d[p] != ':') return -1;
             p = skipWs(d, p + 1, end);
             if (p >= end) return -1;
-            p = validateValueReject(d, p, end, level, maxDepth, kernel,
-                    maxNumberLength, maxNumberScale, dup);
+            p = validateValueReject(d, p, end, level, maxDepth, kernel, options, dup);
             if (p < 0) return -1;
             p = skipWs(d, p, end);
             if (p >= end) return -1;
@@ -803,17 +796,18 @@ final class StrictByteValidator {
      * distinct with one long comparison per key and zero hash-table work.
      */
     private static int validateObjectRejectWithPrev(byte[] d, int p, int end, int level,
-            int maxDepth, JsonStringValidateKernel kernel, int maxNumberLength,
-            int maxNumberScale, DupScratch dup, long[] prev, int prevLen) {
+            int maxDepth, JsonStringValidateKernel kernel, ParseOptions options,
+            DupScratch dup, long[] prev, int prevLen) {
         int count = 0;
+        int maxKeyLength = options.maxKeyLength();
         while (true) {
             if (p >= end || d[p] != '"') return -1;
-            p = scanUnescapedKeyHash(d, p, end, dup);
+            p = scanUnescapedKeyHash(d, p, end, dup, maxKeyLength);
             if (p < 0) return -1;
             long h = dup.lastKeyHash;
             if (count >= prevLen || h != prev[count]) {
                 return validateObjectRejectMismatch(d, p, end, level, maxDepth, kernel,
-                        maxNumberLength, maxNumberScale, dup, prev, count, h);
+                        options, dup, prev, count, h);
             }
             count++;
 
@@ -821,8 +815,7 @@ final class StrictByteValidator {
             if (p >= end || d[p] != ':') return -1;
             p = skipWs(d, p + 1, end);
             if (p >= end) return -1;
-            p = validateValueReject(d, p, end, level, maxDepth, kernel,
-                    maxNumberLength, maxNumberScale, dup);
+            p = validateValueReject(d, p, end, level, maxDepth, kernel, options, dup);
             if (p < 0) return -1;
             p = skipWs(d, p, end);
             if (p >= end) return -1;
@@ -836,12 +829,13 @@ final class StrictByteValidator {
 
     /** Resume object validation after key {@code count} diverged from {@code prev[0..count-1]}. */
     private static int validateObjectRejectMismatch(byte[] d, int p, int end, int level,
-            int maxDepth, JsonStringValidateKernel kernel, int maxNumberLength,
-            int maxNumberScale, DupScratch dup, long[] prev, int count, long h) {
+            int maxDepth, JsonStringValidateKernel kernel, ParseOptions options,
+            DupScratch dup, long[] prev, int count, long h) {
         int base = dup.top;
         long h0 = 0L, h1 = 0L, h2 = 0L;
         long[] table = null;
         long[] order = null;
+        int maxKeyLength = options.maxKeyLength();
 
         if (count == 0) {
             h0 = h;
@@ -879,8 +873,7 @@ final class StrictByteValidator {
             if (p >= end || d[p] != ':') return -1;
             p = skipWs(d, p + 1, end);
             if (p >= end) return -1;
-            p = validateValueReject(d, p, end, level, maxDepth, kernel,
-                    maxNumberLength, maxNumberScale, dup);
+            p = validateValueReject(d, p, end, level, maxDepth, kernel, options, dup);
             if (p < 0) return -1;
             p = skipWs(d, p, end);
             if (p >= end) return -1;
@@ -899,7 +892,7 @@ final class StrictByteValidator {
             if (sep != ',') return -1;
             p = skipWs(d, p + 1, end);
             if (p >= end || d[p] != '"') return -1;
-            p = scanUnescapedKeyHash(d, p, end, dup);
+            p = scanUnescapedKeyHash(d, p, end, dup, maxKeyLength);
             if (p < 0) return -1;
             h = dup.lastKeyHash;
             if (count == 1) {
@@ -945,15 +938,13 @@ final class StrictByteValidator {
     }
 
     private static int validateArrayReject(byte[] d, int p, int end, int level, int maxDepth,
-            JsonStringValidateKernel kernel, int maxNumberLength, int maxNumberScale,
-            DupScratch dup) {
+            JsonStringValidateKernel kernel, ParseOptions options, DupScratch dup) {
         if (level > maxDepth) return -1;
         p = skipWs(d, p + 1, end);
         if (p >= end) return -1;
         if (d[p] == ']') return p + 1;
         while (true) {
-            p = validateValueReject(d, p, end, level, maxDepth, kernel,
-                    maxNumberLength, maxNumberScale, dup);
+            p = validateValueReject(d, p, end, level, maxDepth, kernel, options, dup);
             if (p < 0) return -1;
             p = skipWs(d, p, end);
             if (p >= end) return -1;
@@ -966,7 +957,7 @@ final class StrictByteValidator {
     }
 
     private static int validateValueWithTrieReject(byte[] d, int p, int end, int level, int maxDepth,
-            JsonStringValidateKernel kernel, int maxNumberLength, int maxNumberScale,
+            JsonStringValidateKernel kernel, ParseOptions options,
             StrictExtractPlan.TrieNode node, int[] matchedStarts, DupScratch dup) {
         if (p >= end) return -1;
         if (node.captureSlot >= 0 && matchedStarts[node.captureSlot] < 0) {
@@ -974,14 +965,13 @@ final class StrictByteValidator {
         }
         int kind = node.kind;
         if (kind == StrictExtractPlan.TrieNode.KIND_LEAF) {
-            return validateValueReject(d, p, end, level, maxDepth, kernel,
-                    maxNumberLength, maxNumberScale, dup);
+            return validateValueReject(d, p, end, level, maxDepth, kernel, options, dup);
         }
         byte b = d[p];
         if (kind == StrictExtractPlan.TrieNode.KIND_OBJECT) {
             if (b == '{') {
                 return validateObjectWithTrieReject(d, p, end, level + 1, maxDepth, kernel,
-                        maxNumberLength, maxNumberScale, node, matchedStarts, dup);
+                        options, node, matchedStarts, dup);
             }
             if (b == 'n') {
                 return p + 4 <= end && SwarUtil.loadInt(d, p) == SwarUtil.NULL_INT ? p + 4 : -1;
@@ -991,7 +981,7 @@ final class StrictByteValidator {
         // KIND_ARRAY
         if (b == '[') {
             return validateArrayWithTrieReject(d, p, end, level + 1, maxDepth, kernel,
-                    maxNumberLength, maxNumberScale, node, matchedStarts, dup);
+                    options, node, matchedStarts, dup);
         }
         if (b == 'n') {
             return p + 4 <= end && SwarUtil.loadInt(d, p) == SwarUtil.NULL_INT ? p + 4 : -1;
@@ -1000,7 +990,7 @@ final class StrictByteValidator {
     }
 
     private static int validateObjectWithTrieReject(byte[] d, int p, int end, int level, int maxDepth,
-            JsonStringValidateKernel kernel, int maxNumberLength, int maxNumberScale,
+            JsonStringValidateKernel kernel, ParseOptions options,
             StrictExtractPlan.TrieNode node, int[] matchedStarts, DupScratch dup) {
         if (level > maxDepth) return -1;
         p = skipWs(d, p + 1, end);
@@ -1013,6 +1003,7 @@ final class StrictByteValidator {
         boolean hasLongKey = node.hasLongKey;
         int remaining = keys.length;
         long matchedMask = 0L;
+        int maxKeyLength = options.maxKeyLength();
 
         int base = dup.top;
         long h0 = 0L, h1 = 0L, h2 = 0L;
@@ -1022,7 +1013,7 @@ final class StrictByteValidator {
         while (true) {
             if (p >= end || d[p] != '"') return -1;
             int keyStart = p + 1;
-            int afterKey = scanUnescapedKeyHash(d, p, end, dup);
+            int afterKey = scanUnescapedKeyHash(d, p, end, dup, maxKeyLength);
             if (afterKey < 0) return -1;
             int keyLen = (afterKey - 1) - keyStart;
             long h = dup.lastKeyHash;
@@ -1078,10 +1069,9 @@ final class StrictByteValidator {
 
             if (child != null) {
                 p = validateValueWithTrieReject(d, p, end, level, maxDepth, kernel,
-                        maxNumberLength, maxNumberScale, child, matchedStarts, dup);
+                        options, child, matchedStarts, dup);
             } else {
-                p = validateValueReject(d, p, end, level, maxDepth, kernel,
-                        maxNumberLength, maxNumberScale, dup);
+                p = validateValueReject(d, p, end, level, maxDepth, kernel, options, dup);
             }
             if (p < 0) return -1;
             p = skipWs(d, p, end);
@@ -1102,7 +1092,7 @@ final class StrictByteValidator {
     }
 
     private static int validateArrayWithTrieReject(byte[] d, int p, int end, int level, int maxDepth,
-            JsonStringValidateKernel kernel, int maxNumberLength, int maxNumberScale,
+            JsonStringValidateKernel kernel, ParseOptions options,
             StrictExtractPlan.TrieNode node, int[] matchedStarts, DupScratch dup) {
         if (level > maxDepth) return -1;
         p = skipWs(d, p + 1, end);
@@ -1118,12 +1108,11 @@ final class StrictByteValidator {
         while (true) {
             if (elemIdx == nextTarget) {
                 p = validateValueWithTrieReject(d, p, end, level, maxDepth, kernel,
-                        maxNumberLength, maxNumberScale, children[nextIdx], matchedStarts, dup);
+                        options, children[nextIdx], matchedStarts, dup);
                 nextIdx++;
                 nextTarget = nextIdx < indices.length ? indices[nextIdx] : -1;
             } else {
-                p = validateValueReject(d, p, end, level, maxDepth, kernel,
-                        maxNumberLength, maxNumberScale, dup);
+                p = validateValueReject(d, p, end, level, maxDepth, kernel, options, dup);
             }
             if (p < 0) return -1;
             p = skipWs(d, p, end);
@@ -1135,18 +1124,15 @@ final class StrictByteValidator {
             if (p >= end || d[p] == ']') return -1;
             elemIdx++;
             if (nextTarget < 0) {
-                return validateArrayTailReject(d, p, end, level, maxDepth, kernel,
-                        maxNumberLength, maxNumberScale, dup);
+                return validateArrayTailReject(d, p, end, level, maxDepth, kernel, options, dup);
             }
         }
     }
 
     private static int validateArrayTailReject(byte[] d, int p, int end, int level, int maxDepth,
-            JsonStringValidateKernel kernel, int maxNumberLength, int maxNumberScale,
-            DupScratch dup) {
+            JsonStringValidateKernel kernel, ParseOptions options, DupScratch dup) {
         while (true) {
-            p = validateValueReject(d, p, end, level, maxDepth, kernel,
-                    maxNumberLength, maxNumberScale, dup);
+            p = validateValueReject(d, p, end, level, maxDepth, kernel, options, dup);
             if (p < 0) return -1;
             p = skipWs(d, p, end);
             if (p >= end) return -1;
@@ -1160,42 +1146,38 @@ final class StrictByteValidator {
 
     /** Validate one value dispatched at nesting {@code level}; containers enter at {@code level + 1}. */
     private static int validateValue(byte[] d, int p, int end, int level, int maxDepth,
-            JsonStringValidateKernel kernel,
-            int maxNumberLength, int maxNumberScale) {
+            JsonStringValidateKernel kernel, ParseOptions options) {
         if (p >= end) return -1;
         byte b = d[p];
         switch (b) {
-            case '{': return validateObject(d, p, end, level + 1, maxDepth, kernel,
-                    maxNumberLength, maxNumberScale);
-            case '[': return validateArray(d, p, end, level + 1, maxDepth, kernel,
-                    maxNumberLength, maxNumberScale);
-            case '"': return validateString(d, p, end, kernel);
+            case '{': return validateObject(d, p, end, level + 1, maxDepth, kernel, options);
+            case '[': return validateArray(d, p, end, level + 1, maxDepth, kernel, options);
+            case '"': return validateString(d, p, end, kernel, options.maxStringLength());
             case 't': return p + 4 <= end && SwarUtil.loadInt(d, p) == SwarUtil.TRUE_INT ? p + 4 : -1;
             case 'f': return p + 5 <= end && SwarUtil.loadInt(d, p + 1) == SwarUtil.ALSE_INT ? p + 5 : -1;
             case 'n': return p + 4 <= end && SwarUtil.loadInt(d, p) == SwarUtil.NULL_INT ? p + 4 : -1;
             default:
                 return (b == '-' || (b >= '0' && b <= '9'))
-                        ? validateNumber(d, p, end, maxNumberLength, maxNumberScale) : -1;
+                        ? validateNumber(d, p, end, options.maxNumberLength(), options.maxNumberScale()) : -1;
         }
     }
 
     private static int validateObject(byte[] d, int p, int end, int level, int maxDepth,
-            JsonStringValidateKernel kernel,
-            int maxNumberLength, int maxNumberScale) {
+            JsonStringValidateKernel kernel, ParseOptions options) {
         if (level > maxDepth) return -1;
         p = skipWs(d, p + 1, end);
         if (p >= end) return -1;
         if (d[p] == '}') return p + 1;
+        int maxKeyLength = options.maxKeyLength();
         while (true) {
             if (p >= end || d[p] != '"') return -1; // key expected
-            p = validateString(d, p, end, kernel);
+            p = validateString(d, p, end, kernel, maxKeyLength);
             if (p < 0) return -1;
             p = skipWs(d, p, end);
             if (p >= end || d[p] != ':') return -1;
             p = skipWs(d, p + 1, end);
             if (p >= end) return -1;
-            p = validateValue(d, p, end, level, maxDepth, kernel,
-                    maxNumberLength, maxNumberScale);
+            p = validateValue(d, p, end, level, maxDepth, kernel, options);
             if (p < 0) return -1;
             p = skipWs(d, p, end);
             if (p >= end) return -1; // unterminated object
@@ -1208,15 +1190,13 @@ final class StrictByteValidator {
     }
 
     private static int validateArray(byte[] d, int p, int end, int level, int maxDepth,
-            JsonStringValidateKernel kernel,
-            int maxNumberLength, int maxNumberScale) {
+            JsonStringValidateKernel kernel, ParseOptions options) {
         if (level > maxDepth) return -1;
         p = skipWs(d, p + 1, end);
         if (p >= end) return -1; // unterminated array
         if (d[p] == ']') return p + 1;
         while (true) {
-            p = validateValue(d, p, end, level, maxDepth, kernel,
-                    maxNumberLength, maxNumberScale);
+            p = validateValue(d, p, end, level, maxDepth, kernel, options);
             if (p < 0) return -1;
             p = skipWs(d, p, end);
             if (p >= end) return -1; // unterminated array
@@ -1241,18 +1221,28 @@ final class StrictByteValidator {
      * @return the offset past the closing quote, or -1
      */
     static int validateString(byte[] d, int pos, int end, JsonStringValidateKernel kernel) {
-        int start = pos + 1;
+        return validateString(d, pos, end, kernel, -1);
+    }
+
+    static int validateString(byte[] d, int pos, int end, JsonStringValidateKernel kernel, int maxLength) {
+        int contentStart = pos + 1;
+        int start = contentStart;
+        boolean hadEscape = false;
         if (kernel != null) {
             int fast = kernel.findQuoteOrBackslash(d, start, end);
-            if (fast >= 0) return fast;
+            if (fast >= 0) {
+                return (maxLength >= 0 && (fast - 1) - contentStart > maxLength) ? -1 : fast;
+            }
             if (fast == Integer.MIN_VALUE) return -1;
             // Resume scalar escape validation right at the first backslash (no prefix rescan).
             start = ~fast;
+            hadEscape = true;
         }
-        return validateStringScalarFrom(d, start, end);
+        return validateStringScalarFrom(d, contentStart, start, end, maxLength, hadEscape);
     }
 
-    private static int validateStringScalarFrom(byte[] d, int p, int end) {
+    private static int validateStringScalarFrom(byte[] d, int contentStart, int p, int end,
+                                                int maxLength, boolean hadEscape) {
         while (p + 8 <= end) {
             long word = SwarUtil.loadLong(d, p);
             long quoteHits = SwarUtil.applyPattern(word, SwarUtil.QUOTE_PATTERN);
@@ -1260,7 +1250,14 @@ final class StrictByteValidator {
             long hit = quoteHits | bsHits;
             if (hit != 0) {
                 p += SwarUtil.getIndex(hit);
-                if ((bsHits & (hit & -hit)) == 0) return p + 1;
+                if ((bsHits & (hit & -hit)) == 0) {
+                    if (maxLength >= 0 && p - contentStart > maxLength
+                            && (!hadEscape || JqValues.decodedUtf8Length(d, contentStart, p) > maxLength)) {
+                        return -1;
+                    }
+                    return p + 1;
+                }
+                hadEscape = true;
                 p = validateEscape(d, p + 1, end);
                 if (p < 0) return -1;
                 continue;
@@ -1269,8 +1266,15 @@ final class StrictByteValidator {
         }
         while (p < end) {
             byte b = d[p];
-            if (b == '"') return p + 1;
+            if (b == '"') {
+                if (maxLength >= 0 && p - contentStart > maxLength
+                        && (!hadEscape || JqValues.decodedUtf8Length(d, contentStart, p) > maxLength)) {
+                    return -1;
+                }
+                return p + 1;
+            }
             if (b == '\\') {
+                hadEscape = true;
                 p = validateEscape(d, p + 1, end);
                 if (p < 0) return -1;
                 continue;

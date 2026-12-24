@@ -41,12 +41,12 @@ final class TapeParser {
         JsonTapeParseKernel kernel = TAPE_KERNEL;
         if (kernel != null && kernel.isEnabled()) {
             JqDocument fast = tryVectorParse(kernel, d, offset, length, false, JqValues.MAX_PARSE_DEPTH,
-                    ParseOptions.BomPolicy.STRIP, -1, -1);
+                    ParseOptions.BomPolicy.STRIP, -1, -1, -1, -1);
             if (fast != null) return fast;
         }
         return new Builder(d, offset, length, false, JqValues.MAX_PARSE_DEPTH,
                 ParseOptions.BomPolicy.STRIP, ParseOptions.DuplicatePolicy.TRUST_UNIQUE, false,
-                -1, -1, false)
+                -1, -1, -1, -1, false)
                 .parse();
     }
 
@@ -67,7 +67,8 @@ final class TapeParser {
                 // so a non-null result already proves NulPolicy.REJECT without an upfront scan.
                 JqDocument fast = tryVectorParse(kernel, d, offset, length, true,
                         options.maxDepth(), options.bomPolicy(),
-                        options.maxNumberLength(), options.maxNumberScale());
+                        options.maxNumberLength(), options.maxNumberScale(),
+                        options.maxStringLength(), options.maxKeyLength());
                 if (fast != null) {
                     if (dupPolicy == ParseOptions.DuplicatePolicy.TRUST_UNIQUE
                             || new TapeUniqueVerifier(d, offset + length, fast.tape).verify(0, 0)) {
@@ -81,7 +82,8 @@ final class TapeParser {
         return new Builder(d, offset, length, true, options.maxDepth(),
                 options.bomPolicy(), options.duplicatePolicy(),
                 options.loneSurrogatePolicy() == ParseOptions.LoneSurrogatePolicy.REPLACE,
-                options.maxNumberLength(), options.maxNumberScale(), provenPrintableAscii)
+                options.maxNumberLength(), options.maxNumberScale(),
+                options.maxStringLength(), options.maxKeyLength(), provenPrintableAscii)
                 .parse();
     }
 
@@ -98,7 +100,8 @@ final class TapeParser {
             if (kernel != null && kernel.isEnabled()) {
                 JqDocument fast = tryVectorParse(kernel, d, 0, d.length, true,
                         options.maxDepth(), options.bomPolicy(),
-                        options.maxNumberLength(), options.maxNumberScale());
+                        options.maxNumberLength(), options.maxNumberScale(),
+                        options.maxStringLength(), options.maxKeyLength());
                 if (fast != null) {
                     if (dupPolicy == ParseOptions.DuplicatePolicy.TRUST_UNIQUE
                             || new TapeUniqueVerifier(d, d.length, fast.tape).verify(0, 0)) {
@@ -110,14 +113,16 @@ final class TapeParser {
         return new Builder(d, 0, d.length, true, options.maxDepth(),
                 options.bomPolicy(), options.duplicatePolicy(),
                 options.loneSurrogatePolicy() == ParseOptions.LoneSurrogatePolicy.REPLACE,
-                options.maxNumberLength(), options.maxNumberScale(), provenPrintableAscii)
+                options.maxNumberLength(), options.maxNumberScale(),
+                options.maxStringLength(), options.maxKeyLength(), provenPrintableAscii)
                 .parse();
     }
 
     private static JqDocument tryVectorParse(JsonTapeParseKernel kernel, byte[] d,
                                              int offset, int length, boolean strict,
                                              int maxDepth, ParseOptions.BomPolicy bomPolicy,
-                                             int maxNumberLength, int maxNumberScale) {
+                                             int maxNumberLength, int maxNumberScale,
+                                             int maxStringLength, int maxKeyLength) {
         int end = offset + length;
         int p = skipWs(d, offset, end);
         if (p >= end) return null; // empty -> scalar
@@ -128,7 +133,7 @@ final class TapeParser {
             if (p >= end) return null;
         }
         JsonTapeParseKernel.Result res = kernel.parse(d, p, end, maxDepth,
-                maxNumberLength, maxNumberScale);
+                maxNumberLength, maxNumberScale, maxStringLength, maxKeyLength);
         if (res == null) return null;
         return new JqDocument(d, offset, length, res.tape(), res.size(), false, strict,
                 p, res.valueEnd(), res.compactLayout(), res.dirtyTokens(), res.dirtyCount(), KEYS_CLEAN);
@@ -259,6 +264,8 @@ final class TapeParser {
         final boolean loneReplace;
         final int maxNumberLength;
         final int maxNumberScale;
+        final int maxStringLength;
+        final int maxKeyLength;
         final int maxDirty;
         final boolean provenPrintableAscii;
 
@@ -292,6 +299,7 @@ final class TapeParser {
         Builder(byte[] d, int offset, int length, boolean strict, int maxDepth,
                 ParseOptions.BomPolicy bomPolicy, ParseOptions.DuplicatePolicy dupPolicy,
                 boolean loneReplace, int maxNumberLength, int maxNumberScale,
+                int maxStringLength, int maxKeyLength,
                 boolean provenPrintableAscii) {
             this.d = d;
             this.baseOffset = offset;
@@ -307,6 +315,8 @@ final class TapeParser {
             this.loneReplace = loneReplace;
             this.maxNumberLength = maxNumberLength;
             this.maxNumberScale = maxNumberScale;
+            this.maxStringLength = maxStringLength;
+            this.maxKeyLength = maxKeyLength;
             this.maxDirty = Math.max(64, length >>> 5);
             this.provenPrintableAscii = provenPrintableAscii;
             if (provenPrintableAscii) {
@@ -383,6 +393,30 @@ final class TapeParser {
 
         private IllegalArgumentException parseError(String msg, int pos, String expected) {
             return JsonDiagnostics.error(d, baseOffset, end, Math.min(pos, end), msg, expected);
+        }
+
+        private void checkStringLength(int contentStart, int contentEnd, boolean escaped) {
+            int max = maxStringLength;
+            if (max >= 0 && contentEnd - contentStart > max) {
+                int len = escaped ? JqValues.decodedUtf8Length(d, contentStart, contentEnd)
+                        : (contentEnd - contentStart);
+                if (len > max) {
+                    throw strictError("String length " + len + " exceeds maximum " + max,
+                            contentStart - 1);
+                }
+            }
+        }
+
+        private void checkKeyLength(int contentStart, int contentEnd, boolean escaped) {
+            int max = maxKeyLength;
+            if (max >= 0 && contentEnd - contentStart > max) {
+                int len = escaped ? JqValues.decodedUtf8Length(d, contentStart, contentEnd)
+                        : (contentEnd - contentStart);
+                if (len > max) {
+                    throw strictError("Object key length " + len + " exceeds maximum " + max,
+                            contentStart - 1);
+                }
+            }
         }
 
         /** Emit a range token when the caller already ensured {@code curTi + 2 <= t.length}. */
@@ -482,12 +516,14 @@ final class TapeParser {
                 int start = p + 1;
                 int close = scanCleanString(d, start, end);
                 if (close >= 0) {
+                    checkStringLength(start, close, false);
                     ti = emitRange(tape, ti, TAG_STRING_CLEAN, start, close - start, p);
                     tape = this.tape;
                     p = close + 1;
                 } else if (close != Integer.MIN_VALUE) {
                     int strTapeIdx = ti;
                     int escClose = scanEscapedString(d, start, ~close, end, strTapeIdx, false);
+                    checkStringLength(start, escClose, true);
                     ti = emitRange(tape, ti, TAG_STRING_ESC, start, escClose - start, p);
                     tape = this.tape;
                     p = escClose + 1;
@@ -564,6 +600,7 @@ final class TapeParser {
                 int kStart = p + 1;
                 int kClose = compactLayout ? scanCleanString(d, kStart, end) : scanCleanKey(d, kStart, end);
                 if (kClose >= 0) {
+                    checkKeyLength(kStart, kClose, false);
                     ti = emitRangeChecked(tape, ti, TAG_STRING_CLEAN, kStart, kClose - kStart);
                     p = kClose + 1;
                 } else if (kClose != Integer.MIN_VALUE) {
@@ -596,10 +633,12 @@ final class TapeParser {
                     int vStart = p + 1;
                     int vClose = scanCleanString(d, vStart, end);
                     if (vClose >= 0) {
+                        checkStringLength(vStart, vClose, false);
                         ti = emitRangeChecked(tape, ti, TAG_STRING_CLEAN, vStart, vClose - vStart);
                         p = vClose + 1;
                     } else if (vClose != Integer.MIN_VALUE) {
                         int escClose = scanEscapedString(d, vStart, ~vClose, end, valTapeIdx, false);
+                        checkStringLength(vStart, escClose, true);
                         ti = emitRangeChecked(tape, ti, TAG_STRING_ESC, vStart, escClose - vStart);
                         p = escClose + 1;
                     } else {
@@ -704,6 +743,7 @@ final class TapeParser {
                 int kStart = p + 1;
                 int kClose = compactLayout ? scanCleanString(d, kStart, end) : scanCleanKey(d, kStart, end);
                 if (kClose >= 0) {
+                    checkKeyLength(kStart, kClose, false);
                     ti = emitRangeChecked(tape, ti, TAG_STRING_CLEAN, kStart, kClose - kStart);
                     p = kClose + 1;
                 } else if (kClose != Integer.MIN_VALUE) {
@@ -776,10 +816,12 @@ final class TapeParser {
                     int vStart = p + 1;
                     int vClose = scanCleanString(d, vStart, end);
                     if (vClose >= 0) {
+                        checkStringLength(vStart, vClose, false);
                         ti = emitRangeChecked(tape, ti, TAG_STRING_CLEAN, vStart, vClose - vStart);
                         p = vClose + 1;
                     } else if (vClose != Integer.MIN_VALUE) {
                         int escClose = scanEscapedString(d, vStart, ~vClose, end, valTapeIdx, false);
+                        checkStringLength(vStart, escClose, true);
                         ti = emitRangeChecked(tape, ti, TAG_STRING_ESC, vStart, escClose - vStart);
                         p = escClose + 1;
                     } else {
@@ -930,10 +972,12 @@ final class TapeParser {
                         int vStart = p + 1;
                         int vClose = scanCleanString(d, vStart, end);
                         if (vClose >= 0) {
+                            checkStringLength(vStart, vClose, false);
                             ti = emitRangeChecked(tape, ti, TAG_STRING_CLEAN, vStart, vClose - vStart);
                             p = vClose + 1;
                         } else if (vClose != Integer.MIN_VALUE) {
                             int escClose = scanEscapedString(d, vStart, ~vClose, end, elemTapeIdx, false);
+                            checkStringLength(vStart, escClose, true);
                             ti = emitRangeChecked(tape, ti, TAG_STRING_ESC, vStart, escClose - vStart);
                             p = escClose + 1;
                         } else {
@@ -1010,6 +1054,7 @@ final class TapeParser {
             } else {
                 int close = scanCleanString(d, slowPos + 1, end);
                 if (close >= 0) {
+                    checkKeyLength(kStart, close, false);
                     this.allKeysClean = false;
                     this.ti = emitRange(this.tape, this.ti, TAG_STRING_CLEAN, kStart, close - kStart, keyPos);
                     return close + 1;
@@ -1020,6 +1065,7 @@ final class TapeParser {
                 escPos = ~close;
             }
             int escClose = scanEscapedString(d, kStart, escPos, end, keyTapeIdx, true);
+            checkKeyLength(kStart, escClose, true);
             this.ti = emitRange(this.tape, this.ti, TAG_STRING_ESC, kStart, escClose - kStart, keyPos);
             return escClose + 1;
         }

@@ -161,6 +161,9 @@ public final class JsonChunkReader {
     private final int maxDepth;
     private final int maxNumberLength;
     private final int maxNumberScale;
+    private final int maxStringLength;
+    private final int maxKeyLength;
+    private final long maxRecordSize;
     private final boolean rejectBom;
     private final boolean rejectNul;
     private final boolean checkDuplicates;
@@ -184,11 +187,12 @@ public final class JsonChunkReader {
     private long utf8LeadOffset;
     private long deferredNulOffset = -1;
 
-    // Cross-chunk escape state
+    // Cross-chunk escape state & decoded string length counter for skipped strings/keys
     private byte escState = ESC_NONE;
     private int escHexCount;
     private int escCodeUnit;
     private int highSurrogate;
+    private long activeStrLen;
 
     // Reusable unfinished key buffer (used only for escaped or chunk-split keys)
     private byte[] keyBuf = new byte[128];
@@ -229,6 +233,9 @@ public final class JsonChunkReader {
         this.maxDepth = options.maxDepth();
         this.maxNumberLength = options.maxNumberLength();
         this.maxNumberScale = options.maxNumberScale();
+        this.maxStringLength = options.maxStringLength();
+        this.maxKeyLength = options.maxKeyLength();
+        this.maxRecordSize = options.maxRecordSize();
         this.rejectBom = options.bomPolicy() == ParseOptions.BomPolicy.REJECT;
         this.rejectNul = options.nulPolicy() == ParseOptions.NulPolicy.REJECT;
         this.checkDuplicates =
@@ -300,6 +307,7 @@ public final class JsonChunkReader {
         this.escHexCount = 0;
         this.escCodeUnit = 0;
         this.highSurrogate = 0;
+        this.activeStrLen = 0;
         this.keyBufLen = 0;
         if (this.keyBuf.length > SCRATCH_SHRINK_THRESHOLD) {
             this.keyBuf = new byte[128];
@@ -357,6 +365,10 @@ public final class JsonChunkReader {
         }
         if (length == 0) {
             return;
+        }
+        if (maxRecordSize >= 0 && length > maxRecordSize - bytesConsumed) {
+            failed = true;
+            throw errorAt(maxRecordSize, "Record size exceeds maximum " + maxRecordSize);
         }
         try {
             validateChunkUtf8(chunk, offset, length);
@@ -488,7 +500,7 @@ public final class JsonChunkReader {
                     finishValue();
                 }
                 case STATE_KEY_SKIP -> {
-                    p = scanStringSkip(chunk, p, end, offset, false, kernel);
+                    p = scanStringSkip(chunk, p, end, offset, true, kernel);
                     if (p < 0) return; // chunk ended inside skipped key
                     state = STATE_OBJECT_COLON;
                 }
@@ -631,7 +643,8 @@ public final class JsonChunkReader {
         byte b = chunk[p];
         switch (b) {
             case '"' -> {
-                int next = scanStringSkip(chunk, p + 1, end, baseOff, true, kernel);
+                activeStrLen = 0;
+                int next = scanStringSkip(chunk, p + 1, end, baseOff, false, kernel);
                 if (next < 0) {
                     state = STATE_STRING_VALUE;
                     return end;
@@ -775,21 +788,31 @@ public final class JsonChunkReader {
      * reached mid-string.
      */
     private int scanStringSkip(byte[] chunk, int p, int end, int baseOff,
-                               boolean freshQuote, JsonStringValidateKernel kernel) {
+                               boolean isKey, JsonStringValidateKernel kernel) {
+        int maxLen = isKey ? maxKeyLength : maxStringLength;
         if (escState != ESC_NONE) {
-            p = stepEscape(chunk, p, end, baseOff, false);
+            p = stepEscape(chunk, p, end, baseOff, false, isKey);
             if (p < 0) return -1;
         } else if (kernel != null && end - p >= 32) {
             int fast = kernel.findQuoteOrBackslash(chunk, p, end);
-            if (fast >= 0) return fast;
-            if (fast == Integer.MIN_VALUE) return -1;
+            if (fast >= 0) {
+                addStringSkipLen((fast - 1) - p, maxLen, isKey, baseOff, fast - 1);
+                return fast;
+            }
+            if (fast == Integer.MIN_VALUE) {
+                addStringSkipLen(end - p, maxLen, isKey, baseOff, end);
+                return -1;
+            }
             // Jump directly to the first backslash without re-scanning the clean prefix.
-            p = ~fast;
+            int bsPos = ~fast;
+            addStringSkipLen(bsPos - p, maxLen, isKey, baseOff, bsPos);
+            p = bsPos;
         }
 
         if (p < end) {
             Objects.checkFromToIndex(p, end, chunk.length);
         }
+        int runStart = p;
         int limit16 = end - 16;
         int limit8 = end - 8;
         int streak = 0;
@@ -809,21 +832,34 @@ public final class JsonChunkReader {
             }
             if (h0 != 0) {
                 p += SwarUtil.getIndex(h0);
-                if ((b0 & (h0 & -h0)) == 0) return p + 1;
+                if ((b0 & (h0 & -h0)) == 0) {
+                    addStringSkipLen(p - runStart, maxLen, isKey, baseOff, p);
+                    return p + 1;
+                }
             } else {
                 p += 8 + SwarUtil.getIndex(h1);
-                if ((b1 & (h1 & -h1)) == 0) return p + 1;
+                if ((b1 & (h1 & -h1)) == 0) {
+                    addStringSkipLen(p - runStart, maxLen, isKey, baseOff, p);
+                    return p + 1;
+                }
             }
-            p = handleInlineSkipEscape(chunk, p + 1, end, baseOff);
+            addStringSkipLen(p - runStart, maxLen, isKey, baseOff, p);
+            p = handleInlineSkipEscape(chunk, p + 1, end, baseOff, isKey);
             if (p < 0) return -1;
+            runStart = p;
             if (++streak >= 8) {
                 int burstEnd = Math.min(p + 256, end);
                 while (p < burstEnd) {
                     byte b = chunk[p];
-                    if (b == '"') return p + 1;
+                    if (b == '"') {
+                        addStringSkipLen(p - runStart, maxLen, isKey, baseOff, p);
+                        return p + 1;
+                    }
                     if (b == '\\') {
-                        p = handleInlineSkipEscape(chunk, p + 1, end, baseOff);
+                        addStringSkipLen(p - runStart, maxLen, isKey, baseOff, p);
+                        p = handleInlineSkipEscape(chunk, p + 1, end, baseOff, isKey);
                         if (p < 0) return -1;
+                        runStart = p;
                         if (p >= burstEnd) break;
                         continue;
                     }
@@ -842,21 +878,49 @@ public final class JsonChunkReader {
                 continue;
             }
             p += SwarUtil.getIndex(hit);
-            if ((bsHits & (hit & -hit)) == 0) return p + 1;
-            p = handleInlineSkipEscape(chunk, p + 1, end, baseOff);
+            if ((bsHits & (hit & -hit)) == 0) {
+                addStringSkipLen(p - runStart, maxLen, isKey, baseOff, p);
+                return p + 1;
+            }
+            addStringSkipLen(p - runStart, maxLen, isKey, baseOff, p);
+            p = handleInlineSkipEscape(chunk, p + 1, end, baseOff, isKey);
             if (p < 0) return -1;
+            runStart = p;
         }
         while (p < end) {
             byte b = chunk[p];
-            if (b == '"') return p + 1;
+            if (b == '"') {
+                addStringSkipLen(p - runStart, maxLen, isKey, baseOff, p);
+                return p + 1;
+            }
             if (b == '\\') {
-                p = handleInlineSkipEscape(chunk, p + 1, end, baseOff);
+                addStringSkipLen(p - runStart, maxLen, isKey, baseOff, p);
+                p = handleInlineSkipEscape(chunk, p + 1, end, baseOff, isKey);
                 if (p < 0) return -1;
+                runStart = p;
                 continue;
             }
             p++;
         }
+        addStringSkipLen(end - runStart, maxLen, isKey, baseOff, end);
         return -1;
+    }
+
+    private void addStringSkipLen(int delta, int maxLen, boolean isKey, int baseOff, int p) {
+        long next = activeStrLen + delta;
+        if (next > maxLen) {
+            throw errorAt(baseOff, p,
+                    (isKey ? "Object key length exceeds maximum " : "String length exceeds maximum ")
+                            + maxLen);
+        }
+        activeStrLen = next;
+    }
+
+    private static int utf8CharLen(int cp) {
+        if (cp <= 0x7F) return 1;
+        if (cp <= 0x7FF) return 2;
+        if (cp <= 0xFFFF) return 3;
+        return 4;
     }
 
     /**
@@ -864,14 +928,16 @@ public final class JsonChunkReader {
      * when skipping string bytes. Returns next scan offset, or {@code -1} when
      * the chunk ends mid-escape (with {@link #escState} populated).
      */
-    private int handleInlineSkipEscape(byte[] chunk, int p, int end, int baseOff) {
+    private int handleInlineSkipEscape(byte[] chunk, int p, int end, int baseOff, boolean isKey) {
         if (p >= end) {
             escState = ESC_AFTER_BS;
             return -1;
         }
+        int maxLen = isKey ? maxKeyLength : maxStringLength;
         int e = chunk[p] & 0xFF;
         switch (e) {
             case '"', '\\', '/', 'b', 'f', 'n', 'r', 't' -> {
+                addStringSkipLen(1, maxLen, isKey, baseOff, p);
                 return p + 1;
             }
             case 'u' -> {
@@ -881,6 +947,7 @@ public final class JsonChunkReader {
                         throw errorAt(baseOff, p + 1, "Invalid unicode escape");
                     }
                     if (unit < 0xD800 || unit > 0xDFFF) {
+                        addStringSkipLen(utf8CharLen(unit), maxLen, isKey, baseOff, p + 4);
                         return p + 5;
                     }
                     if (unit <= 0xDBFF) {
@@ -888,6 +955,7 @@ public final class JsonChunkReader {
                             if (chunk[p + 5] == '\\' && chunk[p + 6] == 'u') {
                                 int low = HexNibbles.hex4(chunk, p + 7);
                                 if (low >= 0xDC00 && low <= 0xDFFF) {
+                                    addStringSkipLen(4, maxLen, isKey, baseOff, p + 10);
                                     return p + 11;
                                 }
                             }
@@ -895,21 +963,23 @@ public final class JsonChunkReader {
                                 throw errorAt(baseOff, p - 1, "Unpaired high surrogate escape");
                             }
                             // Leave p + 5 intact so a following \\uD83D\\uDE00 pair still parses
+                            addStringSkipLen(3, maxLen, isKey, baseOff, p + 4);
                             return p + 5;
                         }
                         highSurrogate = unit;
                         escState = ESC_SURR_BS;
-                        return stepEscape(chunk, p + 5, end, baseOff, false);
+                        return stepEscape(chunk, p + 5, end, baseOff, false, isKey);
                     }
                     if (!loneReplace) {
                         throw errorAt(baseOff, p - 1, "Unpaired low surrogate escape");
                     }
+                    addStringSkipLen(3, maxLen, isKey, baseOff, p + 4);
                     return p + 5;
                 }
                 escState = ESC_U4;
                 escHexCount = 0;
                 escCodeUnit = 0;
-                return stepEscape(chunk, p + 1, end, baseOff, false);
+                return stepEscape(chunk, p + 1, end, baseOff, false, isKey);
             }
             default -> throw errorAt(baseOff, p, "Invalid escape character");
         }
@@ -923,6 +993,7 @@ public final class JsonChunkReader {
                          JsonStringValidateKernel kernel) {
         boolean inspect = handler.inspectKeysAt(depth);
         if (!inspect && !checkDuplicates) {
+            activeStrLen = 0;
             int next = scanStringSkip(chunk, p + 1, end, baseOff, true, kernel);
             if (next < 0) {
                 state = STATE_KEY_SKIP;
@@ -942,13 +1013,18 @@ public final class JsonChunkReader {
             if (hit != 0) {
                 q += SwarUtil.getIndex(hit);
                 if ((bsHits & (hit & -hit)) == 0) {
-                    deliverKey(chunk, start, q - start, baseOff, q);
+                    int keyLen = q - start;
+                    if (keyLen > maxKeyLength) {
+                        throw errorAt(baseOff, q,
+                                "Object key length " + keyLen + " exceeds maximum " + maxKeyLength);
+                    }
+                    deliverKey(chunk, start, keyLen, baseOff, q);
                     state = STATE_OBJECT_COLON;
                     return q + 1;
                 }
                 // Escaped key: copy clean prefix into keyBuf and continue in capture mode
                 keyBufLen = 0;
-                appendKeyBytes(chunk, start, q - start);
+                appendKeyBytes(chunk, start, q - start, baseOff, q);
                 state = STATE_KEY_CAPTURE;
                 int afterEsc = handleInlineCaptureEscape(chunk, q + 1, end, baseOff);
                 if (afterEsc < 0) return end;
@@ -964,13 +1040,18 @@ public final class JsonChunkReader {
         while (q < end) {
             byte b = chunk[q];
             if (b == '"') {
-                deliverKey(chunk, start, q - start, baseOff, q);
+                int keyLen = q - start;
+                if (keyLen > maxKeyLength) {
+                    throw errorAt(baseOff, q,
+                            "Object key length " + keyLen + " exceeds maximum " + maxKeyLength);
+                }
+                deliverKey(chunk, start, keyLen, baseOff, q);
                 state = STATE_OBJECT_COLON;
                 return q + 1;
             }
             if (b == '\\') {
                 keyBufLen = 0;
-                appendKeyBytes(chunk, start, q - start);
+                appendKeyBytes(chunk, start, q - start, baseOff, q);
                 state = STATE_KEY_CAPTURE;
                 int afterEsc = handleInlineCaptureEscape(chunk, q + 1, end, baseOff);
                 if (afterEsc < 0) return end;
@@ -985,14 +1066,14 @@ public final class JsonChunkReader {
         }
         // Key split across chunk boundary: copy prefix into keyBuf
         keyBufLen = 0;
-        appendKeyBytes(chunk, start, end - start);
+        appendKeyBytes(chunk, start, end - start, baseOff, end);
         state = STATE_KEY_CAPTURE;
         return end;
     }
 
     private int scanKeyCapture(byte[] chunk, int p, int end, int baseOff) {
         if (escState != ESC_NONE) {
-            p = stepEscape(chunk, p, end, baseOff, true);
+            p = stepEscape(chunk, p, end, baseOff, true, true);
             if (p < 0) return -1;
         }
         int runStart = p;
@@ -1007,7 +1088,7 @@ public final class JsonChunkReader {
             }
             p += SwarUtil.getIndex(hit);
             if (p > runStart) {
-                appendKeyBytes(chunk, runStart, p - runStart);
+                appendKeyBytes(chunk, runStart, p - runStart, baseOff, p);
             }
             if ((bsHits & (hit & -hit)) == 0) {
                 return p + 1;
@@ -1019,11 +1100,11 @@ public final class JsonChunkReader {
         while (p < end) {
             byte b = chunk[p];
             if (b == '"') {
-                if (p > runStart) appendKeyBytes(chunk, runStart, p - runStart);
+                if (p > runStart) appendKeyBytes(chunk, runStart, p - runStart, baseOff, p);
                 return p + 1;
             }
             if (b == '\\') {
-                if (p > runStart) appendKeyBytes(chunk, runStart, p - runStart);
+                if (p > runStart) appendKeyBytes(chunk, runStart, p - runStart, baseOff, p);
                 p = handleInlineCaptureEscape(chunk, p + 1, end, baseOff);
                 if (p < 0) return -1;
                 runStart = p;
@@ -1032,7 +1113,7 @@ public final class JsonChunkReader {
             p++;
         }
         if (end > runStart) {
-            appendKeyBytes(chunk, runStart, end - runStart);
+            appendKeyBytes(chunk, runStart, end - runStart, baseOff, end);
         }
         return -1;
     }
@@ -1044,14 +1125,14 @@ public final class JsonChunkReader {
         }
         int e = chunk[p] & 0xFF;
         switch (e) {
-            case '"' -> { appendKeyByte((byte) '"'); return p + 1; }
-            case '\\' -> { appendKeyByte((byte) '\\'); return p + 1; }
-            case '/' -> { appendKeyByte((byte) '/'); return p + 1; }
-            case 'b' -> { appendKeyByte((byte) '\b'); return p + 1; }
-            case 'f' -> { appendKeyByte((byte) '\f'); return p + 1; }
-            case 'n' -> { appendKeyByte((byte) '\n'); return p + 1; }
-            case 'r' -> { appendKeyByte((byte) '\r'); return p + 1; }
-            case 't' -> { appendKeyByte((byte) '\t'); return p + 1; }
+            case '"' -> { appendKeyByte((byte) '"', baseOff, p); return p + 1; }
+            case '\\' -> { appendKeyByte((byte) '\\', baseOff, p); return p + 1; }
+            case '/' -> { appendKeyByte((byte) '/', baseOff, p); return p + 1; }
+            case 'b' -> { appendKeyByte((byte) '\b', baseOff, p); return p + 1; }
+            case 'f' -> { appendKeyByte((byte) '\f', baseOff, p); return p + 1; }
+            case 'n' -> { appendKeyByte((byte) '\n', baseOff, p); return p + 1; }
+            case 'r' -> { appendKeyByte((byte) '\r', baseOff, p); return p + 1; }
+            case 't' -> { appendKeyByte((byte) '\t', baseOff, p); return p + 1; }
             case 'u' -> {
                 if (p + 5 <= end) {
                     int unit = HexNibbles.hex4(chunk, p + 1);
@@ -1059,7 +1140,7 @@ public final class JsonChunkReader {
                         throw errorAt(baseOff, p + 1, "Invalid unicode escape");
                     }
                     if (unit < 0xD800 || unit > 0xDFFF) {
-                        appendKeyCodePoint(unit);
+                        appendKeyCodePoint(unit, baseOff, p + 4);
                         return p + 5;
                     }
                     if (unit <= 0xDBFF) {
@@ -1068,30 +1149,30 @@ public final class JsonChunkReader {
                                 int low = HexNibbles.hex4(chunk, p + 7);
                                 if (low >= 0xDC00 && low <= 0xDFFF) {
                                     int cp = 0x10000 + ((unit - 0xD800) << 10) + (low - 0xDC00);
-                                    appendKeyCodePoint(cp);
+                                    appendKeyCodePoint(cp, baseOff, p + 10);
                                     return p + 11;
                                 }
                             }
                             if (!loneReplace) {
                                 throw errorAt(baseOff, p - 1, "Unpaired high surrogate escape");
                             }
-                            appendKeyCodePoint(0xFFFD);
+                            appendKeyCodePoint(0xFFFD, baseOff, p + 4);
                             return p + 5;
                         }
                         highSurrogate = unit;
                         escState = ESC_SURR_BS;
-                        return stepEscape(chunk, p + 5, end, baseOff, true);
+                        return stepEscape(chunk, p + 5, end, baseOff, true, true);
                     }
                     if (!loneReplace) {
                         throw errorAt(baseOff, p - 1, "Unpaired low surrogate escape");
                     }
-                    appendKeyCodePoint(0xFFFD);
+                    appendKeyCodePoint(0xFFFD, baseOff, p + 4);
                     return p + 5;
                 }
                 escState = ESC_U4;
                 escHexCount = 0;
                 escCodeUnit = 0;
-                return stepEscape(chunk, p + 1, end, baseOff, true);
+                return stepEscape(chunk, p + 1, end, baseOff, true, true);
             }
             default -> throw errorAt(baseOff, p, "Invalid escape character");
         }
@@ -1103,7 +1184,8 @@ public final class JsonChunkReader {
      * {@code chunk} once {@link #escState} reaches {@link #ESC_NONE}, or
      * {@code -1} if {@code end} is reached first.
      */
-    private int stepEscape(byte[] chunk, int p, int end, int baseOff, boolean capture) {
+    private int stepEscape(byte[] chunk, int p, int end, int baseOff, boolean capture, boolean isKey) {
+        int maxLen = isKey ? maxKeyLength : maxStringLength;
         while (escState != ESC_NONE) {
             if (p >= end) return -1;
             byte b = chunk[p];
@@ -1111,14 +1193,14 @@ public final class JsonChunkReader {
                 case ESC_AFTER_BS -> {
                     p++;
                     switch (b) {
-                        case '"' -> { if (capture) appendKeyByte((byte) '"'); escState = ESC_NONE; }
-                        case '\\' -> { if (capture) appendKeyByte((byte) '\\'); escState = ESC_NONE; }
-                        case '/' -> { if (capture) appendKeyByte((byte) '/'); escState = ESC_NONE; }
-                        case 'b' -> { if (capture) appendKeyByte((byte) '\b'); escState = ESC_NONE; }
-                        case 'f' -> { if (capture) appendKeyByte((byte) '\f'); escState = ESC_NONE; }
-                        case 'n' -> { if (capture) appendKeyByte((byte) '\n'); escState = ESC_NONE; }
-                        case 'r' -> { if (capture) appendKeyByte((byte) '\r'); escState = ESC_NONE; }
-                        case 't' -> { if (capture) appendKeyByte((byte) '\t'); escState = ESC_NONE; }
+                        case '"' -> { if (capture) appendKeyByte((byte) '"', baseOff, p - 1); else addStringSkipLen(1, maxLen, isKey, baseOff, p - 1); escState = ESC_NONE; }
+                        case '\\' -> { if (capture) appendKeyByte((byte) '\\', baseOff, p - 1); else addStringSkipLen(1, maxLen, isKey, baseOff, p - 1); escState = ESC_NONE; }
+                        case '/' -> { if (capture) appendKeyByte((byte) '/', baseOff, p - 1); else addStringSkipLen(1, maxLen, isKey, baseOff, p - 1); escState = ESC_NONE; }
+                        case 'b' -> { if (capture) appendKeyByte((byte) '\b', baseOff, p - 1); else addStringSkipLen(1, maxLen, isKey, baseOff, p - 1); escState = ESC_NONE; }
+                        case 'f' -> { if (capture) appendKeyByte((byte) '\f', baseOff, p - 1); else addStringSkipLen(1, maxLen, isKey, baseOff, p - 1); escState = ESC_NONE; }
+                        case 'n' -> { if (capture) appendKeyByte((byte) '\n', baseOff, p - 1); else addStringSkipLen(1, maxLen, isKey, baseOff, p - 1); escState = ESC_NONE; }
+                        case 'r' -> { if (capture) appendKeyByte((byte) '\r', baseOff, p - 1); else addStringSkipLen(1, maxLen, isKey, baseOff, p - 1); escState = ESC_NONE; }
+                        case 't' -> { if (capture) appendKeyByte((byte) '\t', baseOff, p - 1); else addStringSkipLen(1, maxLen, isKey, baseOff, p - 1); escState = ESC_NONE; }
                         case 'u' -> { escState = ESC_U4; escHexCount = 0; escCodeUnit = 0; }
                         default -> throw errorAt(baseOff, p - 1, "Invalid escape character");
                     }
@@ -1139,10 +1221,12 @@ public final class JsonChunkReader {
                             if (!loneReplace) {
                                 throw errorAt(baseOff, p - 1, "Unpaired low surrogate escape");
                             }
-                            if (capture) appendKeyCodePoint(0xFFFD);
+                            if (capture) appendKeyCodePoint(0xFFFD, baseOff, p - 1);
+                            else addStringSkipLen(3, maxLen, isKey, baseOff, p - 1);
                             escState = ESC_NONE;
                         } else {
-                            if (capture) appendKeyCodePoint(unit);
+                            if (capture) appendKeyCodePoint(unit, baseOff, p - 1);
+                            else addStringSkipLen(utf8CharLen(unit), maxLen, isKey, baseOff, p - 1);
                             escState = ESC_NONE;
                         }
                     }
@@ -1155,7 +1239,8 @@ public final class JsonChunkReader {
                         if (!loneReplace) {
                             throw errorAt(baseOff, p, "Unpaired high surrogate escape");
                         }
-                        if (capture) appendKeyCodePoint(0xFFFD);
+                        if (capture) appendKeyCodePoint(0xFFFD, baseOff, p);
+                        else addStringSkipLen(3, maxLen, isKey, baseOff, p);
                         escState = ESC_NONE;
                         // Do not consume b: let the string scanner handle it (may be closing '"')
                     }
@@ -1170,7 +1255,8 @@ public final class JsonChunkReader {
                         if (!loneReplace) {
                             throw errorAt(baseOff, p, "Unpaired high surrogate escape");
                         }
-                        if (capture) appendKeyCodePoint(0xFFFD);
+                        if (capture) appendKeyCodePoint(0xFFFD, baseOff, p);
+                        else addStringSkipLen(3, maxLen, isKey, baseOff, p);
                         // Re-interpret b as the character after '\'
                         escState = ESC_AFTER_BS;
                     }
@@ -1187,20 +1273,24 @@ public final class JsonChunkReader {
                         if (low >= 0xDC00 && low <= 0xDFFF) {
                             if (capture) {
                                 int cp = 0x10000 + ((highSurrogate - 0xD800) << 10) + (low - 0xDC00);
-                                appendKeyCodePoint(cp);
+                                appendKeyCodePoint(cp, baseOff, p - 1);
+                            } else {
+                                addStringSkipLen(4, maxLen, isKey, baseOff, p - 1);
                             }
                             escState = ESC_NONE;
                         } else {
                             if (!loneReplace) {
                                 throw errorAt(baseOff, p - 1, "Unpaired high surrogate escape");
                             }
-                            if (capture) appendKeyCodePoint(0xFFFD);
+                            if (capture) appendKeyCodePoint(0xFFFD, baseOff, p - 1);
+                            else addStringSkipLen(3, maxLen, isKey, baseOff, p - 1);
                             if (low >= 0xD800 && low <= 0xDBFF) {
                                 // Chained high surrogate (e.g. \\uD800\\uD83D\\uDE00)
                                 highSurrogate = low;
                                 escState = ESC_SURR_BS;
                             } else {
-                                if (capture) appendKeyCodePoint(low);
+                                if (capture) appendKeyCodePoint(low, baseOff, p - 1);
+                                else addStringSkipLen(utf8CharLen(low), maxLen, isKey, baseOff, p - 1);
                                 escState = ESC_NONE;
                             }
                         }
@@ -1236,7 +1326,10 @@ public final class JsonChunkReader {
         }
     }
 
-    private void appendKeyByte(byte b) {
+    private void appendKeyByte(byte b, int baseOff, int p) {
+        if (keyBufLen >= maxKeyLength) {
+            throw errorAt(baseOff, p, "Object key length exceeds maximum " + maxKeyLength);
+        }
         if (keyBufLen >= MAX_ARRAY_SIZE) {
             failed = true;
             throw errorAt(bytesConsumed, "JSON key exceeds maximum buffer size");
@@ -1245,8 +1338,11 @@ public final class JsonChunkReader {
         keyBuf[keyBufLen++] = b;
     }
 
-    private void appendKeyBytes(byte[] src, int off, int len) {
+    private void appendKeyBytes(byte[] src, int off, int len, int baseOff, int p) {
         if (len <= 0) return;
+        if (len > maxKeyLength - keyBufLen) {
+            throw errorAt(baseOff, p, "Object key length exceeds maximum " + maxKeyLength);
+        }
         if (len > MAX_ARRAY_SIZE - keyBufLen) {
             failed = true;
             throw errorAt(bytesConsumed, "JSON key exceeds maximum buffer size");
@@ -1256,12 +1352,16 @@ public final class JsonChunkReader {
         keyBufLen += len;
     }
 
-    private void appendKeyCodePoint(int cp) {
-        if (4 > MAX_ARRAY_SIZE - keyBufLen) {
+    private void appendKeyCodePoint(int cp, int baseOff, int p) {
+        int neededBytes = utf8CharLen(cp);
+        if (neededBytes > maxKeyLength - keyBufLen) {
+            throw errorAt(baseOff, p, "Object key length exceeds maximum " + maxKeyLength);
+        }
+        if (neededBytes > MAX_ARRAY_SIZE - keyBufLen) {
             failed = true;
             throw errorAt(bytesConsumed, "JSON key exceeds maximum buffer size");
         }
-        ensureKeyBuf(keyBufLen + 4);
+        ensureKeyBuf(keyBufLen + neededBytes);
         byte[] kb = keyBuf;
         int n = keyBufLen;
         if (cp <= 0x7F) {

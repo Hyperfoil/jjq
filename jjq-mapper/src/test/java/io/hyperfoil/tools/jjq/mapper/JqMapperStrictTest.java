@@ -359,4 +359,83 @@ class JqMapperStrictTest {
         assertEquals(0, GUARDED_CTOR_CALLS.get(),
                 "nested constructors must not run on syntax-invalid documents");
     }
+
+    @Test
+    void strictResourceLimitsApplyAcrossBytesInputStreamReaderAndStreams() {
+        ParseOptions strictLimits = ParseOptions.defaults()
+                .withMaxStringLength(5)
+                .withMaxKeyLength(4)
+                .withMaxRecordSize(32);
+        JqMapper mapper = JqMapper.builder().parseOptions(strictLimits).build();
+
+        // Within all limits
+        assertEquals(new Flat("alice", 30),
+                mapper.fromJsonStrict("{\"name\":\"alice\",\"age\":30}", Flat.class));
+        assertEquals(new Flat("alice", 30),
+                mapper.fromJsonStrict(new java.io.ByteArrayInputStream(
+                        bytes("{\"name\":\"alice\",\"age\":30}")), Flat.class));
+        assertEquals(new Flat("alice", 30),
+                mapper.fromJsonStrict(new java.io.StringReader(
+                        "{\"name\":\"alice\",\"age\":30}"), Flat.class));
+
+        // maxStringLength violation
+        assertThrows(io.hyperfoil.tools.jjq.value.JsonParseException.class,
+                () -> mapper.fromJsonStrict(bytes("{\"name\":\"abcdef\",\"age\":1}"), Flat.class));
+
+        // maxKeyLength violation (unknown key > 4 bytes)
+        assertThrows(io.hyperfoil.tools.jjq.value.JsonParseException.class,
+                () -> mapper.fromJsonStrict(bytes("{\"extra\":1,\"age\":1}"), Flat.class));
+
+        // maxRecordSize violation on InputStream fails fast without draining stream
+        var readBytes = new java.util.concurrent.atomic.AtomicInteger();
+        java.io.InputStream hugeStream = new java.io.InputStream() {
+            @Override
+            public int read() {
+                readBytes.incrementAndGet();
+                return ' ';
+            }
+
+            @Override
+            public int read(byte[] b, int off, int len) {
+                int n = Math.min(len, 64);
+                java.util.Arrays.fill(b, off, off + n, (byte) ' ');
+                readBytes.addAndGet(n);
+                return n;
+            }
+        };
+        assertThrows(io.hyperfoil.tools.jjq.value.JsonParseException.class,
+                () -> mapper.fromJsonStrict(hugeStream, Flat.class));
+        assertTrue(readBytes.get() <= 33, "InputStream should fail fast, read " + readBytes.get());
+
+        // maxRecordSize violation on Reader fails fast without draining reader
+        var readChars = new java.util.concurrent.atomic.AtomicInteger();
+        java.io.Reader hugeReader = new java.io.Reader() {
+            @Override
+            public int read(char[] cbuf, int off, int len) {
+                int n = Math.min(len, 64);
+                java.util.Arrays.fill(cbuf, off, off + n, ' ');
+                readChars.addAndGet(n);
+                return n;
+            }
+
+            @Override
+            public void close() {}
+        };
+        assertThrows(io.hyperfoil.tools.jjq.value.JsonParseException.class,
+                () -> mapper.fromJsonStrict(hugeReader, Flat.class));
+        assertTrue(readChars.get() <= 64, "Reader should fail fast, read " + readChars.get());
+
+        // Streaming enforces maxRecordSize per record while total stream exceeds 32 bytes
+        String ndjson = "{\"name\":\"ann\",\"age\":1}\n{\"name\":\"bob\",\"age\":2}\n{\"name\":\"cal\",\"age\":3}\n";
+        assertTrue(bytes(ndjson).length > 32);
+        try (var s = mapper.streamFromJsonStrict(
+                new java.io.ByteArrayInputStream(bytes(ndjson)), Flat.class)) {
+            assertEquals(3, s.count());
+        }
+        String ndjsonTooBig = "{\"name\":\"ann\",\"age\":1}\n{\"name\":\"ann\",\"age\":123456789012345}\n";
+        try (var s = mapper.streamFromJsonStrict(
+                new java.io.ByteArrayInputStream(bytes(ndjsonTooBig)), Flat.class)) {
+            assertThrows(io.hyperfoil.tools.jjq.value.JsonParseException.class, s::toList);
+        }
+    }
 }

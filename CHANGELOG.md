@@ -137,6 +137,23 @@
   - `jjq-yaml`: tracked pending flow-entry start offset incrementally in `scanFlowNesting`,
     reducing multi-line `:`-continuation flow checks (`isPendingKeyQuoted`) from `O(N²)` to
     `O(1)`.
+- `ParseOptions` resource limits (`maxStringLength`, `maxKeyLength`, `maxRecordSize`):
+  - `jjq-core`: added `ParseOptions.withMaxStringLength(int)` (default `20,000,000` decoded
+    UTF-8 bytes), `withMaxKeyLength(int)` (default `50,000` decoded UTF-8 bytes), and
+    `withMaxRecordSize(long)` (default `-1` unlimited, opt-in byte bound) with log-safe
+    `JsonParseException` reason/expected sanitization. Enforced consistently across
+    `JqValues.parseStrict*`, `JqValues.parseDocumentStrict*`, `JqCursor`, `TapeParser`,
+    `StrictByteValidator`, `JqProgram.applyStrict*` / `applyStreamStrict*`,
+    `JsonChunkReader` (fail-fast mid-chunk with bounded `keyBuf`), and `JsonStreamReader`
+    (bounding sliding-buffer growth and skipping oversized lines for `LineErrorHandler`
+    recovery).
+  - `jjq-vector`: added 8-arg limit-aware overloads on `JsonStrictValidateKernel` and
+    `JsonTapeParseKernel` and enforced `maxStringLength` / `maxKeyLength` in
+    `VectorStrictValidateKernel` and `VectorTapeParseKernel` (zero extra intra-block work
+    when limits `>= STEP`).
+  - `jjq-mapper`: bounded `fromJsonStrict(InputStream|Reader, ...)` reads by
+    `strictParseOptions().maxRecordSize()` so oversized streams fail fast instead of
+    buffering unboundedly.
 
 ## [Unreleased] - 0.3.1
 

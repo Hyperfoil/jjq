@@ -901,6 +901,43 @@ class VectorStrictValidateKernelTest {
         assertFalse(JqValues.strictValidate(badScaleAfterStrings, 0, badScaleAfterStrings.length, tinyScale));
     }
 
+    @Test
+    void enforcesMaxStringLengthAndMaxKeyLengthAcrossSimdAndScalarPaths() {
+        // Cross-block string value in string-only KV run (> STEP = 64 bytes)
+        String longValOk = "v".repeat(120);
+        String longValTooBig = "v".repeat(121);
+        byte[] strOk = utf8("{\"k0\":\"a\",\"k1\":\"b\",\"k2\":\"" + longValOk + "\",\"k3\":\"c\",\"k4\":\"d\"}");
+        byte[] strBad = utf8("{\"k0\":\"a\",\"k1\":\"b\",\"k2\":\"" + longValTooBig + "\",\"k3\":\"c\",\"k4\":\"d\"}");
+        assertTrue(kernel.validate(strOk, 0, strOk.length, MAX_DEPTH, -1, -1, 120, 100));
+        assertFalse(kernel.validate(strBad, 0, strBad.length, MAX_DEPTH, -1, -1, 120, 100));
+        assertTrue(JqValues.strictValidate(strOk, 0, strOk.length, TRUST_UNIQUE.withMaxStringLength(120)));
+        assertFalse(JqValues.strictValidate(strBad, 0, strBad.length, TRUST_UNIQUE.withMaxStringLength(120)));
+
+        // Cross-block object key in string-only KV run
+        String longKeyOk = "k".repeat(90);
+        String longKeyTooBig = "k".repeat(91);
+        byte[] keyOk = utf8("{\"a\":\"1\",\"b\":\"2\",\"" + longKeyOk + "\":\"3\",\"c\":\"4\"}");
+        byte[] keyBad = utf8("{\"a\":\"1\",\"b\":\"2\",\"" + longKeyTooBig + "\":\"3\",\"c\":\"4\"}");
+        assertTrue(kernel.validate(keyOk, 0, keyOk.length, MAX_DEPTH, -1, -1, 200, 90));
+        assertFalse(kernel.validate(keyBad, 0, keyBad.length, MAX_DEPTH, -1, -1, 200, 90));
+        assertTrue(JqValues.strictValidate(keyOk, 0, keyOk.length, TRUST_UNIQUE.withMaxKeyLength(90)));
+        assertFalse(JqValues.strictValidate(keyBad, 0, keyBad.length, TRUST_UNIQUE.withMaxKeyLength(90)));
+
+        // Mixed numeric/string object with clean-close '}' right after cross-block string
+        byte[] mixOk = utf8("{\"n\":1,\"m\":2,\"s\":\"" + "x".repeat(120) + "\"}");
+        byte[] mixBad = utf8("{\"n\":1,\"m\":2,\"s\":\"" + "x".repeat(121) + "\"}");
+        assertTrue(kernel.validate(mixOk, 0, mixOk.length, MAX_DEPTH, -1, -1, 120, 100));
+        assertFalse(kernel.validate(mixBad, 0, mixBad.length, MAX_DEPTH, -1, -1, 120, 100));
+
+        // Sub-block limits (< STEP) still enforced via general path
+        byte[] smallOk = utf8("{\"ab\":\"1234\",\"cd\":\"5678\",\"ef\":\"9012\",\"gh\":\"3456\"}");
+        byte[] smallBadStr = utf8("{\"ab\":\"1234\",\"cd\":\"56789\",\"ef\":\"9012\",\"gh\":\"3456\"}");
+        byte[] smallBadKey = utf8("{\"ab\":\"1234\",\"cde\":\"5678\",\"ef\":\"9012\",\"gh\":\"3456\"}");
+        assertTrue(kernel.validate(smallOk, 0, smallOk.length, MAX_DEPTH, -1, -1, 4, 2));
+        assertFalse(kernel.validate(smallBadStr, 0, smallBadStr.length, MAX_DEPTH, -1, -1, 4, 2));
+        assertFalse(kernel.validate(smallBadKey, 0, smallBadKey.length, MAX_DEPTH, -1, -1, 4, 2));
+    }
+
     private interface BoolCall {
         boolean run();
     }

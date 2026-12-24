@@ -81,6 +81,7 @@ public final class JsonStreamReader implements AutoCloseable {
     private final ParseOptions recordOptions; // strict per-record options (mid-stream BOM rejected; array depth adjusted)
     private final byte mode;
     private final int maxDepth;
+    private final long maxRecordSize;
 
     private byte[] buf;
     private int pos;
@@ -134,6 +135,7 @@ public final class JsonStreamReader implements AutoCloseable {
         }
         this.mode = mode;
         this.maxDepth = strictOptions != null ? strictOptions.maxDepth() : DEFAULT_MAX_DEPTH;
+        this.maxRecordSize = strictOptions != null ? strictOptions.maxRecordSize() : -1L;
         this.buf = new byte[Math.max(16, initialBufferSize)];
         this.bufPosition = Objects.requireNonNull(startPosition, "startPosition");
         this.nextLineNumber = startPosition.line();
@@ -640,20 +642,61 @@ public final class JsonStreamReader implements AutoCloseable {
         while (true) {
             int nl = findNewline(buf, scan, limit);
             if (nl >= 0) {
-                frameStart = pos;
-                frameEnd = (nl > pos && buf[nl - 1] == '\r') ? nl - 1 : nl;
+                int endIdx = (nl > pos && buf[nl - 1] == '\r') ? nl - 1 : nl;
+                int recLen = endIdx - pos;
                 recordLineNumber = nextLineNumber;
                 recordStartColumn = 1 + bomCol + leadingWs;
+                if (maxRecordSize >= 0 && recLen > maxRecordSize) {
+                    IllegalArgumentException err = JsonDiagnostics.error(
+                            buf, pos, endIdx, pos + (int) maxRecordSize,
+                            "Record size " + recLen + " exceeds maximum " + maxRecordSize,
+                            "record size within the configured limit",
+                            new JsonDiagnostics.Position(
+                                    (int) Math.min(Integer.MAX_VALUE, nextLineNumber),
+                                    recordStartColumn, false));
+                    pos = nl + 1;
+                    nextLineNumber++;
+                    throw err;
+                }
+                frameStart = pos;
+                frameEnd = endIdx;
                 pos = nl + 1;
                 nextLineNumber++;
                 return true;
             }
             int relScan = limit - pos;
-            if (!refill(pos)) {
-                frameStart = pos;
-                frameEnd = limit;
+            if (maxRecordSize >= 0 && (relScan > maxRecordSize + 1
+                    || (relScan == maxRecordSize + 1 && buf[limit - 1] != '\r'))) {
                 recordLineNumber = nextLineNumber;
                 recordStartColumn = 1 + bomCol + leadingWs;
+                IllegalArgumentException err = JsonDiagnostics.error(
+                        buf, pos, limit, pos + (int) Math.min(relScan, maxRecordSize),
+                        "Record size exceeds maximum " + maxRecordSize,
+                        "record size within the configured limit",
+                        new JsonDiagnostics.Position(
+                                (int) Math.min(Integer.MAX_VALUE, nextLineNumber),
+                                recordStartColumn, false));
+                pos = limit;
+                skipRestOfCurrentLine();
+                throw err;
+            }
+            if (!refill(pos)) {
+                int recLen = limit - pos;
+                recordLineNumber = nextLineNumber;
+                recordStartColumn = 1 + bomCol + leadingWs;
+                if (maxRecordSize >= 0 && recLen > maxRecordSize) {
+                    IllegalArgumentException err = JsonDiagnostics.error(
+                            buf, pos, limit, pos + (int) maxRecordSize,
+                            "Record size " + recLen + " exceeds maximum " + maxRecordSize,
+                            "record size within the configured limit",
+                            new JsonDiagnostics.Position(
+                                    (int) Math.min(Integer.MAX_VALUE, nextLineNumber),
+                                    recordStartColumn, false));
+                    pos = limit;
+                    throw err;
+                }
+                frameStart = pos;
+                frameEnd = limit;
                 pos = limit;
                 return true;
             }
@@ -743,6 +786,13 @@ public final class JsonStreamReader implements AutoCloseable {
 
     private IllegalArgumentException streamError(int pos, String message, String expected) {
         return JsonDiagnostics.error(buf, 0, limit, pos, message, expected, bufPosition);
+    }
+
+    private IllegalArgumentException recordSizeError(int errPos, long actualSize) {
+        String msg = actualSize > 0
+                ? "Record size " + actualSize + " exceeds maximum " + maxRecordSize
+                : "Record size exceeds maximum " + maxRecordSize;
+        return streamError(errPos, msg, "record size within the configured limit");
     }
 
     /** Advance the buffer-origin line/column past a discarded prefix. */
@@ -887,6 +937,9 @@ public final class JsonStreamReader implements AutoCloseable {
                         }
                     } else if (c == '}' || c == ']') {
                         if (--depth == 0) {
+                            if (maxRecordSize >= 0 && scan - pos > maxRecordSize) {
+                                throw recordSizeError(pos + (int) maxRecordSize, scan - pos);
+                            }
                             frameStart = pos;
                             frameEnd = scan;
                             pos = scan;
@@ -898,6 +951,9 @@ public final class JsonStreamReader implements AutoCloseable {
             }
             // Need more bytes while preserving buf[pos .. scan)
             int relScan = scan - pos;
+            if (maxRecordSize >= 0 && relScan >= maxRecordSize) {
+                throw recordSizeError(pos + (int) maxRecordSize, -1L);
+            }
             if (!refill(pos)) {
                 throw streamError(limit, "Unterminated JSON container at EOF",
                         "a closing '}' or ']'");
@@ -930,6 +986,9 @@ public final class JsonStreamReader implements AutoCloseable {
                 }
                 scan += SwarUtil.getIndex(hit) + 1;
                 if ((bsHits & (hit & -hit)) == 0) {
+                    if (maxRecordSize >= 0 && scan - pos > maxRecordSize) {
+                        throw recordSizeError(pos + (int) maxRecordSize, scan - pos);
+                    }
                     frameStart = pos;
                     frameEnd = scan;
                     pos = scan;
@@ -946,6 +1005,9 @@ public final class JsonStreamReader implements AutoCloseable {
                 while (scan < lim) {
                     byte c = b[scan++];
                     if (c == '"') {
+                        if (maxRecordSize >= 0 && scan - pos > maxRecordSize) {
+                            throw recordSizeError(pos + (int) maxRecordSize, scan - pos);
+                        }
                         frameStart = pos;
                         frameEnd = scan;
                         pos = scan;
@@ -961,6 +1023,9 @@ public final class JsonStreamReader implements AutoCloseable {
                 }
             }
             int relScan = scan - pos;
+            if (maxRecordSize >= 0 && relScan >= maxRecordSize) {
+                throw recordSizeError(pos + (int) maxRecordSize, -1L);
+            }
             if (!refill(pos)) {
                 throw streamError(limit, "Unterminated JSON string at EOF", "'\"'");
             }
@@ -977,6 +1042,9 @@ public final class JsonStreamReader implements AutoCloseable {
         while (true) {
             while (scan < lim) {
                 if (isScalarDelimiter(b[scan])) {
+                    if (maxRecordSize >= 0 && scan - pos > maxRecordSize) {
+                        throw recordSizeError(pos + (int) maxRecordSize, scan - pos);
+                    }
                     frameStart = pos;
                     frameEnd = scan;
                     pos = scan;
@@ -985,7 +1053,13 @@ public final class JsonStreamReader implements AutoCloseable {
                 scan++;
             }
             int relScan = scan - pos;
+            if (maxRecordSize >= 0 && relScan > maxRecordSize) {
+                throw recordSizeError(pos + (int) maxRecordSize, -1L);
+            }
             if (!refill(pos)) {
+                if (maxRecordSize >= 0 && relScan > maxRecordSize) {
+                    throw recordSizeError(pos + (int) maxRecordSize, relScan);
+                }
                 frameStart = pos;
                 frameEnd = pos + relScan;
                 pos = frameEnd;
@@ -1013,10 +1087,14 @@ public final class JsonStreamReader implements AutoCloseable {
             limit = live;
         }
         if (limit == buf.length) {
-            int newLen = buf.length <= (Integer.MAX_VALUE - 8) / 2
-                    ? buf.length * 2
+            int capLimit = maxRecordSize >= 0
+                    ? (int) Math.min(Integer.MAX_VALUE - 8, Math.max((long) buf.length, maxRecordSize + 2))
                     : Integer.MAX_VALUE - 8;
+            int newLen = buf.length <= capLimit / 2 ? buf.length * 2 : capLimit;
             if (newLen == buf.length) {
+                if (maxRecordSize >= 0) {
+                    throw recordSizeError(pos + (int) Math.min(limit - pos, maxRecordSize), -1L);
+                }
                 throw new IllegalStateException("JSON record exceeds maximum buffer size");
             }
             buf = Arrays.copyOf(buf, newLen);

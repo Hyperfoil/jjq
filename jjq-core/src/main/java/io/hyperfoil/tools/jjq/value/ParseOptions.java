@@ -9,12 +9,15 @@ import java.util.Objects;
  * <p>Immutable and thread-safe: build once, share freely. The defaults
  * bound untrusted strict/binding input to 1000 nesting levels (Jackson's
  * post-CVE-2020-36518 default), cap number tokens at 1000 characters and
- * absolute exponent/scale at 10000 (Jackson's StreamReadConstraints
- * defaults), strip BOMs, and allow NUL bytes; adapters with different
- * contracts (e.g. serde-compatible layers rejecting byte-order marks and
- * NUL bytes) narrow or widen from there. Note that lenient
- * {@code JqValues.parse} keeps its separate 10000-level limit and does not
- * apply these strict numeric limits.</p>
+ * absolute exponent/scale at 10000, cap decoded string values at 20,000,000
+ * UTF-8 bytes and object keys at 50,000 UTF-8 bytes (matching Jackson's
+ * {@code StreamReadConstraints} defaults), leave record/document size
+ * unlimited until configured via {@link #withMaxRecordSize(long)}, strip
+ * BOMs, and allow NUL bytes; adapters with different contracts (e.g.
+ * serde-compatible layers rejecting byte-order marks and NUL bytes) narrow
+ * or widen from there. Note that lenient {@code JqValues.parse} keeps its
+ * separate 10000-level limit and does not apply these strict resource
+ * limits.</p>
  *
  * <pre>{@code
  * ParseOptions opts = ParseOptions.defaults()
@@ -92,27 +95,41 @@ public final class ParseOptions {
     static final int DEFAULT_MAX_NUMBER_LENGTH = 1_000;
     /** Jackson's default maximum absolute number exponent/scale. */
     static final int DEFAULT_MAX_NUMBER_SCALE = 10_000;
+    /** Jackson's StreamReadConstraints default maximum string value length (UTF-8 bytes). */
+    static final int DEFAULT_MAX_STRING_LENGTH = 20_000_000;
+    /** Jackson's StreamReadConstraints default maximum object key length (UTF-8 bytes). */
+    static final int DEFAULT_MAX_KEY_LENGTH = 50_000;
+    /** Unlimited record/document byte size by default (matches Jackson's -1 default). */
+    static final long DEFAULT_MAX_RECORD_SIZE = -1L;
 
     private static final ParseOptions DEFAULTS = new ParseOptions(
             DEFAULT_MAX_DEPTH, DEFAULT_MAX_NUMBER_LENGTH, DEFAULT_MAX_NUMBER_SCALE,
+            DEFAULT_MAX_STRING_LENGTH, DEFAULT_MAX_KEY_LENGTH, DEFAULT_MAX_RECORD_SIZE,
             BomPolicy.STRIP, NulPolicy.ALLOW,
             DuplicatePolicy.REJECT, LoneSurrogatePolicy.REJECT);
 
     private final int maxDepth;
     private final int maxNumberLength;
     private final int maxNumberScale;
+    private final int maxStringLength;
+    private final int maxKeyLength;
+    private final long maxRecordSize;
     private final BomPolicy bomPolicy;
     private final NulPolicy nulPolicy;
     private final DuplicatePolicy duplicatePolicy;
     private final LoneSurrogatePolicy loneSurrogatePolicy;
 
     private ParseOptions(int maxDepth, int maxNumberLength, int maxNumberScale,
+                         int maxStringLength, int maxKeyLength, long maxRecordSize,
                          BomPolicy bomPolicy, NulPolicy nulPolicy,
                          DuplicatePolicy duplicatePolicy,
                          LoneSurrogatePolicy loneSurrogatePolicy) {
         this.maxDepth = maxDepth;
         this.maxNumberLength = maxNumberLength;
         this.maxNumberScale = maxNumberScale;
+        this.maxStringLength = maxStringLength;
+        this.maxKeyLength = maxKeyLength;
+        this.maxRecordSize = maxRecordSize;
         this.bomPolicy = bomPolicy;
         this.nulPolicy = nulPolicy;
         this.duplicatePolicy = duplicatePolicy;
@@ -145,6 +162,7 @@ public final class ParseOptions {
             return this;
         }
         return new ParseOptions(maxDepth, maxNumberLength, maxNumberScale,
+                maxStringLength, maxKeyLength, maxRecordSize,
                 bomPolicy, nulPolicy, duplicatePolicy, loneSurrogatePolicy);
     }
 
@@ -166,6 +184,7 @@ public final class ParseOptions {
             return this;
         }
         return new ParseOptions(maxDepth, maxNumberLength, maxNumberScale,
+                maxStringLength, maxKeyLength, maxRecordSize,
                 bomPolicy, nulPolicy, duplicatePolicy, loneSurrogatePolicy);
     }
 
@@ -188,6 +207,83 @@ public final class ParseOptions {
             return this;
         }
         return new ParseOptions(maxDepth, maxNumberLength, maxNumberScale,
+                maxStringLength, maxKeyLength, maxRecordSize,
+                bomPolicy, nulPolicy, duplicatePolicy, loneSurrogatePolicy);
+    }
+
+    /**
+     * Maximum decoded UTF-8 byte length of a JSON string value. For unescaped
+     * strings this equals the raw UTF-8 byte length between quotes; escape
+     * sequences are counted by their decoded UTF-8 byte length. Applies to
+     * string values only (object keys are bounded separately by
+     * {@link #withMaxKeyLength(int)}). Must be at least 0 (0 permits only
+     * empty strings). Defaults to 20,000,000.
+     *
+     * @param maxStringLength the maximum decoded string length in UTF-8 bytes
+     * @return options with this limit ({@code this} if unchanged)
+     * @throws IllegalArgumentException if {@code maxStringLength} is negative
+     */
+    public ParseOptions withMaxStringLength(int maxStringLength) {
+        if (maxStringLength < 0) {
+            throw new IllegalArgumentException(
+                    "maxStringLength must be >= 0, got " + maxStringLength);
+        }
+        if (maxStringLength == this.maxStringLength) {
+            return this;
+        }
+        return new ParseOptions(maxDepth, maxNumberLength, maxNumberScale,
+                maxStringLength, maxKeyLength, maxRecordSize,
+                bomPolicy, nulPolicy, duplicatePolicy, loneSurrogatePolicy);
+    }
+
+    /**
+     * Maximum decoded UTF-8 byte length of a JSON object key. For unescaped
+     * keys this equals the raw UTF-8 byte length between quotes; escape
+     * sequences are counted by their decoded UTF-8 byte length. Must be at
+     * least 0 (0 permits only empty keys). Defaults to 50,000.
+     *
+     * @param maxKeyLength the maximum decoded key length in UTF-8 bytes
+     * @return options with this limit ({@code this} if unchanged)
+     * @throws IllegalArgumentException if {@code maxKeyLength} is negative
+     */
+    public ParseOptions withMaxKeyLength(int maxKeyLength) {
+        if (maxKeyLength < 0) {
+            throw new IllegalArgumentException(
+                    "maxKeyLength must be >= 0, got " + maxKeyLength);
+        }
+        if (maxKeyLength == this.maxKeyLength) {
+            return this;
+        }
+        return new ParseOptions(maxDepth, maxNumberLength, maxNumberScale,
+                maxStringLength, maxKeyLength, maxRecordSize,
+                bomPolicy, nulPolicy, duplicatePolicy, loneSurrogatePolicy);
+    }
+
+    /**
+     * Maximum size in UTF-8 bytes of a single strict JSON document or
+     * streaming record. Enforced per framed record in streaming readers
+     * ({@link JsonStreamReader}, {@code JqProgram.*StreamStrict*},
+     * {@code JqMapper.stream*Strict*}), while reading single-document
+     * {@link java.io.InputStream}s (preventing unbounded buffering), and on
+     * whole-document strict {@code byte[]}, {@code String}, and
+     * {@link JsonChunkReader} inputs. Pass {@code -1} for unlimited (the
+     * default), or a positive byte bound ({@code >= 1}).
+     *
+     * @param maxRecordSize the maximum record/document size in bytes, or
+     *                      {@code -1} for unlimited
+     * @return options with this limit ({@code this} if unchanged)
+     * @throws IllegalArgumentException if {@code maxRecordSize} is 0 or less than -1
+     */
+    public ParseOptions withMaxRecordSize(long maxRecordSize) {
+        if (maxRecordSize == 0 || maxRecordSize < -1) {
+            throw new IllegalArgumentException(
+                    "maxRecordSize must be >= 1 or -1 (unlimited), got " + maxRecordSize);
+        }
+        if (maxRecordSize == this.maxRecordSize) {
+            return this;
+        }
+        return new ParseOptions(maxDepth, maxNumberLength, maxNumberScale,
+                maxStringLength, maxKeyLength, maxRecordSize,
                 bomPolicy, nulPolicy, duplicatePolicy, loneSurrogatePolicy);
     }
 
@@ -204,6 +300,7 @@ public final class ParseOptions {
             return this;
         }
         return new ParseOptions(maxDepth, maxNumberLength, maxNumberScale,
+                maxStringLength, maxKeyLength, maxRecordSize,
                 bomPolicy, nulPolicy, duplicatePolicy, loneSurrogatePolicy);
     }
 
@@ -221,6 +318,7 @@ public final class ParseOptions {
             return this;
         }
         return new ParseOptions(maxDepth, maxNumberLength, maxNumberScale,
+                maxStringLength, maxKeyLength, maxRecordSize,
                 bomPolicy, nulPolicy, duplicatePolicy, loneSurrogatePolicy);
     }
 
@@ -238,6 +336,7 @@ public final class ParseOptions {
             return this;
         }
         return new ParseOptions(maxDepth, maxNumberLength, maxNumberScale,
+                maxStringLength, maxKeyLength, maxRecordSize,
                 bomPolicy, nulPolicy, duplicatePolicy, loneSurrogatePolicy);
     }
 
@@ -260,6 +359,28 @@ public final class ParseOptions {
      */
     public int maxNumberScale() {
         return maxNumberScale;
+    }
+
+    /**
+     * @return the maximum decoded UTF-8 byte length of a JSON string value
+     */
+    public int maxStringLength() {
+        return maxStringLength;
+    }
+
+    /**
+     * @return the maximum decoded UTF-8 byte length of a JSON object key
+     */
+    public int maxKeyLength() {
+        return maxKeyLength;
+    }
+
+    /**
+     * @return the maximum size in bytes of a single strict record or document,
+     *         or {@code -1} when unlimited
+     */
+    public long maxRecordSize() {
+        return maxRecordSize;
     }
 
     /**
@@ -295,6 +416,7 @@ public final class ParseOptions {
             return this;
         }
         return new ParseOptions(maxDepth, maxNumberLength, maxNumberScale,
+                maxStringLength, maxKeyLength, maxRecordSize,
                 bomPolicy, nulPolicy, duplicatePolicy, loneSurrogatePolicy);
     }
 
@@ -319,6 +441,9 @@ public final class ParseOptions {
         return maxDepth == other.maxDepth
                 && maxNumberLength == other.maxNumberLength
                 && maxNumberScale == other.maxNumberScale
+                && maxStringLength == other.maxStringLength
+                && maxKeyLength == other.maxKeyLength
+                && maxRecordSize == other.maxRecordSize
                 && bomPolicy == other.bomPolicy
                 && nulPolicy == other.nulPolicy
                 && duplicatePolicy == other.duplicatePolicy
@@ -328,6 +453,7 @@ public final class ParseOptions {
     @Override
     public int hashCode() {
         return Objects.hash(maxDepth, maxNumberLength, maxNumberScale,
+                maxStringLength, maxKeyLength, maxRecordSize,
                 bomPolicy, nulPolicy, duplicatePolicy, loneSurrogatePolicy);
     }
 }

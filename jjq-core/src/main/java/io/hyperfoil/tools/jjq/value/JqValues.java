@@ -1753,7 +1753,12 @@ public final class JqValues {
     public static JqValue parseStrict(String json, ParseOptions options) {
         java.util.Objects.requireNonNull(json, "json");
         java.util.Objects.requireNonNull(options, "options");
+        long maxRec = options.maxRecordSize();
+        if (maxRec >= 0 && json.length() > maxRec) {
+            throw recordSizeStreamError(maxRec);
+        }
         byte[] bytes = encodeStrictUtf8(json, options);
+        checkRecordSize(bytes, 0, bytes.length, options);
         return parseStrictBytes(bytes, 0, bytes.length, json, options, null);
     }
 
@@ -2005,6 +2010,10 @@ public final class JqValues {
      * array must not mutate it until after the parsed value is consumed.
      */
     public static JqValue parseStrict(byte[] bytes, int offset, int length, ParseOptions options) {
+        java.util.Objects.requireNonNull(bytes, "bytes");
+        java.util.Objects.requireNonNull(options, "options");
+        java.util.Objects.checkFromIndexSize(offset, length, bytes.length);
+        checkRecordSize(bytes, offset, length, options);
         validateStrictInput(bytes, offset, length, options);
         return parseStrictBytes(bytes, offset, length, null, options, null);
     }
@@ -2035,7 +2044,7 @@ public final class JqValues {
     public static JqValue parseStrict(InputStream in, ParseOptions options) throws IOException {
         java.util.Objects.requireNonNull(in, "in");
         java.util.Objects.requireNonNull(options, "options");
-        byte[] bytes = in.readAllBytes();
+        byte[] bytes = readBoundedStream(in, options.maxRecordSize());
         return parseStrict(bytes, options);
     }
 
@@ -2099,6 +2108,9 @@ public final class JqValues {
      */
     public static JqValue parseStrict(byte[] bytes, ParseOptions options,
                                       CompiledKeys schema) {
+        java.util.Objects.requireNonNull(bytes, "bytes");
+        java.util.Objects.requireNonNull(options, "options");
+        checkRecordSize(bytes, 0, bytes.length, options);
         validateStrictInput(bytes, 0, bytes.length, options);
         return parseStrictBytes(bytes, 0, bytes.length, null, options, schema);
     }
@@ -2137,10 +2149,12 @@ public final class JqValues {
         reader.maxDepth = options.maxDepth();
         reader.maxNumberLength = options.maxNumberLength();
         reader.maxNumberScale = options.maxNumberScale();
+        reader.maxStringLength = options.maxStringLength();
+        reader.maxKeyLength = options.maxKeyLength();
         reader.setDuplicatePolicy(options.duplicatePolicy());
         reader.loneReplace = options.loneSurrogatePolicy() == ParseOptions.LoneSurrogatePolicy.REPLACE;
-        reader.schema = schema;
-        if (schema != null) {
+        if (schema != null && schema.maxKeyByteLength <= options.maxKeyLength()) {
+            reader.schema = schema;
             reader.previousShape = schema.shape;
         }
         JqValue result = parseValueBytes(reader, 0);
@@ -2590,6 +2604,7 @@ public final class JqValues {
         }
 
         private JqCursor(byte[] bytes, int offset, int length, ParseOptions options) {
+            checkRecordSize(bytes, offset, length, options);
             validateStrictInput(bytes, offset, length, options);
             this.options = options;
             JsonByteReader reader = new JsonByteReader(bytes, offset, offset + length);
@@ -2598,6 +2613,8 @@ public final class JqValues {
             reader.maxDepth = options.maxDepth();
             reader.maxNumberLength = options.maxNumberLength();
             reader.maxNumberScale = options.maxNumberScale();
+            reader.maxStringLength = options.maxStringLength();
+            reader.maxKeyLength = options.maxKeyLength();
             reader.setDuplicatePolicy(options.duplicatePolicy());
             reader.loneReplace = options.loneSurrogatePolicy() == ParseOptions.LoneSurrogatePolicy.REPLACE;
             this.r = reader;
@@ -2809,6 +2826,7 @@ public final class JqValues {
                 byte[] k = known[hint];
                 int len = k.length;
                 if (start + len < e && d[start + len] == '"'
+                        && (r.maxKeyLength < 0 || len <= r.maxKeyLength)
                         && keyEquals(d, start, k, len)) {
                     r.pos = start + len + 1;
                     positionalHint = hint + 1;
@@ -2829,6 +2847,7 @@ public final class JqValues {
             int p = (int) (packed >>> 32);
             int h = (int) packed;
             int len = p - start;
+            if (r.maxKeyLength >= 0 && len > r.maxKeyLength) return -1;
             int n = Math.min(known.length, hashes.length);
             for (int i = 0; i < n; i++) {
                 if (hashes[i] != h) continue;
@@ -2870,6 +2889,7 @@ public final class JqValues {
                 byte[] k = known[hint];
                 int len = k.length;
                 if (start + len < e && d[start + len] == '"'
+                        && (r.maxKeyLength < 0 || len <= r.maxKeyLength)
                         && keyEquals(d, start, k, len)) {
                     r.pos = start + len + 1;
                     positionalHint = hint + 1;
@@ -2890,6 +2910,7 @@ public final class JqValues {
             int p = (int) (packed >>> 32);
             int h = (int) packed;
             int len = p - start;
+            if (r.maxKeyLength >= 0 && len > r.maxKeyLength) return -1;
             // Hash fast-reject before touching key bytes (the intern-table
             // sizing lesson); the load factor leaves an empty slot for
             // unknown keys, so probing terminates without a count bound.
@@ -2948,6 +2969,7 @@ public final class JqValues {
             int end = (int) (packed >>> 32);
             int h = (int) packed;
             int len = end - start;
+            if (r.maxStringLength >= 0 && len > r.maxStringLength) return -1;
             int n = Math.min(known.length, hashes.length);
             for (int i = 0; i < n; i++) {
                 if (hashes[i] != h) continue;
@@ -3154,8 +3176,11 @@ public final class JqValues {
 
         private boolean skipStrictString(JsonByteReader r) {
             byte[] d = r.data;
-            int p = r.pos + 1;
+            int start = r.pos + 1;
+            int p = start;
             int end = r.end;
+            boolean hasEscape = false;
+            int maxLen = r.maxStringLength;
             while (true) {
                 while (p + 8 <= end) {
                     long word = SwarUtil.loadLong(d, p);
@@ -3168,6 +3193,10 @@ public final class JqValues {
                     }
                     p += SwarUtil.getIndex(hit);
                     if ((bsHits & (hit & -hit)) == 0) {
+                        if (maxLen >= 0 && p - start > maxLen
+                                && (!hasEscape || decodedUtf8Length(d, start, p) > maxLen)) {
+                            return false;
+                        }
                         r.pos = p + 1;
                         return true;
                     }
@@ -3176,10 +3205,15 @@ public final class JqValues {
                 if (p >= end) return false;
                 byte b = d[p];
                 if (b == '"') {
+                    if (maxLen >= 0 && p - start > maxLen
+                            && (!hasEscape || decodedUtf8Length(d, start, p) > maxLen)) {
+                        return false;
+                    }
                     r.pos = p + 1;
                     return true;
                 }
                 if (b == '\\') {
+                    hasEscape = true;
                     p++;
                     if (p >= end) return false;
                     byte esc = d[p++];
@@ -3305,6 +3339,7 @@ public final class JqValues {
                 }
                 if (p >= end) return false;
                 int len = p - start;
+                if (r.maxKeyLength >= 0 && len > r.maxKeyLength) return false;
                 if (kCount == 0) {
                     k0 = ((long) start << 32) | (len & 0xFFFFFFFFL);
                 } else {
@@ -3385,6 +3420,7 @@ public final class JqValues {
             }
             if (p >= e) return -1;
             int len = p - start;
+            if (r.maxKeyLength >= 0 && len > r.maxKeyLength) return -1;
             for (int i = 0; i < known.length; i++) {
                 byte[] k = known[i];
                 if (k.length != len) continue;
@@ -3437,7 +3473,7 @@ public final class JqValues {
         public String readString() {
             JsonByteReader r = this.r;
             if (r.pos >= r.end || (r.data[r.pos] & 0xFF) != '"') return null;
-            String s = parseStringRawBytes(r);
+            String s = parseStringRawBytes(r, r.maxStringLength, false);
             // The shared slow path assumes a closing quote ahead (its
             // object-loop callers always have one, or fail the ':' check
             // next): on truncated input it overruns past the end instead of
@@ -3478,7 +3514,7 @@ public final class JqValues {
         public <E extends Enum<E>> E readEnum(Class<E> type) {
             JsonByteReader r = this.r;
             if (r.pos >= r.end || (r.data[r.pos] & 0xFF) != '"') return null;
-            String name = parseStringRawBytes(r);
+            String name = parseStringRawBytes(r, r.maxStringLength, false);
             if (r.pos > r.end) return null;
             try {
                 return Enum.valueOf(type, name);
@@ -3883,10 +3919,12 @@ public final class JqValues {
         // Maximum tolerated nesting depth (configurable strict option;
         // defaults to MAX_PARSE_DEPTH so lenient parsing is unchanged).
         int maxDepth = MAX_PARSE_DEPTH;
-        // Numeric token limits for strict/bounded parsing; -1 = unlimited
+        // Numeric/string/key resource limits for strict/bounded parsing; -1 = unlimited
         // (lenient parsing keeps its historical tolerance).
         int maxNumberLength = -1;
         int maxNumberScale = -1;
+        int maxStringLength = -1;
+        int maxKeyLength = -1;
         // Duplicate-key policy for strict objects (0=REJECT, 1=KEEP_LAST, 2=TRUST_UNIQUE).
         // Stored as a byte rather than an enum reference to keep the reader compact.
         private static final byte DUP_REJECT = 0;
@@ -4589,6 +4627,8 @@ public final class JqValues {
             reader.maxDepth = strictOptions.maxDepth();
             reader.maxNumberLength = strictOptions.maxNumberLength();
             reader.maxNumberScale = strictOptions.maxNumberScale();
+            reader.maxStringLength = strictOptions.maxStringLength();
+            reader.maxKeyLength = strictOptions.maxKeyLength();
             reader.setDuplicatePolicy(strictOptions.duplicatePolicy());
             reader.loneReplace = strictOptions.loneSurrogatePolicy() == ParseOptions.LoneSurrogatePolicy.REPLACE;
         }
@@ -4616,11 +4656,14 @@ public final class JqValues {
     }
 
     static JqValue parseStreamRecordStrict(JsonByteReader reader, byte[] bytes, ParseOptions options) {
+        checkRecordSize(bytes, 0, bytes.length, options);
         validateStrictInput(bytes, 0, bytes.length, options);
         reader.strict = true;
         reader.maxDepth = options.maxDepth();
         reader.maxNumberLength = options.maxNumberLength();
         reader.maxNumberScale = options.maxNumberScale();
+        reader.maxStringLength = options.maxStringLength();
+        reader.maxKeyLength = options.maxKeyLength();
         reader.setDuplicatePolicy(options.duplicatePolicy());
         reader.loneReplace = options.loneSurrogatePolicy() == ParseOptions.LoneSurrogatePolicy.REPLACE;
         int offset = 0;
@@ -4879,6 +4922,7 @@ public final class JqValues {
     public static JqDocument parseDocumentStrict(byte[] bytes, ParseOptions options) {
         java.util.Objects.requireNonNull(bytes, "bytes");
         java.util.Objects.requireNonNull(options, "options");
+        checkRecordSize(bytes, 0, bytes.length, options);
         return TapeParser.parseStrict(bytes, 0, bytes.length, options);
     }
 
@@ -4893,6 +4937,7 @@ public final class JqValues {
         java.util.Objects.requireNonNull(bytes, "bytes");
         java.util.Objects.requireNonNull(options, "options");
         java.util.Objects.checkFromIndexSize(offset, length, bytes.length);
+        checkRecordSize(bytes, offset, length, options);
         return TapeParser.parseStrict(bytes, offset, length, options);
     }
 
@@ -4905,6 +4950,10 @@ public final class JqValues {
     public static JqDocument parseDocumentStrict(String json, ParseOptions options) {
         java.util.Objects.requireNonNull(json, "json");
         java.util.Objects.requireNonNull(options, "options");
+        long maxRec = options.maxRecordSize();
+        if (maxRec >= 0 && json.length() > maxRec) {
+            throw recordSizeStreamError(maxRec);
+        }
         byte[] bytes = json.getBytes(StandardCharsets.UTF_8);
         long scan = scanQmarkAndPrintableSwar(bytes);
         int qCount = (int) (scan >>> 1);
@@ -4913,6 +4962,7 @@ public final class JqValues {
             bytes = handleUnpairedSurrogates(json, options);
             provenPrintableAscii = false;
         }
+        checkRecordSize(bytes, 0, bytes.length, options);
         if (!provenPrintableAscii && options.nulPolicy() == ParseOptions.NulPolicy.REJECT) {
             int nul = json.indexOf('\0');
             if (nul >= 0) {
@@ -4937,7 +4987,7 @@ public final class JqValues {
     public static JqDocument parseDocumentStrict(InputStream in, ParseOptions options) throws IOException {
         java.util.Objects.requireNonNull(in, "in");
         java.util.Objects.requireNonNull(options, "options");
-        byte[] bytes = in.readAllBytes();
+        byte[] bytes = readBoundedStream(in, options.maxRecordSize());
         return TapeParser.parseStrict(bytes, 0, bytes.length, options);
     }
 
@@ -5791,6 +5841,9 @@ public final class JqValues {
                 p += idx;
                 // Lowest set bit of anyHit marks the first hit; if it is not in bsHits, it is '"'.
                 if ((bsHits & (anyHit & -anyHit)) == 0) {
+                    if (r.maxStringLength >= 0 && p - contentStart > r.maxStringLength) {
+                        throw lengthLimitError(r, contentStart - 1, p - contentStart, r.maxStringLength, false);
+                    }
                     r.pos = p + 1;
                     return JqString.deferredBytes(d, contentStart, p, false);
                 }
@@ -5804,6 +5857,9 @@ public final class JqValues {
         while (p < e) {
             byte b = d[p];
             if (b == '"') {
+                if (r.maxStringLength >= 0 && p - contentStart > r.maxStringLength) {
+                    throw lengthLimitError(r, contentStart - 1, p - contentStart, r.maxStringLength, false);
+                }
                 r.pos = p + 1;
                 return JqString.deferredBytes(d, contentStart, p, false);
             }
@@ -5852,6 +5908,7 @@ public final class JqValues {
             r.pos += SwarUtil.getIndex(anyHit);
             if ((bsHits & (anyHit & -anyHit)) == 0) {
                 int contentEnd = r.pos;
+                checkEscapedStringLength(r, contentStart, contentEnd);
                 r.pos++;
                 return JqString.deferredBytes(r.data, contentStart, contentEnd, true, r.loneReplace);
             }
@@ -5866,6 +5923,7 @@ public final class JqValues {
             int b = r.data[r.pos] & 0xFF;
             if (b == '"') {
                 int contentEnd = r.pos;
+                checkEscapedStringLength(r, contentStart, contentEnd);
                 r.pos++;
                 return JqString.deferredBytes(r.data, contentStart, contentEnd, true, r.loneReplace);
             }
@@ -5891,6 +5949,7 @@ public final class JqValues {
             int b = r.data[r.pos] & 0xFF;
             if (b == '"') {
                 int contentEnd = r.pos;
+                checkEscapedStringLength(r, contentStart, contentEnd);
                 r.pos++;
                 return JqString.deferredBytes(r.data, contentStart, contentEnd, true, r.loneReplace);
             }
@@ -5921,6 +5980,9 @@ public final class JqValues {
             if (hit != 0) {
                 int len = SwarUtil.getIndex(hit);
                 if ((bsHits & (hit & -hit)) == 0) {
+                    if (r.maxKeyLength >= 0 && len > r.maxKeyLength) {
+                        throw lengthLimitError(r, start - 1, len, r.maxKeyLength, true);
+                    }
                     r.pos = start + len + 1;
                     long masked = len == 0 ? 0L : (w0 & (-1L >>> (64 - (len << 3))));
                     return internShortKey(d, start, len, masked, r.readerL1());
@@ -5936,6 +5998,9 @@ public final class JqValues {
                 if (hit != 0) {
                     p += SwarUtil.getIndex(hit);
                     if ((bsHits & (hit & -hit)) == 0) {
+                        if (r.maxKeyLength >= 0 && p - start > r.maxKeyLength) {
+                            throw lengthLimitError(r, start - 1, p - start, r.maxKeyLength, true);
+                        }
                         r.pos = p + 1;
                         return internLongKey(d, start, p, w0, r.readerL1());
                     }
@@ -5948,6 +6013,9 @@ public final class JqValues {
             int b = d[p] & 0xFF;
             if ((b == '"') | (b == '\\')) {
                 if (b == '"') {
+                    if (r.maxKeyLength >= 0 && p - start > r.maxKeyLength) {
+                        throw lengthLimitError(r, start - 1, p - start, r.maxKeyLength, true);
+                    }
                     r.pos = p + 1;
                     return internKeyBytes(d, start, p, r.readerL1());
                 }
@@ -5961,7 +6029,7 @@ public final class JqValues {
     /** Cold path: escape inside the key. Kept out of the scan loop. */
     private static String internKeyEscaped(JsonByteReader r, int start) {
         r.pos = start - 1;
-        String raw = parseStringRawBytes(r);
+        String raw = parseStringRawBytes(r, r.maxKeyLength, true);
         // Never pin unterminated keys into static INTERN_SLOTS before caller reports error.
         if (r.pos > r.end) return raw;
         return internFieldName(raw, r.readerL1());
@@ -6259,7 +6327,7 @@ public final class JqValues {
     // escaped slow path out shrank the fast path to 226 B, causing C2 to inline
     // it into every readString() switch arm of generated DirectReaders (+3.6%
     // on deser_ids_jjq_generated_fromBytes and breaking EA on SimplePojo).
-    private static String parseStringRawBytes(JsonByteReader r) {
+    private static String parseStringRawBytes(JsonByteReader r, int maxLen, boolean isKey) {
         final byte[] d = r.data;
         final int e = r.end;
         int p = r.pos + 1; // skip opening "
@@ -6274,6 +6342,9 @@ public final class JqValues {
             if (anyHit != 0) {
                 p += SwarUtil.getIndex(anyHit);
                 if ((bsHits & (anyHit & -anyHit)) == 0) {
+                    if (maxLen >= 0 && p - start > maxLen) {
+                        throw lengthLimitError(r, start - 1, p - start, maxLen, isKey);
+                    }
                     r.pos = p + 1;
                     return new String(d, start, p - start, StandardCharsets.UTF_8);
                 }
@@ -6285,6 +6356,9 @@ public final class JqValues {
         while (p < e) {
             byte b = d[p];
             if (b == '"') {
+                if (maxLen >= 0 && p - start > maxLen) {
+                    throw lengthLimitError(r, start - 1, p - start, maxLen, isKey);
+                }
                 r.pos = p + 1;
                 return new String(d, start, p - start, StandardCharsets.UTF_8);
             }
@@ -6339,10 +6413,144 @@ public final class JqValues {
             }
             p++;
         }
+        if (maxLen >= 0 && contentEnd < e && contentEnd - start > maxLen) {
+            int dec = decodedUtf8Length(d, start, contentEnd);
+            if (dec > maxLen) {
+                throw lengthLimitError(r, start - 1, dec, maxLen, isKey);
+            }
+        }
         // On unterminated input, contentEnd == e so r.pos = e + 1 signals
         // overrun to JqCursor callers, which fall back to the shared error path.
         r.pos = contentEnd + 1;
         return JqString.unescapeJsonBytes(d, start, contentEnd, r.loneReplace);
+    }
+
+    private static void checkEscapedStringLength(JsonByteReader r, int contentStart, int contentEnd) {
+        int max = r.maxStringLength;
+        if (max >= 0 && contentEnd - contentStart > max) {
+            int dec = decodedUtf8Length(r.data, contentStart, contentEnd);
+            if (dec > max) {
+                throw lengthLimitError(r, contentStart - 1, dec, max, false);
+            }
+        }
+    }
+
+    private static IllegalArgumentException lengthLimitError(JsonByteReader r, int pos, int len,
+                                                             int max, boolean isKey) {
+        r.pos = pos;
+        return strictError(r, (isKey ? "Object key length " : "String length ")
+                + len + " exceeds maximum " + max);
+    }
+
+    static void checkRecordSize(byte[] bytes, int offset, int length, ParseOptions options) {
+        long max = options.maxRecordSize();
+        if (max >= 0 && length > max) {
+            int pos = offset + (int) Math.min(length, max);
+            throw JsonDiagnostics.error(bytes, offset, offset + length, pos,
+                    "Record size " + length + " exceeds maximum " + max);
+        }
+    }
+
+    static JsonParseException recordSizeStreamError(long max) {
+        return new JsonParseException(
+                "Record size exceeds maximum " + max + " at byte offset " + max,
+                -1, -1, max, "Record size exceeds maximum",
+                "record size within the configured limit", null);
+    }
+
+    /**
+     * Read all bytes from {@code in}, failing fast with {@link JsonParseException}
+     * if {@code maxRecordSize >= 0} and the stream yields more than
+     * {@code maxRecordSize} bytes (without buffering the rest of the stream).
+     *
+     * @hidden
+     */
+    public static byte[] readBoundedStream(InputStream in, long maxRecordSize) throws IOException {
+        if (maxRecordSize < 0) {
+            return in.readAllBytes();
+        }
+        int hardCap = (int) Math.min(Integer.MAX_VALUE - 8, maxRecordSize);
+        int initCap = Math.min(8192, hardCap);
+        byte[] buf = new byte[initCap];
+        int total = 0;
+        while (true) {
+            if (total == hardCap) {
+                byte[] probe = new byte[1];
+                int n;
+                do {
+                    n = in.read(probe, 0, 1);
+                } while (n == 0);
+                if (n < 0) {
+                    return total == buf.length ? buf : java.util.Arrays.copyOf(buf, total);
+                }
+                if (hardCap < maxRecordSize) {
+                    throw new OutOfMemoryError("Required array size too large");
+                }
+                throw recordSizeStreamError(maxRecordSize);
+            }
+            if (total == buf.length) {
+                int newCap = buf.length <= hardCap / 2 ? buf.length * 2 : hardCap;
+                buf = java.util.Arrays.copyOf(buf, newCap);
+            }
+            int n = in.read(buf, total, buf.length - total);
+            if (n < 0) {
+                return total == buf.length ? buf : java.util.Arrays.copyOf(buf, total);
+            }
+            total += n;
+        }
+    }
+
+    /**
+     * Compute the exact decoded UTF-8 byte length of a validated JSON string
+     * content slice {@code d[start, end)} (excluding quotes). Unescaped bytes
+     * (including multi-byte UTF-8) contribute 1:1; escape sequences contribute
+     * their decoded UTF-8 byte length. Called only on the cold path when an
+     * escaped string's raw byte length exceeds a configured limit.
+     *
+     * @hidden
+     */
+    public static int decodedUtf8Length(byte[] d, int start, int end) {
+        int p = start;
+        int saved = 0;
+        while (p < end) {
+            if (d[p] != '\\') {
+                p++;
+                continue;
+            }
+            if (p + 1 >= end) break;
+            byte esc = d[p + 1];
+            if (esc != 'u') {
+                saved += 1;
+                p += 2;
+            } else if (p + 6 <= end) {
+                int unit = HexNibbles.hex4(d, p + 2);
+                if (unit < 0) {
+                    p += 2;
+                } else if (unit <= 0x7F) {
+                    saved += 5;
+                    p += 6;
+                } else if (unit <= 0x7FF) {
+                    saved += 4;
+                    p += 6;
+                } else if (unit >= 0xD800 && unit <= 0xDBFF
+                        && p + 12 <= end && d[p + 6] == '\\' && d[p + 7] == 'u') {
+                    int low = HexNibbles.hex4(d, p + 8);
+                    if (low >= 0xDC00 && low <= 0xDFFF) {
+                        saved += 8;
+                        p += 12;
+                    } else {
+                        saved += 3;
+                        p += 6;
+                    }
+                } else {
+                    saved += 3;
+                    p += 6;
+                }
+            } else {
+                p += 2;
+            }
+        }
+        return (end - start) - saved;
     }
 
     /**

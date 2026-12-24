@@ -1292,6 +1292,7 @@ public final class JqProgram {
         io.hyperfoil.tools.jjq.value.ParseOptions midStreamOptions = strictOptions != null
                 ? strictOptions.withBomPolicy(io.hyperfoil.tools.jjq.value.ParseOptions.BomPolicy.REJECT)
                 : null;
+        long maxRecordSize = strictOptions != null ? strictOptions.maxRecordSize() : -1L;
         int pos = 0;
         int limit = 0;
         JsonDiagnostics.Position bufPosition = JsonDiagnostics.Position.START;
@@ -1378,10 +1379,24 @@ public final class JqProgram {
                     pos = 0;
                     limit = rem;
                 }
+                if (maxRecordSize >= 0 && limit > maxRecordSize + 1) {
+                    throw JsonDiagnostics.error(buf, 0, limit, (int) maxRecordSize,
+                            "Record size exceeds maximum " + maxRecordSize,
+                            "record size within the configured limit", bufPosition);
+                }
                 if (limit == buf.length) {
-                    int newLen = buf.length <= (Integer.MAX_VALUE - 8) / 2
-                            ? buf.length * 2 : Integer.MAX_VALUE - 8;
+                    int capLimit = maxRecordSize >= 0
+                            ? (int) Math.min(Integer.MAX_VALUE - 8,
+                                    Math.max((long) buf.length, maxRecordSize + 2))
+                            : Integer.MAX_VALUE - 8;
+                    int newLen = buf.length <= capLimit / 2 ? buf.length * 2 : capLimit;
                     if (newLen == buf.length) {
+                        if (maxRecordSize >= 0) {
+                            throw JsonDiagnostics.error(buf, 0, limit,
+                                    (int) Math.min(limit, maxRecordSize),
+                                    "Record size exceeds maximum " + maxRecordSize,
+                                    "record size within the configured limit", bufPosition);
+                        }
                         throw new IllegalStateException("JSON record exceeds maximum buffer size");
                     }
                     buf = java.util.Arrays.copyOf(buf, newLen);

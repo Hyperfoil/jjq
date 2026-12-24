@@ -548,6 +548,48 @@ class VectorTapeParseKernelTest {
                 () -> JqValues.parseDocumentStrict(withNul, rejectNul));
     }
 
+    @Test
+    void enforcesMaxStringLengthAndMaxKeyLengthAcrossSimdAndScalarPaths() {
+        // >= 256 bytes so compactHead (4 * STEP) engages SIMD KV-run emitters
+        String padPairs = ",\"p0\":\"v0\",\"p1\":\"v1\",\"p2\":\"v2\",\"p3\":\"v3\""
+                + ",\"p4\":\"v4\",\"p5\":\"v5\",\"p6\":\"v6\",\"p7\":\"v7\""
+                + ",\"p8\":\"v8\",\"p9\":\"v9\",\"pa\":\"va\",\"pb\":\"vb\""
+                + ",\"pc\":\"vc\",\"pd\":\"vd\",\"pe\":\"ve\",\"pf\":\"vf\""
+                + ",\"q0\":\"v0\",\"q1\":\"v1\",\"q2\":\"v2\",\"q3\":\"v3\""
+                + ",\"q4\":\"v4\",\"q5\":\"v5\",\"q6\":\"v6\",\"q7\":\"v7\""
+                + ",\"q8\":\"v8\",\"q9\":\"v9\",\"qa\":\"va\",\"qb\":\"vb\"";
+        byte[] strOk = utf8("{\"a\":\"1\",\"b\":\"" + "v".repeat(120) + "\"" + padPairs + "}");
+        byte[] strBad = utf8("{\"a\":\"1\",\"b\":\"" + "v".repeat(121) + "\"" + padPairs + "}");
+        assertNotNull(kernel.parse(strOk, 0, strOk.length, 1000, -1, -1, 120, 100));
+        assertNull(kernel.parse(strBad, 0, strBad.length, 1000, -1, -1, 120, 100));
+        assertThrows(io.hyperfoil.tools.jjq.value.JsonParseException.class,
+                () -> JqValues.parseDocumentStrict(strBad, ParseOptions.defaults().withMaxStringLength(120)));
+
+        // Cross-block object key in string-only SIMD KV run
+        byte[] keyOk = utf8("{\"a\":\"1\",\"" + "k".repeat(90) + "\":\"v\"" + padPairs + "}");
+        byte[] keyBad = utf8("{\"a\":\"1\",\"" + "k".repeat(91) + "\":\"v\"" + padPairs + "}");
+        assertNotNull(kernel.parse(keyOk, 0, keyOk.length, 1000, -1, -1, 200, 90));
+        assertNull(kernel.parse(keyBad, 0, keyBad.length, 1000, -1, -1, 200, 90));
+        assertThrows(io.hyperfoil.tools.jjq.value.JsonParseException.class,
+                () -> JqValues.parseDocumentStrict(keyBad, ParseOptions.defaults().withMaxKeyLength(90)));
+
+        // Mixed numeric/string SIMD KV run (both clean-close '}' and mid-object ',')
+        byte[] numStrOk = utf8("{\"n\":1,\"m\":2,\"k0\":3,\"k1\":4,\"s\":\"" + "x".repeat(120) + "\"" + padPairs + "}");
+        byte[] numStrBad = utf8("{\"n\":1,\"m\":2,\"k0\":3,\"k1\":4,\"s\":\"" + "x".repeat(121) + "\"" + padPairs + "}");
+        assertNotNull(kernel.parse(numStrOk, 0, numStrOk.length, 1000, -1, -1, 120, 100));
+        assertNull(kernel.parse(numStrBad, 0, numStrBad.length, 1000, -1, -1, 120, 100));
+        assertThrows(io.hyperfoil.tools.jjq.value.JsonParseException.class,
+                () -> JqValues.parseDocumentStrict(numStrBad, ParseOptions.defaults().withMaxStringLength(120)));
+
+        // Sub-block limits (< STEP)
+        byte[] smallOk = utf8("{\"ab\":\"12\",\"cd\":\"34\",\"fg\":\"56\"" + padPairs + "}");
+        byte[] smallBadKey = utf8("{\"ab\":\"12\",\"cde\":\"34\",\"fg\":\"56\"" + padPairs + "}");
+        assertNotNull(kernel.parse(smallOk, 0, smallOk.length, 1000, -1, -1, 10, 2));
+        assertNull(kernel.parse(smallBadKey, 0, smallBadKey.length, 1000, -1, -1, 10, 2));
+        assertThrows(io.hyperfoil.tools.jjq.value.JsonParseException.class,
+                () -> JqValues.parseDocumentStrict(smallBadKey, ParseOptions.defaults().withMaxKeyLength(2)));
+    }
+
     private interface Supplier<T> {
         T get();
     }

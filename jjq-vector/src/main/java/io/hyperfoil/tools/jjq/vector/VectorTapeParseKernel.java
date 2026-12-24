@@ -59,17 +59,32 @@ public final class VectorTapeParseKernel implements JsonTapeParseKernel {
 
     @Override
     public Result parse(byte[] bytes, int start, int end, int maxDepth) {
+        ParseOptions defaults = ParseOptions.defaults();
         return parse(bytes, start, end, maxDepth,
-                ParseOptions.defaults().maxNumberLength(),
-                ParseOptions.defaults().maxNumberScale());
+                defaults.maxNumberLength(),
+                defaults.maxNumberScale(),
+                defaults.maxStringLength(),
+                defaults.maxKeyLength());
     }
 
     @Override
     public Result parse(byte[] bytes, int start, int end, int maxDepth,
                         int maxNumberLength, int maxNumberScale) {
+        ParseOptions defaults = ParseOptions.defaults();
+        return parse(bytes, start, end, maxDepth,
+                maxNumberLength, maxNumberScale,
+                defaults.maxStringLength(),
+                defaults.maxKeyLength());
+    }
+
+    @Override
+    public Result parse(byte[] bytes, int start, int end, int maxDepth,
+                        int maxNumberLength, int maxNumberScale,
+                        int maxStringLength, int maxKeyLength) {
         if (!compactHead(bytes, start, end)) return null;
         return new Builder(bytes, start, end, maxDepth,
-                maxNumberLength, maxNumberScale).parse();
+                maxNumberLength, maxNumberScale,
+                maxStringLength, maxKeyLength).parse();
     }
 
     /**
@@ -151,6 +166,8 @@ public final class VectorTapeParseKernel implements JsonTapeParseKernel {
         final int maxDepth;
         final int maxNumberLength;
         final int maxNumberScale;
+        final int maxStringLength;
+        final int maxKeyLength;
         final int maxDirty;
         int p;
         long[] tape;
@@ -160,7 +177,8 @@ public final class VectorTapeParseKernel implements JsonTapeParseKernel {
         int dirtyCount;
 
         Builder(byte[] d, int start, int end, int maxDepth,
-                int maxNumberLength, int maxNumberScale) {
+                int maxNumberLength, int maxNumberScale,
+                int maxStringLength, int maxKeyLength) {
             this.d = d;
             this.baseOffset = start;
             this.p = start;
@@ -168,6 +186,8 @@ public final class VectorTapeParseKernel implements JsonTapeParseKernel {
             this.maxDepth = maxDepth;
             this.maxNumberLength = maxNumberLength;
             this.maxNumberScale = maxNumberScale;
+            this.maxStringLength = maxStringLength;
+            this.maxKeyLength = maxKeyLength;
             this.maxDirty = Math.max(64, (end - start) >>> 5);
             this.tape = new long[Math.max(16, (end - start) >>> 4)];
             this.ti = 0;
@@ -240,7 +260,7 @@ public final class VectorTapeParseKernel implements JsonTapeParseKernel {
          * on backslash, control byte ({@code < 0x20}), non-ASCII byte, >= 512 MB
          * length, or EOF (declines to scalar TapeParser).
          */
-        private int scanCleanAsciiString(int openPos) {
+        private int scanCleanAsciiString(int openPos, int maxLen) {
             final byte[] d = this.d;
             final int end = this.end;
             int p = openPos + 1;
@@ -253,7 +273,9 @@ public final class VectorTapeParseKernel implements JsonTapeParseKernel {
                 if (hit != 0) {
                     int idx = Long.numberOfTrailingZeros(hit);
                     int close = p + idx;
-                    if (d[close] == '"' && ((close - openPos - 1) & ~MASK_29) == 0) {
+                    int len = close - openPos - 1;
+                    if (d[close] == '"' && (len & ~MASK_29) == 0
+                            && (maxLen < 0 || len <= maxLen)) {
                         return close;
                     }
                     return -1;
@@ -263,7 +285,8 @@ public final class VectorTapeParseKernel implements JsonTapeParseKernel {
             while (p < end) {
                 byte b = d[p];
                 if (b == '"') {
-                    return ((p - openPos - 1) & ~MASK_29) == 0 ? p : -1;
+                    int len = p - openPos - 1;
+                    return ((len & ~MASK_29) == 0 && (maxLen < 0 || len <= maxLen)) ? p : -1;
                 }
                 if (b == '\\' || b < 0x20) return -1;
                 p++;
@@ -346,7 +369,7 @@ public final class VectorTapeParseKernel implements JsonTapeParseKernel {
             int ti = this.ti;
             if (ti >= tape.length) tape = grow(tape, p);
             if (b == '"') {
-                int close = scanCleanAsciiString(p);
+                int close = scanCleanAsciiString(p, maxStringLength);
                 if (close < 0) return false;
                 tape[ti++] = packRange(TAG_STRING_CLEAN, p + 1, close - p - 1);
                 p = close + 1;
@@ -394,13 +417,16 @@ public final class VectorTapeParseKernel implements JsonTapeParseKernel {
             }
             int count = 0;
             boolean numMode = false;
+            boolean fastStrCheck = (maxKeyLength < 0 || maxKeyLength >= STEP)
+                    && (maxStringLength < 0 || maxStringLength >= STEP);
             while (true) {
                 // === SIMD KV-RUN TAPE EMITTERS ===
                 // Two separate gated loops dispatched by numMode (set from the
                 // last general-path value): string-only objects never pay the
                 // numeric loop on short tails, and numeric objects skip the
                 // string probe altogether.
-                if (p > 0 && d[p - 1] == ',' && d[p] == '"' && p + STEP <= end) {
+                if (p > 0 && d[p - 1] == ',' && d[p] == '"' && p + STEP <= end
+                        && (numMode || fastStrCheck)) {
                     if (!numMode) {
                         // Lean 4-carry string KV-run emitter (no clean-close
                         // branching, avoiding register spills in the hot loop).
@@ -435,13 +461,18 @@ public final class VectorTapeParseKernel implements JsonTapeParseKernel {
                             // Block proven: at most 32 strings can close in a 64-byte block.
                             if (ti + 34 > tape.length) tape = grow(tape, fp);
                             long q = quotes;
-                            if (inStr && q != 0) {
-                                int c = Long.numberOfTrailingZeros(q);
-                                q &= q - 1;
-                                int s = curOpen + 1;
-                                int len = (fp + c) - s;
-                                if ((len & ~MASK_29) != 0) return false;
-                                tape[ti++] = packRange(TAG_STRING_CLEAN, s, len);
+                            if (inStr) {
+                                int lim = expColon ? maxKeyLength : maxStringLength;
+                                if (q != 0) {
+                                    int c = Long.numberOfTrailingZeros(q);
+                                    q &= q - 1;
+                                    int s = curOpen + 1;
+                                    int len = (fp + c) - s;
+                                    if ((len & ~MASK_29) != 0 || (lim >= 0 && len > lim)) return false;
+                                    tape[ti++] = packRange(TAG_STRING_CLEAN, s, len);
+                                } else if (lim >= 0 && (fp + STEP) - curOpen - 1 > lim) {
+                                    return false;
+                                }
                             }
                             while (q != 0) {
                                 int o = Long.numberOfTrailingZeros(q);
@@ -465,7 +496,8 @@ public final class VectorTapeParseKernel implements JsonTapeParseKernel {
                         if (fp > p) {
                             p = fp;
                             if (inStr) {
-                                int close = scanCleanAsciiString(curOpen);
+                                int close = scanCleanAsciiString(curOpen,
+                                        expColon ? maxKeyLength : maxStringLength);
                                 if (close < 0) return false;
                                 if (ti >= tape.length) tape = grow(tape, close);
                                 tape[ti++] = packRange(TAG_STRING_CLEAN, curOpen + 1, close - curOpen - 1);
@@ -624,14 +656,16 @@ public final class VectorTapeParseKernel implements JsonTapeParseKernel {
                                 int pos = fp + b;
                                 if (emitColon) {
                                     int len = pos - tokStart - 2;
-                                    if ((len & ~MASK_29) != 0) return false;
+                                    if ((len & ~MASK_29) != 0
+                                            || (maxKeyLength >= 0 && len > maxKeyLength)) return false;
                                     tape[ti++] = packRange(TAG_STRING_CLEAN, tokStart + 1, len);
                                     tokStart = pos + 1;
                                     emitColon = false;
                                 } else {
                                     if (d[tokStart] == '"') {
                                         int len = pos - tokStart - 2;
-                                        if ((len & ~MASK_29) != 0) return false;
+                                        if ((len & ~MASK_29) != 0
+                                                || (maxStringLength >= 0 && len > maxStringLength)) return false;
                                         tape[ti++] = packRange(TAG_STRING_CLEAN, tokStart + 1, len);
                                     } else {
                                         int len = pos - tokStart;
@@ -657,7 +691,8 @@ public final class VectorTapeParseKernel implements JsonTapeParseKernel {
                                 int pos = fp + stopPos;
                                 if (d[tokStart] == '"') {
                                     int len = pos - tokStart - 2;
-                                    if ((len & ~MASK_29) != 0) return false;
+                                    if ((len & ~MASK_29) != 0
+                                            || (maxStringLength >= 0 && len > maxStringLength)) return false;
                                     tape[ti++] = packRange(TAG_STRING_CLEAN, tokStart + 1, len);
                                 } else {
                                     int len = pos - tokStart;
@@ -709,7 +744,8 @@ public final class VectorTapeParseKernel implements JsonTapeParseKernel {
                                     continue;
                                 } else if (prevCloseQ) {
                                     int len = (fp - 1) - (tokStart + 1);
-                                    if ((len & ~MASK_29) != 0) return false;
+                                    if ((len & ~MASK_29) != 0
+                                            || (maxKeyLength >= 0 && len > maxKeyLength)) return false;
                                     if (ti >= tape.length) tape = grow(tape, fp);
                                     tape[ti++] = packRange(TAG_STRING_CLEAN, tokStart + 1, len);
                                     p = fp;
@@ -743,7 +779,8 @@ public final class VectorTapeParseKernel implements JsonTapeParseKernel {
                             } else {
                                 if (prevCloseQ) {
                                     int len = (fp - 1) - (tokStart + 1);
-                                    if ((len & ~MASK_29) != 0) return false;
+                                    if ((len & ~MASK_29) != 0
+                                            || (maxStringLength >= 0 && len > maxStringLength)) return false;
                                     if (ti >= tape.length) tape = grow(tape, fp);
                                     tape[ti++] = packRange(TAG_STRING_CLEAN, tokStart + 1, len);
                                     p = fp;
@@ -776,7 +813,7 @@ public final class VectorTapeParseKernel implements JsonTapeParseKernel {
                 // === GENERAL PATH ===
                 if (p < end && d[p] <= ' ') p = skipInternalWs(d, p, end);
                 if (p >= end || d[p] != '"') return false;
-                int kClose = scanCleanAsciiString(p);
+                int kClose = scanCleanAsciiString(p, maxKeyLength);
                 if (kClose < 0) return false;
                 if (ti + 2 > tape.length) tape = grow(tape, p);
                 tape[ti++] = packRange(TAG_STRING_CLEAN, p + 1, kClose - p - 1);
@@ -788,7 +825,7 @@ public final class VectorTapeParseKernel implements JsonTapeParseKernel {
                 if (p >= end) return false;
                 byte vb = d[p];
                 if (vb == '"') {
-                    int vClose = scanCleanAsciiString(p);
+                    int vClose = scanCleanAsciiString(p, maxStringLength);
                     if (vClose < 0) return false;
                     tape[ti++] = packRange(TAG_STRING_CLEAN, p + 1, vClose - p - 1);
                     p = vClose + 1;
