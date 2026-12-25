@@ -14,6 +14,49 @@ public final class JsonDiagnostics {
 
     /** Maximum number of ASCII bytes shown for an offending token. */
     static final int MAX_TOKEN_BYTES = 24;
+    /** Maximum number of characters/bytes shown for a quoted duplicate key in error messages. */
+    static final int MAX_DUPLICATE_KEY_CHARS = 64;
+
+    /** Format a bounded duplicate-key error prefix (safe against 50 KB key amplification in messages). */
+    static String formatDuplicateKey(String key) {
+        int limit = Math.min(key.length(), MAX_DUPLICATE_KEY_CHARS);
+        // Never split a UTF-16 surrogate pair at the truncation boundary
+        if (limit < key.length() && limit > 0 && Character.isHighSurrogate(key.charAt(limit - 1))) {
+            limit--;
+        }
+        StringBuilder sb = new StringBuilder(limit + 24);
+        sb.append("Duplicate key \"");
+        for (int i = 0; i < limit; i++) {
+            char c = key.charAt(i);
+            if (c == '\\' || c == '"') sb.append('\\');
+            sb.append(c);
+        }
+        if (limit < key.length()) sb.append("...");
+        sb.append('"');
+        return sb.toString();
+    }
+
+    /** UTF-8-safe bounded duplicate-key formatter for raw UTF-8 byte slices. */
+    static String formatDuplicateKeyUtf8(byte[] utf8, int off, int len) {
+        int cut = Math.min(len, MAX_DUPLICATE_KEY_CHARS);
+        if (cut < len) {
+            // Step back off UTF-8 continuation bytes (10xxxxxx) so we never split a code point
+            while (cut > 0 && (utf8[off + cut] & 0xC0) == 0x80) {
+                cut--;
+            }
+        }
+        String decoded = new String(utf8, off, cut, java.nio.charset.StandardCharsets.UTF_8);
+        StringBuilder sb = new StringBuilder(decoded.length() + 24);
+        sb.append("Duplicate key \"");
+        for (int i = 0; i < decoded.length(); i++) {
+            char c = decoded.charAt(i);
+            if (c == '\\' || c == '"') sb.append('\\');
+            sb.append(c);
+        }
+        if (cut < len) sb.append("...");
+        sb.append('"');
+        return sb.toString();
+    }
 
     /**
      * 1-based line and UTF-8 code-point column at a byte offset, plus whether

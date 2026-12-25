@@ -1913,11 +1913,8 @@ final class TapeParser {
             if (tag == TAG_STRING_ESC) {
                 key = JqString.unescapeJson(key, 0, key.length(), loneReplace);
             }
-            StringBuilder sb = new StringBuilder("Duplicate key \"");
-            sb.append(key.replace("\\", "\\\\").replace("\"", "\\\""));
-            sb.append('"');
             return JsonDiagnostics.error(d, baseOffset, end, Math.min(keyByteStart, end),
-                    sb.toString(), null);
+                    JsonDiagnostics.formatDuplicateKey(key), null);
         }
 
         /**

@@ -154,6 +154,27 @@
   - `jjq-mapper`: bounded `fromJsonStrict(InputStream|Reader, ...)` reads by
     `strictParseOptions().maxRecordSize()` so oversized streams fail fast instead of
     buffering unboundedly.
+- Parser API & diagnostics parity across modules:
+  - `jjq-core`: added `ByteBuffer` overloads (`JqValues.parse(ByteBuffer)`,
+    `parseStrict(ByteBuffer[, ParseOptions])`, `parseDocument(ByteBuffer)`,
+    `parseDocumentStrict(ByteBuffer[, ParseOptions])`, and `JsonChunkReader.feed(ByteBuffer)`
+    with zero-copy writable heap buffers and bounded 8 KB scratch streaming for direct/read-only
+    buffers); added `JqValues.parseAllStrict` (`String`, `byte[]`, slice, `InputStream` with
+    optional `ParseOptions`) and `JqValues.parseDocumentStrict(byte[], int, int)`; standardized
+    `Objects.requireNonNull` / `Objects.checkFromIndexSize` across byte-slice entry points;
+    and bounded duplicate-key diagnostics to 64 escaped UTF-8/UTF-16 characters without
+    splitting multi-byte code points (`JsonDiagnostics.formatDuplicateKey*`).
+  - `jjq-mapper`: added `streamLinesFromJson*` / `streamLinesFromJsonStrict*` (`Class`, `Type`,
+    `TypeToken`, optional `ParseOptions`, optional `JsonStreamReader.LineErrorHandler`
+    damaged-line recovery); added per-call `ParseOptions` overloads on `fromJsonStrict` across
+    `String`, `byte[]`, slice, `ByteBuffer`, `InputStream`, and `Reader`; added `ByteBuffer`
+    `fromJson` / `fromJsonStrict` overloads; aligned `fromJsonStrict(String|Reader, ...)`
+    unpaired UTF-16 surrogate validation with `JqValues.parseStrict`; and added fail-fast
+    `maxRecordSize` and null checks on slice entry points.
+  - `jjq-yaml` & `jjq-xml`: added log-safe `safeMessage()` parity on `JqYamlException`,
+    `YamlParseException`, and `JqXmlException` (omitting key names, anchor names, tag handles,
+    escaped characters, element/attribute names, namespace prefixes, and encodings while
+    retaining line/column locations).
 
 ## [Unreleased] - 0.3.1
 

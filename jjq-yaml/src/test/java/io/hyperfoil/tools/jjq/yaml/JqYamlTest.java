@@ -1623,4 +1623,45 @@ class JqYamlTest {
         assertEquals(0L, parsed.getField("k0").longValue());
         assertEquals(1_999L, parsed.getField("k1999").longValue());
     }
+
+    @Test
+    void safeMessageOmitsSensitiveDocumentTextAcrossYamlExceptions() {
+        JqYamlException dup = assertThrows(JqYamlException.class,
+                () -> JqYaml.parse("secret_api_key: 1\nsecret_api_key: 2\n", YamlOptions.STRICT));
+        assertTrue(dup.getMessage().contains("secret_api_key"));
+        assertFalse(dup.safeMessage().contains("secret_api_key"));
+        assertEquals("Duplicate key at line 2", dup.safeMessage());
+
+        JqYamlException depth = assertThrows(JqYamlException.class,
+                () -> JqYaml.parse("[[[1]]]", YamlOptions.STRICT.withMaxDepth(2)));
+        assertTrue(depth.safeMessage().startsWith("YAML nesting depth exceeds maximum 2 at line "));
+
+        YamlParseException anchor = assertThrows(YamlParseException.class,
+                () -> JqYaml.parse("a: *secret_anchor_token\n"));
+        assertTrue(anchor.getMessage().contains("secret_anchor_token"));
+        assertFalse(anchor.safeMessage().contains("secret_anchor_token"));
+        assertEquals("unknown anchor at line " + anchor.line(), anchor.safeMessage());
+
+        YamlParseException flowAnchor = assertThrows(YamlParseException.class,
+                () -> JqYaml.parse("[*secret_flow_anchor]\n"));
+        assertFalse(flowAnchor.safeMessage().contains("secret_flow_anchor"));
+        assertEquals("unknown anchor at line " + flowAnchor.line(), flowAnchor.safeMessage());
+
+        YamlParseException escBlock = assertThrows(YamlParseException.class,
+                () -> JqYaml.parse("a: \"\\q\"\n"));
+        assertTrue(escBlock.getMessage().contains("\\q"));
+        assertFalse(escBlock.safeMessage().contains("\\q"));
+        assertEquals("invalid escape at line " + escBlock.line(), escBlock.safeMessage());
+
+        YamlParseException escFlow = assertThrows(YamlParseException.class,
+                () -> JqYaml.parse("[\"\\q\"]\n"));
+        assertFalse(escFlow.safeMessage().contains("\\q"));
+        assertEquals("invalid escape at line " + escFlow.line(), escFlow.safeMessage());
+
+        YamlParseException tag = assertThrows(YamlParseException.class,
+                () -> JqYaml.parse("a: !secret_handle!val 1\n"));
+        assertTrue(tag.getMessage().contains("secret_handle"));
+        assertFalse(tag.safeMessage().contains("secret_handle"));
+        assertEquals("unknown tag handle at line " + tag.line(), tag.safeMessage());
+    }
 }

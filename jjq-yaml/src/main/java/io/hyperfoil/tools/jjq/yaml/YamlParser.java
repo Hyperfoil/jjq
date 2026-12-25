@@ -3557,7 +3557,7 @@ final class YamlParser {
                 String name = sp < 0 ? t.substring(1) : t.substring(1, sp);
                 JqValue aliased = aliasedValue(name, line);
                 if (aliased == null) {
-                    throw new YamlParseException("unknown anchor '" + name + "'", line);
+                    throw new YamlParseException("unknown anchor '" + name + "'", "unknown anchor", line);
                 }
                 return aliased;
             }
@@ -4173,7 +4173,7 @@ final class YamlParser {
                     sb.appendCodePoint(cp);
                     i += 8;
                 }
-                default -> throw new YamlParseException("invalid escape '\\" + c + "'", line);
+                default -> throw new YamlParseException("invalid escape '\\" + c + "'", "invalid escape", line);
             }
         }
 
@@ -4261,7 +4261,7 @@ final class YamlParser {
                     i++;
                     String name = plain();
                     JqValue aliased = aliasedValue(name, line);
-                    if (aliased == null) throw new YamlParseException("unknown anchor '" + name + "'", line);
+                    if (aliased == null) throw new YamlParseException("unknown anchor '" + name + "'", "unknown anchor", line);
                     return aliased;
                 }
                 int start = i;
@@ -4444,7 +4444,7 @@ final class YamlParser {
                         sb.appendCodePoint(cp);
                         k += 8;
                     }
-                    default -> throw new YamlParseException("invalid escape '\\" + e + "'", errLine);
+                    default -> throw new YamlParseException("invalid escape '\\" + e + "'", "invalid escape", errLine);
                 }
             } else {
                 sb.append(c);
@@ -4525,7 +4525,7 @@ final class YamlParser {
         if (second > 0) {
             String handle = token.substring(0, second + 1);
             if (!handle.equals("!!") && !hasTagHandle(handle)) {
-                throw new YamlParseException("unknown tag handle '" + handle + "'", line);
+                throw new YamlParseException("unknown tag handle '" + handle + "'", "unknown tag handle", line);
             }
         }
     }

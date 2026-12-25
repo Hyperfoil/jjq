@@ -2092,7 +2092,12 @@ public final class JqMapper {
      * @throws JqMapperException on binding failures (paths included)
      */
     public <T> T fromJsonStrict(byte[] json, int offset, int length, Class<T> type) {
+        java.util.Objects.requireNonNull(json, "json");
         java.util.Objects.checkFromIndexSize(offset, length, json.length);
+        ParseOptions opts = strictParseOptions();
+        if (opts.maxRecordSize() >= 0 && length > opts.maxRecordSize()) {
+            JqValues.parseStrict(json, offset, length, opts);
+        }
         if (length == 0) return (T) TypeConverter.missingValue(type);
         if (unwrapRootValue) {
             return fromUnwrapped(JqValues.parseStrict(copySlice(json, offset, length),
@@ -2175,7 +2180,12 @@ public final class JqMapper {
      */
     @SuppressWarnings({"unchecked", "rawtypes"})
     public <T> T fromJsonStrict(byte[] json, int offset, int length, Type type) {
+        java.util.Objects.requireNonNull(json, "json");
         java.util.Objects.checkFromIndexSize(offset, length, json.length);
+        ParseOptions opts = strictParseOptions();
+        if (opts.maxRecordSize() >= 0 && length > opts.maxRecordSize()) {
+            JqValues.parseStrict(json, offset, length, opts);
+        }
         if (length == 0) return (T) TypeConverter.missingValue(type);
         if (unwrapRootValue) {
             return fromUnwrapped(JqValues.parseStrict(copySlice(json, offset, length),
@@ -2497,6 +2507,7 @@ public final class JqMapper {
      * @return the bound value
      */
     public <T> T fromJson(byte[] json, int offset, int length, Class<T> type) {
+        java.util.Objects.requireNonNull(json, "json");
         java.util.Objects.checkFromIndexSize(offset, length, json.length);
         if (length == 0) return fromJqValue(JqValues.parse(new byte[0]), type);
         if (unwrapRootValue) {
@@ -2595,12 +2606,12 @@ public final class JqMapper {
      * {@code readAllBytes()}. Closing the returned stream closes {@code in}.
      */
     public <T> java.util.stream.Stream<T> streamFromJson(java.io.InputStream in, Class<T> type) {
-        return streamMapped(JqValues.stream(in), type, null);
+        return streamMapped(JqValues.stream(in), type, null, null);
     }
 
     /**
      * Strict variant of {@link #streamFromJson(java.io.InputStream, Class)}
-     * with {@link ParseOptions#defaults()}. Closing the returned stream closes {@code in}.
+     * with {@link #strictParseOptions()}. Closing the returned stream closes {@code in}.
      */
     public <T> java.util.stream.Stream<T> streamFromJsonStrict(java.io.InputStream in, Class<T> type) {
         return streamFromJsonStrict(in, type, strictParseOptions());
@@ -2613,7 +2624,68 @@ public final class JqMapper {
     public <T> java.util.stream.Stream<T> streamFromJsonStrict(java.io.InputStream in, Class<T> type,
                                                                ParseOptions options) {
         java.util.Objects.requireNonNull(options, "options");
-        return streamMapped(JqValues.streamStrict(in, options), type, options);
+        return streamMapped(JqValues.streamStrict(in, options), type, options, null);
+    }
+
+    /**
+     * Stream newline-delimited JSON (JSON Lines) records from {@code in} into
+     * typed Java objects using lenient parsing. Blank lines are skipped.
+     * Closing the returned stream closes {@code in}.
+     */
+    public <T> java.util.stream.Stream<T> streamLinesFromJson(java.io.InputStream in, Class<T> type) {
+        return streamMapped(JqValues.streamLines(in), type, null, null);
+    }
+
+    /**
+     * Lenient newline-delimited JSON stream with damaged-line recovery: lines
+     * failing parsing are reported to {@code onError} with their 1-based line
+     * number and skipped so subsequent lines continue cleanly.
+     */
+    public <T> java.util.stream.Stream<T> streamLinesFromJson(java.io.InputStream in, Class<T> type,
+                                                              JsonStreamReader.LineErrorHandler onError) {
+        java.util.Objects.requireNonNull(onError, "onError");
+        return streamMapped(JqValues.streamLines(in), type, null, onError);
+    }
+
+    /**
+     * Strictly stream newline-delimited JSON (JSON Lines) records from {@code in}
+     * using {@link #strictParseOptions()}. Closing the returned stream closes {@code in}.
+     */
+    public <T> java.util.stream.Stream<T> streamLinesFromJsonStrict(java.io.InputStream in, Class<T> type) {
+        return streamLinesFromJsonStrict(in, type, strictParseOptions());
+    }
+
+    /**
+     * Strictly stream newline-delimited JSON (JSON Lines) records from {@code in}
+     * with explicit {@link ParseOptions}. Closing the returned stream closes {@code in}.
+     */
+    public <T> java.util.stream.Stream<T> streamLinesFromJsonStrict(java.io.InputStream in, Class<T> type,
+                                                                    ParseOptions options) {
+        java.util.Objects.requireNonNull(options, "options");
+        return streamMapped(JqValues.streamLinesStrict(in, options), type, options, null);
+    }
+
+    /**
+     * Strictly stream newline-delimited JSON (JSON Lines) records using
+     * {@link #strictParseOptions()}, reporting damaged lines to {@code onError}
+     * and continuing with subsequent lines.
+     */
+    public <T> java.util.stream.Stream<T> streamLinesFromJsonStrict(java.io.InputStream in, Class<T> type,
+                                                                    JsonStreamReader.LineErrorHandler onError) {
+        return streamLinesFromJsonStrict(in, type, strictParseOptions(), onError);
+    }
+
+    /**
+     * Strictly stream newline-delimited JSON (JSON Lines) records with explicit
+     * {@link ParseOptions}, reporting damaged lines to {@code onError} and
+     * continuing with subsequent lines.
+     */
+    public <T> java.util.stream.Stream<T> streamLinesFromJsonStrict(java.io.InputStream in, Class<T> type,
+                                                                    ParseOptions options,
+                                                                    JsonStreamReader.LineErrorHandler onError) {
+        java.util.Objects.requireNonNull(options, "options");
+        java.util.Objects.requireNonNull(onError, "onError");
+        return streamMapped(JqValues.streamLinesStrict(in, options), type, options, onError);
     }
 
     /**
@@ -2622,12 +2694,12 @@ public final class JqMapper {
      * buffering the full array. Closing the returned stream closes {@code in}.
      */
     public <T> java.util.stream.Stream<T> streamArrayFromJson(java.io.InputStream in, Class<T> type) {
-        return streamMapped(JqValues.streamArray(in), type, null);
+        return streamMapped(JqValues.streamArray(in), type, null, null);
     }
 
     /**
      * Strict variant of {@link #streamArrayFromJson(java.io.InputStream, Class)}
-     * with {@link ParseOptions#defaults()}. Closing the returned stream closes {@code in}.
+     * with {@link #strictParseOptions()}. Closing the returned stream closes {@code in}.
      */
     public <T> java.util.stream.Stream<T> streamArrayFromJsonStrict(java.io.InputStream in, Class<T> type) {
         return streamArrayFromJsonStrict(in, type, strictParseOptions());
@@ -2640,7 +2712,7 @@ public final class JqMapper {
     public <T> java.util.stream.Stream<T> streamArrayFromJsonStrict(java.io.InputStream in, Class<T> type,
                                                                     ParseOptions options) {
         java.util.Objects.requireNonNull(options, "options");
-        return streamMapped(JqValues.streamArrayStrict(in, options), type, options);
+        return streamMapped(JqValues.streamArrayStrict(in, options), type, options, null);
     }
 
     /**
@@ -2648,7 +2720,7 @@ public final class JqMapper {
      * (issue #294). Closing the returned stream closes {@code in}.
      */
     public <T> java.util.stream.Stream<T> streamFromJson(java.io.InputStream in, Type type) {
-        return streamMappedType(JqValues.stream(in), type, null);
+        return streamMappedType(JqValues.stream(in), type, null, null);
     }
 
     /**
@@ -2666,7 +2738,46 @@ public final class JqMapper {
     public <T> java.util.stream.Stream<T> streamFromJsonStrict(java.io.InputStream in, Type type,
                                                                ParseOptions options) {
         java.util.Objects.requireNonNull(options, "options");
-        return streamMappedType(JqValues.streamStrict(in, options), type, options);
+        return streamMappedType(JqValues.streamStrict(in, options), type, options, null);
+    }
+
+    /** Generic {@link Type} variant of {@link #streamLinesFromJson(java.io.InputStream, Class)}. */
+    public <T> java.util.stream.Stream<T> streamLinesFromJson(java.io.InputStream in, Type type) {
+        return streamMappedType(JqValues.streamLines(in), type, null, null);
+    }
+
+    /** Generic {@link Type} variant of {@link #streamLinesFromJson(java.io.InputStream, Class, JsonStreamReader.LineErrorHandler)}. */
+    public <T> java.util.stream.Stream<T> streamLinesFromJson(java.io.InputStream in, Type type,
+                                                              JsonStreamReader.LineErrorHandler onError) {
+        java.util.Objects.requireNonNull(onError, "onError");
+        return streamMappedType(JqValues.streamLines(in), type, null, onError);
+    }
+
+    /** Generic {@link Type} variant of {@link #streamLinesFromJsonStrict(java.io.InputStream, Class)}. */
+    public <T> java.util.stream.Stream<T> streamLinesFromJsonStrict(java.io.InputStream in, Type type) {
+        return streamLinesFromJsonStrict(in, type, strictParseOptions());
+    }
+
+    /** Generic {@link Type} variant of {@link #streamLinesFromJsonStrict(java.io.InputStream, Class, ParseOptions)}. */
+    public <T> java.util.stream.Stream<T> streamLinesFromJsonStrict(java.io.InputStream in, Type type,
+                                                                    ParseOptions options) {
+        java.util.Objects.requireNonNull(options, "options");
+        return streamMappedType(JqValues.streamLinesStrict(in, options), type, options, null);
+    }
+
+    /** Generic {@link Type} variant of {@link #streamLinesFromJsonStrict(java.io.InputStream, Class, JsonStreamReader.LineErrorHandler)}. */
+    public <T> java.util.stream.Stream<T> streamLinesFromJsonStrict(java.io.InputStream in, Type type,
+                                                                    JsonStreamReader.LineErrorHandler onError) {
+        return streamLinesFromJsonStrict(in, type, strictParseOptions(), onError);
+    }
+
+    /** Generic {@link Type} variant of {@link #streamLinesFromJsonStrict(java.io.InputStream, Class, ParseOptions, JsonStreamReader.LineErrorHandler)}. */
+    public <T> java.util.stream.Stream<T> streamLinesFromJsonStrict(java.io.InputStream in, Type type,
+                                                                    ParseOptions options,
+                                                                    JsonStreamReader.LineErrorHandler onError) {
+        java.util.Objects.requireNonNull(options, "options");
+        java.util.Objects.requireNonNull(onError, "onError");
+        return streamMappedType(JqValues.streamLinesStrict(in, options), type, options, onError);
     }
 
     /**
@@ -2674,7 +2785,7 @@ public final class JqMapper {
      * (issue #294). Closing the returned stream closes {@code in}.
      */
     public <T> java.util.stream.Stream<T> streamArrayFromJson(java.io.InputStream in, Type type) {
-        return streamMappedType(JqValues.streamArray(in), type, null);
+        return streamMappedType(JqValues.streamArray(in), type, null, null);
     }
 
     /**
@@ -2692,15 +2803,16 @@ public final class JqMapper {
     public <T> java.util.stream.Stream<T> streamArrayFromJsonStrict(java.io.InputStream in, Type type,
                                                                     ParseOptions options) {
         java.util.Objects.requireNonNull(options, "options");
-        return streamMappedType(JqValues.streamArrayStrict(in, options), type, options);
+        return streamMappedType(JqValues.streamArrayStrict(in, options), type, options, null);
     }
 
     @SuppressWarnings("unchecked")
     private <T> java.util.stream.Stream<T> streamMappedType(JsonStreamReader reader, Type type,
-                                                            ParseOptions strictOptions) {
+                                                            ParseOptions strictOptions,
+                                                            JsonStreamReader.LineErrorHandler onError) {
         java.util.Objects.requireNonNull(type, "type");
         if (type instanceof Class<?> cls) {
-            return streamMapped(reader, (Class<T>) cls, strictOptions);
+            return streamMapped(reader, (Class<T>) cls, strictOptions, onError);
         }
         ParseOptions recordOptions = strictOptions != null ? reader.recordOptions() : null;
         java.util.Iterator<T> it = new java.util.Iterator<>() {
@@ -2712,30 +2824,40 @@ public final class JqMapper {
             public boolean hasNext() {
                 if (done) return false;
                 if (hasBuffered) return true;
-                try {
-                    byte[] raw = reader.nextRawBytes();
-                    if (raw == null) {
-                        done = true;
-                        return false;
-                    }
-                    if (recordOptions == null) {
-                        buffered = fromJson(raw, type);
-                    } else {
-                        JqValue v;
-                        try {
-                            v = JqValues.parseStrict(raw, recordOptions);
-                        } catch (IllegalArgumentException e) {
-                            throw reader.rebaseCurrentRecordError(e);
+                while (true) {
+                    IllegalArgumentException lineErr;
+                    try {
+                        byte[] raw = reader.nextRawBytes();
+                        if (raw == null) {
+                            done = true;
+                            return false;
                         }
-                        buffered = (v instanceof JqNull)
-                                ? (T) TypeConverter.missingValue(type)
-                                : fromJqValueDocument(v, type);
+                        if (recordOptions == null) {
+                            buffered = fromJson(raw, type);
+                        } else {
+                            JqValue v;
+                            try {
+                                v = JqValues.parseStrict(raw, recordOptions);
+                            } catch (IllegalArgumentException e) {
+                                throw reader.rebaseCurrentRecordError(e);
+                            }
+                            buffered = (v instanceof JqNull)
+                                    ? (T) TypeConverter.missingValue(type)
+                                    : fromJqValueDocument(v, type);
+                        }
+                        hasBuffered = true;
+                        return true;
+                    } catch (IllegalArgumentException e) {
+                        if (onError == null) {
+                            done = true;
+                            throw e;
+                        }
+                        lineErr = e;
+                    } catch (java.io.IOException e) {
+                        done = true;
+                        throw new java.io.UncheckedIOException(e);
                     }
-                    hasBuffered = true;
-                    return true;
-                } catch (java.io.IOException e) {
-                    done = true;
-                    throw new java.io.UncheckedIOException(e);
+                    onError.onError(reader.currentLineNumber(), lineErr);
                 }
             }
 
@@ -2761,7 +2883,8 @@ public final class JqMapper {
 
     @SuppressWarnings("unchecked")
     private <T> java.util.stream.Stream<T> streamMapped(JsonStreamReader reader, Class<T> type,
-                                                        ParseOptions strictOptions) {
+                                                        ParseOptions strictOptions,
+                                                        JsonStreamReader.LineErrorHandler onError) {
         java.util.Objects.requireNonNull(type, "type");
         ParseOptions recordOptions = strictOptions != null ? reader.recordOptions() : null;
         // Readers decode bytes without parse options and cannot strip root
@@ -2797,92 +2920,102 @@ public final class JqMapper {
             public boolean hasNext() {
                 if (done) return false;
                 if (hasBuffered) return true;
-                try {
-                    if (!reader.nextSlice()) {
-                        done = true;
-                        return false;
-                    }
-                    byte[] sliceBuf = reader.sliceBuffer();
-                    int sliceOff = reader.sliceOffset();
-                    int sliceLen = reader.sliceLength();
-                    if (direct != null) {
-                        try {
-                            buffered = direct.read(sliceBuf, sliceOff, sliceLen, JqMapper.this);
-                            hasBuffered = true;
-                            return true;
-                        } catch (DirectReadFallbackException e) {
-                            if (e.partialElementFailure() != null) {
-                                if (recordOptions == null) {
-                                    JqValues.parse(sliceBuf, sliceOff, sliceLen);
-                                } else {
-                                    try {
-                                        JqValues.parseStrict(sliceBuf, sliceOff, sliceLen, recordOptions);
-                                    } catch (IllegalArgumentException parseErr) {
-                                        throw reader.rebaseCurrentRecordError(parseErr);
+                while (true) {
+                    IllegalArgumentException lineErr;
+                    try {
+                        if (!reader.nextSlice()) {
+                            done = true;
+                            return false;
+                        }
+                        byte[] sliceBuf = reader.sliceBuffer();
+                        int sliceOff = reader.sliceOffset();
+                        int sliceLen = reader.sliceLength();
+                        if (direct != null) {
+                            try {
+                                buffered = direct.read(sliceBuf, sliceOff, sliceLen, JqMapper.this);
+                                hasBuffered = true;
+                                return true;
+                            } catch (DirectReadFallbackException e) {
+                                if (e.partialElementFailure() != null) {
+                                    if (recordOptions == null) {
+                                        JqValues.parse(sliceBuf, sliceOff, sliceLen);
+                                    } else {
+                                        try {
+                                            JqValues.parseStrict(sliceBuf, sliceOff, sliceLen, recordOptions);
+                                        } catch (IllegalArgumentException parseErr) {
+                                            throw reader.rebaseCurrentRecordError(parseErr);
+                                        }
                                     }
+                                    throw e.partialElementFailure();
                                 }
-                                throw e.partialElementFailure();
+                                // Fall through to standard path below.
+                            } catch (IllegalArgumentException e) {
+                                if (recordOptions != null) {
+                                    throw reader.rebaseCurrentRecordError(e);
+                                }
+                                // Lenient quirk: fall through to lenient parse.
                             }
-                            // Fall through to standard path below.
-                        } catch (IllegalArgumentException e) {
-                            if (recordOptions != null) {
-                                throw reader.rebaseCurrentRecordError(e);
-                            }
-                            // Lenient quirk: fall through to lenient parse.
-                        }
-                    } else if (cmDirect != null) {
-                        try {
-                            buffered = cmDirect.readDirect(sliceBuf, sliceOff, sliceLen, JqMapper.this);
-                            hasBuffered = true;
-                            return true;
-                        } catch (DirectReadFallbackException e) {
-                            if (e.partialElementFailure() != null) {
-                                if (recordOptions == null) {
-                                    JqValues.parse(sliceBuf, sliceOff, sliceLen);
-                                } else {
-                                    try {
-                                        JqValues.parseStrict(sliceBuf, sliceOff, sliceLen, recordOptions);
-                                    } catch (IllegalArgumentException parseErr) {
-                                        throw reader.rebaseCurrentRecordError(parseErr);
+                        } else if (cmDirect != null) {
+                            try {
+                                buffered = cmDirect.readDirect(sliceBuf, sliceOff, sliceLen, JqMapper.this);
+                                hasBuffered = true;
+                                return true;
+                            } catch (DirectReadFallbackException e) {
+                                if (e.partialElementFailure() != null) {
+                                    if (recordOptions == null) {
+                                        JqValues.parse(sliceBuf, sliceOff, sliceLen);
+                                    } else {
+                                        try {
+                                            JqValues.parseStrict(sliceBuf, sliceOff, sliceLen, recordOptions);
+                                        } catch (IllegalArgumentException parseErr) {
+                                            throw reader.rebaseCurrentRecordError(parseErr);
+                                        }
                                     }
+                                    throw e.partialElementFailure();
                                 }
-                                throw e.partialElementFailure();
+                                // Fall through to standard path below.
+                            } catch (IllegalArgumentException e) {
+                                if (recordOptions != null) {
+                                    throw reader.rebaseCurrentRecordError(e);
+                                }
+                                // Lenient quirk: fall through to lenient parse.
                             }
-                            // Fall through to standard path below.
-                        } catch (IllegalArgumentException e) {
-                            if (recordOptions != null) {
-                                throw reader.rebaseCurrentRecordError(e);
-                            }
-                            // Lenient quirk: fall through to lenient parse.
                         }
-                    }
-                    byte[] raw = reader.copyCurrentSlice();
-                    if (recordOptions == null) {
-                        // Avoid re-invoking the same DirectReader / ClassMapping after it already fell back.
-                        buffered = (direct != null || cmDirect != null)
-                                ? fromJqValue(JqValues.parse(raw), type)
-                                : fromJson(raw, type);
-                    } else {
-                        // Caller-supplied options win over the mapper's.
-                        JqValue v;
-                        try {
-                            v = JqValues.parseStrict(raw, recordOptions);
-                        } catch (IllegalArgumentException e) {
-                            throw reader.rebaseCurrentRecordError(e);
-                        }
-                        if (v instanceof JqNull) {
-                            buffered = directConverterNull
-                                    ? fromJqValue(v, type)
-                                    : (T) TypeConverter.missingValue(type);
+                        byte[] raw = reader.copyCurrentSlice();
+                        if (recordOptions == null) {
+                            // Avoid re-invoking the same DirectReader / ClassMapping after it already fell back.
+                            buffered = (direct != null || cmDirect != null)
+                                    ? fromJqValue(JqValues.parse(raw), type)
+                                    : fromJson(raw, type);
                         } else {
-                            buffered = fromJqValueDocument(v, type);
+                            // Caller-supplied options win over the mapper's.
+                            JqValue v;
+                            try {
+                                v = JqValues.parseStrict(raw, recordOptions);
+                            } catch (IllegalArgumentException e) {
+                                throw reader.rebaseCurrentRecordError(e);
+                            }
+                            if (v instanceof JqNull) {
+                                buffered = directConverterNull
+                                        ? fromJqValue(v, type)
+                                        : (T) TypeConverter.missingValue(type);
+                            } else {
+                                buffered = fromJqValueDocument(v, type);
+                            }
                         }
+                        hasBuffered = true;
+                        return true;
+                    } catch (IllegalArgumentException e) {
+                        if (onError == null) {
+                            done = true;
+                            throw e;
+                        }
+                        lineErr = e;
+                    } catch (java.io.IOException e) {
+                        done = true;
+                        throw new java.io.UncheckedIOException(e);
                     }
-                    hasBuffered = true;
-                    return true;
-                } catch (java.io.IOException e) {
-                    done = true;
-                    throw new java.io.UncheckedIOException(e);
+                    onError.onError(reader.currentLineNumber(), lineErr);
                 }
             }
 
@@ -3095,6 +3228,7 @@ public final class JqMapper {
      */
     @SuppressWarnings({"unchecked", "rawtypes"})
     public <T> T fromJson(byte[] json, int offset, int length, Type type) {
+        java.util.Objects.requireNonNull(json, "json");
         java.util.Objects.checkFromIndexSize(offset, length, json.length);
         if (length == 0) return fromJqValue(JqValues.parse(new byte[0]), type);
         if (unwrapRootValue) {
@@ -4714,7 +4848,34 @@ public final class JqMapper {
      * @return the bound value
      */
     public <T> T fromJsonStrict(String json, Class<T> type) {
-        return fromJsonStrict(json.getBytes(java.nio.charset.StandardCharsets.UTF_8), type);
+        java.util.Objects.requireNonNull(json, "json");
+        ParseOptions opts = strictParseOptions();
+        if (opts.maxRecordSize() >= 0 && json.length() > opts.maxRecordSize()) {
+            JqValues.parseStrict(json, opts);
+        }
+        byte[] bytes = json.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        if (hasUnpairedSurrogate(json, bytes)) {
+            return bindStrictValue(JqValues.parseStrict(json, opts), type);
+        }
+        return fromJsonStrict(bytes, type);
+    }
+
+    /**
+     * Strictly deserialize a JSON string with explicit per-call {@link ParseOptions}.
+     *
+     * @param json    the JSON text
+     * @param type    the target class
+     * @param options per-call strict parse options (non-null)
+     * @param <T>     the target type
+     * @return the bound value
+     */
+    public <T> T fromJsonStrict(String json, Class<T> type, ParseOptions options) {
+        java.util.Objects.requireNonNull(json, "json");
+        java.util.Objects.requireNonNull(options, "options");
+        if (options.equals(strictParseOptions())) {
+            return fromJsonStrict(json, type);
+        }
+        return bindStrictValue(JqValues.parseStrict(json, options), type);
     }
 
     /**
@@ -4726,7 +4887,208 @@ public final class JqMapper {
      * @return the bound value
      */
     public <T> T fromJsonStrict(String json, Type type) {
-        return fromJsonStrict(json.getBytes(java.nio.charset.StandardCharsets.UTF_8), type);
+        java.util.Objects.requireNonNull(json, "json");
+        ParseOptions opts = strictParseOptions();
+        if (opts.maxRecordSize() >= 0 && json.length() > opts.maxRecordSize()) {
+            JqValues.parseStrict(json, opts);
+        }
+        byte[] bytes = json.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        if (hasUnpairedSurrogate(json, bytes)) {
+            return bindStrictValue(JqValues.parseStrict(json, opts), type);
+        }
+        return fromJsonStrict(bytes, type);
+    }
+
+    /**
+     * Strictly deserialize a JSON string with a generic target and explicit per-call {@link ParseOptions}.
+     */
+    public <T> T fromJsonStrict(String json, Type type, ParseOptions options) {
+        java.util.Objects.requireNonNull(json, "json");
+        java.util.Objects.requireNonNull(options, "options");
+        if (options.equals(strictParseOptions())) {
+            return fromJsonStrict(json, type);
+        }
+        return bindStrictValue(JqValues.parseStrict(json, options), type);
+    }
+
+    /** Strictly deserialize UTF-8 JSON bytes with explicit per-call {@link ParseOptions}. */
+    public <T> T fromJsonStrict(byte[] json, Class<T> type, ParseOptions options) {
+        java.util.Objects.requireNonNull(json, "json");
+        java.util.Objects.requireNonNull(options, "options");
+        if (options.equals(strictParseOptions())) {
+            return fromJsonStrict(json, type);
+        }
+        return bindStrictValue(JqValues.parseStrict(json, options), type);
+    }
+
+    /** Strictly deserialize UTF-8 JSON bytes with a generic target and explicit per-call {@link ParseOptions}. */
+    public <T> T fromJsonStrict(byte[] json, Type type, ParseOptions options) {
+        java.util.Objects.requireNonNull(json, "json");
+        java.util.Objects.requireNonNull(options, "options");
+        if (options.equals(strictParseOptions())) {
+            return fromJsonStrict(json, type);
+        }
+        return bindStrictValue(JqValues.parseStrict(json, options), type);
+    }
+
+    /** Strictly deserialize a UTF-8 JSON byte slice with explicit per-call {@link ParseOptions}. */
+    public <T> T fromJsonStrict(byte[] json, int offset, int length, Class<T> type, ParseOptions options) {
+        java.util.Objects.requireNonNull(json, "json");
+        java.util.Objects.requireNonNull(options, "options");
+        java.util.Objects.checkFromIndexSize(offset, length, json.length);
+        if (options.equals(strictParseOptions())) {
+            return fromJsonStrict(json, offset, length, type);
+        }
+        if (options.maxRecordSize() >= 0 && length > options.maxRecordSize()) {
+            JqValues.parseStrict(json, offset, length, options);
+        }
+        return bindStrictValue(JqValues.parseStrict(copySlice(json, offset, length), options), type);
+    }
+
+    /** Strictly deserialize a UTF-8 JSON byte slice with a generic target and explicit per-call {@link ParseOptions}. */
+    public <T> T fromJsonStrict(byte[] json, int offset, int length, Type type, ParseOptions options) {
+        java.util.Objects.requireNonNull(json, "json");
+        java.util.Objects.requireNonNull(options, "options");
+        java.util.Objects.checkFromIndexSize(offset, length, json.length);
+        if (options.equals(strictParseOptions())) {
+            return fromJsonStrict(json, offset, length, type);
+        }
+        if (options.maxRecordSize() >= 0 && length > options.maxRecordSize()) {
+            JqValues.parseStrict(json, offset, length, options);
+        }
+        return bindStrictValue(JqValues.parseStrict(copySlice(json, offset, length), options), type);
+    }
+
+    private static boolean hasUnpairedSurrogate(String json, byte[] utf8) {
+        int qBytes = 0;
+        for (byte b : utf8) {
+            if (b == '?') qBytes++;
+        }
+        if (qBytes == 0) return false;
+        int qChars = 0;
+        int idx = json.indexOf('?');
+        while (idx >= 0) {
+            qChars++;
+            idx = json.indexOf('?', idx + 1);
+        }
+        return qBytes != qChars;
+    }
+
+    /**
+     * Leniently deserialize UTF-8 JSON from a {@link java.nio.ByteBuffer}. Reads
+     * from {@code buf.position()} to {@code buf.limit()} and advances the position
+     * to the limit. Writable heap-backed buffers decode zero-copy on direct paths.
+     */
+    public <T> T fromJson(java.nio.ByteBuffer buf, Class<T> type) {
+        java.util.Objects.requireNonNull(buf, "buf");
+        if (buf.hasArray() && !buf.isReadOnly()) {
+            int pos = buf.position();
+            int rem = buf.remaining();
+            T result = fromJson(buf.array(), buf.arrayOffset() + pos, rem, type);
+            buf.position(pos + rem);
+            return result;
+        }
+        byte[] bytes = new byte[buf.remaining()];
+        buf.get(bytes);
+        return fromJson(bytes, type);
+    }
+
+    /** Generic {@link Type} variant of {@link #fromJson(java.nio.ByteBuffer, Class)}. */
+    public <T> T fromJson(java.nio.ByteBuffer buf, Type type) {
+        java.util.Objects.requireNonNull(buf, "buf");
+        if (buf.hasArray() && !buf.isReadOnly()) {
+            int pos = buf.position();
+            int rem = buf.remaining();
+            T result = fromJson(buf.array(), buf.arrayOffset() + pos, rem, type);
+            buf.position(pos + rem);
+            return result;
+        }
+        byte[] bytes = new byte[buf.remaining()];
+        buf.get(bytes);
+        return fromJson(bytes, type);
+    }
+
+    /**
+     * Strictly deserialize UTF-8 JSON from a {@link java.nio.ByteBuffer} using
+     * {@link #strictParseOptions()}. Reads from {@code buf.position()} to
+     * {@code buf.limit()} and advances the position to the limit. Writable
+     * heap-backed buffers decode zero-copy on direct paths.
+     */
+    public <T> T fromJsonStrict(java.nio.ByteBuffer buf, Class<T> type) {
+        return fromJsonStrict(buf, type, strictParseOptions());
+    }
+
+    /** Strictly deserialize UTF-8 JSON from a {@link java.nio.ByteBuffer} with explicit {@link ParseOptions}. */
+    public <T> T fromJsonStrict(java.nio.ByteBuffer buf, Class<T> type, ParseOptions options) {
+        java.util.Objects.requireNonNull(buf, "buf");
+        java.util.Objects.requireNonNull(options, "options");
+        if (buf.hasArray() && !buf.isReadOnly()) {
+            int pos = buf.position();
+            int rem = buf.remaining();
+            T result = fromJsonStrict(buf.array(), buf.arrayOffset() + pos, rem, type, options);
+            buf.position(pos + rem);
+            return result;
+        }
+        long maxRec = options.maxRecordSize();
+        if (maxRec >= 0 && buf.remaining() > maxRec) {
+            JqValues.parseStrict(buf, options);
+        }
+        byte[] bytes = new byte[buf.remaining()];
+        buf.get(bytes);
+        return fromJsonStrict(bytes, type, options);
+    }
+
+    /** Generic {@link Type} variant of {@link #fromJsonStrict(java.nio.ByteBuffer, Class)}. */
+    public <T> T fromJsonStrict(java.nio.ByteBuffer buf, Type type) {
+        return fromJsonStrict(buf, type, strictParseOptions());
+    }
+
+    /** Generic {@link Type} variant of {@link #fromJsonStrict(java.nio.ByteBuffer, Class, ParseOptions)}. */
+    public <T> T fromJsonStrict(java.nio.ByteBuffer buf, Type type, ParseOptions options) {
+        java.util.Objects.requireNonNull(buf, "buf");
+        java.util.Objects.requireNonNull(options, "options");
+        if (buf.hasArray() && !buf.isReadOnly()) {
+            int pos = buf.position();
+            int rem = buf.remaining();
+            T result = fromJsonStrict(buf.array(), buf.arrayOffset() + pos, rem, type, options);
+            buf.position(pos + rem);
+            return result;
+        }
+        long maxRec = options.maxRecordSize();
+        if (maxRec >= 0 && buf.remaining() > maxRec) {
+            JqValues.parseStrict(buf, options);
+        }
+        byte[] bytes = new byte[buf.remaining()];
+        buf.get(bytes);
+        return fromJsonStrict(bytes, type, options);
+    }
+
+    @SuppressWarnings("unchecked")
+    private <T> T bindStrictValue(JqValue value, Class<T> type) {
+        if (unwrapRootValue) {
+            return fromUnwrapped(value, type);
+        }
+        if (value instanceof JqNull) {
+            TypeConverter.Kind scalarKind = TypeConverter.resolveKind(type, type);
+            return isDirectTypeConverterClass(type, scalarKind)
+                    ? fromJqValue(value, type)
+                    : (T) TypeConverter.missingValue(type);
+        }
+        return fromJqValueDocument(value, type);
+    }
+
+    @SuppressWarnings("unchecked")
+    private <T> T bindStrictValue(JqValue value, Type type) {
+        if (type instanceof Class<?> cls) {
+            return bindStrictValue(value, (Class<T>) cls);
+        }
+        if (unwrapRootValue) {
+            return fromUnwrapped(value, type);
+        }
+        if (value instanceof JqNull) {
+            return (T) TypeConverter.missingValue(type);
+        }
+        return fromJqValueDocument(value, type);
     }
 
     /**
@@ -4780,7 +5142,13 @@ public final class JqMapper {
      * @return the bound value
      */
     public <T> T fromJsonStrict(java.io.InputStream in, Class<T> type) {
-        return fromJsonStrict(readAllStrict(in), type);
+        return fromJsonStrict(readAllStrict(in, strictParseOptions()), type);
+    }
+
+    /** Strictly deserialize JSON from an {@link java.io.InputStream} with explicit per-call {@link ParseOptions}. */
+    public <T> T fromJsonStrict(java.io.InputStream in, Class<T> type, ParseOptions options) {
+        java.util.Objects.requireNonNull(options, "options");
+        return fromJsonStrict(readAllStrict(in, options), type, options);
     }
 
     /**
@@ -4798,7 +5166,13 @@ public final class JqMapper {
      * @return the bound value
      */
     public <T> T fromJsonStrict(java.io.InputStream in, Type type) {
-        return fromJsonStrict(readAllStrict(in), type);
+        return fromJsonStrict(readAllStrict(in, strictParseOptions()), type);
+    }
+
+    /** Strictly deserialize JSON from an {@link java.io.InputStream} with a generic target and explicit {@link ParseOptions}. */
+    public <T> T fromJsonStrict(java.io.InputStream in, Type type, ParseOptions options) {
+        java.util.Objects.requireNonNull(options, "options");
+        return fromJsonStrict(readAllStrict(in, options), type, options);
     }
 
     /**
@@ -4851,7 +5225,13 @@ public final class JqMapper {
      * @return the bound value
      */
     public <T> T fromJsonStrict(java.io.Reader reader, Class<T> type) {
-        return fromJsonStrict(readAllStrict(reader), type);
+        return fromJsonStrict(readAllStrict(reader, strictParseOptions()), type);
+    }
+
+    /** Strictly deserialize JSON from a {@link java.io.Reader} with explicit per-call {@link ParseOptions}. */
+    public <T> T fromJsonStrict(java.io.Reader reader, Class<T> type, ParseOptions options) {
+        java.util.Objects.requireNonNull(options, "options");
+        return fromJsonStrict(readAllStrict(reader, options), type, options);
     }
 
     /**
@@ -4868,21 +5248,26 @@ public final class JqMapper {
      * @return the bound value
      */
     public <T> T fromJsonStrict(java.io.Reader reader, Type type) {
-        return fromJsonStrict(readAllStrict(reader), type);
+        return fromJsonStrict(readAllStrict(reader, strictParseOptions()), type);
     }
 
-    private byte[] readAllStrict(java.io.InputStream in) {
+    /** Strictly deserialize JSON from a {@link java.io.Reader} with a generic target and explicit {@link ParseOptions}. */
+    public <T> T fromJsonStrict(java.io.Reader reader, Type type, ParseOptions options) {
+        java.util.Objects.requireNonNull(options, "options");
+        return fromJsonStrict(readAllStrict(reader, options), type, options);
+    }
+
+    private static byte[] readAllStrict(java.io.InputStream in, ParseOptions opts) {
         java.util.Objects.requireNonNull(in, "in");
         try {
-            return JqValues.readBoundedStream(in, strictParseOptions().maxRecordSize());
+            return JqValues.readBoundedStream(in, opts.maxRecordSize());
         } catch (java.io.IOException e) {
             throw new JqMapperException("Cannot read JSON input stream", e);
         }
     }
 
-    private String readAllStrict(java.io.Reader reader) {
+    private static String readAllStrict(java.io.Reader reader, ParseOptions opts) {
         java.util.Objects.requireNonNull(reader, "reader");
-        ParseOptions opts = strictParseOptions();
         long maxRec = opts.maxRecordSize();
         if (maxRec < 0) {
             return readAll(reader);
@@ -5088,10 +5473,22 @@ public final class JqMapper {
         return fromJson(reader, typeToken.getType());
     }
 
+    /** Deserialize JSON from a {@link java.nio.ByteBuffer} using a {@link TypeToken}. */
+    public <T> T fromJson(java.nio.ByteBuffer buf, TypeToken<T> typeToken) {
+        java.util.Objects.requireNonNull(typeToken, "typeToken");
+        return fromJson(buf, typeToken.getType());
+    }
+
     /** Strictly deserialize a JSON string using a {@link TypeToken}. */
     public <T> T fromJsonStrict(String json, TypeToken<T> typeToken) {
         java.util.Objects.requireNonNull(typeToken, "typeToken");
         return fromJsonStrict(json, typeToken.getType());
+    }
+
+    /** Strictly deserialize a JSON string using a {@link TypeToken} and explicit {@link ParseOptions}. */
+    public <T> T fromJsonStrict(String json, TypeToken<T> typeToken, ParseOptions options) {
+        java.util.Objects.requireNonNull(typeToken, "typeToken");
+        return fromJsonStrict(json, typeToken.getType(), options);
     }
 
     /** Strictly deserialize JSON bytes using a {@link TypeToken}. */
@@ -5100,10 +5497,34 @@ public final class JqMapper {
         return fromJsonStrict(json, typeToken.getType());
     }
 
+    /** Strictly deserialize JSON bytes using a {@link TypeToken} and explicit {@link ParseOptions}. */
+    public <T> T fromJsonStrict(byte[] json, TypeToken<T> typeToken, ParseOptions options) {
+        java.util.Objects.requireNonNull(typeToken, "typeToken");
+        return fromJsonStrict(json, typeToken.getType(), options);
+    }
+
     /** Strictly deserialize a JSON byte slice using a {@link TypeToken}. */
     public <T> T fromJsonStrict(byte[] json, int offset, int length, TypeToken<T> typeToken) {
         java.util.Objects.requireNonNull(typeToken, "typeToken");
         return fromJsonStrict(json, offset, length, typeToken.getType());
+    }
+
+    /** Strictly deserialize a JSON byte slice using a {@link TypeToken} and explicit {@link ParseOptions}. */
+    public <T> T fromJsonStrict(byte[] json, int offset, int length, TypeToken<T> typeToken, ParseOptions options) {
+        java.util.Objects.requireNonNull(typeToken, "typeToken");
+        return fromJsonStrict(json, offset, length, typeToken.getType(), options);
+    }
+
+    /** Strictly deserialize JSON from a {@link java.nio.ByteBuffer} using a {@link TypeToken}. */
+    public <T> T fromJsonStrict(java.nio.ByteBuffer buf, TypeToken<T> typeToken) {
+        java.util.Objects.requireNonNull(typeToken, "typeToken");
+        return fromJsonStrict(buf, typeToken.getType());
+    }
+
+    /** Strictly deserialize JSON from a {@link java.nio.ByteBuffer} using a {@link TypeToken} and explicit {@link ParseOptions}. */
+    public <T> T fromJsonStrict(java.nio.ByteBuffer buf, TypeToken<T> typeToken, ParseOptions options) {
+        java.util.Objects.requireNonNull(typeToken, "typeToken");
+        return fromJsonStrict(buf, typeToken.getType(), options);
     }
 
     /** Strictly deserialize JSON from an InputStream using a {@link TypeToken}. */
@@ -5112,10 +5533,22 @@ public final class JqMapper {
         return fromJsonStrict(in, typeToken.getType());
     }
 
+    /** Strictly deserialize JSON from an InputStream using a {@link TypeToken} and explicit {@link ParseOptions}. */
+    public <T> T fromJsonStrict(java.io.InputStream in, TypeToken<T> typeToken, ParseOptions options) {
+        java.util.Objects.requireNonNull(typeToken, "typeToken");
+        return fromJsonStrict(in, typeToken.getType(), options);
+    }
+
     /** Strictly deserialize JSON from a Reader using a {@link TypeToken}. */
     public <T> T fromJsonStrict(java.io.Reader reader, TypeToken<T> typeToken) {
         java.util.Objects.requireNonNull(typeToken, "typeToken");
         return fromJsonStrict(reader, typeToken.getType());
+    }
+
+    /** Strictly deserialize JSON from a Reader using a {@link TypeToken} and explicit {@link ParseOptions}. */
+    public <T> T fromJsonStrict(java.io.Reader reader, TypeToken<T> typeToken, ParseOptions options) {
+        java.util.Objects.requireNonNull(typeToken, "typeToken");
+        return fromJsonStrict(reader, typeToken.getType(), options);
     }
 
     /** Convert a value to a generic target type described by a {@link TypeToken}. */
@@ -5141,6 +5574,47 @@ public final class JqMapper {
                                                                ParseOptions options) {
         java.util.Objects.requireNonNull(typeToken, "typeToken");
         return streamFromJsonStrict(in, typeToken.getType(), options);
+    }
+
+    /** Stream JSON Lines records from {@code in} using a {@link TypeToken}. */
+    public <T> java.util.stream.Stream<T> streamLinesFromJson(java.io.InputStream in, TypeToken<T> typeToken) {
+        java.util.Objects.requireNonNull(typeToken, "typeToken");
+        return streamLinesFromJson(in, typeToken.getType());
+    }
+
+    /** Stream JSON Lines records from {@code in} using a {@link TypeToken} with damaged-line recovery. */
+    public <T> java.util.stream.Stream<T> streamLinesFromJson(java.io.InputStream in, TypeToken<T> typeToken,
+                                                              JsonStreamReader.LineErrorHandler onError) {
+        java.util.Objects.requireNonNull(typeToken, "typeToken");
+        return streamLinesFromJson(in, typeToken.getType(), onError);
+    }
+
+    /** Strictly stream JSON Lines records from {@code in} using a {@link TypeToken}. */
+    public <T> java.util.stream.Stream<T> streamLinesFromJsonStrict(java.io.InputStream in, TypeToken<T> typeToken) {
+        java.util.Objects.requireNonNull(typeToken, "typeToken");
+        return streamLinesFromJsonStrict(in, typeToken.getType());
+    }
+
+    /** Strictly stream JSON Lines records using a {@link TypeToken} and explicit {@link ParseOptions}. */
+    public <T> java.util.stream.Stream<T> streamLinesFromJsonStrict(java.io.InputStream in, TypeToken<T> typeToken,
+                                                                    ParseOptions options) {
+        java.util.Objects.requireNonNull(typeToken, "typeToken");
+        return streamLinesFromJsonStrict(in, typeToken.getType(), options);
+    }
+
+    /** Strictly stream JSON Lines records using a {@link TypeToken} with damaged-line recovery. */
+    public <T> java.util.stream.Stream<T> streamLinesFromJsonStrict(java.io.InputStream in, TypeToken<T> typeToken,
+                                                                    JsonStreamReader.LineErrorHandler onError) {
+        java.util.Objects.requireNonNull(typeToken, "typeToken");
+        return streamLinesFromJsonStrict(in, typeToken.getType(), onError);
+    }
+
+    /** Strictly stream JSON Lines records using a {@link TypeToken}, explicit {@link ParseOptions}, and damaged-line recovery. */
+    public <T> java.util.stream.Stream<T> streamLinesFromJsonStrict(java.io.InputStream in, TypeToken<T> typeToken,
+                                                                    ParseOptions options,
+                                                                    JsonStreamReader.LineErrorHandler onError) {
+        java.util.Objects.requireNonNull(typeToken, "typeToken");
+        return streamLinesFromJsonStrict(in, typeToken.getType(), options, onError);
     }
 
     /** Stream elements of a top-level JSON array from {@code in} using a {@link TypeToken}. */

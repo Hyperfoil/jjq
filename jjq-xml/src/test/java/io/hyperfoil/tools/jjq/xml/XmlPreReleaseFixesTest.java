@@ -205,4 +205,57 @@ class XmlPreReleaseFixesTest {
         assertEquals("1e99999999", a.get("@v").stringValue());
         assertEquals(5_000, a.get("#text").stringValue().length());
     }
+
+    @Test
+    void safeMessageOmitsDocumentTokensForParserAndEmitterErrors() {
+        JqXmlException unclosed = assertThrows(JqXmlException.class,
+                () -> JqXml.parse("<secretTag>body"));
+        assertTrue(unclosed.getMessage().contains("secretTag"));
+        assertFalse(unclosed.safeMessage().contains("secretTag"));
+        assertTrue(unclosed.safeMessage().startsWith("Unclosed element at line 1, column "));
+
+        JqXmlException dupAttr = assertThrows(JqXmlException.class,
+                () -> JqXml.parse("<r secretAttr=\"1\" secretAttr=\"2\"/>"));
+        assertTrue(dupAttr.getMessage().contains("secretAttr"));
+        assertFalse(dupAttr.safeMessage().contains("secretAttr"));
+        assertTrue(dupAttr.safeMessage().startsWith("Duplicate attribute at line 1, column "));
+
+        JqXmlException unbound = assertThrows(JqXmlException.class,
+                () -> JqXml.parse("<secretNs:elem/>"));
+        assertTrue(unbound.getMessage().contains("secretNs"));
+        assertFalse(unbound.safeMessage().contains("secretNs"));
+        assertTrue(unbound.safeMessage().startsWith("Unbound namespace prefix at line 1, column "));
+
+        JqXmlException badEnc = assertThrows(JqXmlException.class,
+                () -> JqXml.parse("<?xml version=\"1.0\" encoding=\"SECRET-ENC\"?><r/>"
+                        .getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+        assertTrue(badEnc.getMessage().contains("SECRET-ENC"));
+        assertEquals("Unsupported XML encoding at line 1, column 1", badEnc.safeMessage());
+
+        JqXmlException badVer = assertThrows(JqXmlException.class,
+                () -> JqXml.parse("<?xml version=\"9.9\"?><r/>"));
+        assertTrue(badVer.getMessage().contains("9.9"));
+        assertFalse(badVer.safeMessage().contains("9.9"));
+        assertTrue(badVer.safeMessage().startsWith("Unsupported XML version at line 1, column "));
+
+        JqXmlException badKey = assertThrows(JqXmlException.class,
+                () -> JqXml.toXml(JqValues.parse("{\"root\":{\"@secretObj\":{\"a\":1}}}")));
+        assertTrue(badKey.getMessage().contains("@secretObj"));
+        assertEquals("Key is not representable in XML", badKey.safeMessage());
+
+        JqXmlException badName = assertThrows(JqXmlException.class,
+                () -> JqXml.toXml(JqValues.parse("{\"123secret\":\"x\"}")));
+        assertTrue(badName.getMessage().contains("123secret"));
+        assertEquals("Invalid XML element name", badName.safeMessage());
+
+        JqXmlException badText = assertThrows(JqXmlException.class,
+                () -> JqXml.toXml(JqValues.parse("{\"secretEl\":{\"#text\":{\"nested\":1}}}")));
+        assertTrue(badText.getMessage().contains("secretEl"));
+        assertEquals("Non-scalar #text", badText.safeMessage());
+
+        JqXmlException illegalChar = assertThrows(JqXmlException.class,
+                () -> JqXml.toXml(JqValues.parse("{\"r\":\"a\\u0007b\"}")));
+        assertTrue(illegalChar.getMessage().contains("U+0007"));
+        assertEquals("Illegal XML 1.0 character", illegalChar.safeMessage());
+    }
 }

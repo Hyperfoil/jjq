@@ -1,5 +1,6 @@
 package io.hyperfoil.tools.jjq.value;
 
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.Objects;
@@ -198,6 +199,8 @@ public final class JsonChunkReader {
     private byte[] keyBuf = new byte[128];
     private int keyBufLen;
     private boolean keyInspectCurrent;
+    // Lazy bounded scratch buffer for feeding direct/read-only ByteBuffers in <= 8 KB chunks
+    private byte[] directBufferScratch;
 
     // Cross-chunk literal state
     private byte[] litTarget;
@@ -339,6 +342,53 @@ public final class JsonChunkReader {
     public void feed(byte[] chunk) {
         Objects.requireNonNull(chunk, "chunk");
         feed(chunk, 0, chunk.length);
+    }
+
+    /**
+     * Feed the remaining bytes of a {@link ByteBuffer} ({@code position()} to
+     * {@code limit()}) into the reader and advance its position to its limit.
+     * Writable heap-backed buffers are processed zero-copy; direct and read-only
+     * buffers are streamed in bounded 8 KB scratch chunks without copying the
+     * whole buffer into the heap.
+     *
+     * @param chunk input buffer
+     * @throws IllegalArgumentException if the bytes violate strict JSON, UTF-8,
+     *                                  or configured {@link ParseOptions}
+     * @throws IllegalStateException    if this reader has already ended or failed
+     */
+    public void feed(ByteBuffer chunk) {
+        Objects.requireNonNull(chunk, "chunk");
+        if (failed) {
+            throw new IllegalStateException("JsonChunkReader has failed; call reset() before reusing");
+        }
+        if (finished) {
+            throw new IllegalStateException("JsonChunkReader has already ended; call reset() before reusing");
+        }
+        int rem = chunk.remaining();
+        if (rem == 0) {
+            return;
+        }
+        if (chunk.hasArray() && !chunk.isReadOnly()) {
+            int pos = chunk.position();
+            int arrayOff = chunk.arrayOffset() + pos;
+            feed(chunk.array(), arrayOff, rem);
+            chunk.position(pos + rem);
+            return;
+        }
+        if (maxRecordSize >= 0 && rem > maxRecordSize - bytesConsumed) {
+            failed = true;
+            throw errorAt(maxRecordSize, "Record size exceeds maximum " + maxRecordSize);
+        }
+        byte[] scratch = directBufferScratch;
+        if (scratch == null || (scratch.length < 8192 && rem > scratch.length)) {
+            scratch = new byte[Math.min(8192, rem)];
+            directBufferScratch = scratch;
+        }
+        while (chunk.hasRemaining()) {
+            int n = Math.min(scratch.length, chunk.remaining());
+            chunk.get(scratch, 0, n);
+            feed(scratch, 0, n);
+        }
     }
 
     /**
@@ -1560,8 +1610,7 @@ public final class JsonChunkReader {
 
     private IllegalArgumentException duplicateKeyError(byte[] utf8, int off, int len,
                                                        int baseOff, int errPos) {
-        String key = new String(utf8, off, Math.min(len, 64), StandardCharsets.UTF_8);
-        return errorAt(baseOff, errPos, "Duplicate key \"" + key + "\"");
+        return errorAt(baseOff, errPos, JsonDiagnostics.formatDuplicateKeyUtf8(utf8, off, len));
     }
 
     private static long hashBytes(byte[] d, int off, int len) {

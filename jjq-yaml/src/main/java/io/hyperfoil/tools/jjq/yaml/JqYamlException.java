@@ -12,27 +12,30 @@ public class JqYamlException extends RuntimeException {
 
     private final String key;
     private final int line;
+    private final String safeReason;
 
     public JqYamlException(String key, int line) {
         super("found duplicate key \"" + key + "\" at line " + line);
         this.key = key;
         this.line = line;
+        this.safeReason = "Duplicate key";
     }
 
-    private JqYamlException(String message, int line, String key) {
+    private JqYamlException(String message, String safeReason, int line, String key) {
         super(message);
         this.key = key;
         this.line = line;
+        this.safeReason = safeReason;
     }
 
     static JqYamlException depthLimit(int maxDepth, int line) {
-        return new JqYamlException("YAML nesting depth exceeds maximum "
-                + maxDepth + " at line " + line, line, null);
+        String reason = "YAML nesting depth exceeds maximum " + maxDepth;
+        return new JqYamlException(reason + " at line " + line, reason, line, null);
     }
 
     static JqYamlException aliasLimit(int maxAliasExpansion, int line) {
-        return new JqYamlException("YAML alias expansion limit "
-                + maxAliasExpansion + " exceeded at line " + line, line, null);
+        String reason = "YAML alias expansion limit " + maxAliasExpansion + " exceeded";
+        return new JqYamlException(reason + " at line " + line, reason, line, null);
     }
 
     /** The duplicated mapping key, or null for non-duplicate-key errors. */
@@ -40,4 +43,12 @@ public class JqYamlException extends RuntimeException {
 
     /** The 1-based line number of the failure. */
     public int line() { return line; }
+
+    /**
+     * Log-safe diagnostic summary that never includes key names or text from
+     * the input YAML document, mirroring {@code JsonParseException.safeMessage()}.
+     */
+    public String safeMessage() {
+        return line > 0 ? safeReason + " at line " + line : safeReason;
+    }
 }

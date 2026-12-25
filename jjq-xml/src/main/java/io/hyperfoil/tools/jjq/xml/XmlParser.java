@@ -164,7 +164,7 @@ final class XmlParser {
             int n;
             while ((n = reader.read(buf)) != -1) sb.append(buf, 0, n);
         } catch (IOException e) {
-            throw new JqXmlException("Invalid XML: " + e.getMessage(), e);
+            throw new JqXmlException("Invalid XML: " + e.getMessage(), "I/O error reading XML", -1, -1, e);
         }
         return parse(sb.toString(), options);
     }
@@ -175,7 +175,7 @@ final class XmlParser {
         try {
             bytes = in.readAllBytes();
         } catch (IOException e) {
-            throw new JqXmlException("Invalid XML: " + e.getMessage(), e);
+            throw new JqXmlException("Invalid XML: " + e.getMessage(), "I/O error reading XML", -1, -1, e);
         }
         return parse(bytes, 0, bytes.length, options);
     }
@@ -249,7 +249,8 @@ final class XmlParser {
                 try {
                     cs = Charset.forName(declaredEnc);
                 } catch (Exception e) {
-                    throw new JqXmlException("Unsupported XML encoding: " + declaredEnc, 1, 1);
+                    throw new JqXmlException("Unsupported XML encoding: " + declaredEnc,
+                            "Unsupported XML encoding", 1, 1, null);
                 }
                 return decodeAndParse(bytes, start, len, cs, options);
             }
@@ -441,7 +442,7 @@ final class XmlParser {
             Frame top = stack[depth - 1];
             int p = pos;
             if (p >= end) {
-                throw error("Unclosed element <" + top.name + ">", p);
+                throw error("Unclosed element <" + top.name + ">", "Unclosed element", p);
             }
             byte b = d[p];
             if (b != '<') {
@@ -894,7 +895,7 @@ final class XmlParser {
             // Duplicate attribute check (skipped when every attr matches a previously validated schema).
             // Linear scan for <= ATTR_HASH_THRESHOLD attrs; promoted open-addressed hash set beyond.
             if (!frame.checkAndRecordAttr(key, curCount)) {
-                throw error("Duplicate attribute: " + key.substring(1), attrStart);
+                throw error("Duplicate attribute: " + key.substring(1), "Duplicate attribute", attrStart);
             }
         }
 
@@ -1232,7 +1233,7 @@ final class XmlParser {
         pos += 7;
         String ver = parseXmlDeclValue();
         if (!"1.0".equals(ver) && !"1.1".equals(ver)) {
-            throw error("Unsupported XML version: " + ver, declStart);
+            throw error("Unsupported XML version: " + ver, "Unsupported XML version", declStart);
         }
 
         // Optional: encoding="..."
@@ -1243,7 +1244,7 @@ final class XmlParser {
             pos += 8;
             String enc = parseXmlDeclValue();
             if (enc.isEmpty() || !isValidEncodingName(enc)) {
-                throw error("Invalid encoding name: " + enc, pos);
+                throw error("Invalid encoding name: " + enc, "Invalid encoding name", pos);
             }
             wsStart = pos;
             skipXmlWs();
@@ -1255,7 +1256,7 @@ final class XmlParser {
             pos += 10;
             String sa = parseXmlDeclValue();
             if (!"yes".equals(sa) && !"no".equals(sa)) {
-                throw error("Invalid standalone value: " + sa, pos);
+                throw error("Invalid standalone value: " + sa, "Invalid standalone value", pos);
             }
             skipXmlWs();
         }
@@ -1546,7 +1547,7 @@ final class XmlParser {
                 }
             }
             if (!found) {
-                throw error("Unbound namespace prefix: " + pref, pendingPrefixPos[i]);
+                throw error("Unbound namespace prefix: " + pref, "Unbound namespace prefix", pendingPrefixPos[i]);
             }
         }
     }
@@ -2017,10 +2018,19 @@ final class XmlParser {
     }
 
     private JqXmlException error(String message, int errorPos) {
-        return errorAt(d, docStart, errorPos, message);
+        return errorAt(d, docStart, errorPos, message, message);
+    }
+
+    private JqXmlException error(String message, String safeReason, int errorPos) {
+        return errorAt(d, docStart, errorPos, message, safeReason);
     }
 
     private static JqXmlException errorAt(byte[] d, int docStart, int errorPos, String message) {
+        return errorAt(d, docStart, errorPos, message, message);
+    }
+
+    private static JqXmlException errorAt(byte[] d, int docStart, int errorPos,
+                                          String message, String safeReason) {
         int line = 1;
         int col = 1;
         int limit = Math.min(errorPos, d.length);
@@ -2038,7 +2048,7 @@ final class XmlParser {
                 col++;
             }
         }
-        return new JqXmlException(message, line, col);
+        return new JqXmlException(message, safeReason, line, col, null);
     }
 
     // ========================================================================

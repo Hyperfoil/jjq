@@ -329,6 +329,154 @@ class IoApiTest {
         }
     }
 
+    @Test
+    void streamLinesFromJsonSupportsRecoveryOptionsAndTypeVariants() {
+        String ndjson = "\n{\"name\":\"a\",\"x\":1}\n{damaged\n\n{\"name\":\"b\",\"x\":2}\n{\"name\":\"dup\",\"name\":\"dup2\",\"x\":3}\n";
+        List<Long> errorLines = new java.util.ArrayList<>();
+        try (var s = mapper.streamLinesFromJsonStrict(
+                new ByteArrayInputStream(ndjson.getBytes(StandardCharsets.UTF_8)),
+                Point.class,
+                (line, err) -> errorLines.add(line))) {
+            assertEquals(List.of(new Point("a", 1), new Point("b", 2)), s.toList());
+        }
+        assertEquals(List.of(3L, 6L), errorLines);
+
+        // Custom per-call ParseOptions (KEEP_LAST + maxRecordSize) with recovery
+        ParseOptions keepLastBounded = ParseOptions.defaults()
+                .withDuplicatePolicy(ParseOptions.DuplicatePolicy.KEEP_LAST)
+                .withMaxRecordSize(40);
+        String boundedNdjson = "{\"name\":\"ok\",\"x\":1}\n"
+                + "{\"name\":\"" + "z".repeat(60) + "\",\"x\":2}\n"
+                + "{\"name\":\"first\",\"name\":\"last\",\"x\":3}\n";
+        List<Long> boundedErrors = new java.util.ArrayList<>();
+        try (var s = mapper.streamLinesFromJsonStrict(
+                new ByteArrayInputStream(boundedNdjson.getBytes(StandardCharsets.UTF_8)),
+                Point.class,
+                keepLastBounded,
+                (line, err) -> boundedErrors.add(line))) {
+            assertEquals(List.of(new Point("ok", 1), new Point("last", 3)), s.toList());
+        }
+        assertEquals(List.of(2L), boundedErrors);
+
+        // Throwing from onError aborts the stream
+        RuntimeException abort = assertThrows(RuntimeException.class, () -> {
+            try (var s = mapper.streamLinesFromJsonStrict(
+                    new ByteArrayInputStream("{\"name\":\"a\",\"x\":1}\n{bad\n{\"name\":\"b\",\"x\":2}\n"
+                            .getBytes(StandardCharsets.UTF_8)),
+                    Point.class,
+                    (line, err) -> { throw new IllegalStateException("stop at " + line); })) {
+                s.toList();
+            }
+        });
+        assertEquals("stop at 2", abort.getMessage());
+
+        // TypeToken & Type overloads (strict and lenient)
+        String listLines = "[{\"name\":\"a\",\"x\":1}]\n{broken\n[{\"name\":\"b\",\"x\":2}]\n";
+        List<Long> typeErrors = new java.util.ArrayList<>();
+        var listToken = new TypeToken<List<Point>>() {};
+        try (var s = mapper.streamLinesFromJsonStrict(
+                new ByteArrayInputStream(listLines.getBytes(StandardCharsets.UTF_8)),
+                listToken,
+                (line, err) -> typeErrors.add(line))) {
+            assertEquals(List.of(List.of(new Point("a", 1)), List.of(new Point("b", 2))), s.toList());
+        }
+        assertEquals(List.of(2L), typeErrors);
+
+        try (var s = mapper.streamLinesFromJson(
+                new ByteArrayInputStream("{\"name\":\"a\",\"x\":1}\n\n{\"name\":\"b\",\"x\":2}\n"
+                        .getBytes(StandardCharsets.UTF_8)),
+                new TypeToken<Point>() {})) {
+            assertEquals(List.of(new Point("a", 1), new Point("b", 2)), s.toList());
+        }
+    }
+
+    @Test
+    void perCallParseOptionsAndByteBufferParityOnFromJsonStrict() {
+        String dupJson = "{\"name\":\"a\",\"name\":\"b\",\"x\":7}";
+        byte[] dupBytes = dupJson.getBytes(StandardCharsets.UTF_8);
+        ParseOptions keepLast = ParseOptions.defaults()
+                .withDuplicatePolicy(ParseOptions.DuplicatePolicy.KEEP_LAST);
+        ParseOptions rejectBom = ParseOptions.defaults()
+                .withBomPolicy(ParseOptions.BomPolicy.REJECT);
+        ParseOptions tinyRecord = ParseOptions.defaults().withMaxRecordSize(10);
+
+        // Default mapper rejects duplicate keys; per-call KEEP_LAST overrides without mutating mapper
+        assertThrows(io.hyperfoil.tools.jjq.value.JsonParseException.class,
+                () -> mapper.fromJsonStrict(dupJson, Point.class));
+        assertEquals(new Point("b", 7), mapper.fromJsonStrict(dupJson, Point.class, keepLast));
+        assertEquals(new Point("b", 7), mapper.fromJsonStrict(dupBytes, Point.class, keepLast));
+        byte[] padded = ("XXX" + dupJson + "YYY").getBytes(StandardCharsets.UTF_8);
+        assertEquals(new Point("b", 7),
+                mapper.fromJsonStrict(padded, 3, dupBytes.length, Point.class, keepLast));
+        assertEquals(new Point("b", 7),
+                mapper.fromJsonStrict(new ByteArrayInputStream(dupBytes), Point.class, keepLast));
+        assertEquals(new Point("b", 7),
+                mapper.fromJsonStrict(new java.io.StringReader(dupJson), Point.class, keepLast));
+
+        // Type & TypeToken variants with per-call ParseOptions
+        String dupListJson = "[" + dupJson + "]";
+        var listToken = new TypeToken<List<Point>>() {};
+        assertEquals(List.of(new Point("b", 7)),
+                mapper.fromJsonStrict(dupListJson, listToken, keepLast));
+        assertEquals(List.of(new Point("b", 7)),
+                mapper.fromJsonStrict(dupListJson.getBytes(StandardCharsets.UTF_8), listToken, keepLast));
+        assertEquals(List.of(new Point("b", 7)),
+                mapper.fromJsonStrict(new ByteArrayInputStream(dupListJson.getBytes(StandardCharsets.UTF_8)),
+                        listToken, keepLast));
+        assertEquals(List.of(new Point("b", 7)),
+                mapper.fromJsonStrict(new java.io.StringReader(dupListJson), listToken, keepLast));
+
+        // Per-call BomPolicy.REJECT & maxRecordSize
+        assertThrows(io.hyperfoil.tools.jjq.value.JsonParseException.class,
+                () -> mapper.fromJsonStrict("\uFEFF{\"name\":\"a\",\"x\":1}", Point.class, rejectBom));
+        assertThrows(io.hyperfoil.tools.jjq.value.JsonParseException.class,
+                () -> mapper.fromJsonStrict(padded, 3, dupBytes.length, Point.class, tinyRecord));
+
+        // Unpaired UTF-16 surrogate in String / Reader matches JqValues.parseStrict
+        String loneSurrogate = "{\"name\":\"\uD800\",\"x\":1}";
+        assertThrows(io.hyperfoil.tools.jjq.value.JsonParseException.class,
+                () -> mapper.fromJsonStrict(loneSurrogate, Point.class));
+        assertThrows(io.hyperfoil.tools.jjq.value.JsonParseException.class,
+                () -> mapper.fromJsonStrict(new java.io.StringReader(loneSurrogate), Point.class));
+        ParseOptions replaceSurr = ParseOptions.defaults()
+                .withLoneSurrogatePolicy(ParseOptions.LoneSurrogatePolicy.REPLACE);
+        assertEquals(new Point("\uFFFD", 1),
+                mapper.fromJsonStrict(loneSurrogate, Point.class, replaceSurr));
+
+        // ByteBuffer inputs: heap slice, read-only, direct, lenient & strict, plus JqValue ownership safety
+        byte[] bufBacking = ("PPP" + "{\"name\":\"buf\",\"x\":42}" + "QQQ").getBytes(StandardCharsets.UTF_8);
+        java.nio.ByteBuffer heapSlice = java.nio.ByteBuffer.wrap(bufBacking, 3, bufBacking.length - 6);
+        assertEquals(new Point("buf", 42), mapper.fromJsonStrict(heapSlice, Point.class));
+        assertEquals(heapSlice.limit(), heapSlice.position());
+
+        heapSlice.position(3);
+        io.hyperfoil.tools.jjq.value.JqValue jv = mapper.fromJsonStrict(
+                heapSlice, io.hyperfoil.tools.jjq.value.JqValue.class);
+        java.util.Arrays.fill(bufBacking, (byte) 'X');
+        assertEquals("buf", jv.getField("name").stringValue());
+
+        byte[] cleanBytes = "{\"name\":\"dir\",\"x\":9}".getBytes(StandardCharsets.UTF_8);
+        java.nio.ByteBuffer direct = java.nio.ByteBuffer.allocateDirect(cleanBytes.length);
+        direct.put(cleanBytes).flip();
+        assertEquals(new Point("dir", 9), mapper.fromJson(direct, Point.class));
+        assertEquals(direct.limit(), direct.position());
+        direct.rewind();
+        assertEquals(new Point("dir", 9), mapper.fromJsonStrict(direct, new TypeToken<Point>() {}));
+        direct.rewind();
+        assertThrows(io.hyperfoil.tools.jjq.value.JsonParseException.class,
+                () -> mapper.fromJsonStrict(direct, Point.class, tinyRecord));
+
+        java.nio.ByteBuffer ro = java.nio.ByteBuffer.wrap(dupBytes).asReadOnlyBuffer();
+        assertEquals(new Point("b", 7), mapper.fromJsonStrict(ro, Point.class, keepLast));
+        assertEquals(ro.limit(), ro.position());
+
+        // Null check on slice overloads
+        assertThrows(NullPointerException.class, () -> mapper.fromJson((byte[]) null, 0, 0, Point.class));
+        assertThrows(NullPointerException.class, () -> mapper.fromJsonStrict((byte[]) null, 0, 0, Point.class));
+        assertThrows(NullPointerException.class, () -> mapper.fromJson((java.nio.ByteBuffer) null, Point.class));
+        assertThrows(NullPointerException.class, () -> mapper.fromJsonStrict((java.nio.ByteBuffer) null, Point.class));
+    }
+
     /** Minimal TypeReference-alike. */
     private abstract static class TypeRef<T> {
         java.lang.reflect.Type type() {

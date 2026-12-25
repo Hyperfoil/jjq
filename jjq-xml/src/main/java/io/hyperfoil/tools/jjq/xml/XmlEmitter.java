@@ -279,7 +279,7 @@ final class XmlEmitter {
                     continue;
                 }
                 if (c0 == '@') {
-                    throw new JqXmlException("Key \"" + key + "\" is not representable in XML");
+                    throw unrepresentableKey(key);
                 }
             }
             if (!keysValid) requireXmlName(key, 0, "element");
@@ -384,7 +384,7 @@ final class XmlEmitter {
                         continue;
                     }
                     if (c0 == '@') {
-                        throw new JqXmlException("Key \"" + key + "\" is not representable in XML");
+                        throw unrepresentableKey(key);
                     }
                 }
                 if (!keysValid) requireXmlName(key, 0, "element");
@@ -404,7 +404,7 @@ final class XmlEmitter {
                 JqValue field = obj.valueAt(i);
                 if (attrsAfterBody && isAttribute(key, field)) continue;
                 if (!key.isEmpty() && key.charAt(0) == '@') {
-                    throw new JqXmlException("Key \"" + key + "\" is not representable in XML");
+                    throw unrepresentableKey(key);
                 }
                 if (!keysValid) requireXmlName(key, 0, "element");
                 if (field instanceof JqArray arr) {
@@ -524,7 +524,7 @@ final class XmlEmitter {
                     continue;
                 }
                 if (c0 == '@') {
-                    throw new JqXmlException("Key \"" + key + "\" is not representable in XML");
+                    throw unrepresentableKey(key);
                 }
             }
             if (!keysValid) requireXmlName(key, 0, "element");
@@ -647,7 +647,7 @@ final class XmlEmitter {
                         continue;
                     }
                     if (c0 == '@') {
-                        throw new JqXmlException("Key \"" + key + "\" is not representable in XML");
+                        throw unrepresentableKey(key);
                     }
                 }
                 if (!keysValid) requireXmlName(key, 0, "element");
@@ -669,7 +669,7 @@ final class XmlEmitter {
                 JqValue field = obj.valueAt(i);
                 if (attrsAfterBody && isAttribute(key, field)) continue;
                 if (!key.isEmpty() && key.charAt(0) == '@') {
-                    throw new JqXmlException("Key \"" + key + "\" is not representable in XML");
+                    throw unrepresentableKey(key);
                 }
                 if (!keysValid) requireXmlName(key, 0, "element");
                 if (field instanceof JqArray arr) {
@@ -729,7 +729,7 @@ final class XmlEmitter {
         } else if (field instanceof JqBoolean b) {
             sb.append(b.booleanValue() ? "true" : "false");
         } else {
-            throw new JqXmlException("Non-scalar #text for <" + name + ">");
+            throw new JqXmlException("Non-scalar #text for <" + name + ">", "Non-scalar #text");
         }
     }
 
@@ -742,7 +742,7 @@ final class XmlEmitter {
             if (b.booleanValue()) out.writeTrue();
             else out.writeFalse();
         } else {
-            throw new JqXmlException("Non-scalar #text for <" + name + ">");
+            throw new JqXmlException("Non-scalar #text for <" + name + ">", "Non-scalar #text");
         }
     }
 
@@ -784,8 +784,14 @@ final class XmlEmitter {
         }
     }
 
+    private static JqXmlException unrepresentableKey(String key) {
+        return new JqXmlException("Key \"" + key + "\" is not representable in XML",
+                "Key is not representable in XML");
+    }
+
     private static JqXmlException illegalXmlChar(char c) {
-        return new JqXmlException(String.format("Illegal XML 1.0 character U+%04X", (int) c));
+        return new JqXmlException(String.format("Illegal XML 1.0 character U+%04X", (int) c),
+                "Illegal XML 1.0 character");
     }
 
     private static void escapeTextBytes(BytOutput out, String text) {
@@ -933,7 +939,8 @@ final class XmlEmitter {
 
     private static JqXmlException invalidName(String name, int start, String kind) {
         String display = (name == null || start == 0) ? name : name.substring(start);
-        return new JqXmlException("Invalid XML " + kind + " name: \"" + display + "\"");
+        return new JqXmlException("Invalid XML " + kind + " name: \"" + display + "\"",
+                "Invalid XML " + kind + " name");
     }
 
     private static boolean isNameStartChar(int c) {

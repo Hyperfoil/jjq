@@ -6,6 +6,7 @@ import java.io.OutputStream;
 import java.io.OutputStreamWriter;
 import java.io.Writer;
 import java.math.BigDecimal;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -2049,6 +2050,48 @@ public final class JqValues {
     }
 
     /**
+     * Strict parse of UTF-8 JSON from a {@link ByteBuffer} with default options.
+     * Reads from {@code buf.position()} to {@code buf.limit()} and advances the
+     * buffer position to its limit. Copies into an owned array so reusing or
+     * compacting {@code buf} never corrupts deferred strings.
+     *
+     * @param buf buffer containing UTF-8 JSON bytes
+     * @return the parsed value ({@link JqNull#NULL} for empty buffer)
+     * @throws IllegalArgumentException on malformed JSON, invalid UTF-8, or policy violation
+     */
+    public static JqValue parseStrict(ByteBuffer buf) {
+        return parseStrict(buf, ParseOptions.defaults());
+    }
+
+    /**
+     * Strict parse of UTF-8 JSON from a {@link ByteBuffer} with explicit options.
+     * Reads from {@code buf.position()} to {@code buf.limit()} and advances the
+     * buffer position to its limit (enforcing {@link ParseOptions#maxRecordSize()}
+     * before copying).
+     *
+     * @param buf     buffer containing UTF-8 JSON bytes
+     * @param options the strict-parse options (non-null)
+     * @return the parsed value ({@link JqNull#NULL} for empty buffer)
+     * @throws IllegalArgumentException on malformed JSON, invalid UTF-8, or policy violation
+     */
+    public static JqValue parseStrict(ByteBuffer buf, ParseOptions options) {
+        java.util.Objects.requireNonNull(options, "options");
+        byte[] bytes = readByteBuffer(buf, options.maxRecordSize());
+        return parseStrict(bytes, options);
+    }
+
+    private static byte[] readByteBuffer(ByteBuffer buf, long maxRecordSize) {
+        java.util.Objects.requireNonNull(buf, "buf");
+        int rem = buf.remaining();
+        if (maxRecordSize >= 0 && rem > maxRecordSize) {
+            throw recordSizeStreamError(maxRecordSize);
+        }
+        byte[] bytes = new byte[rem];
+        buf.get(bytes);
+        return bytes;
+    }
+
+    /**
      * Validate UTF-8 and (when configured) reject raw NUL bytes in a single
      * pass, preserving UTF-8-before-NUL error precedence.
      */
@@ -2239,10 +2282,8 @@ public final class JqValues {
 
     /** Duplicate-key error naming the key and its position (strict mode). */
     private static IllegalArgumentException duplicateKeyError(JsonByteReader r, String key, int keyStart) {
-        StringBuilder sb = new StringBuilder("Duplicate key \"");
-        sb.append(key.replace("\\", "\\\\").replace("\"", "\\\""));
-        sb.append('"');
-        return JsonDiagnostics.error(r.data, r.base, r.end, keyStart, sb.toString(), null);
+        return JsonDiagnostics.error(r.data, r.base, r.end, keyStart,
+                JsonDiagnostics.formatDuplicateKey(key), null);
     }
 
     /** Require an exact literal at the reader position (strict mode). */
@@ -2355,7 +2396,29 @@ public final class JqValues {
      * Behaves like jq: each top-level JSON value is parsed independently.
      */
     public static List<JqValue> parseAll(String json) {
+        java.util.Objects.requireNonNull(json, "json");
         return parseAll(json.getBytes(StandardCharsets.UTF_8));
+    }
+
+    /**
+     * Strictly parse a stream of whitespace-separated or concatenated JSON values
+     * (NDJSON / JSON stream) from a {@link String} using {@link ParseOptions#defaults()}.
+     */
+    public static List<JqValue> parseAllStrict(String json) {
+        return parseAllStrict(json, ParseOptions.defaults());
+    }
+
+    /**
+     * Strictly parse a stream of whitespace-separated or concatenated JSON values
+     * (NDJSON / JSON stream) from a {@link String} with explicit {@link ParseOptions}.
+     * Leading BOM policy applies once at input start; mid-stream BOMs are rejected.
+     * {@link ParseOptions#maxRecordSize()} applies to each individual record.
+     */
+    public static List<JqValue> parseAllStrict(String json, ParseOptions options) {
+        java.util.Objects.requireNonNull(json, "json");
+        java.util.Objects.requireNonNull(options, "options");
+        byte[] bytes = encodeStrictUtf8(json, options);
+        return parseAllStrictValidated(bytes, 0, bytes.length, options);
     }
 
 
@@ -2454,7 +2517,7 @@ public final class JqValues {
      *         {@link #parseStrict(byte[])} reports them
      */
     public static JqCursor strictCursor(byte[] bytes) {
-        return new JqCursor(bytes, ParseOptions.defaults());
+        return strictCursor(bytes, ParseOptions.defaults());
     }
 
     /**
@@ -2465,7 +2528,9 @@ public final class JqValues {
      * @return a cursor positioned before the document
      */
     public static JqCursor strictCursor(byte[] bytes, ParseOptions options) {
-        return new JqCursor(bytes, options);
+        java.util.Objects.requireNonNull(bytes, "bytes");
+        java.util.Objects.requireNonNull(options, "options");
+        return new JqCursor(bytes, 0, bytes.length, options);
     }
 
     /**
@@ -2487,7 +2552,7 @@ public final class JqValues {
      * @return a cursor positioned before the slice
      */
     public static JqCursor strictCursor(byte[] bytes, int offset, int length) {
-        return new JqCursor(bytes, offset, length, ParseOptions.defaults());
+        return strictCursor(bytes, offset, length, ParseOptions.defaults());
     }
 
     /**
@@ -2501,6 +2566,8 @@ public final class JqValues {
      * @return a cursor positioned before the slice
      */
     public static JqCursor strictCursor(byte[] bytes, int offset, int length, ParseOptions options) {
+        java.util.Objects.requireNonNull(bytes, "bytes");
+        java.util.Objects.requireNonNull(options, "options");
         java.util.Objects.checkFromIndexSize(offset, length, bytes.length);
         return new JqCursor(bytes, offset, length, options);
     }
@@ -4581,7 +4648,18 @@ public final class JqValues {
      * @throws IOException if reading from the stream fails
      */
     public static JqValue parse(InputStream in) throws IOException {
+        java.util.Objects.requireNonNull(in, "in");
         return parse(in.readAllBytes());
+    }
+
+    /**
+     * Leniently parse UTF-8 JSON from a {@link ByteBuffer}. Reads from
+     * {@code buf.position()} to {@code buf.limit()} and advances the buffer
+     * position to its limit. Copies into an owned array so reusing or
+     * compacting {@code buf} never corrupts deferred strings.
+     */
+    public static JqValue parse(ByteBuffer buf) {
+        return parse(readByteBuffer(buf, -1L));
     }
 
     /**
@@ -4592,6 +4670,7 @@ public final class JqValues {
      * the array must not mutate it until after the parsed value is consumed.
      */
     public static JqValue parse(byte[] bytes) {
+        java.util.Objects.requireNonNull(bytes, "bytes");
         return parse(bytes, 0, bytes.length);
     }
 
@@ -4602,6 +4681,8 @@ public final class JqValues {
      * the array must not mutate it until after the parsed value is consumed.
      */
     public static JqValue parse(byte[] bytes, int offset, int length) {
+        java.util.Objects.requireNonNull(bytes, "bytes");
+        java.util.Objects.checkFromIndexSize(offset, length, bytes.length);
         int end = offset + length;
         int docStart = offset;
         // Skip leading whitespace
@@ -4707,8 +4788,40 @@ public final class JqValues {
      * @throws IOException if reading from the stream fails
      */
     public static List<JqValue> parseAll(InputStream in) throws IOException {
+        java.util.Objects.requireNonNull(in, "in");
         var results = new ArrayList<JqValue>();
         var reader = new JsonStreamReader(in, null, false, JsonStreamReader.DEFAULT_BUFFER_SIZE);
+        JqValue value;
+        while ((value = reader.nextValue()) != null) {
+            results.add(value);
+        }
+        return results;
+    }
+
+    /**
+     * Strictly parse a stream of whitespace-separated or concatenated JSON values
+     * from an {@link InputStream} with {@link ParseOptions#defaults()}.
+     * Does not close {@code in}.
+     *
+     * @throws IOException if reading from the stream fails
+     */
+    public static List<JqValue> parseAllStrict(InputStream in) throws IOException {
+        return parseAllStrict(in, ParseOptions.defaults());
+    }
+
+    /**
+     * Strictly parse a stream of whitespace-separated or concatenated JSON values
+     * from an {@link InputStream} with explicit {@link ParseOptions} without
+     * buffering the entire stream via {@code readAllBytes()}. Does not close
+     * {@code in}. {@link ParseOptions#maxRecordSize()} applies per record.
+     *
+     * @throws IOException if reading from the stream fails
+     */
+    public static List<JqValue> parseAllStrict(InputStream in, ParseOptions options) throws IOException {
+        java.util.Objects.requireNonNull(in, "in");
+        java.util.Objects.requireNonNull(options, "options");
+        var results = new ArrayList<JqValue>();
+        var reader = new JsonStreamReader(in, options, false, JsonStreamReader.DEFAULT_BUFFER_SIZE);
         JqValue value;
         while ((value = reader.nextValue()) != null) {
             results.add(value);
@@ -4808,6 +4921,7 @@ public final class JqValues {
      * after the parsed values are consumed.
      */
     public static List<JqValue> parseAll(byte[] bytes) {
+        java.util.Objects.requireNonNull(bytes, "bytes");
         return parseAll(bytes, 0, bytes.length);
     }
 
@@ -4818,6 +4932,8 @@ public final class JqValues {
      * after the parsed values are consumed.
      */
     public static List<JqValue> parseAll(byte[] bytes, int offset, int length) {
+        java.util.Objects.requireNonNull(bytes, "bytes");
+        java.util.Objects.checkFromIndexSize(offset, length, bytes.length);
         var results = new ArrayList<JqValue>();
         int start = offset;
         int end = offset + length;
@@ -4837,6 +4953,105 @@ public final class JqValues {
                         "Invalid JSON value", "a JSON value");
             }
             setSourceLength(value, reader.pos - startPos);
+            results.add(value);
+        }
+        return results;
+    }
+
+    /**
+     * Strictly parse a stream of whitespace-separated or concatenated UTF-8 JSON
+     * values using {@link ParseOptions#defaults()}.
+     */
+    public static List<JqValue> parseAllStrict(byte[] bytes) {
+        return parseAllStrict(bytes, ParseOptions.defaults());
+    }
+
+    /**
+     * Strictly parse a stream of whitespace-separated or concatenated UTF-8 JSON
+     * values with explicit {@link ParseOptions}.
+     */
+    public static List<JqValue> parseAllStrict(byte[] bytes, ParseOptions options) {
+        java.util.Objects.requireNonNull(bytes, "bytes");
+        return parseAllStrict(bytes, 0, bytes.length, options);
+    }
+
+    /**
+     * Strictly parse a stream of whitespace-separated or concatenated UTF-8 JSON
+     * values from a byte slice using {@link ParseOptions#defaults()}.
+     */
+    public static List<JqValue> parseAllStrict(byte[] bytes, int offset, int length) {
+        return parseAllStrict(bytes, offset, length, ParseOptions.defaults());
+    }
+
+    /**
+     * Strictly parse a stream of whitespace-separated or concatenated UTF-8 JSON
+     * values from a byte slice with explicit {@link ParseOptions}.
+     * Leading BOM policy applies once at slice start; mid-stream BOMs are rejected.
+     * {@link ParseOptions#maxRecordSize()} applies per individual record.
+     */
+    public static List<JqValue> parseAllStrict(byte[] bytes, int offset, int length,
+                                               ParseOptions options) {
+        java.util.Objects.requireNonNull(bytes, "bytes");
+        java.util.Objects.requireNonNull(options, "options");
+        java.util.Objects.checkFromIndexSize(offset, length, bytes.length);
+        validateStrictInput(bytes, offset, length, options);
+        return parseAllStrictValidated(bytes, offset, length, options);
+    }
+
+    private static List<JqValue> parseAllStrictValidated(byte[] bytes, int offset, int length,
+                                                         ParseOptions options) {
+        int end = offset + length;
+        int docStart = offset;
+        int p = offset;
+        while (p < end && isWsByte(bytes[p])) p++;
+        if (p >= end) return new ArrayList<>(0);
+        if (end - p >= 3 && (bytes[p] & 0xFF) == 0xEF
+                && (bytes[p + 1] & 0xFF) == 0xBB && (bytes[p + 2] & 0xFF) == 0xBF) {
+            if (options.bomPolicy() == ParseOptions.BomPolicy.REJECT) {
+                throw JsonDiagnostics.error(bytes, docStart, end, p,
+                        "Byte-order mark (BOM) rejected", null);
+            }
+            p += 3;
+            while (p < end && isWsByte(bytes[p])) p++;
+            if (p >= end) return new ArrayList<>(0);
+        }
+        var reader = new JsonByteReader(bytes, p, end);
+        reader.strict = true;
+        reader.base = docStart;
+        reader.maxDepth = options.maxDepth();
+        reader.maxNumberLength = options.maxNumberLength();
+        reader.maxNumberScale = options.maxNumberScale();
+        reader.maxStringLength = options.maxStringLength();
+        reader.maxKeyLength = options.maxKeyLength();
+        reader.setDuplicatePolicy(options.duplicatePolicy());
+        reader.loneReplace = options.loneSurrogatePolicy() == ParseOptions.LoneSurrogatePolicy.REPLACE;
+        long maxRec = options.maxRecordSize();
+        var results = new ArrayList<JqValue>();
+        while (true) {
+            reader.skipWs();
+            if (reader.pos >= reader.end) break;
+            int startPos = reader.pos;
+            byte lead = bytes[startPos];
+            JqValue value = parseValueBytes(reader, 0);
+            int recLen = reader.pos - startPos;
+            if (recLen == 0) {
+                throw JsonDiagnostics.error(bytes, docStart, end, startPos,
+                        "Invalid JSON value", "a JSON value");
+            }
+            // Match JsonStreamReader framing: scalars (numbers/booleans/null) cannot run
+            // straight into another scalar token without whitespace or a container/string opener.
+            if (lead != '{' && lead != '[' && lead != '"' && reader.pos < reader.end) {
+                byte next = bytes[reader.pos];
+                if (!isWsByte(next) && next != '{' && next != '[' && next != '"') {
+                    throw JsonDiagnostics.error(bytes, docStart, end, reader.pos,
+                            "Unexpected trailing content after JSON value", "end of input");
+                }
+            }
+            if (maxRec >= 0 && recLen > maxRec) {
+                throw JsonDiagnostics.error(bytes, docStart, end, startPos + (int) maxRec,
+                        "Record size " + recLen + " exceeds maximum " + maxRec);
+            }
+            setSourceLength(value, recLen);
             results.add(value);
         }
         return results;
@@ -4904,6 +5119,17 @@ public final class JqValues {
     }
 
     /**
+     * Leniently parse UTF-8 JSON from a {@link ByteBuffer} into a {@link JqDocument}.
+     * Reads from {@code buf.position()} to {@code buf.limit()} and advances the
+     * buffer position to its limit. Copies into an owned array so reusing or
+     * compacting {@code buf} never corrupts tape slices.
+     */
+    public static JqDocument parseDocument(ByteBuffer buf) {
+        byte[] bytes = readByteBuffer(buf, -1L);
+        return TapeParser.parseLenient(bytes, 0, bytes.length);
+    }
+
+    /**
      * Strictly parse UTF-8 JSON bytes into a {@link JqDocument} with default options.
      * Zero-copy over {@code bytes}: callers reusing or pooling the array must
      * not mutate it until after the document and any values materialized from
@@ -4924,6 +5150,16 @@ public final class JqValues {
         java.util.Objects.requireNonNull(options, "options");
         checkRecordSize(bytes, 0, bytes.length, options);
         return TapeParser.parseStrict(bytes, 0, bytes.length, options);
+    }
+
+    /**
+     * Strictly parse a UTF-8 JSON byte slice into a {@link JqDocument} with default options.
+     * Zero-copy over {@code bytes}: callers reusing or pooling the array must
+     * not mutate it until after the document and any values materialized from
+     * it are consumed.
+     */
+    public static JqDocument parseDocumentStrict(byte[] bytes, int offset, int length) {
+        return parseDocumentStrict(bytes, offset, length, ParseOptions.defaults());
     }
 
     /**
@@ -4991,6 +5227,27 @@ public final class JqValues {
         return TapeParser.parseStrict(bytes, 0, bytes.length, options);
     }
 
+    /**
+     * Strictly parse UTF-8 JSON from a {@link ByteBuffer} into a {@link JqDocument}
+     * with default options. Reads from {@code buf.position()} to {@code buf.limit()}
+     * and advances the buffer position to its limit.
+     */
+    public static JqDocument parseDocumentStrict(ByteBuffer buf) {
+        return parseDocumentStrict(buf, ParseOptions.defaults());
+    }
+
+    /**
+     * Strictly parse UTF-8 JSON from a {@link ByteBuffer} into a {@link JqDocument}
+     * with explicit options. Reads from {@code buf.position()} to {@code buf.limit()}
+     * and advances the buffer position to its limit (enforcing
+     * {@link ParseOptions#maxRecordSize()} before copying).
+     */
+    public static JqDocument parseDocumentStrict(ByteBuffer buf, ParseOptions options) {
+        java.util.Objects.requireNonNull(options, "options");
+        byte[] bytes = readByteBuffer(buf, options.maxRecordSize());
+        return TapeParser.parseStrict(bytes, 0, bytes.length, options);
+    }
+
     /** @hidden */
     public static byte[] cleanUtf8Key(String name) {
         return JsonByteSkipper.cleanUtf8Key(name);
@@ -5020,6 +5277,9 @@ public final class JqValues {
 
     /** @hidden */
     public static boolean strictValidate(byte[] bytes, int offset, int length, ParseOptions options) {
+        java.util.Objects.requireNonNull(bytes, "bytes");
+        java.util.Objects.requireNonNull(options, "options");
+        java.util.Objects.checkFromIndexSize(offset, length, bytes.length);
         return StrictByteValidator.validate(bytes, offset, length, options);
     }
 
