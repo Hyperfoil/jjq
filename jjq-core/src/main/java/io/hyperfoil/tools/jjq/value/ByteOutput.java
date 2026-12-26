@@ -10,15 +10,15 @@ import java.util.Objects;
 
 /**
  * Growable byte buffer for direct UTF-8 JSON serialization.
- * Used by {@link JqValue#appendToBytes(BytOutput)} to serialize JSON
+ * Used by {@link JqValue#appendToBytes(ByteOutput)} to serialize JSON
  * directly to bytes without intermediate String/StringBuilder allocation.
  *
  * <p>Public so generated mapping classes can emit JSON bytes directly.
  * Obtain an instance via {@link JqValues#acquireByteBuffer()} and release it
- * with {@link JqValues#releaseByteBuffer(BytOutput)} or
- * {@link JqValues#writeByteBuffer(BytOutput, java.io.OutputStream)}.</p>
+ * with {@link JqValues#releaseByteBuffer(ByteOutput)} or
+ * {@link JqValues#writeByteBuffer(ByteOutput, java.io.OutputStream)}.</p>
  */
-public final class BytOutput {
+public final class ByteOutput {
 
     private static final byte[] EMPTY_BYTES = new byte[0];
 
@@ -117,32 +117,32 @@ public final class BytOutput {
         int next;
     }
 
-    public BytOutput(int initialCapacity) {
+    public ByteOutput(int initialCapacity) {
         this.buf = new byte[initialCapacity];
         this.parkOnFirstGrow = false;
     }
 
-    /** Create a BytOutput backed by the given buffer. Used for pre-sized serialization. */
-    public BytOutput(byte[] buffer) {
+    /** Create a ByteOutput backed by the given buffer. Used for pre-sized serialization. */
+    public ByteOutput(byte[] buffer) {
         this.buf = buffer;
         this.parkOnFirstGrow = false;
     }
 
-    private BytOutput(byte[] buffer, boolean parkOnFirstGrow) {
+    private ByteOutput(byte[] buffer, boolean parkOnFirstGrow) {
         this.buf = buffer;
         this.parkOnFirstGrow = parkOnFirstGrow;
     }
 
     /**
-     * Create a pre-sized BytOutput targeting an exact-fit {@link #toByteArray()}
+     * Create a pre-sized ByteOutput targeting an exact-fit {@link #toByteArray()}
      * return. If the estimate fits exactly, {@code toByteArray()} returns the
      * primary buffer with zero copy. If a slight expansion or speculative write
      * reservation overflows the primary buffer, the first {@link #grow(int)}
      * parks the filled primary buffer and spills the tail into a small secondary
      * buffer instead of doubling 2x and copying twice.
      */
-    static BytOutput forExactSize(int capacity) {
-        return new BytOutput(new byte[capacity], true);
+    static ByteOutput forExactSize(int capacity) {
+        return new ByteOutput(new byte[capacity], true);
     }
 
     public void reset() {
@@ -187,7 +187,7 @@ public final class BytOutput {
     /**
      * Detach an oversized backing array handed off zero-copy to a caller,
      * replacing {@code buf} with a zero-length sentinel so this
-     * {@code BytOutput} (and its warm {@code charScratch}/{@code numberScratch})
+     * {@code ByteOutput} (and its warm {@code charScratch}/{@code numberScratch})
      * stays pooled without allocating an eager replacement buffer.
      */
     void detachBuffer() {
@@ -268,7 +268,7 @@ public final class BytOutput {
 
     private static KeyPrefixes buildKeyPrefixes(String[] keys, int size) {
         int[] ends = new int[size];
-        BytOutput tmp = new BytOutput(Math.max(64, size * 16));
+        ByteOutput tmp = new ByteOutput(Math.max(64, size * 16));
         for (int i = 0; i < size; i++) {
             if (i == 0) {
                 tmp.writeByte('{');

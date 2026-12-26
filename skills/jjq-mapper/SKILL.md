@@ -95,7 +95,7 @@ try (Jsonb jsonb = JsonbBuilder.create(new JsonbConfig()
 
 - `JjqJsonb` is picked up automatically via `META-INF/services/jakarta.json.bind.spi.JsonbProvider`.
 - Supports `JsonbConfig`, `JsonbAdapter`, `JsonbSerializer`/`JsonbDeserializer` (including directional one-sided pairs), JSON-P values, `@JsonbDateFormat` (including `##time-in-millis` and custom locales under default config), `@JsonbNumberFormat`, `@JsonbVisibility`, `@JsonbTypeInfo`, and Jakarta CDI injection (when CDI is present).
-- For zero-copy HTTP servers, `JjqJsonb` also exposes `writeToBuffer(obj, type, bytOutput, charset, compact)` and `fromJsonBytes(bytes, off, len, type, charset, borrowed)`.
+- For zero-copy HTTP servers, `JjqJsonb` also exposes `writeToBuffer(obj, type, byteOutput, charset, compact)` and `fromJsonBytes(bytes, off, len, type, charset, borrowed)`.
 
 ## Critical Pitfalls to Avoid
 

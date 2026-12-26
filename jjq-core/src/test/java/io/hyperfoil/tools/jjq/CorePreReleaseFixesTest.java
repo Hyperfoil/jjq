@@ -1,6 +1,6 @@
 package io.hyperfoil.tools.jjq;
 
-import io.hyperfoil.tools.jjq.value.BytOutput;
+import io.hyperfoil.tools.jjq.value.ByteOutput;
 import io.hyperfoil.tools.jjq.value.JqArray;
 import io.hyperfoil.tools.jjq.value.JqDocument;
 import io.hyperfoil.tools.jjq.value.JqNumber;
@@ -95,8 +95,8 @@ class CorePreReleaseFixesTest {
     }
 
     @Test
-    void bytOutputToByteArrayDoesNotAliasBackingBufferOnReset() {
-        BytOutput out = new BytOutput(4);
+    void byteOutputToByteArrayDoesNotAliasBackingBufferOnReset() {
+        ByteOutput out = new ByteOutput(4);
         out.writeBytes("abcd".getBytes(StandardCharsets.UTF_8));
         byte[] first = out.toByteArray();
         assertArrayEquals("abcd".getBytes(StandardCharsets.UTF_8), first);
@@ -104,7 +104,7 @@ class CorePreReleaseFixesTest {
         out.reset();
         out.writeBytes("wxyz".getBytes(StandardCharsets.UTF_8));
         assertArrayEquals("abcd".getBytes(StandardCharsets.UTF_8), first,
-                "Reusing BytOutput must not mutate previously returned toByteArray()");
+                "Reusing ByteOutput must not mutate previously returned toByteArray()");
         assertArrayEquals("wxyz".getBytes(StandardCharsets.UTF_8), out.toByteArray());
     }
 }

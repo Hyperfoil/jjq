@@ -289,7 +289,7 @@ models:
 
 - **Direct Vert.x buffer REST & REST Client providers**:
   `JjqJsonbServerMessageBodyWriter` / `JjqJsonbClientMessageBodyWriter`
-  (priority `Priorities.USER + 50`) serialize through jjq's pooled `BytOutput`
+  (priority `Priorities.USER + 50`) serialize through jjq's pooled `ByteOutput`
   (on the server, straight into a pooled direct Netty `ByteBuf` with automatic
   `Content-Length`, no chunked framing, declared `genericType` support,
   negotiated response charset, compact NDJSON framing, and raw `String`

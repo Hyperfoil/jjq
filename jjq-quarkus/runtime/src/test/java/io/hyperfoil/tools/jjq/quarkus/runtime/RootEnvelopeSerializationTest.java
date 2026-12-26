@@ -8,7 +8,7 @@ import org.junit.jupiter.api.Test;
 
 import io.hyperfoil.tools.jjq.mapper.JqMapper;
 import io.hyperfoil.tools.jjq.mapper.JqRootName;
-import io.hyperfoil.tools.jjq.value.BytOutput;
+import io.hyperfoil.tools.jjq.value.ByteOutput;
 import io.hyperfoil.tools.jjq.value.JqValues;
 
 /**
@@ -22,7 +22,7 @@ class RootEnvelopeSerializationTest {
 
     private static String serialize(Object value, boolean restReplacement) {
         JqMapper mapper = JqMapper.builder().wrapRootValue(true).build();
-        BytOutput out = JqValues.acquireByteBuffer();
+        ByteOutput out = JqValues.acquireByteBuffer();
         try {
             JjqRestReplacement.serializeBody(mapper, value, value.getClass(), out, restReplacement);
             return new String(out.rawBytes(), 0, out.size(), StandardCharsets.UTF_8);
@@ -49,7 +49,7 @@ class RootEnvelopeSerializationTest {
         for (boolean restReplacement : new boolean[] {false, true}) {
             Object value = new User("Bob");
             JqMapper mapper = JqMapper.builder().prettyPrint(true).build();
-            io.hyperfoil.tools.jjq.value.BytOutput out =
+            io.hyperfoil.tools.jjq.value.ByteOutput out =
                     JqValues.acquireByteBuffer();
             try {
                 JjqRestReplacement.serializeBody(mapper, value, User.class, out, restReplacement);

@@ -646,7 +646,7 @@ public final class JqNumber implements JqValue {
     }
 
     @Override
-    public void appendToBytes(BytOutput out) {
+    public void appendToBytes(ByteOutput out) {
         ColdText cold = this.cold;
         if (cold != null && cold.wireText != null) {
             out.writeAsciiString(cold.wireText);
@@ -682,7 +682,7 @@ public final class JqNumber implements JqValue {
         }
     }
 
-    private static void appendDoubleBytes(BytOutput out, double d) {
+    private static void appendDoubleBytes(ByteOutput out, double d) {
         out.writeDouble(d);
     }
 
@@ -737,9 +737,9 @@ public final class JqNumber implements JqValue {
         if (v == 0) return 1;
         if (v == Long.MIN_VALUE) return 20;
         if (v < 0) {
-            return 1 + BytOutput.longDigitCount(-v);
+            return 1 + ByteOutput.longDigitCount(-v);
         }
-        return BytOutput.longDigitCount(v);
+        return ByteOutput.longDigitCount(v);
     }
 
     @Override

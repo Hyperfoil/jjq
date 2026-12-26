@@ -1,6 +1,6 @@
 package io.hyperfoil.tools.jjq.yaml;
 
-import io.hyperfoil.tools.jjq.value.BytOutput;
+import io.hyperfoil.tools.jjq.value.ByteOutput;
 import io.hyperfoil.tools.jjq.value.HybridPool;
 import io.hyperfoil.tools.jjq.value.JqArray;
 import io.hyperfoil.tools.jjq.value.JqBoolean;
@@ -135,11 +135,11 @@ final class YamlEmitter {
     }
 
     // ========================================================================
-    //  BytOutput / byte[] / OutputStream entry points (zero intermediate String)
+    //  ByteOutput / byte[] / OutputStream entry points (zero intermediate String)
     // ========================================================================
 
     static byte[] emitBytes(JqValue value, YamlEmitOptions options) {
-        BytOutput out = JqValues.acquireByteBufferFor(value.estimatedSizeInBytes());
+        ByteOutput out = JqValues.acquireByteBufferFor(value.estimatedSizeInBytes());
         boolean ok = false;
         try {
             emit(value, out, options);
@@ -151,7 +151,7 @@ final class YamlEmitter {
     }
 
     static void emit(JqValue value, OutputStream os, YamlEmitOptions options) throws IOException {
-        BytOutput out = JqValues.acquireByteBufferFor(value.estimatedSizeInBytes());
+        ByteOutput out = JqValues.acquireByteBufferFor(value.estimatedSizeInBytes());
         boolean written = false;
         try {
             emit(value, out, options);
@@ -162,7 +162,7 @@ final class YamlEmitter {
         }
     }
 
-    static void emit(JqValue value, BytOutput out, YamlEmitOptions options) {
+    static void emit(JqValue value, ByteOutput out, YamlEmitOptions options) {
         int start = out.size();
         new YamlEmitter(options).appendValueBytes(out, value, 0, false);
         if (out.size() == start || !endsWithNewline(out)) {
@@ -176,7 +176,7 @@ final class YamlEmitter {
         for (int i = 0; i < documents.size(); i++) {
             estimate += documents.get(i).estimatedSizeInBytes() + 4;
         }
-        BytOutput out = JqValues.acquireByteBufferFor(estimate);
+        ByteOutput out = JqValues.acquireByteBufferFor(estimate);
         boolean ok = false;
         try {
             emitAll(documents, out, options);
@@ -193,7 +193,7 @@ final class YamlEmitter {
         for (int i = 0; i < documents.size(); i++) {
             estimate += documents.get(i).estimatedSizeInBytes() + 4;
         }
-        BytOutput out = JqValues.acquireByteBufferFor(estimate);
+        ByteOutput out = JqValues.acquireByteBufferFor(estimate);
         boolean written = false;
         try {
             emitAll(documents, out, options);
@@ -204,7 +204,7 @@ final class YamlEmitter {
         }
     }
 
-    static void emitAll(List<JqValue> documents, BytOutput out, YamlEmitOptions options) {
+    static void emitAll(List<JqValue> documents, ByteOutput out, YamlEmitOptions options) {
         if (documents.isEmpty()) return;
         YamlEmitter emitter = new YamlEmitter(options);
         for (int i = 0; i < documents.size(); i++) {
@@ -217,7 +217,7 @@ final class YamlEmitter {
         }
     }
 
-    private static boolean endsWithNewline(BytOutput out) {
+    private static boolean endsWithNewline(ByteOutput out) {
         int sz = out.size();
         return sz > 0 && out.rawBytes()[sz - 1] == '\n';
     }
@@ -505,10 +505,10 @@ final class YamlEmitter {
     }
 
     // ========================================================================
-    //  BytOutput direct UTF-8 emission
+    //  ByteOutput direct UTF-8 emission
     // ========================================================================
 
-    private void appendValueBytes(BytOutput out, JqValue value, int indent, boolean flow) {
+    private void appendValueBytes(ByteOutput out, JqValue value, int indent, boolean flow) {
         if (value.isNull()) {
             out.writeBytes(NULL_BYTES);
         } else if (value.isBoolean()) {
@@ -539,7 +539,7 @@ final class YamlEmitter {
         }
     }
 
-    private static void appendNumberBytes(BytOutput out, JqNumber number) {
+    private static void appendNumberBytes(ByteOutput out, JqNumber number) {
         if (number.isLongBacked()) {
             out.writeLong(number.longValue());
             return;
@@ -556,7 +556,7 @@ final class YamlEmitter {
         }
     }
 
-    private void appendMappingBytes(BytOutput out, JqObject obj, int indent) {
+    private void appendMappingBytes(ByteOutput out, JqObject obj, int indent) {
         int size = obj.size();
         if (size == 0) {
             out.writeBytes(EMPTY_MAP_BYTES);
@@ -577,7 +577,7 @@ final class YamlEmitter {
         }
     }
 
-    private void appendSequenceBytes(BytOutput out, JqArray arr, int indent) {
+    private void appendSequenceBytes(ByteOutput out, JqArray arr, int indent) {
         int arrSize = arr.size();
         if (arrSize == 0) {
             out.writeBytes(EMPTY_SEQ_BYTES);
@@ -615,7 +615,7 @@ final class YamlEmitter {
         }
     }
 
-    private void appendFlowSequenceBytes(BytOutput out, JqArray arr) {
+    private void appendFlowSequenceBytes(ByteOutput out, JqArray arr) {
         out.writeByte('[');
         for (int i = 0; i < arr.size(); i++) {
             if (i > 0) out.writeBytes(COMMA_SPACE);
@@ -624,7 +624,7 @@ final class YamlEmitter {
         out.writeByte(']');
     }
 
-    private void appendFlowMappingBytes(BytOutput out, JqObject obj) {
+    private void appendFlowMappingBytes(ByteOutput out, JqObject obj) {
         out.writeByte('{');
         int size = obj.size();
         for (int k = 0; k < size; k++) {
@@ -636,7 +636,7 @@ final class YamlEmitter {
         out.writeByte('}');
     }
 
-    private static void indentBytes(BytOutput out, int indent) {
+    private static void indentBytes(ByteOutput out, int indent) {
         int rem = indent;
         while (rem > 64) {
             out.writeBytes(SPACE_BYTES);
@@ -645,7 +645,7 @@ final class YamlEmitter {
         if (rem > 0) out.writeBytes(SPACE_BYTES, 0, rem);
     }
 
-    private static void appendScalarBytes(BytOutput out, String s) {
+    private static void appendScalarBytes(ByteOutput out, String s) {
         if (YamlParser.parsesAsPlainString(s)) {
             out.writeUTF8(s);
             return;
@@ -653,7 +653,7 @@ final class YamlEmitter {
         appendQuotedBytes(out, s);
     }
 
-    private static void appendFlowScalarBytes(BytOutput out, String s) {
+    private static void appendFlowScalarBytes(ByteOutput out, String s) {
         if (isFlowPlain(s)) {
             out.writeUTF8(s);
             return;
@@ -661,7 +661,7 @@ final class YamlEmitter {
         appendQuotedBytes(out, s);
     }
 
-    private static void appendQuotedBytes(BytOutput out, String s) {
+    private static void appendQuotedBytes(ByteOutput out, String s) {
         out.writeByte('"');
         int len = s.length();
         int last = 0;
@@ -724,7 +724,7 @@ final class YamlEmitter {
         out.writeByte('"');
     }
 
-    private static void appendUnicodeEscapeBytes(BytOutput out, char c) {
+    private static void appendUnicodeEscapeBytes(ByteOutput out, char c) {
         out.writeByte('\\');
         out.writeByte('u');
         out.writeByte(HEX_BYTES[(c >>> 12) & 0xF]);
@@ -733,7 +733,7 @@ final class YamlEmitter {
         out.writeByte(HEX_BYTES[c & 0xF]);
     }
 
-    private static void writeUtf8Range(BytOutput out, String s, int start, int end) {
+    private static void writeUtf8Range(ByteOutput out, String s, int start, int end) {
         for (int i = start; i < end; i++) {
             char c = s.charAt(i);
             if (c < 0x80) {

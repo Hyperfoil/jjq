@@ -3,7 +3,7 @@ package io.hyperfoil.tools.jjq.jsonb;
 import io.hyperfoil.tools.jjq.mapper.DirectReader;
 import io.hyperfoil.tools.jjq.mapper.GeneratedMapping;
 import io.hyperfoil.tools.jjq.mapper.JqMapper;
-import io.hyperfoil.tools.jjq.value.BytOutput;
+import io.hyperfoil.tools.jjq.value.ByteOutput;
 import io.hyperfoil.tools.jjq.value.JqValue;
 import jakarta.json.bind.JsonbConfig;
 import jakarta.json.bind.JsonbException;
@@ -70,7 +70,7 @@ class JjqJsonbBufferAndFastPathTest {
         }
 
         @Override
-        public void appendJsonBytes(Item instance, BytOutput out, JqMapper mapper) {
+        public void appendJsonBytes(Item instance, ByteOutput out, JqMapper mapper) {
             byteCalls.incrementAndGet();
             out.writeAsciiString("{\"id\":");
             if (instance.getId() == null) out.writeNull();
@@ -112,7 +112,7 @@ class JjqJsonbBufferAndFastPathTest {
     @Test
     void writeToBufferHandlesNullObjectsListsFormattingStrictIjsonAndCharsets() {
         try (JjqJsonb jsonb = (JjqJsonb) new JjqJsonbBuilder().build()) {
-            BytOutput out = new BytOutput(64);
+            ByteOutput out = new ByteOutput(64);
             jsonb.writeToBuffer(null, out);
             assertEquals("null", new String(out.toByteArray(), StandardCharsets.UTF_8));
 
@@ -129,7 +129,7 @@ class JjqJsonbBufferAndFastPathTest {
 
         try (JjqJsonb pretty = (JjqJsonb) new JjqJsonbBuilder()
                 .withConfig(new JsonbConfig().withFormatting(true)).build()) {
-            BytOutput out = new BytOutput(64);
+            ByteOutput out = new ByteOutput(64);
             pretty.writeToBuffer(new Item(1L, "Ada"), out);
             String rendered = new String(out.toByteArray(), StandardCharsets.UTF_8);
             assertTrue(rendered.contains("\n"), "pretty output must include newlines: " + rendered);
@@ -137,7 +137,7 @@ class JjqJsonbBufferAndFastPathTest {
 
         try (JjqJsonb strict = (JjqJsonb) new JjqJsonbBuilder()
                 .withConfig(new JsonbConfig().withStrictIJSON(true)).build()) {
-            BytOutput out = new BytOutput(64);
+            ByteOutput out = new ByteOutput(64);
             assertThrows(JsonbException.class, () -> strict.writeToBuffer("scalar", out));
             strict.writeToBuffer(new Item(1L, "Ada"), out);
             assertEquals("{\"id\":1,\"name\":\"Ada\"}",
@@ -146,7 +146,7 @@ class JjqJsonbBufferAndFastPathTest {
 
         try (JjqJsonb latin1 = (JjqJsonb) new JjqJsonbBuilder()
                 .withConfig(new JsonbConfig().withEncoding("ISO-8859-1")).build()) {
-            BytOutput out = new BytOutput(64);
+            ByteOutput out = new ByteOutput(64);
             latin1.writeToBuffer(new Item(1L, "caf\u00e9"), out);
             assertEquals("{\"id\":1,\"name\":\"caf\u00e9\"}",
                     new String(out.toByteArray(), StandardCharsets.ISO_8859_1));
@@ -189,7 +189,7 @@ class JjqJsonbBufferAndFastPathTest {
             assertEquals(0, jsonb.activeDirectListReaderCount());
             assertEquals(0, jsonb.activeDirectArrayReaderCount());
 
-            BytOutput out = new BytOutput(64);
+            ByteOutput out = new ByteOutput(64);
             jsonb.writeToBuffer(List.of(new Item(1L, "Ada"), new Item(2L, "Grace")), out);
             assertEquals(2, mapping.byteCalls.get());
             assertEquals("[{\"id\":1,\"name\":\"Ada\"},{\"id\":2,\"name\":\"Grace\"}]",
@@ -222,7 +222,7 @@ class JjqJsonbBufferAndFastPathTest {
                     .withConfig(cfg)
                     .withGeneratedFastPaths(List.of(mapping), List.of(reader), Map.of(), Map.of())
                     .build()) {
-                BytOutput out = new BytOutput(64);
+                ByteOutput out = new ByteOutput(64);
                 jsonb.writeToBuffer(new Item(1L, null), out);
                 assertEquals(0, mapping.byteCalls.get(),
                         "generated mapping must be bypassed for config " + cfg.getAsMap());

@@ -10,7 +10,7 @@ import io.hyperfoil.tools.jjq.mapper.JqMapperException;
 import io.hyperfoil.tools.jjq.mapper.SerializationSchema;
 import io.hyperfoil.tools.jjq.mapper.TypeConverter;
 import io.hyperfoil.tools.jjq.quarkus.runtime.JjqJsonbGeneratedRegistry;
-import io.hyperfoil.tools.jjq.value.BytOutput;
+import io.hyperfoil.tools.jjq.value.ByteOutput;
 import io.hyperfoil.tools.jjq.value.JqValue;
 import io.hyperfoil.tools.jjq.value.JqValues;
 import io.quarkus.arc.Unremovable;
@@ -44,7 +44,7 @@ import java.util.Set;
  * coexists with {@code quarkus-rest-jsonb}.
  *
  * <p>Emits zero-reflection {@link GeneratedMapping} subclasses (direct getter
- * calls, packed {@link BytOutput} key stores, JSON-B {@code NON_NULL} and
+ * calls, packed {@link ByteOutput} key stores, JSON-B {@code NON_NULL} and
  * {@code .0} float/double semantics) and {@link DirectReader} subclasses
  * (document-order POJO setter binding plus {@code List<E>}/{@code E[]} wrappers),
  * wired via a generated {@link JjqJsonbGeneratedRegistry} singleton bean.
@@ -58,44 +58,44 @@ final class JsonbBytecodeGenerator {
             "io.hyperfoil.tools.jjq.quarkus.runtime.JjqJsonbGeneratedRegistryImpl";
 
     private static final MethodDesc M_WRITE_BYTE =
-            MethodDesc.of(BytOutput.class, "writeByte", void.class, int.class);
+            MethodDesc.of(ByteOutput.class, "writeByte", void.class, int.class);
     private static final MethodDesc M_WRITE_NULL =
-            MethodDesc.of(BytOutput.class, "writeNull", void.class);
+            MethodDesc.of(ByteOutput.class, "writeNull", void.class);
     private static final MethodDesc M_WRITE_TRUE =
-            MethodDesc.of(BytOutput.class, "writeTrue", void.class);
+            MethodDesc.of(ByteOutput.class, "writeTrue", void.class);
     private static final MethodDesc M_WRITE_FALSE =
-            MethodDesc.of(BytOutput.class, "writeFalse", void.class);
+            MethodDesc.of(ByteOutput.class, "writeFalse", void.class);
     private static final MethodDesc M_WRITE_LONG =
-            MethodDesc.of(BytOutput.class, "writeLong", void.class, long.class);
+            MethodDesc.of(ByteOutput.class, "writeLong", void.class, long.class);
     private static final MethodDesc M_WRITE_DOUBLE =
-            MethodDesc.of(BytOutput.class, "writeDouble", void.class, double.class);
+            MethodDesc.of(ByteOutput.class, "writeDouble", void.class, double.class);
     private static final MethodDesc M_WRITE_JAVA_DOUBLE =
-            MethodDesc.of(BytOutput.class, "writeJavaDouble", void.class, double.class);
+            MethodDesc.of(ByteOutput.class, "writeJavaDouble", void.class, double.class);
     private static final MethodDesc M_WRITE_JAVA_FLOAT =
-            MethodDesc.of(BytOutput.class, "writeJavaFloat", void.class, float.class);
+            MethodDesc.of(ByteOutput.class, "writeJavaFloat", void.class, float.class);
     private static final MethodDesc M_WRITE_JSON_STRING =
-            MethodDesc.of(BytOutput.class, "writeJsonString", void.class, String.class);
+            MethodDesc.of(ByteOutput.class, "writeJsonString", void.class, String.class);
     private static final MethodDesc M_WRITE_KEY4_1 =
-            MethodDesc.of(BytOutput.class, "writeKey4", void.class, int.class);
+            MethodDesc.of(ByteOutput.class, "writeKey4", void.class, int.class);
     private static final MethodDesc M_WRITE_KEY4_2 =
-            MethodDesc.of(BytOutput.class, "writeKey4", void.class, int.class, int.class, int.class);
+            MethodDesc.of(ByteOutput.class, "writeKey4", void.class, int.class, int.class, int.class);
     private static final MethodDesc M_WRITE_KEY8_1 =
-            MethodDesc.of(BytOutput.class, "writeKey8", void.class, long.class);
+            MethodDesc.of(ByteOutput.class, "writeKey8", void.class, long.class);
     private static final MethodDesc M_WRITE_KEY8_2 =
-            MethodDesc.of(BytOutput.class, "writeKey8", void.class, long.class, long.class, int.class);
+            MethodDesc.of(ByteOutput.class, "writeKey8", void.class, long.class, long.class, int.class);
     private static final MethodDesc M_WRITE_KEY_BYTES =
-            MethodDesc.of(BytOutput.class, "writeKey", void.class, byte[].class);
+            MethodDesc.of(ByteOutput.class, "writeKey", void.class, byte[].class);
     private static final MethodDesc M_JSON_KEY_BYTES =
             MethodDesc.of(GeneratedMapping.class, "jsonKeyBytes", byte[].class, String.class);
     private static final MethodDesc M_JSON_KEY_PREFIXED_BYTES =
             MethodDesc.of(GeneratedMapping.class, "jsonKeyPrefixedBytes", byte[].class, String.class, char.class);
 
     private static final MethodDesc M_MAPPER_APPEND_BYTES =
-            MethodDesc.of(JqMapper.class, "appendJsonBytes", void.class, Object.class, BytOutput.class);
+            MethodDesc.of(JqMapper.class, "appendJsonBytes", void.class, Object.class, ByteOutput.class);
     private static final MethodDesc M_MAPPER_APPEND_ARRAY_BYTES =
-            MethodDesc.of(JqMapper.class, "appendJsonArrayBytes", void.class, Collection.class, BytOutput.class);
+            MethodDesc.of(JqMapper.class, "appendJsonArrayBytes", void.class, Collection.class, ByteOutput.class);
     private static final MethodDesc M_MAPPER_APPEND_MAP_BYTES =
-            MethodDesc.of(JqMapper.class, "appendJsonMapBytes", void.class, Map.class, BytOutput.class);
+            MethodDesc.of(JqMapper.class, "appendJsonMapBytes", void.class, Map.class, ByteOutput.class);
     private static final MethodDesc M_MAPPER_APPEND_SB =
             MethodDesc.of(JqMapper.class, "appendJson", void.class, Object.class, StringBuilder.class);
 
@@ -377,7 +377,7 @@ final class JsonbBytecodeGenerator {
             cc.method("appendJsonBytes", mc -> {
                 mc.returning(void.class);
                 var rawObj = mc.parameter("instance", Object.class);
-                var out = mc.parameter("out", BytOutput.class);
+                var out = mc.parameter("out", ByteOutput.class);
                 var mapper = mc.parameter("mapper", JqMapper.class);
                 mc.body(bc -> {
                     LocalVar obj = bc.localVar("obj", bc.cast(rawObj, type));
@@ -821,14 +821,14 @@ final class JsonbBytecodeGenerator {
     }
 
     private static byte[] jsonKeyBytes(String key) {
-        BytOutput out = new BytOutput(key.length() * 3 + 3);
+        ByteOutput out = new ByteOutput(key.length() * 3 + 3);
         JqValues.appendJsonString(out, key);
         out.writeByte(':');
         return out.toByteArray();
     }
 
     private static byte[] jsonKeyPrefixedBytes(String key, char prefix) {
-        BytOutput out = new BytOutput(key.length() * 3 + 4);
+        ByteOutput out = new ByteOutput(key.length() * 3 + 4);
         out.writeByte(prefix);
         JqValues.appendJsonString(out, key);
         out.writeByte(':');

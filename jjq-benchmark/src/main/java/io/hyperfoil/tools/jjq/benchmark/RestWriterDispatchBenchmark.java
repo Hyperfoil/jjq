@@ -5,7 +5,7 @@ import io.hyperfoil.tools.jjq.jakarta.JqMappedMessageBodyWriter;
 import io.hyperfoil.tools.jjq.mapper.JqMapped;
 import io.hyperfoil.tools.jjq.mapper.JqMapper;
 import io.hyperfoil.tools.jjq.mapper.JqType;
-import io.hyperfoil.tools.jjq.value.BytOutput;
+import io.hyperfoil.tools.jjq.value.ByteOutput;
 import org.openjdk.jmh.annotations.*;
 
 import java.lang.reflect.ParameterizedType;
@@ -52,7 +52,7 @@ public class RestWriterDispatchBenchmark {
     private Type mapOfUsers;
     private List<UserDto> users;
     private List<KindFamily> family;
-    private BytOutput out;
+    private ByteOutput out;
 
     @Setup
     public void setup() {
@@ -71,7 +71,7 @@ public class RestWriterDispatchBenchmark {
         for (int i = 0; i < 3; i++) users.add(new UserDto("u" + i, i, true));
         family = new ArrayList<>();
         for (int i = 0; i < 3; i++) family.add(new KindA("A", "x" + i));
-        out = new BytOutput(64);
+        out = new ByteOutput(64);
     }
 
     // ---- handlesType (the per-response writability verdict) ----

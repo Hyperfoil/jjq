@@ -1,6 +1,6 @@
 package io.hyperfoil.tools.jjq;
 
-import io.hyperfoil.tools.jjq.value.BytOutput;
+import io.hyperfoil.tools.jjq.value.ByteOutput;
 import io.hyperfoil.tools.jjq.value.JqArray;
 import io.hyperfoil.tools.jjq.value.JqNull;
 import io.hyperfoil.tools.jjq.value.JqValue;
@@ -54,7 +54,7 @@ class OnDemandPlanTest {
                     () -> program.applyAll(json), "applyAll must throw: " + expr);
             assertEquals(eagerErr.getClass(), allErr.getClass(), "applyAll class for " + expr);
             assertEquals(eagerErr.getMessage(), allErr.getMessage(), "applyAll message for " + expr);
-            BytOutput out = new BytOutput(32);
+            ByteOutput out = new ByteOutput(32);
             RuntimeException bytesErr = assertThrows(RuntimeException.class,
                     () -> program.applyToBytes(json, out), "applyToBytes must throw: " + expr);
             assertEquals(eagerErr.getClass(), bytesErr.getClass(), "applyToBytes class for " + expr);
@@ -66,7 +66,7 @@ class OnDemandPlanTest {
         assertEquals(expected, actual, "applyAll value mismatch for: " + expr);
         assertEquals(serializeAll(expected), serializeAll(actual), "applyAll JSON mismatch for: " + expr);
 
-        BytOutput out = new BytOutput(32);
+        ByteOutput out = new ByteOutput(32);
         program.applyToBytes(json, out);
         assertEquals(serializeAll(expected), new String(out.toByteArray(), StandardCharsets.UTF_8),
                 "applyToBytes mismatch for: " + expr);
@@ -89,7 +89,7 @@ class OnDemandPlanTest {
         assertEquals(eager.getClass(), bytesErr.getClass(), "applyAll class for " + expr);
         assertEquals(eager.getMessage(), bytesErr.getMessage(), "applyAll message for " + expr);
 
-        BytOutput out = new BytOutput(32);
+        ByteOutput out = new ByteOutput(32);
         RuntimeException outErr = assertThrows(RuntimeException.class,
                 () -> program.applyToBytes(bytes, out), "applyToBytes must throw: " + expr);
         assertEquals(eager.getClass(), outErr.getClass(), "applyToBytes class for " + expr);
@@ -110,7 +110,7 @@ class OnDemandPlanTest {
         } catch (RuntimeException ex) {
             expectedErr = ex;
         }
-        BytOutput out = new BytOutput(64);
+        ByteOutput out = new ByteOutput(64);
         RuntimeException actualErr = null;
         try {
             if (strictOptions == null) {
@@ -319,7 +319,7 @@ class OnDemandPlanTest {
                     // Invalid JSON must roll back cleanly and match VM errors.
                     RuntimeException eager = assertThrows(RuntimeException.class,
                             () -> program.applyAll(JqValues.parse(bytes)), "VM throw: " + expr + " / " + json);
-                    BytOutput out = new BytOutput(32);
+                    ByteOutput out = new ByteOutput(32);
                     RuntimeException fast = assertThrows(RuntimeException.class,
                             () -> program.applyToBytes(bytes, out), "fast throw: " + expr + " / " + json);
                     assertEquals(eager.getClass(), fast.getClass());
@@ -377,7 +377,7 @@ class OnDemandPlanTest {
                             () -> program.applyAll(bytes), "applyAll must throw: " + expr + " / " + json);
                     assertEquals(eager.getClass(), fromAll.getClass());
                     assertEquals(eager.getMessage(), fromAll.getMessage());
-                    BytOutput out = new BytOutput(64);
+                    ByteOutput out = new ByteOutput(64);
                     RuntimeException fromBytes = assertThrows(RuntimeException.class,
                             () -> program.applyToBytes(bytes, out), "applyToBytes must throw: " + expr + " / " + json);
                     assertEquals(eager.getClass(), fromBytes.getClass());
@@ -396,7 +396,7 @@ class OnDemandPlanTest {
         // escaped key and forces fallback; the whole document must roll back.
         String json = "{\"items\":[{\"a\":1},{\"\\u0061\":2},{\"a\":3}]}";
         JqProgram program = JqProgram.compile(".items[] | .a");
-        BytOutput out = new BytOutput(64);
+        ByteOutput out = new ByteOutput(64);
         out.writeBytes("PRE".getBytes(StandardCharsets.UTF_8));
         program.applyToBytes(utf8(json), out);
         assertEquals("PRE\n1\n2\n3", new String(out.toByteArray(), StandardCharsets.UTF_8));
@@ -407,7 +407,7 @@ class OnDemandPlanTest {
         JqProgram badProg = JqProgram.compile(".items[] | .a");
         RuntimeException eager = assertThrows(RuntimeException.class,
                 () -> badProg.applyAll(JqValues.parse(utf8(bad))));
-        BytOutput out2 = new BytOutput(64);
+        ByteOutput out2 = new ByteOutput(64);
         out2.writeBytes("KEEP".getBytes(StandardCharsets.UTF_8));
         RuntimeException fast = assertThrows(RuntimeException.class,
                 () -> badProg.applyToBytes(utf8(bad), out2));
@@ -450,7 +450,7 @@ class OnDemandPlanTest {
             assertEquals(expectedText, serializeAll(streamed), "applyStream mismatch: " + expr);
 
             // Direct stream bytes parity.
-            BytOutput out = new BytOutput(64);
+            ByteOutput out = new ByteOutput(64);
             program.applyStreamToBytes(new ChunkedInputStream(bytes, 5), out);
             assertEquals(expectedText, new String(out.toByteArray(), StandardCharsets.UTF_8),
                     "applyStreamToBytes mismatch: " + expr);
@@ -458,7 +458,7 @@ class OnDemandPlanTest {
             // Strict TRUST_UNIQUE fast path parity.
             ParseOptions trustUnique = ParseOptions.defaults()
                     .withDuplicatePolicy(ParseOptions.DuplicatePolicy.TRUST_UNIQUE);
-            BytOutput strictOut = new BytOutput(64);
+            ByteOutput strictOut = new ByteOutput(64);
             program.applyStreamStrictToBytes(new ChunkedInputStream(bytes, 3), trustUnique, strictOut);
             assertEquals(expectedText, new String(strictOut.toByteArray(), StandardCharsets.UTF_8),
                     "applyStreamStrictToBytes TRUST_UNIQUE mismatch: " + expr);
@@ -471,13 +471,13 @@ class OnDemandPlanTest {
         for (JqValue input : ((JqArray) JqValues.parse(array)).arrayValue()) {
             expected.addAll(items.applyAll(input));
         }
-        BytOutput out = new BytOutput(64);
+        ByteOutput out = new ByteOutput(64);
         items.applyArrayStreamToBytes(new ChunkedInputStream(array, 4), out);
         assertEquals(serializeAll(expected), new String(out.toByteArray(), StandardCharsets.UTF_8));
 
         ParseOptions tu = ParseOptions.defaults()
                 .withDuplicatePolicy(ParseOptions.DuplicatePolicy.TRUST_UNIQUE);
-        BytOutput strictOut = new BytOutput(64);
+        ByteOutput strictOut = new ByteOutput(64);
         items.applyArrayStreamStrictToBytes(new ChunkedInputStream(array, 6), tu, strictOut);
         assertEquals(serializeAll(expected), new String(strictOut.toByteArray(), StandardCharsets.UTF_8));
     }
@@ -497,7 +497,7 @@ class OnDemandPlanTest {
             List<JqValue> expected = p.applyAll(JqValues.parseStrict(bytes, trustUnique));
             String expectedText = serializeAll(expected);
             assertEquals(expected, p.applyAllStrict(bytes, trustUnique));
-            BytOutput out = new BytOutput(32);
+            ByteOutput out = new ByteOutput(32);
             p.applyStrictToBytes(bytes, trustUnique, out);
             assertEquals(expectedText, new String(out.toByteArray(), StandardCharsets.UTF_8),
                     "strict bytes mismatch: " + expr);
@@ -507,7 +507,7 @@ class OnDemandPlanTest {
         // falls back to full strict parse and reports the exact error.
         byte[] dup = utf8("{\"a\":1,\"a\":2}");
         JqProgram field = JqProgram.compile(".a");
-        BytOutput rejected = new BytOutput(32);
+        ByteOutput rejected = new ByteOutput(32);
         RuntimeException eager = assertThrows(RuntimeException.class,
                 () -> JqValues.parseStrict(dup, ParseOptions.defaults()));
         RuntimeException strictErr = assertThrows(RuntimeException.class,
@@ -520,7 +520,7 @@ class OnDemandPlanTest {
         byte[] bad = utf8("{\"a\":1,}");
         RuntimeException badEager = assertThrows(RuntimeException.class,
                 () -> JqValues.parseStrict(bad, trustUnique));
-        BytOutput badOut = new BytOutput(32);
+        ByteOutput badOut = new ByteOutput(32);
         RuntimeException badFast = assertThrows(RuntimeException.class,
                 () -> field.applyStrictToBytes(bad, trustUnique, badOut));
         assertEquals(badEager.getClass(), badFast.getClass());
@@ -530,7 +530,7 @@ class OnDemandPlanTest {
         // Strict stream with malformed later record leaves earlier bytes intact
         // and throws the exact strict parse error.
         byte[] nd = utf8("{\"a\":1}\n{\"a\":}\n");
-        BytOutput streamOut = new BytOutput(32);
+        ByteOutput streamOut = new ByteOutput(32);
         RuntimeException streamErr = assertThrows(RuntimeException.class,
                 () -> field.applyStreamStrictToBytes(new ByteArrayInputStream(nd), trustUnique, streamOut));
         assertNotNull(streamErr.getMessage());
@@ -546,12 +546,12 @@ class OnDemandPlanTest {
         JqProgram program = JqProgram.compile(".items[] | .a");
         List<JqValue> expected = program.applyAll(buffer, prefix.length(), json.length());
         assertEquals("[1, 2]", expected.toString());
-        BytOutput out = new BytOutput(64);
+        ByteOutput out = new ByteOutput(64);
         out.writeBytes("OLD".getBytes(StandardCharsets.UTF_8));
         program.applyToBytes(buffer, prefix.length(), json.length(), out);
         assertEquals("OLD\n1\n2", new String(out.toByteArray(), StandardCharsets.UTF_8));
 
-        BytOutput strictOut = new BytOutput(64);
+        ByteOutput strictOut = new ByteOutput(64);
         ParseOptions tu = ParseOptions.defaults()
                 .withDuplicatePolicy(ParseOptions.DuplicatePolicy.TRUST_UNIQUE);
         program.applyStrictToBytes(buffer, prefix.length(), json.length(), tu, strictOut);
@@ -568,14 +568,14 @@ class OnDemandPlanTest {
             for (ParseOptions opts : new ParseOptions[]{null, trustUnique}) {
                 assertStreamBytesParity(wrap, num, chunk, opts);
             }
-            BytOutput out = new BytOutput(32);
+            ByteOutput out = new ByteOutput(32);
             wrap.applyStreamToBytes(new ChunkedInputStream(num, chunk), out);
             assertEquals("{\"v\":123456}", new String(out.toByteArray(), StandardCharsets.UTF_8));
             byte[] exp = utf8("1e10\n");
             for (ParseOptions opts : new ParseOptions[]{null, trustUnique}) {
                 assertStreamBytesParity(wrap, exp, chunk, opts);
             }
-            BytOutput expOut = new BytOutput(32);
+            ByteOutput expOut = new ByteOutput(32);
             wrap.applyStreamToBytes(new ChunkedInputStream(exp, chunk), expOut);
             assertEquals("{\"v\":10000000000}", new String(expOut.toByteArray(), StandardCharsets.UTF_8));
         }
@@ -586,10 +586,10 @@ class OnDemandPlanTest {
                 assertStreamBytesParity(literal, bytes, chunk, null);
                 assertStreamBytesParity(literal, bytes, chunk, trustUnique);
             }
-            BytOutput lenientOut = new BytOutput(16);
+            ByteOutput lenientOut = new ByteOutput(16);
             literal.applyStreamToBytes(new ChunkedInputStream(bytes, 1), lenientOut);
             assertEquals("1", new String(lenientOut.toByteArray(), StandardCharsets.UTF_8), input);
-            BytOutput strictOut = new BytOutput(16);
+            ByteOutput strictOut = new ByteOutput(16);
             assertThrows(IllegalArgumentException.class,
                     () -> literal.applyStreamStrictToBytes(new ChunkedInputStream(bytes, 1),
                             trustUnique, strictOut));
@@ -622,7 +622,7 @@ class OnDemandPlanTest {
         }
         assertStreamBytesParity(JqProgram.compile(".a | tostring"), utf8(body), 64, trustUnique);
         assertStreamBytesParity(JqProgram.compile("."), utf8(body), 64, trustUnique);
-        BytOutput out = new BytOutput(16);
+        ByteOutput out = new ByteOutput(16);
         IllegalArgumentException err = assertThrows(IllegalArgumentException.class,
                 () -> field.applyStreamStrictToBytes(new ChunkedInputStream(utf8(body), 64),
                         trustUnique, out));
@@ -672,7 +672,7 @@ class OnDemandPlanTest {
                 .withDuplicatePolicy(ParseOptions.DuplicatePolicy.TRUST_UNIQUE);
         JqProgram p = JqProgram.compile(".a");
         ChunkedInputStream in = new ChunkedInputStream(all, 16);
-        BytOutput out = new BytOutput(64);
+        ByteOutput out = new ByteOutput(64);
         RuntimeException err = assertThrows(IllegalArgumentException.class,
                 () -> p.applyStreamStrictToBytes(in, trustUnique, out));
         assertEquals("Invalid number at line 1, column 6: expected a valid JSON number but found '}'", err.getMessage());
@@ -684,7 +684,7 @@ class OnDemandPlanTest {
         for (int i = 0; i < 200; i++) valid.append("{\"a\":").append(i).append("}\n");
         byte[] validBytes = utf8(valid.toString());
         ChunkedInputStream validIn = new ChunkedInputStream(validBytes, 16);
-        BytOutput validOut = new BytOutput(64);
+        ByteOutput validOut = new ByteOutput(64);
         p.applyStreamToBytes(validIn, validOut);
         String expected = "1\n" + joinRange(0, 200);
         assertEquals(expected, new String(validOut.toByteArray(), StandardCharsets.UTF_8));
@@ -771,7 +771,7 @@ class OnDemandPlanTest {
                 assertStreamBytesParity(field, midBom, chunk, opts);
             }
         }
-        BytOutput out = new BytOutput(32);
+        ByteOutput out = new ByteOutput(32);
         field.applyStreamToBytes(new ChunkedInputStream(midBom, 1), out);
         assertEquals("1\nnull\n2", new String(out.toByteArray(), StandardCharsets.UTF_8));
 

@@ -1,6 +1,6 @@
 package io.hyperfoil.tools.jjq.vector;
 
-import io.hyperfoil.tools.jjq.value.BytOutput;
+import io.hyperfoil.tools.jjq.value.ByteOutput;
 import io.hyperfoil.tools.jjq.value.JsonEscapeCopyKernel;
 import org.junit.jupiter.api.Test;
 
@@ -17,8 +17,8 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
 /**
  * Differential pin for the vector escape-copy kernel (#1B): every shape
  * must agree byte-for-byte with a scalar oracle mirroring the byte-level
- * scanner in {@code BytOutput.escapeWindowBytes}, plus an end-to-end run
- * through {@link BytOutput} itself with the kernel discovered via
+ * scanner in {@code ByteOutput.escapeWindowBytes}, plus an end-to-end run
+ * through {@link ByteOutput} itself with the kernel discovered via
  * ServiceLoader (jjq-vector's test classpath carries the registration).
  */
 class VectorEscapeCopyKernelTest {
@@ -27,7 +27,7 @@ class VectorEscapeCopyKernelTest {
 
     private final VectorEscapeCopyKernel kernel = new VectorEscapeCopyKernel();
 
-    /** Scalar oracle mirroring BytOutput's byte-level scanner exactly. */
+    /** Scalar oracle mirroring ByteOutput's byte-level scanner exactly. */
     private static int oracleCopy(byte[] a, int start, int end) {
         for (int i = start; i < end; i++) {
             if (a[i] == '?') return -1; // encode unverifiable: same rule
@@ -83,14 +83,14 @@ class VectorEscapeCopyKernelTest {
     }
 
     @Test
-    void bytOutputDiscoversTheKernel() throws Exception {
-        // BytOutput loads the kernel once at class-init; the test classpath
+    void byteOutputDiscoversTheKernel() throws Exception {
+        // ByteOutput loads the kernel once at class-init; the test classpath
         // carries jjq-vector's registration, so the dispatch must find it.
-        Field field = BytOutput.class.getDeclaredField("ESCAPE_KERNEL");
+        Field field = ByteOutput.class.getDeclaredField("ESCAPE_KERNEL");
         field.setAccessible(true);
         Object loaded = field.get(null);
         assertTrue(loaded instanceof VectorEscapeCopyKernel,
-                "BytOutput.ESCAPE_KERNEL should resolve to the vector kernel on this classpath");
+                "ByteOutput.ESCAPE_KERNEL should resolve to the vector kernel on this classpath");
     }
 
     @Test
@@ -106,7 +106,7 @@ class VectorEscapeCopyKernelTest {
     private void assertEscapeUtf16MatchesOracle(String s) {
         // Build UTF-16LE manually: getBytes(UTF_16LE) replaces lone
         // surrogates with U+FFFD, and the kernel's contract covers the
-        // faithful encoding (BytOutput gates surrogate strings away from
+        // faithful encoding (ByteOutput gates surrogate strings away from
         // this route in production).
         byte[] utf16 = new byte[s.length() * 2];
         for (int i = 0; i < s.length(); i++) {
@@ -376,8 +376,8 @@ class VectorEscapeCopyKernelTest {
 
     @Test
     void escapeJsonToBytesShortVectorRangeEndToEnd() throws Exception {
-        bytOutputDiscoversTheKernel();
-        // Covers 16..63 chars (ShortVector char-scratch path in BytOutput)
+        byteOutputDiscoversTheKernel();
+        // Covers 16..63 chars (ShortVector char-scratch path in ByteOutput)
         String[] cases = {
                 "Hero 100 alternative name",           // 25 chars
                 "https://example.com/hero-100.jpg",    // 32 chars
@@ -394,14 +394,14 @@ class VectorEscapeCopyKernelTest {
                 "a".repeat(63),
         };
         for (String s : cases) {
-            BytOutput out = new BytOutput(64);
+            ByteOutput out = new ByteOutput(64);
             out.writeJsonString(s);
             byte[] actual = out.toByteArray();
             StringBuilder sb = new StringBuilder("\"");
             io.hyperfoil.tools.jjq.value.JqString.escapeJson(s, sb);
             sb.append('"');
             // Compare via independent oracle for lone-surrogate fidelity
-            BytOutput scalarCheck = new BytOutput(64);
+            ByteOutput scalarCheck = new ByteOutput(64);
             System.setProperty("jjq.vector.enabled", "false");
             VectorKernels.refreshEnabled();
             try {
@@ -415,7 +415,7 @@ class VectorEscapeCopyKernelTest {
     }
     @Test
     void disabledKernelMultiWindowMatchesEnabledOutput() throws Exception {
-        bytOutputDiscoversTheKernel();
+        byteOutputDiscoversTheKernel();
         String[] cases = {
                 "a".repeat(12000),
                 "a".repeat(237) + "\"" + "b".repeat(12000),
@@ -424,21 +424,21 @@ class VectorEscapeCopyKernelTest {
                 "x".repeat(8191) + "\uD83D\uDE00" + "y".repeat(5000),
         };
         for (String s : cases) {
-            BytOutput enabled = new BytOutput(64);
+            ByteOutput enabled = new ByteOutput(64);
             enabled.writeJsonString(s);
             byte[] enabledQuoted = enabled.toByteArray();
-            BytOutput enabledBody = new BytOutput(64);
+            ByteOutput enabledBody = new ByteOutput(64);
             enabledBody.escapeJsonToBytes(s);
             byte[] enabledBodyBytes = enabledBody.toByteArray();
 
             System.setProperty("jjq.vector.enabled", "false");
             VectorKernels.refreshEnabled();
             try {
-                BytOutput disabled = new BytOutput(64);
+                ByteOutput disabled = new ByteOutput(64);
                 disabled.writeJsonString(s);
                 assertArrayEquals(enabledQuoted, disabled.toByteArray(),
                         () -> "quoted mismatch at length " + s.length());
-                BytOutput disabledBody = new BytOutput(64);
+                ByteOutput disabledBody = new ByteOutput(64);
                 disabledBody.escapeJsonToBytes(s);
                 assertArrayEquals(enabledBodyBytes, disabledBody.toByteArray(),
                         () -> "body mismatch at length " + s.length());
@@ -450,12 +450,12 @@ class VectorEscapeCopyKernelTest {
     }
 
     // ------------------------------------------------------------------
-    // End-to-end through BytOutput with the kernel on the classpath
+    // End-to-end through ByteOutput with the kernel on the classpath
     // ------------------------------------------------------------------
 
     @Test
     void escapeJsonToBytesMatchesOracleEndToEnd() throws Exception {
-        bytOutputDiscoversTheKernel();
+        byteOutputDiscoversTheKernel();
         String[] values = {
                 "x".repeat(64), // at the dispatch cutoff
                 "x".repeat(65),
@@ -477,7 +477,7 @@ class VectorEscapeCopyKernelTest {
                 "quote\"in\"the\"middle of a longer string value for the kernel path",
         };
         for (String s : values) {
-            BytOutput out = new BytOutput(64);
+            ByteOutput out = new ByteOutput(64);
             out.escapeJsonToBytes(s);
             assertArrayEquals(oracleEscape(s.toCharArray(), 0, s.length()),
                     out.toByteArray(), () -> "end-to-end mismatch, len=" + s.length());
@@ -531,7 +531,7 @@ class VectorEscapeCopyKernelTest {
         assertTrue(tConsumed <= 200 && tWritten <= tightDst.length);
         assertArrayEquals(oracleEscape(ctrlChars, 0, tConsumed), Arrays.copyOf(tightDst, tWritten));
 
-        // End-to-end BytOutput on 100% control chars + surrogate pairs on 32/8192 boundaries
+        // End-to-end ByteOutput on 100% control chars + surrogate pairs on 32/8192 boundaries
         String[] edgeStrings = {
                 allCtrl,
                 "\u0000".repeat(9000), // multi-window 6x expansion
@@ -544,11 +544,11 @@ class VectorEscapeCopyKernelTest {
         };
         for (String s : edgeStrings) {
             byte[] expectedBody = oracleEscape(s.toCharArray(), 0, s.length());
-            BytOutput out1 = new BytOutput(32);
+            ByteOutput out1 = new ByteOutput(32);
             out1.escapeJsonToBytes(s);
             assertArrayEquals(expectedBody, out1.toByteArray(), "escapeJsonToBytes len=" + s.length());
 
-            BytOutput out2 = new BytOutput(32);
+            ByteOutput out2 = new ByteOutput(32);
             out2.writeJsonString(s);
             byte[] expectedQuoted = new byte[expectedBody.length + 2];
             expectedQuoted[0] = '"';
@@ -590,7 +590,7 @@ class VectorEscapeCopyKernelTest {
             }
             String s = sb.toString();
             byte[] expectedBody = oracleEscape(s.toCharArray(), 0, s.length());
-            BytOutput o = new BytOutput(32);
+            ByteOutput o = new ByteOutput(32);
             boolean esc = o.escapeJsonToBytes(s);
             assertArrayEquals(expectedBody, o.toByteArray(), "fuzz trial=" + trial + " len=" + len);
             boolean expEsc = false;
@@ -603,7 +603,7 @@ class VectorEscapeCopyKernelTest {
             }
             assertEquals(expEsc, esc, "fuzz escaped flag trial=" + trial);
 
-            BytOutput oq = new BytOutput(32);
+            ByteOutput oq = new ByteOutput(32);
             oq.writeJsonString(s);
             byte[] quoted = oq.toByteArray();
             assertEquals('"', quoted[0]);

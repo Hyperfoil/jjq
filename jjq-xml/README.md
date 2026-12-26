@@ -64,10 +64,10 @@ anything else (`001`, `1.2.3`, version strings) stays a string.
 String xml = JqXml.toXml(doc);
 String pretty = JqXml.toXml(doc, XmlEmitOptions.PRETTY);
 String withDecl = JqXml.toXml(doc, XmlEmitOptions.PRETTY.withXmlDeclaration(true));
-byte[] utf8 = JqXml.toXmlBytes(doc); // direct UTF-8 via pooled BytOutput
+byte[] utf8 = JqXml.toXmlBytes(doc); // direct UTF-8 via pooled ByteOutput
 JqXml.toXml(doc, outputStream);      // direct UTF-8 streaming (0 B/op steady-state)
 JqXml.toXml(doc, writer);            // write to a java.io.Writer
-JqXml.toXml(doc, bytOutput);         // append directly into a BytOutput
+JqXml.toXml(doc, byteOutput);         // append directly into a ByteOutput
 ```
 
 When parsing from `byte[]` (`JqXml.parse(byte[])` / `parse(byte[], offset, length)`),
@@ -123,7 +123,7 @@ Where the speedups and allocation reductions come from:
   directly from bytes.
 - **Pooled & zero-alloc emission** — `XmlEmitter` pools its `StringBuilder` and
   validates shared-key object schemas once per depth, while `toXml(OutputStream)` /
-  `toXmlBytes` stream UTF-8 directly through a pooled `BytOutput`.
+  `toXmlBytes` stream UTF-8 directly through a pooled `ByteOutput`.
 
 ## Dependencies
 

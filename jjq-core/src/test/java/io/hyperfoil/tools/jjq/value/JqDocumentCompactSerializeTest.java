@@ -674,7 +674,7 @@ class JqDocumentCompactSerializeTest {
     void nonCompactTapeWalkScalarAndNumberBoundaries() throws Exception {
         // Non-compact (spaced) objects & arrays exercise appendTapeObjectToBytes,
         // appendTapeArrayToBytes, appendTapeScalarToBytes, isCanonicalNumber,
-        // and BytOutput byte-slice writes across every boundary (issue #335).
+        // and ByteOutput byte-slice writes across every boundary (issue #335).
         String[] numbers = {
                 "0", "-0", "1", "-1", "9", "10", "99", "100", "-128", "1023", "1024",
                 "999999999999999999", "9223372036854775807", "-9223372036854775808",
@@ -767,13 +767,13 @@ class JqDocumentCompactSerializeTest {
 
         int[] capacities = {1, 2, 3, 4, 5, 6, 7, 8, 9, 13, 16, 24, 31, 48, 64, 128, expected.length - 1, expected.length};
         for (int cap : capacities) {
-            BytOutput exact = BytOutput.forExactSize(cap);
+            ByteOutput exact = ByteOutput.forExactSize(cap);
             doc.appendValueToBytes(exact, 0);
             assertArrayEquals(expected, exact.toByteArray(), "forExactSize(" + cap + ") mismatch");
 
-            BytOutput growing = new BytOutput(cap);
+            ByteOutput growing = new ByteOutput(cap);
             doc.appendValueToBytes(growing, 0);
-            assertArrayEquals(expected, growing.toByteArray(), "new BytOutput(" + cap + ") mismatch");
+            assertArrayEquals(expected, growing.toByteArray(), "new ByteOutput(" + cap + ") mismatch");
         }
     }
 

@@ -1,6 +1,6 @@
 package io.hyperfoil.tools.jjq.xml;
 
-import io.hyperfoil.tools.jjq.value.BytOutput;
+import io.hyperfoil.tools.jjq.value.ByteOutput;
 import io.hyperfoil.tools.jjq.value.JqValue;
 
 import java.io.IOException;
@@ -308,7 +308,7 @@ public final class JqXml {
     }
 
     /**
-     * Append a {@code JqValue} as compact UTF-8 XML directly into a {@link BytOutput}.
+     * Append a {@code JqValue} as compact UTF-8 XML directly into a {@link ByteOutput}.
      *
      * @param value a single-root-element object
      * @param out   the destination byte buffer
@@ -316,12 +316,12 @@ public final class JqXml {
      *         holds keys that are not attributes, {@code #text}, or child
      *         elements, or contains an invalid XML element/attribute name
      */
-    public static void toXml(JqValue value, BytOutput out) {
+    public static void toXml(JqValue value, ByteOutput out) {
         XmlEmitter.toXml(value, out, XmlEmitOptions.DEFAULT);
     }
 
     /**
-     * Append a {@code JqValue} as UTF-8 XML directly into a {@link BytOutput}
+     * Append a {@code JqValue} as UTF-8 XML directly into a {@link ByteOutput}
      * with explicit formatting options.
      *
      * @param value   a single-root-element object
@@ -331,7 +331,7 @@ public final class JqXml {
      *         holds keys that are not attributes, {@code #text}, or child
      *         elements, or contains an invalid XML element/attribute name or character
      */
-    public static void toXml(JqValue value, BytOutput out, XmlEmitOptions options) {
+    public static void toXml(JqValue value, ByteOutput out, XmlEmitOptions options) {
         XmlEmitter.toXml(value, out, options);
     }
 }

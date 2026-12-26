@@ -1,6 +1,6 @@
 package io.hyperfoil.tools.jjq.mapper;
 
-import io.hyperfoil.tools.jjq.value.BytOutput;
+import io.hyperfoil.tools.jjq.value.ByteOutput;
 import io.hyperfoil.tools.jjq.value.CharOutput;
 import io.hyperfoil.tools.jjq.value.JqValue;
 
@@ -97,7 +97,7 @@ final class ConverterMapping<T> implements Mapping<T> {
 
     @Override
     @SuppressWarnings("unchecked")
-    public void appendJsonBytes(T instance, BytOutput out, JqMapper mapper) {
+    public void appendJsonBytes(T instance, ByteOutput out, JqMapper mapper) {
         if (!converter.supportsSerialization()) {
             fallback(mapper).appendJsonBytes(instance, out, mapper);
             return;

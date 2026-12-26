@@ -76,7 +76,7 @@ env.setVariable("u", JqString.of("alice"));
 JqValue events = BY_USER.apply(JqValues.parse(rawUtf8Bytes), env);
 
 // 5. Pooled byte serialization (always discard on throw)
-BytOutput out = JqValues.acquireByteBuffer();
+ByteOutput out = JqValues.acquireByteBuffer();
 try {
     events.appendToBytes(out);
 } catch (Throwable t) {
@@ -97,7 +97,7 @@ try (CharOutput charOut = CharOutput.acquire()) {
 1. **Do not decode `byte[]` to `String` before parsing.** Pass `byte[]` (or `(byte[], offset, length)`) directly to `JqValues.parse*`, `parseDocument*`, `JqProgram.apply*`, `JqYaml.parse`, and `JqXml.parse`.
 2. **Do not mutate pooled `byte[]` arrays after `parse(byte[])` / `parseDocument(byte[])`.** Deferred `JqString` values slice into the input array until materialized. Copy first or consume before recycling.
 3. **Always use `*Strict` APIs on untrusted input.** Lenient `parse`/`apply` accepts trailing tokens and relaxed duplicate keys; `parseStrict`/`applyStrict` with `ParseOptions.defaults()` enforces RFC 8259, UTF-8, depth limit 10,000, BOM/NUL/surrogate policies, and duplicate-key rejection (`applyStrict` stays tree-free under both `REJECT` and `TRUST_UNIQUE`; `TRUST_UNIQUE` skips duplicate-key detection). When logging parse failures from sensitive/credential-bearing payloads, catch `JsonParseException` and use `e.safeMessage()` (or `e.reason()`, `e.line()`, `e.column()`, `e.expected()`) instead of `e.getMessage()`, which quotes up to 24 bytes of offending input.
-4. **Always discard acquired `BytOutput` on exceptions.** Never call both `discardByteBuffer` and `releaseByteBuffer`/`writeByteBuffer` on the same buffer.
+4. **Always discard acquired `ByteOutput` on exceptions.** Never call both `discardByteBuffer` and `releaseByteBuffer`/`writeByteBuffer` on the same buffer.
 5. **Never share `Environment` across threads.** `JqProgram`, `JqValue`, `JqDocument`, and `JqSchema` are thread-safe; `Environment` is mutable per-call state.
 6. **`jjq-vector` requires JDK 27+ and `--add-modules jdk.incubator.vector`.** If omitted or on JDK 22–26, `jjq-core` falls back cleanly to scalar SWAR paths. Toggle at runtime with `-Djjq.vector.enabled=false`.
 

@@ -1,6 +1,6 @@
 package io.hyperfoil.tools.jjq.xml;
 
-import io.hyperfoil.tools.jjq.value.BytOutput;
+import io.hyperfoil.tools.jjq.value.ByteOutput;
 import io.hyperfoil.tools.jjq.value.HybridPool;
 import io.hyperfoil.tools.jjq.value.JqArray;
 import io.hyperfoil.tools.jjq.value.JqBoolean;
@@ -113,7 +113,7 @@ final class XmlEmitter {
         JqObject root = requireSingleRoot(value);
         XmlEmitOptions opts = options != null ? options : XmlEmitOptions.DEFAULT;
         int estimate = value.estimatedSizeInBytes() + (opts.xmlDeclaration() ? XML_DECL_BYTES.length + 1 : 0);
-        BytOutput out = JqValues.acquireByteBufferFor(estimate);
+        ByteOutput out = JqValues.acquireByteBufferFor(estimate);
         JqObject[] validated = VALIDATED_POOL.acquireExclusive();
         boolean ok = false;
         try {
@@ -135,7 +135,7 @@ final class XmlEmitter {
         JqObject root = requireSingleRoot(value);
         XmlEmitOptions opts = options != null ? options : XmlEmitOptions.DEFAULT;
         int estimate = value.estimatedSizeInBytes() + (opts.xmlDeclaration() ? XML_DECL_BYTES.length + 1 : 0);
-        BytOutput out = JqValues.acquireByteBufferFor(estimate);
+        ByteOutput out = JqValues.acquireByteBufferFor(estimate);
         JqObject[] validated = VALIDATED_POOL.acquireExclusive();
         boolean written = false;
         try {
@@ -153,11 +153,11 @@ final class XmlEmitter {
         writer.write(toXml(value, options));
     }
 
-    static void toXml(JqValue value, BytOutput out) {
+    static void toXml(JqValue value, ByteOutput out) {
         toXml(value, out, XmlEmitOptions.DEFAULT);
     }
 
-    static void toXml(JqValue value, BytOutput out, XmlEmitOptions options) {
+    static void toXml(JqValue value, ByteOutput out, XmlEmitOptions options) {
         JqObject root = requireSingleRoot(value);
         XmlEmitOptions opts = options != null ? options : XmlEmitOptions.DEFAULT;
         JqObject[] validated = VALIDATED_POOL.acquireExclusive();
@@ -192,7 +192,7 @@ final class XmlEmitter {
         }
     }
 
-    private static void emitRootBytes(BytOutput out, JqObject root, XmlEmitOptions opts, JqObject[] validated) {
+    private static void emitRootBytes(ByteOutput out, JqObject root, XmlEmitOptions opts, JqObject[] validated) {
         int indentWidth = opts.indentWidth();
         if (opts.xmlDeclaration()) {
             out.writeBytes(XML_DECL_BYTES);
@@ -429,16 +429,16 @@ final class XmlEmitter {
     }
 
     // ========================================================================
-    //  BytOutput direct UTF-8 emission (compact fast path)
+    //  ByteOutput direct UTF-8 emission (compact fast path)
     // ========================================================================
 
-    private static void appendElementBytes(BytOutput out, String name, JqValue value,
+    private static void appendElementBytes(ByteOutput out, String name, JqValue value,
                                            JqObject[] validated, int depth) {
         requireXmlName(name, 0, "element");
         appendElementValidatedBytes(out, name, value, validated, depth);
     }
 
-    private static void appendElementValidatedBytes(BytOutput out, String name, JqValue value,
+    private static void appendElementValidatedBytes(ByteOutput out, String name, JqValue value,
                                                     JqObject[] validated, int depth) {
         switch (value) {
             case JqNull ignored -> {
@@ -483,7 +483,7 @@ final class XmlEmitter {
         }
     }
 
-    private static void appendObjectBytes(BytOutput out, String name, JqObject obj,
+    private static void appendObjectBytes(ByteOutput out, String name, JqObject obj,
                                           JqObject[] validated, int depth) {
         out.writeByte('<');
         out.writeUTF8(name);
@@ -543,16 +543,16 @@ final class XmlEmitter {
     }
 
     // ========================================================================
-    //  BytOutput direct UTF-8 emission (pretty-printed path)
+    //  ByteOutput direct UTF-8 emission (pretty-printed path)
     // ========================================================================
 
-    private static void appendElementPrettyBytes(BytOutput out, String name, JqValue value,
+    private static void appendElementPrettyBytes(ByteOutput out, String name, JqValue value,
                                                  JqObject[] validated, int depth, int indentWidth) {
         requireXmlName(name, 0, "element");
         appendElementValidatedPrettyBytes(out, name, value, validated, depth, indentWidth);
     }
 
-    private static void appendElementValidatedPrettyBytes(BytOutput out, String name, JqValue value,
+    private static void appendElementValidatedPrettyBytes(ByteOutput out, String name, JqValue value,
                                                           JqObject[] validated, int depth, int indentWidth) {
         switch (value) {
             case JqNull ignored -> {
@@ -602,7 +602,7 @@ final class XmlEmitter {
         }
     }
 
-    private static void appendObjectPrettyBytes(BytOutput out, String name, JqObject obj,
+    private static void appendObjectPrettyBytes(ByteOutput out, String name, JqObject obj,
                                                 JqObject[] validated, int depth, int indentWidth) {
         indentBytes(out, depth * indentWidth);
         out.writeByte('<');
@@ -709,7 +709,7 @@ final class XmlEmitter {
         }
     }
 
-    private static void appendAttributeValueBytes(BytOutput out, JqValue field) {
+    private static void appendAttributeValueBytes(ByteOutput out, JqValue field) {
         if (field instanceof JqString s) {
             escapeAttributeBytes(out, s.stringValue());
         } else if (field instanceof JqNumber n) {
@@ -733,7 +733,7 @@ final class XmlEmitter {
         }
     }
 
-    private static void appendTextScalarBytes(BytOutput out, String name, JqValue field) {
+    private static void appendTextScalarBytes(ByteOutput out, String name, JqValue field) {
         if (field instanceof JqString s) {
             escapeTextBytes(out, s.stringValue());
         } else if (field instanceof JqNumber n) {
@@ -755,7 +755,7 @@ final class XmlEmitter {
         if (rem > 0) sb.append(SPACES, 0, rem);
     }
 
-    private static void indentBytes(BytOutput out, int count) {
+    private static void indentBytes(ByteOutput out, int count) {
         int rem = count;
         while (rem > 64) {
             out.writeBytes(SPACE_BYTES);
@@ -794,7 +794,7 @@ final class XmlEmitter {
                 "Illegal XML 1.0 character");
     }
 
-    private static void escapeTextBytes(BytOutput out, String text) {
+    private static void escapeTextBytes(ByteOutput out, String text) {
         int len = text.length();
         int last = 0;
         for (int i = 0; i < len; i++) {
@@ -838,7 +838,7 @@ final class XmlEmitter {
         }
     }
 
-    private static void escapeAttributeBytes(BytOutput out, String value) {
+    private static void escapeAttributeBytes(ByteOutput out, String value) {
         int len = value.length();
         int last = 0;
         for (int i = 0; i < len; i++) {
@@ -882,7 +882,7 @@ final class XmlEmitter {
     }
 
     /** Write {@code s[start..end)} as UTF-8 into {@code out} without allocating a substring. */
-    private static void writeUtf8Range(BytOutput out, String s, int start, int end) {
+    private static void writeUtf8Range(ByteOutput out, String s, int start, int end) {
         for (int i = start; i < end; i++) {
             char c = s.charAt(i);
             if (c < 0x80) {

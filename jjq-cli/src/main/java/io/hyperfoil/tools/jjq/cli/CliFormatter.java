@@ -1,6 +1,6 @@
 package io.hyperfoil.tools.jjq.cli;
 
-import io.hyperfoil.tools.jjq.value.BytOutput;
+import io.hyperfoil.tools.jjq.value.ByteOutput;
 import io.hyperfoil.tools.jjq.value.JqArray;
 import io.hyperfoil.tools.jjq.value.JqBoolean;
 import io.hyperfoil.tools.jjq.value.JqNull;
@@ -18,7 +18,7 @@ import java.util.Arrays;
 
 /**
  * Byte-oriented CLI result formatter. Writes compact, raw, pretty, colorized,
- * YAML, and XML outputs directly into a {@link BytOutput} without building
+ * YAML, and XML outputs directly into a {@link ByteOutput} without building
  * intermediate per-value {@code String} trees for JSON output.
  */
 final class CliFormatter {
@@ -72,7 +72,7 @@ final class CliFormatter {
      * Append one CLI result. {@code firstOutput} suppresses the YAML document
      * separator before the first result (matching the historical CLI output).
      */
-    void appendValue(JqValue value, boolean firstOutput, BytOutput out) {
+    void appendValue(JqValue value, boolean firstOutput, ByteOutput out) {
         if (yamlOutput && !(rawOutput && value instanceof JqString)) {
             if (!firstOutput) out.writeBytes(YAML_DOC_SEPARATOR);
             JqYaml.toYaml(value, out, yamlOptions);
@@ -93,7 +93,7 @@ final class CliFormatter {
         if (!joinOutput) out.writeByte('\n');
     }
 
-    private void appendCompact(JqValue value, BytOutput out) {
+    private void appendCompact(JqValue value, ByteOutput out) {
         if (!sortKeys && !colorOutput) {
             value.appendToBytes(out);
             return;
@@ -155,7 +155,7 @@ final class CliFormatter {
         }
     }
 
-    private void appendCompactEntry(String key, JqValue value, BytOutput out) {
+    private void appendCompactEntry(String key, JqValue value, ByteOutput out) {
         if (colorOutput) out.writeBytes(BLUE_BOLD);
         JqValues.appendJsonString(out, key);
         if (colorOutput) out.writeBytes(RESET);
@@ -168,7 +168,7 @@ final class CliFormatter {
                 || value instanceof JqNumber || value instanceof JqString;
     }
 
-    private static void writeColorPrefix(JqValue value, BytOutput out) {
+    private static void writeColorPrefix(JqValue value, ByteOutput out) {
         byte[] color;
         if (value instanceof JqNull) color = DIM;
         else if (value instanceof JqBoolean) color = YELLOW;
@@ -178,7 +178,7 @@ final class CliFormatter {
         out.writeBytes(color);
     }
 
-    private void appendPretty(JqValue value, BytOutput out, int depth) {
+    private void appendPretty(JqValue value, ByteOutput out, int depth) {
         if (value instanceof JqArray arr) {
             int size = arr.size();
             if (size == 0) {
@@ -257,7 +257,7 @@ final class CliFormatter {
     }
 
     private void appendPrettyEntry(String key, JqValue value,
-                                   BytOutput out, int depth, boolean comma) {
+                                   ByteOutput out, int depth, boolean comma) {
         writeIndent(out, depth + 1);
         if (colorOutput) out.writeBytes(BLUE_BOLD);
         JqValues.appendJsonString(out, key);
@@ -268,7 +268,7 @@ final class CliFormatter {
         out.writeByte('\n');
     }
 
-    private void writeIndent(BytOutput out, int depth) {
+    private void writeIndent(ByteOutput out, int depth) {
         if (depth <= 0) return;
         if (tab) {
             for (int i = 0; i < depth; i++) out.writeByte('\t');

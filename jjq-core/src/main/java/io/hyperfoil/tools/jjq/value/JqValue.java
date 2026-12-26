@@ -974,7 +974,7 @@ public sealed interface JqValue extends Comparable<JqValue>, Serializable
      *
      * @param out the byte output buffer to write to
      */
-    void appendToBytes(BytOutput out);
+    void appendToBytes(ByteOutput out);
 
     /**
      * Estimated size in bytes of the source this value was parsed from.

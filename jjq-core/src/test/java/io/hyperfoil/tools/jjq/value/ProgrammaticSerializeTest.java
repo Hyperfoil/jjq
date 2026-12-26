@@ -298,7 +298,7 @@ class ProgrammaticSerializeTest {
         assertTrue(JqValues.structuralSizeHint(lazyLarge) <= 8192);
 
         onFreshThread(() -> {
-            BytOutput before = JqValues.acquireByteBuffer();
+            ByteOutput before = JqValues.acquireByteBuffer();
             JqValues.discardByteBuffer(before);
 
             JqValues.SerializedBytes sb = JqValues.serializeToByteOutput(lazyLarge);
@@ -309,10 +309,10 @@ class ProgrammaticSerializeTest {
             byte[] snapshot = Arrays.copyOf(sb.data(), sb.length());
             verifyAllSerializationPathsMatch(lazyLarge, sb);
 
-            // Pooled BytOutput wrapper (with warm charScratch) must still be retained,
+            // Pooled ByteOutput wrapper (with warm charScratch) must still be retained,
             // lazily restored to 8 KB, and strictly distinct from sb.data().
-            BytOutput after = JqValues.acquireByteBuffer();
-            assertSame(before, after, "pooled BytOutput wrapper should stay pooled after detach");
+            ByteOutput after = JqValues.acquireByteBuffer();
+            assertSame(before, after, "pooled ByteOutput wrapper should stay pooled after detach");
             assertEquals(8192, after.buf.length, "detached buffer should lazily restore to 8 KB");
             assertNotSame(sb.data(), after.buf, "handed-off buffer must not alias pooled buffer");
 
@@ -328,7 +328,7 @@ class ProgrammaticSerializeTest {
         JqArray large = buildProgrammaticObjects(1000, 1200); // ~1.25 MB
 
         onFreshThread(() -> {
-            BytOutput before = JqValues.acquireByteBuffer();
+            ByteOutput before = JqValues.acquireByteBuffer();
             byte[] originalSmallBuf = before.buf;
             JqValues.discardByteBuffer(before);
 
@@ -340,8 +340,8 @@ class ProgrammaticSerializeTest {
                     Arrays.copyOf(first.data(), first.length()),
                     Arrays.copyOf(second.data(), second.length()));
 
-            BytOutput after = JqValues.acquireByteBuffer();
-            assertSame(before, after, "swapBuffer must return the same BytOutput to pool");
+            ByteOutput after = JqValues.acquireByteBuffer();
+            assertSame(before, after, "swapBuffer must return the same ByteOutput to pool");
             assertSame(originalSmallBuf, after.buf, "swapBuffer must restore the original small buffer");
             JqValues.discardByteBuffer(after);
 
@@ -357,7 +357,7 @@ class ProgrammaticSerializeTest {
                     throw new IOException("boom");
                 }
             }));
-            BytOutput afterErr = JqValues.acquireByteBuffer();
+            ByteOutput afterErr = JqValues.acquireByteBuffer();
             assertSame(before, afterErr);
             assertSame(originalSmallBuf, afterErr.buf);
             JqValues.discardByteBuffer(afterErr);
@@ -386,14 +386,14 @@ class ProgrammaticSerializeTest {
         assertTrue(JqValues.structuralSizeHint(small) <= 8192);
 
         onFreshThread(() -> {
-            BytOutput before = JqValues.acquireByteBuffer();
+            ByteOutput before = JqValues.acquireByteBuffer();
             JqValues.discardByteBuffer(before);
 
             JqValues.SerializedBytes sb = JqValues.serializeToByteOutput(small);
             assertEquals(sb.length(), sb.data().length, "small pooled values return exact copy");
             verifyAllSerializationPathsMatch(small, sb);
 
-            BytOutput after = JqValues.acquireByteBuffer();
+            ByteOutput after = JqValues.acquireByteBuffer();
             assertSame(before, after);
             assertNotSame(sb.data(), after.buf);
             JqValues.discardByteBuffer(after);

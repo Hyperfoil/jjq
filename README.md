@@ -8,7 +8,7 @@ jjq provides a complete jq filter engine with zero native dependencies, making i
 
 ### Query Engine & Core Parsing
 - **Full jq language & bytecode VM** — pipes, field access, iteration, array/object construction, string interpolation, `reduce`, `foreach`, `try-catch`, `label-break`, destructuring bind, user functions, assignment/update operators, and **168 builtin functions** (195 name/arity registrations) compiled to fused VM opcodes with constant folding and peephole optimization
-- **Fast byte-first JSON parsing & serialization** — direct UTF-8 `byte[]` parsing with deferred strings, 64-bit field-name interning, and pooled `BytOutput`/`CharOutput` serialization (**1.7–2.6x faster** than Jackson 3 on 1 MB inputs, **2.5x** on 14 MB production payloads)
+- **Fast byte-first JSON parsing & serialization** — direct UTF-8 `byte[]` parsing with deferred strings, 64-bit field-name interning, and pooled `ByteOutput`/`CharOutput` serialization (**1.7–2.6x faster** than Jackson 3 on 1 MB inputs, **2.5x** on 14 MB production payloads)
 - **On-demand extraction, flat tape & streaming** — skip unparsed subtrees with `JqProgram.apply(byte[])` / `applyStrict(byte[], ParseOptions)` (`.user` on a 14 MB doc in ~14 ns / 32 B), reuse one single-pass `JqDocument` tape across multiple queries with lazy materialization, stream massive NDJSON / JSON Lines files (with damaged-line recovery) and top-level JSON arrays in O(1) memory (`applyStreamStrict*` / `applyLineStreamStrict*` / `applyArrayStreamStrict*`), or validate & inspect keys non-blocking chunk by chunk on reactive event loops (`JsonChunkReader`)
 - **Zero-allocation VM queries & thread safety** — field access, deep field chains, `keys`, and `length` on pre-parsed documents allocate zero garbage; `JqProgram`, `JqValue`, `JqDocument`, and `JqSchema` are immutable and safely shared across threads
 - **Optional JDK 27+ SIMD acceleration** — [`jjq-vector`](jjq-vector/README.md) plugs in Vector API kernels (container skipper, single-pass strict validator, string validator, tape parser, escape copier) via `ServiceLoader` while keeping `jjq-core` dependency-free with full scalar fallbacks
@@ -157,7 +157,7 @@ try {
 String json = JqValues.releaseSerializerBuffer(sb);
 
 // Byte path — pair with releaseByteBuffer / writeByteBuffer / discardByteBuffer
-BytOutput out = JqValues.acquireByteBuffer();
+ByteOutput out = JqValues.acquireByteBuffer();
 try {
     data.appendToBytes(out);
 } catch (Throwable t) {
@@ -167,7 +167,7 @@ try {
 byte[] bytes = JqValues.releaseByteBuffer(out);
 
 // Zero-copy stream write — no intermediate array
-BytOutput out2 = JqValues.acquireByteBuffer();
+ByteOutput out2 = JqValues.acquireByteBuffer();
 try {
     data.appendToBytes(out2);
 } catch (Throwable t) {
@@ -972,7 +972,7 @@ All JqValue types implement `Serializable` for Hibernate second-level cache supp
 - **On-demand path extraction** (`JqProgram.apply(byte[])`) — compile-time path plans (`BytePathPlan`) drive a zero-allocation SWAR skipper (`JsonByteSkipper`) that walks raw bytes, skipping unmatched strings and containers structurally and materializing only matched values. Strict variant (`applyStrict`) gates the fast path with a whole-document grammar validator (`StrictByteValidator`) that falls back to the full strict parser on any rejection, keeping results and errors identical
 - **Optional SIMD kernels** — `jjq-vector` (JDK 27+, opt-in) registers four Vector API kernels via `ServiceLoader`: a container skipper (5.9–8.2× over SWAR; 12–24 GB/s), a single-pass block-windowed strict validator for compact string and numeric KV runs (~3× over scalar on 14 MB string docs, ~2× on numeric telemetry), a clean-string validator for declined documents, and an escape-copy kernel for long strings. `jjq-core` stays dependency-free: without the module, the scalar paths run unchanged
 - **Direct digit accumulation** — integers and decimals parsed to `long`/`double` without `BigDecimal` or `substring()` for numbers with ≤15 significant digits
-- **Hybrid-pooled buffer reuse** — segmented `CharOutput`, `StringBuilder`, and `BytOutput` buffers use exclusive per-caller borrows (thread-local on platform threads, bounded striped lock-free pool on virtual threads). `CharOutput` grows without copying completed segments and streams `char[]` chunks directly to `Writer` in `JqValues.serializeTo(JqValue, Writer)` without an intermediate `String`
+- **Hybrid-pooled buffer reuse** — segmented `CharOutput`, `StringBuilder`, and `ByteOutput` buffers use exclusive per-caller borrows (thread-local on platform threads, bounded striped lock-free pool on virtual threads). `CharOutput` grows without copying completed segments and streams `char[]` chunks directly to `Writer` in `JqValues.serializeTo(JqValue, Writer)` without an intermediate `String`
 - **Direct byte serialization** (`JqValues.serializeToBytes(JqValue)`) — serializes directly to UTF-8 bytes without intermediate String. Deferred-bytes strings copy raw source bytes (zero encoding). Interned field names use pre-computed byte forms. Numbers serialize directly to ASCII digits.
 
 ## Building

@@ -1,6 +1,6 @@
 package io.hyperfoil.tools.jjq.quarkus.runtime;
 
-import io.hyperfoil.tools.jjq.value.BytOutput;
+import io.hyperfoil.tools.jjq.value.ByteOutput;
 import io.hyperfoil.tools.jjq.value.JqValue;
 import io.hyperfoil.tools.jjq.value.JqValues;
 import jakarta.ws.rs.core.MediaType;
@@ -115,7 +115,7 @@ class JjqValueServerMessageBodyWriterTest {
         // The pool stays healthy: a subsequent small response works and the
         // pooled path is unaffected by the discarded exact-size buffers.
         assertBodyMatches(JqValues.parse("{\"ok\":true}"));
-        BytOutput pooled = JqValues.acquireByteBuffer();
+        ByteOutput pooled = JqValues.acquireByteBuffer();
         pooled.writeAsciiString("probe");
         assertEquals(5, pooled.size());
         JqValues.discardByteBuffer(pooled);

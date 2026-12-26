@@ -19,9 +19,9 @@ import org.openjdk.jmh.annotations.Warmup;
 
 /**
  * Kernel-level gate benchmark for the escape-copy kernel (#1B): the
- * scalar arm mirrors the byte-level scanner in {@code BytOutput} (the
+ * scalar arm mirrors the byte-level scanner in {@code ByteOutput} (the
  * production fallback), the vector arm is the kernel, and the
- * dispatched arm adds the enable check BytOutput performs.
+ * dispatched arm adds the enable check ByteOutput performs.
  *
  * <p>Provided-scope JMH: run on demand (JDK 27+, explicit
  * {@code --add-modules jdk.incubator.vector}), e.g.
@@ -68,7 +68,7 @@ public class VectorEscapeCopyBenchmark {
         dst = new byte[length + 16];
     }
 
-    /** Scalar arm mirroring BytOutput's byte-level scanner. */
+    /** Scalar arm mirroring ByteOutput's byte-level scanner. */
     private static int copyScalar(byte[] a, int start, int end, byte[] d, int dstOff) {
         int i = start;
         int p = dstOff;
@@ -92,7 +92,7 @@ public class VectorEscapeCopyBenchmark {
         return KERNEL.copyCleanUtf8(input, 0, input.length, dst, 8, true);
     }
 
-    /** Production dispatch shape: the enable check BytOutput performs. */
+    /** Production dispatch shape: the enable check ByteOutput performs. */
     @Benchmark
     @CompilerControl(CompilerControl.Mode.DONT_INLINE)
     public int dispatched() {

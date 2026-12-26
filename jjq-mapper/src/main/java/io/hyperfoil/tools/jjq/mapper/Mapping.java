@@ -1,6 +1,6 @@
 package io.hyperfoil.tools.jjq.mapper;
 
-import io.hyperfoil.tools.jjq.value.BytOutput;
+import io.hyperfoil.tools.jjq.value.ByteOutput;
 import io.hyperfoil.tools.jjq.value.CharOutput;
 import io.hyperfoil.tools.jjq.value.JqValue;
 
@@ -78,7 +78,7 @@ sealed interface Mapping<T> permits ClassMapping, GeneratedMapping, PolyMapping,
     }
 
     /**
-     * Serialize an instance of type T directly to JSON bytes in a BytOutput,
+     * Serialize an instance of type T directly to JSON bytes in a ByteOutput,
      * bypassing intermediate JqValue tree construction.
      *
      * <p>The default implementation falls back to {@code toJqValue().appendToBytes()}.
@@ -89,7 +89,7 @@ sealed interface Mapping<T> permits ClassMapping, GeneratedMapping, PolyMapping,
      * @param out      the target byte buffer
      * @param mapper   the parent mapper (for recursive nested record mapping)
      */
-    default void appendJsonBytes(T instance, BytOutput out, JqMapper mapper) {
+    default void appendJsonBytes(T instance, ByteOutput out, JqMapper mapper) {
         toJqValue(instance, mapper).appendToBytes(out);
     }
 }

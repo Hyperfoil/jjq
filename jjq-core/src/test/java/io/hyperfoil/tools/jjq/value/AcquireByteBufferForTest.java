@@ -16,8 +16,8 @@ import org.junit.jupiter.api.Test;
  * #272, review round 1): exact-size buffers that spill past their
  * reservation park the primary array in an overflow head, which must not
  * poison {@link JqValues}' buffer pool on discard and must not truncate
- * {@link JqValues#releaseByteBuffer(BytOutput)} /
- * {@link JqValues#writeByteBuffer(BytOutput, java.io.OutputStream)};
+ * {@link JqValues#releaseByteBuffer(ByteOutput)} /
+ * {@link JqValues#writeByteBuffer(ByteOutput, java.io.OutputStream)};
  * pooled reservations must keep near-cap and growing estimates within the
  * retention cap.
  *
@@ -47,9 +47,9 @@ class AcquireByteBufferForTest {
      * Fill an exact-size ({@code > 1 MB}) buffer just below its reservation,
      * then spill a small tail so the first grow parks the primary array.
      */
-    private static BytOutput spilledBuffer() {
+    private static ByteOutput spilledBuffer() {
         int estimate = 1_100_000;
-        BytOutput out = JqValues.acquireByteBufferFor(estimate);
+        ByteOutput out = JqValues.acquireByteBufferFor(estimate);
         assertFalse(out.isParked(), "fresh reservation is not parked");
         byte[] head = pattern(0, estimate);
         out.writeBytes(head); // fits the reservation, pos > 0
@@ -63,7 +63,7 @@ class AcquireByteBufferForTest {
     @Test
     void spilledReleaseReturnsCompleteBytes() throws Exception {
         onFreshThread(() -> {
-            BytOutput out = spilledBuffer();
+            ByteOutput out = spilledBuffer();
             byte[] released = JqValues.releaseByteBuffer(out);
             assertEquals(1_105_000, released.length);
             assertArrayEquals(pattern(0, 1_100_000), java.util.Arrays.copyOf(released, 1_100_000));
@@ -75,7 +75,7 @@ class AcquireByteBufferForTest {
     @Test
     void spilledWriteDrainsCompleteBytes() throws Exception {
         onFreshThread(() -> {
-            BytOutput out = spilledBuffer();
+            ByteOutput out = spilledBuffer();
             ByteArrayOutputStream os = new ByteArrayOutputStream(1_105_000);
             try {
                 JqValues.writeByteBuffer(out, os);
@@ -95,13 +95,13 @@ class AcquireByteBufferForTest {
         onFreshThread(() -> {
             // The writeResponse exception path: discard after a spill,
             // without the rawBytes() merge.
-            BytOutput spilled = spilledBuffer();
+            ByteOutput spilled = spilledBuffer();
             JqValues.discardByteBuffer(spilled);
             // Pool health: the next pooled acquire must return a clean
             // doubling buffer. A parked park-on-grow buffer entering the
             // pool would park again on its first grow and truncate the
             // direct buf/pos release path to the spill tail.
-            BytOutput pooled = JqValues.acquireByteBuffer();
+            ByteOutput pooled = JqValues.acquireByteBuffer();
             pooled.writeBytes(pattern(1, 4_000)); // pos > 0
             pooled.writeBytes(pattern(80, 32_768)); // forces a grow
             byte[] released = JqValues.releaseByteBuffer(pooled);
@@ -120,10 +120,10 @@ class AcquireByteBufferForTest {
             // cap so it stays in the pool instead of being evicted on every
             // call.
             int estimate = RETAINED - 2_048;
-            BytOutput first = JqValues.acquireByteBufferFor(estimate);
+            ByteOutput first = JqValues.acquireByteBufferFor(estimate);
             first.writeBytes(pattern(0, 64));
             JqValues.discardByteBuffer(first);
-            BytOutput second = JqValues.acquireByteBufferFor(estimate);
+            ByteOutput second = JqValues.acquireByteBufferFor(estimate);
             assertSame(first, second, "near-cap reservation stays retained");
             second.writeBytes(pattern(0, 64));
             JqValues.discardByteBuffer(second);
@@ -138,14 +138,14 @@ class AcquireByteBufferForTest {
             // max(buf.length * 2, pos + needed) would make it 1.2 MB and
             // evict it): reserveReset replaces it with an exact ~652 KB
             // array that stays retained.
-            BytOutput first = JqValues.acquireByteBufferFor(600_000);
+            ByteOutput first = JqValues.acquireByteBufferFor(600_000);
             first.writeBytes(pattern(0, 64));
             JqValues.discardByteBuffer(first);
-            BytOutput second = JqValues.acquireByteBufferFor(650_000);
+            ByteOutput second = JqValues.acquireByteBufferFor(650_000);
             assertSame(first, second);
             second.writeBytes(pattern(0, 64));
             JqValues.discardByteBuffer(second);
-            BytOutput third = JqValues.acquireByteBufferFor(650_000);
+            ByteOutput third = JqValues.acquireByteBufferFor(650_000);
             assertSame(second, third, "grown reservation stays within retention");
             third.writeBytes(pattern(0, 64));
             JqValues.discardByteBuffer(third);

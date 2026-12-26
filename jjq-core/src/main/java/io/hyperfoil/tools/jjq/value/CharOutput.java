@@ -98,7 +98,7 @@ public final class CharOutput implements AutoCloseable {
         int end = position + needed;
         position = end;
         // Paired emission, backward: one division by 100 per two digits
-        // (the BytOutput.writeLong form; truncation toward zero makes the
+        // (the ByteOutput.writeLong form; truncation toward zero makes the
         // remainder positive: r = q*100 - negative).
         while (negative <= -100) {
             long q = negative / 100;
@@ -123,7 +123,7 @@ public final class CharOutput implements AutoCloseable {
     /**
      * Digit count for a non-positive long via binary descent: at most four
      * constant divisions (multiply-shift after JIT), zero for values above
-     * -100. Negative mirror of BytOutput's longDigitCount.
+     * -100. Negative mirror of ByteOutput's longDigitCount.
      */
     private static int negativeDigitCount(long v) {
         int digits = 1;

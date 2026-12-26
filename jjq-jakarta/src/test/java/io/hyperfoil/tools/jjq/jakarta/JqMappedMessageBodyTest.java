@@ -533,7 +533,7 @@ class JqMappedMessageBodyTest {
 
         @Override
         public void appendJsonBytes(SimpleUser user,
-                                    io.hyperfoil.tools.jjq.value.BytOutput out,
+                                    io.hyperfoil.tools.jjq.value.ByteOutput out,
                                     JqMapper mapper) {
             appendCalls++;
             out.writeByte('{');

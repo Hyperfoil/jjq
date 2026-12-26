@@ -19,7 +19,7 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 
 /**
  * Tests for issue #327: 2-way {@code JSON_KEY_SLOTS} with {@code equals}
- * fallback and per-{@link BytOutput} shared-keys packed byte prefix caching.
+ * fallback and per-{@link ByteOutput} shared-keys packed byte prefix caching.
  */
 class JsonKeyCacheTest {
 
@@ -66,14 +66,14 @@ class JsonKeyCacheTest {
         }, shared.length);
         JqObject o3 = o1.withSharedKeys(shared);
 
-        BytOutput out = new BytOutput(256);
+        ByteOutput out = new ByteOutput(256);
         o1.appendToBytes(out);
         assertNull(out.hotPrefixes, "first sighting must not allocate KeyPrefixes");
         out.writeByte(',');
         o2.appendToBytes(out);
         assertSame(shared, out.hotKeys, "second sighting must promote shared keys");
         assertNotNull(out.hotPrefixes);
-        BytOutput.KeyPrefixes promoted = out.hotPrefixes;
+        ByteOutput.KeyPrefixes promoted = out.hotPrefixes;
         out.writeByte(',');
         o3.appendToBytes(out);
         assertSame(promoted, out.hotPrefixes, "third sighting must reuse promoted KeyPrefixes");

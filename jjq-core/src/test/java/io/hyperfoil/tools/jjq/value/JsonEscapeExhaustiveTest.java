@@ -12,13 +12,13 @@ import static org.junit.jupiter.api.Assertions.*;
 /**
  * Exhaustive escape pin (paper "Escaping JSON strings, one lane at a
  * time", correctness surface): every one of the 65,536 chars through
- * {@link BytOutput#escapeJsonToBytes}, checked against an independent
+ * {@link ByteOutput#escapeJsonToBytes}, checked against an independent
  * hand-rolled oracle, plus strings straddling the 8K getChars scratch
  * window and a differential against the {@code StringBuilder} path.
  */
 class JsonEscapeExhaustiveTest {
 
-    /** Must match the scratch window in {@link BytOutput}. */
+    /** Must match the scratch window in {@link ByteOutput}. */
     private static final int SCRATCH = 8192;
 
     /**
@@ -73,7 +73,7 @@ class JsonEscapeExhaustiveTest {
     }
 
     private static byte[] escapeBytes(String s) {
-        var out = new BytOutput(64);
+        var out = new ByteOutput(64);
         out.escapeJsonToBytes(s);
         return out.toByteArray();
     }
@@ -390,7 +390,7 @@ class JsonEscapeExhaustiveTest {
     @Test
     void writeJsonStringControlCharsAtExactBufferBoundary() {
         // Direct trigger: 1 prefix + 1 open quote + 5 * 6 = 32 == buf.length
-        var small = new BytOutput(32);
+        var small = new ByteOutput(32);
         small.writeByte('x');
         small.writeJsonString("\u0001\u0001\u0001\u0001\u0001");
         assertEquals("x\"\\u0001\\u0001\\u0001\\u0001\\u0001\"",
@@ -398,7 +398,7 @@ class JsonEscapeExhaustiveTest {
 
         // 8K -> 16K growth boundary (3 prefix + 1 open quote + 2730 * 6 = 16384)
         String ctrl2730 = "\u0001".repeat(2730);
-        var large = new BytOutput(8192);
+        var large = new ByteOutput(8192);
         large.writeByte('a');
         large.writeByte('b');
         large.writeByte('c');
@@ -410,7 +410,7 @@ class JsonEscapeExhaustiveTest {
         for (int cap : new int[] {16, 24, 32, 64}) {
             for (int prefix = 0; prefix < 8; prefix++) {
                 for (int count = 1; count <= 12; count++) {
-                    var out = new BytOutput(cap);
+                    var out = new ByteOutput(cap);
                     for (int p = 0; p < prefix; p++) out.writeByte('p');
                     String s = "\u0007".repeat(count);
                     out.writeJsonString(s);

@@ -826,7 +826,7 @@ public final class JqObject implements JqValue {
      *
      * <p>When this object is tape-backed (from {@link JqDocument#toLazyJqValue()}),
      * untouched fields stay on the {@link JqDocument} tape with no key interning or
-     * value materialization, and {@link #appendToBytes(BytOutput)} streams untouched
+     * value materialization, and {@link #appendToBytes(ByteOutput)} streams untouched
      * spans directly from the tape. Caller-supplied arrays and sets are defensively
      * copied so subsequent caller mutation never affects the returned object.</p>
      *
@@ -2707,7 +2707,7 @@ public final class JqObject implements JqValue {
     }
 
     @Override
-    public void appendToBytes(BytOutput out) {
+    public void appendToBytes(ByteOutput out) {
         if (keys == null) {
             ColdState c = cold;
             if (c.tapeDoc != null) {
@@ -2725,7 +2725,7 @@ public final class JqObject implements JqValue {
             return;
         }
         if (size == 0) { out.writeTwoBytes('{', '}'); return; }
-        BytOutput.KeyPrefixes prefixes = null;
+        ByteOutput.KeyPrefixes prefixes = null;
         if (keys == out.hotKeys) {
             prefixes = out.hotPrefixes;
             if (prefixes != null) {
@@ -2751,7 +2751,7 @@ public final class JqObject implements JqValue {
         appendUncachedToBytes(out);
     }
 
-    private void appendWithKeyPrefixes(BytOutput out, BytOutput.KeyPrefixes prefixes) {
+    private void appendWithKeyPrefixes(ByteOutput out, ByteOutput.KeyPrefixes prefixes) {
         byte[] blob = prefixes.bytes;
         int[] ends = prefixes.ends;
         int off = 0;
@@ -2764,7 +2764,7 @@ public final class JqObject implements JqValue {
         out.writeByte('}');
     }
 
-    private void appendUncachedToBytes(BytOutput out) {
+    private void appendUncachedToBytes(ByteOutput out) {
         out.writeByte('{');
         byte[] k0 = JqValues.internedJsonKeyBytes(keys[0]);
         if (k0 != null) {
@@ -2788,7 +2788,7 @@ public final class JqObject implements JqValue {
         out.writeByte('}');
     }
 
-    static void appendValueBytes(BytOutput out, JqValue v) {
+    static void appendValueBytes(ByteOutput out, JqValue v) {
         // Type-specialized dispatch (same pattern as appendTo)
         if (v instanceof JqString s) s.appendToBytes(out);
         else if (v instanceof JqNumber n) n.appendToBytes(out);
@@ -2797,7 +2797,7 @@ public final class JqObject implements JqValue {
         else v.appendToBytes(out);
     }
 
-    static void appendKeyAndValueBytes(BytOutput out, String key, JqValue value, boolean comma) {
+    static void appendKeyAndValueBytes(ByteOutput out, String key, JqValue value, boolean comma) {
         byte[] kb = comma ? JqValues.internedCommaJsonKeyBytes(key) : JqValues.internedJsonKeyBytes(key);
         if (kb != null) {
             out.writeKey(kb);
@@ -2865,7 +2865,7 @@ public final class JqObject implements JqValue {
         sb.append('}');
     }
 
-    private void appendFromMapBytes(BytOutput out) {
+    private void appendFromMapBytes(ByteOutput out) {
         Map<String, JqValue> ext = cold.externalMap;
         if (ext.isEmpty()) { out.writeByte('{'); out.writeByte('}'); return; }
         out.writeByte('{');

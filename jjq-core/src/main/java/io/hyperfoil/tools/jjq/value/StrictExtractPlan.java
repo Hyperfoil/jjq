@@ -141,13 +141,13 @@ public final class StrictExtractPlan {
      * fallback condition.
      */
     public boolean emitToBytes(byte[] json, int offset, int length, ParseOptions options,
-                               BytOutput out) {
+                               ByteOutput out) {
         return emitToBytes(json, offset, length, options, out, null);
     }
 
     /** Session variant of {@link #emitToBytes} reusing scratch across stream records. */
     public boolean emitToBytes(byte[] json, int offset, int length, ParseOptions options,
-                               BytOutput out, Session session) {
+                               ByteOutput out, Session session) {
         Objects.requireNonNull(json, "json");
         Objects.requireNonNull(options, "options");
         Objects.requireNonNull(out, "out");
@@ -291,7 +291,7 @@ public final class StrictExtractPlan {
         return JqArray.of(elems);
     }
 
-    private static void emitNode(OutNode node, byte[] json, int end, int[] starts, BytOutput out) {
+    private static void emitNode(OutNode node, byte[] json, int end, int[] starts, ByteOutput out) {
         if (node instanceof OutNode.Slot s) {
             int pos = starts[s.slot];
             if (pos < 0) {
@@ -524,7 +524,7 @@ public final class StrictExtractPlan {
                 byte[][] framedKeys = new byte[n][];
                 OutNode[] values = new OutNode[n];
                 var seen = new HashSet<String>(n * 2);
-                BytOutput keyBuf = new BytOutput(64);
+                ByteOutput keyBuf = new ByteOutput(64);
                 for (int i = 0; i < n; i++) {
                     var entry = entries.get(i);
                     if (!(entry.key() instanceof JqExpr.LiteralExpr keyLit

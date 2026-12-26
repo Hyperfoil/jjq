@@ -642,7 +642,7 @@ public final class JqString implements JqValue {
      * copied directly without materializing a Java String; escaped, eager, or
      * invalid-UTF-8 strings materialize and encode through {@link #stringValue()}.
      */
-    public void appendRawToBytes(BytOutput out) {
+    public void appendRawToBytes(ByteOutput out) {
         String v = value;
         if (v != null) {
             out.writeUTF8(v);
@@ -661,7 +661,7 @@ public final class JqString implements JqValue {
     }
 
     @Override
-    public void appendToBytes(BytOutput out) {
+    public void appendToBytes(ByteOutput out) {
         String v = value;
         if (v == null) {
             byte[] src = source;

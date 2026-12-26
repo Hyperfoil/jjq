@@ -13,7 +13,7 @@ JqValue strict = JqYaml.parse(utf8Bytes, YamlOptions.STRICT);
 List<JqValue> docs = JqYaml.parseAll(utf8Bytes);       // multi-doc ("---")
 JqArray allDocs = JqYaml.parseAllAsArray(utf8Bytes);
 
-// Emit (pooled StringBuilder / direct BytOutput)
+// Emit (pooled StringBuilder / direct ByteOutput)
 String yaml = JqYaml.toYaml(doc);
 byte[] bytes = JqYaml.toYamlBytes(doc);
 JqYaml.toYaml(doc, outputStream);

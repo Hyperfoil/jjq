@@ -4752,7 +4752,7 @@ class JqMapperTest {
 
     /** Per-element control: the pre-#220 writer shape, including its
      *  JqValue/enum dispatch (raw appendJsonBytes declines both). */
-    private void perElement(Object element, BytOutput out) {
+    private void perElement(Object element, ByteOutput out) {
         if (element instanceof JqValue jv) {
             JqValues.appendJqValue(out, jv);
         } else if (element != null && element.getClass().isEnum()) {

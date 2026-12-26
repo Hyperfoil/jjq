@@ -1746,7 +1746,7 @@ final class MappingCodeGenerator {
     }
 
     /**
-     * Emit the streaming loop for one container field (BytOutput). Same
+     * Emit the streaming loop for one container field (ByteOutput). Same
      * shape and parity as {@link #appendContainerValue}.
      */
     private static void appendContainerBytesValue(StringBuilder sb, String typeName, String accessor,
@@ -1789,7 +1789,7 @@ final class MappingCodeGenerator {
         sb.append("        }\n");
     }
 
-    /** Emit one element statement for the BytOutput container loops. */
+    /** Emit one element statement for the ByteOutput container loops. */
     private static void appendElementBytesValue(StringBuilder sb, String elementType, String expr,
             java.util.function.Predicate<String> mappedTypeNames, int indent, EnumWires wires) {
         String values = "io.hyperfoil.tools.jjq.value.JqValues";
@@ -2070,7 +2070,7 @@ final class MappingCodeGenerator {
 
         sb.append("    @Override\n");
         sb.append("    public void appendJsonBytes(").append(recordSimpleName)
-          .append(" instance, io.hyperfoil.tools.jjq.value.BytOutput _out, JqMapper mapper) {\n");
+          .append(" instance, io.hyperfoil.tools.jjq.value.ByteOutput _out, JqMapper mapper) {\n");
         sb.append("        if (mapper.activeView() != null) { toJqValue(instance, mapper).appendToBytes(_out); return; }\n");
         if (anyInfo.hasGetter()) {
             // Any-getter extras need tree materialization — fall back (issue #87).
@@ -2269,8 +2269,8 @@ final class MappingCodeGenerator {
 
     /** Length in UTF-8 bytes of a quoted key with colon, plus optional 1-byte prefix. */
     private static int keyByteLength(String jsonName, boolean prefixed) {
-        io.hyperfoil.tools.jjq.value.BytOutput out =
-                new io.hyperfoil.tools.jjq.value.BytOutput(jsonName.length() * 3 + 5);
+        io.hyperfoil.tools.jjq.value.ByteOutput out =
+                new io.hyperfoil.tools.jjq.value.ByteOutput(jsonName.length() * 3 + 5);
         if (prefixed) out.writeByte('{');
         io.hyperfoil.tools.jjq.value.JqValues.appendJsonString(out, jsonName);
         out.writeByte(':');
@@ -3625,7 +3625,7 @@ final class MappingCodeGenerator {
 
         sb.append("    @Override\n");
         sb.append("    public void appendJsonBytes(").append(classSimpleName)
-          .append(" instance, io.hyperfoil.tools.jjq.value.BytOutput _out, JqMapper mapper) {\n");
+          .append(" instance, io.hyperfoil.tools.jjq.value.ByteOutput _out, JqMapper mapper) {\n");
         sb.append("        if (mapper.activeView() != null) { toJqValue(instance, mapper).appendToBytes(_out); return; }\n");
         if (anyInfo.hasGetter()) {
             // Any-getter extras need tree materialization — fall back (issue #87).
@@ -4443,7 +4443,7 @@ final class MappingCodeGenerator {
 
         sb.append("    @Override\n");
         sb.append("    protected boolean appendJsonBytesBody(").append(recordSimpleName)
-          .append(" instance, io.hyperfoil.tools.jjq.value.BytOutput _out, JqMapper mapper) {\n");
+          .append(" instance, io.hyperfoil.tools.jjq.value.ByteOutput _out, JqMapper mapper) {\n");
         if (firstSer == null) {
             sb.append("        return false;\n");
             sb.append("    }\n\n");
@@ -4556,7 +4556,7 @@ final class MappingCodeGenerator {
 
         sb.append("    @Override\n");
         sb.append("    protected boolean appendJsonBytesBody(").append(classSimpleName)
-          .append(" instance, io.hyperfoil.tools.jjq.value.BytOutput _out, JqMapper mapper) {\n");
+          .append(" instance, io.hyperfoil.tools.jjq.value.ByteOutput _out, JqMapper mapper) {\n");
         if (firstSer == null) {
             sb.append("        return false;\n");
             sb.append("    }\n\n");
@@ -4683,7 +4683,7 @@ final class MappingCodeGenerator {
                 }
                 // Bytes overload.
                 sb.append("\n    private static void ").append(base)
-                  .append("B(io.hyperfoil.tools.jjq.value.BytOutput _out, ").append(enumType).append(" _v) {\n");
+                  .append("B(io.hyperfoil.tools.jjq.value.ByteOutput _out, ").append(enumType).append(" _v) {\n");
                 sb.append("        if (_v == null) { _out.writeNull(); return; }\n");
                 sb.append("        switch (_v) {\n");
                 for (String[] row : rows) {

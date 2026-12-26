@@ -1,6 +1,6 @@
 package io.hyperfoil.tools.jjq.xml;
 
-import io.hyperfoil.tools.jjq.value.BytOutput;
+import io.hyperfoil.tools.jjq.value.ByteOutput;
 import io.hyperfoil.tools.jjq.value.JqArray;
 import io.hyperfoil.tools.jjq.value.JqNull;
 import io.hyperfoil.tools.jjq.value.JqNumber;
@@ -401,7 +401,7 @@ class XmlDifferentialTest {
     }
 
     // ========================================================================
-    //  Emitter parity across String / byte[] / OutputStream / BytOutput
+    //  Emitter parity across String / byte[] / OutputStream / ByteOutput
     // ========================================================================
 
     @Test
@@ -420,7 +420,7 @@ class XmlDifferentialTest {
         JqXml.toXml(tree, baos);
         assertEquals(asString, baos.toString(StandardCharsets.UTF_8));
 
-        BytOutput buf = JqValues.acquireByteBuffer();
+        ByteOutput buf = JqValues.acquireByteBuffer();
         try {
             JqXml.toXml(tree, buf);
             assertEquals(asString, new String(buf.toByteArray(), StandardCharsets.UTF_8));

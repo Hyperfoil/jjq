@@ -3215,7 +3215,7 @@ final class ClassMapping<T> implements Mapping<T> {
         return false;
     }
 
-    private void appendFieldJsonBytes(BytOutput out, JqMapper mapper, FieldMapping field, Object value) {
+    private void appendFieldJsonBytes(ByteOutput out, JqMapper mapper, FieldMapping field, Object value) {
         if (field.isRawValue() && (value == null || value instanceof CharSequence)) {
             // Raw JSON fragment (issue #291): verbatim bytes, no quoting.
             // Empty content writes nothing after the key (Jackson parity).
@@ -3387,7 +3387,7 @@ final class ClassMapping<T> implements Mapping<T> {
     }
 
     @Override
-    public void appendJsonBytes(T instance, BytOutput out, JqMapper mapper) {
+    public void appendJsonBytes(T instance, ByteOutput out, JqMapper mapper) {
         if (emptyBean && mapper.isFailOnEmptyBeans()) {
             throw emptyBeanError();
         }

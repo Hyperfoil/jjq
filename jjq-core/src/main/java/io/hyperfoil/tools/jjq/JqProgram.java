@@ -327,20 +327,20 @@ public final class JqProgram {
      * @param json UTF-8 encoded JSON bytes
      * @param out  destination byte buffer
      */
-    public void applyToBytes(byte[] json, BytOutput out) {
+    public void applyToBytes(byte[] json, ByteOutput out) {
         Objects.requireNonNull(json, "json");
         applyToBytes(json, 0, json.length, out);
     }
 
     /**
-     * Slice variant of {@link #applyToBytes(byte[], BytOutput)}.
+     * Slice variant of {@link #applyToBytes(byte[], ByteOutput)}.
      *
      * @param json   UTF-8 encoded JSON buffer
      * @param offset start offset (inclusive)
      * @param length slice length in bytes
      * @param out    destination byte buffer
      */
-    public void applyToBytes(byte[] json, int offset, int length, BytOutput out) {
+    public void applyToBytes(byte[] json, int offset, int length, ByteOutput out) {
         Objects.requireNonNull(json, "json");
         Objects.requireNonNull(out, "out");
         Objects.checkFromIndexSize(offset, length, json.length);
@@ -378,13 +378,13 @@ public final class JqProgram {
     public byte[] applyToBytes(byte[] json, int offset, int length) {
         Objects.requireNonNull(json, "json");
         Objects.checkFromIndexSize(offset, length, json.length);
-        BytOutput out = new BytOutput(Math.max(32, Math.min(length, 1 << 20)));
+        ByteOutput out = new ByteOutput(Math.max(32, Math.min(length, 1 << 20)));
         applyToBytes(json, offset, length, out);
         return out.toByteArray();
     }
 
     /**
-     * Strict-mode variant of {@link #applyToBytes(byte[], BytOutput)}.
+     * Strict-mode variant of {@link #applyToBytes(byte[], ByteOutput)}.
      * Fast on-demand emission engages under
      * {@link io.hyperfoil.tools.jjq.value.ParseOptions.DuplicatePolicy#REJECT}
      * (the default, checking duplicate keys without building a tree) and
@@ -397,13 +397,13 @@ public final class JqProgram {
      * @param out     destination byte buffer
      */
     public void applyStrictToBytes(byte[] json, io.hyperfoil.tools.jjq.value.ParseOptions options,
-                                   BytOutput out) {
+                                   ByteOutput out) {
         Objects.requireNonNull(json, "json");
         applyStrictToBytes(json, 0, json.length, options, out);
     }
 
     /**
-     * Slice variant of {@link #applyStrictToBytes(byte[], io.hyperfoil.tools.jjq.value.ParseOptions, BytOutput)}.
+     * Slice variant of {@link #applyStrictToBytes(byte[], io.hyperfoil.tools.jjq.value.ParseOptions, ByteOutput)}.
      *
      * @param json    UTF-8 encoded JSON buffer
      * @param offset  start offset (inclusive)
@@ -413,7 +413,7 @@ public final class JqProgram {
      */
     public void applyStrictToBytes(byte[] json, int offset, int length,
                                    io.hyperfoil.tools.jjq.value.ParseOptions options,
-                                   BytOutput out) {
+                                   ByteOutput out) {
         Objects.requireNonNull(json, "json");
         Objects.requireNonNull(options, "options");
         Objects.requireNonNull(out, "out");
@@ -465,12 +465,12 @@ public final class JqProgram {
         Objects.requireNonNull(json, "json");
         Objects.requireNonNull(options, "options");
         Objects.checkFromIndexSize(offset, length, json.length);
-        BytOutput out = new BytOutput(Math.max(32, Math.min(length, 1 << 20)));
+        ByteOutput out = new ByteOutput(Math.max(32, Math.min(length, 1 << 20)));
         applyStrictToBytes(json, offset, length, options, out);
         return out.toByteArray();
     }
 
-    private static void appendResultsToBytes(BytOutput out, List<JqValue> results) {
+    private static void appendResultsToBytes(ByteOutput out, List<JqValue> results) {
         for (JqValue value : results) {
             if (out.size() > 0) out.writeByte('\n');
             value.appendToBytes(out);
@@ -1059,7 +1059,7 @@ public final class JqProgram {
      * @param out destination byte buffer
      * @throws java.io.IOException if reading the stream fails
      */
-    public void applyStreamToBytes(java.io.InputStream in, BytOutput out) throws java.io.IOException {
+    public void applyStreamToBytes(java.io.InputStream in, ByteOutput out) throws java.io.IOException {
         Objects.requireNonNull(in, "in");
         Objects.requireNonNull(out, "out");
         BytePathPlan plan = this.bytePathPlan;
@@ -1071,7 +1071,7 @@ public final class JqProgram {
     }
 
     /**
-     * Strict variant of {@link #applyStreamToBytes(java.io.InputStream, BytOutput)}.
+     * Strict variant of {@link #applyStreamToBytes(java.io.InputStream, ByteOutput)}.
      *
      * @param in      JSON input stream
      * @param options strict parsing options
@@ -1080,7 +1080,7 @@ public final class JqProgram {
      */
     public void applyStreamStrictToBytes(java.io.InputStream in,
                                          io.hyperfoil.tools.jjq.value.ParseOptions options,
-                                         BytOutput out) throws java.io.IOException {
+                                         ByteOutput out) throws java.io.IOException {
         Objects.requireNonNull(in, "in");
         Objects.requireNonNull(options, "options");
         Objects.requireNonNull(out, "out");
@@ -1102,7 +1102,7 @@ public final class JqProgram {
      * @param out destination byte buffer
      * @throws java.io.IOException if reading the stream fails
      */
-    public void applyLineStreamToBytes(java.io.InputStream in, BytOutput out) throws java.io.IOException {
+    public void applyLineStreamToBytes(java.io.InputStream in, ByteOutput out) throws java.io.IOException {
         Objects.requireNonNull(in, "in");
         Objects.requireNonNull(out, "out");
         applyStreamReaderBytes(JqValues.streamLines(in), null, out, null);
@@ -1119,7 +1119,7 @@ public final class JqProgram {
      * @param onError callback invoked on damaged lines
      * @throws java.io.IOException if reading the stream fails
      */
-    public void applyLineStreamToBytes(java.io.InputStream in, BytOutput out,
+    public void applyLineStreamToBytes(java.io.InputStream in, ByteOutput out,
                                        io.hyperfoil.tools.jjq.value.JsonStreamReader.LineErrorHandler onError)
             throws java.io.IOException {
         Objects.requireNonNull(in, "in");
@@ -1129,7 +1129,7 @@ public final class JqProgram {
     }
 
     /**
-     * Strict variant of {@link #applyLineStreamToBytes(java.io.InputStream, BytOutput)}.
+     * Strict variant of {@link #applyLineStreamToBytes(java.io.InputStream, ByteOutput)}.
      * Runs tree-free and zero-copy for composable plans under both default
      * {@link io.hyperfoil.tools.jjq.value.ParseOptions.DuplicatePolicy#REJECT}
      * and {@code TRUST_UNIQUE}. Does not close {@code in}.
@@ -1141,7 +1141,7 @@ public final class JqProgram {
      */
     public void applyLineStreamStrictToBytes(java.io.InputStream in,
                                              io.hyperfoil.tools.jjq.value.ParseOptions options,
-                                             BytOutput out) throws java.io.IOException {
+                                             ByteOutput out) throws java.io.IOException {
         Objects.requireNonNull(in, "in");
         Objects.requireNonNull(options, "options");
         Objects.requireNonNull(out, "out");
@@ -1162,7 +1162,7 @@ public final class JqProgram {
      */
     public void applyLineStreamStrictToBytes(java.io.InputStream in,
                                              io.hyperfoil.tools.jjq.value.ParseOptions options,
-                                             BytOutput out,
+                                             ByteOutput out,
                                              io.hyperfoil.tools.jjq.value.JsonStreamReader.LineErrorHandler onError)
             throws java.io.IOException {
         Objects.requireNonNull(in, "in");
@@ -1259,7 +1259,7 @@ public final class JqProgram {
         return FRAME_NEED_MORE;
     }
 
-    private void processStreamFallbackRecord(byte[] buf, int pos, int end, BytOutput out,
+    private void processStreamFallbackRecord(byte[] buf, int pos, int end, ByteOutput out,
                                              io.hyperfoil.tools.jjq.value.ParseOptions strictOptions,
                                              JsonDiagnostics.Position bufPosition) {
         JqValue value;
@@ -1282,7 +1282,7 @@ public final class JqProgram {
      * affected framed record (VM semantics) and resume the fast path; only a
      * record genuinely cut by the buffer boundary is compacted/retried.
      */
-    private void applyStreamToBytesFast(java.io.InputStream in, BytOutput out,
+    private void applyStreamToBytesFast(java.io.InputStream in, ByteOutput out,
                                         BytePathPlan plan,
                                         io.hyperfoil.tools.jjq.value.ParseOptions strictOptions)
             throws java.io.IOException {
@@ -1425,14 +1425,14 @@ public final class JqProgram {
      * @param out destination byte buffer
      * @throws java.io.IOException if reading the stream fails
      */
-    public void applyArrayStreamToBytes(java.io.InputStream in, BytOutput out) throws java.io.IOException {
+    public void applyArrayStreamToBytes(java.io.InputStream in, ByteOutput out) throws java.io.IOException {
         Objects.requireNonNull(in, "in");
         Objects.requireNonNull(out, "out");
         applyStreamReaderBytes(JqValues.streamArray(in), null, out, null);
     }
 
     /**
-     * Strict variant of {@link #applyArrayStreamToBytes(java.io.InputStream, BytOutput)}.
+     * Strict variant of {@link #applyArrayStreamToBytes(java.io.InputStream, ByteOutput)}.
      *
      * @param in      JSON array input stream
      * @param options strict parsing options
@@ -1441,14 +1441,14 @@ public final class JqProgram {
      */
     public void applyArrayStreamStrictToBytes(java.io.InputStream in,
                                               io.hyperfoil.tools.jjq.value.ParseOptions options,
-                                              BytOutput out) throws java.io.IOException {
+                                              ByteOutput out) throws java.io.IOException {
         Objects.requireNonNull(in, "in");
         Objects.requireNonNull(options, "options");
         Objects.requireNonNull(out, "out");
         applyStreamReaderBytes(JqValues.streamArrayStrict(in, options), options, out, null);
     }
 
-    private void applyBufferedTail(java.io.InputStream tail, BytOutput out,
+    private void applyBufferedTail(java.io.InputStream tail, ByteOutput out,
                                    io.hyperfoil.tools.jjq.value.ParseOptions strictOptions,
                                    JsonDiagnostics.Position startPosition)
             throws java.io.IOException {
@@ -1460,7 +1460,7 @@ public final class JqProgram {
 
     private void applyStreamReaderBytes(io.hyperfoil.tools.jjq.value.JsonStreamReader reader,
                                         io.hyperfoil.tools.jjq.value.ParseOptions strictOptions,
-                                        BytOutput out,
+                                        ByteOutput out,
                                         io.hyperfoil.tools.jjq.value.JsonStreamReader.LineErrorHandler onError)
             throws java.io.IOException {
         Objects.requireNonNull(out, "out");

@@ -3,7 +3,7 @@ package io.hyperfoil.tools.jjq.quarkus.runtime;
 import io.hyperfoil.tools.jjq.jakarta.JqMappedMessageBodyReader;
 import io.hyperfoil.tools.jjq.jakarta.JqMappedMessageBodyWriter;
 import io.hyperfoil.tools.jjq.mapper.JqMapper;
-import io.hyperfoil.tools.jjq.value.BytOutput;
+import io.hyperfoil.tools.jjq.value.ByteOutput;
 import io.hyperfoil.tools.jjq.value.JqValue;
 import jakarta.ws.rs.core.Form;
 import jakarta.ws.rs.core.GenericEntity;
@@ -123,7 +123,7 @@ final class JjqRestReplacement {
      * instead of materializing an intermediate {@code JqValue} tree.
      */
     static void serializeBody(JqMapper mapper, Object value, Class<?> type,
-            BytOutput out, boolean restReplacement) {
+            ByteOutput out, boolean restReplacement) {
         if (mapper.isWrapRootValue() || mapper.isPrettyPrint()) {
             // Document envelope (review finding 7): both modes serialize the
             // same wrapped document.

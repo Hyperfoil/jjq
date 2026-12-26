@@ -15,7 +15,7 @@ import jakarta.ws.rs.ext.Provider;
 
 import io.hyperfoil.tools.jjq.mapper.JqMapper;
 import io.hyperfoil.tools.jjq.mapper.TypeConverter;
-import io.hyperfoil.tools.jjq.value.BytOutput;
+import io.hyperfoil.tools.jjq.value.ByteOutput;
 import io.hyperfoil.tools.jjq.value.JqArray;
 import io.hyperfoil.tools.jjq.value.JqNull;
 import io.hyperfoil.tools.jjq.value.JqObject;
@@ -83,7 +83,7 @@ public class JqProblemWriter implements MessageBodyWriter<HttpProblem> {
             return;
         }
         JqValue value = toJqValue(problem);
-        BytOutput out = JqValues.acquireByteBuffer();
+        ByteOutput out = JqValues.acquireByteBuffer();
         try {
             value.appendToBytes(out);
         } catch (Throwable t) {

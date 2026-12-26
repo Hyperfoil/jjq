@@ -9,14 +9,14 @@ import java.util.Random;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
 /**
- * Boundary pin for {@link BytOutput#writeLong(long)}: every digit-count
+ * Boundary pin for {@link ByteOutput#writeLong(long)}: every digit-count
  * edge of the count-then-emit form (powers of ten and their neighbors),
  * the sign edges, the int/long boundary where a narrowed remainder
  * computation would overflow, and a randomized differential against
  * {@link Long#toString(long)} in buffers small enough to force growth
  * mid-write.
  */
-class BytOutputLongTest {
+class ByteOutputLongTest {
 
     @Test
     void digitCountEdgesMatchLongToString() {
@@ -40,7 +40,7 @@ class BytOutputLongTest {
 
     @Test
     void writesAppendInSequenceAndForceGrowth() {
-        BytOutput out = new BytOutput(3);
+        ByteOutput out = new ByteOutput(3);
         StringBuilder expected = new StringBuilder();
         long[] sequence = {0, 7, 42, -42, 1_000_000, Long.MAX_VALUE,
                 Long.MIN_VALUE, -Long.MAX_VALUE, 123456789012345L,
@@ -63,7 +63,7 @@ class BytOutputLongTest {
         }
         // Exercise forExactSize park-on-first-grow mid-writeLong (positive and negative).
         for (long v : new long[]{42L, -42L, 123456789012345L, -123456789012345L, Long.MAX_VALUE, -Long.MAX_VALUE}) {
-            BytOutput exact = BytOutput.forExactSize(4);
+            ByteOutput exact = ByteOutput.forExactSize(4);
             exact.writeAsciiString("id:");
             exact.writeLong(v);
             assertEquals("id:" + v, ascii(exact), () -> "exact-size overflow for " + v);
@@ -73,7 +73,7 @@ class BytOutputLongTest {
     @Test
     void randomLongsMatchLongToString() {
         Random random = new Random(20716);
-        BytOutput out = new BytOutput(4);
+        ByteOutput out = new ByteOutput(4);
         for (int i = 0; i < 10_000; i++) {
             long v = random.nextLong();
             out.reset();
@@ -87,13 +87,13 @@ class BytOutputLongTest {
     }
 
     private static void assertWrites(long v, int capacity) {
-        BytOutput out = new BytOutput(capacity);
+        ByteOutput out = new ByteOutput(capacity);
         out.writeLong(v);
         assertEquals(Long.toString(v), ascii(out),
                 () -> "capacity " + capacity + " value " + v);
     }
 
-    private static String ascii(BytOutput out) {
+    private static String ascii(ByteOutput out) {
         return new String(out.toByteArray(), StandardCharsets.US_ASCII);
     }
 

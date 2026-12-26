@@ -1,7 +1,7 @@
 package io.hyperfoil.tools.jjq.mapper;
 
 import io.hyperfoil.tools.jjq.mapper.spi.AnnotationBridge;
-import io.hyperfoil.tools.jjq.value.BytOutput;
+import io.hyperfoil.tools.jjq.value.ByteOutput;
 import io.hyperfoil.tools.jjq.value.CharOutput;
 import io.hyperfoil.tools.jjq.value.JqDocument;
 import io.hyperfoil.tools.jjq.value.JqNull;
@@ -3639,7 +3639,7 @@ public final class JqMapper {
             return toJson(value, declaredType).getBytes(java.nio.charset.StandardCharsets.UTF_8);
         }
         JqValue tree = toJqValue(value, declaredType);
-        BytOutput out = JqValues.acquireByteBuffer();
+        ByteOutput out = JqValues.acquireByteBuffer();
         try {
             if (wrapRootValue) {
                 out.writeByte('{');
@@ -3843,7 +3843,7 @@ public final class JqMapper {
      * @param collection the elements to serialize (null renders {@code []})
      * @param out        the target byte buffer
      */
-    public void appendJsonArrayBytes(java.util.Collection<?> collection, BytOutput out) {
+    public void appendJsonArrayBytes(java.util.Collection<?> collection, ByteOutput out) {
         CycleStack tracked = pushSerializationCycle(collection);
         try {
             IdentityScope scope = IdentityScope.enterOwned();
@@ -3875,7 +3875,7 @@ public final class JqMapper {
     }
 
     private void writeElemBytes(Object element, int elemKind, Mapping<Object> mapping,
-            BytOutput out, CycleStack cycleStack) {
+            ByteOutput out, CycleStack cycleStack) {
         switch (elemKind) {
             case ELEM_MAPPING -> {
                 if (cycleStack != null && !mapping.isFlatScalar()) {
@@ -3983,7 +3983,7 @@ public final class JqMapper {
     }
 
     @SuppressWarnings("unchecked")
-    private void appendJsonArrayBytesInner(java.util.Collection<?> collection, BytOutput out) {
+    private void appendJsonArrayBytesInner(java.util.Collection<?> collection, ByteOutput out) {
         out.writeByte('[');
         if (collection == null) {
             out.writeByte(']');
@@ -4246,12 +4246,12 @@ public final class JqMapper {
      * with stringified keys in iteration order, one identity scope for the
      * whole map, and a local {@code (valueClass, mapping)} memo across
      * entries — the map twin of {@link #appendJsonArrayBytes(
-     * java.util.Collection, BytOutput)}.
+     * java.util.Collection, ByteOutput)}.
      *
      * @param map the entries to serialize (null renders {@code {}})
      * @param out the target byte buffer
      */
-    public void appendJsonMapBytes(java.util.Map<?, ?> map, BytOutput out) {
+    public void appendJsonMapBytes(java.util.Map<?, ?> map, ByteOutput out) {
         CycleStack tracked = pushSerializationCycle(map);
         try {
             IdentityScope scope = IdentityScope.enterOwned();
@@ -4270,7 +4270,7 @@ public final class JqMapper {
     }
 
     @SuppressWarnings("unchecked")
-    private void appendJsonMapBytesInner(java.util.Map<?, ?> map, BytOutput out) {
+    private void appendJsonMapBytesInner(java.util.Map<?, ?> map, ByteOutput out) {
         out.writeByte('{');
         if (map == null) {
             out.writeByte('}');
@@ -4351,13 +4351,13 @@ public final class JqMapper {
     /**
      * Append a JSON array serialization of an object array directly to a
      * byte buffer — the array twin of {@link #appendJsonArrayBytes(
-     * java.util.Collection, BytOutput)} with the same scope, memo, and
+     * java.util.Collection, ByteOutput)} with the same scope, memo, and
      * dispatch semantics.
      *
      * @param array the elements to serialize (null renders {@code []})
      * @param out   the target byte buffer
      */
-    public void appendJsonArrayBytes(Object[] array, BytOutput out) {
+    public void appendJsonArrayBytes(Object[] array, ByteOutput out) {
         CycleStack tracked = pushSerializationCycle(array);
         try {
             IdentityScope scope = IdentityScope.enterOwned();
@@ -4376,7 +4376,7 @@ public final class JqMapper {
     }
 
     @SuppressWarnings("unchecked")
-    private void appendJsonArrayBytesInner(Object[] array, BytOutput out) {
+    private void appendJsonArrayBytesInner(Object[] array, ByteOutput out) {
         out.writeByte('[');
         if (array == null) {
             out.writeByte(']');
@@ -4419,7 +4419,7 @@ public final class JqMapper {
     /**
      * Append a JSON array serialization of a collection directly to a char
      * buffer — the char twin of {@link #appendJsonArrayBytes(
-     * java.util.Collection, BytOutput)}, with the same one identity scope,
+     * java.util.Collection, ByteOutput)}, with the same one identity scope,
      * local {@code (class, mapping)} memo, and element dispatch (issue
      * #273: Hibernate JSON columns serialize to a {@code String}, so the
      * byte twin would pay a UTF-8 encode plus {@code new String(...)}
@@ -4521,7 +4521,7 @@ public final class JqMapper {
     /**
      * Append a JSON object serialization of a map directly to a char buffer
      * with stringified keys in iteration order — the char twin of
-     * {@link #appendJsonMapBytes(java.util.Map, BytOutput)} with the same
+     * {@link #appendJsonMapBytes(java.util.Map, ByteOutput)} with the same
      * scope, memo, and dispatch semantics.
      *
      * @param map the entries to serialize (null renders {@code {}})
@@ -4627,7 +4627,7 @@ public final class JqMapper {
     /**
      * Append a JSON array serialization of an object array directly to a
      * char buffer — the char twin of {@link #appendJsonArrayBytes(Object[],
-     * BytOutput)} with the same scope, memo, and dispatch semantics.
+     * ByteOutput)} with the same scope, memo, and dispatch semantics.
      *
      * @param array the elements to serialize (null renders {@code []})
      * @param out   the target char buffer
@@ -5333,7 +5333,7 @@ public final class JqMapper {
             out.flush();
             return;
         }
-        BytOutput buf = JqValues.acquireByteBuffer();
+        ByteOutput buf = JqValues.acquireByteBuffer();
         try {
             if (wrapRootValue) {
                 buf.writeByte('{');
@@ -5385,7 +5385,7 @@ public final class JqMapper {
             return;
         }
         JqValue tree = toJqValue(value, declaredType);
-        BytOutput buf = JqValues.acquireByteBuffer();
+        ByteOutput buf = JqValues.acquireByteBuffer();
         try {
             if (wrapRootValue) {
                 buf.writeByte('{');
@@ -5676,7 +5676,7 @@ public final class JqMapper {
     public byte[] toJsonBytes(Object value) {
         if (value == null) return new byte[]{'n', 'u', 'l', 'l'};
         if (prettyPrint) return toJson(value).getBytes(java.nio.charset.StandardCharsets.UTF_8);
-        BytOutput out = JqValues.acquireByteBuffer();
+        ByteOutput out = JqValues.acquireByteBuffer();
         try {
             if (wrapRootValue) {
                 // Envelope and body in one buffer (no second copy).
@@ -5989,7 +5989,7 @@ public final class JqMapper {
      * @param out   the target byte buffer
      */
     @SuppressWarnings("unchecked")
-    public void appendJsonBytes(Object value, BytOutput out) {
+    public void appendJsonBytes(Object value, ByteOutput out) {
         CycleStack tracked = pushSerializationCycle(value);
         try {
             IdentityScope scope = IdentityScope.enterOwned();
@@ -6008,7 +6008,7 @@ public final class JqMapper {
     }
 
     @SuppressWarnings("unchecked")
-    private void appendJsonBytesInner(Object value, BytOutput out) {
+    private void appendJsonBytesInner(Object value, ByteOutput out) {
         if (value == null) { out.writeNull(); return; }
         Class<?> cls = value.getClass();
         // Arrays, scalars, enums and collections have no mappable structure:

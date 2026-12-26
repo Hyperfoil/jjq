@@ -136,8 +136,8 @@ class HybridPoolTest {
         for (int i = 0; i < tasks; i++) {
             final int id = i;
             work.add(() -> {
-                // BytOutput acquire/release
-                BytOutput out = JqValues.acquireByteBuffer();
+                // ByteOutput acquire/release
+                ByteOutput out = JqValues.acquireByteBuffer();
                 out.writeByte('{');
                 out.writeBytes("\"id\":".getBytes(StandardCharsets.UTF_8));
                 out.writeLong(id);

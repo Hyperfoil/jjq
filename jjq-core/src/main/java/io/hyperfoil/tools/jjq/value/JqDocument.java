@@ -270,11 +270,11 @@ public final class JqDocument {
             if (dirtyCount == 0) {
                 return Arrays.copyOfRange(data, valueStart, valueEnd);
             }
-            BytOutput out = BytOutput.forExactSize(Math.max(32, valueEnd - valueStart));
+            ByteOutput out = ByteOutput.forExactSize(Math.max(32, valueEnd - valueStart));
             appendCompactPatched(out, valueStart, valueEnd, 0, dirtyCount);
             return out.toByteArray();
         }
-        BytOutput out = BytOutput.forExactSize(Math.max(32, sourceLength));
+        ByteOutput out = ByteOutput.forExactSize(Math.max(32, sourceLength));
         var reader = new JqValues.JsonByteReader(data, sourceOffset, sourceOffset + sourceLength);
         appendTapeToBytes(out, reader, 0, ensureCleanKeysForTapeWalk(0));
         return out.toByteArray();
@@ -293,12 +293,12 @@ public final class JqDocument {
                 out.write(data, valueStart, valueEnd - valueStart);
                 return;
             }
-            BytOutput buf = new BytOutput(new byte[JqValues.withSerializeHeadroom(Math.max(32, valueEnd - valueStart))]);
+            ByteOutput buf = new ByteOutput(new byte[JqValues.withSerializeHeadroom(Math.max(32, valueEnd - valueStart))]);
             appendCompactPatched(buf, valueStart, valueEnd, 0, dirtyCount);
             out.write(buf.buf, 0, buf.pos);
             return;
         }
-        BytOutput buf = new BytOutput(new byte[JqValues.withSerializeHeadroom(Math.max(32, sourceLength))]);
+        ByteOutput buf = new ByteOutput(new byte[JqValues.withSerializeHeadroom(Math.max(32, sourceLength))]);
         var reader = new JqValues.JsonByteReader(data, sourceOffset, sourceOffset + sourceLength);
         appendTapeToBytes(buf, reader, 0, ensureCleanKeysForTapeWalk(0));
         out.write(buf.buf, 0, buf.pos);
@@ -414,7 +414,7 @@ public final class JqDocument {
     }
 
     /** Serialize the value/subtree at {@code idx} directly from the tape. */
-    void appendValueToBytes(BytOutput out, int idx) {
+    void appendValueToBytes(ByteOutput out, int idx) {
         if (canUseCompactFastPath()) {
             long span = tryCompactSpan(idx);
             if (span >= 0) {
@@ -448,7 +448,7 @@ public final class JqDocument {
      * @param editValues     replacement value per edited base entry, or {@code null}
      *                       entry for removal (parallel to {@code editBaseKeyIdx})
      */
-    void appendTapeOverlayToBytes(BytOutput out, int idx,
+    void appendTapeOverlayToBytes(ByteOutput out, int idx,
                                   int[] editBaseKeyIdx, JqValue[] editValues,
                                   String[] addedKeys, JqValue[] addedValues, int addedCount) {
         if (canUseCompactFastPath()) {
@@ -510,7 +510,7 @@ public final class JqDocument {
         out.writeByte('}');
     }
 
-    private void appendCompactOverlayToBytes(BytOutput out, int idx, int spanStart, int spanEnd,
+    private void appendCompactOverlayToBytes(ByteOutput out, int idx, int spanStart, int spanEnd,
                                              int[] editBaseKeyIdx, JqValue[] editValues,
                                              String[] addedKeys, JqValue[] addedValues, int addedCount) {
         int lo = dirtyRangeStart(idx);
@@ -588,7 +588,7 @@ public final class JqDocument {
     }
 
     /** Copy compact range {@code [from, to)}, patching any dirty tokens in {@code [dk, dirtyHi)}. */
-    private int appendCompactRange(BytOutput out, int from, int to, int dk, int dirtyHi) {
+    private int appendCompactRange(ByteOutput out, int from, int to, int dk, int dirtyHi) {
         if (dk >= dirtyHi) {
             if (to > from) out.writeBytes(data, from, to - from);
             return dk;
@@ -641,7 +641,7 @@ public final class JqDocument {
             byte[] slice = Arrays.copyOfRange(data, start, end);
             return new JqValues.SerializedBytes(slice, slice.length);
         }
-        BytOutput out = new BytOutput(new byte[JqValues.withSerializeHeadroom(Math.max(32, end - start))]);
+        ByteOutput out = new ByteOutput(new byte[JqValues.withSerializeHeadroom(Math.max(32, end - start))]);
         appendCompactPatched(out, start, end, lo, hi);
         return new JqValues.SerializedBytes(out.buf, out.pos);
     }
@@ -662,7 +662,7 @@ public final class JqDocument {
         if (lo == hi) {
             return Arrays.copyOfRange(data, start, end);
         }
-        BytOutput out = BytOutput.forExactSize(Math.max(32, end - start));
+        ByteOutput out = ByteOutput.forExactSize(Math.max(32, end - start));
         appendCompactPatched(out, start, end, lo, hi);
         return out.toByteArray();
     }
@@ -684,7 +684,7 @@ public final class JqDocument {
             out.write(data, start, end - start);
             return true;
         }
-        BytOutput buf = new BytOutput(new byte[JqValues.withSerializeHeadroom(Math.max(32, end - start))]);
+        ByteOutput buf = new ByteOutput(new byte[JqValues.withSerializeHeadroom(Math.max(32, end - start))]);
         appendCompactPatched(buf, start, end, lo, hi);
         out.write(buf.buf, 0, buf.pos);
         return true;
@@ -705,7 +705,7 @@ public final class JqDocument {
         if (lo == hi) {
             return new String(data, start, end - start, StandardCharsets.UTF_8);
         }
-        BytOutput out = BytOutput.forExactSize(Math.max(32, end - start));
+        ByteOutput out = ByteOutput.forExactSize(Math.max(32, end - start));
         appendCompactPatched(out, start, end, lo, hi);
         byte[] bytes = out.toByteArray();
         return new String(bytes, StandardCharsets.UTF_8);
@@ -742,7 +742,7 @@ public final class JqDocument {
      * Copy clean compact spans between {@code dirtyTokens[dirtyFrom..dirtyTo)}
      * and re-emit only the non-canonical scalar tokens in between.
      */
-    private void appendCompactPatched(BytOutput out, int start, int end,
+    private void appendCompactPatched(ByteOutput out, int start, int end,
                                       int dirtyFrom, int dirtyTo) {
         final byte[] d = this.data;
         final long[] t = this.tape;
@@ -939,7 +939,7 @@ public final class JqDocument {
         };
     }
 
-    private void appendTapeToBytes(BytOutput out, JqValues.JsonByteReader reader, int idx, boolean allKeysClean) {
+    private void appendTapeToBytes(ByteOutput out, JqValues.JsonByteReader reader, int idx, boolean allKeysClean) {
         int resolved = deref(tape, idx);
         long w = tape[resolved];
         int tag = (int) (w >>> 60);
@@ -954,7 +954,7 @@ public final class JqDocument {
         appendTapeScalarToBytes(out, reader, resolved, w, tag);
     }
 
-    private static byte[] growBuffer(BytOutput out, int pos, int need) {
+    private static byte[] growBuffer(ByteOutput out, int pos, int need) {
         out.pos = pos;
         out.grow(need);
         return out.buf;
@@ -969,7 +969,7 @@ public final class JqDocument {
      * and a single cold/nested slow-path call so C2 keeps loop state and
      * {@code dst}/{@code pos} in registers across sibling scalar fields.
      */
-    private void appendTapeObjectToBytes(BytOutput out, JqValues.JsonByteReader reader,
+    private void appendTapeObjectToBytes(ByteOutput out, JqValues.JsonByteReader reader,
                                          int objIdx, int endIdx, boolean allKeysClean) {
         final long[] tape = this.tape;
         final byte[] data = this.data;
@@ -1073,7 +1073,7 @@ public final class JqDocument {
      * all slow key handling and recursive container calls behind a single call site
      * outside the scalar fast path.
      */
-    private int appendTapeFieldSlow(BytOutput out, JqValues.JsonByteReader reader,
+    private int appendTapeFieldSlow(ByteOutput out, JqValues.JsonByteReader reader,
                                     int keyIdx, byte sep, boolean allKeysClean) {
         out.writeByte(sep);
         appendKeyWithColonToBytes(out, keyIdx, false, allKeysClean);
@@ -1086,7 +1086,7 @@ public final class JqDocument {
      * Serialize a tape {@code TAG_ARRAY} subtree with hot scalar elements inlined
      * directly inside the loop (issue #335).
      */
-    private void appendTapeArrayToBytes(BytOutput out, JqValues.JsonByteReader reader,
+    private void appendTapeArrayToBytes(ByteOutput out, JqValues.JsonByteReader reader,
                                         int arrIdx, int endIdx, boolean allKeysClean) {
         final long[] tape = this.tape;
         final byte[] data = this.data;
@@ -1165,14 +1165,14 @@ public final class JqDocument {
         out.pos = pos + 1;
     }
 
-    private int appendTapeElementSlow(BytOutput out, JqValues.JsonByteReader reader,
+    private int appendTapeElementSlow(ByteOutput out, JqValues.JsonByteReader reader,
                                       int idx, byte sep, boolean allKeysClean) {
         out.writeByte(sep);
         appendTapeToBytes(out, reader, idx, allKeysClean);
         return skip(tape, idx);
     }
 
-    private void appendTapeScalarToBytes(BytOutput out, JqValues.JsonByteReader reader,
+    private void appendTapeScalarToBytes(ByteOutput out, JqValues.JsonByteReader reader,
                                          int resolved, long w, int tag) {
         if (tag == TAG_LONG_RANGE) {
             int subTag = (int) ((w >>> 30) & MASK_30);
@@ -1208,7 +1208,7 @@ public final class JqDocument {
         }
     }
 
-    private void appendSlowNumberToBytes(BytOutput out, JqValues.JsonByteReader reader, int start, int len) {
+    private void appendSlowNumberToBytes(ByteOutput out, JqValues.JsonByteReader reader, int start, int len) {
         materializeNumber(reader, start, len).appendToBytes(out);
     }
 
@@ -1260,7 +1260,7 @@ public final class JqDocument {
         return total <= 15 ? intDigits <= 7 : fracDigits <= 20;
     }
 
-    private void appendRangeToBytes(BytOutput out, JqValues.JsonByteReader reader,
+    private void appendRangeToBytes(ByteOutput out, JqValues.JsonByteReader reader,
                                     int subTag, int start, int len) {
         switch (subTag) {
             case TAG_STRING_CLEAN -> out.writeBytes(data, start - 1, len + 2);
@@ -1277,7 +1277,7 @@ public final class JqDocument {
         }
     }
 
-    private void appendKeyWithColonToBytes(BytOutput out, int keyIdx, boolean comma, boolean allKeysClean) {
+    private void appendKeyWithColonToBytes(ByteOutput out, int keyIdx, boolean comma, boolean allKeysClean) {
         long kw = tape[keyIdx];
         int tag = (int) (kw >>> 60);
         int start, len;

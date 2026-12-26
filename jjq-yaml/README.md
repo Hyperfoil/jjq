@@ -87,11 +87,11 @@ JqValue fromStream = JqYaml.parse(inputStream);
 JqValue fromReader = JqYaml.parse(reader);
 
 String yaml = JqYaml.toYaml(config);
-byte[] utf8 = JqYaml.toYamlBytes(config); // direct UTF-8 via pooled BytOutput
-JqYaml.toYaml(config, bytOutput);         // append directly into a BytOutput
+byte[] utf8 = JqYaml.toYamlBytes(config); // direct UTF-8 via pooled ByteOutput
+JqYaml.toYaml(config, byteOutput);         // append directly into a ByteOutput
 
 try (var out = Files.newOutputStream(path)) {
-    JqYaml.toYaml(config, out);           // streams via pooled BytOutput
+    JqYaml.toYaml(config, out);           // streams via pooled ByteOutput
 }
 JqYaml.toYaml(config, writer);
 JqYaml.toYamlAll(docs, outputStream);     // multi-document stream ("---" separated)

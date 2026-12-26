@@ -1614,7 +1614,7 @@ final class TapeParser {
         /**
          * Single-pass lenient number scan that simultaneously verifies exact
          * canonical serialization parity (matching {@link JqValues#parseNumberBytes}
-         * + {@link BytOutput#writeDouble} + {@link JqNumber#appendToBytes}).
+         * + {@link ByteOutput#writeDouble} + {@link JqNumber#appendToBytes}).
          */
         private int scanNumberLenientCompact(int start, int numTapeIdx) {
             final byte[] d = this.d;

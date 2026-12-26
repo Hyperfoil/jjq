@@ -400,11 +400,11 @@ class ResourceLimitTest {
 
         // JqProgram.applyStreamStrictToBytes enforces maxRecordSize on composable fast path too
         JqProgram prog = JqProgram.compile(".a");
-        BytOutput out = new BytOutput(64);
+        ByteOutput out = new ByteOutput(64);
         prog.applyStreamStrictToBytes(new ByteArrayInputStream(utf8(ndjsonOk)), opts16, out);
         assertEquals("1\n2\n3\n4", new String(out.toByteArray(), StandardCharsets.UTF_8));
 
-        BytOutput outBad = new BytOutput(64);
+        ByteOutput outBad = new ByteOutput(64);
         JsonParseException progErr = assertThrows(JsonParseException.class,
                 () -> prog.applyStreamStrictToBytes(new ByteArrayInputStream(utf8(ndjsonBad)), opts16, outBad));
         assertEquals("Record size exceeds maximum", progErr.reason());

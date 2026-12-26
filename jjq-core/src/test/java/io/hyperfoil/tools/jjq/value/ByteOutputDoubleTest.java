@@ -9,13 +9,13 @@ import java.util.Random;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
 /**
- * Rendering pin for {@link BytOutput#writeDouble(double)}: every branch
- * (integral delegation to {@link BytOutput#writeLong}, the fractional
+ * Rendering pin for {@link ByteOutput#writeDouble(double)}: every branch
+ * (integral delegation to {@link ByteOutput#writeLong}, the fractional
  * range, and the extreme-magnitude BigDecimal path) must produce
  * byte-identical text to the previous {@code Double.toString}-based
  * rendering, across bit-pattern edges and randomized values.
  */
-class BytOutputDoubleTest {
+class ByteOutputDoubleTest {
 
     @Test
     void finiteDoublesKeepExistingRenderingAcrossBitPatterns() {
@@ -24,7 +24,7 @@ class BytOutputDoubleTest {
                 -1e-3, Math.nextUp(-1e-3), Math.nextDown(-1e-3), 1e15, Math.nextDown(1e15),
                 Math.nextUp(1e15), -1e15, Math.nextUp(-1e15), Math.nextDown(-1e15),
                 (double) Long.MIN_VALUE, (double) Long.MAX_VALUE};
-        BytOutput out = new BytOutput(32);
+        ByteOutput out = new ByteOutput(32);
         {
             for (double value : edges) {
                 assertFinite(out, value, 31);
@@ -40,7 +40,7 @@ class BytOutputDoubleTest {
     @Test
     void fractionalDoublesMatchDoubleToStringInCommonRange() {
         Random random = new Random(20725);
-        BytOutput out = new BytOutput(32);
+        ByteOutput out = new ByteOutput(32);
         {
             for (int i = 0; i < 20_000; i++) {
                 // Values inside the fractional branch: scores, coordinates,
@@ -58,7 +58,7 @@ class BytOutputDoubleTest {
     }
 
     /** The previous rendering, branch for branch, as the reference. */
-    private static void assertFinite(BytOutput out, double value, int padding) {
+    private static void assertFinite(ByteOutput out, double value, int padding) {
         final double v = value;
         String prefix = "x".repeat(padding);
         String expected;

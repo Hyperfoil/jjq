@@ -24,6 +24,7 @@ import io.hyperfoil.tools.jjq.mapper.JqMapped;
 import io.hyperfoil.tools.jjq.mapper.JqMapper;
 import io.hyperfoil.tools.jjq.mapper.JqMapperException;
 import io.hyperfoil.tools.jjq.value.JqValues;
+import io.hyperfoil.tools.jjq.value.JsonParseException;
 import jakarta.ws.rs.GET;
 import jakarta.ws.rs.PATCH;
 import jakarta.ws.rs.POST;
@@ -427,7 +428,7 @@ class DirectReaderGenerationTest {
         Outcome malformed = assertFallback(reader, "{\"name\":");
         assertEquals(0, Watched.constructions);
         assertTrue(((String) malformed.value()).startsWith(
-                IllegalArgumentException.class.getName()), (String) malformed.value());
+                JsonParseException.class.getName()), (String) malformed.value());
     }
 
     @Test

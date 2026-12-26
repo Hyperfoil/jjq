@@ -44,7 +44,7 @@ public interface JsonEscapeCopyKernel {
      * the partial copy is then simply overwritten.</p>
      *
      * <p>Contract — identical to the byte-level scanner in
-     * {@code BytOutput.escapeWindowBytes}:</p>
+     * {@code ByteOutput.escapeWindowBytes}:</p>
      * <ul>
      *   <li>each clean byte copies verbatim (one dst byte per input
      *       byte)</li>
@@ -86,7 +86,7 @@ public interface JsonEscapeCopyKernel {
      *
      * <p>Contract:</p>
      * <ul>
-     *   <li>output is byte-identical to {@code BytOutput}'s char-based
+     *   <li>output is byte-identical to {@code ByteOutput}'s char-based
      *       escape path for the same character sequence</li>
      *   <li>never fails and never reads past {@code end}</li>
      *   <li>returns the number of bytes written when no escape sequence
@@ -111,7 +111,7 @@ public interface JsonEscapeCopyKernel {
      * {@code >= 0x80}, {@code '"'}, or {@code '\\'}).
      *
      * <p>Zero-allocation char-scratch route: loads directly from
-     * {@code BytOutput}'s retained {@code char[]} via
+     * {@code ByteOutput}'s retained {@code char[]} via
      * {@code ShortVector.fromCharArray} and narrows clean vectors straight
      * into {@code dst}. Callers finish any remaining clean tail and hand off
      * to the scalar escape scanner, so partial prefix returns are always
@@ -133,7 +133,7 @@ public interface JsonEscapeCopyKernel {
      * Zero-allocation SIMD encode of {@code scratch[start..end)} into
      * {@code dst[dstOff..dst.length)} handling clean ASCII runs, ASCII JSON
      * escape sequences, and sparse non-ASCII UTF-8 characters directly from
-     * {@code BytOutput}'s retained {@code char[]} scratch.
+     * {@code ByteOutput}'s retained {@code char[]} scratch.
      *
      * <p>Return encoding:</p>
      * <ul>

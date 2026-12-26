@@ -1,6 +1,6 @@
 package io.hyperfoil.tools.jjq.cli;
 
-import io.hyperfoil.tools.jjq.value.BytOutput;
+import io.hyperfoil.tools.jjq.value.ByteOutput;
 import io.hyperfoil.tools.jjq.value.JqValue;
 
 import java.io.Closeable;
@@ -9,7 +9,7 @@ import java.io.OutputStream;
 
 /**
  * Buffered byte output sink for CLI results. Values are serialized directly
- * into a reusable {@link BytOutput}; bytes are drained to the underlying
+ * into a reusable {@link ByteOutput}; bytes are drained to the underlying
  * stream at a 1 MiB cadence (or after every value when {@code flushPerRecord}
  * is set for live stdin streaming / {@code --unbuffered}).
  */
@@ -19,7 +19,7 @@ final class CliOutput implements Closeable {
     private static final int INITIAL_BUFFER = 64 * 1024;
 
     private final OutputStream stream;
-    private final BytOutput buffer = new BytOutput(INITIAL_BUFFER);
+    private final ByteOutput buffer = new ByteOutput(INITIAL_BUFFER);
     private final CliFormatter formatter;
     private final boolean flushPerRecord;
 

@@ -15,7 +15,7 @@ import java.util.Set;
  * <p>Compiles a filter into a small tree of navigation, selection, and output
  * nodes and evaluates it directly on raw UTF-8 JSON bytes. Navigation yields
  * byte-slice positions without materializing skipped subtrees; output can be
- * emitted directly to a {@link BytOutput} (clean strings and canonical integer
+ * emitted directly to a {@link ByteOutput} (clean strings and canonical integer
  * numbers are copied as raw slices, escaped strings and normalized numbers use
  * only a single-value parse) or materialized into {@link JqValue} results.</p>
  *
@@ -64,7 +64,7 @@ public final class OnDemandPlan {
      *
      * @return number of outputs emitted, or -1 when the caller must fall back
      */
-    public int emitToBytes(byte[] data, int offset, int length, BytOutput out, boolean previousOutput) {
+    public int emitToBytes(byte[] data, int offset, int length, ByteOutput out, boolean previousOutput) {
         return emitToBytes(data, offset, length, out, previousOutput, null);
     }
 
@@ -85,7 +85,7 @@ public final class OnDemandPlan {
      * calling thread and reset for each document; the output buffer rollback
      * contract is unchanged.
      */
-    public int emitToBytes(byte[] data, int offset, int length, BytOutput out,
+    public int emitToBytes(byte[] data, int offset, int length, ByteOutput out,
                            boolean previousOutput, Session session) {
         Objects.requireNonNull(data, "data");
         Objects.requireNonNull(out, "out");
@@ -111,7 +111,7 @@ public final class OnDemandPlan {
      * of the supplied slice returns {@link #INCOMPLETE} (rolled back) because
      * more buffered input may extend the token.
      */
-    public int emitToBytesAndGetEnd(byte[] data, int offset, int length, BytOutput out,
+    public int emitToBytesAndGetEnd(byte[] data, int offset, int length, ByteOutput out,
                                     boolean previousOutput, Session session,
                                     boolean requireTerminator, int[] endOut) {
         Objects.requireNonNull(data, "data");
@@ -144,13 +144,13 @@ public final class OnDemandPlan {
      * emitted document is then gated by
      * {@link JqValues#strictValidate(byte[], int, int, ParseOptions)}.
      */
-    public int emitToBytesStrict(byte[] data, int offset, int length, BytOutput out,
+    public int emitToBytesStrict(byte[] data, int offset, int length, ByteOutput out,
                                  boolean previousOutput, ParseOptions options) {
         return emitToBytesStrict(data, offset, length, out, previousOutput, options, null);
     }
 
     /** Session variant of {@link #emitToBytesStrict}. */
-    public int emitToBytesStrict(byte[] data, int offset, int length, BytOutput out,
+    public int emitToBytesStrict(byte[] data, int offset, int length, ByteOutput out,
                                  boolean previousOutput, ParseOptions options, Session session) {
         Objects.requireNonNull(data, "data");
         Objects.requireNonNull(out, "out");
@@ -183,7 +183,7 @@ public final class OnDemandPlan {
      * see {@link #emitToBytesAndGetEnd} for {@code requireTerminator} and
      * {@link #INCOMPLETE} semantics.
      */
-    public int emitToBytesStrictAndGetEnd(byte[] data, int offset, int length, BytOutput out,
+    public int emitToBytesStrictAndGetEnd(byte[] data, int offset, int length, ByteOutput out,
                                           boolean previousOutput, ParseOptions options,
                                           Session session, boolean requireTerminator,
                                           int[] endOut) {
@@ -256,14 +256,14 @@ public final class OnDemandPlan {
         }
     }
 
-    private static void restore(BytOutput out, byte[] buf, int pos, byte[] head, int headLen) {
+    private static void restore(ByteOutput out, byte[] buf, int pos, byte[] head, int headLen) {
         out.buf = buf;
         out.pos = pos;
         out.overflowHead = head;
         out.overflowHeadLen = headLen;
     }
 
-    private int emitBytesInternal(byte[] data, int offset, int length, BytOutput out,
+    private int emitBytesInternal(byte[] data, int offset, int length, ByteOutput out,
                                   boolean previousOutput, Session session,
                                   boolean requireTerminator) {
         int end = offset + length;
@@ -478,7 +478,7 @@ public final class OnDemandPlan {
             Node value = compileNode(entry.value());
             if (value == null || !value.singleOutput()) return null;
             byte[] framed;
-            var out = new BytOutput(key.length() * 3 + 4);
+            var out = new ByteOutput(key.length() * 3 + 4);
             JqValues.appendJsonString(out, key);
             out.writeByte(':');
             framed = out.toByteArray();
@@ -1446,7 +1446,7 @@ public final class OnDemandPlan {
 
         byte[] data;
         int end;
-        BytOutput out;
+        ByteOutput out;
         boolean hasOutput;
         int emitted;
         int depth;
@@ -1454,11 +1454,11 @@ public final class OnDemandPlan {
 
         ByteSink() { }
 
-        ByteSink(byte[] data, int end, BytOutput out, boolean previousOutput) {
+        ByteSink(byte[] data, int end, ByteOutput out, boolean previousOutput) {
             reset(data, end, out, previousOutput);
         }
 
-        void reset(byte[] data, int end, BytOutput out, boolean previousOutput) {
+        void reset(byte[] data, int end, ByteOutput out, boolean previousOutput) {
             this.data = data;
             this.end = end;
             this.out = out;
@@ -1681,7 +1681,7 @@ public final class OnDemandPlan {
      * their raw input slices without allocating; escaped strings and unusual
      * numbers use the single-value parser/serializer for byte-exact parity.
      */
-    static int writeValueAt(byte[] d, int pos, int end, BytOutput out) {
+    static int writeValueAt(byte[] d, int pos, int end, ByteOutput out) {
         if (pos < 0) {
             out.writeNull();
             return pos;
@@ -1726,7 +1726,7 @@ public final class OnDemandPlan {
         }
     }
 
-    private static int writeCanonicalStringAt(byte[] d, int pos, int end, BytOutput out) {
+    private static int writeCanonicalStringAt(byte[] d, int pos, int end, ByteOutput out) {
         try {
             var reader = new JqValues.JsonByteReader(d, pos, end);
             reader.strict = false;
@@ -1775,7 +1775,7 @@ public final class OnDemandPlan {
         return Utf8.validate(d, start, end - start) < 0;
     }
 
-    private static int writeNumberAt(byte[] d, int pos, int end, BytOutput out) {
+    private static int writeNumberAt(byte[] d, int pos, int end, ByteOutput out) {
         int p = pos;
         if (d[p] == '-') {
             p++;
@@ -1817,7 +1817,7 @@ public final class OnDemandPlan {
         return tokenEnd;
     }
 
-    private static int writeObjectAt(byte[] d, int pos, int end, BytOutput out) {
+    private static int writeObjectAt(byte[] d, int pos, int end, ByteOutput out) {
         out.writeByte('{');
         int p = JsonByteSkipper.skipWs(d, pos + 1, end);
         if (p >= end) throw FALLBACK;
@@ -1856,7 +1856,7 @@ public final class OnDemandPlan {
         }
     }
 
-    private static int writeArrayAt(byte[] d, int pos, int end, BytOutput out) {
+    private static int writeArrayAt(byte[] d, int pos, int end, ByteOutput out) {
         out.writeByte('[');
         int p = JsonByteSkipper.skipWs(d, pos + 1, end);
         if (p >= end) throw FALLBACK;

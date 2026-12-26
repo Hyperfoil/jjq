@@ -23,7 +23,7 @@ class ReflectionDirectSerParityTest {
     private void assertParity(Object value) {
         String tree = mapper.toJqValue(value).toJsonString();
         assertEquals(tree, mapper.toJson(value), "String route: " + value.getClass().getSimpleName());
-        var out = new io.hyperfoil.tools.jjq.value.BytOutput(64);
+        var out = new io.hyperfoil.tools.jjq.value.ByteOutput(64);
         mapper.toJqValue(value).appendToBytes(out);
         String treeBytes = new String(out.toByteArray(), java.nio.charset.StandardCharsets.UTF_8);
         assertEquals(treeBytes, new String(mapper.toJsonBytes(value),

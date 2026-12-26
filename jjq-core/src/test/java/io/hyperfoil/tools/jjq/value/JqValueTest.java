@@ -4923,7 +4923,7 @@ class JqValueTest {
     void appendRawToBytesHandlesDeferredEscapedAndEagerStrings() {
         byte[] unicode = "café".getBytes(StandardCharsets.UTF_8);
         JqString clean = JqString.deferredBytes(unicode, 0, unicode.length, false);
-        BytOutput out = new BytOutput(32);
+        ByteOutput out = new ByteOutput(32);
         clean.appendRawToBytes(out);
         assertArrayEquals(unicode, out.toByteArray());
 
@@ -5349,9 +5349,9 @@ class JqValueTest {
     }
 
     @Test
-    void bytOutputForExactSizeZeroCopyAndOverflowParking() {
+    void byteOutputForExactSizeZeroCopyAndOverflowParking() {
         // 1. Exact fit: zero-copy returns backing array directly
-        BytOutput exact = BytOutput.forExactSize(10);
+        ByteOutput exact = ByteOutput.forExactSize(10);
         byte[] ten = "0123456789".getBytes(StandardCharsets.UTF_8);
         exact.writeBytes(ten);
         assertEquals(10, exact.size());
@@ -5360,7 +5360,7 @@ class JqValueTest {
         assertArrayEquals(ten, exactResult);
 
         // 2. Under-fit: trimmed copy
-        BytOutput under = BytOutput.forExactSize(20);
+        ByteOutput under = ByteOutput.forExactSize(20);
         under.writeBytes(ten);
         assertEquals(10, under.size());
         byte[] underResult = under.toByteArray();
@@ -5368,7 +5368,7 @@ class JqValueTest {
         assertArrayEquals(ten, underResult);
 
         // 3. Single overflow (near-exact +60 B): parks primary buffer, assembles exact result
-        BytOutput single = BytOutput.forExactSize(64);
+        ByteOutput single = ByteOutput.forExactSize(64);
         byte[] part1 = "A".repeat(64).getBytes(StandardCharsets.UTF_8);
         byte[] part2 = "B".repeat(60).getBytes(StandardCharsets.UTF_8);
         single.writeBytes(part1);
@@ -5377,14 +5377,14 @@ class JqValueTest {
         assertEquals("A".repeat(64) + "B".repeat(60), new String(single.toByteArray(), StandardCharsets.UTF_8));
 
         // 4. Speculative overshoot where final total <= initial capacity (e.g. writeUTF8 len*3)
-        BytOutput spec = BytOutput.forExactSize(50);
+        ByteOutput spec = ByteOutput.forExactSize(50);
         spec.writeBytes("X".repeat(30).getBytes(StandardCharsets.UTF_8));
         spec.writeUTF8("Y".repeat(20)); // reserves 60 > remaining 20, writes only 20 (total == 50)
         assertEquals(50, spec.size());
         assertEquals("X".repeat(30) + "Y".repeat(20), new String(spec.toByteArray(), StandardCharsets.UTF_8));
 
         // 5. Multi-overflow: first park + subsequent 2x tail growth + rawBytes() flattening + reset()
-        BytOutput multi = BytOutput.forExactSize(32);
+        ByteOutput multi = ByteOutput.forExactSize(32);
         var expected = new StringBuilder();
         for (int i = 0; i < 40; i++) {
             String chunk = String.format("chunk-%02d-", i);

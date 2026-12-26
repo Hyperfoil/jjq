@@ -5,7 +5,7 @@ import io.hyperfoil.tools.jjq.mapper.JqMapped;
 import io.hyperfoil.tools.jjq.mapper.JqType;
 import io.hyperfoil.tools.jjq.mapper.JqKeys;
 import io.hyperfoil.tools.jjq.mapper.TypeConverter;
-import io.hyperfoil.tools.jjq.value.BytOutput;
+import io.hyperfoil.tools.jjq.value.ByteOutput;
 import io.hyperfoil.tools.jjq.value.JqValue;
 import io.hyperfoil.tools.jjq.value.JqValues;
 import jakarta.ws.rs.Produces;
@@ -34,7 +34,7 @@ import jakarta.ws.rs.core.Context;
  * collections, maps, and arrays of such types. Other types
  * fall through to Jackson or other registered writers.</p>
  *
- * <p>Serializes via {@link JqMapper#appendJsonBytes(Object, io.hyperfoil.tools.jjq.value.BytOutput)}
+ * <p>Serializes via {@link JqMapper#appendJsonBytes(Object, io.hyperfoil.tools.jjq.value.ByteOutput)}
  * into a thread-local byte buffer, streaming directly to the response output
  * stream with no intermediate String allocation and no intermediate JqValue
  * tree for generated mappings.</p>
@@ -126,7 +126,7 @@ public class JqMappedMessageBodyWriter implements MessageBodyWriter<Object> {
             CharsetSupport.write(entityStream, effective.toJson(value), charset);
             return;
         }
-        BytOutput out = JqValues.acquireByteBuffer();
+        ByteOutput out = JqValues.acquireByteBuffer();
         try {
             serializeBody(effective, value, type, out);
         } catch (Throwable t) {
@@ -154,7 +154,7 @@ public class JqMappedMessageBodyWriter implements MessageBodyWriter<Object> {
      * @param type   the declared or runtime body class driving dispatch
      * @param out    the target buffer
      */
-    public static void serializeBody(JqMapper mapper, Object value, Class<?> type, BytOutput out) {
+    public static void serializeBody(JqMapper mapper, Object value, Class<?> type, ByteOutput out) {
         if (mapper.isWrapRootValue() || mapper.isPrettyPrint()) {
             // Root envelope is a document concern: the per-shape append
             // entry points below stay structural (review finding 7).
@@ -180,7 +180,7 @@ public class JqMappedMessageBodyWriter implements MessageBodyWriter<Object> {
     }
 
     /** Instance variant using this writer's injected mapper. */
-    public void serializeBody(Object value, Class<?> type, BytOutput out) {
+    public void serializeBody(Object value, Class<?> type, ByteOutput out) {
         serializeBody(mapper, value, type, out);
     }
 }

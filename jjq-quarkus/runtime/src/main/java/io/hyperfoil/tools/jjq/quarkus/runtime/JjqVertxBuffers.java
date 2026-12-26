@@ -1,7 +1,7 @@
 package io.hyperfoil.tools.jjq.quarkus.runtime;
 
 import io.hyperfoil.tools.jjq.jakarta.JqMappedMessageBodyReader;
-import io.hyperfoil.tools.jjq.value.BytOutput;
+import io.hyperfoil.tools.jjq.value.ByteOutput;
 import io.hyperfoil.tools.jjq.value.JqValues;
 import io.netty.buffer.ByteBuf;
 import io.quarkus.vertx.utils.NoBoundChecksBuffer;
@@ -27,13 +27,13 @@ final class JjqVertxBuffers {
     private JjqVertxBuffers() {}
 
     /**
-     * Finish the HTTP response from jjq's thread-local {@link BytOutput}
+     * Finish the HTTP response from jjq's thread-local {@link ByteOutput}
      * and apply the buffer retention check. On Vert.x, copies once straight
      * into a pooled direct Netty {@link ByteBuf} wrapped in
      * {@link NoBoundChecksBuffer} so Vert.x sets {@code content-length}
      * automatically with its pre-hashed header constant.
      */
-    static void endResponse(BytOutput out, ServerRequestContext context) {
+    static void endResponse(ByteOutput out, ServerRequestContext context) {
         try {
             ServerHttpResponse response = context.serverResponse();
             if (response instanceof VertxResteasyReactiveRequestContext vertxCtx) {

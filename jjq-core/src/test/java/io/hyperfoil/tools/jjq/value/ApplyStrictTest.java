@@ -366,7 +366,7 @@ class ApplyStrictTest {
         java.util.List<JqValue> allActual = prog.applyAllStrict(bytes, options);
         assertEquals(java.util.List.of(expected), allActual, "applyAllStrict mismatch for: " + expr);
 
-        // applyStrictToBytes (fresh buffer + slice + appending to non-empty BytOutput)
+        // applyStrictToBytes (fresh buffer + slice + appending to non-empty ByteOutput)
         assertEquals(expectedJson,
                 new String(prog.applyStrictToBytes(bytes, options), StandardCharsets.UTF_8),
                 "applyStrictToBytes mismatch for: " + expr);
@@ -377,7 +377,7 @@ class ApplyStrictTest {
         assertEquals(expected, prog.applyStrict(padded, 3, bytes.length, options),
                 "applyStrict slice mismatch for: " + expr);
 
-        BytOutput appended = new BytOutput(64);
+        ByteOutput appended = new ByteOutput(64);
         appended.writeBytes(utf8("0"));
         prog.applyStrictToBytes(bytes, options, appended);
         assertEquals("0\n" + expectedJson,
@@ -481,9 +481,9 @@ class ApplyStrictTest {
         }) {
             String expr = malformed.startsWith("[") ? ".[0]" : query341;
             assertStrictErrorParity(expr, malformed, TRUST_UNIQUE);
-            // applyStrictToBytes must also throw identically and leave BytOutput untouched
+            // applyStrictToBytes must also throw identically and leave ByteOutput untouched
             JqProgram p = JqProgram.compile(expr);
-            BytOutput out = new BytOutput(32);
+            ByteOutput out = new ByteOutput(32);
             out.writeBytes(utf8("keep"));
             assertThrows(IllegalArgumentException.class,
                     () -> p.applyStrictToBytes(utf8(malformed), TRUST_UNIQUE, out));
@@ -656,7 +656,7 @@ class ApplyStrictTest {
         assertEquals("{\"model\":\"m-1\",\"m\":null,\"usage\":1,\"mu\":null}", streamed.get(0).toJsonString());
         assertEquals("{\"model\":null,\"m\":\"m-2\",\"usage\":2,\"mu\":null}", streamed.get(1).toJsonString());
 
-        BytOutput streamOut = new BytOutput(128);
+        ByteOutput streamOut = new ByteOutput(128);
         prog.applyStreamStrictToBytes(new java.io.ByteArrayInputStream(utf8(ndjson)), DEFAULTS, streamOut);
         assertEquals("{\"model\":\"m-1\",\"m\":null,\"usage\":1,\"mu\":null}\n"
                 + "{\"model\":null,\"m\":\"m-2\",\"usage\":2,\"mu\":null}",
@@ -667,7 +667,7 @@ class ApplyStrictTest {
         assertThrows(IllegalArgumentException.class, () -> prog.applyStreamStrict(
                 new java.io.ByteArrayInputStream(utf8(badNdjson)), DEFAULTS, v -> {}));
         assertThrows(IllegalArgumentException.class, () -> prog.applyStreamStrictToBytes(
-                new java.io.ByteArrayInputStream(utf8(badNdjson)), DEFAULTS, new BytOutput(64)));
+                new java.io.ByteArrayInputStream(utf8(badNdjson)), DEFAULTS, new ByteOutput(64)));
 
         // Production 14 MB fixture (127-key objects) under default REJECT
         Path prod = Path.of("../jjq-benchmark/src/main/resources/benchmark-data/production-upload-14mb.json");

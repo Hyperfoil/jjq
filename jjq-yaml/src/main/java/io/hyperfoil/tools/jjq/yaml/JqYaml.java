@@ -580,24 +580,24 @@ public final class JqYaml {
     }
 
     /**
-     * Append a JqValue as UTF-8 YAML directly into a {@link BytOutput}.
+     * Append a JqValue as UTF-8 YAML directly into a {@link ByteOutput}.
      *
      * @param value the JqValue to serialize
      * @param out   the destination byte buffer
      */
-    public static void toYaml(JqValue value, BytOutput out) {
+    public static void toYaml(JqValue value, ByteOutput out) {
         toYaml(value, out, YamlEmitOptions.DEFAULT);
     }
 
     /**
-     * Append a JqValue as UTF-8 YAML directly into a {@link BytOutput} with
+     * Append a JqValue as UTF-8 YAML directly into a {@link ByteOutput} with
      * explicit emitter options.
      *
      * @param value   the JqValue to serialize
      * @param out     the destination byte buffer
      * @param options indent width and block/flow styles
      */
-    public static void toYaml(JqValue value, BytOutput out, YamlEmitOptions options) {
+    public static void toYaml(JqValue value, ByteOutput out, YamlEmitOptions options) {
         YamlEmitter.emit(value, out, options);
     }
 

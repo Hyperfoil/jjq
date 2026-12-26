@@ -62,7 +62,7 @@ public final class JqBoolean implements JqValue {
     public void appendTo(StringBuilder sb) { sb.append(value); }
 
     @Override
-    public void appendToBytes(BytOutput out) {
+    public void appendToBytes(ByteOutput out) {
         if (value) out.writeTrue(); else out.writeFalse();
     }
 

@@ -1,7 +1,7 @@
 package io.hyperfoil.tools.jjq.yaml;
 
 import io.hyperfoil.tools.jjq.mapper.JqMapper;
-import io.hyperfoil.tools.jjq.value.BytOutput;
+import io.hyperfoil.tools.jjq.value.ByteOutput;
 import io.hyperfoil.tools.jjq.value.JqArray;
 import io.hyperfoil.tools.jjq.value.JqObject;
 import io.hyperfoil.tools.jjq.value.JqString;
@@ -84,13 +84,13 @@ class YamlPreReleaseFixesTest {
     }
 
     @Test
-    void byteEmitterBytOutputAndMultiDocToYamlAllWork() throws Exception {
+    void byteEmitterByteOutputAndMultiDocToYamlAllWork() throws Exception {
         JqValue d1 = JqValues.parse("{\"k\":\"v1\",\"arr\":[\"a: b\",1,true,null]}");
         JqValue d2 = JqValues.parse("{\"k\":\"v2\",\"nested\":{\"x\":42}}");
         List<JqValue> docs = List.of(d1, d2);
 
-        // Single doc BytOutput and OutputStream
-        BytOutput buf = new BytOutput(64);
+        // Single doc ByteOutput and OutputStream
+        ByteOutput buf = new ByteOutput(64);
         JqYaml.toYaml(d1, buf);
         assertEquals(JqYaml.toYaml(d1), new String(buf.toByteArray(), StandardCharsets.UTF_8));
 

@@ -318,8 +318,8 @@ public abstract non-sealed class GeneratedMapping<T> implements Mapping<T> {
      * @return a freshly allocated quoted key with trailing colon
      */
     protected static byte[] jsonKeyBytes(String key) {
-        io.hyperfoil.tools.jjq.value.BytOutput out =
-                new io.hyperfoil.tools.jjq.value.BytOutput(key.length() * 3 + 3);
+        io.hyperfoil.tools.jjq.value.ByteOutput out =
+                new io.hyperfoil.tools.jjq.value.ByteOutput(key.length() * 3 + 3);
         io.hyperfoil.tools.jjq.value.JqValues.appendJsonString(out, key);
         out.writeByte(':');
         return out.toByteArray();
@@ -376,8 +376,8 @@ public abstract non-sealed class GeneratedMapping<T> implements Mapping<T> {
      * @return the prefixed quoted key bytes with trailing colon
      */
     protected static byte[] jsonKeyPrefixedBytes(String key, char prefix) {
-        io.hyperfoil.tools.jjq.value.BytOutput out =
-                new io.hyperfoil.tools.jjq.value.BytOutput(key.length() * 3 + 4);
+        io.hyperfoil.tools.jjq.value.ByteOutput out =
+                new io.hyperfoil.tools.jjq.value.ByteOutput(key.length() * 3 + 4);
         out.writeByte(prefix);
         io.hyperfoil.tools.jjq.value.JqValues.appendJsonString(out, key);
         out.writeByte(':');
@@ -408,8 +408,8 @@ public abstract non-sealed class GeneratedMapping<T> implements Mapping<T> {
      * @return a freshly allocated quoted wire value
      */
     protected static byte[] quotedWireBytes(String wire) {
-        io.hyperfoil.tools.jjq.value.BytOutput out =
-                new io.hyperfoil.tools.jjq.value.BytOutput(wire.length() * 3 + 3);
+        io.hyperfoil.tools.jjq.value.ByteOutput out =
+                new io.hyperfoil.tools.jjq.value.ByteOutput(wire.length() * 3 + 3);
         io.hyperfoil.tools.jjq.value.JqValues.appendJsonString(out, wire);
         return out.toByteArray();
     }
@@ -453,7 +453,7 @@ public abstract non-sealed class GeneratedMapping<T> implements Mapping<T> {
      * @param mapper   the application mapper
      * @return true when at least one field was emitted
      */
-    protected boolean appendJsonBytesBody(T instance, io.hyperfoil.tools.jjq.value.BytOutput out,
+    protected boolean appendJsonBytesBody(T instance, io.hyperfoil.tools.jjq.value.ByteOutput out,
             JqMapper mapper) {
         throw new UnsupportedOperationException(
                 "This mapping does not support body serialization: " + getClass().getName());

@@ -79,7 +79,7 @@ public class TapeOverlayBenchmark {
     }
 
     private static byte[] toJsonbSpaced(byte[] compact) {
-        BytOutput out = new BytOutput(compact.length + (compact.length >>> 2));
+        ByteOutput out = new ByteOutput(compact.length + (compact.length >>> 2));
         boolean inString = false;
         boolean escape = false;
         for (byte b : compact) {

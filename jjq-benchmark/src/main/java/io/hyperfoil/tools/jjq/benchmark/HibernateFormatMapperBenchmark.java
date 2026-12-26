@@ -15,7 +15,7 @@ import java.util.concurrent.TimeUnit;
 /**
  * Hibernate JSON-column access through {@link JqValueFormatMapper} (issue
  * #273): collection/map columns previously serialized into a UTF-8
- * {@code BytOutput} and decoded back with {@code new String(..., UTF_8)},
+ * {@code ByteOutput} and decoded back with {@code new String(..., UTF_8)},
  * and every read/write re-walked the declared {@code ParameterizedType}
  * ({@code getActualTypeArguments()} clone plus assignability chain) before
  * dispatch. The fix serializes straight to chars and caches the

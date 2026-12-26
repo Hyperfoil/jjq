@@ -22,7 +22,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.function.Executable;
 
 import io.hyperfoil.tools.jjq.mapper.JqMapper;
-import io.hyperfoil.tools.jjq.value.BytOutput;
+import io.hyperfoil.tools.jjq.value.ByteOutput;
 import io.hyperfoil.tools.jjq.value.JqValues;
 import jakarta.ws.rs.core.MediaType;
 
@@ -48,16 +48,16 @@ class JjqServerBufferOwnershipTest {
             Executable failing) throws Throwable {
         try (ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor()) {
             executor.submit(() -> {
-                Set<BytOutput> held = Collections.newSetFromMap(new IdentityHashMap<>());
+                Set<ByteOutput> held = Collections.newSetFromMap(new IdentityHashMap<>());
                 try {
-                    BytOutput sentinel = JqValues.acquireByteBuffer();
+                    ByteOutput sentinel = JqValues.acquireByteBuffer();
                     held.add(JqValues.acquireByteBuffer());
                     JqValues.discardByteBuffer(sentinel);
                     Throwable thrown = assertThrowsExactly(failure, failing);
                     assertEquals(cause, thrown.getCause() == null ? null : thrown.getCause().getClass());
-                    BytOutput first = JqValues.acquireByteBuffer();
+                    ByteOutput first = JqValues.acquireByteBuffer();
                     held.add(first);
-                    BytOutput second = JqValues.acquireByteBuffer();
+                    ByteOutput second = JqValues.acquireByteBuffer();
                     held.add(second);
                     assertEquals(1, (first == sentinel ? 1 : 0) + (second == sentinel ? 1 : 0));
                 } finally {

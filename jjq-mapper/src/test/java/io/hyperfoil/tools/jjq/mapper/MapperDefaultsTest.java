@@ -26,7 +26,7 @@ import java.util.Set;
 
 import org.junit.jupiter.api.Test;
 
-import io.hyperfoil.tools.jjq.value.BytOutput;
+import io.hyperfoil.tools.jjq.value.ByteOutput;
 import io.hyperfoil.tools.jjq.value.CharOutput;
 import io.hyperfoil.tools.jjq.value.JqValues;
 
@@ -194,8 +194,8 @@ class MapperDefaultsTest {
         assertEquals("{\"scores\":{\"a\":1,\"m\":2,\"z\":3}}",
                 sorted.toJson(new MapHolder(map)));
 
-        // Direct CharOutput and BytOutput map writers.
-        BytOutput bOut = JqValues.acquireByteBuffer();
+        // Direct CharOutput and ByteOutput map writers.
+        ByteOutput bOut = JqValues.acquireByteBuffer();
         sorted.appendJsonMapBytes(map, bOut);
         assertEquals("{\"a\":1,\"m\":2,\"z\":3}",
                 new String(JqValues.releaseByteBuffer(bOut), StandardCharsets.UTF_8));

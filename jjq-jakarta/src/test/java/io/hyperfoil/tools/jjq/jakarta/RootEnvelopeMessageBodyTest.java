@@ -9,7 +9,7 @@ import org.junit.jupiter.api.Test;
 
 import io.hyperfoil.tools.jjq.mapper.JqMapper;
 import io.hyperfoil.tools.jjq.mapper.JqRootName;
-import io.hyperfoil.tools.jjq.value.BytOutput;
+import io.hyperfoil.tools.jjq.value.ByteOutput;
 import io.hyperfoil.tools.jjq.value.JqValues;
 
 /**
@@ -23,7 +23,7 @@ class RootEnvelopeMessageBodyTest {
     public record User(String name) {}
 
     private static String serialize(JqMapper mapper, Object value) {
-        BytOutput out = JqValues.acquireByteBuffer();
+        ByteOutput out = JqValues.acquireByteBuffer();
         try {
             JqMappedMessageBodyWriter.serializeBody(mapper, value, value.getClass(), out);
             return new String(out.rawBytes(), 0, out.size(), StandardCharsets.UTF_8);

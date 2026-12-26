@@ -1,6 +1,6 @@
 package io.hyperfoil.tools.jjq.mapper;
 
-import io.hyperfoil.tools.jjq.value.BytOutput;
+import io.hyperfoil.tools.jjq.value.ByteOutput;
 import io.hyperfoil.tools.jjq.value.JqValue;
 import io.hyperfoil.tools.jjq.value.JqValues;
 
@@ -37,7 +37,7 @@ final class PolyGeneratedWrapper<T> extends GeneratedMapping<T> {
         sb.append(':');
         JqValues.appendJsonString(sb, info.wireValue());
         this.discrimPair = sb.toString();
-        BytOutput out = new BytOutput(discrimPair.length() + 4);
+        ByteOutput out = new ByteOutput(discrimPair.length() + 4);
         JqValues.appendJsonString(out, info.discriminator());
         out.writeByte(':');
         JqValues.appendJsonString(out, info.wireValue());
@@ -86,7 +86,7 @@ final class PolyGeneratedWrapper<T> extends GeneratedMapping<T> {
     }
 
     @Override
-    public void appendJsonBytes(T instance, BytOutput out, JqMapper mapper) {
+    public void appendJsonBytes(T instance, ByteOutput out, JqMapper mapper) {
         if (mapper.activeView() != null || mapper.secureFieldFilter() != null) {
             toJqValue(instance, mapper).appendToBytes(out);
             return;

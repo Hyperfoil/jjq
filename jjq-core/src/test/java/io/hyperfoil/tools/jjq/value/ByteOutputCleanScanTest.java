@@ -14,14 +14,14 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * Correctness pin for the pure-core clean-ASCII scan (issue #312): the
  * 4-chars-per-long SWAR path must agree with the table/oracle path at every
  * threshold, lane, tail, and scratch-window boundary for both
- * {@link BytOutput#writeJsonString(String)} and
- * {@link BytOutput#escapeJsonToBytes(String)}.
+ * {@link ByteOutput#writeJsonString(String)} and
+ * {@link ByteOutput#escapeJsonToBytes(String)}.
  */
-class BytOutputCleanScanTest {
+class ByteOutputCleanScanTest {
 
-    /** Must match the scratch window in {@link BytOutput}. */
+    /** Must match the scratch window in {@link ByteOutput}. */
     private static final int SCRATCH = 8192;
-    /** Must match CLEAN_SWAR_MIN in {@link BytOutput}. */
+    /** Must match CLEAN_SWAR_MIN in {@link ByteOutput}. */
     private static final int SWAR_MIN = 128;
 
     /** Independent oracle for one string body (same rules as JsonEscapeExhaustiveTest). */
@@ -72,13 +72,13 @@ class BytOutputCleanScanTest {
     }
 
     private static byte[] quoted(String s) {
-        var out = new BytOutput(Math.max(16, s.length() * 3 + 14));
+        var out = new ByteOutput(Math.max(16, s.length() * 3 + 14));
         out.writeJsonString(s);
         return out.toByteArray();
     }
 
     private static byte[] escapedBody(String s) {
-        var out = new BytOutput(Math.max(16, s.length() * 3 + 12));
+        var out = new ByteOutput(Math.max(16, s.length() * 3 + 12));
         out.escapeJsonToBytes(s);
         return out.toByteArray();
     }
@@ -162,7 +162,7 @@ class BytOutputCleanScanTest {
     @Test
     void longCleanAndEscapedStringsWithExactSizedBuffers() {
         String clean = "b".repeat(SCRATCH + SWAR_MIN + 17);
-        var tight = new BytOutput(clean.length());
+        var tight = new ByteOutput(clean.length());
         tight.writeJsonString(clean);
         assertEquals("\"" + clean + "\"",
                 new String(tight.toByteArray(), StandardCharsets.UTF_8));
@@ -183,7 +183,7 @@ class BytOutputCleanScanTest {
         // on the first window's slack.
         String s = "\u0001".repeat(SCRATCH) + "a".repeat(SCRATCH);
         assertMatchesOracle(s);
-        var tight = new BytOutput(s.length() * 3 + 14);
+        var tight = new ByteOutput(s.length() * 3 + 14);
         tight.writeJsonString(s);
         byte[] body = oracleBody(s);
         assertArrayEquals(expectedQuoted(body), tight.toByteArray());

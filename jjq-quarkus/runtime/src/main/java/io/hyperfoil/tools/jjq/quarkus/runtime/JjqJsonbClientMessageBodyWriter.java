@@ -3,7 +3,7 @@ package io.hyperfoil.tools.jjq.quarkus.runtime;
 import io.hyperfoil.tools.jjq.jakarta.CharsetSupport;
 import io.hyperfoil.tools.jjq.jakarta.MediaTypeSupport;
 import io.hyperfoil.tools.jjq.jsonb.JjqJsonb;
-import io.hyperfoil.tools.jjq.value.BytOutput;
+import io.hyperfoil.tools.jjq.value.ByteOutput;
 import io.hyperfoil.tools.jjq.value.JqValues;
 import io.quarkus.arc.ClientProxy;
 import jakarta.inject.Inject;
@@ -29,8 +29,8 @@ import java.nio.charset.Charset;
  * <p>Registered explicitly by the extension with {@code RuntimeType.CLIENT}
  * (without {@code @Provider} or {@code @Singleton} auto-discovery so server-only
  * applications never load REST client SPI classes). Serializes request bodies
- * directly through a pooled {@link BytOutput} via
- * {@link JjqJsonb#writeToBuffer(Object, Type, BytOutput, Charset, boolean)}.</p>
+ * directly through a pooled {@link ByteOutput} via
+ * {@link JjqJsonb#writeToBuffer(Object, Type, ByteOutput, Charset, boolean)}.</p>
  */
 @Produces({MediaType.APPLICATION_JSON, "text/json",
         "application/x-ndjson", "application/stream+json"})
@@ -78,7 +78,7 @@ public class JjqJsonbClientMessageBodyWriter implements ClientMessageBodyWriter<
         Type effectiveType = genericType != null ? genericType : type;
         if (jjqJsonb != null) {
             boolean compact = MediaTypeSupport.isLineDelimited(mediaType);
-            BytOutput out = JqValues.acquireByteBuffer();
+            ByteOutput out = JqValues.acquireByteBuffer();
             try {
                 jjqJsonb.writeToBuffer(o, effectiveType, out, charset, compact);
             } catch (Throwable t) {

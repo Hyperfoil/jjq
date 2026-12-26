@@ -4,7 +4,7 @@ import io.hyperfoil.tools.jjq.jakarta.CharsetSupport;
 import io.hyperfoil.tools.jjq.jakarta.JqMappedMessageBodyWriter;
 import io.hyperfoil.tools.jjq.jakarta.MediaTypeSupport;
 import io.hyperfoil.tools.jjq.mapper.JqMapper;
-import io.hyperfoil.tools.jjq.value.BytOutput;
+import io.hyperfoil.tools.jjq.value.ByteOutput;
 import io.hyperfoil.tools.jjq.value.JqValues;
 import jakarta.enterprise.inject.Instance;
 import jakarta.inject.Inject;
@@ -201,7 +201,7 @@ public class JjqServerMessageBodyWriter implements ServerMessageBodyWriter<Objec
                     genericType != null ? genericType : value.getClass(), info);
             Class<?> view = views.methodView(info);
             JqMapper effective = secure ? secureMapper(base, view) : base.withView(view);
-            BytOutput out = JqValues.acquireByteBuffer();
+            ByteOutput out = JqValues.acquireByteBuffer();
             try {
                 java.nio.charset.Charset charset = CharsetSupport.charset(responseMediaType);
                 if (MediaTypeSupport.isLineDelimited(responseMediaType)) {
@@ -263,7 +263,7 @@ public class JjqServerMessageBodyWriter implements ServerMessageBodyWriter<Objec
                 entityStream.write(effective.toJson(value).getBytes(charset));
                 return;
             }
-            BytOutput out = JqValues.acquireByteBuffer();
+            ByteOutput out = JqValues.acquireByteBuffer();
             try {
                 JjqRestReplacement.serializeBody(effective, value, type, out, restReplacement);
             } catch (Throwable t) {

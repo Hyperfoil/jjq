@@ -4,6 +4,10 @@
 
 ### Changes
 
+- **Breaking**: renamed `io.hyperfoil.tools.jjq.value.BytOutput` to `ByteOutput` across all
+  modules (`jjq-core`, `jjq-mapper`, `jjq-mapper-processor`, `jjq-jsonb`, `jjq-jakarta`,
+  `jjq-quarkus`, `jjq-cli`, `jjq-yaml`, `jjq-xml`, `jjq-vector`, and `jjq-benchmark`) to
+  match `JqValues.serializeToByteOutput` and fix the missing `e` in the class name.
 - `jjq-core`: `ParseOptions.LoneSurrogatePolicy.REPLACE` now replaces lone surrogate escapes
   with `U+FFFD` in object keys as well as string values across all strict parsers (tree,
   tape/document, streaming, and `JqCursor`), applying `DuplicatePolicy` to the replaced keys

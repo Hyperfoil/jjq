@@ -3,7 +3,7 @@ package io.hyperfoil.tools.jjq.quarkus.runtime;
 import io.hyperfoil.tools.jjq.jakarta.CharsetSupport;
 import io.hyperfoil.tools.jjq.jakarta.MediaTypeSupport;
 import io.hyperfoil.tools.jjq.mapper.JqMapper;
-import io.hyperfoil.tools.jjq.value.BytOutput;
+import io.hyperfoil.tools.jjq.value.ByteOutput;
 import io.hyperfoil.tools.jjq.value.JqValue;
 import io.hyperfoil.tools.jjq.value.JqValues;
 import io.hyperfoil.tools.jjq.value.PrettyPrintOptions;
@@ -27,7 +27,7 @@ import java.lang.reflect.Type;
 
 /**
  * Quarkus REST {@link ServerMessageBodyWriter} for raw {@link JqValue}
- * responses: serializes into jjq's thread-local {@link BytOutput} and
+ * responses: serializes into jjq's thread-local {@link ByteOutput} and
  * finishes directly on Vert.x with a single copy into a pooled direct
  * Netty {@code ByteBuf} and automatic {@code content-length} (no
  * {@code VertxOutputStream}, no chunked transfer framing).
@@ -113,7 +113,7 @@ public class JjqValueServerMessageBodyWriter implements ServerMessageBodyWriter<
         // fits retention, exact-size unpooled when it exceeds the cap (a
         // pooled buffer would grow past retention, be discarded on release,
         // and re-pay the full doubling chain on every large response).
-        BytOutput out = JqValues.acquireByteBufferFor(value.estimatedSizeInBytes());
+        ByteOutput out = JqValues.acquireByteBufferFor(value.estimatedSizeInBytes());
         try {
             if (lineDelimited) {
                 String json = JqValues.serialize(value);

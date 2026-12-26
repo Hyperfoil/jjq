@@ -1,6 +1,6 @@
 package io.hyperfoil.tools.jjq.jsonb;
 
-import io.hyperfoil.tools.jjq.value.BytOutput;
+import io.hyperfoil.tools.jjq.value.ByteOutput;
 import jakarta.json.bind.Jsonb;
 import jakarta.json.bind.JsonbConfig;
 import jakarta.json.bind.annotation.JsonbDateFormat;
@@ -155,7 +155,7 @@ class JjqJsonbPreReleaseFixesTest {
     void writeToBufferHonorsExplicitCharsetAndCompactOverride() throws Exception {
         try (JjqJsonb pretty = (JjqJsonb) new JjqJsonbBuilder()
                 .withConfig(new JsonbConfig().withFormatting(true)).build()) {
-            BytOutput out = new BytOutput(64);
+            ByteOutput out = new ByteOutput(64);
             pretty.writeToBuffer(new SimpleItem("caf\u00e9", 3), SimpleItem.class, out,
                     StandardCharsets.ISO_8859_1, true);
             String rendered = new String(out.toByteArray(), StandardCharsets.ISO_8859_1);

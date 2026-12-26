@@ -414,7 +414,7 @@ public final class JqArray implements JqValue, Iterable<JqValue> {
     }
 
     @Override
-    public void appendToBytes(BytOutput out) {
+    public void appendToBytes(ByteOutput out) {
         if (externalList instanceof TapeList tl) {
             tl.doc.appendValueToBytes(out, tl.arrIdx);
             return;
@@ -430,7 +430,7 @@ public final class JqArray implements JqValue, Iterable<JqValue> {
         out.writeByte(']');
     }
 
-    private static void appendValueBytes(JqValue v, BytOutput out) {
+    private static void appendValueBytes(JqValue v, ByteOutput out) {
         if (v instanceof JqString s) s.appendToBytes(out);
         else if (v instanceof JqNumber n) n.appendToBytes(out);
         else if (v instanceof JqBoolean b) { if (b.booleanValue()) out.writeTrue(); else out.writeFalse(); }

@@ -2,7 +2,7 @@ package io.hyperfoil.tools.jjq.cli;
 
 import io.hyperfoil.tools.jjq.JqProgram;
 import io.hyperfoil.tools.jjq.evaluator.Environment;
-import io.hyperfoil.tools.jjq.value.BytOutput;
+import io.hyperfoil.tools.jjq.value.ByteOutput;
 import io.hyperfoil.tools.jjq.value.JqValue;
 import io.hyperfoil.tools.jjq.value.JqValues;
 import io.hyperfoil.tools.jjq.value.JsonStreamReader;
@@ -27,7 +27,7 @@ import java.util.concurrent.ConcurrentLinkedQueue;
  * Opt-in parallel NDJSON processing for large regular files (issue #314).
  *
  * <p>The file is split after newline bytes into 256 KiB-1 MiB chunks; worker
- * threads filter each chunk into its own {@link BytOutput}, and the main
+ * threads filter each chunk into its own {@link ByteOutput}, and the main
  * thread writes completed chunks in order with a bounded in-flight window.
  * If a chunk fails (a newline cut inside a multi-line document, malformed
  * record, or runtime error), its worker output is discarded and the caller
@@ -129,7 +129,7 @@ final class ParallelNdjson {
     private static ChunkOutput evaluateChunk(byte[] chunk, int length, JqProgram program,
                                              boolean hasEnv, Map<String, JqValue> envVars,
                                              CliFormatter formatter, byte[] outputBuffer) {
-        BytOutput out = new BytOutput(outputBuffer);
+        ByteOutput out = new ByteOutput(outputBuffer);
         boolean[] produced = {false};
         boolean[] lastTruthy = {false};
         try {

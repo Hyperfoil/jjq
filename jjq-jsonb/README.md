@@ -41,7 +41,7 @@ compatible type arguments. Field-level and directional getter/setter
 are honored under default `JsonbConfig`. One-sided serializers/deserializers
 fall back to standard mapping for the missing direction, and circular references
 in objects and containers fail with `JsonbException`. For zero-copy HTTP
-transports, `JjqJsonb` also exposes direct `BytOutput` writing (`writeToBuffer`
+transports, `JjqJsonb` also exposes direct `ByteOutput` writing (`writeToBuffer`
 with explicit charset and compact NDJSON overrides) and strict slice
 deserialization (`fromJsonBytes` with explicit transport charset and a
 `KEEP_LAST` fallback for duplicate JSON keys), and

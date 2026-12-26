@@ -1,7 +1,7 @@
 package io.hyperfoil.tools.jjq.benchmark;
 
 import io.hyperfoil.tools.jjq.JqProgram;
-import io.hyperfoil.tools.jjq.value.BytOutput;
+import io.hyperfoil.tools.jjq.value.ByteOutput;
 import io.hyperfoil.tools.jjq.value.JqArray;
 import io.hyperfoil.tools.jjq.value.JqValue;
 import io.hyperfoil.tools.jjq.value.JqValues;
@@ -44,7 +44,7 @@ public class JqOnDemandBenchmark {
     private JqProgram ndjsonProjection;
     private JqProgram ndjsonSelect;
     private JqProgram ndjsonExtract;
-    private BytOutput out;
+    private ByteOutput out;
 
     @Setup(Level.Trial)
     public void setup() throws IOException {
@@ -60,7 +60,7 @@ public class JqOnDemandBenchmark {
         ndjsonSelect = JqProgram.compile(
                 "select(.retweet_count > 100 and .lang == \"ja\") | {id, user: .user.screen_name}");
         ndjsonExtract = JqProgram.compile(".user.screen_name");
-        out = new BytOutput(1 << 20);
+        out = new ByteOutput(1 << 20);
 
         // Build NDJSON from the same 100 status objects.
         JqArray statuses = (JqArray) JqValues.parse(twitterBytes).getField("statuses");
@@ -75,7 +75,7 @@ public class JqOnDemandBenchmark {
     }
 
     private void verify(JqProgram program, byte[] input, int expectedOutputs) {
-        BytOutput check = new BytOutput(1 << 20);
+        ByteOutput check = new ByteOutput(1 << 20);
         program.applyToBytes(input, check);
         String direct = new String(check.toByteArray(), StandardCharsets.UTF_8);
         List<JqValue> expected = program.applyAll(JqValues.parse(input));

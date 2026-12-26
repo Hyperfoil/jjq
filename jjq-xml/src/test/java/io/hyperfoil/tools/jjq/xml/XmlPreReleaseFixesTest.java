@@ -1,6 +1,6 @@
 package io.hyperfoil.tools.jjq.xml;
 
-import io.hyperfoil.tools.jjq.value.BytOutput;
+import io.hyperfoil.tools.jjq.value.ByteOutput;
 import io.hyperfoil.tools.jjq.value.JqNumber;
 import io.hyperfoil.tools.jjq.value.JqObject;
 import io.hyperfoil.tools.jjq.value.JqValue;
@@ -136,7 +136,7 @@ class XmlPreReleaseFixesTest {
         JqXml.toXml(doc, baos, opts);
         assertEquals(expected, baos.toString(StandardCharsets.UTF_8));
 
-        BytOutput buf = new BytOutput(64);
+        ByteOutput buf = new ByteOutput(64);
         JqXml.toXml(doc, buf, opts);
         assertEquals(expected, new String(buf.toByteArray(), StandardCharsets.UTF_8));
 

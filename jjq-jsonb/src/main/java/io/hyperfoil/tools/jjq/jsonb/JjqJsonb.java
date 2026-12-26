@@ -4,7 +4,7 @@ import io.hyperfoil.tools.jjq.mapper.DirectReader;
 import io.hyperfoil.tools.jjq.mapper.GeneratedMapping;
 import io.hyperfoil.tools.jjq.mapper.JqInclude;
 import io.hyperfoil.tools.jjq.mapper.JqMapper;
-import io.hyperfoil.tools.jjq.value.BytOutput;
+import io.hyperfoil.tools.jjq.value.ByteOutput;
 import io.hyperfoil.tools.jjq.value.JqArray;
 import io.hyperfoil.tools.jjq.value.JqObject;
 import io.hyperfoil.tools.jjq.value.JqValue;
@@ -270,7 +270,7 @@ public final class JjqJsonb implements Jsonb {
     }
 
     /**
-     * Serialize {@code object} directly into a {@link BytOutput} buffer,
+     * Serialize {@code object} directly into a {@link ByteOutput} buffer,
      * bypassing intermediate {@code byte[]} and {@link OutputStream} wrappers
      * on the common UTF-8 path. Intended for zero-copy server transports such
      * as Vert.x/Quarkus REST.
@@ -279,26 +279,26 @@ public final class JjqJsonb implements Jsonb {
      * @param out    the target byte buffer
      * @throws JsonbException if serialization fails
      */
-    public void writeToBuffer(Object object, BytOutput out) throws JsonbException {
+    public void writeToBuffer(Object object, ByteOutput out) throws JsonbException {
         writeToBuffer(object, null, out);
     }
 
     /**
      * Serialize {@code object} with an optional declared {@code runtimeType}
-     * directly into a {@link BytOutput} buffer.
+     * directly into a {@link ByteOutput} buffer.
      *
      * @param object      the value to serialize (may be null)
      * @param runtimeType the declared type, or null for the runtime class
      * @param out         the target byte buffer
      * @throws JsonbException if serialization fails
      */
-    public void writeToBuffer(Object object, Type runtimeType, BytOutput out) throws JsonbException {
+    public void writeToBuffer(Object object, Type runtimeType, ByteOutput out) throws JsonbException {
         writeToBuffer(object, runtimeType, out, this.charset, false);
     }
 
     /**
      * Serialize {@code object} with an optional declared {@code runtimeType}
-     * directly into a {@link BytOutput} buffer, honoring an explicit transport
+     * directly into a {@link ByteOutput} buffer, honoring an explicit transport
      * charset and compact override (for line-delimited media types such as
      * NDJSON where pretty-printing would corrupt framing).
      *
@@ -309,7 +309,7 @@ public final class JjqJsonb implements Jsonb {
      * @param compact       true to suppress pretty-printing even when {@code JsonbConfig.withFormatting(true)}
      * @throws JsonbException if serialization fails
      */
-    public void writeToBuffer(Object object, Type runtimeType, BytOutput out,
+    public void writeToBuffer(Object object, Type runtimeType, ByteOutput out,
             Charset outputCharset, boolean compact) throws JsonbException {
         Objects.requireNonNull(out, "out");
         Charset effectiveCharset = outputCharset != null ? outputCharset : this.charset;

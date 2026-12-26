@@ -187,7 +187,7 @@ arrays instead of `LinkedHashMap`. Benefits:
 - **Hash index for large objects** (>32 keys) — lazily built `HashMap<String, Integer>`
   for O(1) lookup. Built eagerly at parse time for pre-parsed documents.
 
-### Serialization: Exclusive Pooled Buffers (`CharOutput`, `StringBuilder`, `BytOutput`)
+### Serialization: Exclusive Pooled Buffers (`CharOutput`, `StringBuilder`, `ByteOutput`)
 
 All serialization backends use exclusive per-caller borrows backed by
 `HybridPool` (thread-local on platform threads, bounded striped lock-free pool
@@ -200,7 +200,7 @@ on virtual threads):
   completed `char[]` segments never copy on growth and flush straight to a
   `Writer` without constructing an intermediate `String`.
 - `JqValues.serializeToBytes()` / `serializeTo(JqValue, OutputStream)` write
-  UTF-8 directly into `BytOutput` with zero-copy passthrough for deferred
+  UTF-8 directly into `ByteOutput` with zero-copy passthrough for deferred
   `byte[]`-backed strings.
 
 **Impact:** -86% serialization allocation (316 MB -> 45.1 MB on 14MB file) from

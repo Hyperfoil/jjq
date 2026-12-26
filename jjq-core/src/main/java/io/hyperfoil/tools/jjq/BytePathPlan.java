@@ -9,7 +9,7 @@ import io.hyperfoil.tools.jjq.value.JqValues;
 import io.hyperfoil.tools.jjq.value.OnDemandPlan;
 import io.hyperfoil.tools.jjq.value.ParseOptions;
 import io.hyperfoil.tools.jjq.value.StrictExtractPlan;
-import io.hyperfoil.tools.jjq.value.BytOutput;
+import io.hyperfoil.tools.jjq.value.ByteOutput;
 
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -249,34 +249,34 @@ final class BytePathPlan {
                 : strictExtract.extract(json, offset, length, options, session);
     }
 
-    boolean emitStrictToBytes(byte[] json, int offset, int length, ParseOptions options, BytOutput out) {
+    boolean emitStrictToBytes(byte[] json, int offset, int length, ParseOptions options, ByteOutput out) {
         return strictExtract != null && strictExtract.emitToBytes(json, offset, length, options, out);
     }
 
-    boolean emitStrictToBytes(byte[] json, int offset, int length, ParseOptions options, BytOutput out,
+    boolean emitStrictToBytes(byte[] json, int offset, int length, ParseOptions options, ByteOutput out,
                               StrictExtractPlan.Session session) {
         return strictExtract != null
                 && strictExtract.emitToBytes(json, offset, length, options, out, session);
     }
 
-    int emitToBytes(byte[] json, int offset, int length, BytOutput out, boolean previousOutput) {
+    int emitToBytes(byte[] json, int offset, int length, ByteOutput out, boolean previousOutput) {
         return composable == null ? -1 : composable.emitToBytes(json, offset, length, out, previousOutput);
     }
 
-    int emitToBytes(byte[] json, int offset, int length, BytOutput out, boolean previousOutput,
+    int emitToBytes(byte[] json, int offset, int length, ByteOutput out, boolean previousOutput,
                     OnDemandPlan.Session session) {
         return composable == null ? -1
                 : composable.emitToBytes(json, offset, length, out, previousOutput, session);
     }
 
-    int emitToBytesStrict(byte[] json, int offset, int length, BytOutput out,
+    int emitToBytesStrict(byte[] json, int offset, int length, ByteOutput out,
                           boolean previousOutput,
                           io.hyperfoil.tools.jjq.value.ParseOptions options) {
         return composable == null ? -1
                 : composable.emitToBytesStrict(json, offset, length, out, previousOutput, options);
     }
 
-    int emitToBytesStrict(byte[] json, int offset, int length, BytOutput out,
+    int emitToBytesStrict(byte[] json, int offset, int length, ByteOutput out,
                           boolean previousOutput,
                           io.hyperfoil.tools.jjq.value.ParseOptions options,
                           OnDemandPlan.Session session) {
@@ -284,7 +284,7 @@ final class BytePathPlan {
                 : composable.emitToBytesStrict(json, offset, length, out, previousOutput, options, session);
     }
 
-    int emitToBytesAndGetEnd(byte[] json, int offset, int length, BytOutput out,
+    int emitToBytesAndGetEnd(byte[] json, int offset, int length, ByteOutput out,
                              boolean previousOutput, OnDemandPlan.Session session,
                              boolean requireTerminator, int[] endOut) {
         return composable == null ? -1
@@ -292,7 +292,7 @@ final class BytePathPlan {
                         session, requireTerminator, endOut);
     }
 
-    int emitToBytesStrictAndGetEnd(byte[] json, int offset, int length, BytOutput out,
+    int emitToBytesStrictAndGetEnd(byte[] json, int offset, int length, ByteOutput out,
                                    boolean previousOutput,
                                    io.hyperfoil.tools.jjq.value.ParseOptions options,
                                    OnDemandPlan.Session session, boolean requireTerminator,

@@ -16,11 +16,11 @@ import org.openjdk.jmh.annotations.Setup;
 import org.openjdk.jmh.annotations.State;
 import org.openjdk.jmh.annotations.Warmup;
 
-import io.hyperfoil.tools.jjq.value.BytOutput;
+import io.hyperfoil.tools.jjq.value.ByteOutput;
 import io.hyperfoil.tools.jjq.value.CharOutput;
 
 /**
- * {@code BytOutput.writeLong} micro-benchmark. The superheroes A/B
+ * {@code ByteOutput.writeLong} micro-benchmark. The superheroes A/B
  * profile showed long formatting at ~2% of server CPU — 200 longs per
  * list-all response (ids and levels), all of it in the two division
  * loops of the count-then-emit form.
@@ -54,7 +54,7 @@ public class JqWriteLongBenchmark {
 
     private long[] values;
     private int nextIdx;
-    private BytOutput out;
+    private ByteOutput out;
     private CharOutput charOut;
 
     @Setup
@@ -72,7 +72,7 @@ public class JqWriteLongBenchmark {
                 default -> throw new IllegalStateException(distribution);
             }
         }
-        out = new BytOutput(64);
+        out = new ByteOutput(64);
         charOut = CharOutput.acquire();
     }
 

@@ -258,7 +258,7 @@ class JqValueFormatMapperTest {
 
     private static String serializeViaBytes(io.hyperfoil.tools.jjq.mapper.JqMapper mapper,
             Object value, Class<?> type) {
-        io.hyperfoil.tools.jjq.value.BytOutput out = io.hyperfoil.tools.jjq.value.JqValues.acquireByteBuffer();
+        io.hyperfoil.tools.jjq.value.ByteOutput out = io.hyperfoil.tools.jjq.value.JqValues.acquireByteBuffer();
         try {
             JqMappedMessageBodyWriter.serializeBody(mapper, value, type, out);
             return new String(out.rawBytes(), 0, out.size(), java.nio.charset.StandardCharsets.UTF_8);

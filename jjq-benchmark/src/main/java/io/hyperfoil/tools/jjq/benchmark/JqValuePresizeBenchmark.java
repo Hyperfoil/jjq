@@ -1,6 +1,6 @@
 package io.hyperfoil.tools.jjq.benchmark;
 
-import io.hyperfoil.tools.jjq.value.BytOutput;
+import io.hyperfoil.tools.jjq.value.ByteOutput;
 import io.hyperfoil.tools.jjq.value.JqValue;
 import io.hyperfoil.tools.jjq.value.JqValues;
 import org.openjdk.jmh.annotations.*;
@@ -11,7 +11,7 @@ import java.util.concurrent.TimeUnit;
 /**
  * Pre-sized buffer acquisition for {@code JqValue} responses (issue #272):
  * {@code JjqValueServerMessageBodyWriter.writeResponse} acquired the pooled
- * 8 KB {@code BytOutput} and serialized without pre-sizing, so responses
+ * 8 KB {@code ByteOutput} and serialized without pre-sizing, so responses
  * above the 1 MB retention cap grew the buffer through the full doubling
  * chain and were discarded on release — re-paying the chain on every
  * request. {@code acquireByteBufferFor(estimate)} reserves the estimate
@@ -91,7 +91,7 @@ public class JqValuePresizeBenchmark {
     }
 
     private static int cycle(JqValue value) {
-        BytOutput out = JqValues.acquireByteBufferFor(value.estimatedSizeInBytes());
+        ByteOutput out = JqValues.acquireByteBufferFor(value.estimatedSizeInBytes());
         try {
             value.appendToBytes(out);
             return out.size();

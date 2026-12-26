@@ -16,12 +16,12 @@ import org.openjdk.jmh.annotations.Setup;
 import org.openjdk.jmh.annotations.State;
 import org.openjdk.jmh.annotations.Warmup;
 
-import io.hyperfoil.tools.jjq.value.BytOutput;
+import io.hyperfoil.tools.jjq.value.ByteOutput;
 
 /**
- * {@code BytOutput.writeDouble} micro-benchmark: the fractional branch
+ * {@code ByteOutput.writeDouble} micro-benchmark: the fractional branch
  * renders through a retained builder (no per-value String), integral
- * values delegate to {@link BytOutput#writeLong}, and extreme magnitudes
+ * values delegate to {@link ByteOutput#writeLong}, and extreme magnitudes
  * take the BigDecimal path. Distributions match REST double shapes:
  * scores and ratings (two decimals), coordinates (six decimals),
  * mixed-magnitude metrics, and whole numbers as the integral control.
@@ -43,7 +43,7 @@ public class JqWriteDoubleBenchmark {
 
     private double[] values;
     private int nextIdx;
-    private BytOutput out;
+    private ByteOutput out;
 
     @Setup
     public void setup() {
@@ -59,7 +59,7 @@ public class JqWriteDoubleBenchmark {
                 default -> throw new IllegalStateException(distribution);
             }
         }
-        out = new BytOutput(64);
+        out = new ByteOutput(64);
     }
 
     private double nextValue() {

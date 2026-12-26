@@ -13,7 +13,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
  * Pin for packed constant-key writes (issue #312): every length tier,
  * overlapping-store boundary, non-ASCII key byte, and buffer growth edge.
  */
-class BytOutputKeyWriteTest {
+class ByteOutputKeyWriteTest {
 
     private static byte[] key(int len) {
         byte[] key = new byte[len];
@@ -39,7 +39,7 @@ class BytOutputKeyWriteTest {
         return v;
     }
 
-    private static void writeKey(BytOutput out, byte[] key, boolean packed) {
+    private static void writeKey(ByteOutput out, byte[] key, boolean packed) {
         int len = key.length;
         if (packed && len >= 4 && len <= 7) {
             if (len == 4) {
@@ -76,7 +76,7 @@ class BytOutputKeyWriteTest {
                 // Raw buffer with sentinels detects any store past the key end.
                 byte[] backing = new byte[prefix.length + len + suffix.length + 8];
                 Arrays.fill(backing, (byte) 0x7E);
-                var out = new BytOutput(backing);
+                var out = new ByteOutput(backing);
                 out.writeBytes(prefix);
                 writeKey(out, key, packed);
                 out.writeBytes(suffix);
@@ -106,7 +106,7 @@ class BytOutputKeyWriteTest {
                 ref.append(':');
                 byte[] expected = ref.toString().getBytes(StandardCharsets.UTF_8);
 
-                var out = new BytOutput(4);
+                var out = new ByteOutput(4);
                 if (prefixChar != 0) out.writeByte(prefixChar);
                 JqValues.appendJsonString(out, name);
                 out.writeByte(':');
@@ -115,7 +115,7 @@ class BytOutputKeyWriteTest {
                         "emitted key mismatch name=" + name + " prefix=" + prefixChar);
 
                 // Feed the same bytes through each packed/fallback writer path.
-                var keyOut = new BytOutput(4);
+                var keyOut = new ByteOutput(4);
                 writeKey(keyOut, expected, true);
                 assertArrayEquals(expected, keyOut.toByteArray(),
                         "packed writer mismatch name=" + name + " prefix=" + prefixChar);
@@ -125,7 +125,7 @@ class BytOutputKeyWriteTest {
 
     @Test
     void pairOverloadsRejectOutOfRangeLengths() {
-        var out = new BytOutput(64);
+        var out = new ByteOutput(64);
         for (int len : new int[]{Integer.MIN_VALUE, -1, 0, 1, 2, 3, 9, 16, Integer.MAX_VALUE}) {
             assertThrows(IllegalArgumentException.class, () -> out.writeKey4(0, 0, len),
                     "writeKey4 len=" + len);
@@ -141,9 +141,9 @@ class BytOutputKeyWriteTest {
     void pairOverloadsHandleBoundaryLengths() {
         for (int len : new int[]{4, 5, 6, 7, 8}) {
             byte[] key = key(len);
-            var expected = new BytOutput(64);
+            var expected = new ByteOutput(64);
             expected.writeKey(key);
-            var actual = new BytOutput(64);
+            var actual = new ByteOutput(64);
             if (len == 4) {
                 actual.writeKey4(packInt(key, 0));
             } else {
@@ -153,9 +153,9 @@ class BytOutputKeyWriteTest {
         }
         for (int len : new int[]{8, 9, 10, 15, 16}) {
             byte[] key = key(len);
-            var expected = new BytOutput(64);
+            var expected = new ByteOutput(64);
             expected.writeKey(key);
-            var actual = new BytOutput(64);
+            var actual = new ByteOutput(64);
             if (len == 8) {
                 actual.writeKey8(packLong(key, 0));
             } else {
@@ -173,14 +173,14 @@ class BytOutputKeyWriteTest {
             for (boolean packed : new boolean[]{false, true}) {
                 for (int extra : new int[]{0, -1}) { // exact fit, then one byte too small
                     int cap = prefix.length + len + extra;
-                    var out = new BytOutput(cap);
+                    var out = new ByteOutput(cap);
                     out.writeBytes(prefix);
                     writeKey(out, key, packed);
                     assertArrayEquals(expected(prefix, key, new byte[0]), out.toByteArray(),
                             "tight cap=" + cap + " len=" + len + " packed=" + packed);
                 }
                 // Exact-size/park-on-grow path: key write spills into tail buffer.
-                var parked = BytOutput.forExactSize(prefix.length + len - 1);
+                var parked = ByteOutput.forExactSize(prefix.length + len - 1);
                 parked.writeBytes(prefix);
                 writeKey(parked, key, packed);
                 assertArrayEquals(expected(prefix, key, new byte[0]), parked.toByteArray(),
@@ -209,7 +209,7 @@ class BytOutputKeyWriteTest {
 
             byte[] backing = new byte[exp.length + 8];
             Arrays.fill(backing, (byte) 0x7E);
-            var out = new BytOutput(backing);
+            var out = new ByteOutput(backing);
             out.writeBytes(prefix);
             out.writeQuotedBytes(src, 3, len);
             assertEquals(exp.length, out.size(), "size len=" + len);
@@ -220,12 +220,12 @@ class BytOutputKeyWriteTest {
 
             // Tight growth + parkOnFirstGrow overflow
             for (int cap : new int[]{1, prefix.length, prefix.length + len + 1, exp.length}) {
-                var grow = new BytOutput(cap);
+                var grow = new ByteOutput(cap);
                 grow.writeBytes(prefix);
                 grow.writeQuotedBytes(src, 3, len);
                 assertArrayEquals(exp, grow.toByteArray(), "grow cap=" + cap + " len=" + len);
 
-                var parked = BytOutput.forExactSize(cap);
+                var parked = ByteOutput.forExactSize(cap);
                 parked.writeBytes(prefix);
                 parked.writeQuotedBytes(src, 3, len);
                 assertArrayEquals(exp, parked.toByteArray(), "parked cap=" + cap + " len=" + len);
@@ -249,11 +249,11 @@ class BytOutputKeyWriteTest {
             JqString deferred = JqString.deferredBytes(padded, 2, 2 + utf8.length, false);
             byte[] expected = ("\"" + s + "\"").getBytes(StandardCharsets.UTF_8);
 
-            var out = new BytOutput(4);
+            var out = new ByteOutput(4);
             deferred.appendToBytes(out);
             assertArrayEquals(expected, out.toByteArray(), "clean deferred: " + s);
 
-            var exact = BytOutput.forExactSize(Math.max(1, expected.length - 1));
+            var exact = ByteOutput.forExactSize(Math.max(1, expected.length - 1));
             deferred.appendToBytes(exact);
             assertArrayEquals(expected, exact.toByteArray(), "clean deferred parked: " + s);
         }
@@ -264,7 +264,7 @@ class BytOutputKeyWriteTest {
             byte[] rawBytes = raw.getBytes(StandardCharsets.UTF_8);
             JqString esc = JqString.deferredBytes(rawBytes, 0, rawBytes.length, true);
             byte[] expected = esc.toJsonString().getBytes(StandardCharsets.UTF_8);
-            var out = new BytOutput(2);
+            var out = new ByteOutput(2);
             esc.appendToBytes(out);
             assertArrayEquals(expected, out.toByteArray(), "escaped deferred: " + raw);
         }
@@ -275,7 +275,7 @@ class BytOutputKeyWriteTest {
             JqString eager = JqString.of(s);
             byte[] expected = eager.toJsonString().getBytes(StandardCharsets.UTF_8);
             for (int pass = 0; pass < 2; pass++) {
-                var out = new BytOutput(2);
+                var out = new ByteOutput(2);
                 eager.appendToBytes(out);
                 assertArrayEquals(expected, out.toByteArray(), "eager pass=" + pass + " s=" + s);
             }
@@ -294,7 +294,7 @@ class BytOutputKeyWriteTest {
         JqObject obj = JqObject.ofArrays(keys, vals, keys.length);
         byte[] expectedObj = obj.toJsonString().getBytes(StandardCharsets.UTF_8);
         assertArrayEquals(expectedObj, JqValues.serializeToBytes(obj));
-        var parkedObj = BytOutput.forExactSize(8);
+        var parkedObj = ByteOutput.forExactSize(8);
         obj.appendToBytes(parkedObj);
         assertArrayEquals(expectedObj, parkedObj.toByteArray());
     }

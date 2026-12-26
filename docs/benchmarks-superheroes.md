@@ -81,12 +81,12 @@ fixed 30,000 req/s for 20 s steady (0 errors on both):
 ### 2.3 Why jjq pulls ahead on Quarkus REST
 
 1. **Compile-time generated mappings (`jjq-mapper-processor`)** write fields
-   directly to `BytOutput` with pre-encoded `"key":` / `,"key":` byte arrays —
+   directly to `ByteOutput` with pre-encoded `"key":` / `,"key":` byte arrays —
    no reflection, no `BeanPropertyWriter` indirection, no per-element type lookup.
 2. **Single-copy pooled Netty `ByteBuf` (`JjqServerMessageBodyWriter`)** writes
    the serialized JSON straight into a pooled direct buffer with exact
    `Content-Length` (zero `byte[]` response copy, no chunked encoding overhead).
-3. **512-byte `char[256]` clean-ASCII scan + bulk copy (`BytOutput`)** scans
+3. **512-byte `char[256]` clean-ASCII scan + bulk copy (`ByteOutput`)** scans
    strings without per-char byte stores and bulk-copies `>= 16`-char ASCII runs
    via `String.getBytes`, while keeping `< 16`-char strings fused in the scan
    loop (avoiding `arraycopy` stub calls on JDK < 27 Zen 4, JDK-8376794).
@@ -168,7 +168,7 @@ on both Temurin 27 and Temurin 25.
 ### 3.1 Zero-Allocation 512-bit SIMD Escaping (`jjq-vector`, JDK 27+)
 
 When the optional `jjq-vector` module is on the classpath with
-`--add-modules jdk.incubator.vector`, `BytOutput` dispatches strings `>= 16`
+`--add-modules jdk.incubator.vector`, `ByteOutput` dispatches strings `>= 16`
 chars (both single-window `<= 8192` and multi-window `> 8192`) to
 `VectorEscapeCopyKernel.escapeChars` (`ShortVector.SPECIES_512` →
 `ByteVector.SPECIES_256` on AVX-512; `SPECIES_256` → `SPECIES_128` on AVX2)

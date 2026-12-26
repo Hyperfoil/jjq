@@ -27,7 +27,7 @@ import jdk.incubator.vector.VectorSpecies;
  * 0x3F in the input — replaced surrogate or genuine question mark —
  * makes the encode unverifiable, and the kernel returns {@code -1} so
  * the caller reroutes to the char-based path. Unpaired surrogates encode
- * as {@code '?'}, matching Java's UTF-8 encoder and {@code BytOutput}. The
+ * as {@code '?'}, matching Java's UTF-8 encoder and {@code ByteOutput}. The
  * scan for {@code '?'} continues past the first slow byte (loads only) and
  * exits early on a hit.</p>
  */
@@ -167,7 +167,7 @@ public final class VectorEscapeCopyKernel implements JsonEscapeCopyKernel {
         return (char) ((a[b] & 0xFF) | ((a[b + 1] & 0xFF) << 8));
     }
 
-    /** One char, pair handling done by the caller — mirrors BytOutput. */
+    /** One char, pair handling done by the caller — mirrors ByteOutput. */
     private static int emitScalar(char c, byte[] dst, int p) {
         switch (c) {
             case '"' -> { dst[p++] = '\\'; dst[p++] = '"'; }

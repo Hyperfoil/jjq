@@ -202,7 +202,7 @@ class DeferredNumberTest {
         for (String literal : new String[]{"18446744073709551615", "9".repeat(500),
                 "-123456789012345678901234567890"}) {
             JqNumber number = parsed(literal);
-            BytOutput out = new BytOutput(64);
+            ByteOutput out = new ByteOutput(64);
             number.appendToBytes(out);
             assertEquals(literal, new String(out.toByteArray(), StandardCharsets.UTF_8), literal);
         }

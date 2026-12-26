@@ -134,7 +134,7 @@ public final class User_JqMapping extends GeneratedMapping<User> {
     }
 
     @Override
-    public void appendJsonBytes(User instance, io.hyperfoil.tools.jjq.value.BytOutput _out, JqMapper mapper) {
+    public void appendJsonBytes(User instance, io.hyperfoil.tools.jjq.value.ByteOutput _out, JqMapper mapper) {
         _out.writeByte('{');
         io.hyperfoil.tools.jjq.value.JqValues.appendJsonString(_out, "name");
         _out.writeByte(':');
@@ -163,7 +163,7 @@ Key properties:
 - **Direct-to-JSON serialization** — `appendJson` writes fields straight to the output
   buffer, bypassing the `JqObject`/`JqString` tree entirely
 - **Direct-to-bytes serialization** — `appendJsonBytes` writes UTF-8 bytes straight to
-  a `BytOutput` buffer, bypassing both the tree and the `StringBuilder`
+  a `ByteOutput` buffer, bypassing both the tree and the `StringBuilder`
 - **Null-safe by construction** — boxed and reference-type fields emit
   `acc == null ? JqNull.NULL : ...` ternaries, so generated output is byte-identical
   to reflection-based mapping for every input including nulls

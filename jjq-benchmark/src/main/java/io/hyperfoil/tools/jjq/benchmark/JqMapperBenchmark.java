@@ -5,7 +5,7 @@ import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 import io.hyperfoil.tools.jjq.mapper.JqMapper;
 import io.hyperfoil.tools.jjq.mapper.JqMapped;
-import io.hyperfoil.tools.jjq.value.BytOutput;
+import io.hyperfoil.tools.jjq.value.ByteOutput;
 import io.hyperfoil.tools.jjq.value.JqValue;
 import io.hyperfoil.tools.jjq.value.JqValues;
 import org.openjdk.jmh.annotations.*;
@@ -583,13 +583,13 @@ public class JqMapperBenchmark {
     //  A 100-element homogeneous list of a heroes-shaped generated mapping:
     //  per-element control (the pre-#220 writer shape: one identity-scope
     //  entry and one mapping resolution per element) against the array
-    //  fast path, both into the thread-local BytOutput.
+    //  fast path, both into the thread-local ByteOutput.
     // ========================================================================
 
     /** Control: per-element appendJsonBytes, the pre-#220 writer shape. */
     @Benchmark
     public byte[] ser_heroList_jjq_perElement() {
-        BytOutput out = JqValues.acquireByteBuffer();
+        ByteOutput out = JqValues.acquireByteBuffer();
         out.writeByte('[');
         boolean first = true;
         for (var hero : heroList) {
@@ -604,7 +604,7 @@ public class JqMapperBenchmark {
     /** Issue #220: one scope + one mapping resolution for the whole list. */
     @Benchmark
     public byte[] ser_heroList_jjq_arrayFast() {
-        BytOutput out = JqValues.acquireByteBuffer();
+        ByteOutput out = JqValues.acquireByteBuffer();
         jqMapper.appendJsonArrayBytes(heroList, out);
         return JqValues.releaseByteBuffer(out);
     }
@@ -612,7 +612,7 @@ public class JqMapperBenchmark {
     /** The real rest-heroes GET /api/heroes payload (~81 KB) through the array fast path. */
     @Benchmark
     public byte[] ser_heroListReal_jjq_arrayFast() {
-        BytOutput out = JqValues.acquireByteBuffer();
+        ByteOutput out = JqValues.acquireByteBuffer();
         jqMapper.appendJsonArrayBytes(heroListReal, out);
         return JqValues.releaseByteBuffer(out);
     }

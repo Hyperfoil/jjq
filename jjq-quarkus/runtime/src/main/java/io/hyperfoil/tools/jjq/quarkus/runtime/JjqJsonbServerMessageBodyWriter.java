@@ -3,7 +3,7 @@ package io.hyperfoil.tools.jjq.quarkus.runtime;
 import io.hyperfoil.tools.jjq.jakarta.CharsetSupport;
 import io.hyperfoil.tools.jjq.jakarta.MediaTypeSupport;
 import io.hyperfoil.tools.jjq.jsonb.JjqJsonb;
-import io.hyperfoil.tools.jjq.value.BytOutput;
+import io.hyperfoil.tools.jjq.value.ByteOutput;
 import io.hyperfoil.tools.jjq.value.JqValues;
 import io.quarkus.arc.ClientProxy;
 import jakarta.inject.Inject;
@@ -31,7 +31,7 @@ import java.nio.charset.Charset;
  *
  * <p>Replaces Quarkus's default {@code VertxOutputStream} +
  * {@code NoopCloseAndFlushOutputStream} path with a single copy from jjq's
- * pooled {@link BytOutput} straight into a pooled direct Netty {@code ByteBuf}
+ * pooled {@link ByteOutput} straight into a pooled direct Netty {@code ByteBuf}
  * via {@link JjqVertxBuffers#endResponse} — eliminating chunked framing setup,
  * intermediate stream wrappers, and heap copies while preserving exact
  * Quarkus JSON-B semantics (including raw {@link String} pass-through,
@@ -73,7 +73,7 @@ public class JjqJsonbServerMessageBodyWriter extends ServerMessageBodyWriter.All
         Type effectiveType = genericType != null ? genericType : type;
         if (jjqJsonb != null) {
             boolean compact = MediaTypeSupport.isLineDelimited(mediaType);
-            BytOutput out = JqValues.acquireByteBuffer();
+            ByteOutput out = JqValues.acquireByteBuffer();
             try {
                 jjqJsonb.writeToBuffer(o, effectiveType, out, charset, compact);
             } catch (Throwable t) {
@@ -97,7 +97,7 @@ public class JjqJsonbServerMessageBodyWriter extends ServerMessageBodyWriter.All
         Charset charset = CharsetSupport.charset(responseMediaType);
         if (jjqJsonb != null) {
             boolean compact = MediaTypeSupport.isLineDelimited(responseMediaType);
-            BytOutput out = JqValues.acquireByteBuffer();
+            ByteOutput out = JqValues.acquireByteBuffer();
             try {
                 if (o instanceof String s) {
                     if (CharsetSupport.isUtf8(charset)) {

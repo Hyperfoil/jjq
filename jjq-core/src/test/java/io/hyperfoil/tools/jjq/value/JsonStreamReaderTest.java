@@ -725,7 +725,7 @@ class JsonStreamReaderTest {
             assertEquals(List.of(1L, 3L, 4L), errLines, "filter=" + filter);
 
             // applyLineStreamStrictToBytes with REJECT: exact byte output with no leading \n
-            BytOutput outBytes = new BytOutput(64);
+            ByteOutput outBytes = new ByteOutput(64);
             List<Long> byteErrLines = new ArrayList<>();
             prog.applyLineStreamStrictToBytes(new ByteArrayInputStream(bytes), strictReject, outBytes,
                     (line, e) -> {
@@ -743,7 +743,7 @@ class JsonStreamReaderTest {
             assertTrue(ff.getMessage().contains("at line 1,"), ff.getMessage());
             IllegalArgumentException ffBytes = assertThrows(IllegalArgumentException.class,
                     () -> prog.applyLineStreamStrictToBytes(
-                            new ByteArrayInputStream(bytes), strictReject, new BytOutput(64)));
+                            new ByteArrayInputStream(bytes), strictReject, new ByteOutput(64)));
             assertTrue(ffBytes.getMessage().contains("at line 1,"), ffBytes.getMessage());
         }
 
@@ -756,7 +756,7 @@ class JsonStreamReaderTest {
             assertEquals(3, vals.size());
             assertEquals(List.of(1L, 3L), errs);
 
-            BytOutput out = new BytOutput(64);
+            ByteOutput out = new ByteOutput(64);
             List<Long> bErrs = new ArrayList<>();
             proj.applyLineStreamStrictToBytes(new ByteArrayInputStream(bytes), opts, out, (l, e) -> bErrs.add(l));
             assertEquals(List.of(1L, 3L), bErrs);
@@ -773,7 +773,7 @@ class JsonStreamReaderTest {
         assertEquals(List.of(2L), bomOut);
         assertEquals(List.of(1L), bomErrs);
 
-        BytOutput bomBytesOut = new BytOutput(32);
+        ByteOutput bomBytesOut = new ByteOutput(32);
         List<Long> bomBytesErrs = new ArrayList<>();
         JqProgram.compile(".n").applyLineStreamStrictToBytes(new ByteArrayInputStream(bomLines), rejectBom,
                 bomBytesOut, (l, e) -> bomBytesErrs.add(l));
@@ -819,7 +819,7 @@ class JsonStreamReaderTest {
                 v -> lenVals.add(v.longValue()), (l, e) -> fail("unexpected error: " + e));
         assertEquals(List.of(1L, 2L), lenVals);
 
-        BytOutput lenBytes = new BytOutput(32);
+        ByteOutput lenBytes = new ByteOutput(32);
         JqProgram.compile(".n").applyLineStreamToBytes(new ByteArrayInputStream(lenientLines),
                 lenBytes, (l, e) -> fail("unexpected error: " + e));
         assertEquals("1\n2", new String(lenBytes.toByteArray(), StandardCharsets.UTF_8));
@@ -862,13 +862,13 @@ class JsonStreamReaderTest {
                         new ByteArrayInputStream(midBomDoc), ParseOptions.defaults(), v -> {}));
         assertThrows(JsonParseException.class, () ->
                 JqProgram.compile(".a").applyStreamStrictToBytes(
-                        new ByteArrayInputStream(midBomDoc), ParseOptions.defaults(), new BytOutput(32)));
+                        new ByteArrayInputStream(midBomDoc), ParseOptions.defaults(), new ByteOutput(32)));
         assertThrows(JsonParseException.class, () ->
                 JqProgram.compile(".a").applyLineStreamStrict(
                         new ByteArrayInputStream(midBomDoc), ParseOptions.defaults(), v -> {}));
         assertThrows(JsonParseException.class, () ->
                 JqProgram.compile(".a").applyLineStreamStrictToBytes(
-                        new ByteArrayInputStream(midBomDoc), ParseOptions.defaults(), new BytOutput(32)));
+                        new ByteArrayInputStream(midBomDoc), ParseOptions.defaults(), new ByteOutput(32)));
 
         // Top-level array stream counts the enclosing '[' toward maxDepth
         ParseOptions depth1 = ParseOptions.defaults().withMaxDepth(1);

@@ -66,7 +66,7 @@ class CharOutputNumberTest {
     void nonFiniteInputsRenderNullMatchingTree() {
         // Tree serialization (JqNumber.appendTo/appendToBytes) renders NaN and
         // ±Infinity as the JSON literal null; the direct double primitives
-        // (JqNumber.appendDouble, CharOutput.appendDouble, BytOutput.writeDouble)
+        // (JqNumber.appendDouble, CharOutput.appendDouble, ByteOutput.writeDouble)
         // follow the same contract so reflection and generated mappings keep
         // byte parity with the tree path on non-finite fields.
         try (CharOutput out = new CharOutput(32)) {
@@ -80,7 +80,7 @@ class CharOutputNumberTest {
                 out.close();
             }
         }
-        var out = new io.hyperfoil.tools.jjq.value.BytOutput(32);
+        var out = new io.hyperfoil.tools.jjq.value.ByteOutput(32);
         for (double value : new double[]{Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY}) {
             out.writeDouble(value);
             assertArrayEquals("null".getBytes(java.nio.charset.StandardCharsets.US_ASCII),

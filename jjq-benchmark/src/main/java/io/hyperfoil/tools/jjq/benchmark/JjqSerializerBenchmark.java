@@ -1,6 +1,6 @@
 package io.hyperfoil.tools.jjq.benchmark;
 
-import io.hyperfoil.tools.jjq.value.BytOutput;
+import io.hyperfoil.tools.jjq.value.ByteOutput;
 import org.openjdk.jmh.annotations.Benchmark;
 import org.openjdk.jmh.annotations.BenchmarkMode;
 import org.openjdk.jmh.annotations.Fork;
@@ -17,7 +17,7 @@ import java.util.concurrent.TimeUnit;
 
 /**
  * Focused serializer micro-benchmarks for clean-ASCII scanning and escaping
- * (issue #312). Measures {@link BytOutput#writeJsonString(String)} across
+ * (issue #312). Measures {@link ByteOutput#writeJsonString(String)} across
  * short, medium, long/multi-window, mixed Hero-field, escaped, and UTF-16
  * payloads without per-op buffer acquisition or output copying.
  */
@@ -31,7 +31,7 @@ public class JjqSerializerBenchmark {
 
     private static final int CAPACITY = 1 << 20;
 
-    private BytOutput out;
+    private ByteOutput out;
     private String s9;
     private String s18;
     private String s103;
@@ -43,7 +43,7 @@ public class JjqSerializerBenchmark {
 
     @Setup(Level.Trial)
     public void setup() {
-        out = new BytOutput(CAPACITY);
+        out = new ByteOutput(CAPACITY);
         s9 = clean(9);
         s18 = clean(18);
         s103 = clean(103);
@@ -67,49 +67,49 @@ public class JjqSerializerBenchmark {
     }
 
     @Benchmark
-    public BytOutput clean_9() {
+    public ByteOutput clean_9() {
         out.reset();
         out.writeJsonString(s9);
         return out;
     }
 
     @Benchmark
-    public BytOutput clean_18() {
+    public ByteOutput clean_18() {
         out.reset();
         out.writeJsonString(s18);
         return out;
     }
 
     @Benchmark
-    public BytOutput clean_103() {
+    public ByteOutput clean_103() {
         out.reset();
         out.writeJsonString(s103);
         return out;
     }
 
     @Benchmark
-    public BytOutput clean_475() {
+    public ByteOutput clean_475() {
         out.reset();
         out.writeJsonString(s475);
         return out;
     }
 
     @Benchmark
-    public BytOutput clean_8192() {
+    public ByteOutput clean_8192() {
         out.reset();
         out.writeJsonString(s8192);
         return out;
     }
 
     @Benchmark
-    public BytOutput clean_16384() {
+    public ByteOutput clean_16384() {
         out.reset();
         out.writeJsonString(s16384);
         return out;
     }
 
     @Benchmark
-    public BytOutput heroFields() {
+    public ByteOutput heroFields() {
         out.reset();
         out.writeJsonString(s9);
         out.writeJsonString(s18);
@@ -121,14 +121,14 @@ public class JjqSerializerBenchmark {
     }
 
     @Benchmark
-    public BytOutput escaped_475() {
+    public ByteOutput escaped_475() {
         out.reset();
         out.writeJsonString(escaped475);
         return out;
     }
 
     @Benchmark
-    public BytOutput utf16_475() {
+    public ByteOutput utf16_475() {
         out.reset();
         out.writeJsonString(utf16475);
         return out;

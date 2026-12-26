@@ -1,6 +1,6 @@
 package io.hyperfoil.tools.jjq.mapper;
 
-import io.hyperfoil.tools.jjq.value.BytOutput;
+import io.hyperfoil.tools.jjq.value.ByteOutput;
 import io.hyperfoil.tools.jjq.value.JqValue;
 
 /**
@@ -37,7 +37,7 @@ final class ArrayMapping<T> implements Mapping<T> {
     }
 
     @Override
-    public void appendJsonBytes(T instance, BytOutput out, JqMapper mapper) {
+    public void appendJsonBytes(T instance, ByteOutput out, JqMapper mapper) {
         toJqValue(instance, mapper).appendToBytes(out);
     }
 }

@@ -4,7 +4,7 @@ import io.hyperfoil.tools.jjq.jsonb.JjqJsonb;
 import io.hyperfoil.tools.jjq.jsonb.JjqJsonbBuilder;
 import io.hyperfoil.tools.jjq.mapper.DirectReader;
 import io.hyperfoil.tools.jjq.mapper.GeneratedMapping;
-import io.hyperfoil.tools.jjq.value.BytOutput;
+import io.hyperfoil.tools.jjq.value.ByteOutput;
 import io.quarkus.gizmo2.ClassOutput;
 import jakarta.json.bind.annotation.JsonbNillable;
 import jakarta.json.bind.annotation.JsonbProperty;
@@ -255,7 +255,7 @@ class JsonbBytecodeGeneratorTest {
             h.id = 7L;
             h.setName("Chewbacca");
             h.setLevel(5);
-            BytOutput out = new BytOutput(128);
+            ByteOutput out = new ByteOutput(128);
             jsonb.writeToBuffer(h, out);
             assertEquals(reflective.toJson(h), new String(out.toByteArray(), StandardCharsets.UTF_8));
             assertEquals(reflective.toJson(h), jsonb.toJson(h));

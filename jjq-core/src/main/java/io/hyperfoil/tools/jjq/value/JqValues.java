@@ -440,8 +440,8 @@ public final class JqValues {
             () -> new StringBuilder(SERIALIZE_BUFFER_INIT),
             sb -> sb.capacity() <= SERIALIZE_BUFFER_MAX_RETAINED);
 
-    private static final HybridPool<BytOutput> BYTE_SERIALIZER_BUFFER = new HybridPool<>(
-            () -> new BytOutput(SERIALIZE_BUFFER_INIT),
+    private static final HybridPool<ByteOutput> BYTE_SERIALIZER_BUFFER = new HybridPool<>(
+            () -> new ByteOutput(SERIALIZE_BUFFER_INIT),
             // poolCompatible() must be part of the check: an exact-size
             // buffer that spilled and was discarded without a rawBytes()
             // merge holds a multi-MB parked overflowHead behind a small
@@ -633,13 +633,13 @@ public final class JqValues {
     }
 
     /**
-     * Append a JSON-quoted, escaped string to a {@link BytOutput} buffer.
+     * Append a JSON-quoted, escaped string to a {@link ByteOutput} buffer.
      * Null renders as the JSON literal {@code null} (unquoted).
      *
      * @param out the target byte buffer
      * @param value the string to write (may be null)
      */
-    public static void appendJsonString(BytOutput out, String value) {
+    public static void appendJsonString(ByteOutput out, String value) {
         if (value == null) {
             out.writeNull();
             return;
@@ -654,7 +654,7 @@ public final class JqValues {
      * @param out the target byte buffer
      * @param value the character to write (may be null)
      */
-    public static void appendJsonString(BytOutput out, Character value) {
+    public static void appendJsonString(ByteOutput out, Character value) {
         if (value == null) {
             out.writeNull();
             return;
@@ -668,7 +668,7 @@ public final class JqValues {
      * @param out the target byte buffer
      * @param value the double to write
      */
-    public static void appendJsonDouble(BytOutput out, double value) {
+    public static void appendJsonDouble(ByteOutput out, double value) {
         out.writeDouble(value);
     }
 
@@ -679,7 +679,7 @@ public final class JqValues {
      * @param out the target byte buffer
      * @param value the double to write (may be null)
      */
-    public static void appendJsonDouble(BytOutput out, Double value) {
+    public static void appendJsonDouble(ByteOutput out, Double value) {
         if (value == null) {
             out.writeNull();
             return;
@@ -693,7 +693,7 @@ public final class JqValues {
      * @param out the target byte buffer
      * @param value the float to write
      */
-    public static void appendJsonDouble(BytOutput out, float value) {
+    public static void appendJsonDouble(ByteOutput out, float value) {
         out.writeDouble((double) value);
     }
 
@@ -704,7 +704,7 @@ public final class JqValues {
      * @param out the target byte buffer
      * @param value the float to write (may be null)
      */
-    public static void appendJsonDouble(BytOutput out, Float value) {
+    public static void appendJsonDouble(ByteOutput out, Float value) {
         if (value == null) {
             out.writeNull();
             return;
@@ -720,7 +720,7 @@ public final class JqValues {
      * @param out the target byte buffer
      * @param value the decimal to write (may be null)
      */
-    public static void appendJsonDecimal(BytOutput out, java.math.BigDecimal value) {
+    public static void appendJsonDecimal(ByteOutput out, java.math.BigDecimal value) {
         if (value == null) {
             out.writeNull();
             return;
@@ -735,7 +735,7 @@ public final class JqValues {
      * @param out the target byte buffer
      * @param value the integer to write (may be null)
      */
-    public static void appendJsonLong(BytOutput out, Integer value) {
+    public static void appendJsonLong(ByteOutput out, Integer value) {
         if (value == null) {
             out.writeNull();
             return;
@@ -750,7 +750,7 @@ public final class JqValues {
      * @param out the target byte buffer
      * @param value the long to write (may be null)
      */
-    public static void appendJsonLong(BytOutput out, Long value) {
+    public static void appendJsonLong(ByteOutput out, Long value) {
         if (value == null) {
             out.writeNull();
             return;
@@ -765,7 +765,7 @@ public final class JqValues {
      * @param out the target byte buffer
      * @param value the short to write (may be null)
      */
-    public static void appendJsonLong(BytOutput out, Short value) {
+    public static void appendJsonLong(ByteOutput out, Short value) {
         if (value == null) {
             out.writeNull();
             return;
@@ -780,7 +780,7 @@ public final class JqValues {
      * @param out the target byte buffer
      * @param value the byte to write (may be null)
      */
-    public static void appendJsonLong(BytOutput out, Byte value) {
+    public static void appendJsonLong(ByteOutput out, Byte value) {
         if (value == null) {
             out.writeNull();
             return;
@@ -795,7 +795,7 @@ public final class JqValues {
      * @param out the target byte buffer
      * @param value the boolean to write (may be null)
      */
-    public static void appendJsonBoolean(BytOutput out, Boolean value) {
+    public static void appendJsonBoolean(ByteOutput out, Boolean value) {
         if (value == null) {
             out.writeNull();
         } else if (value) {
@@ -812,7 +812,7 @@ public final class JqValues {
      * @param out the target byte buffer
      * @param value the value to write (may be null)
      */
-    public static void appendJqValue(BytOutput out, JqValue value) {
+    public static void appendJqValue(ByteOutput out, JqValue value) {
         if (value == null) {
             out.writeNull();
             return;
@@ -822,14 +822,14 @@ public final class JqValues {
 
     /**
      * Take a pooled byte buffer for JSON serialization, exclusive to the
-     * caller until it is handed, once, to {@link #releaseByteBuffer(BytOutput)},
-     * {@link #writeByteBuffer(BytOutput, java.io.OutputStream)} or
-     * {@link #discardByteBuffer(BytOutput)}.
+     * caller until it is handed, once, to {@link #releaseByteBuffer(ByteOutput)},
+     * {@link #writeByteBuffer(ByteOutput, java.io.OutputStream)} or
+     * {@link #discardByteBuffer(ByteOutput)}.
      *
-     * @return a reset BytOutput ready for use
+     * @return a reset ByteOutput ready for use
      */
-    public static BytOutput acquireByteBuffer() {
-        BytOutput out = BYTE_SERIALIZER_BUFFER.acquireExclusive();
+    public static ByteOutput acquireByteBuffer() {
+        ByteOutput out = BYTE_SERIALIZER_BUFFER.acquireExclusive();
         out.resetPooled(SERIALIZE_BUFFER_INIT);
         return out;
     }
@@ -847,21 +847,21 @@ public final class JqValues {
      * variant re-enters the pool when within retention; the exact-size
      * variant never enters it — if its output expands past the
      * reservation, {@code grow} parks the primary array in an overflow
-     * head, which {@link #releaseByteBuffer(BytOutput)} merges,
-     * {@link #writeByteBuffer(BytOutput, java.io.OutputStream)} drains
-     * head-then-tail, and {@link #discardByteBuffer(BytOutput)} drops
+     * head, which {@link #releaseByteBuffer(ByteOutput)} merges,
+     * {@link #writeByteBuffer(ByteOutput, java.io.OutputStream)} drains
+     * head-then-tail, and {@link #discardByteBuffer(ByteOutput)} drops
      * whole (its pool check rejects parked buffers).</p>
      *
      * @param estimatedSize the value's {@link JqValue#estimatedSizeInBytes()}
      *                      (values {@code <= 1} mean unknown and take the
      *                      plain pooled path)
-     * @return a reset {@code BytOutput} with room for the estimate
+     * @return a reset {@code ByteOutput} with room for the estimate
      */
-    public static BytOutput acquireByteBufferFor(int estimatedSize) {
+    public static ByteOutput acquireByteBufferFor(int estimatedSize) {
         if (estimatedSize > SERIALIZE_BUFFER_MAX_RETAINED) {
-            return BytOutput.forExactSize(withSerializeHeadroom(estimatedSize));
+            return ByteOutput.forExactSize(withSerializeHeadroom(estimatedSize));
         }
-        BytOutput out = acquireByteBuffer();
+        ByteOutput out = acquireByteBuffer();
         if (estimatedSize > SERIALIZE_BUFFER_INIT) {
             // reserveReset (not ensureCapacity): an exact-size replacement
             // on the just-reset buffer never doubles a smaller retained
@@ -942,7 +942,7 @@ public final class JqValues {
      * @param out the buffer previously obtained from {@link #acquireByteBuffer()}
      * @return the serialized JSON bytes
      */
-    public static byte[] releaseByteBuffer(BytOutput out) {
+    public static byte[] releaseByteBuffer(ByteOutput out) {
         try {
             if (out.isParked()) {
                 // toByteArray() assembles head + tail into a fresh array
@@ -966,7 +966,7 @@ public final class JqValues {
      * @param os the target stream
      * @throws java.io.IOException if the stream write fails
      */
-    public static void writeByteBuffer(BytOutput out, java.io.OutputStream os) throws java.io.IOException {
+    public static void writeByteBuffer(ByteOutput out, java.io.OutputStream os) throws java.io.IOException {
         try {
             if (out.isParked()) {
                 out.writeParkedTo(os);
@@ -980,11 +980,11 @@ public final class JqValues {
 
     /**
      * Return the byte buffer to the pool without writing anything, applying
-     * the same retention cap as {@link #writeByteBuffer(BytOutput, java.io.OutputStream)}.
+     * the same retention cap as {@link #writeByteBuffer(ByteOutput, java.io.OutputStream)}.
      *
      * @param out the buffer previously obtained from {@link #acquireByteBuffer()}
      */
-    public static void discardByteBuffer(BytOutput out) {
+    public static void discardByteBuffer(ByteOutput out) {
         BYTE_SERIALIZER_BUFFER.releaseExclusive(out);
     }
 
@@ -1127,7 +1127,7 @@ public final class JqValues {
     }
 
     /**
-     * Capacity for pooled {@link BytOutput} serialization (issue #272):
+     * Capacity for pooled {@link ByteOutput} serialization (issue #272):
      * headroom clamped at {@code SERIALIZE_BUFFER_MAX_RETAINED} (mirroring
      * {@link #stringBuilderCapacity}) so estimates just under the cap stay
      * retained in {@link #BYTE_SERIALIZER_BUFFER} rather than being evicted
@@ -1240,7 +1240,7 @@ public final class JqValues {
                 reserveCap = pooledHintCapacity(hint);
             }
         }
-        BytOutput buf = BYTE_SERIALIZER_BUFFER.acquireExclusive();
+        ByteOutput buf = BYTE_SERIALIZER_BUFFER.acquireExclusive();
         byte[] saved = null;
         try {
             if (target != null) {
@@ -1299,16 +1299,16 @@ public final class JqValues {
             // zero-copy. If output expands slightly or a speculative write
             // reservation overshoots, forExactSize() parks the primary buffer
             // and spills the tail into a small buffer instead of doubling 2x.
-            BytOutput out = BytOutput.forExactSize(estimate);
+            ByteOutput out = ByteOutput.forExactSize(estimate);
             value.appendToBytes(out);
             return out.toByteArray();
         }
         int hint = structuralSizeHint(value);
         if (hint > SERIALIZE_BUFFER_MAX_RETAINED) {
             // Exceeds pool retention cap — pre-size a transient buffer while
-            // reusing the pooled BytOutput's warm charScratch/numberScratch.
+            // reusing the pooled ByteOutput's warm charScratch/numberScratch.
             byte[] target = new byte[withHintHeadroom(hint)];
-            BytOutput out = BYTE_SERIALIZER_BUFFER.acquireExclusive();
+            ByteOutput out = BYTE_SERIALIZER_BUFFER.acquireExclusive();
             byte[] saved = out.swapBuffer(target);
             try {
                 value.appendToBytes(out);
@@ -1319,7 +1319,7 @@ public final class JqValues {
             }
         }
         // Unknown size — use pooled buffer with defensive copy
-        BytOutput out = BYTE_SERIALIZER_BUFFER.acquireExclusive();
+        ByteOutput out = BYTE_SERIALIZER_BUFFER.acquireExclusive();
         try {
             out.resetPooled(SERIALIZE_BUFFER_INIT);
             if (hint > SERIALIZE_BUFFER_INIT) {
@@ -1365,7 +1365,7 @@ public final class JqValues {
      * programmatic containers above {@code 8 KB} or outputs that grow past the
      * pool retention cap ({@code 1 MB}), hands off the backing buffer directly
      * without a final {@code Arrays.copyOf} while keeping the pooled
-     * {@link BytOutput} scratches warm.</p>
+     * {@link ByteOutput} scratches warm.</p>
      *
      * @param value the JqValue to serialize
      * @return read-only buffer and length — the buffer may be larger than length
@@ -1387,18 +1387,18 @@ public final class JqValues {
         int estimate = value.estimatedSizeInBytes();
         if (estimate > 1) {
             // Known size — allocate buffer with headroom to avoid near-exact 2x doubling
-            BytOutput out = new BytOutput(new byte[withSerializeHeadroom(estimate)]);
+            ByteOutput out = new ByteOutput(new byte[withSerializeHeadroom(estimate)]);
             value.appendToBytes(out);
             return new SerializedBytes(out.buf, out.pos);
         }
         int hint = structuralSizeHint(value);
         if (hint > SERIALIZE_BUFFER_INIT) {
             // Programmatic container above the default 8 KB pooled size (issue #331):
-            // swap in a pre-sized caller-owned array so we reuse the pooled BytOutput's
+            // swap in a pre-sized caller-owned array so we reuse the pooled ByteOutput's
             // warm charScratch/numberScratch, skip repeated doublings and the final
             // Arrays.copyOf, and keep the thread's small pooled buffer intact.
             byte[] target = new byte[withHintHeadroom(hint)];
-            BytOutput out = BYTE_SERIALIZER_BUFFER.acquireExclusive();
+            ByteOutput out = BYTE_SERIALIZER_BUFFER.acquireExclusive();
             byte[] saved = out.swapBuffer(target);
             try {
                 value.appendToBytes(out);
@@ -1411,7 +1411,7 @@ public final class JqValues {
         // Small unknown-size values (or opaque lazy wrappers): use pooled buffer.
         // If output unexpectedly grows past the retention cap, hand off out.buf
         // zero-copy instead of copying and discarding it on release.
-        BytOutput out = BYTE_SERIALIZER_BUFFER.acquireExclusive();
+        ByteOutput out = BYTE_SERIALIZER_BUFFER.acquireExclusive();
         try {
             out.resetPooled(SERIALIZE_BUFFER_INIT);
             value.appendToBytes(out);
