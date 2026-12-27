@@ -315,4 +315,61 @@ class JqDocumentLazyValueTest {
                     "fixture bytes: " + name);
         }
     }
+
+    @Test
+    void tapeKeyLookupAsciiNonAsciiEscapedAndKeepLastParity() {
+        // Issue #349: linear (<= HASH_THRESHOLD) and indexed (> HASH_THRESHOLD) lookups
+        // across empty, ASCII, UTF-8 (2/3/4-byte), escaped, lenient invalid-UTF-8, and TAG_SKIP keys.
+        ParseOptions keepLast = ParseOptions.defaults()
+                .withDuplicatePolicy(ParseOptions.DuplicatePolicy.KEEP_LAST);
+        String linearJson = "{\"\":0,\"a\":1,\"dup\":10,\"café\":2,\"€\":3,\"😀\":4,"
+                + "\"\\u0062\":5,\"\\u00e9\":6,\"dup\":20,\"long_ascii_key\":7}";
+        JqObject linEager = (JqObject) JqValues.parseStrict(linearJson, keepLast);
+        JqObject linLazy = (JqObject) JqValues.parseDocumentStrict(utf8(linearJson), keepLast).toLazyJqValue();
+
+        String[] linearQueries = {
+                "", "a", "b", "dup", "café", "€", "😀", "é", "long_ascii_key",
+                "x", "aa", "cafX", "café!", "😀😀", "nonexistent_longer_key", "missing"
+        };
+        for (String q : linearQueries) {
+            assertEquals(linEager.has(q), linLazy.has(q), "linear has: " + q);
+            assertEquals(linEager.get(q), linLazy.get(q), "linear get: " + q);
+            assertEquals(linEager.indexOfKey(q), linLazy.indexOfKey(q), "linear indexOfKey: " + q);
+            assertEquals(linEager.tryGet(q), linLazy.tryGet(q), "linear tryGet: " + q);
+        }
+
+        // Lenient invalid UTF-8 byte 0xFF decodes to U+FFFD (klen == len == 1, non-ASCII)
+        byte[] invalidKeyJson = new byte[]{'{', '"', (byte) 0xFF, '"', ':', '9', ',', '"', 'k', '"', ':', '1', '}'};
+        JqObject invEager = (JqObject) JqValues.parse(invalidKeyJson);
+        JqObject invLazy = (JqObject) JqValues.parseDocument(invalidKeyJson).toLazyJqValue();
+        assertEquals(invEager.get("\uFFFD"), invLazy.get("\uFFFD"));
+        assertEquals(0, invLazy.indexOfKey("\uFFFD"));
+        assertEquals(1L, invLazy.get("k").longValue());
+        assertEquals(1, invLazy.indexOfKey("k"));
+        assertFalse(invLazy.has("x"));
+
+        // Indexed (> HASH_THRESHOLD) with mixed ASCII, UTF-8, escaped, and KEEP_LAST keys
+        StringBuilder wide = new StringBuilder("{\"dup\":1,\"café\":100,\"😀\":200,\"\\u007a\":300");
+        for (int i = 0; i < 40; i++) {
+            wide.append(",\"f").append(i).append("\":").append(i);
+        }
+        wide.append(",\"dup\":999,\"\\u00e9\":400}");
+        byte[] wideBytes = utf8(wide.toString());
+        JqObject wideEager = (JqObject) JqValues.parseStrict(wideBytes, keepLast);
+        JqObject wideLazy = (JqObject) JqValues.parseDocumentStrict(wideBytes, keepLast).toLazyJqValue();
+        // Warm past TAPE_INDEX_THRESHOLD so findTapeKeyIdxIndexed / indexed findTapeOrdinal run
+        for (int i = 0; i < 20; i++) {
+            assertEquals(i, wideLazy.get("f" + i).asInt(-1));
+        }
+        String[] indexedQueries = {
+                "dup", "café", "😀", "z", "é", "f0", "f39",
+                "x", "f00", "cafX", "😀!", "completely_missing_long_key"
+        };
+        for (String q : indexedQueries) {
+            assertEquals(wideEager.has(q), wideLazy.has(q), "indexed has: " + q);
+            assertEquals(wideEager.get(q), wideLazy.get(q), "indexed get: " + q);
+            assertEquals(wideEager.indexOfKey(q), wideLazy.indexOfKey(q), "indexed indexOfKey: " + q);
+            assertEquals(wideEager.tryGet(q), wideLazy.tryGet(q), "indexed tryGet: " + q);
+        }
+    }
 }

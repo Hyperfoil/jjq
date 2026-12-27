@@ -190,6 +190,12 @@
   latency by 32.7–37.0% on numeric payloads (-13.5% on 14 MB production uploads, -5.5% on
   `twitter.json`), speeding up non-compact numeric parsing by 3.7–4.5%, and cutting
   end-to-end parse+serialize latency by 16.0–17.2% on Temurin 27 (#348).
+- `jjq-core`: hoisted the loop-invariant ASCII check and length check ahead of key scanning in
+  `JqObject.findTapeKeyIdxLinear` / `findTapeOrdinalLinear` (with a single `tape[i]` load and
+  `JqDocument.skip(tape, i + 1)` advance for `TAG_STRING_CLEAN` entries) and fused the ASCII
+  and byte-comparison passes after `klen > len` rejection in `tapeKeyEquals` — cutting lazy
+  tape `JqObject` lookup latency by 60.8–83.8% (2.55–6.17× faster on 12-field linear lookups
+  and h5m-style object scans, and -15.6% on 64-field indexed `get`) on Temurin 27 (#349).
 
 ## [Unreleased] - 0.3.1
 

@@ -364,6 +364,19 @@ public final class JqObject implements JqValue {
         return tmp;
     }
 
+    private static boolean isAscii(String s) {
+        int len = s.length();
+        for (int i = 0; i < len; i++) {
+            if (s.charAt(i) >= 0x80) return false;
+        }
+        return true;
+    }
+
+    private static boolean tapeKeyEqualsSlow(JqDocument doc, int keyIdx, String key) {
+        String k = doc.internKeyAt(keyIdx);
+        return key == k || key.equals(k);
+    }
+
     /**
      * Compare a tape key against {@code key}. Clean ASCII keys are matched
      * directly against source UTF-8 bytes so skipped keys are never interned
@@ -385,24 +398,23 @@ public final class JqObject implements JqValue {
         }
         if (tag == JqDocument.TAG_STRING_CLEAN) {
             int klen = key.length();
-            boolean ascii = true;
-            for (int j = 0; j < klen; j++) {
-                if (key.charAt(j) >= 0x80) {
-                    ascii = false;
-                    break;
-                }
-            }
-            if (ascii) {
-                if (klen != len) return false;
+            // For unescaped UTF-8 (valid or lenient U+FFFD-replaced), every decoded
+            // UTF-16 char consumes >= 1 UTF-8 byte, so klen > len can never match.
+            if (klen > len) return false;
+            if (klen == len) {
                 byte[] d = doc.data;
                 for (int j = 0; j < klen; j++) {
-                    if ((byte) key.charAt(j) != d[start + j]) return false;
+                    char ch = key.charAt(j);
+                    if (ch >= 0x80) {
+                        return tapeKeyEqualsSlow(doc, keyIdx, key);
+                    }
+                    if ((byte) ch != d[start + j]) return false;
                 }
                 return true;
             }
+            if (isAscii(key)) return false;
         }
-        String k = doc.internKeyAt(keyIdx);
-        return key == k || key.equals(k);
+        return tapeKeyEqualsSlow(doc, keyIdx, key);
     }
 
     private int[] tapeHashSlots(ColdState c, int[] keyOffsets) {
@@ -428,15 +440,31 @@ public final class JqObject implements JqValue {
     private int findTapeKeyIdxLinear(String key, ColdState c) {
         JqDocument doc = c.tapeDoc;
         long[] tape = doc.tape;
+        byte[] data = doc.data;
         int end = c.tapeEnd;
+        int klen = key.length();
+        boolean keyAscii = isAscii(key);
         int i = c.tapeIdx + 1;
         while (i < end) {
             long kw = tape[i];
-            if (JqDocument.tagOf(kw) == JqDocument.TAG_SKIP) {
+            int tag = (int) (kw >>> 60);
+            if (tag == JqDocument.TAG_STRING_CLEAN) {
+                int len = (int) (kw & JqDocument.MASK_29);
+                if (keyAscii) {
+                    if (len == klen && asciiBytesEqual(key, data, (int) ((kw >>> 29) & JqDocument.MASK_31), klen)) {
+                        return i;
+                    }
+                } else if (klen <= len && tapeKeyEqualsSlow(doc, i, key)) {
+                    return i;
+                }
+                i = JqDocument.skip(tape, i + 1);
+                continue;
+            }
+            if (tag == JqDocument.TAG_SKIP) {
                 i = (int) (kw & JqDocument.MASK_30);
                 continue;
             }
-            if (tapeKeyEquals(doc, i, key)) return i;
+            if (tapeKeyEqualsSlow(doc, i, key)) return i;
             int valIdx = JqDocument.skip(tape, i);
             i = JqDocument.skip(tape, valIdx);
         }
@@ -446,16 +474,33 @@ public final class JqObject implements JqValue {
     private int findTapeOrdinalLinear(String key, ColdState c) {
         JqDocument doc = c.tapeDoc;
         long[] tape = doc.tape;
+        byte[] data = doc.data;
         int end = c.tapeEnd;
+        int klen = key.length();
+        boolean keyAscii = isAscii(key);
         int i = c.tapeIdx + 1;
         int ord = 0;
         while (i < end) {
             long kw = tape[i];
-            if (JqDocument.tagOf(kw) == JqDocument.TAG_SKIP) {
+            int tag = (int) (kw >>> 60);
+            if (tag == JqDocument.TAG_STRING_CLEAN) {
+                int len = (int) (kw & JqDocument.MASK_29);
+                if (keyAscii) {
+                    if (len == klen && asciiBytesEqual(key, data, (int) ((kw >>> 29) & JqDocument.MASK_31), klen)) {
+                        return ord;
+                    }
+                } else if (klen <= len && tapeKeyEqualsSlow(doc, i, key)) {
+                    return ord;
+                }
+                i = JqDocument.skip(tape, i + 1);
+                ord++;
+                continue;
+            }
+            if (tag == JqDocument.TAG_SKIP) {
                 i = (int) (kw & JqDocument.MASK_30);
                 continue;
             }
-            if (tapeKeyEquals(doc, i, key)) return ord;
+            if (tapeKeyEqualsSlow(doc, i, key)) return ord;
             int valIdx = JqDocument.skip(tape, i);
             i = JqDocument.skip(tape, valIdx);
             ord++;
@@ -1434,22 +1479,14 @@ public final class JqObject implements JqValue {
             int kl = k.length();
             if (kl < 64) lenMask |= 1L << kl;
             else hasLongQuery = true;
-            if (allAscii) {
-                for (int j = 0; j < kl; j++) {
-                    if (k.charAt(j) >= 0x80) { allAscii = false; break; }
-                }
-            }
+            if (allAscii && !isAscii(k)) allAscii = false;
         }
         for (int i = 0; i < rCount; i++) {
             String k = rKeys[i];
             int kl = k.length();
             if (kl < 64) lenMask |= 1L << kl;
             else hasLongQuery = true;
-            if (allAscii) {
-                for (int j = 0; j < kl; j++) {
-                    if (k.charAt(j) >= 0x80) { allAscii = false; break; }
-                }
-            }
+            if (allAscii && !isAscii(k)) allAscii = false;
         }
 
         JqDocument doc = c.tapeDoc;
