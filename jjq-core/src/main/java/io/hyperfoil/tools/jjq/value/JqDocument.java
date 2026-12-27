@@ -40,12 +40,13 @@ public final class JqDocument {
     static final int TAG_TRUE = 2;
     static final int TAG_STRING_CLEAN = 3; // (start << 29) | len  (len < 512 MB)
     static final int TAG_STRING_ESC = 4;   // (start << 29) | len  (has backslash escapes)
-    static final int TAG_NUMBER = 5;       // (start << 29) | len  (deferred number slice)
-    static final int TAG_OBJECT = 6;       // (entryCount << 30) | endIdx
-    static final int TAG_ARRAY = 7;        // (elemCount << 30) | endIdx
-    static final int TAG_SKIP = 8;         // nextIdx (superseded KEEP_LAST key+value)
-    static final int TAG_REDIRECT = 9;     // (targetValIdx << 30) | origEndIdx (KEEP_LAST)
-    static final int TAG_LONG_RANGE = 10;  // (subTag << 30) | (idx + 2); tape[idx+1] = (start<<32)|len
+    static final int TAG_NUMBER_CANON = 5; // (start << 29) | len  (canonical number, verbatim copyable)
+    static final int TAG_NUMBER = 6;       // (start << 29) | len  (non-canonical/special deferred number)
+    static final int TAG_OBJECT = 7;       // (entryCount << 30) | endIdx
+    static final int TAG_ARRAY = 8;        // (elemCount << 30) | endIdx
+    static final int TAG_SKIP = 9;         // nextIdx (superseded KEEP_LAST key+value)
+    static final int TAG_REDIRECT = 10;    // (targetValIdx << 30) | origEndIdx (KEEP_LAST)
+    static final int TAG_LONG_RANGE = 11;  // (subTag << 30) | (idx + 2); tape[idx+1] = (start<<32)|len
 
     static final long MASK_30 = (1L << 30) - 1;
     static final long MASK_29 = (1L << 29) - 1;
@@ -338,7 +339,7 @@ public final class JqDocument {
             return switch (subTag) {
                 case TAG_STRING_CLEAN -> JqString.deferredBytes(data, start, start + len, false);
                 case TAG_STRING_ESC -> JqString.deferredBytes(data, start, start + len, true, loneReplace);
-                case TAG_NUMBER -> materializeLazyNumber(start, len);
+                case TAG_NUMBER_CANON, TAG_NUMBER -> materializeLazyNumber(start, len);
                 default -> JqNull.NULL;
             };
         }
@@ -356,7 +357,7 @@ public final class JqDocument {
                 int len = (int) (w & MASK_29);
                 yield JqString.deferredBytes(data, start, start + len, true, loneReplace);
             }
-            case TAG_NUMBER -> {
+            case TAG_NUMBER_CANON, TAG_NUMBER -> {
                 int start = (int) ((w >>> 29) & MASK_31);
                 int len = (int) (w & MASK_29);
                 yield materializeLazyNumber(start, len);
@@ -584,7 +585,7 @@ public final class JqDocument {
         int tIdx = dirtyTokens[dirtyIdx] >>> 1;
         int tag = effectiveTag(tape, tIdx);
         int rStart = rangeStart(tape, tIdx);
-        return tag == TAG_NUMBER ? rStart : rStart - 1;
+        return (tag == TAG_NUMBER || tag == TAG_NUMBER_CANON) ? rStart : rStart - 1;
     }
 
     /** Copy compact range {@code [from, to)}, patching any dirty tokens in {@code [dk, dirtyHi)}. */
@@ -758,7 +759,7 @@ public final class JqDocument {
             int rLen = rangeLen(t, tIdx);
             int tokStart;
             int tokEnd;
-            if (tag == TAG_NUMBER) {
+            if (tag == TAG_NUMBER || tag == TAG_NUMBER_CANON) {
                 tokStart = rStart;
                 tokEnd = rStart + rLen;
             } else {
@@ -770,7 +771,7 @@ public final class JqDocument {
             }
             if (isKey) {
                 out.writeJsonString(internKeyAt(tIdx));
-            } else if (tag == TAG_NUMBER) {
+            } else if (tag == TAG_NUMBER || tag == TAG_NUMBER_CANON) {
                 if (reader == null) reader = lazyReader();
                 materializeNumber(reader, rStart, rLen).appendToBytes(out);
             } else {
@@ -808,11 +809,11 @@ public final class JqDocument {
         if (tag == TAG_LONG_RANGE) {
             int subTag = (int) ((w >>> 30) & MASK_30);
             int start = (int) (tape[idx + 1] >>> 32);
-            return subTag == TAG_NUMBER ? start : start - 1;
+            return (subTag == TAG_NUMBER_CANON || subTag == TAG_NUMBER) ? start : start - 1;
         }
         return switch (tag) {
             case TAG_STRING_CLEAN, TAG_STRING_ESC -> (int) ((w >>> 29) & MASK_31) - 1;
-            case TAG_NUMBER -> (int) ((w >>> 29) & MASK_31);
+            case TAG_NUMBER_CANON, TAG_NUMBER -> (int) ((w >>> 29) & MASK_31);
             case TAG_OBJECT -> {
                 int count = (int) ((w >>> 30) & MASK_30);
                 if (count == 0) yield -1;
@@ -847,12 +848,12 @@ public final class JqDocument {
             int subTag = (int) ((w >>> 30) & MASK_30);
             int start = (int) (tape[idx + 1] >>> 32);
             int len = (int) (tape[idx + 1] & MASK_32);
-            return subTag == TAG_NUMBER ? start + len : start + len + 1;
+            return (subTag == TAG_NUMBER_CANON || subTag == TAG_NUMBER) ? start + len : start + len + 1;
         }
         return switch (tag) {
             case TAG_STRING_CLEAN, TAG_STRING_ESC ->
                     (int) ((w >>> 29) & MASK_31) + (int) (w & MASK_29) + 1;
-            case TAG_NUMBER ->
+            case TAG_NUMBER_CANON, TAG_NUMBER ->
                     (int) ((w >>> 29) & MASK_31) + (int) (w & MASK_29);
             case TAG_OBJECT -> {
                 int count = (int) ((w >>> 30) & MASK_30);
@@ -998,13 +999,9 @@ public final class JqDocument {
                     if (vTag == TAG_STRING_CLEAN) {
                         vOff = (int) ((vw >>> 29) & MASK_31) - 1;
                         vLen = (int) (vw & MASK_29) + 2;
-                    } else if (vTag == TAG_NUMBER) {
-                        int ns = (int) ((vw >>> 29) & MASK_31);
-                        int nl = (int) (vw & MASK_29);
-                        if (isCanonicalNumber(data, ns, nl)) {
-                            vOff = ns;
-                            vLen = nl;
-                        }
+                    } else if (vTag == TAG_NUMBER_CANON) {
+                        vOff = (int) ((vw >>> 29) & MASK_31);
+                        vLen = (int) (vw & MASK_29);
                     } else if (vTag <= TAG_TRUE) {
                         vOff = -1;
                         vLen = vTag == TAG_FALSE ? 5 : 4;
@@ -1109,13 +1106,9 @@ public final class JqDocument {
             if (vTag == TAG_STRING_CLEAN) {
                 vOff = (int) ((vw >>> 29) & MASK_31) - 1;
                 vLen = (int) (vw & MASK_29) + 2;
-            } else if (vTag == TAG_NUMBER) {
-                int ns = (int) ((vw >>> 29) & MASK_31);
-                int nl = (int) (vw & MASK_29);
-                if (isCanonicalNumber(data, ns, nl)) {
-                    vOff = ns;
-                    vLen = nl;
-                }
+            } else if (vTag == TAG_NUMBER_CANON) {
+                vOff = (int) ((vw >>> 29) & MASK_31);
+                vLen = (int) (vw & MASK_29);
             } else if (vTag <= TAG_TRUE) {
                 vOff = -1;
                 vLen = vTag == TAG_FALSE ? 5 : 4;
@@ -1195,14 +1188,15 @@ public final class JqDocument {
                 int len = (int) (w & MASK_29);
                 JqString.deferredBytes(data, start, start + len, true, loneReplace).appendToBytes(out);
             }
+            case TAG_NUMBER_CANON -> {
+                int start = (int) ((w >>> 29) & MASK_31);
+                int len = (int) (w & MASK_29);
+                out.writeBytes(data, start, len);
+            }
             case TAG_NUMBER -> {
                 int start = (int) ((w >>> 29) & MASK_31);
                 int len = (int) (w & MASK_29);
-                if (isCanonicalNumber(data, start, len)) {
-                    out.writeBytes(data, start, len);
-                } else {
-                    appendSlowNumberToBytes(out, reader, start, len);
-                }
+                appendSlowNumberToBytes(out, reader, start, len);
             }
             default -> out.writeNull();
         }
@@ -1212,67 +1206,14 @@ public final class JqDocument {
         materializeNumber(reader, start, len).appendToBytes(out);
     }
 
-    /**
-     * Check whether {@code d[start..start+len)} is already in exact canonical
-     * serialized form (matching {@link JqValues#parseNumberBytes} followed by
-     * {@link JqNumber#appendToBytes}), allowing direct verbatim byte copy
-     * without allocating a {@link JqNumber} or re-formatting digits.
-     * Single-digit integers short-circuit inline without introducing nested loops
-     * into the caller's container serializer.
-     */
-    private static boolean isCanonicalNumber(byte[] d, int start, int len) {
-        if (len == 1) {
-            return Integer.compareUnsigned(d[start] - '0', 9) <= 0;
-        }
-        return isCanonicalNumberMulti(d, start, len);
-    }
-
-    private static boolean isCanonicalNumberMulti(byte[] d, int start, int len) {
-        if (len <= 0) return false;
-        int end = start + len;
-        int p = start;
-        byte b = d[p];
-        if (b == '-') {
-            p++;
-            if (p >= end) return false;
-            b = d[p];
-        }
-        int intStart = p;
-        if (b == '0') {
-            p++;
-        } else if (Integer.compareUnsigned(b - '1', 8) <= 0) {
-            p++;
-            while (p < end && Integer.compareUnsigned(d[p] - '0', 9) <= 0) p++;
-        } else {
-            return false;
-        }
-        int intDigits = p - intStart;
-        if (p == end) {
-            return intDigits <= 21;
-        }
-        if (d[p] != '.') return false;
-        p++;
-        int fracStart = p;
-        while (p < end && Integer.compareUnsigned(d[p] - '0', 9) <= 0) p++;
-        int fracDigits = p - fracStart;
-        if (p != end || fracDigits == 0 || d[end - 1] == '0') return false;
-        int total = intDigits + fracDigits;
-        return total <= 15 ? intDigits <= 7 : fracDigits <= 20;
-    }
-
     private void appendRangeToBytes(ByteOutput out, JqValues.JsonByteReader reader,
                                     int subTag, int start, int len) {
         switch (subTag) {
             case TAG_STRING_CLEAN -> out.writeBytes(data, start - 1, len + 2);
             case TAG_STRING_ESC ->
                     JqString.deferredBytes(data, start, start + len, true, loneReplace).appendToBytes(out);
-            case TAG_NUMBER -> {
-                if (isCanonicalNumber(data, start, len)) {
-                    out.writeBytes(data, start, len);
-                } else {
-                    materializeNumber(reader, start, len).appendToBytes(out);
-                }
-            }
+            case TAG_NUMBER_CANON -> out.writeBytes(data, start, len);
+            case TAG_NUMBER -> materializeNumber(reader, start, len).appendToBytes(out);
             default -> out.writeNull();
         }
     }
@@ -1400,7 +1341,7 @@ public final class JqDocument {
             case TAG_NULL -> JqValue.Type.NULL;
             case TAG_FALSE, TAG_TRUE -> JqValue.Type.BOOLEAN;
             case TAG_STRING_CLEAN, TAG_STRING_ESC -> JqValue.Type.STRING;
-            case TAG_NUMBER -> JqValue.Type.NUMBER;
+            case TAG_NUMBER_CANON, TAG_NUMBER -> JqValue.Type.NUMBER;
             case TAG_OBJECT -> JqValue.Type.OBJECT;
             case TAG_ARRAY -> JqValue.Type.ARRAY;
             default -> JqValue.Type.NULL;
@@ -1437,7 +1378,7 @@ public final class JqDocument {
                 int len = (int) (w & MASK_29);
                 yield JqString.deferredBytes(data, start, start + len, true, loneReplace);
             }
-            case TAG_NUMBER -> {
+            case TAG_NUMBER_CANON, TAG_NUMBER -> {
                 int start = (int) ((w >>> 29) & MASK_31);
                 int len = (int) (w & MASK_29);
                 yield materializeNumber(reader, start, len);
@@ -1452,7 +1393,7 @@ public final class JqDocument {
         return switch (subTag) {
             case TAG_STRING_CLEAN -> JqString.deferredBytes(data, start, start + len, false);
             case TAG_STRING_ESC -> JqString.deferredBytes(data, start, start + len, true, loneReplace);
-            case TAG_NUMBER -> materializeNumber(reader, start, len);
+            case TAG_NUMBER_CANON, TAG_NUMBER -> materializeNumber(reader, start, len);
             default -> JqNull.NULL;
         };
     }

@@ -590,6 +590,42 @@ class VectorTapeParseKernelTest {
                 () -> JqValues.parseDocumentStrict(smallBadKey, ParseOptions.defaults().withMaxKeyLength(2)));
     }
 
+    @Test
+    void tagNumberCanonMatchesScalarAcrossSimdAndGeneralPaths() {
+        // Exercise both the SIMD numeric KV run and general scanStrictNumber (exponent & trailing whitespace)
+        StringBuilder sb = new StringBuilder("{\"a\":1,\"b\":42,\"c\":0.5,\"d\":3.0,\"e\":10000000.5");
+        for (int i = 0; i < 40; i++) {
+            sb.append(",\"n").append(i).append("\":").append(i * 10);
+        }
+        sb.append(",\"exp\":1e5,\"big\":1000000000000000000000,\"arr\":[1,2.5,3.0,1e2]}");
+        byte[] bytes = utf8(sb.toString());
+
+        JsonTapeParseKernel.Result res = kernel.parse(bytes, 0, bytes.length, 10_000);
+        assertNotNull(res, "Vector kernel must engage on compact numeric payload");
+        assertTrue(res.compactLayout());
+        assertEquals(6, res.dirtyCount(), "expected 6 non-canonical numbers (3.0, 10000000.5, 1e5, 10^21, 3.0, 1e2)");
+
+        // Verify exact TAG_NUMBER_CANON (5) vs TAG_NUMBER (6) in tape words
+        long[] tape = res.tape();
+        assertEquals(5, (int) (tape[2] >>> 60), "a=1 should be TAG_NUMBER_CANON");
+        assertEquals(5, (int) (tape[4] >>> 60), "b=42 should be TAG_NUMBER_CANON");
+        assertEquals(5, (int) (tape[6] >>> 60), "c=0.5 should be TAG_NUMBER_CANON");
+        assertEquals(6, (int) (tape[8] >>> 60), "d=3.0 should be TAG_NUMBER");
+        assertEquals(6, (int) (tape[10] >>> 60), "e=10000000.5 should be TAG_NUMBER");
+
+        // Also test non-compact tail (late whitespace forces appendTapeObjectToBytes walk on serialize)
+        StringBuilder nonCompact = new StringBuilder(sb.substring(0, sb.length() - 1));
+        nonCompact.append(", \"tailInt\": 77, \"tailNonCanon\": 2.0}");
+        byte[] nonCompactBytes = utf8(nonCompact.toString());
+        JsonTapeParseKernel.Result ncRes = kernel.parse(nonCompactBytes, 0, nonCompactBytes.length, 10_000);
+        assertNotNull(ncRes);
+        assertFalse(ncRes.compactLayout());
+        assertArrayEquals(JqValues.serializeToBytes(JqValues.parse(nonCompactBytes)),
+                JqValues.parseDocument(nonCompactBytes).toJsonBytes());
+        assertParityWithToggle(bytes);
+        assertParityWithToggle(nonCompactBytes);
+    }
+
     private interface Supplier<T> {
         T get();
     }

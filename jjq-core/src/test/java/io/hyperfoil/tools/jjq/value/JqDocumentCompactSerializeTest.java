@@ -967,6 +967,101 @@ class JqDocumentCompactSerializeTest {
         }
     }
 
+    @Test
+    void tagNumberCanonClassifiesAllNumbersInSinglePass() throws Exception {
+        // Issue #348: verify exact TAG_NUMBER_CANON vs TAG_NUMBER tagging across
+        // non-compact (jsonb-spaced) and compact documents, lenient and strict,
+        // root / object / array positions, and TapeNavigator primitive long add.
+        String[] canonical = {
+                "0", "-0", "42", "-999", "9223372036854775807", "100000000000000000000",
+                "0.5", "-0.25", "9999999.99999999", "1234567890123456.5", "0.00000000000000000001"
+        };
+        String[] nonCanonicalStrict = {
+                "1.0", "0.0", "-0.0", "1.50", "10000000.5", "11593532.088347",
+                "1e5", "1.5e-2", "1000000000000000000000", "0.000000000000000000001"
+        };
+        String[] nonCanonicalLenient = {
+                "NaN", "-NaN", "nan", "Infinity", "-Infinity", "01", "-01", "00", "3."
+        };
+
+        for (String num : canonical) {
+            for (boolean strict : new boolean[]{false, true}) {
+                // Non-compact root, object, array
+                JqDocument root = strict
+                        ? JqValues.parseDocumentStrict(utf8(" " + num))
+                        : JqValues.parseDocument(utf8(" " + num));
+                assertEquals(JqDocument.TAG_NUMBER_CANON, JqDocument.tagOf(root.tape[0]),
+                        "root expected TAG_NUMBER_CANON for " + num + " strict=" + strict);
+                assertAllSerializationApisMatch(root, root.toJqValue(), "root-canon:" + num);
+
+                JqDocument obj = strict
+                        ? JqValues.parseDocumentStrict(utf8("{\"k\": " + num + "}"))
+                        : JqValues.parseDocument(utf8("{\"k\": " + num + "}"));
+                assertFalse(obj.compactLayout);
+                assertEquals(JqDocument.TAG_NUMBER_CANON, JqDocument.tagOf(obj.tape[2]),
+                        "obj expected TAG_NUMBER_CANON for " + num + " strict=" + strict);
+                assertAllSerializationApisMatch(obj, obj.toJqValue(), "obj-canon:" + num);
+
+                JqDocument arr = strict
+                        ? JqValues.parseDocumentStrict(utf8("[ " + num + " ]"))
+                        : JqValues.parseDocument(utf8("[ " + num + " ]"));
+                assertFalse(arr.compactLayout);
+                assertEquals(JqDocument.TAG_NUMBER_CANON, JqDocument.tagOf(arr.tape[1]),
+                        "arr expected TAG_NUMBER_CANON for " + num + " strict=" + strict);
+                assertAllSerializationApisMatch(arr, arr.toJqValue(), "arr-canon:" + num);
+            }
+        }
+
+        for (String num : nonCanonicalStrict) {
+            for (boolean strict : new boolean[]{false, true}) {
+                JqDocument obj = strict
+                        ? JqValues.parseDocumentStrict(utf8("{\"k\": " + num + "}"))
+                        : JqValues.parseDocument(utf8("{\"k\": " + num + "}"));
+                assertEquals(JqDocument.TAG_NUMBER, JqDocument.tagOf(obj.tape[2]),
+                        "obj expected TAG_NUMBER for " + num + " strict=" + strict);
+                assertAllSerializationApisMatch(obj, obj.toJqValue(), "obj-noncanon:" + num);
+
+                JqDocument arr = strict
+                        ? JqValues.parseDocumentStrict(utf8("[ " + num + " ]"))
+                        : JqValues.parseDocument(utf8("[ " + num + " ]"));
+                assertEquals(JqDocument.TAG_NUMBER, JqDocument.tagOf(arr.tape[1]),
+                        "arr expected TAG_NUMBER for " + num + " strict=" + strict);
+                assertAllSerializationApisMatch(arr, arr.toJqValue(), "arr-noncanon:" + num);
+            }
+        }
+
+        for (String num : nonCanonicalLenient) {
+            JqDocument obj = JqValues.parseDocument(utf8("{\"k\": " + num + "}"));
+            assertEquals(JqDocument.TAG_NUMBER, JqDocument.tagOf(obj.tape[2]),
+                    "lenient obj expected TAG_NUMBER for " + num);
+            assertAllSerializationApisMatch(obj, obj.toJqValue(), "lenient-obj:" + num);
+
+            JqDocument arr = JqValues.parseDocument(utf8("[ " + num + " ]"));
+            assertEquals(JqDocument.TAG_NUMBER, JqDocument.tagOf(arr.tape[1]),
+                    "lenient arr expected TAG_NUMBER for " + num);
+            assertAllSerializationApisMatch(arr, arr.toJqValue(), "lenient-arr:" + num);
+        }
+
+        // Edge cases: bare "-" at EOF and empty lenient token "," at offset 0 (numEnd == 0 -> ~0 == -1)
+        JqDocument bareMinus = JqValues.parseDocument(utf8("-"));
+        assertEquals(JqDocument.TAG_NUMBER, JqDocument.tagOf(bareMinus.tape[0]));
+        assertEquals(JqValue.Type.NUMBER, bareMinus.type());
+        JqDocument commaRoot = JqValues.parseDocument(utf8(","));
+        assertEquals(JqDocument.TAG_NUMBER, JqDocument.tagOf(commaRoot.tape[0]));
+        assertEquals(0L, commaRoot.toJqValue().longValue());
+
+        // Compact tryCompactSpan anchors on TAG_NUMBER_CANON elements (arrays starting/ending with numbers)
+        JqDocument numArr = JqValues.parseDocument(utf8("{\"a\":[1,2.5,3]}"));
+        assertTrue(numArr.compactLayout);
+        assertTrue(numArr.tryCompactSpan(2) >= 0, "array anchored by TAG_NUMBER_CANON must have compact span");
+        assertAllSerializationApisMatch(numArr, numArr.toJqValue(), "compact-num-array-span");
+
+        // TapeNavigator primitive long add fast path handles TAG_NUMBER_CANON
+        JqDocument sumDoc = JqValues.parseDocument(utf8("[{\"x\": 10}, {\"x\": 20}, {\"x\": 30}]"));
+        io.hyperfoil.tools.jjq.JqProgram prog = io.hyperfoil.tools.jjq.JqProgram.compile("map(.x) | add");
+        assertEquals(60L, prog.apply(sumDoc).longValue());
+    }
+
     private static byte[] concat(byte[]... parts) {
         int total = 0;
         for (byte[] p : parts) total += p.length;

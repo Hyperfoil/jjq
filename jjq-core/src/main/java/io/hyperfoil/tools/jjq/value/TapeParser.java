@@ -549,8 +549,10 @@ final class TapeParser {
             } else if (b == '\'' && !strict) {
                 throw JqValues.singleQuoteError(d, baseOffset, end, p);
             } else {
-                int numEnd = scanNumber(p, ti);
-                ti = emitRange(tape, ti, TAG_NUMBER, p, numEnd - p, p);
+                int numRes = strict ? scanNumberStrict(p, ti) : scanNumberLenient(p, ti);
+                int numTag = numRes >= 0 ? TAG_NUMBER_CANON : TAG_NUMBER;
+                int numEnd = numRes >= 0 ? numRes : ~numRes;
+                ti = emitRange(tape, ti, numTag, p, numEnd - p, p);
                 tape = this.tape;
                 p = numEnd;
             }
@@ -645,8 +647,10 @@ final class TapeParser {
                         throw parseError("Unterminated string", end);
                     }
                 } else if ((vb >= '0' && vb <= '9') || vb == '-') {
-                    int numEnd = scanNumber(p, valTapeIdx);
-                    ti = emitRangeChecked(tape, ti, TAG_NUMBER, p, numEnd - p);
+                    int numRes = strict ? scanNumberStrict(p, valTapeIdx) : scanNumberLenient(p, valTapeIdx);
+                    int numTag = numRes >= 0 ? TAG_NUMBER_CANON : TAG_NUMBER;
+                    int numEnd = numRes >= 0 ? numRes : ~numRes;
+                    ti = emitRangeChecked(tape, ti, numTag, p, numEnd - p);
                     p = numEnd;
                 } else if (vb == '{') {
                     this.p = p; this.ti = ti;
@@ -674,8 +678,10 @@ final class TapeParser {
                 } else if (vb == '\'' && !strict) {
                     throw JqValues.singleQuoteError(d, baseOffset, end, p);
                 } else {
-                    int numEnd = scanNumber(p, valTapeIdx);
-                    ti = emitRangeChecked(tape, ti, TAG_NUMBER, p, numEnd - p);
+                    int numRes = strict ? scanNumberStrict(p, valTapeIdx) : scanNumberLenient(p, valTapeIdx);
+                    int numTag = numRes >= 0 ? TAG_NUMBER_CANON : TAG_NUMBER;
+                    int numEnd = numRes >= 0 ? numRes : ~numRes;
+                    ti = emitRangeChecked(tape, ti, numTag, p, numEnd - p);
                     p = numEnd;
                 }
 
@@ -828,8 +834,10 @@ final class TapeParser {
                         throw parseError("Unterminated string", end);
                     }
                 } else if ((vb >= '0' && vb <= '9') || vb == '-') {
-                    int numEnd = scanNumber(p, valTapeIdx);
-                    ti = emitRangeChecked(tape, ti, TAG_NUMBER, p, numEnd - p);
+                    int numRes = scanNumberStrict(p, valTapeIdx);
+                    int numTag = numRes >= 0 ? TAG_NUMBER_CANON : TAG_NUMBER;
+                    int numEnd = numRes >= 0 ? numRes : ~numRes;
+                    ti = emitRangeChecked(tape, ti, numTag, p, numEnd - p);
                     p = numEnd;
                 } else if (vb == '{') {
                     this.p = p; this.ti = ti;
@@ -849,8 +857,10 @@ final class TapeParser {
                     p = expectNull(p);
                     tape[ti++] = (long) TAG_NULL << 60;
                 } else {
-                    int numEnd = scanNumber(p, valTapeIdx);
-                    ti = emitRangeChecked(tape, ti, TAG_NUMBER, p, numEnd - p);
+                    int numRes = scanNumberStrict(p, valTapeIdx);
+                    int numTag = numRes >= 0 ? TAG_NUMBER_CANON : TAG_NUMBER;
+                    int numEnd = numRes >= 0 ? numRes : ~numRes;
+                    ti = emitRangeChecked(tape, ti, numTag, p, numEnd - p);
                     p = numEnd;
                 }
 
@@ -984,8 +994,10 @@ final class TapeParser {
                             throw parseError("Unterminated string", end);
                         }
                     } else if ((vb >= '0' && vb <= '9') || vb == '-') {
-                        int numEnd = scanNumber(p, elemTapeIdx);
-                        ti = emitRangeChecked(tape, ti, TAG_NUMBER, p, numEnd - p);
+                        int numRes = strict ? scanNumberStrict(p, elemTapeIdx) : scanNumberLenient(p, elemTapeIdx);
+                        int numTag = numRes >= 0 ? TAG_NUMBER_CANON : TAG_NUMBER;
+                        int numEnd = numRes >= 0 ? numRes : ~numRes;
+                        ti = emitRangeChecked(tape, ti, numTag, p, numEnd - p);
                         p = numEnd;
                     } else if (vb == 't') {
                         p = expectTrue(p);
@@ -1005,8 +1017,10 @@ final class TapeParser {
                     } else if (vb == '\'' && !strict) {
                         throw JqValues.singleQuoteError(d, baseOffset, end, p);
                     } else {
-                        int numEnd = scanNumber(p, elemTapeIdx);
-                        ti = emitRangeChecked(tape, ti, TAG_NUMBER, p, numEnd - p);
+                        int numRes = strict ? scanNumberStrict(p, elemTapeIdx) : scanNumberLenient(p, elemTapeIdx);
+                        int numTag = numRes >= 0 ? TAG_NUMBER_CANON : TAG_NUMBER;
+                        int numEnd = numRes >= 0 ? numRes : ~numRes;
+                        ti = emitRangeChecked(tape, ti, numTag, p, numEnd - p);
                         p = numEnd;
                     }
                 }
@@ -1539,18 +1553,20 @@ final class TapeParser {
             return hasHigh ? 1 : 0;
         }
 
-        private int scanNumber(int p, int numTapeIdx) {
-            if (!strict) {
-                return compactLayout
-                        ? scanNumberLenientCompact(p, numTapeIdx)
-                        : scanNumberNonStrict(p);
-            }
+        /**
+         * Single-pass strict number scan that classifies canonicality alongside
+         * grammar validation (issue #348). Kept out-of-line (&gt; 325 B bytecode)
+         * so C2 does not spill container-loop registers in {@code parseObject*}
+         * and {@code parseArray}. Returns {@code endPos} ({@code >= 0}) for
+         * {@code TAG_NUMBER_CANON}, or {@code ~endPos} ({@code < 0}) for
+         * {@code TAG_NUMBER}.
+         */
+        private int scanNumberStrict(int p, int numTapeIdx) {
             final byte[] d = this.d;
             final int end = this.end;
             final int start = p;
             if (d[p] == '-') {
-                p++;
-                if (p >= end) throw strictError("Invalid number", p);
+                if (++p >= end) throw strictError("Invalid number", p);
             }
             int intStart = p;
             byte first = d[p];
@@ -1596,43 +1612,44 @@ final class TapeParser {
                     throw strictError(violation, p);
                 }
             }
-            if (compactLayout) {
-                boolean canon;
-                if (hasExponent) {
-                    canon = false;
-                } else if (!hasDot) {
-                    canon = intDigits <= 21;
-                } else {
-                    int total = intDigits + fracDigits;
-                    canon = d[p - 1] != '0' && (total <= 15 ? intDigits <= 7 : fracDigits <= 20);
-                }
-                if (!canon) markDirty(numTapeIdx, false);
+            boolean canon;
+            if (hasExponent) {
+                canon = false;
+            } else if (!hasDot) {
+                canon = intDigits <= 21;
+            } else {
+                int total = intDigits + fracDigits;
+                canon = d[p - 1] != '0' && (total <= 15 ? intDigits <= 7 : fracDigits <= 20);
+            }
+            if (!canon) {
+                if (compactLayout) markDirty(numTapeIdx, false);
+                return ~p;
             }
             return p;
         }
 
         /**
-         * Single-pass lenient number scan that simultaneously verifies exact
-         * canonical serialization parity (matching {@link JqValues#parseNumberBytes}
-         * + {@link ByteOutput#writeDouble} + {@link JqNumber#appendToBytes}).
+         * Single-pass lenient number scan (both compact and non-compact, issue
+         * #348) that scans digits with one unsigned comparison per byte and
+         * simultaneously verifies exact canonical serialization parity (matching
+         * {@link JqValues#parseNumberBytes} + {@link ByteOutput#writeDouble} +
+         * {@link JqNumber#appendToBytes}). Kept out-of-line (&gt; 325 B bytecode)
+         * so C2 does not spill registers in {@code parseObjectNoDup} /
+         * {@code parseArray}. Returns {@code endPos} ({@code >= 0}) for
+         * {@code TAG_NUMBER_CANON}, or {@code ~endPos} ({@code < 0}) for
+         * {@code TAG_NUMBER}.
          */
-        private int scanNumberLenientCompact(int start, int numTapeIdx) {
+        private int scanNumberLenient(int start, int numTapeIdx) {
             final byte[] d = this.d;
             final int end = this.end;
             int p = start;
             byte b = d[p];
             if (b == '-') {
-                p++;
-                if (p >= end) {
+                if (++p >= end) {
                     disableCompact();
-                    return p;
+                    return ~p;
                 }
                 b = d[p];
-                if (b == 'I' || b == 'N') {
-                    return scanLenientSpecial(start, p, b, numTapeIdx);
-                }
-            } else if (b == 'N' || b == 'I') {
-                return scanLenientSpecial(start, p, b, numTapeIdx);
             }
             int intStart = p;
             if (b == '0') {
@@ -1641,13 +1658,16 @@ final class TapeParser {
                 p++;
                 while (p < end && Integer.compareUnsigned(d[p] - '0', 9) <= 0) p++;
             } else {
-                return finishNonCanonicalLenientNumber(start, numTapeIdx);
+                return ~scanLenientNonDigit(start, p, b, numTapeIdx);
             }
             int intDigits = p - intStart;
             if (p < end) {
                 byte next = d[p];
                 if (next == ',' || next == '}' || next == ']') {
-                    if (intDigits > 21) markDirty(numTapeIdx, false);
+                    if (intDigits > 21) {
+                        if (compactLayout) markDirty(numTapeIdx, false);
+                        return ~p;
+                    }
                     return p;
                 }
                 if (next == '.') {
@@ -1658,23 +1678,37 @@ final class TapeParser {
                     if (fracDigits > 0 && (p >= end || d[p] == ',' || d[p] == '}' || d[p] == ']' || d[p] <= ' ')) {
                         int total = intDigits + fracDigits;
                         if (d[p - 1] == '0' || (total <= 15 ? intDigits > 7 : fracDigits > 20)) {
-                            markDirty(numTapeIdx, false);
+                            if (compactLayout) markDirty(numTapeIdx, false);
+                            return ~p;
                         }
                         return p;
                     }
-                    return finishNonCanonicalLenientNumber(start, numTapeIdx);
+                    return ~finishNonCanonicalLenientNumber(start, numTapeIdx);
                 }
                 if (next <= ' ') {
-                    if (intDigits > 21) markDirty(numTapeIdx, false);
+                    if (intDigits > 21) {
+                        if (compactLayout) markDirty(numTapeIdx, false);
+                        return ~p;
+                    }
                     return p;
                 }
-                return finishNonCanonicalLenientNumber(start, numTapeIdx);
+                return ~finishNonCanonicalLenientNumber(start, numTapeIdx);
             }
-            if (intDigits > 21) markDirty(numTapeIdx, false);
+            if (intDigits > 21) {
+                if (compactLayout) markDirty(numTapeIdx, false);
+                return ~p;
+            }
             return p;
         }
 
-        private int scanLenientSpecial(int start, int litPos, byte litFirst, int numTapeIdx) {
+        private int scanLenientNonDigit(int start, int litPos, byte litFirst, int numTapeIdx) {
+            if (litFirst == 'N' || litFirst == 'I') {
+                return scanLenientSpecial(litPos, litFirst, numTapeIdx);
+            }
+            return finishNonCanonicalLenientNumber(start, numTapeIdx);
+        }
+
+        private int scanLenientSpecial(int litPos, byte litFirst, int numTapeIdx) {
             final byte[] d = this.d;
             final int end = this.end;
             if (litFirst == 'N') {
@@ -1698,24 +1732,13 @@ final class TapeParser {
         }
 
         private int finishNonCanonicalLenientNumber(int start, int numTapeIdx) {
-            int numEnd = scanNumberLenient(d, start, end);
+            int numEnd = TapeParser.scanNumberLenient(d, start, end);
             if (numEnd == start) {
                 disableCompact();
             } else {
                 markDirty(numTapeIdx, false);
             }
             return numEnd;
-        }
-
-        private int scanNumberNonStrict(int p) {
-            byte b = d[p];
-            if (b == 'N') return Math.min(p + 3, end);
-            if (b == 'I') return Math.min(p + 8, end);
-            if (b == '-' && p + 1 < end) {
-                if (d[p + 1] == 'I') return Math.min(p + 9, end);
-                if (d[p + 1] == 'N') return Math.min(p + 4, end);
-            }
-            return scanNumberLenient(d, p, end);
         }
 
         private IllegalArgumentException invalidNumberError(int p) {

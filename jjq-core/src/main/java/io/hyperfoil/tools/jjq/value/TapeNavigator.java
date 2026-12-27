@@ -443,7 +443,8 @@ final class TapeNavigator {
                     if (reduceOp == 0 && val == null && (hasLong || acc == null || acc instanceof JqNull)) {
                         int res = deref(tape, targetIdx);
                         long tw = tape[res];
-                        if ((int) (tw >>> 60) == TAG_NUMBER) {
+                        int tTag = (int) (tw >>> 60);
+                        if (tTag == TAG_NUMBER_CANON || tTag == TAG_NUMBER) {
                             int s = (int) ((tw >>> 29) & MASK_31);
                             int l = (int) (tw & MASK_29);
                             long parsed = tryParseShortLong(data, s, l);

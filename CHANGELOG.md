@@ -179,6 +179,17 @@
     `YamlParseException`, and `JqXmlException` (omitting key names, anchor names, tag handles,
     escaped characters, element/attribute names, namespace prefixes, and encodings while
     retaining line/column locations).
+- `jjq-core` & `jjq-vector`: added `JqDocument.TAG_NUMBER_CANON` (shifting `TAG_NUMBER`..
+  `TAG_LONG_RANGE` up by one, preserving `skip()`'s single `>= TAG_OBJECT` check) and
+  unified single-pass canonical number scanning in `TapeParser` (`scanNumberLenient` /
+  `scanNumberStrict`) and `VectorTapeParseKernel` so `appendTapeObjectToBytes`,
+  `appendTapeArrayToBytes`, `appendTapeScalarToBytes`, and `appendRangeToBytes` copy
+  canonical numbers verbatim without rescanning digits (removing `isCanonicalNumber` /
+  `isCanonicalNumberMulti`, while keeping `TapeNavigator`'s primitive `long` `add` fast path
+  and compact span anchoring intact) — cutting non-compact `jsonb`-spaced serialization
+  latency by 32.7–37.0% on numeric payloads (-13.5% on 14 MB production uploads, -5.5% on
+  `twitter.json`), speeding up non-compact numeric parsing by 3.7–4.5%, and cutting
+  end-to-end parse+serialize latency by 16.0–17.2% on Temurin 27 (#348).
 
 ## [Unreleased] - 0.3.1
 

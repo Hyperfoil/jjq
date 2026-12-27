@@ -39,9 +39,10 @@ public final class VectorTapeParseKernel implements JsonTapeParseKernel {
     private static final int TAG_FALSE = 1;
     private static final int TAG_TRUE = 2;
     private static final int TAG_STRING_CLEAN = 3;
-    private static final int TAG_NUMBER = 5;
-    private static final int TAG_OBJECT = 6;
-    private static final int TAG_ARRAY = 7;
+    private static final int TAG_NUMBER_CANON = 5;
+    private static final int TAG_NUMBER = 6;
+    private static final int TAG_OBJECT = 7;
+    private static final int TAG_ARRAY = 8;
 
     private static final long MASK_30 = (1L << 30) - 1;
     private static final long MASK_29 = (1L << 29) - 1;
@@ -341,17 +342,18 @@ public final class VectorTapeParseKernel implements JsonTapeParseKernel {
                     maxNumberLength, maxNumberScale) != null) {
                 return -1;
             }
-            if (compactLayout) {
-                boolean canon;
-                if (hasExponent) {
-                    canon = false;
-                } else if (!hasDot) {
-                    canon = intDigits <= 21;
-                } else {
-                    int total = intDigits + fracDigits;
-                    canon = d[p - 1] != '0' && (total <= 15 ? intDigits <= 7 : fracDigits <= 20);
-                }
-                if (!canon) markDirty(numTapeIdx);
+            boolean canon;
+            if (hasExponent) {
+                canon = false;
+            } else if (!hasDot) {
+                canon = intDigits <= 21;
+            } else {
+                int total = intDigits + fracDigits;
+                canon = d[p - 1] != '0' && (total <= 15 ? intDigits <= 7 : fracDigits <= 20);
+            }
+            if (!canon) {
+                if (compactLayout) markDirty(numTapeIdx);
+                return ~p;
             }
             return p;
         }
@@ -374,9 +376,11 @@ public final class VectorTapeParseKernel implements JsonTapeParseKernel {
                 tape[ti++] = packRange(TAG_STRING_CLEAN, p + 1, close - p - 1);
                 p = close + 1;
             } else if ((b >= '0' && b <= '9') || b == '-') {
-                int numEnd = scanStrictNumber(p, ti);
-                if (numEnd < 0) return false;
-                tape[ti++] = packRange(TAG_NUMBER, p, numEnd - p);
+                int numRes = scanStrictNumber(p, ti);
+                if (numRes == -1) return false;
+                int numTag = numRes >= 0 ? TAG_NUMBER_CANON : TAG_NUMBER;
+                int numEnd = numRes >= 0 ? numRes : ~numRes;
+                tape[ti++] = packRange(numTag, p, numEnd - p);
                 p = numEnd;
             } else if (b == 't' && p + 4 <= end
                     && VectorStrictValidateKernel.loadInt(d, p) == VectorStrictValidateKernel.TRUE_INT) {
@@ -676,11 +680,13 @@ public final class VectorTapeParseKernel implements JsonTapeParseKernel {
                                                 || (maxNumberScale >= 0 && len > maxNumberScale)) {
                                             return false;
                                         }
-                                        if (compactLayout && (len > 21 || dot != 0 || dotPending)
+                                        int numTag = TAG_NUMBER_CANON;
+                                        if ((len > 21 || dot != 0 || dotPending)
                                                 && !isCanonicalSimpleNumber(d, tokStart, pos)) {
-                                            markDirty(ti);
+                                            if (compactLayout) markDirty(ti);
+                                            numTag = TAG_NUMBER;
                                         }
-                                        tape[ti++] = packRange(TAG_NUMBER, tokStart, len);
+                                        tape[ti++] = packRange(numTag, tokStart, len);
                                     }
                                     count++;
                                     tokStart = pos + 1;
@@ -701,11 +707,13 @@ public final class VectorTapeParseKernel implements JsonTapeParseKernel {
                                             || (maxNumberScale >= 0 && len > maxNumberScale)) {
                                         return false;
                                     }
-                                    if (compactLayout && (len > 21 || dot != 0 || dotPending)
+                                    int numTag = TAG_NUMBER_CANON;
+                                    if ((len > 21 || dot != 0 || dotPending)
                                             && !isCanonicalSimpleNumber(d, tokStart, pos)) {
-                                        markDirty(ti);
+                                        if (compactLayout) markDirty(ti);
+                                        numTag = TAG_NUMBER;
                                     }
-                                    tape[ti++] = packRange(TAG_NUMBER, tokStart, len);
+                                    tape[ti++] = packRange(numTag, tokStart, len);
                                 }
                                 count++;
                                 tape[headerIdx] = packContainer(TAG_OBJECT, count, ti);
@@ -831,9 +839,11 @@ public final class VectorTapeParseKernel implements JsonTapeParseKernel {
                     p = vClose + 1;
                     numMode = false;
                 } else if ((vb >= '0' && vb <= '9') || vb == '-') {
-                    int numEnd = scanStrictNumber(p, ti);
-                    if (numEnd < 0) return false;
-                    tape[ti++] = packRange(TAG_NUMBER, p, numEnd - p);
+                    int numRes = scanStrictNumber(p, ti);
+                    if (numRes == -1) return false;
+                    int numTag = numRes >= 0 ? TAG_NUMBER_CANON : TAG_NUMBER;
+                    int numEnd = numRes >= 0 ? numRes : ~numRes;
+                    tape[ti++] = packRange(numTag, p, numEnd - p);
                     p = numEnd;
                     numMode = true;
                 } else {
