@@ -22,7 +22,7 @@ class ByteOutputCleanScanTest {
     /** Must match the scratch window in {@link ByteOutput}. */
     private static final int SCRATCH = 8192;
     /** Must match CLEAN_SWAR_MIN in {@link ByteOutput}. */
-    private static final int SWAR_MIN = 128;
+    private static final int SWAR_MIN = 32;
 
     /** Independent oracle for one string body (same rules as JsonEscapeExhaustiveTest). */
     private static byte[] oracleBody(String s) {
@@ -126,8 +126,36 @@ class ByteOutputCleanScanTest {
     }
 
     @Test
+    void everyCharInEveryNativeSwarCharsLaneMatchesOracle() {
+        // Exhaustively verify the Native Image char[]-packed SWAR path across all
+        // 65,536 UTF-16 chars in every lane of a 4-char word (issue #359).
+        final int len = 24;
+        char[] chars = new char[len];
+        Arrays.fill(chars, 'a');
+        // Clean word with non-zero starting offset and odd tail lengths
+        assertEquals(24, ByteOutput.scanCleanAsciiSwarChars(chars, 0, 24));
+        assertEquals(20, ByteOutput.scanCleanAsciiSwarChars(chars, 0, 23));
+        assertEquals(21, ByteOutput.scanCleanAsciiSwarChars(chars, 1, 23));
+        assertEquals(2, ByteOutput.scanCleanAsciiSwarChars(chars, 2, 5));
+
+        for (int cp = 0; cp <= 0xFFFF; cp++) {
+            final int code = cp;
+            final char c = (char) code;
+            boolean clean = c >= 0x20 && c < 0x80 && c != '"' && c != '\\';
+            for (int lane = 0; lane < 4; lane++) {
+                final int laneIdx = lane;
+                chars[4 + laneIdx] = c;
+                int expected = clean ? len : 4;
+                assertEquals(expected, ByteOutput.scanCleanAsciiSwarChars(chars, 0, len),
+                        () -> "scanCleanAsciiSwarChars mismatch at U+" + Integer.toHexString(code) + " lane=" + laneIdx);
+                chars[4 + laneIdx] = 'a';
+            }
+        }
+    }
+
+    @Test
     void swarThresholdAndTailLengthsMatchOracle() {
-        for (int len = 0; len <= SWAR_MIN + 16; len++) {
+        for (int len = 0; len <= 144; len++) {
             String clean = "a".repeat(len);
             assertEquals("\"" + clean + "\"",
                     new String(quoted(clean), StandardCharsets.UTF_8), "clean quoted len=" + len);
@@ -141,6 +169,7 @@ class ByteOutputCleanScanTest {
         int[] lengths = {
                 SWAR_MIN - 1, SWAR_MIN, SWAR_MIN + 1, SWAR_MIN + 2, SWAR_MIN + 3,
                 SWAR_MIN + 4, SWAR_MIN + 5, SWAR_MIN + 16,
+                127, 128, 129, 132,
                 SCRATCH - 1, SCRATCH, SCRATCH + 1,
                 SCRATCH + SWAR_MIN, SCRATCH + SWAR_MIN + 3,
                 2 * SCRATCH, 2 * SCRATCH + SWAR_MIN + 3,

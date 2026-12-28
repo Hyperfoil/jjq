@@ -42,9 +42,20 @@ public final class ByteOutput {
     private static final VarHandle LONG_BE =
             MethodHandles.byteArrayViewVarHandle(long[].class, ByteOrder.BIG_ENDIAN);
 
+    /**
+     * True under GraalVM Native Image (both build-time and runtime initialization,
+     * issue #359). Standard JDK property check — zero external dependencies.
+     * Native Image AOT cannot fold {@link MemorySegment#get} checks inside loops
+     * (~45 ns/iter), so native builds use {@link #scanCleanAsciiSwarChars} and
+     * skip {@link MemorySegment#ofArray} allocation while JVMs keep the FFM path.
+     */
+    private static final boolean IS_NATIVE_IMAGE =
+            System.getProperty("org.graalvm.nativeimage.imagecode") != null;
+
     /** Native-order 64-bit load layout for the pure-core char[] clean-ASCII SWAR scan. */
-    private static final ValueLayout.OfLong LONG_NATIVE =
-            ValueLayout.JAVA_LONG_UNALIGNED.withOrder(ByteOrder.nativeOrder());
+    private static final ValueLayout.OfLong LONG_NATIVE = IS_NATIVE_IMAGE
+            ? null
+            : ValueLayout.JAVA_LONG_UNALIGNED.withOrder(ByteOrder.nativeOrder());
 
     /**
      * SWAR constants for four UTF-16 chars per 64-bit word. A lane is clean
@@ -59,7 +70,7 @@ public final class ByteOutput {
     private static final long CLEAN_QUOTE_SUB = 0x0021_0021_0021_0021L;
     private static final long CLEAN_BACKSLASH_XOR = 0x005C_005C_005C_005CL;
     private static final long CLEAN_BACKSLASH_SUB = 0x0001_0001_0001_0001L;
-    private static final int CLEAN_SWAR_MIN = 128;
+    private static final int CLEAN_SWAR_MIN = 32;
 
     /** Two-digit ASCII pairs {@code "00".."99"} packed in native byte order for single-store emission. */
     private static final short[] LONG_DIGIT_PAIRS = new short[100];
@@ -1723,15 +1734,18 @@ public final class ByteOutput {
     }
 
     /**
-     * Scan clean printable ASCII chars starting at {@code i}. Short and medium
-     * strings use the tiny table loop; strings at least {@link #CLEAN_SWAR_MIN}
-     * chars long first take the 4-chars-per-long SWAR scan, then finish any
-     * tail (or locate the first bad char of the failing 4-char word) with the
-     * table loop.
+     * Scan clean printable ASCII chars starting at {@code i}. Short strings
+     * (&lt; {@link #CLEAN_SWAR_MIN}) use the tiny table loop; longer strings
+     * first take the 4-chars-per-long SWAR scan (FFM {@link MemorySegment} on
+     * JVMs, plain {@code char[]} packing on GraalVM Native Image — issue #359),
+     * then finish any tail (or locate the first bad char of the failing 4-char
+     * word) with the table loop.
      */
     private int scanCleanAscii(char[] scratch, int i, int len) {
         if (len - i >= CLEAN_SWAR_MIN) {
-            i = scanCleanAsciiSwar(i, len, charSegment);
+            i = IS_NATIVE_IMAGE
+                    ? scanCleanAsciiSwarChars(scratch, i, len)
+                    : scanCleanAsciiSwar(i, len, charSegment);
         }
         return scanCleanAsciiTable(scratch, i, len);
     }
@@ -1751,14 +1765,39 @@ public final class ByteOutput {
     }
 
     /**
-     * 64-bit SWAR clean-ASCII scan over 4 UTF-16 chars per iteration. Stops at
-     * the start of the first 4-char word containing a non-clean char; the
-     * caller's table loop finds the exact first bad char.
+     * 64-bit SWAR clean-ASCII scan over 4 UTF-16 chars per iteration via
+     * {@link MemorySegment}. Stops at the start of the first 4-char word
+     * containing a non-clean char; the caller's table loop finds the exact
+     * first bad char.
      */
     private static int scanCleanAsciiSwar(int i, int len, MemorySegment segment) {
         int limit = len - 4;
         while (i <= limit) {
             long w = segment.get(LONG_NATIVE, (long) i << 1);
+            long bad = w
+                    | ((w ^ CLEAN_QUOTE_XOR) - CLEAN_QUOTE_SUB)
+                    | ((w ^ CLEAN_BACKSLASH_XOR) - CLEAN_BACKSLASH_SUB);
+            if ((bad & CLEAN_HIGH_BITS) != 0L) {
+                break;
+            }
+            i += 4;
+        }
+        return i;
+    }
+
+    /**
+     * Native-Image 64-bit SWAR clean-ASCII scan packing 4 {@code char[]} loads
+     * without {@link MemorySegment} (issue #359). Avoids Substrate VM's AOT
+     * {@code MemorySegment.get} check overhead (~45 ns/iter) while running
+     * faster than per-char table scanning across medium and long strings.
+     */
+    static int scanCleanAsciiSwarChars(char[] scratch, int i, int len) {
+        int limit = len - 4;
+        while (i <= limit) {
+            long w = (long) scratch[i]
+                    | ((long) scratch[i + 1] << 16)
+                    | ((long) scratch[i + 2] << 32)
+                    | ((long) scratch[i + 3] << 48);
             long bad = w
                     | ((w ^ CLEAN_QUOTE_XOR) - CLEAN_QUOTE_SUB)
                     | ((w ^ CLEAN_BACKSLASH_XOR) - CLEAN_BACKSLASH_SUB);
@@ -1827,7 +1866,9 @@ public final class ByteOutput {
         char[] c = charScratch;
         if (c == null) {
             charScratch = c = new char[CHAR_SCRATCH_SIZE];
-            charSegment = MemorySegment.ofArray(c);
+            if (!IS_NATIVE_IMAGE) {
+                charSegment = MemorySegment.ofArray(c);
+            }
         }
         return c;
     }
