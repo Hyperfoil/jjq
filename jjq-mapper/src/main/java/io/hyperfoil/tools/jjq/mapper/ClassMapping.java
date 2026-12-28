@@ -3256,9 +3256,37 @@ final class ClassMapping<T> implements Mapping<T> {
                 else if (mapper.preserveFloatingDecimal()) out.writeJavaFloat(((Number) value).floatValue());
                 else out.writeDouble(((Number) value).doubleValue());
             }
-            case INSTANT, LOCAL_DATE, LOCAL_TIME, LOCAL_DATE_TIME,
-                 OFFSET_DATE_TIME, ZONED_DATE_TIME, YEAR, YEAR_MONTH,
-                 MONTH_DAY, OFFSET_TIME -> {
+            case INSTANT -> {
+                if (value == null) out.writeNull();
+                else if (mapper.isWriteDatesAsTimestamps()) field.toJqValue(value, mapper).appendToBytes(out);
+                else out.writeInstant((java.time.Instant) value);
+            }
+            case LOCAL_DATE -> {
+                if (value == null) out.writeNull();
+                else if (mapper.isWriteDatesAsTimestamps()) field.toJqValue(value, mapper).appendToBytes(out);
+                else out.writeLocalDate((java.time.LocalDate) value);
+            }
+            case LOCAL_TIME -> {
+                if (value == null) out.writeNull();
+                else if (mapper.isWriteDatesAsTimestamps()) field.toJqValue(value, mapper).appendToBytes(out);
+                else out.writeLocalTime((java.time.LocalTime) value);
+            }
+            case LOCAL_DATE_TIME -> {
+                if (value == null) out.writeNull();
+                else if (mapper.isWriteDatesAsTimestamps()) field.toJqValue(value, mapper).appendToBytes(out);
+                else out.writeLocalDateTime((java.time.LocalDateTime) value);
+            }
+            case OFFSET_DATE_TIME -> {
+                if (value == null) out.writeNull();
+                else if (mapper.isWriteDatesAsTimestamps()) field.toJqValue(value, mapper).appendToBytes(out);
+                else out.writeOffsetDateTime((java.time.OffsetDateTime) value);
+            }
+            case ZONED_DATE_TIME -> {
+                if (value == null) out.writeNull();
+                else if (mapper.isWriteDatesAsTimestamps()) field.toJqValue(value, mapper).appendToBytes(out);
+                else out.writeZonedDateTime((java.time.ZonedDateTime) value);
+            }
+            case YEAR, YEAR_MONTH, MONTH_DAY, OFFSET_TIME -> {
                 if (value == null) out.writeNull();
                 else if (mapper.isWriteDatesAsTimestamps()) {
                     field.toJqValue(value, mapper).appendToBytes(out);
@@ -3266,7 +3294,9 @@ final class ClassMapping<T> implements Mapping<T> {
                     JqValues.appendJsonString(out, value.toString());
                 }
             }
-            case UUID, DURATION, PERIOD, ZONE_ID, ZONE_OFFSET,
+            case UUID -> out.writeUuid((java.util.UUID) value);
+            case DURATION -> out.writeDuration((java.time.Duration) value);
+            case PERIOD, ZONE_ID, ZONE_OFFSET,
                  URI, URL, CHAR -> {
                 if (value == null) out.writeNull();
                 else JqValues.appendJsonString(out, value.toString());

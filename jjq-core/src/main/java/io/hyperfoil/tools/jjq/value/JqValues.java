@@ -3862,6 +3862,96 @@ public final class JqValues {
         }
 
         /**
+         * Decode a canonical quoted 36-character {@link java.util.UUID}
+         * ({@code "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"}) directly from UTF-8
+         * bytes without intermediate {@link String} allocation (issue #353).
+         * Returns {@code null} without advancing the cursor on any non-canonical,
+         * padded, escaped, malformed, or over-{@code maxStringLength} input.
+         *
+         * @return the decoded UUID, or null to fall back
+         */
+        public java.util.UUID readUuid() {
+            return TemporalUuidBytes.readUuid(r);
+        }
+
+        /**
+         * Decode a canonical quoted ISO-8601 {@link java.time.Instant} directly
+         * from UTF-8 bytes without intermediate {@link String} or temporary
+         * {@link java.time.LocalDate} allocation (issue #353).
+         *
+         * @return the decoded Instant, or null to fall back
+         */
+        public java.time.Instant readInstant() {
+            return TemporalUuidBytes.readInstant(r);
+        }
+
+        /**
+         * Decode a canonical quoted ISO-8601 {@link java.time.LocalDate}
+         * ({@code "YYYY-MM-DD"}) directly from UTF-8 bytes without intermediate
+         * {@link String} allocation (issue #353).
+         *
+         * @return the decoded LocalDate, or null to fall back
+         */
+        public java.time.LocalDate readLocalDate() {
+            return TemporalUuidBytes.readLocalDate(r);
+        }
+
+        /**
+         * Decode a canonical quoted ISO-8601 {@link java.time.LocalTime}
+         * ({@code "HH:MM[:SS[.f...]]"}) directly from UTF-8 bytes without
+         * intermediate {@link String} allocation (issue #353).
+         *
+         * @return the decoded LocalTime, or null to fall back
+         */
+        public java.time.LocalTime readLocalTime() {
+            return TemporalUuidBytes.readLocalTime(r);
+        }
+
+        /**
+         * Decode a canonical quoted ISO-8601 {@link java.time.LocalDateTime}
+         * ({@code "YYYY-MM-DDTHH:MM[:SS[.f...]]"}) directly from UTF-8 bytes
+         * without intermediate {@link String} allocation (issue #353).
+         *
+         * @return the decoded LocalDateTime, or null to fall back
+         */
+        public java.time.LocalDateTime readLocalDateTime() {
+            return TemporalUuidBytes.readLocalDateTime(r);
+        }
+
+        /**
+         * Decode a canonical quoted ISO-8601 {@link java.time.OffsetDateTime}
+         * directly from UTF-8 bytes without intermediate {@link String}
+         * allocation or {@code DateTimeFormatter} overhead (issue #353).
+         *
+         * @return the decoded OffsetDateTime, or null to fall back
+         */
+        public java.time.OffsetDateTime readOffsetDateTime() {
+            return TemporalUuidBytes.readOffsetDateTime(r);
+        }
+
+        /**
+         * Decode a canonical quoted ISO-8601 {@link java.time.ZonedDateTime}
+         * (with optional {@code [ZoneId]} suffix) directly from UTF-8 bytes
+         * without intermediate {@link String} allocation (issue #353).
+         *
+         * @return the decoded ZonedDateTime, or null to fall back
+         */
+        public java.time.ZonedDateTime readZonedDateTime() {
+            return TemporalUuidBytes.readZonedDateTime(r);
+        }
+
+        /**
+         * Decode a canonical quoted ISO-8601 {@link java.time.Duration} directly
+         * from UTF-8 bytes without intermediate {@link String} or regex overhead
+         * (issue #353).
+         *
+         * @return the decoded Duration, or null to fall back
+         */
+        public java.time.Duration readDuration() {
+            return TemporalUuidBytes.readDuration(r);
+        }
+
+        /**
          * Scan a canonical integer capped at {@code cap * 10 + 7/8}: the
          * quotient cap keeps the accumulator in range while the final digit
          * limit admits one extra unit for negative targets (so Long.MIN and

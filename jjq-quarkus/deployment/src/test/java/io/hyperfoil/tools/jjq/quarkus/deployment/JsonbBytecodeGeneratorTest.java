@@ -15,7 +15,15 @@ import java.lang.reflect.Type;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.time.Instant;
 import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.LocalTime;
+import java.time.OffsetDateTime;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
+import java.time.ZonedDateTime;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -63,6 +71,12 @@ class JsonbBytecodeGeneratorTest {
         private float score;
         private char grade;
         private LocalDate date;
+        private LocalTime time;
+        private LocalDateTime dateTime;
+        private Instant instant;
+        private OffsetDateTime offsetDateTime;
+        private ZonedDateTime zonedDateTime;
+        private Duration duration;
         private UUID uuid;
         private BigDecimal amount;
         private BigInteger bigCount;
@@ -94,6 +108,18 @@ class JsonbBytecodeGeneratorTest {
         public void setGrade(char grade) { this.grade = grade; }
         public LocalDate getDate() { return date; }
         public void setDate(LocalDate date) { this.date = date; }
+        public LocalTime getTime() { return time; }
+        public void setTime(LocalTime time) { this.time = time; }
+        public LocalDateTime getDateTime() { return dateTime; }
+        public void setDateTime(LocalDateTime dateTime) { this.dateTime = dateTime; }
+        public Instant getInstant() { return instant; }
+        public void setInstant(Instant instant) { this.instant = instant; }
+        public OffsetDateTime getOffsetDateTime() { return offsetDateTime; }
+        public void setOffsetDateTime(OffsetDateTime offsetDateTime) { this.offsetDateTime = offsetDateTime; }
+        public ZonedDateTime getZonedDateTime() { return zonedDateTime; }
+        public void setZonedDateTime(ZonedDateTime zonedDateTime) { this.zonedDateTime = zonedDateTime; }
+        public Duration getDuration() { return duration; }
+        public void setDuration(Duration duration) { this.duration = duration; }
         public UUID getUuid() { return uuid; }
         public void setUuid(UUID uuid) { this.uuid = uuid; }
         public BigDecimal getAmount() { return amount; }
@@ -300,6 +326,12 @@ class JsonbBytecodeGeneratorTest {
             rich.setScore(2.0f);
             rich.setGrade('A');
             rich.setDate(LocalDate.of(2026, 12, 17));
+            rich.setTime(LocalTime.of(14, 30));
+            rich.setDateTime(LocalDateTime.of(2026, 12, 17, 14, 30, 5, 123_000_000));
+            rich.setInstant(Instant.parse("2026-12-17T14:30:05.123456Z"));
+            rich.setOffsetDateTime(OffsetDateTime.of(2026, 12, 17, 14, 30, 0, 0, ZoneOffset.ofHours(2)));
+            rich.setZonedDateTime(ZonedDateTime.of(2026, 12, 17, 14, 30, 5, 1, ZoneId.of("Europe/Oslo")));
+            rich.setDuration(Duration.ofSeconds(-61, 500_000_000));
             rich.setUuid(UUID.fromString("123e4567-e89b-12d3-a456-426614174000"));
             rich.setAmount(new BigDecimal("12.50"));
             rich.setBigCount(new BigInteger("1234567890123456789012345"));

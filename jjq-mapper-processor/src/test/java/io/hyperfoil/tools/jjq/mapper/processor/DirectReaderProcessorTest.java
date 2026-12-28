@@ -1166,4 +1166,111 @@ class DirectReaderProcessorTest {
         Object escaped = mapper.fromJson(utf8("{\"\\uD800-k\":42}"), cls);
         assertEquals(42, cls.getMethod("v").invoke(escaped));
     }
+
+    @Test
+    void temporalAndUuidDirectReadAndByteSerializeRoundTrip() throws Exception {
+        String recSrc = """
+                package drtest;
+                import io.hyperfoil.tools.jjq.mapper.JqMapped;
+                import java.time.*;
+                import java.util.List;
+                import java.util.UUID;
+                @JqMapped
+                public record TemporalRec(
+                        UUID id,
+                        Instant createdAt,
+                        LocalDate day,
+                        LocalTime time,
+                        LocalDateTime localDateTime,
+                        OffsetDateTime offsetDateTime,
+                        ZonedDateTime zonedDateTime,
+                        Duration duration,
+                        List<UUID> ids,
+                        List<Instant> marks) {}
+                """;
+        String pojoSrc = """
+                package drtest;
+                import io.hyperfoil.tools.jjq.mapper.JqMapped;
+                import java.time.*;
+                import java.util.UUID;
+                @JqMapped
+                public class TemporalPojo {
+                    private UUID id;
+                    private Instant createdAt;
+                    private LocalDate day;
+                    private LocalTime time;
+                    private LocalDateTime localDateTime;
+                    private OffsetDateTime offsetDateTime;
+                    private ZonedDateTime zonedDateTime;
+                    private Duration duration;
+                    public TemporalPojo() {}
+                    public UUID getId() { return id; }
+                    public void setId(UUID id) { this.id = id; }
+                    public Instant getCreatedAt() { return createdAt; }
+                    public void setCreatedAt(Instant createdAt) { this.createdAt = createdAt; }
+                    public LocalDate getDay() { return day; }
+                    public void setDay(LocalDate day) { this.day = day; }
+                    public LocalTime getTime() { return time; }
+                    public void setTime(LocalTime time) { this.time = time; }
+                    public LocalDateTime getLocalDateTime() { return localDateTime; }
+                    public void setLocalDateTime(LocalDateTime localDateTime) { this.localDateTime = localDateTime; }
+                    public OffsetDateTime getOffsetDateTime() { return offsetDateTime; }
+                    public void setOffsetDateTime(OffsetDateTime offsetDateTime) { this.offsetDateTime = offsetDateTime; }
+                    public ZonedDateTime getZonedDateTime() { return zonedDateTime; }
+                    public void setZonedDateTime(ZonedDateTime zonedDateTime) { this.zonedDateTime = zonedDateTime; }
+                    public Duration getDuration() { return duration; }
+                    public void setDuration(Duration duration) { this.duration = duration; }
+                }
+                """;
+        URLClassLoader loader = compile(
+                new String[]{"drtest.TemporalRec", "drtest.TemporalPojo"},
+                new String[]{recSrc, pojoSrc});
+        Class<?> recCls = Class.forName("drtest.TemporalRec", true, loader);
+        Class<?> pojoCls = Class.forName("drtest.TemporalPojo", true, loader);
+        GeneratedMapping<?> recMap = loadMapping(loader, "drtest.TemporalRec");
+        GeneratedMapping<?> pojoMap = loadMapping(loader, "drtest.TemporalPojo");
+        assertNotNull(recMap.directReader());
+        assertNotNull(pojoMap.directReader());
+
+        JqMapper mapper = JqMapper.builder().register(recMap).register(pojoMap).build();
+        java.util.UUID id = java.util.UUID.fromString("550e8400-e29b-41d4-a716-446655440000");
+        java.time.Instant inst = java.time.Instant.parse("2026-12-28T14:30:05.123456Z");
+        java.time.LocalDate ld = java.time.LocalDate.of(2026, 12, 28);
+        java.time.LocalTime lt = java.time.LocalTime.of(14, 30);
+        java.time.LocalDateTime ldt = java.time.LocalDateTime.of(2026, 12, 28, 14, 30, 5, 100_000_000);
+        java.time.OffsetDateTime odt = java.time.OffsetDateTime.of(2026, 12, 28, 14, 30, 0, 0, java.time.ZoneOffset.ofHours(2));
+        java.time.ZonedDateTime zdt = java.time.ZonedDateTime.of(2026, 12, 28, 14, 30, 5, 1, java.time.ZoneId.of("Europe/Oslo"));
+        java.time.Duration dur = java.time.Duration.ofSeconds(-61, 500_000_000);
+
+        Object rec = recCls.getDeclaredConstructors()[0].newInstance(
+                id, inst, ld, lt, ldt, odt, zdt, dur, List.of(id), List.of(inst, java.time.Instant.EPOCH));
+        byte[] recBytes = mapper.toJsonBytes(rec);
+        assertEquals(mapper.toJson(rec), new String(recBytes, StandardCharsets.UTF_8));
+        assertEquals(rec, mapper.fromJsonStrict(recBytes, recCls));
+
+        // Null record fields
+        Object nullRec = recCls.getDeclaredConstructors()[0].newInstance(
+                null, null, null, null, null, null, null, null, null, null);
+        byte[] nullRecBytes = mapper.toJsonBytes(nullRec);
+        assertEquals(mapper.toJson(nullRec), new String(nullRecBytes, StandardCharsets.UTF_8));
+        assertEquals(nullRec, mapper.fromJsonStrict(nullRecBytes, recCls));
+
+        // POJO round-trip
+        Object pojo = pojoCls.getDeclaredConstructor().newInstance();
+        pojoCls.getMethod("setId", java.util.UUID.class).invoke(pojo, id);
+        pojoCls.getMethod("setCreatedAt", java.time.Instant.class).invoke(pojo, inst);
+        pojoCls.getMethod("setDay", java.time.LocalDate.class).invoke(pojo, ld);
+        pojoCls.getMethod("setTime", java.time.LocalTime.class).invoke(pojo, lt);
+        pojoCls.getMethod("setLocalDateTime", java.time.LocalDateTime.class).invoke(pojo, ldt);
+        pojoCls.getMethod("setOffsetDateTime", java.time.OffsetDateTime.class).invoke(pojo, odt);
+        pojoCls.getMethod("setZonedDateTime", java.time.ZonedDateTime.class).invoke(pojo, zdt);
+        pojoCls.getMethod("setDuration", java.time.Duration.class).invoke(pojo, dur);
+        byte[] pojoBytes = mapper.toJsonBytes(pojo);
+        assertEquals(mapper.toJson(pojo), new String(pojoBytes, StandardCharsets.UTF_8));
+        Object decodedPojo = mapper.fromJsonStrict(pojoBytes, pojoCls);
+        assertEquals(id, pojoCls.getMethod("getId").invoke(decodedPojo));
+        assertEquals(inst, pojoCls.getMethod("getCreatedAt").invoke(decodedPojo));
+        assertEquals(zdt, pojoCls.getMethod("getZonedDateTime").invoke(decodedPojo));
+        assertEquals(dur, pojoCls.getMethod("getDuration").invoke(decodedPojo));
+    }
 }

@@ -492,6 +492,8 @@ public interface DirectReader<T> {
         if (pk != JqValues.JqCursor.ValueKind.STRING) {
             throw DirectReadFallbackException.INSTANCE;
         }
+        java.util.UUID fast = cursor.readUuid();
+        if (fast != null) return fast;
         String s = cursor.readString();
         if (s == null) throw DirectReadFallbackException.INSTANCE;
         try {
@@ -503,10 +505,10 @@ public interface DirectReader<T> {
 
     static java.time.Instant readInstant(JqValues.JqCursor cursor, JqValues.JqCursor.ValueKind pk) {
         if (pk == JqValues.JqCursor.ValueKind.STRING) {
+            java.time.Instant fast = cursor.readInstant();
+            if (fast != null) return fast;
             String s = cursor.readString();
             if (s == null) throw DirectReadFallbackException.INSTANCE;
-            java.time.Instant fast = parseIsoInstantFast(s);
-            if (fast != null) return fast;
             try {
                 return java.time.Instant.parse(s.trim());
             } catch (java.time.format.DateTimeParseException e) {
@@ -523,10 +525,10 @@ public interface DirectReader<T> {
         if (pk != JqValues.JqCursor.ValueKind.STRING) {
             throw DirectReadFallbackException.INSTANCE;
         }
+        java.time.LocalDate fast = cursor.readLocalDate();
+        if (fast != null) return fast;
         String s = cursor.readString();
         if (s == null) throw DirectReadFallbackException.INSTANCE;
-        java.time.LocalDate fast = parseIsoLocalDateFast(s);
-        if (fast != null) return fast;
         try {
             return java.time.LocalDate.parse(s.trim());
         } catch (java.time.format.DateTimeParseException e) {
@@ -538,10 +540,10 @@ public interface DirectReader<T> {
         if (pk != JqValues.JqCursor.ValueKind.STRING) {
             throw DirectReadFallbackException.INSTANCE;
         }
+        java.time.LocalTime fast = cursor.readLocalTime();
+        if (fast != null) return fast;
         String s = cursor.readString();
         if (s == null) throw DirectReadFallbackException.INSTANCE;
-        java.time.LocalTime fast = parseIsoLocalTimeFast(s);
-        if (fast != null) return fast;
         try {
             return java.time.LocalTime.parse(s.trim());
         } catch (java.time.format.DateTimeParseException e) {
@@ -553,10 +555,10 @@ public interface DirectReader<T> {
         if (pk != JqValues.JqCursor.ValueKind.STRING) {
             throw DirectReadFallbackException.INSTANCE;
         }
+        java.time.LocalDateTime fast = cursor.readLocalDateTime();
+        if (fast != null) return fast;
         String s = cursor.readString();
         if (s == null) throw DirectReadFallbackException.INSTANCE;
-        java.time.LocalDateTime fast = parseIsoLocalDateTimeFast(s);
-        if (fast != null) return fast;
         try {
             return java.time.LocalDateTime.parse(s.trim());
         } catch (java.time.format.DateTimeParseException e) {
@@ -564,125 +566,10 @@ public interface DirectReader<T> {
         }
     }
 
-    private static int parse2Digits(String s, int off) {
-        int d0 = s.charAt(off) - '0';
-        int d1 = s.charAt(off + 1) - '0';
-        if ((d0 | d1) < 0 || d0 > 9 || d1 > 9) return -1;
-        return d0 * 10 + d1;
-    }
-
-    private static int parse4Digits(String s, int off) {
-        int hi = parse2Digits(s, off);
-        int lo = parse2Digits(s, off + 2);
-        return (hi | lo) < 0 ? -1 : hi * 100 + lo;
-    }
-
-    private static int parseNanos(String s, int start, int end) {
-        int len = end - start;
-        if (len < 1 || len > 9) return -1;
-        int val = 0;
-        for (int i = start; i < end; i++) {
-            int d = s.charAt(i) - '0';
-            if (d < 0 || d > 9) return -1;
-            val = val * 10 + d;
-        }
-        for (int i = len; i < 9; i++) {
-            val *= 10;
-        }
-        return val;
-    }
-
-    private static java.time.LocalDate parseIsoLocalDateFast(String s) {
-        if (s.length() != 10 || s.charAt(4) != '-' || s.charAt(7) != '-') return null;
-        int y = parse4Digits(s, 0);
-        int m = parse2Digits(s, 5);
-        int d = parse2Digits(s, 8);
-        if ((y | m | d) < 0 || m < 1 || m > 12 || d < 1 || d > 31) return null;
-        try {
-            return java.time.LocalDate.of(y, m, d);
-        } catch (java.time.DateTimeException e) {
-            return null;
-        }
-    }
-
-    private static java.time.LocalTime parseIsoLocalTimeFast(String s) {
-        int len = s.length();
-        if (len < 8 || len > 18 || s.charAt(2) != ':' || s.charAt(5) != ':') return null;
-        int h = parse2Digits(s, 0);
-        int mi = parse2Digits(s, 3);
-        int sec = parse2Digits(s, 6);
-        if ((h | mi | sec) < 0 || h > 23 || mi > 59 || sec > 59) return null;
-        int nanos = 0;
-        if (len > 8) {
-            if (s.charAt(8) != '.') return null;
-            nanos = parseNanos(s, 9, len);
-            if (nanos < 0) return null;
-        }
-        return java.time.LocalTime.of(h, mi, sec, nanos);
-    }
-
-    private static java.time.LocalDateTime parseIsoLocalDateTimeFast(String s) {
-        int len = s.length();
-        if (len < 19 || len > 29 || s.charAt(4) != '-' || s.charAt(7) != '-'
-                || s.charAt(10) != 'T' || s.charAt(13) != ':' || s.charAt(16) != ':') {
-            return null;
-        }
-        int y = parse4Digits(s, 0);
-        int m = parse2Digits(s, 5);
-        int d = parse2Digits(s, 8);
-        int h = parse2Digits(s, 11);
-        int mi = parse2Digits(s, 14);
-        int sec = parse2Digits(s, 17);
-        if ((y | m | d | h | mi | sec) < 0
-                || m < 1 || m > 12 || d < 1 || d > 31 || h > 23 || mi > 59 || sec > 59) {
-            return null;
-        }
-        int nanos = 0;
-        if (len > 19) {
-            if (s.charAt(19) != '.') return null;
-            nanos = parseNanos(s, 20, len);
-            if (nanos < 0) return null;
-        }
-        try {
-            return java.time.LocalDateTime.of(y, m, d, h, mi, sec, nanos);
-        } catch (java.time.DateTimeException e) {
-            return null;
-        }
-    }
-
-    private static java.time.Instant parseIsoInstantFast(String s) {
-        int len = s.length();
-        if (len < 20 || len > 30 || s.charAt(len - 1) != 'Z'
-                || s.charAt(4) != '-' || s.charAt(7) != '-' || s.charAt(10) != 'T'
-                || s.charAt(13) != ':' || s.charAt(16) != ':') {
-            return null;
-        }
-        int y = parse4Digits(s, 0);
-        int m = parse2Digits(s, 5);
-        int d = parse2Digits(s, 8);
-        int h = parse2Digits(s, 11);
-        int mi = parse2Digits(s, 14);
-        int sec = parse2Digits(s, 17);
-        if ((y | m | d | h | mi | sec) < 0
-                || m < 1 || m > 12 || d < 1 || d > 31 || h > 23 || mi > 59 || sec > 59) {
-            return null;
-        }
-        int nanos = 0;
-        if (len > 20) {
-            if (s.charAt(19) != '.') return null;
-            nanos = parseNanos(s, 20, len - 1);
-            if (nanos < 0) return null;
-        }
-        try {
-            long epochDay = java.time.LocalDate.of(y, m, d).toEpochDay();
-            return java.time.Instant.ofEpochSecond(epochDay * 86_400L + h * 3_600L + mi * 60L + sec, nanos);
-        } catch (java.time.DateTimeException e) {
-            return null;
-        }
-    }
-
     static java.time.OffsetDateTime readOffsetDateTime(JqValues.JqCursor cursor, JqValues.JqCursor.ValueKind pk) {
         if (pk == JqValues.JqCursor.ValueKind.STRING) {
+            java.time.OffsetDateTime fast = cursor.readOffsetDateTime();
+            if (fast != null) return fast;
             String s = cursor.readString();
             if (s == null) throw DirectReadFallbackException.INSTANCE;
             try {
@@ -699,6 +586,8 @@ public interface DirectReader<T> {
 
     static java.time.ZonedDateTime readZonedDateTime(JqValues.JqCursor cursor, JqValues.JqCursor.ValueKind pk) {
         if (pk == JqValues.JqCursor.ValueKind.STRING) {
+            java.time.ZonedDateTime fast = cursor.readZonedDateTime();
+            if (fast != null) return fast;
             String s = cursor.readString();
             if (s == null) throw DirectReadFallbackException.INSTANCE;
             try {
@@ -715,6 +604,8 @@ public interface DirectReader<T> {
 
     static java.time.Duration readDuration(JqValues.JqCursor cursor, JqValues.JqCursor.ValueKind pk) {
         if (pk == JqValues.JqCursor.ValueKind.STRING) {
+            java.time.Duration fast = cursor.readDuration();
+            if (fast != null) return fast;
             String s = cursor.readString();
             if (s == null) throw DirectReadFallbackException.INSTANCE;
             try {

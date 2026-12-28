@@ -634,6 +634,79 @@ public final class ByteOutput {
         writePositiveBigInteger(value);
     }
 
+    // --- UUID & java.time.* direct serialization (issue #353) ---
+
+    /**
+     * Write a quoted {@link java.util.UUID} directly into this buffer without
+     * intermediate {@link String} allocation or escape scanning. Null renders as {@code null}.
+     */
+    public void writeUuid(java.util.UUID value) {
+        TemporalUuidBytes.writeUuid(this, value);
+    }
+
+    /**
+     * Write a quoted ISO-8601 {@link java.time.Instant} directly into this buffer,
+     * matching {@link java.time.Instant#toString()} byte-for-byte with zero allocation.
+     * Null renders as {@code null}.
+     */
+    public void writeInstant(java.time.Instant value) {
+        TemporalUuidBytes.writeInstant(this, value);
+    }
+
+    /**
+     * Write a quoted ISO-8601 {@link java.time.LocalDate} directly into this buffer,
+     * matching {@link java.time.LocalDate#toString()} byte-for-byte with zero allocation.
+     * Null renders as {@code null}.
+     */
+    public void writeLocalDate(java.time.LocalDate value) {
+        TemporalUuidBytes.writeLocalDate(this, value);
+    }
+
+    /**
+     * Write a quoted ISO-8601 {@link java.time.LocalTime} directly into this buffer,
+     * matching {@link java.time.LocalTime#toString()} byte-for-byte with zero allocation.
+     * Null renders as {@code null}.
+     */
+    public void writeLocalTime(java.time.LocalTime value) {
+        TemporalUuidBytes.writeLocalTime(this, value);
+    }
+
+    /**
+     * Write a quoted ISO-8601 {@link java.time.LocalDateTime} directly into this buffer,
+     * matching {@link java.time.LocalDateTime#toString()} byte-for-byte with zero allocation.
+     * Null renders as {@code null}.
+     */
+    public void writeLocalDateTime(java.time.LocalDateTime value) {
+        TemporalUuidBytes.writeLocalDateTime(this, value);
+    }
+
+    /**
+     * Write a quoted ISO-8601 {@link java.time.OffsetDateTime} directly into this buffer,
+     * matching {@link java.time.OffsetDateTime#toString()} byte-for-byte with zero allocation.
+     * Null renders as {@code null}.
+     */
+    public void writeOffsetDateTime(java.time.OffsetDateTime value) {
+        TemporalUuidBytes.writeOffsetDateTime(this, value);
+    }
+
+    /**
+     * Write a quoted ISO-8601 {@link java.time.ZonedDateTime} directly into this buffer,
+     * matching {@link java.time.ZonedDateTime#toString()} byte-for-byte with zero allocation.
+     * Null renders as {@code null}.
+     */
+    public void writeZonedDateTime(java.time.ZonedDateTime value) {
+        TemporalUuidBytes.writeZonedDateTime(this, value);
+    }
+
+    /**
+     * Write a quoted ISO-8601 {@link java.time.Duration} directly into this buffer,
+     * matching {@link java.time.Duration#toString()} byte-for-byte with zero allocation.
+     * Null renders as {@code null}.
+     */
+    public void writeDuration(java.time.Duration value) {
+        TemporalUuidBytes.writeDuration(this, value);
+    }
+
     /**
      * Write a {@link BigDecimal} using jq's canonical formatting directly into
      * this buffer without intermediate {@link JqNumber}, {@code stripTrailingZeros()},

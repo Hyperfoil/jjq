@@ -79,6 +79,22 @@ final class JsonbBytecodeGenerator {
             MethodDesc.of(ByteOutput.class, "writeJavaBigDecimal", void.class, java.math.BigDecimal.class);
     private static final MethodDesc M_WRITE_BIG_INTEGER =
             MethodDesc.of(ByteOutput.class, "writeBigInteger", void.class, java.math.BigInteger.class);
+    private static final MethodDesc M_WRITE_UUID =
+            MethodDesc.of(ByteOutput.class, "writeUuid", void.class, java.util.UUID.class);
+    private static final MethodDesc M_WRITE_INSTANT =
+            MethodDesc.of(ByteOutput.class, "writeInstant", void.class, java.time.Instant.class);
+    private static final MethodDesc M_WRITE_LOCAL_DATE =
+            MethodDesc.of(ByteOutput.class, "writeLocalDate", void.class, java.time.LocalDate.class);
+    private static final MethodDesc M_WRITE_LOCAL_TIME =
+            MethodDesc.of(ByteOutput.class, "writeLocalTime", void.class, java.time.LocalTime.class);
+    private static final MethodDesc M_WRITE_LOCAL_DATE_TIME =
+            MethodDesc.of(ByteOutput.class, "writeLocalDateTime", void.class, java.time.LocalDateTime.class);
+    private static final MethodDesc M_WRITE_OFFSET_DATE_TIME =
+            MethodDesc.of(ByteOutput.class, "writeOffsetDateTime", void.class, java.time.OffsetDateTime.class);
+    private static final MethodDesc M_WRITE_ZONED_DATE_TIME =
+            MethodDesc.of(ByteOutput.class, "writeZonedDateTime", void.class, java.time.ZonedDateTime.class);
+    private static final MethodDesc M_WRITE_DURATION =
+            MethodDesc.of(ByteOutput.class, "writeDuration", void.class, java.time.Duration.class);
     private static final MethodDesc M_WRITE_JSON_STRING =
             MethodDesc.of(ByteOutput.class, "writeJsonString", void.class, String.class);
     private static final MethodDesc M_WRITE_KEY4_1 =
@@ -638,9 +654,15 @@ final class JsonbBytecodeGenerator {
                     bc.invokeVirtual(preserveFloat ? M_WRITE_JAVA_BIG_DECIMAL : M_WRITE_BIG_DECIMAL, out, val);
             case BIG_INTEGER ->
                     bc.invokeVirtual(M_WRITE_BIG_INTEGER, out, val);
-            case INSTANT, LOCAL_DATE, LOCAL_TIME, LOCAL_DATE_TIME,
-                 OFFSET_DATE_TIME, ZONED_DATE_TIME, YEAR, YEAR_MONTH,
-                 MONTH_DAY, OFFSET_TIME, UUID, DURATION, PERIOD,
+            case UUID -> bc.invokeVirtual(M_WRITE_UUID, out, val);
+            case INSTANT -> bc.invokeVirtual(M_WRITE_INSTANT, out, val);
+            case LOCAL_DATE -> bc.invokeVirtual(M_WRITE_LOCAL_DATE, out, val);
+            case LOCAL_TIME -> bc.invokeVirtual(M_WRITE_LOCAL_TIME, out, val);
+            case LOCAL_DATE_TIME -> bc.invokeVirtual(M_WRITE_LOCAL_DATE_TIME, out, val);
+            case OFFSET_DATE_TIME -> bc.invokeVirtual(M_WRITE_OFFSET_DATE_TIME, out, val);
+            case ZONED_DATE_TIME -> bc.invokeVirtual(M_WRITE_ZONED_DATE_TIME, out, val);
+            case DURATION -> bc.invokeVirtual(M_WRITE_DURATION, out, val);
+            case YEAR, YEAR_MONTH, MONTH_DAY, OFFSET_TIME, PERIOD,
                  ZONE_ID, ZONE_OFFSET, URI, URL ->
                     bc.invokeVirtual(M_WRITE_JSON_STRING, out,
                             bc.invokeVirtual(M_OBJ_TO_STRING, val));

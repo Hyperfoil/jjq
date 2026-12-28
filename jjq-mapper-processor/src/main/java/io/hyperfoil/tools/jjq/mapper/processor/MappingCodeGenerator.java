@@ -1807,6 +1807,22 @@ final class MappingCodeGenerator {
                 line = values + ".appendJsonDecimal(_out, " + expr + ");";
             case "java.math.BigInteger" ->
                 line = values + ".appendJsonBigInteger(_out, " + expr + ");";
+            case "java.util.UUID" ->
+                line = "_out.writeUuid(" + expr + ");";
+            case "java.time.Instant" ->
+                line = "_out.writeInstant(" + expr + ");";
+            case "java.time.LocalDate" ->
+                line = "_out.writeLocalDate(" + expr + ");";
+            case "java.time.LocalTime" ->
+                line = "_out.writeLocalTime(" + expr + ");";
+            case "java.time.LocalDateTime" ->
+                line = "_out.writeLocalDateTime(" + expr + ");";
+            case "java.time.OffsetDateTime" ->
+                line = "_out.writeOffsetDateTime(" + expr + ");";
+            case "java.time.ZonedDateTime" ->
+                line = "_out.writeZonedDateTime(" + expr + ");";
+            case "java.time.Duration" ->
+                line = "_out.writeDuration(" + expr + ");";
             default -> {
                 if (elementType.equals("io.hyperfoil.tools.jjq.value.JqValue")
                         || elementType.equals("JqValue")
@@ -2230,11 +2246,24 @@ final class MappingCodeGenerator {
                 sb.append("        io.hyperfoil.tools.jjq.value.JqValues.appendJsonDecimal(_out, ").append(accessor).append(");\n");
             case "java.math.BigInteger" ->
                 sb.append("        io.hyperfoil.tools.jjq.value.JqValues.appendJsonBigInteger(_out, ").append(accessor).append(");\n");
-            case "java.util.UUID", "java.net.URI", "java.net.URL" ->
-                sb.append("        io.hyperfoil.tools.jjq.value.JqValues.appendJsonString(_out, ").append(accessor).append(" == null ? null : ").append(accessor).append(".toString());\n");
-            case "java.time.Instant", "java.time.LocalDate", "java.time.LocalTime",
-                    "java.time.LocalDateTime", "java.time.OffsetDateTime", "java.time.ZonedDateTime",
-                    "java.time.Duration", "java.time.Period",
+            case "java.util.UUID" ->
+                sb.append("        _out.writeUuid(").append(accessor).append(");\n");
+            case "java.time.Instant" ->
+                sb.append("        _out.writeInstant(").append(accessor).append(");\n");
+            case "java.time.LocalDate" ->
+                sb.append("        _out.writeLocalDate(").append(accessor).append(");\n");
+            case "java.time.LocalTime" ->
+                sb.append("        _out.writeLocalTime(").append(accessor).append(");\n");
+            case "java.time.LocalDateTime" ->
+                sb.append("        _out.writeLocalDateTime(").append(accessor).append(");\n");
+            case "java.time.OffsetDateTime" ->
+                sb.append("        _out.writeOffsetDateTime(").append(accessor).append(");\n");
+            case "java.time.ZonedDateTime" ->
+                sb.append("        _out.writeZonedDateTime(").append(accessor).append(");\n");
+            case "java.time.Duration" ->
+                sb.append("        _out.writeDuration(").append(accessor).append(");\n");
+            case "java.net.URI", "java.net.URL",
+                    "java.time.Period",
                     "java.time.Year", "java.time.YearMonth", "java.time.MonthDay",
                     "java.time.OffsetTime", "java.time.ZoneId", "java.time.ZoneOffset" ->
                 sb.append("        io.hyperfoil.tools.jjq.value.JqValues.appendJsonString(_out, ").append(accessor).append(" == null ? null : ").append(accessor).append(".toString());\n");
@@ -3736,11 +3765,24 @@ final class MappingCodeGenerator {
             case "java.math.BigInteger" -> {
                 sb.append("        if (").append(readExpr).append(" == null) _out.writeNull(); else _out.writeAsciiString(").append(readExpr).append(".toString());\n");
             }
-            case "java.util.UUID", "java.net.URI", "java.net.URL" ->
-                sb.append("        io.hyperfoil.tools.jjq.value.JqValues.appendJsonString(_out, ").append(readExpr).append(" == null ? null : ").append(readExpr).append(".toString());\n");
-            case "java.time.Instant", "java.time.LocalDate", "java.time.LocalTime",
-                    "java.time.LocalDateTime", "java.time.OffsetDateTime", "java.time.ZonedDateTime",
-                    "java.time.Duration", "java.time.Period",
+            case "java.util.UUID" ->
+                sb.append("        _out.writeUuid(").append(readExpr).append(");\n");
+            case "java.time.Instant" ->
+                sb.append("        _out.writeInstant(").append(readExpr).append(");\n");
+            case "java.time.LocalDate" ->
+                sb.append("        _out.writeLocalDate(").append(readExpr).append(");\n");
+            case "java.time.LocalTime" ->
+                sb.append("        _out.writeLocalTime(").append(readExpr).append(");\n");
+            case "java.time.LocalDateTime" ->
+                sb.append("        _out.writeLocalDateTime(").append(readExpr).append(");\n");
+            case "java.time.OffsetDateTime" ->
+                sb.append("        _out.writeOffsetDateTime(").append(readExpr).append(");\n");
+            case "java.time.ZonedDateTime" ->
+                sb.append("        _out.writeZonedDateTime(").append(readExpr).append(");\n");
+            case "java.time.Duration" ->
+                sb.append("        _out.writeDuration(").append(readExpr).append(");\n");
+            case "java.net.URI", "java.net.URL",
+                    "java.time.Period",
                     "java.time.Year", "java.time.YearMonth", "java.time.MonthDay",
                     "java.time.OffsetTime", "java.time.ZoneId", "java.time.ZoneOffset" ->
                 sb.append("        io.hyperfoil.tools.jjq.value.JqValues.appendJsonString(_out, ").append(readExpr).append(" == null ? null : ").append(readExpr).append(".toString());\n");

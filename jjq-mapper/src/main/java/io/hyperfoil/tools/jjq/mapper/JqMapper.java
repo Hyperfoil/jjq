@@ -189,6 +189,14 @@ public final class JqMapper {
     private static final int ELEM_MAP = 11;
     private static final int ELEM_BIG_DECIMAL = 12;
     private static final int ELEM_BIG_INTEGER = 13;
+    private static final int ELEM_UUID = 14;
+    private static final int ELEM_INSTANT = 15;
+    private static final int ELEM_LOCAL_DATE = 16;
+    private static final int ELEM_LOCAL_TIME = 17;
+    private static final int ELEM_LOCAL_DATE_TIME = 18;
+    private static final int ELEM_OFFSET_DATE_TIME = 19;
+    private static final int ELEM_ZONED_DATE_TIME = 20;
+    private static final int ELEM_DURATION = 21;
 
     private static final int BIT_STRING = 1 << 0;
     private static final int BIT_INT = 1 << 1;
@@ -200,6 +208,14 @@ public final class JqMapper {
     private static final int BIT_BYTE = 1 << 7;
     private static final int BIT_BIG_DECIMAL = 1 << 8;
     private static final int BIT_BIG_INTEGER = 1 << 9;
+    private static final int BIT_UUID = 1 << 10;
+    private static final int BIT_INSTANT = 1 << 11;
+    private static final int BIT_LOCAL_DATE = 1 << 12;
+    private static final int BIT_LOCAL_TIME = 1 << 13;
+    private static final int BIT_LOCAL_DATE_TIME = 1 << 14;
+    private static final int BIT_OFFSET_DATE_TIME = 1 << 15;
+    private static final int BIT_ZONED_DATE_TIME = 1 << 16;
+    private static final int BIT_DURATION = 1 << 17;
     // Resolved @JsonValue/@JsonCreator handlers per enum class (empty = none present).
     private final ConcurrentHashMap<Class<?>, Optional<TypeConverter.EnumHandlers>> enumHandlers =
             new ConcurrentHashMap<>();
@@ -3429,6 +3445,14 @@ public final class JqMapper {
         if (hasTypeOverrideFor(Byte.class)) mask |= BIT_BYTE;
         if (hasTypeOverrideFor(java.math.BigDecimal.class)) mask |= BIT_BIG_DECIMAL;
         if (hasTypeOverrideFor(java.math.BigInteger.class)) mask |= BIT_BIG_INTEGER;
+        if (hasTypeOverrideFor(java.util.UUID.class)) mask |= BIT_UUID;
+        if (hasTypeOverrideFor(java.time.Instant.class)) mask |= BIT_INSTANT;
+        if (hasTypeOverrideFor(java.time.LocalDate.class)) mask |= BIT_LOCAL_DATE;
+        if (hasTypeOverrideFor(java.time.LocalTime.class)) mask |= BIT_LOCAL_TIME;
+        if (hasTypeOverrideFor(java.time.LocalDateTime.class)) mask |= BIT_LOCAL_DATE_TIME;
+        if (hasTypeOverrideFor(java.time.OffsetDateTime.class)) mask |= BIT_OFFSET_DATE_TIME;
+        if (hasTypeOverrideFor(java.time.ZonedDateTime.class)) mask |= BIT_ZONED_DATE_TIME;
+        if (hasTypeOverrideFor(java.time.Duration.class)) mask |= BIT_DURATION;
         return mask;
     }
 
@@ -3468,6 +3492,16 @@ public final class JqMapper {
         if (cls == Byte.class) return (scalarOverrideMask & BIT_BYTE) == 0 ? ELEM_BYTE : ELEM_FALLBACK;
         if (cls == java.math.BigDecimal.class) return (scalarOverrideMask & BIT_BIG_DECIMAL) == 0 ? ELEM_BIG_DECIMAL : ELEM_FALLBACK;
         if (cls == java.math.BigInteger.class) return (scalarOverrideMask & BIT_BIG_INTEGER) == 0 ? ELEM_BIG_INTEGER : ELEM_FALLBACK;
+        if (cls == java.util.UUID.class) return (scalarOverrideMask & BIT_UUID) == 0 ? ELEM_UUID : ELEM_FALLBACK;
+        if (cls == java.time.Duration.class) return (scalarOverrideMask & BIT_DURATION) == 0 ? ELEM_DURATION : ELEM_FALLBACK;
+        if (!writeDatesAsTimestamps) {
+            if (cls == java.time.Instant.class) return (scalarOverrideMask & BIT_INSTANT) == 0 ? ELEM_INSTANT : ELEM_FALLBACK;
+            if (cls == java.time.LocalDate.class) return (scalarOverrideMask & BIT_LOCAL_DATE) == 0 ? ELEM_LOCAL_DATE : ELEM_FALLBACK;
+            if (cls == java.time.LocalTime.class) return (scalarOverrideMask & BIT_LOCAL_TIME) == 0 ? ELEM_LOCAL_TIME : ELEM_FALLBACK;
+            if (cls == java.time.LocalDateTime.class) return (scalarOverrideMask & BIT_LOCAL_DATE_TIME) == 0 ? ELEM_LOCAL_DATE_TIME : ELEM_FALLBACK;
+            if (cls == java.time.OffsetDateTime.class) return (scalarOverrideMask & BIT_OFFSET_DATE_TIME) == 0 ? ELEM_OFFSET_DATE_TIME : ELEM_FALLBACK;
+            if (cls == java.time.ZonedDateTime.class) return (scalarOverrideMask & BIT_ZONED_DATE_TIME) == 0 ? ELEM_ZONED_DATE_TIME : ELEM_FALLBACK;
+        }
         return ELEM_FALLBACK;
     }
 
@@ -3927,6 +3961,14 @@ public final class JqMapper {
                 else out.writeBigDecimal((java.math.BigDecimal) element);
             }
             case ELEM_BIG_INTEGER -> out.writeBigInteger((java.math.BigInteger) element);
+            case ELEM_UUID -> out.writeUuid((java.util.UUID) element);
+            case ELEM_INSTANT -> out.writeInstant((java.time.Instant) element);
+            case ELEM_LOCAL_DATE -> out.writeLocalDate((java.time.LocalDate) element);
+            case ELEM_LOCAL_TIME -> out.writeLocalTime((java.time.LocalTime) element);
+            case ELEM_LOCAL_DATE_TIME -> out.writeLocalDateTime((java.time.LocalDateTime) element);
+            case ELEM_OFFSET_DATE_TIME -> out.writeOffsetDateTime((java.time.OffsetDateTime) element);
+            case ELEM_ZONED_DATE_TIME -> out.writeZonedDateTime((java.time.ZonedDateTime) element);
+            case ELEM_DURATION -> out.writeDuration((java.time.Duration) element);
             case ELEM_COLLECTION -> appendJsonArrayBytes((java.util.Collection<?>) element, out);
             case ELEM_MAP -> appendJsonMapBytes((java.util.Map<?, ?>) element, out);
             default -> TypeConverter.toJqValue(element, this).appendToBytes(out);
@@ -6061,6 +6103,40 @@ public final class JqMapper {
             if (value instanceof java.math.BigInteger bi && (scalarOverrideMask & BIT_BIG_INTEGER) == 0) {
                 out.writeBigInteger(bi);
                 return;
+            }
+            if (value instanceof java.util.UUID u && (scalarOverrideMask & BIT_UUID) == 0) {
+                out.writeUuid(u);
+                return;
+            }
+            if (value instanceof java.time.Duration dur && (scalarOverrideMask & BIT_DURATION) == 0) {
+                out.writeDuration(dur);
+                return;
+            }
+            if (!writeDatesAsTimestamps) {
+                if (value instanceof java.time.Instant inst && (scalarOverrideMask & BIT_INSTANT) == 0) {
+                    out.writeInstant(inst);
+                    return;
+                }
+                if (value instanceof java.time.LocalDate ld && (scalarOverrideMask & BIT_LOCAL_DATE) == 0) {
+                    out.writeLocalDate(ld);
+                    return;
+                }
+                if (value instanceof java.time.LocalTime lt && (scalarOverrideMask & BIT_LOCAL_TIME) == 0) {
+                    out.writeLocalTime(lt);
+                    return;
+                }
+                if (value instanceof java.time.LocalDateTime ldt && (scalarOverrideMask & BIT_LOCAL_DATE_TIME) == 0) {
+                    out.writeLocalDateTime(ldt);
+                    return;
+                }
+                if (value instanceof java.time.OffsetDateTime odt && (scalarOverrideMask & BIT_OFFSET_DATE_TIME) == 0) {
+                    out.writeOffsetDateTime(odt);
+                    return;
+                }
+                if (value instanceof java.time.ZonedDateTime zdt && (scalarOverrideMask & BIT_ZONED_DATE_TIME) == 0) {
+                    out.writeZonedDateTime(zdt);
+                    return;
+                }
             }
             TypeConverter.toJqValue(value, this).appendToBytes(out);
             return;
