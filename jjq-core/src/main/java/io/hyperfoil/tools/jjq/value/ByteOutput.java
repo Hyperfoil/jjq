@@ -83,7 +83,7 @@ public final class ByteOutput {
     int pos;
     private char[] charScratch;
     private MemorySegment charSegment;
-    private final boolean parkOnFirstGrow;
+    final boolean parkOnFirstGrow;
     byte[] overflowHead;
     int overflowHeadLen;
 

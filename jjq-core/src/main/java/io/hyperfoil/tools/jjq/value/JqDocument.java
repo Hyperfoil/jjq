@@ -59,6 +59,10 @@ public final class JqDocument {
     private static final int MASK_31_INT = Integer.MAX_VALUE;
     private static final VarHandle LONG_NATIVE =
             MethodHandles.byteArrayViewVarHandle(long[].class, ByteOrder.nativeOrder());
+    private static final boolean IS_LITTLE_ENDIAN = ByteOrder.nativeOrder() == ByteOrder.LITTLE_ENDIAN;
+    private static final long COLON_NULL_LE = 0x0000_006C_6C75_6E3AL;  // ":null\0\0\0"
+    private static final long COLON_TRUE_LE = 0x0000_0065_7572_743AL;  // ":true\0\0\0"
+    private static final long COLON_FALSE_LE = 0x0000_6573_6C61_663AL; // ":false\0\0"
 
     static final byte KEYS_UNKNOWN = 0;
     static final byte KEYS_CLEAN = 1;
@@ -991,22 +995,6 @@ public final class JqDocument {
         byte sep = '{';
         if (allKeysClean) {
             final byte[] data = this.data;
-            if (i + 1 < endIdx) {
-                long firstKw = tape[i];
-                if ((int) (firstKw >>> 60) == TAG_STRING_CLEAN && ((int) firstKw & MASK_29_INT) <= 14) {
-                    long firstVw = tape[i + 1];
-                    int firstVTag = (int) (firstVw >>> 60);
-                    if (firstVTag <= TAG_TRUE
-                            || (firstVTag == TAG_NUMBER_CANON && ((int) firstVw & MASK_29_INT) <= 16)
-                            || (firstVTag == TAG_STRING_CLEAN && ((int) firstVw & MASK_29_INT) <= 14)) {
-                        int next = appendShortScalarFields(tape, data, out, i, endIdx);
-                        if (next > i) {
-                            i = next;
-                            sep = ',';
-                        }
-                    }
-                }
-            }
             while (i < endIdx) {
                 long kw = tape[i];
                 int kTag = (int) (kw >>> 60);
@@ -1015,8 +1003,23 @@ public final class JqDocument {
                     continue;
                 }
                 if (kTag == TAG_STRING_CLEAN && i + 1 < endIdx) {
-                    int vTag = (int) (tape[i + 1] >>> 60);
+                    long vw = tape[i + 1];
+                    int vTag = (int) (vw >>> 60);
                     if (vTag <= TAG_NUMBER_CANON && vTag != TAG_STRING_ESC) {
+                        if (IS_LITTLE_ENDIAN && ((int) kw & MASK_29_INT) <= 13
+                                && (vTag <= TAG_TRUE
+                                || (vTag == TAG_NUMBER_CANON && ((int) vw & MASK_29_INT) <= 15)
+                                || (vTag == TAG_STRING_CLEAN && ((int) vw & MASK_29_INT) <= 13))) {
+                            if (out.buf.length - out.pos < 36 && !out.parkOnFirstGrow) {
+                                out.ensureCapacity(36);
+                            }
+                            int next = appendShortScalarFields(tape, data, out, i, endIdx, sep);
+                            if (next > i) {
+                                i = next;
+                                sep = ',';
+                                continue;
+                            }
+                        }
                         int next = appendCleanScalarFields(tape, data, out, i, endIdx, sep);
                         if (next > i) {
                             i = next;
@@ -1047,17 +1050,17 @@ public final class JqDocument {
     }
 
     /**
-     * Call-free short-scalar fast path for {@link #appendTapeObjectToBytes}
-     * (issue #350). Handles leading runs of clean-key scalar fields whose quoted
-     * key and value each fit in 16 bytes using 1-2 native 8-byte copies instead
-     * of {@code System.arraycopy}, avoiding {@code CallLeafNoFP} GPR kills and
-     * keeping all loop state in registers. Stops cleanly at any field exceeding
-     * 16 bytes, near buffer boundaries, or on non-scalar values, leaving the
-     * remainder of the object to {@link #appendCleanScalarFields} and
-     * {@link #appendTapeFieldSlow}.
+     * Call-free, byte-store-free short-scalar fast path for
+     * {@link #appendTapeObjectToBytes} on little-endian architectures (issue #350).
+     * Packs the leading {@code ','} into the key's first 8-byte {@link #LONG_NATIVE}
+     * store (patching {@code dst[startPos] = sep} once after the loop) and packs
+     * {@code ':'} into the value's first 8-byte store (including single-store
+     * {@code ":null"}/{@code ":true"}/{@code ":false"} literals). Removing every
+     * {@code dst[...]} byte store frees both the {@code dst.length} and {@code sep}
+     * GPRs and eliminates two redundant bounds checks per field.
      */
     private static int appendShortScalarFields(long[] tape, byte[] data, ByteOutput out,
-                                               int i, int endIdx) {
+                                               int i, int endIdx, byte sep) {
         if (i < 0 || endIdx > tape.length) {
             throw new IndexOutOfBoundsException(endIdx);
         }
@@ -1065,22 +1068,22 @@ public final class JqDocument {
         final byte[] dst = out.buf;
         final int dstSafe = dst.length - 36;
         int pos = out.pos;
-        if (dataSafe < 0 || pos < 0 || dstSafe < 0) {
+        if (dataSafe < 0 || dstSafe < 0) {
             return i;
         }
+        final int startPos = pos;
         final int limit = endIdx - 1;
-        byte sep = '{';
         while (i < limit) {
-            if (pos > dstSafe) {
+            if (Integer.compareUnsigned(pos, dstSafe) > 0) {
                 break;
             }
             long kw = tape[i];
+            long vw = tape[i + 1];
             if ((int) (kw >>> 60) != TAG_STRING_CLEAN) {
                 break;
             }
-            long vw = tape[i + 1];
             int kLen = (int) kw & MASK_29_INT;
-            if (kLen > 14) {
+            if (kLen > 13) {
                 break;
             }
             int kOff = ((int) (kw >>> 29) & MASK_31_INT) - 1;
@@ -1088,63 +1091,74 @@ public final class JqDocument {
                 break;
             }
             int vTag = (int) (vw >>> 60);
-            if (vTag == TAG_NUMBER_CANON || vTag == TAG_STRING_CLEAN) {
-                int vLen = ((int) vw & MASK_29_INT) + (vTag == TAG_STRING_CLEAN ? 2 : 0);
-                if (vLen > 16) {
+            if (vTag == TAG_NUMBER_CANON) {
+                int vLen = (int) vw & MASK_29_INT;
+                if (vLen > 15) {
                     break;
                 }
-                int vOff = ((int) (vw >>> 29) & MASK_31_INT) - (vTag == TAG_STRING_CLEAN ? 1 : 0);
+                int vOff = (int) (vw >>> 29) & MASK_31_INT;
                 if (Integer.compareUnsigned(vOff, dataSafe) > 0) {
                     break;
                 }
-                dst[pos] = sep;
-                LONG_NATIVE.set(dst, pos + 1, (long) LONG_NATIVE.get(data, kOff));
-                if (kLen > 6) {
-                    LONG_NATIVE.set(dst, pos + 9, (long) LONG_NATIVE.get(data, kOff + 8));
+                long k0 = (long) LONG_NATIVE.get(data, kOff);
+                LONG_NATIVE.set(dst, pos, (k0 << 8) | ',');
+                if (kLen > 5) {
+                    LONG_NATIVE.set(dst, pos + 8, (long) LONG_NATIVE.get(data, kOff + 7));
                 }
                 int vp = pos + 3 + kLen;
-                dst[vp] = ':';
-                int vDst = vp + 1;
-                LONG_NATIVE.set(dst, vDst, (long) LONG_NATIVE.get(data, vOff));
-                if (vLen > 8) {
-                    LONG_NATIVE.set(dst, vDst + 8, (long) LONG_NATIVE.get(data, vOff + 8));
+                long v0 = (long) LONG_NATIVE.get(data, vOff);
+                LONG_NATIVE.set(dst, vp, (v0 << 8) | ':');
+                if (vLen > 7) {
+                    LONG_NATIVE.set(dst, vp + 8, (long) LONG_NATIVE.get(data, vOff + 7));
                 }
-                pos = vDst + vLen;
+                pos = vp + 1 + vLen;
+            } else if (vTag == TAG_STRING_CLEAN) {
+                int vLen = ((int) vw & MASK_29_INT) + 2;
+                if (vLen > 15) {
+                    break;
+                }
+                int vOff = ((int) (vw >>> 29) & MASK_31_INT) - 1;
+                if (Integer.compareUnsigned(vOff, dataSafe) > 0) {
+                    break;
+                }
+                long k0 = (long) LONG_NATIVE.get(data, kOff);
+                LONG_NATIVE.set(dst, pos, (k0 << 8) | ',');
+                if (kLen > 5) {
+                    LONG_NATIVE.set(dst, pos + 8, (long) LONG_NATIVE.get(data, kOff + 7));
+                }
+                int vp = pos + 3 + kLen;
+                long v0 = (long) LONG_NATIVE.get(data, vOff);
+                LONG_NATIVE.set(dst, vp, (v0 << 8) | ':');
+                if (vLen > 7) {
+                    LONG_NATIVE.set(dst, vp + 8, (long) LONG_NATIVE.get(data, vOff + 7));
+                }
+                pos = vp + 1 + vLen;
             } else if (vTag <= TAG_TRUE) {
-                dst[pos] = sep;
-                LONG_NATIVE.set(dst, pos + 1, (long) LONG_NATIVE.get(data, kOff));
-                if (kLen > 6) {
-                    LONG_NATIVE.set(dst, pos + 9, (long) LONG_NATIVE.get(data, kOff + 8));
+                long k0 = (long) LONG_NATIVE.get(data, kOff);
+                LONG_NATIVE.set(dst, pos, (k0 << 8) | ',');
+                if (kLen > 5) {
+                    LONG_NATIVE.set(dst, pos + 8, (long) LONG_NATIVE.get(data, kOff + 7));
                 }
                 int vp = pos + 3 + kLen;
-                dst[vp] = ':';
                 if (vTag == TAG_NULL) {
-                    dst[vp + 1] = 'n';
-                    dst[vp + 2] = 'u';
-                    dst[vp + 3] = 'l';
-                    dst[vp + 4] = 'l';
+                    LONG_NATIVE.set(dst, vp, COLON_NULL_LE);
                     pos = vp + 5;
                 } else if (vTag == TAG_TRUE) {
-                    dst[vp + 1] = 't';
-                    dst[vp + 2] = 'r';
-                    dst[vp + 3] = 'u';
-                    dst[vp + 4] = 'e';
+                    LONG_NATIVE.set(dst, vp, COLON_TRUE_LE);
                     pos = vp + 5;
                 } else {
-                    dst[vp + 1] = 'f';
-                    dst[vp + 2] = 'a';
-                    dst[vp + 3] = 'l';
-                    dst[vp + 4] = 's';
-                    dst[vp + 5] = 'e';
+                    LONG_NATIVE.set(dst, vp, COLON_FALSE_LE);
                     pos = vp + 6;
                 }
             } else {
                 break;
             }
-            sep = ',';
             i += 2;
         }
-        out.pos = pos;
+        if (pos > startPos) {
+            dst[startPos] = sep;
+            out.pos = pos;
+        }
         return i;
     }
 
@@ -1226,16 +1240,73 @@ public final class JqDocument {
     }
 
     /**
-     * Cold / nested-container path for {@link #appendTapeObjectToBytes}, keeping
-     * all slow key handling and recursive container calls behind a single call site
-     * outside the scalar fast path.
+     * Cold / nested-container path for {@link #appendTapeObjectToBytes}, sized
+     * above C2's {@code FreqInlineSize} (325 B) so {@code writeQuotedKey} and
+     * recursive container calls never inline into {@code appendTapeObjectToBytes}'s
+     * outer loop (issue #350).
      */
     private int appendTapeFieldSlow(ByteOutput out, JqValues.JsonByteReader reader,
                                     int keyIdx, byte sep, boolean allKeysClean) {
+        final long[] tape = this.tape;
         out.writeByte(sep);
-        appendKeyWithColonToBytes(out, keyIdx, false, allKeysClean);
+        long kw = tape[keyIdx];
+        int kTag = (int) (kw >>> 60);
+        int kStart, kLen;
+        if (kTag == TAG_LONG_RANGE) {
+            kTag = (int) ((kw >>> 30) & MASK_30);
+            kStart = (int) (tape[keyIdx + 1] >>> 32);
+            kLen = (int) (tape[keyIdx + 1] & MASK_32);
+        } else {
+            kStart = (int) ((kw >>> 29) & MASK_31);
+            kLen = (int) (kw & MASK_29);
+        }
+        if (kTag == TAG_STRING_CLEAN && (allKeysClean || isCleanCopyableKey(kStart, kLen))) {
+            out.writeQuotedKey(data, kStart - 1, kLen + 2, false);
+        } else {
+            out.writeJsonString(internKeyAt(keyIdx));
+            out.writeByte(':');
+        }
         int valIdx = skip(tape, keyIdx);
-        appendTapeToBytes(out, reader, valIdx, allKeysClean);
+        int resolved = deref(tape, valIdx);
+        long vw = tape[resolved];
+        int vTag = (int) (vw >>> 60);
+        if (vTag == TAG_OBJECT) {
+            appendTapeObjectToBytes(out, reader, resolved, (int) (vw & MASK_30), allKeysClean);
+        } else if (vTag == TAG_ARRAY) {
+            appendTapeArrayToBytes(out, reader, resolved, (int) (vw & MASK_30), allKeysClean);
+        } else if (vTag == TAG_LONG_RANGE) {
+            int subTag = (int) ((vw >>> 30) & MASK_30);
+            int start = (int) (tape[resolved + 1] >>> 32);
+            int len = (int) (tape[resolved + 1] & MASK_32);
+            appendRangeToBytes(out, reader, subTag, start, len);
+        } else {
+            switch (vTag) {
+                case TAG_NULL -> out.writeNull();
+                case TAG_FALSE -> out.writeFalse();
+                case TAG_TRUE -> out.writeTrue();
+                case TAG_STRING_CLEAN -> {
+                    int start = (int) ((vw >>> 29) & MASK_31);
+                    int len = (int) (vw & MASK_29);
+                    out.writeBytes(data, start - 1, len + 2);
+                }
+                case TAG_STRING_ESC -> {
+                    int start = (int) ((vw >>> 29) & MASK_31);
+                    int len = (int) (vw & MASK_29);
+                    JqString.deferredBytes(data, start, start + len, true, loneReplace).appendToBytes(out);
+                }
+                case TAG_NUMBER_CANON -> {
+                    int start = (int) ((vw >>> 29) & MASK_31);
+                    int len = (int) (vw & MASK_29);
+                    out.writeBytes(data, start, len);
+                }
+                case TAG_NUMBER -> {
+                    int start = (int) ((vw >>> 29) & MASK_31);
+                    int len = (int) (vw & MASK_29);
+                    appendSlowNumberToBytes(out, reader, start, len);
+                }
+                default -> out.writeNull();
+            }
+        }
         return skip(tape, valIdx);
     }
 

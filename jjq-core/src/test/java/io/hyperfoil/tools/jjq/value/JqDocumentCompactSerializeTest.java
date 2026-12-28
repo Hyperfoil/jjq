@@ -1068,9 +1068,11 @@ class JqDocumentCompactSerializeTest {
         //    paired with string, canonical number, null, true, and false values.
         int[] kLens = {0, 1, 5, 6, 7, 8, 13, 14, 15, 16, 30, 32, 40};
         String[] vals = {
-                "\"\"", "\"a\"", "\"123456\"", "\"1234567\"", "\"12345678901234\"",
-                "\"123456789012345\"", "\"long_string_value_exceeding_32_bytes_1234\"",
-                "0", "12345678", "123456789", "1234567890123456", "12345678901234567",
+                "\"\"", "\"a\"", "\"12345\"", "\"123456\"", "\"1234567\"",
+                "\"1234567890123\"", "\"12345678901234\"", "\"123456789012345\"",
+                "\"long_string_value_exceeding_32_bytes_1234\"",
+                "0", "1234567", "12345678", "123456789", "123456789012345",
+                "1234567890123456", "12345678901234567",
                 "null", "true", "false"
         };
         for (String val : vals) {
@@ -1117,6 +1119,9 @@ class JqDocumentCompactSerializeTest {
             ByteOutput exactOut = ByteOutput.forExactSize(cap);
             growDoc.toLazyJqValue().appendToBytes(exactOut);
             assertArrayEquals(expectedGrow, exactOut.toByteArray(), "forExactSize cap=" + cap);
+            if (cap >= expectedGrow.length) {
+                assertNull(exactOut.overflowHead, "exact-fit forExactSize must not overflow at cap=" + cap);
+            }
 
             ByteOutput plainOut = new ByteOutput(new byte[cap]);
             growDoc.toLazyJqValue().appendToBytes(plainOut);
@@ -1138,9 +1143,11 @@ class JqDocumentCompactSerializeTest {
             assertAllSerializationApisMatch(doc, doc.toJqValue(), "keep-last:" + json);
         }
 
-        // 5. Mixed short-scalar -> container -> short-scalar -> escaped string -> non-canon num -> long-scalar
+        // 5. Mixed short-scalar -> container -> multi-field short-scalar re-entry -> escaped/non-canon -> long -> short
         String mixed = "{ \"id\": 1, \"ok\": true, \"nested\": { \"x\": 10, \"y\": 20 }, "
-                + "\"arr\": [ 1, 2 ], \"esc\": \"a\\nb\", \"nc\": 1.0, "
+                + "\"a\": 123, \"b\": \"hi\", \"c\": null, \"d\": false, \"e\": true, "
+                + "\"arr\": [ 1, 2 ], \"k12345\": 1234567, \"k123456\": 12345678, "
+                + "\"k1234567890123\": 123456789012345, \"esc\": \"a\\nb\", \"nc\": 1.0, "
                 + "\"long_key_exceeding_16_bytes\": \"long_value_1234567890\", \"tail\": null }";
         JqDocument mixedDoc = JqValues.parseDocument(utf8(mixed));
         assertFalse(mixedDoc.compactLayout);
