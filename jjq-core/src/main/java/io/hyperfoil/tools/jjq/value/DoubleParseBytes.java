@@ -21,6 +21,13 @@ final class DoubleParseBytes {
      */
     static final long MAX_M10_BEFORE_MUL10 = 922_337_203_685_477_580L;
 
+    /**
+     * Upper bound on {@code m10} before multiplying by 10,000 so
+     * {@code m10 * 10_000 + 9_999 <= Long.MAX_VALUE} holds without signed overflow
+     * and matches the scalar loop's {@link #MAX_M10_BEFORE_MUL10} truncation cutoff.
+     */
+    static final long MAX_M10_BEFORE_MUL10000 = 922_337_203_685_476L;
+
     /** Exact IEEE 754 {@code double} powers of 10 from {@code 10^0} to {@code 10^22}. */
     static final double[] POW10 = {
             1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10,

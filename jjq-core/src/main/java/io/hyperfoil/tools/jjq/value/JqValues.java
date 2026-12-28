@@ -3714,6 +3714,31 @@ public final class JqValues {
             if (sep == '.') {
                 p++;
                 int fracStart = p;
+                if (m10 == 0L) {
+                    while (p < e && d[p] == '0') {
+                        e10--;
+                        p++;
+                    }
+                    if (p < e) {
+                        int c = d[p] - '0';
+                        if (Integer.compareUnsigned(c, 9) <= 0) {
+                            m10 = c;
+                            sigDigits = 1;
+                            e10--;
+                            p++;
+                        }
+                    }
+                }
+                if (m10 != 0L) {
+                    while (p + 4 <= e && m10 <= DoubleParseBytes.MAX_M10_BEFORE_MUL10000) {
+                        int dec = SwarUtil.loadIntLE(d, p) - 0x30303030;
+                        if (!SwarUtil.isFourDigitsDec(dec)) break;
+                        m10 = m10 * 10_000L + SwarUtil.parseFourDigitsDec(dec);
+                        sigDigits += 4;
+                        e10 -= 4;
+                        p += 4;
+                    }
+                }
                 while (p < e) {
                     int c = d[p] - '0';
                     if (Integer.compareUnsigned(c, 9) > 0) break;
@@ -4099,21 +4124,47 @@ public final class JqValues {
                 if (p < e && Integer.compareUnsigned(d[p] - '0', 9) <= 0) return false;
             } else if (Integer.compareUnsigned(d0, 9) <= 0) {
                 acc = 0;
-                // SWAR 8-digit fast path: both readInt (cap 214_748_364) and
-                // readLong (cap 922_337_203_685_477_580) safely hold 8 digits;
+                // SWAR 8-digit / 4-digit fast path: both readInt (cap 214_748_364)
+                // and readLong (cap 922_337_203_685_477_580) safely hold 8 digits;
                 // readLong safely holds 16 digits (< 10^16 < Long.MAX_VALUE / 100).
                 if (p + 8 <= e) {
                     long w = SwarUtil.loadLong(d, p);
                     if (SwarUtil.isEightDigits(w)) {
                         acc = SwarUtil.parseEightDigits(w);
                         p += 8;
-                        if (cap > 99_999_999_999_999_99L && p + 8 <= e) {
-                            long w2 = SwarUtil.loadLong(d, p);
-                            if (SwarUtil.isEightDigits(w2)) {
-                                acc = acc * 100_000_000L + SwarUtil.parseEightDigits(w2);
-                                p += 8;
+                        if (cap > 99_999_999_999_999_99L && p + 4 <= e) {
+                            if (p + 8 <= e) {
+                                long w2 = SwarUtil.loadLong(d, p);
+                                if (SwarUtil.isEightDigits(w2)) {
+                                    acc = acc * 100_000_000L + SwarUtil.parseEightDigits(w2);
+                                    p += 8;
+                                } else {
+                                    int dec = (int) w2 - 0x30303030;
+                                    if (SwarUtil.isFourDigitsDec(dec)) {
+                                        acc = acc * 10_000L + SwarUtil.parseFourDigitsDec(dec);
+                                        p += 4;
+                                    }
+                                }
+                            } else {
+                                int dec = SwarUtil.loadIntLE(d, p) - 0x30303030;
+                                if (SwarUtil.isFourDigitsDec(dec)) {
+                                    acc = acc * 10_000L + SwarUtil.parseFourDigitsDec(dec);
+                                    p += 4;
+                                }
                             }
                         }
+                    } else {
+                        int dec = (int) w - 0x30303030;
+                        if (SwarUtil.isFourDigitsDec(dec)) {
+                            acc = SwarUtil.parseFourDigitsDec(dec);
+                            p += 4;
+                        }
+                    }
+                } else if (p + 4 <= e) {
+                    int dec = SwarUtil.loadIntLE(d, p) - 0x30303030;
+                    if (SwarUtil.isFourDigitsDec(dec)) {
+                        acc = SwarUtil.parseFourDigitsDec(dec);
+                        p += 4;
                     }
                 }
                 int lastLimit = neg ? 8 : 7;

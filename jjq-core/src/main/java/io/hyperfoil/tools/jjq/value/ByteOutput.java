@@ -65,6 +65,14 @@ public final class ByteOutput {
     private static final short[] LONG_DIGIT_PAIRS = new short[100];
     /** Little-endian two-digit ASCII pairs {@code "00".."99"} (positive shorts in 0x3030..0x3939) for jeaiii. */
     private static final short[] DIGIT_PAIRS_LE = new short[100];
+    /** Little-endian lowercase hex pairs {@code "00".."1f"} for single-store control-char escaping (issue #358). */
+    private static final short[] CTRL_HEX_PAIRS_LE = new short[32];
+    /**
+     * Little-endian 2-byte escape pairs indexed by {@code c <= '\\'}; zero marks
+     * control chars emitted as 6-byte unicode escapes via {@link #CTRL_HEX_PAIRS_LE}.
+     * Replaces the 7-way {@code lookupswitch} in {@link #escapeWindow}.
+     */
+    private static final short[] ESCAPE_PAIRS_LE = new short[93];
     static {
         boolean le = ByteOrder.nativeOrder() == ByteOrder.LITTLE_ENDIAN;
         for (int i = 0; i < 100; i++) {
@@ -74,6 +82,19 @@ public final class ByteOutput {
             DIGIT_PAIRS_LE[i] = lePair;
             LONG_DIGIT_PAIRS[i] = le ? lePair : (short) ((d0 << 8) | d1);
         }
+        for (int i = 0; i < 32; i++) {
+            int hi = '0' + (i >>> 4);
+            int lo = i & 0xF;
+            int loChar = lo < 10 ? ('0' + lo) : ('a' + lo - 10);
+            CTRL_HEX_PAIRS_LE[i] = (short) (hi | (loChar << 8));
+        }
+        ESCAPE_PAIRS_LE['"']  = (short) 0x225C;
+        ESCAPE_PAIRS_LE['\\'] = (short) 0x5C5C;
+        ESCAPE_PAIRS_LE['\b'] = (short) 0x625C;
+        ESCAPE_PAIRS_LE['\f'] = (short) 0x665C;
+        ESCAPE_PAIRS_LE['\n'] = (short) 0x6E5C;
+        ESCAPE_PAIRS_LE['\r'] = (short) 0x725C;
+        ESCAPE_PAIRS_LE['\t'] = (short) 0x745C;
     }
 
     /**
@@ -1359,28 +1380,31 @@ public final class ByteOutput {
             // buf already sized above and scratch never aliases it.
             byte[] dst = buf;
             int p = pos;
-            for (int i = 0; i < wEnd - off; i++) {
+            int wLen = wEnd - off;
+            for (int i = 0; i < wLen; i++) {
                 char c = scratch[i];
                 if (c < 0x80) {
                     dst[p++] = (byte) c;
                 } else if (c < 0x800) {
-                    dst[p++] = (byte) (0xC0 | (c >> 6));
-                    dst[p++] = (byte) (0x80 | (c & 0x3F));
-                } else if (Character.isHighSurrogate(c) && i + 1 < wEnd - off
+                    SHORT_LE.set(dst, p, (short) (0x80C0 | (c >> 6) | ((c & 0x3F) << 8)));
+                    p += 2;
+                } else if (Character.isHighSurrogate(c) && i + 1 < wLen
                         && Character.isLowSurrogate(scratch[i + 1])) {
-                    char low = scratch[++i];
-                    int cp = Character.toCodePoint(c, low);
-                    dst[p++] = (byte) (0xF0 | (cp >> 18));
-                    dst[p++] = (byte) (0x80 | ((cp >> 12) & 0x3F));
-                    dst[p++] = (byte) (0x80 | ((cp >> 6) & 0x3F));
-                    dst[p++] = (byte) (0x80 | (cp & 0x3F));
+                    int cp = Character.toCodePoint(c, scratch[++i]);
+                    INT_LE.set(dst, p, 0x808080F0
+                            | (cp >> 18)
+                            | ((cp >> 4) & 0x3F00)
+                            | ((cp << 10) & 0x3F0000)
+                            | ((cp << 24) & 0x3F000000));
+                    p += 4;
                 } else if (Character.isSurrogate(c)) {
                     // Unpaired surrogate: Java's UTF-8 encoder replaces it with '?'.
                     dst[p++] = '?';
                 } else {
-                    dst[p++] = (byte) (0xE0 | (c >> 12));
-                    dst[p++] = (byte) (0x80 | ((c >> 6) & 0x3F));
-                    dst[p++] = (byte) (0x80 | (c & 0x3F));
+                    dst[p + 2] = (byte) (0x80 | (c & 0x3F));
+                    dst[p + 1] = (byte) (0x80 | ((c >> 6) & 0x3F));
+                    dst[p] = (byte) (0xE0 | (c >> 12));
+                    p += 3;
                 }
             }
             pos = p;
@@ -1809,93 +1833,82 @@ public final class ByteOutput {
     }
 
     /**
-     * Segment-based escape scan over a scratch window: scans for the next
-     * escape character without writing, then bulk-flushes the clean segment.
-     * Called with a nonzero start after the fused clean-ASCII prefix in
-     * {@link #escapeJsonToBytes} breaks at the first character needing
-     * this path, and with zero for every window of a long string.
+     * Fused single-pass escape + UTF-8 encoder over a scratch window (issue #358):
+     * uses {@link #CLEAN_ASCII_ID} for 1-branch clean ASCII copies,
+     * {@link #ESCAPE_PAIRS_LE} / {@link #CTRL_HEX_PAIRS_LE} with packed
+     * {@code VarHandle} stores for escapes, and {@code SHORT_LE}/{@code INT_LE}
+     * for 2/4-byte UTF-8 while keeping {@code dst}/{@code p} in registers.
+     *
+     * <p>Stays above C2's {@code FreqInlineSize} (325 B) so it remains out-of-line
+     * from {@link #writeJsonString} and {@link #escapeJsonToBytes}, preserving
+     * clean-ASCII register allocation and avoiding inner-loop spills.</p>
      *
      * @return true when any escape sequence was emitted in this window
      */
     private boolean escapeWindow(char[] a, int start, int end) {
-        int segStart = start;
+        // Reserve 3 bytes per remaining char once up front so ASCII (1B), simple
+        // escapes (2B), 2/3-byte UTF-8 (2-3B), and surrogate pairs (2 chars -> 4B)
+        // maintain the invariant (dst.length - p >= (end - i) * 3) without any
+        // per-char bounds/capacity checks; only 6-byte \\u00XX control escapes
+        // need to check and restore the invariant.
+        ensureCapacity((end - start) * 3);
         boolean escaped = false;
-
-        for (int i = start; i < end; i++) {
-            char c = a[i];
-            if (c >= 0x20 && c != '"' && c != '\\') continue; // scan — no writes
-
-            escaped = true;
-            // Found escape character — flush clean segment before it
-            if (i > segStart) {
-                writeSegmentChars(a, segStart, i);
-            }
-            // Emit escape sequence
-            ensureCapacity(6);
-            switch (c) {
-                case '"'  -> { buf[pos++] = '\\'; buf[pos++] = '"'; }
-                case '\\' -> { buf[pos++] = '\\'; buf[pos++] = '\\'; }
-                case '\b' -> { buf[pos++] = '\\'; buf[pos++] = 'b'; }
-                case '\f' -> { buf[pos++] = '\\'; buf[pos++] = 'f'; }
-                case '\n' -> { buf[pos++] = '\\'; buf[pos++] = 'n'; }
-                case '\r' -> { buf[pos++] = '\\'; buf[pos++] = 'r'; }
-                case '\t' -> { buf[pos++] = '\\'; buf[pos++] = 't'; }
-                default -> {
-                    // Control character: \\u00XX
-                    buf[pos++] = '\\';
-                    buf[pos++] = 'u';
-                    buf[pos++] = '0';
-                    buf[pos++] = '0';
-                    buf[pos++] = (byte) Character.forDigit((c >> 4) & 0xF, 16);
-                    buf[pos++] = (byte) Character.forDigit(c & 0xF, 16);
-                }
-            }
-            segStart = i + 1;
-        }
-        // Flush remaining clean segment
-        if (segStart < end) {
-            writeSegmentChars(a, segStart, end);
-        }
-        return escaped;
-    }
-
-    /**
-     * Bulk-write a clean scratch segment (no escape characters) as UTF-8.
-     * Most JSON string values are ASCII, so the inner loop is a simple byte cast.
-     */
-    private void writeSegmentChars(char[] a, int start, int end) {
-        int segLen = end - start;
-        ensureCapacity(segLen * 3); // worst case UTF-8
-        // Local buffer/position copies: every buf[pos++] is two field
-        // accesses in bytecode, and this loop is almost all stores.
-        // Capture buf after ensureCapacity, which may replace the array.
         byte[] dst = buf;
         int p = pos;
         for (int i = start; i < end; i++) {
             char c = a[i];
             if (c < 0x80) {
-                dst[p++] = (byte) c;
+                if (CLEAN_ASCII_ID[c] == c) {
+                    dst[p++] = (byte) c;
+                } else {
+                    escaped = true;
+                    short pair = ESCAPE_PAIRS_LE[c];
+                    if (pair != 0) {
+                        SHORT_LE.set(dst, p, pair);
+                        p += 2;
+                    } else {
+                        // Control character: \\u00XX (6 bytes > 3-byte per-char budget)
+                        int needed = (end - i) * 3 + 3;
+                        if (p + needed > dst.length) {
+                            growFrom(p, needed);
+                            dst = buf;
+                            p = pos;
+                        }
+                        INT_LE.set(dst, p, 0x3030755C);
+                        SHORT_LE.set(dst, p + 4, CTRL_HEX_PAIRS_LE[c & 0x1F]);
+                        p += 6;
+                    }
+                }
             } else if (c < 0x800) {
-                dst[p++] = (byte) (0xC0 | (c >> 6));
-                dst[p++] = (byte) (0x80 | (c & 0x3F));
+                SHORT_LE.set(dst, p, (short) (0x80C0 | (c >> 6) | ((c & 0x3F) << 8)));
+                p += 2;
             } else if (Character.isHighSurrogate(c) && i + 1 < end
                     && Character.isLowSurrogate(a[i + 1])) {
-                char low = a[++i];
-                int cp = Character.toCodePoint(c, low);
-                dst[p++] = (byte) (0xF0 | (cp >> 18));
-                dst[p++] = (byte) (0x80 | ((cp >> 12) & 0x3F));
-                dst[p++] = (byte) (0x80 | ((cp >> 6) & 0x3F));
-                dst[p++] = (byte) (0x80 | (cp & 0x3F));
+                int cp = Character.toCodePoint(c, a[++i]);
+                INT_LE.set(dst, p, 0x808080F0
+                        | (cp >> 18)
+                        | ((cp >> 4) & 0x3F00)
+                        | ((cp << 10) & 0x3F0000)
+                        | ((cp << 24) & 0x3F000000));
+                p += 4;
             } else if (Character.isSurrogate(c)) {
                 // Unpaired surrogate: Java's UTF-8 encoder writes '?'.
                 dst[p++] = '?';
             } else {
-                dst[p++] = (byte) (0xE0 | (c >> 12));
-                dst[p++] = (byte) (0x80 | ((c >> 6) & 0x3F));
-                dst[p++] = (byte) (0x80 | (c & 0x3F));
+                dst[p + 2] = (byte) (0x80 | (c & 0x3F));
+                dst[p + 1] = (byte) (0x80 | ((c >> 6) & 0x3F));
+                dst[p] = (byte) (0xE0 | (c >> 12));
+                p += 3;
             }
         }
         pos = p;
+        return escaped;
+    }
+
+    /** Commit local {@code p} and grow {@code buf} for at least {@code needed} bytes. */
+    private void growFrom(int p, int needed) {
+        pos = p;
+        grow(needed);
     }
 
     /** Number of bytes currently written to this buffer. */

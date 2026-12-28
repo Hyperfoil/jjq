@@ -28,6 +28,10 @@ final class SwarUtil {
     static final VarHandle INT_BE_HANDLE =
             MethodHandles.byteArrayViewVarHandle(int[].class, ByteOrder.BIG_ENDIAN);
 
+    /** VarHandle for reading 4 bytes from a byte[] as a little-endian int (for 4-digit SWAR). */
+    static final VarHandle INT_LE_HANDLE =
+            MethodHandles.byteArrayViewVarHandle(int[].class, ByteOrder.LITTLE_ENDIAN);
+
     /** Big-endian 4-byte literal constants for {@link #loadInt}. */
     static final int TRUE_INT = 0x74727565; // "true"
     static final int FALS_INT = 0x66616C73; // "fals"
@@ -123,6 +127,14 @@ final class SwarUtil {
     }
 
     /**
+     * Load 4 bytes from a byte array as a little-endian int.
+     * The caller must ensure {@code offset + 4 <= data.length}.
+     */
+    static int loadIntLE(byte[] data, int offset) {
+        return (int) INT_LE_HANDLE.get(data, offset);
+    }
+
+    /**
      * Pack 1-3 bytes into a big-endian int, zero-padded.
      * Used for the last partial quad of short field names.
      */
@@ -157,6 +169,27 @@ final class SwarUtil {
         val = ((val & 0x00FF00FF00FF00FFL) * 10) + ((val >>> 8) & 0x00FF00FF00FF00FFL);
         val = ((val & 0x0000FFFF0000FFFFL) * 100) + ((val >>> 16) & 0x0000FFFF0000FFFFL);
         return (int) (((val & 0x00000000FFFFFFFFL) * 10000) + (val >>> 32));
+    }
+
+    /**
+     * Return true iff {@code dec = wordLE - 0x30303030} has all 4 bytes in
+     * {@code [0..9]} (i.e. all 4 bytes of {@code wordLE} are ASCII digits
+     * {@code '0'..'9'}). Exact across all {@code 2^32} inputs because
+     * subtraction modulo {@code 2^32} is bijective and adding {@code 0x30}
+     * to bytes in {@code [0..9]} cannot carry across lanes.
+     */
+    static boolean isFourDigitsDec(int dec) {
+        return (((dec + 0x76767676) | dec) & 0x80808080) == 0;
+    }
+
+    /**
+     * Parse 4 decimal digits already biased by {@code -0x30303030} in
+     * little-endian byte order (byte 0 = most significant digit) into an int
+     * in {@code [0..9999]}. Caller must verify {@link #isFourDigitsDec(int)}
+     * first.
+     */
+    static int parseFourDigitsDec(int dec) {
+        return (((dec * 2561) >>> 8) & 0x00FF00FF) * 6553601 >>> 16;
     }
 
     // ========================================================================
