@@ -375,19 +375,54 @@ public final class JsonpathToJq {
 
         StringBuilder sb = new StringBuilder();
         int prevIdx = 0;
+        int parenDepth = 0;
+        boolean inQuote = false;
+        char quoteChar = ' ';
         for (Range r : ranges) {
             if (r.start > prevIdx) {
+                for (int i = prevIdx; i < r.start; i++) {
+                    char c = input.charAt(i);
+                    if (inQuote) {
+                        if (c == '\\' && i + 1 < r.start) {
+                            i++;
+                        } else if (c == quoteChar) {
+                            inQuote = false;
+                        }
+                    } else if (c == '"' || c == '\'') {
+                        inQuote = true;
+                        quoteChar = c;
+                    } else if (c == '(') {
+                        parenDepth++;
+                    } else if (c == ')') {
+                        if (parenDepth > 0) parenDepth--;
+                    }
+                }
                 sb.append(input, prevIdx, r.start);
             }
             List<String> keys = splitNotInQuotes(input.substring(r.start, r.end), ".");
-            // Ensure proper pipe separation
+            // Insert a pipe separator only when following a pipeline stage terminator
+            // (e.g. `[]?.a.b`, `[0].a.b`, `select(...).a.b`), never after expression
+            // operators/keywords like `and`, `or`, `==`, or `try`.
+            char prevNonSpace = 0;
             if (!sb.isEmpty()) {
-                if (sb.charAt(sb.length() - 1) != ' ') sb.append(" ");
                 int lastNonSpace = sb.length() - 1;
-                while (lastNonSpace > 0 && sb.charAt(lastNonSpace) == ' ') lastNonSpace--;
-                if (!"|(".contains(String.valueOf(sb.charAt(lastNonSpace)))) {
-                    sb.append(" | ");
+                while (lastNonSpace >= 0 && sb.charAt(lastNonSpace) == ' ') lastNonSpace--;
+                if (lastNonSpace >= 0) {
+                    prevNonSpace = sb.charAt(lastNonSpace);
                 }
+            }
+            boolean afterStage = prevNonSpace == ']' || prevNonSpace == '?' || prevNonSpace == ')';
+            if (afterStage) {
+                if (sb.charAt(sb.length() - 1) != ' ') sb.append(' ');
+                sb.append("| ");
+            }
+            // Parenthesize lax chains inside parenthesized expressions (e.g. select(...))
+            // or after operators/keywords so the chain's internal `|` cannot bind looser
+            // than surrounding `and`, `or`, `==`, or `//` (issue #361).
+            boolean wrapParens = !afterStage && (parenDepth > 0
+                    || (prevNonSpace != 0 && prevNonSpace != '|' && prevNonSpace != '('));
+            if (wrapParens) {
+                sb.append('(');
             }
             // All keys except the last get conditional unwrapping
             for (int idx = 0; idx < keys.size() - 1; idx++) {
@@ -396,6 +431,9 @@ public final class JsonpathToJq {
                         .append("[] else .").append(key).append(" end | ");
             }
             sb.append(".").append(keys.get(keys.size() - 1));
+            if (wrapParens) {
+                sb.append(')');
+            }
             prevIdx = r.end;
         }
         if (prevIdx < input.length()) {
@@ -427,11 +465,13 @@ public final class JsonpathToJq {
         for (int i = start; i < input.length(); i++) {
             char c = input.charAt(i);
             if (inQuote) {
-                if (quoteChar == c && (i == start || input.charAt(i - 1) != '\\')) {
+                if (c == '\\' && i + 1 < input.length()) {
+                    i++;
+                } else if (quoteChar == c) {
                     inQuote = false;
                 }
             } else {
-                if ((c == '"' || c == '\'') && (i == start || input.charAt(i - 1) != '\\')) {
+                if (c == '"' || c == '\'') {
                     inQuote = true;
                     quoteChar = c;
                 } else if (c == '.') {
@@ -445,7 +485,7 @@ public final class JsonpathToJq {
                             keyCount++;
                         }
                     }
-                } else if (" \t|?[=!><".indexOf(c) >= 0) {
+                } else if (" \t|?[=!><()+*/%,]".indexOf(c) >= 0) {
                     if (inChain) {
                         if (keyCount > 1) {
                             result.add(new Range(chainStart, i));

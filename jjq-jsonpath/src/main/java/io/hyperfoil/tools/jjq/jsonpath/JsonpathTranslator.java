@@ -195,6 +195,8 @@ public final class JsonpathTranslator {
             case TRUE -> { advance(); jq.append("true"); }
             case FALSE -> { advance(); jq.append("false"); }
             case NULL -> { advance(); jq.append("null"); }
+            case KW_STARTS -> translateStartsWith(-1);
+            case KW_LIKE_REGEX -> translateLikeRegex(-1);
             default -> {
                 // Unexpected token — skip to avoid infinite loop
                 advance();
@@ -902,12 +904,13 @@ public final class JsonpathTranslator {
 
     /** Translate the body of a filter expression. Handles @, &&, ||, exists, like_regex, etc. */
     private void translateFilterBody() {
+        int termStart = jq.length();
         while (!peek().is(RPAREN) && !peek().is(EOF)) {
             JsonpathToken token = peek();
             switch (token.type()) {
                 case CURRENT -> translateCurrentAccess();
-                case AND -> { advance(); jq.append(" and "); }
-                case OR -> { advance(); jq.append(" or "); }
+                case AND -> { advance(); jq.append(" and "); termStart = jq.length(); }
+                case OR -> { advance(); jq.append(" or "); termStart = jq.length(); }
                 case NOT -> {
                     // PostgreSQL ! is prefix and binds to one operand: !(expr).
                     // jq 'not' is postfix: (expr | not).
@@ -933,9 +936,9 @@ public final class JsonpathTranslator {
                 case FALSE -> { advance(); jq.append("false"); }
                 case NULL -> { advance(); jq.append("null"); }
                 case KW_EXISTS -> translateExists();
-                case KW_LIKE_REGEX -> translateLikeRegex();
-                case KW_STARTS -> translateStartsWith();
-                case KW_IS -> translateIsUnknown();
+                case KW_LIKE_REGEX -> translateLikeRegex(termStart);
+                case KW_STARTS -> translateStartsWith(termStart);
+                case KW_IS -> translateIsUnknown(termStart);
                 case LPAREN -> {
                     advance();
                     jq.append("(");
@@ -1097,11 +1100,14 @@ public final class JsonpathTranslator {
         }
     }
 
-    /** subject like_regex "pattern" [flag "flags"] */
-    private void translateLikeRegex() {
-        // The subject is already emitted before like_regex was encountered
-        // Actually, like_regex appears AFTER the subject in the token stream
-        // We need to handle this differently — the subject was already emitted to jq
+    /**
+     * Translate {@code subject like_regex "pattern" [flag "flags"]}.
+     * When {@code termStart >= 0} (inside a filter body), wraps the entire
+     * {@code (subject | type == "string" and test(...))} pipeline in parentheses
+     * so jq's low-precedence {@code |} cannot bind looser than surrounding
+     * {@code and}/{@code or} operators (issue #361).
+     */
+    private void translateLikeRegex(int termStart) {
         advance(); // consume KW_LIKE_REGEX
         JsonpathToken pattern = expect(STRING);
 
@@ -1111,8 +1117,6 @@ public final class JsonpathTranslator {
             flags = expect(STRING).value();
         }
 
-        // Wrap in type guard: (subject | type == "string" and test("pattern"))
-        // The subject was already emitted — we need to pipe into test.
         // Flag "q" quotes the whole pattern (literal match): regex-escape it
         // and strip q (jq has no quote flag). Without q the pattern is a
         // PostgreSQL ARE regex; embed it with quotes-only escaping so ARE
@@ -1129,35 +1133,63 @@ public final class JsonpathTranslator {
             // reach jq decoding exactly as the lexer value holds them
             regexSource = escapeJqQuotesOnly(regexSource);
         }
+        if (termStart >= 0) {
+            jq.insert(termStart, '(');
+        }
         jq.append(" | type == \"string\" and test(\"").append(regexSource).append("\"");
         if (!outFlags.isEmpty()) {
             jq.append("; \"").append(escapeJq(outFlags)).append("\"");
         }
         jq.append(")");
+        if (termStart >= 0) {
+            jq.append(')');
+        }
     }
 
-    /** subject starts with "prefix" */
-    private void translateStartsWith() {
+    /**
+     * Translate {@code subject starts with "prefix"} (or {@code $var}).
+     * Guards with {@code type == "string"} (matching PostgreSQL non-string
+     * semantics) and wraps {@code (subject | ...)} when {@code termStart >= 0}
+     * so {@code |} stays tightly scoped inside compound {@code &&}/{@code ||}
+     * filter expressions (issue #361).
+     */
+    private void translateStartsWith(int termStart) {
         advance(); // consume KW_STARTS
         if (peek().is(KW_WITH)) advance(); // consume KW_WITH
-        JsonpathToken prefix = expect(STRING);
-        jq.append(" | startswith(\"").append(escapeJq(prefix.value())).append("\")");
+        if (termStart >= 0) {
+            jq.insert(termStart, '(');
+        }
+        if (peek().is(NAMED_VARIABLE)) {
+            String varName = advance().value();
+            jq.append(" | type == \"string\" and ($").append(varName)
+              .append(" | type == \"string\") and startswith($").append(varName).append(")");
+        } else {
+            JsonpathToken prefix = expect(STRING);
+            String prefixVal = prefix.value() != null ? prefix.value() : "";
+            jq.append(" | type == \"string\" and startswith(\"")
+              .append(escapeJq(prefixVal)).append("\")");
+        }
+        if (termStart >= 0) {
+            jq.append(')');
+        }
     }
 
     /**
      * Translate {@code expr is unknown} — PostgreSQL's three-valued logic check.
-     * Returns true when the preceding expression evaluates to SQL NULL (unknown),
-     * which in jq terms means the expression either produces null or throws an error.
-     * Translation: wrap the preceding expression in try-catch, returning true on error or null.
+     * Wraps {@code (expr | . == null)} when {@code termStart >= 0} so the pipe
+     * cannot leak into surrounding {@code and}/{@code or} operators (issue #361).
      */
-    private void translateIsUnknown() {
+    private void translateIsUnknown(int termStart) {
         advance(); // consume KW_IS
         if (peek().is(KW_UNKNOWN)) {
             advance();
-            // "is unknown" means the result is SQL NULL — either null or an error
-            // Use (. == null or . == false) as approximation, since PostgreSQL returns
-            // unknown for type mismatches and undefined comparisons
+            if (termStart >= 0) {
+                jq.insert(termStart, '(');
+            }
             jq.append(" | . == null");
+            if (termStart >= 0) {
+                jq.append(')');
+            }
         }
     }
 

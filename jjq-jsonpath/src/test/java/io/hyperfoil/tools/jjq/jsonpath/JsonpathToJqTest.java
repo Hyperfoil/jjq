@@ -828,6 +828,194 @@ class JsonpathToJqTest {
                     "Should not include Gadget, jq: " + jq);
         }
 
+        @Test void hyperfoilStartsWithUnderAndLaxAndStrict() {
+            // Issue #361 exact reproducer: isWarmup==true, missing/null/numeric name,
+            // non-matching name, and matching steadyState entry.
+            String json = """
+                    {"hyperfoil":{"stats":{"stats":[
+                        {"isWarmup":true,"name":"warmup/1","total":{"summary":{"requestCount":10}}},
+                        {"isWarmup":true,"name":"steadyState/warmup","total":{"summary":{"requestCount":20}}},
+                        {"isWarmup":false,"name":"rampUp/1","total":{"summary":{"requestCount":30}}},
+                        {"isWarmup":false,"name":null,"total":{"summary":{"requestCount":40}}},
+                        {"isWarmup":false,"total":{"summary":{"requestCount":50}}},
+                        {"isWarmup":false,"name":99,"total":{"summary":{"requestCount":60}}},
+                        {"isWarmup":false,"name":"steadyState/main","total":{"summary":{"requestCount":4200}}}
+                    ]}}}""";
+            String path = "$.hyperfoil.stats.stats[*] ? (@.isWarmup == false && @.name starts with \"steadyState/\").total.summary.requestCount";
+            for (JsonpathToJq.Mode mode : JsonpathToJq.Mode.values()) {
+                String jq = JsonpathToJq.convertArray(path, mode);
+                JqValue result = JqProgram.compile(jq).apply(JqValues.parse(json));
+                assertEquals("[4200]", result.toJsonString(),
+                        "mode=" + mode + ", jq=" + jq);
+            }
+        }
+
+        @Test void startsWithOnBothSidesOfAndOr() {
+            String json = """
+                    {"items":[
+                        {"isWarmup":true,"name":"foo"},
+                        {"isWarmup":false,"name":"steadyState/a"},
+                        {"isWarmup":false,"name":"other"},
+                        {"isWarmup":true,"name":"steadyState/b"}
+                    ]}""";
+            for (JsonpathToJq.Mode mode : JsonpathToJq.Mode.values()) {
+                // LHS of &&: second operand must still evaluate against the item, not .name
+                String lhsAnd = JsonpathToJq.convertArray(
+                        "$.items[*] ? (@.name starts with \"steadyState/\" && @.isWarmup == false).name", mode);
+                assertEquals("[\"steadyState/a\"]",
+                        JqProgram.compile(lhsAnd).apply(JqValues.parse(json)).toJsonString(),
+                        "LHS && mode=" + mode + ", jq=" + lhsAnd);
+
+                // RHS of ||: true on LHS must stay true, not pipe into startswith
+                String rhsOr = JsonpathToJq.convertArray(
+                        "$.items[*] ? (@.isWarmup == true || @.name starts with \"steadyState/\").name", mode);
+                assertEquals("[\"foo\",\"steadyState/a\",\"steadyState/b\"]",
+                        JqProgram.compile(rhsOr).apply(JqValues.parse(json)).toJsonString(),
+                        "RHS || mode=" + mode + ", jq=" + rhsOr);
+
+                // LHS of ||
+                String lhsOr = JsonpathToJq.convertArray(
+                        "$.items[*] ? (@.name starts with \"steadyState/\" || @.isWarmup == false).name", mode);
+                assertEquals("[\"steadyState/a\",\"other\",\"steadyState/b\"]",
+                        JqProgram.compile(lhsOr).apply(JqValues.parse(json)).toJsonString(),
+                        "LHS || mode=" + mode + ", jq=" + lhsOr);
+
+                // Negated starts with combined with &&
+                String negated = JsonpathToJq.convertArray(
+                        "$.items[*] ? (!(@.name starts with \"steadyState/\") && @.isWarmup == false).name", mode);
+                assertEquals("[\"other\"]",
+                        JqProgram.compile(negated).apply(JqValues.parse(json)).toJsonString(),
+                        "negated mode=" + mode + ", jq=" + negated);
+            }
+        }
+
+        @Test void startsWithVariablePrefix() {
+            String json = "[{\"isWarmup\":true,\"name\":\"steady/1\"},{\"isWarmup\":false,\"name\":\"steady/2\"},{\"isWarmup\":false,\"name\":null}]";
+            JqProgram program = JsonpathToJq.compile("$[*] ? (@.isWarmup == false && @.name starts with $pfx).name",
+                    JsonpathToJq.Mode.LAX);
+            var env = new Environment();
+            env.setVariable("pfx", io.hyperfoil.tools.jjq.value.JqString.of("steady/"));
+            assertEquals(List.of("\"steady/2\""),
+                    program.applyAll(JqValues.parse(json), env).stream().map(JqValue::toJsonString).toList());
+        }
+
+        @Test void likeRegexOnBothSidesOfAndOr() {
+            String json = """
+                    {"items":[
+                        {"isWarmup":true,"name":"foo"},
+                        {"isWarmup":false,"name":"steadyState/a"},
+                        {"isWarmup":false,"name":"STEADYSTATE/b"},
+                        {"isWarmup":false,"name":null},
+                        {"isWarmup":true,"name":"steadyState/c"}
+                    ]}""";
+            for (JsonpathToJq.Mode mode : JsonpathToJq.Mode.values()) {
+                // RHS of &&
+                String rhsAnd = JsonpathToJq.convertArray(
+                        "$.items[*] ? (@.isWarmup == false && @.name like_regex \"^steadyState/\").name", mode);
+                assertEquals("[\"steadyState/a\"]",
+                        JqProgram.compile(rhsAnd).apply(JqValues.parse(json)).toJsonString(),
+                        "RHS && mode=" + mode + ", jq=" + rhsAnd);
+
+                // RHS of || with flag "i": true on LHS must not become false via type=="string"
+                String rhsOr = JsonpathToJq.convertArray(
+                        "$.items[*] ? (@.isWarmup == true || @.name like_regex \"^steadyState/\" flag \"i\").name", mode);
+                assertEquals("[\"foo\",\"steadyState/a\",\"STEADYSTATE/b\",\"steadyState/c\"]",
+                        JqProgram.compile(rhsOr).apply(JqValues.parse(json)).toJsonString(),
+                        "RHS || mode=" + mode + ", jq=" + rhsOr);
+
+                // LHS of &&: second operand must evaluate against the item, not .name
+                String lhsAnd = JsonpathToJq.convertArray(
+                        "$.items[*] ? (@.name like_regex \"^steadyState/\" flag \"i\" && @.isWarmup == false).name", mode);
+                assertEquals("[\"steadyState/a\",\"STEADYSTATE/b\"]",
+                        JqProgram.compile(lhsAnd).apply(JqValues.parse(json)).toJsonString(),
+                        "LHS && mode=" + mode + ", jq=" + lhsAnd);
+
+                // Both operands are pipeline predicates
+                String both = JsonpathToJq.convertArray(
+                        "$.items[*] ? (@.name starts with \"steady\" || @.name like_regex \"^STEADY\").name", mode);
+                assertEquals("[\"steadyState/a\",\"STEADYSTATE/b\",\"steadyState/c\"]",
+                        JqProgram.compile(both).apply(JqValues.parse(json)).toJsonString(),
+                        "both mode=" + mode + ", jq=" + both);
+            }
+        }
+
+        @Test void isUnknownUnderAndOr() {
+            String json = "[{\"a\":true,\"b\":1},{\"a\":false,\"b\":null},{\"a\":true,\"b\":null}]";
+            for (JsonpathToJq.Mode mode : JsonpathToJq.Mode.values()) {
+                String rhsAnd = JsonpathToJq.convertArray("$[*] ? (@.a == true && @.b is unknown)", mode);
+                assertEquals("[{\"a\":true,\"b\":null}]",
+                        JqProgram.compile(rhsAnd).apply(JqValues.parse(json)).toJsonString(),
+                        "RHS && mode=" + mode + ", jq=" + rhsAnd);
+
+                String lhsAnd = JsonpathToJq.convertArray("$[*] ? (@.b is unknown && @.a == true)", mode);
+                assertEquals("[{\"a\":true,\"b\":null}]",
+                        JqProgram.compile(lhsAnd).apply(JqValues.parse(json)).toJsonString(),
+                        "LHS && mode=" + mode + ", jq=" + lhsAnd);
+
+                String rhsOr = JsonpathToJq.convertArray("$[*] ? (@.a == true || @.b is unknown)", mode);
+                assertEquals("[{\"a\":true,\"b\":1},{\"a\":false,\"b\":null},{\"a\":true,\"b\":null}]",
+                        JqProgram.compile(rhsOr).apply(JqValues.parse(json)).toJsonString(),
+                        "RHS || mode=" + mode + ", jq=" + rhsOr);
+            }
+        }
+
+        @Test void laxNestedFieldFiltersDoNotLeakPipes() {
+            String json = """
+                    {"items":[
+                        {"isWarmup":true,"meta":{"isWarmup":true,"name":"steadyState/1","tag":"x","enabled":false}},
+                        {"isWarmup":false,"meta":{"isWarmup":false,"name":"steadyState/2","tag":"y","enabled":true}},
+                        {"isWarmup":false,"meta":{"isWarmup":false,"name":"other","enabled":false}},
+                        {"isWarmup":false,"meta":[{"name":"steadyState/arr"}]}
+                    ]}""";
+
+            // Nested field in starts with on RHS of &&
+            String jq1 = JsonpathToJq.convertArray(
+                    "$.items[*] ? (@.isWarmup == false && @.meta.name starts with \"steadyState/\").meta.name",
+                    JsonpathToJq.Mode.LAX);
+            assertEquals("[\"steadyState/2\",\"steadyState/arr\"]",
+                    JqProgram.compile(jq1).apply(JqValues.parse(json)).toJsonString(),
+                    "lax nested starts with, jq=" + jq1);
+
+            // Nested field on RHS of && with == (previously emitted invalid `and | if`)
+            String jq2 = JsonpathToJq.convertArray(
+                    "$.items[*] ? (@.isWarmup == false && @.meta.name == \"steadyState/2\").meta.name",
+                    JsonpathToJq.Mode.LAX);
+            assertEquals("[\"steadyState/2\"]",
+                    JqProgram.compile(jq2).apply(JqValues.parse(json)).toJsonString(),
+                    "lax nested == on RHS, jq=" + jq2);
+
+            // Nested fields on both sides of &&
+            String jq3 = JsonpathToJq.convertArray(
+                    "$.items[*] ? (@.meta.isWarmup == false && @.meta.name == \"steadyState/2\").meta.name",
+                    JsonpathToJq.Mode.LAX);
+            assertEquals("[\"steadyState/2\"]",
+                    JqProgram.compile(jq3).apply(JqValues.parse(json)).toJsonString(),
+                    "lax nested both sides, jq=" + jq3);
+
+            // Nested exists() in LAX mode (previously emitted invalid `try | if`)
+            String jq4 = JsonpathToJq.convertArray(
+                    "$.items[*] ? (exists(@.meta.tag)).meta.tag",
+                    JsonpathToJq.Mode.LAX);
+            assertEquals("[\"x\",\"y\"]",
+                    JqProgram.compile(jq4).apply(JqValues.parse(json)).toJsonString(),
+                    "lax nested exists, jq=" + jq4);
+
+            // Nested boolean field immediately before ')' (previously swallowed ')' into key name)
+            String jq5 = JsonpathToJq.convertArray(
+                    "$.items[*] ? (@.meta.enabled).meta.name",
+                    JsonpathToJq.Mode.LAX);
+            assertEquals("[\"steadyState/2\"]",
+                    JqProgram.compile(jq5).apply(JqValues.parse(json)).toJsonString(),
+                    "lax nested bare field before rparen, jq=" + jq5);
+        }
+
+        @Test void topLevelStartsWith() {
+            String jq = JsonpathToJq.convert("$.replace(\"hello\",\"bye\") starts with \"bye\"", JsonpathToJq.Mode.LAX);
+            assertEquals("true",
+                    JqProgram.compile(jq).apply(JqValues.parse("\"hello world\"")).toJsonString(),
+                    "top-level starts with, jq=" + jq);
+        }
+
         // ---- .boolean() method ----
 
         @Test void booleanMethod() {
