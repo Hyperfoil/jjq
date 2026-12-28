@@ -1138,7 +1138,9 @@ class JqCursorTest {
                 "1e2", "1e-2", "1.5e2", "1.20e2", "-0e0", "-0.0e0",
                 "123456789012345e3", "123456789012345678", "-123456789012345678",
                 "1234567890123456.78", "123456789012345678e1",
-                "0.12345678901234567", "1e200", "-1e-200"
+                "0.12345678901234567", "1e200", "-1e-200",
+                "1234567890123456789", "1.234567890123456789",
+                "-123456789012345678901234567890.123456"
         };
         for (String lit : fastCases) {
             byte[] raw = bytes(lit);
@@ -1151,8 +1153,8 @@ class JqCursorTest {
             assertEquals(expected, actual, "value/scale mismatch for " + lit);
         }
 
-        // > 18 total digits or non-canonical forms cleanly decline (return null) for fallback
-        for (String fallback : new String[]{"1234567890123456789", "1.234567890123456789", "01", "1.", "1e"}) {
+        // Non-canonical forms cleanly decline (return null) for fallback
+        for (String fallback : new String[]{"01", "-01", "1.", "1e", "1e+", ".5"}) {
             JqValues.JqCursor cursor = JqValues.strictCursor(bytes(fallback));
             assertTrue(cursor.beginDocument(), fallback);
             assertNull(cursor.readBigDecimal(), "expected fallback for " + fallback);

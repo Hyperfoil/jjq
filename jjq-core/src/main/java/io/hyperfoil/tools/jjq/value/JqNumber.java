@@ -291,9 +291,6 @@ public final class JqNumber implements JqValue {
     private static final BigDecimal LONG_MIN_BD = BigDecimal.valueOf(Long.MIN_VALUE);
     private static final BigDecimal LONG_MAX_BD = BigDecimal.valueOf(Long.MAX_VALUE);
 
-    private static final long EIGHTEEN_DIGITS = 1_000_000_000_000_000_000L;
-    private static final BigInteger QUINTILLION = BigInteger.valueOf(EIGHTEEN_DIGITS);
-
     /**
      * Beyond-long integer literal with conversion deferred until first numeric
      * access. {@code digits} is the normalized literal: optional '-'
@@ -320,32 +317,9 @@ public final class JqNumber implements JqValue {
         return materialized;
     }
 
-    /** Base-1e18 limb accumulation over validated ASCII digits. */
+    /** Materialize validated ASCII integer digits via tiered 128-bit / 128-byte / O(n^1.5) D&C (issue #356). */
     private static BigDecimal decimalFromDeferred(String digits) {
-        int pos = 0;
-        boolean negative = false;
-        if (digits.charAt(0) == '-') {
-            negative = true;
-            pos = 1;
-        }
-        int end = digits.length();
-        int remaining = end - pos;
-        int head = remaining % 18;
-        if (head == 0) head = 18;
-        long chunk = 0;
-        for (int i = 0; i < head; i++) {
-            chunk = chunk * 10 + (digits.charAt(pos++) - '0');
-        }
-        BigInteger magnitude = BigInteger.valueOf(chunk);
-        while (pos < end) {
-            chunk = 0;
-            for (int i = 0; i < 18; i++) {
-                chunk = chunk * 10 + (digits.charAt(pos++) - '0');
-            }
-            magnitude = magnitude.multiply(QUINTILLION).add(BigInteger.valueOf(chunk));
-        }
-        if (negative) magnitude = magnitude.negate();
-        return new BigDecimal(magnitude);
+        return BigNumberBytes.decimalFromDeferred(digits);
     }
 
     /**
@@ -375,26 +349,32 @@ public final class JqNumber implements JqValue {
 
     private static JqNumber ofDecimal(BigDecimal value, boolean floatLexed) {
         int scale = value.scale();
+        // When floatLexed, only fold into a long-backed JqNumber if the literal's
+        // scale fits in the compact byte parsedScale slot; otherwise retain the
+        // BigDecimal so decimalValue() preserves exact wide scales (e.g. 0E-350).
+        boolean scaleFitsByte = !floatLexed || (scale >= Byte.MIN_VALUE && scale < UNKNOWN_SCALE);
         if (scale <= 0) {
             // No fractional part — check if it fits in a long
-            if (fitsInLong(value, scale)) {
+            if (scaleFitsByte && fitsInLong(value, scale)) {
                 long folded = value.longValueExact(); // guaranteed no exception
                 if (!floatLexed) return of(folded);
                 return new JqNumber(folded, null, true, true, null, scale);
             }
-            // Too large for long — keep as BigDecimal
+            // Too large for long (or wide scale) — keep as BigDecimal
             return new JqNumber(0L, value, false, floatLexed, null, UNKNOWN_SCALE);
         }
         // Positive scale — has fractional digits. Strip trailing zeros first
         // to handle cases like 3.00 which should be treated as integer 3.
-        BigDecimal stripped = value.stripTrailingZeros();
-        int strippedScale = stripped.scale();
-        if (strippedScale <= 0 && fitsInLong(stripped, strippedScale)) {
-            long folded = stripped.longValueExact(); // guaranteed no exception
-            if (!floatLexed) return of(folded);
-            return new JqNumber(folded, null, true, true, null, scale);
+        if (scaleFitsByte) {
+            BigDecimal stripped = value.stripTrailingZeros();
+            int strippedScale = stripped.scale();
+            if (strippedScale <= 0 && fitsInLong(stripped, strippedScale)) {
+                long folded = stripped.longValueExact(); // guaranteed no exception
+                if (!floatLexed) return of(folded);
+                return new JqNumber(folded, null, true, true, null, scale);
+            }
         }
-        // Genuinely non-integer — store as BigDecimal
+        // Genuinely non-integer (or wide scale) — store as BigDecimal
         return new JqNumber(0L, value, false, floatLexed, null, UNKNOWN_SCALE);
     }
 

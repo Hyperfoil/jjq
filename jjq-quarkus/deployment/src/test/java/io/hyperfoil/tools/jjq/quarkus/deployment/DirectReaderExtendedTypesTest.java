@@ -187,7 +187,14 @@ class DirectReaderExtendedTypesTest {
                     "expected fallback for " + doc);
         }
 
-        // Valid leap day + 1..9 fractional nano digits + whitespace-padded ISO strings complete directly
+        // Valid leap day + 1..9 fractional nano digits + whitespace-padded ISO strings +
+        // 19-36 digit IEEE decimal128 BigDecimal & BigInteger (issue #356) complete directly
+        RichRecord dec128 = (RichRecord) reader.read(
+                ("{\"amount\":1234567890123456789012345678.123456,"
+                        + "\"seq\":123456789012345678901234567890}").getBytes(StandardCharsets.UTF_8),
+                oracle);
+        assertEquals(new BigDecimal("1234567890123456789012345678.123456"), dec128.amount());
+        assertEquals(new BigInteger("123456789012345678901234567890"), dec128.seq());
         String isoEdges = """
                 {
                   "day": "2024-02-29",

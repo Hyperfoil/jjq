@@ -482,10 +482,12 @@ public interface DirectReader<T> {
     }
 
     static java.math.BigInteger readBigInteger(JqValues.JqCursor cursor, JqValues.JqCursor.ValueKind pk) {
-        if (pk != JqValues.JqCursor.ValueKind.NUMBER || !cursor.readLong()) {
+        if (pk != JqValues.JqCursor.ValueKind.NUMBER) {
             throw DirectReadFallbackException.INSTANCE;
         }
-        return java.math.BigInteger.valueOf(cursor.longValue());
+        java.math.BigInteger v = cursor.readBigInteger();
+        if (v == null) throw DirectReadFallbackException.INSTANCE;
+        return v;
     }
 
     static java.util.UUID readUuid(JqValues.JqCursor cursor, JqValues.JqCursor.ValueKind pk) {

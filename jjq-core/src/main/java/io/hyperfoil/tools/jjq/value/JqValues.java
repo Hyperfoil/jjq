@@ -3812,11 +3812,19 @@ public final class JqValues {
 
         /**
          * Decode a canonical JSON number as a {@link java.math.BigDecimal},
-         * matching {@link JqNumber#decimalValue()} in both value and scale:
-         * exact {@code <= 18}-digit integers and decimals (with optional
-         * exponent within {@link ParseOptions#maxNumberScale()}) via
-         * {@code BigDecimal.valueOf(long, int)}, and {@code null} fallback
-         * for higher precision, large exponents, or non-canonical input.
+         * matching {@link JqNumber#decimalValue()} in both value and scale
+         * across arbitrary precision (issue #356):
+         * <ul>
+         *   <li>1–18 total digits (with {@code <= 9}-digit exponent): inline
+         *       {@code BigDecimal.valueOf(long, int)}.</li>
+         *   <li>19–36 significant digits: 128-bit fast path via
+         *       {@link BigNumberBytes}.</li>
+         *   <li>37–308 significant digits: 128-byte pooled magnitude buffer.</li>
+         *   <li>&gt; 308 significant digits: {@code O(n^1.5)} divide-and-conquer.</li>
+         * </ul>
+         * Enforces {@link ParseOptions} {@code maxNumberLength} and
+         * {@code maxNumberScale} before allocating, returning {@code null}
+         * without advancing the cursor on non-canonical or over-limit input.
          *
          * @return the decoded decimal, or null to fall back
          */
@@ -3833,18 +3841,22 @@ public final class JqValues {
                 if (++p >= e) return null;
             }
             int intStart = p;
+            int fastIntEnd = Math.min(e, intStart + 18);
             long acc = 0;
-            while (p < e) {
+            while (p < fastIntEnd) {
                 int digit = d[p] - '0';
                 if (Integer.compareUnsigned(digit, 9) > 0) break;
                 acc = acc * 10 + digit;
                 p++;
             }
+            if (p == fastIntEnd && p < e && Integer.compareUnsigned(d[p] - '0', 9) <= 0) {
+                if (d[intStart] == '0') return null;
+                return BigNumberBytes.readBigDecimalDigitsSlow(r, start, neg, intStart, -1, p);
+            }
             int intDigits = p - intStart;
             if (intDigits == 0 || (intDigits > 1 && d[intStart] == '0')) return null;
             byte sep = p < e ? d[p] : 0;
             if (sep != '.' && sep != 'e' && sep != 'E') {
-                if (intDigits > 18) return null;
                 if (!withinNumberLimits(r, start, p, 0L)) return null;
                 r.pos = p;
                 if (neg && acc == 0) return java.math.BigDecimal.valueOf(-0.0);
@@ -3852,19 +3864,21 @@ public final class JqValues {
             }
             int fracCount = 0;
             if (sep == '.') {
-                p++;
+                int dotPos = p++;
                 int fracStart = p;
-                while (p < e) {
+                int fastFracEnd = Math.min(e, fracStart + (18 - intDigits));
+                while (p < fastFracEnd) {
                     int digit = d[p] - '0';
                     if (Integer.compareUnsigned(digit, 9) > 0) break;
                     acc = acc * 10 + digit;
                     p++;
                 }
+                if (p == fastFracEnd && p < e && Integer.compareUnsigned(d[p] - '0', 9) <= 0) {
+                    return BigNumberBytes.readBigDecimalDigitsSlow(r, start, neg, intStart, dotPos, p);
+                }
                 fracCount = p - fracStart;
                 if (fracCount == 0) return null;
             }
-            int totalDigits = intDigits + fracCount;
-            if (totalDigits > 18) return null;
             int expValue = 0;
             if (p < e && (d[p] == 'e' || d[p] == 'E')) {
                 p++;
@@ -3890,13 +3904,67 @@ public final class JqValues {
                     p++;
                 }
                 int expDigits = p - expStart;
-                if (expDigits == 0 || expDigits > 9) return null;
+                if (expDigits == 0) return null;
+                if (expDigits > 9) return BigNumberBytes.readBigDecimalSlow(r, start);
                 if (expNegative) expValue = -expValue;
             }
-            int scale = fracCount - expValue;
-            if (!withinNumberLimits(r, start, p, scale)) return null;
+            long scaleLong = (long) fracCount - expValue;
+            if (!withinNumberLimits(r, start, p, scaleLong)) return null;
+            if (scaleLong < Integer.MIN_VALUE || scaleLong > Integer.MAX_VALUE) return null;
             r.pos = p;
-            return java.math.BigDecimal.valueOf(neg ? -acc : acc, scale);
+            return java.math.BigDecimal.valueOf(neg ? -acc : acc, (int) scaleLong);
+        }
+
+        /**
+         * Decode a canonical JSON integer directly into a {@link java.math.BigInteger}
+         * across arbitrary precision without intermediate {@code char[]}/{@link String}
+         * allocation (issue #356):
+         * <ul>
+         *   <li>1–18 digits: inline {@code BigInteger.valueOf(long)}.</li>
+         *   <li>19–36 digits: 128-bit fast path via {@link BigNumberBytes}.</li>
+         *   <li>37–308 digits: 128-byte pooled magnitude buffer.</li>
+         *   <li>&gt; 308 digits: {@code O(n^1.5)} divide-and-conquer.</li>
+         * </ul>
+         * Returns {@code null} without advancing the cursor on decimals/exponents
+         * (e.g. {@code 3.0}, {@code 1e20}), non-canonical forms, or tokens
+         * exceeding {@link ParseOptions#maxNumberLength()}.
+         *
+         * @return the decoded integer, or null to fall back
+         */
+        public java.math.BigInteger readBigInteger() {
+            JsonByteReader r = this.r;
+            byte[] d = r.data;
+            int e = r.end;
+            int start = r.pos;
+            int p = start;
+            if (p >= e) return null;
+            boolean neg = false;
+            if (d[p] == '-') {
+                neg = true;
+                if (++p >= e) return null;
+            }
+            int intStart = p;
+            int fastEnd = Math.min(e, intStart + 18);
+            long acc = 0;
+            while (p < fastEnd) {
+                int digit = d[p] - '0';
+                if (Integer.compareUnsigned(digit, 9) > 0) break;
+                acc = acc * 10 + digit;
+                p++;
+            }
+            if (p == fastEnd && p < e && Integer.compareUnsigned(d[p] - '0', 9) <= 0) {
+                if (d[intStart] == '0') return null;
+                return BigNumberBytes.readBigIntegerSlow(r, start, neg, intStart, p);
+            }
+            int intDigits = p - intStart;
+            if (intDigits == 0 || (intDigits > 1 && d[intStart] == '0')) return null;
+            if (p < e) {
+                byte sep = d[p];
+                if (sep == '.' || sep == 'e' || sep == 'E') return null;
+            }
+            if (!withinNumberLimits(r, start, p, 0L)) return null;
+            r.pos = p;
+            return java.math.BigInteger.valueOf(neg ? -acc : acc);
         }
 
         /**
@@ -7138,8 +7206,9 @@ public final class JqValues {
         }
         long fracPart = 0;
         int fracCount = 0;
+        int dotPos = -1;
         if (sep == '.') {
-            p++;
+            dotPos = p++;
             while (p < e) {
                 int digit = d[p] - '0';
                 if (Integer.compareUnsigned(digit, 9) > 0) break;
@@ -7152,6 +7221,7 @@ public final class JqValues {
                 throw strictError(r, "Invalid number");
             }
         }
+        int numEnd = p;
 
         int expValue = 0;
         int expCount = 0;
@@ -7263,6 +7333,18 @@ public final class JqValues {
             if (n != 0L || !negative) {
                 return JqNumber.of(BigDecimal.valueOf(negative ? -n : n, (int) decimalScale), true);
             }
+        }
+
+        // Byte-direct 19-36 / 37-308 / >308 O(n^1.5) BigDecimal path (issue #356):
+        // eliminates char[] copy and JDK's O(n^2) new BigDecimal(char[]) for all
+        // well-formed high-precision decimals whose scale fits in int.
+        if (intDigitCount > 0 && (dotPos < 0 || fracCount > 0)
+                && (!hasExp || expCount > 0)
+                && decimalScale >= Integer.MIN_VALUE && decimalScale <= Integer.MAX_VALUE) {
+            return JqNumber.of(
+                    BigNumberBytes.parseBigDecimalRange(
+                            d, intStart, dotPos, numEnd, negative, (int) decimalScale),
+                    true);
         }
 
         return parseNumberFallback(d, start, p, true, negative);

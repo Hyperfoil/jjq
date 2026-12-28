@@ -273,14 +273,12 @@ class DirectReaderGenerationTest {
                         + "\"ratio\":-0.0}"));
         assertEquals(new FlatDoubles("a", -0.0, null, 0.5f, null),
                 readDirect(reader, "{\"name\":\"a\",\"score\":-0,\"ratio\":0.5}"));
-        // 16 total digits and 19-digit integers fall back; the oracle binds them.
-        Outcome sixteen = assertFallback(reader,
-                "{\"name\":\"a\",\"score\":1.234567890123456}");
-        assertEquals(new FlatDoubles("a", 1.234567890123456, null, 0.0f, null), sixteen.value());
-        Outcome nineteen = assertFallback(reader,
-                "{\"name\":\"a\",\"score\":1234567890123456789}");
+        // 16 total digits and 19-digit integers complete directly via the
+        // widened Clinger / Moderate Path double parser (issue #355).
+        assertEquals(new FlatDoubles("a", 1.234567890123456, null, 0.0f, null),
+                readDirect(reader, "{\"name\":\"a\",\"score\":1.234567890123456}"));
         assertEquals(new FlatDoubles("a", (double) 1234567890123456789L, null, 0.0f, null),
-                nineteen.value());
+                readDirect(reader, "{\"name\":\"a\",\"score\":1234567890123456789}"));
         // String-for-number coercion and non-canonical grammar fall back.
         assertFallback(reader, "{\"name\":\"a\",\"score\":\"98.5\"}");
         assertFallback(reader, "{\"name\":\"a\",\"score\":01.5}");
