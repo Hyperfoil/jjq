@@ -1327,7 +1327,7 @@ public final class JqValues {
         int hint = structuralSizeHint(value);
         if (hint > SERIALIZE_BUFFER_MAX_RETAINED) {
             // Exceeds pool retention cap — pre-size a transient buffer while
-            // reusing the pooled ByteOutput's warm charScratch/numberScratch.
+            // reusing the pooled ByteOutput's warm charScratch.
             byte[] target = new byte[withHintHeadroom(hint)];
             ByteOutput out = BYTE_SERIALIZER_BUFFER.acquireExclusive();
             byte[] saved = out.swapBuffer(target);
@@ -1416,7 +1416,7 @@ public final class JqValues {
         if (hint > SERIALIZE_BUFFER_INIT) {
             // Programmatic container above the default 8 KB pooled size (issue #331):
             // swap in a pre-sized caller-owned array so we reuse the pooled ByteOutput's
-            // warm charScratch/numberScratch, skip repeated doublings and the final
+            // warm charScratch, skip repeated doublings and the final
             // Arrays.copyOf, and keep the thread's small pooled buffer intact.
             byte[] target = new byte[withHintHeadroom(hint)];
             ByteOutput out = BYTE_SERIALIZER_BUFFER.acquireExclusive();

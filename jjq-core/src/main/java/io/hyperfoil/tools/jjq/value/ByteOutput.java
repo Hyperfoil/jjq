@@ -169,9 +169,9 @@ public final class ByteOutput {
     }
 
     /**
-     * Swap the backing array for a caller-owned target while keeping retained
-     * scratches ({@code charScratch}, {@code numberScratch}) warm; returns the
-     * previous backing array for {@link #restoreBuffer(byte[])}.
+     * Swap the backing array for a caller-owned target while keeping the retained
+     * {@code charScratch} warm; returns the previous backing array for
+     * {@link #restoreBuffer(byte[])}.
      */
     byte[] swapBuffer(byte[] target) {
         byte[] prev = this.buf;
@@ -189,7 +189,7 @@ public final class ByteOutput {
     /**
      * Detach an oversized backing array handed off zero-copy to a caller,
      * replacing {@code buf} with a zero-length sentinel so this
-     * {@code ByteOutput} (and its warm {@code charScratch}/{@code numberScratch})
+     * {@code ByteOutput} (and its warm {@code charScratch})
      * stays pooled without allocating an eager replacement buffer.
      */
     void detachBuffer() {
@@ -492,86 +492,32 @@ public final class ByteOutput {
         long asLong = (long) d;
         if ((double) asLong == d) {
             writeLong(asLong);
-        } else if ((d > 1e-3 && d < 1e15) || (d < -1e-3 && d > -1e15)) {
-            writeFractionalDouble(d);
-        } else {
-            writeAsciiString(java.math.BigDecimal.valueOf(d).stripTrailingZeros().toPlainString());
+            return;
         }
+        FloatDecimalBytes.writeJqFractionalOrLargeDouble(this, d);
     }
 
     /**
      * Write a double using Java's standard decimal spelling ({@link Double#toString(double)},
-     * preserving {@code .0} on whole numbers for JSON-B parity) without allocating a String.
-     * Non-finite values render as {@code null}.
+     * preserving {@code .0} on whole numbers for JSON-B parity) directly into {@code buf}
+     * without allocating. Non-finite values render as {@code null}.
      *
      * @param d the double to write
      */
     public void writeJavaDouble(double d) {
-        if (!Double.isFinite(d)) {
-            writeNull();
-            return;
-        }
-        writeFractionalDouble(d);
+        FloatDecimalBytes.writeJavaDouble(this, d);
     }
 
     /**
      * Write a float using JSON-B's decimal spelling ({@link Float#toString(float)} for
-     * non-scientific values, matching {@code new BigDecimal(Float.toString(f)).toString()}
-     * without allocating on the common path). Non-finite values render as {@code null}.
+     * {@code 0f} and {@code [1e-3f, 1e7f)}, matching
+     * {@code new BigDecimal(Float.toString(f)).toString()} outside that range) directly
+     * into {@code buf} without allocating. Non-finite values render as {@code null}.
      *
      * @param f the float to write
      */
     public void writeJavaFloat(float f) {
-        if (!Float.isFinite(f)) {
-            writeNull();
-            return;
-        }
-        float abs = Math.abs(f);
-        if (f == 0f || (abs >= 1e-3f && abs < 1e7f)) {
-            StringBuilder number = numberScratch;
-            if (number == null) {
-                numberScratch = number = new StringBuilder(32);
-            }
-            number.setLength(0);
-            number.append(f);
-            int length = number.length();
-            ensureCapacity(length);
-            byte[] dst = buf;
-            int p = pos;
-            for (int i = 0; i < length; i++) {
-                dst[p++] = (byte) number.charAt(i);
-            }
-            pos = p;
-        } else {
-            writeAsciiString(new java.math.BigDecimal(Float.toString(f)).toString());
-        }
-    }
-
-    /** Retained builder for fractional-double text (lazily created). */
-    private StringBuilder numberScratch;
-
-    /**
-     * Fractional doubles without a per-value String allocation — the
-     * CharOutput lesson: the builder's {@code append(double)} formats
-     * digits directly into its internal array (the same DoubleToDecimal
-     * run Double.toString uses), and the short charAt copy mirrors
-     * {@link #writeAsciiString}'s loop for values under 64 chars.
-     */
-    private void writeFractionalDouble(double d) {
-        StringBuilder number = numberScratch;
-        if (number == null) {
-            numberScratch = number = new StringBuilder(32);
-        }
-        number.setLength(0);
-        number.append(d);
-        int length = number.length();
-        ensureCapacity(length);
-        byte[] dst = buf;
-        int p = pos;
-        for (int i = 0; i < length; i++) {
-            dst[p++] = (byte) number.charAt(i);
-        }
-        pos = p;
+        FloatDecimalBytes.writeJavaFloat(this, f);
     }
 
     // --- Long to ASCII digits ---
@@ -1682,7 +1628,7 @@ public final class ByteOutput {
     }
 
     /** Ensure room for at least {@code needed} additional bytes at the current position. */
-    private void ensureCapacity(int needed) {
+    void ensureCapacity(int needed) {
         if (pos + needed > buf.length) {
             grow(needed);
         }
