@@ -668,18 +668,7 @@ public final class JqNumber implements JqValue {
             appendDoubleBytes(out, rawDouble());
             return;
         }
-        BigDecimal stripped = decimalVal.stripTrailingZeros();
-        if (stripped.scale() <= 0) {
-            if (stripped.scale() < -20) {
-                out.writeAsciiString(stripped.toString());
-            } else {
-                out.writeAsciiString(stripped.toBigInteger().toString());
-            }
-        } else if (stripped.scale() > 20) {
-            out.writeAsciiString(stripped.toString());
-        } else {
-            out.writeAsciiString(stripped.toPlainString());
-        }
+        out.writeBigDecimal(decimalVal);
     }
 
     private static void appendDoubleBytes(ByteOutput out, double d) {

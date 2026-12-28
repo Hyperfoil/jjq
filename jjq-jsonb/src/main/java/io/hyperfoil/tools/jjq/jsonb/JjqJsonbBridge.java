@@ -2367,6 +2367,14 @@ public final class JjqJsonbBridge extends JsonbAnnotationBridge {
         }
 
         @Override
+        public boolean supportsSerialization() {
+            // Serialization is handled directly via preserveFloatingDecimal()
+            // (ByteOutput.writeJavaBigDecimal / TypeConverter.toJqValue) so
+            // BigDecimal fields and collections bypass JqNumber allocation (#351).
+            return false;
+        }
+
+        @Override
         public Object fromJqValue(JqValue value) {
             if (value == null || value instanceof JqNull) {
                 if (type == float.class) return 0f;

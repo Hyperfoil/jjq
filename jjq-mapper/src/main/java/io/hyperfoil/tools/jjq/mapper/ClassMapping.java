@@ -245,7 +245,7 @@ final class ClassMapping<T> implements Mapping<T> {
                 if (field.isIgnored() || field.skipSerialize()) continue;
                 ser.add(field);
                 if (field.inclusion() != JqInclude.Include.ALWAYS) allAlways = false;
-                if (flat && (field.hasCustomConverter() || !isFlatScalarKind(field.conversionKind()))) {
+                if (flat && (field.hasSerializingCustomConverter() || !isFlatScalarKind(field.conversionKind()))) {
                     flat = false;
                 }
             }
@@ -3223,7 +3223,7 @@ final class ClassMapping<T> implements Mapping<T> {
             else out.writeUTF8(value.toString());
             return;
         }
-        if (field.hasCustomConverter() || (field.hasFormatter() && value != null)
+        if (field.hasSerializingCustomConverter() || (field.hasFormatter() && value != null)
                 || field.isStringShaped() || field.conversionKind() == TypeConverter.Kind.ENUM
                 || (mapper.hasRegisteredConverters()
                         && mapper.registeredConverter(field.type()) != null)
@@ -3300,7 +3300,18 @@ final class ClassMapping<T> implements Mapping<T> {
                     else out.writeNull();
                 }
             }
-            case ARRAY, BIG_DECIMAL, BIG_INTEGER ->
+            case BIG_DECIMAL -> {
+                if (value == null) out.writeNull();
+                else if (mapper.hasBigDecimalOverride()) TypeConverter.toJqValue(value, mapper).appendToBytes(out);
+                else if (mapper.preserveFloatingDecimal()) out.writeJavaBigDecimal((java.math.BigDecimal) value);
+                else out.writeBigDecimal((java.math.BigDecimal) value);
+            }
+            case BIG_INTEGER -> {
+                if (value == null) out.writeNull();
+                else if (mapper.hasBigIntegerOverride()) TypeConverter.toJqValue(value, mapper).appendToBytes(out);
+                else out.writeBigInteger((java.math.BigInteger) value);
+            }
+            case ARRAY ->
                 TypeConverter.toJqValue(value, mapper).appendToBytes(out);
             default -> field.toJqValue(value, mapper).appendToBytes(out);
         }
@@ -3313,7 +3324,7 @@ final class ClassMapping<T> implements Mapping<T> {
             else sb.append(value);
             return;
         }
-        if (field.hasCustomConverter() || (field.hasFormatter() && value != null)
+        if (field.hasSerializingCustomConverter() || (field.hasFormatter() && value != null)
                 || field.isStringShaped() || field.conversionKind() == TypeConverter.Kind.ENUM
                 || (mapper.hasRegisteredConverters()
                         && mapper.registeredConverter(field.type()) != null)
@@ -3380,7 +3391,18 @@ final class ClassMapping<T> implements Mapping<T> {
                     else sb.append("null");
                 }
             }
-            case ARRAY, BIG_DECIMAL, BIG_INTEGER ->
+            case BIG_DECIMAL -> {
+                if (value == null) sb.append("null");
+                else if (mapper.hasBigDecimalOverride()) TypeConverter.toJqValue(value, mapper).appendTo(sb);
+                else if (mapper.preserveFloatingDecimal()) sb.append(value.toString());
+                else JqValues.appendJsonDecimal(sb, (java.math.BigDecimal) value);
+            }
+            case BIG_INTEGER -> {
+                if (value == null) sb.append("null");
+                else if (mapper.hasBigIntegerOverride()) TypeConverter.toJqValue(value, mapper).appendTo(sb);
+                else sb.append(value.toString());
+            }
+            case ARRAY ->
                 TypeConverter.toJqValue(value, mapper).appendTo(sb);
             default -> field.toJqValue(value, mapper).appendTo(sb);
         }

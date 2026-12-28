@@ -715,17 +715,38 @@ public final class JqValues {
     /**
      * Append a {@link java.math.BigDecimal} as JSON bytes.
      * Null renders as the JSON literal {@code null}. Non-null values use
-     * {@link JqNumber} formatting, matching tree serialization exactly.
+     * {@link JqNumber} formatting, matching tree serialization exactly without
+     * intermediate {@link JqNumber} or {@link String} allocation (issue #351).
      *
      * @param out the target byte buffer
      * @param value the decimal to write (may be null)
      */
     public static void appendJsonDecimal(ByteOutput out, java.math.BigDecimal value) {
-        if (value == null) {
-            out.writeNull();
-            return;
-        }
-        JqNumber.of(value).appendToBytes(out);
+        out.writeBigDecimal(value);
+    }
+
+    /**
+     * Append a {@link java.math.BigDecimal} as JSON bytes preserving its scale
+     * (matching {@link java.math.BigDecimal#toString()} for JSON-B parity).
+     * Null renders as the JSON literal {@code null}.
+     *
+     * @param out the target byte buffer
+     * @param value the decimal to write (may be null)
+     */
+    public static void appendJavaDecimal(ByteOutput out, java.math.BigDecimal value) {
+        out.writeJavaBigDecimal(value);
+    }
+
+    /**
+     * Append a {@link java.math.BigInteger} as JSON bytes directly without
+     * intermediate {@link String} or {@link JqNumber} allocation (issue #351).
+     * Null renders as the JSON literal {@code null}.
+     *
+     * @param out the target byte buffer
+     * @param value the integer to write (may be null)
+     */
+    public static void appendJsonBigInteger(ByteOutput out, java.math.BigInteger value) {
+        out.writeBigInteger(value);
     }
 
     /**

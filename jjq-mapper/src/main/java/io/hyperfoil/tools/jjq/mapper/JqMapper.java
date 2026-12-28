@@ -187,6 +187,8 @@ public final class JqMapper {
     private static final int ELEM_BYTE = 9;
     private static final int ELEM_COLLECTION = 10;
     private static final int ELEM_MAP = 11;
+    private static final int ELEM_BIG_DECIMAL = 12;
+    private static final int ELEM_BIG_INTEGER = 13;
 
     private static final int BIT_STRING = 1 << 0;
     private static final int BIT_INT = 1 << 1;
@@ -196,6 +198,8 @@ public final class JqMapper {
     private static final int BIT_FLOAT = 1 << 5;
     private static final int BIT_SHORT = 1 << 6;
     private static final int BIT_BYTE = 1 << 7;
+    private static final int BIT_BIG_DECIMAL = 1 << 8;
+    private static final int BIT_BIG_INTEGER = 1 << 9;
     // Resolved @JsonValue/@JsonCreator handlers per enum class (empty = none present).
     private final ConcurrentHashMap<Class<?>, Optional<TypeConverter.EnumHandlers>> enumHandlers =
             new ConcurrentHashMap<>();
@@ -3423,7 +3427,17 @@ public final class JqMapper {
         if (hasTypeOverrideFor(Float.class)) mask |= BIT_FLOAT;
         if (hasTypeOverrideFor(Short.class)) mask |= BIT_SHORT;
         if (hasTypeOverrideFor(Byte.class)) mask |= BIT_BYTE;
+        if (hasTypeOverrideFor(java.math.BigDecimal.class)) mask |= BIT_BIG_DECIMAL;
+        if (hasTypeOverrideFor(java.math.BigInteger.class)) mask |= BIT_BIG_INTEGER;
         return mask;
+    }
+
+    boolean hasBigDecimalOverride() {
+        return (scalarOverrideMask & BIT_BIG_DECIMAL) != 0;
+    }
+
+    boolean hasBigIntegerOverride() {
+        return (scalarOverrideMask & BIT_BIG_INTEGER) != 0;
     }
 
     /**
@@ -3452,6 +3466,8 @@ public final class JqMapper {
         if (cls == Float.class) return (scalarOverrideMask & BIT_FLOAT) == 0 ? ELEM_FLOAT : ELEM_FALLBACK;
         if (cls == Short.class) return (scalarOverrideMask & BIT_SHORT) == 0 ? ELEM_SHORT : ELEM_FALLBACK;
         if (cls == Byte.class) return (scalarOverrideMask & BIT_BYTE) == 0 ? ELEM_BYTE : ELEM_FALLBACK;
+        if (cls == java.math.BigDecimal.class) return (scalarOverrideMask & BIT_BIG_DECIMAL) == 0 ? ELEM_BIG_DECIMAL : ELEM_FALLBACK;
+        if (cls == java.math.BigInteger.class) return (scalarOverrideMask & BIT_BIG_INTEGER) == 0 ? ELEM_BIG_INTEGER : ELEM_FALLBACK;
         return ELEM_FALLBACK;
     }
 
@@ -3906,6 +3922,11 @@ public final class JqMapper {
             }
             case ELEM_SHORT -> out.writeLong((Short) element);
             case ELEM_BYTE -> out.writeLong((Byte) element);
+            case ELEM_BIG_DECIMAL -> {
+                if (preserveFloatingDecimal) out.writeJavaBigDecimal((java.math.BigDecimal) element);
+                else out.writeBigDecimal((java.math.BigDecimal) element);
+            }
+            case ELEM_BIG_INTEGER -> out.writeBigInteger((java.math.BigInteger) element);
             case ELEM_COLLECTION -> appendJsonArrayBytes((java.util.Collection<?>) element, out);
             case ELEM_MAP -> appendJsonMapBytes((java.util.Map<?, ?>) element, out);
             default -> TypeConverter.toJqValue(element, this).appendToBytes(out);
@@ -3941,6 +3962,11 @@ public final class JqMapper {
             }
             case ELEM_SHORT -> sb.append((short) (Short) element);
             case ELEM_BYTE -> sb.append((byte) (Byte) element);
+            case ELEM_BIG_DECIMAL -> {
+                if (preserveFloatingDecimal) sb.append(element.toString());
+                else JqValues.appendJsonDecimal(sb, (java.math.BigDecimal) element);
+            }
+            case ELEM_BIG_INTEGER -> sb.append(element.toString());
             case ELEM_COLLECTION -> appendJsonArray((java.util.Collection<?>) element, sb);
             case ELEM_MAP -> appendJsonMap((java.util.Map<?, ?>) element, sb);
             default -> TypeConverter.toJqValue(element, this).appendTo(sb);
@@ -3976,6 +4002,11 @@ public final class JqMapper {
             }
             case ELEM_SHORT -> out.append((int) (Short) element);
             case ELEM_BYTE -> out.append((int) (Byte) element);
+            case ELEM_BIG_DECIMAL -> {
+                if (preserveFloatingDecimal) out.append(element.toString());
+                else JqValues.appendJsonDecimal(out, (java.math.BigDecimal) element);
+            }
+            case ELEM_BIG_INTEGER -> out.append(element.toString());
             case ELEM_COLLECTION -> appendJsonArray((java.util.Collection<?>) element, out);
             case ELEM_MAP -> appendJsonMap((java.util.Map<?, ?>) element, out);
             default -> TypeConverter.toJqValue(element, this).appendTo(out);
@@ -6020,6 +6051,15 @@ public final class JqMapper {
             }
             if (value instanceof java.util.Map<?, ?> m && !hasTypeOverrideFor(cls)) {
                 appendJsonMapBytesInner(m, out);
+                return;
+            }
+            if (value instanceof java.math.BigDecimal bd && (scalarOverrideMask & BIT_BIG_DECIMAL) == 0) {
+                if (preserveFloatingDecimal) out.writeJavaBigDecimal(bd);
+                else out.writeBigDecimal(bd);
+                return;
+            }
+            if (value instanceof java.math.BigInteger bi && (scalarOverrideMask & BIT_BIG_INTEGER) == 0) {
+                out.writeBigInteger(bi);
                 return;
             }
             TypeConverter.toJqValue(value, this).appendToBytes(out);

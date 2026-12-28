@@ -2725,6 +2725,9 @@ public final class TypeConverter {
             return JqNumber.of(atomic.get());
         }
         if (mapper != null && mapper.preserveFloatingDecimal()) {
+            if (value instanceof BigDecimal bd) {
+                return JqNumber.ofWire(bd, bd.toString());
+            }
             if (value instanceof Double d) {
                 if (!Double.isFinite(d)) return JqNull.NULL;
                 String text = Double.toString(d);

@@ -1806,7 +1806,7 @@ final class MappingCodeGenerator {
             case "java.math.BigDecimal" ->
                 line = values + ".appendJsonDecimal(_out, " + expr + ");";
             case "java.math.BigInteger" ->
-                line = "if (" + expr + " == null) _out.writeNull(); else _out.writeAsciiString(" + expr + ".toString());";
+                line = values + ".appendJsonBigInteger(_out, " + expr + ");";
             default -> {
                 if (elementType.equals("io.hyperfoil.tools.jjq.value.JqValue")
                         || elementType.equals("JqValue")
@@ -2228,9 +2228,8 @@ final class MappingCodeGenerator {
                 sb.append("        io.hyperfoil.tools.jjq.value.JqValues.appendJsonBoolean(_out, ").append(accessor).append(");\n");
             case "java.math.BigDecimal" ->
                 sb.append("        io.hyperfoil.tools.jjq.value.JqValues.appendJsonDecimal(_out, ").append(accessor).append(");\n");
-            case "java.math.BigInteger" -> {
-                sb.append("        if (").append(accessor).append(" == null) _out.writeNull(); else _out.writeAsciiString(").append(accessor).append(".toString());\n");
-            }
+            case "java.math.BigInteger" ->
+                sb.append("        io.hyperfoil.tools.jjq.value.JqValues.appendJsonBigInteger(_out, ").append(accessor).append(");\n");
             case "java.util.UUID", "java.net.URI", "java.net.URL" ->
                 sb.append("        io.hyperfoil.tools.jjq.value.JqValues.appendJsonString(_out, ").append(accessor).append(" == null ? null : ").append(accessor).append(".toString());\n");
             case "java.time.Instant", "java.time.LocalDate", "java.time.LocalTime",

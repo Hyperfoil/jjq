@@ -91,7 +91,7 @@ public final class SerializationSchema {
         List<Field> outFields = new ArrayList<>(serFields.length);
         for (FieldMapping fm : serFields) {
             if (fm.isIgnored() || fm.skipSerialize()) continue;
-            if (fm.hasCustomConverter() || fm.hasFormatter() || fm.isStringShaped()
+            if (fm.hasSerializingCustomConverter() || fm.hasFormatter() || fm.isStringShaped()
                     || fm.isRawValue() || fm.isGeneric()
                     || fm.views() != null || fm.unwrapped() != null) {
                 return ineligible(type, mapper);
@@ -106,8 +106,11 @@ public final class SerializationSchema {
             if (mapper.hasRegisteredConverters() && mapper.registeredConverter(fm.type()) != null) {
                 return ineligible(type, mapper);
             }
-            if (mapper.hasBridgeTypeConverters() && mapper.bridgeTypeConverterFor(fm.type()) != null) {
-                return ineligible(type, mapper);
+            if (mapper.hasBridgeTypeConverters()) {
+                ValueConverter<?> bc = mapper.bridgeTypeConverterFor(fm.type());
+                if (bc != null && bc.supportsSerialization()) {
+                    return ineligible(type, mapper);
+                }
             }
             if (io.hyperfoil.tools.jjq.value.JqValues.cleanUtf8Key(fm.jsonName()) == null) {
                 return ineligible(type, mapper);
@@ -133,6 +136,7 @@ public final class SerializationSchema {
     private static boolean isSupportedKind(TypeConverter.Kind kind) {
         return switch (kind) {
             case STRING, BOOLEAN, INT, LONG, SHORT, BYTE, DOUBLE, FLOAT, CHAR,
+                 BIG_DECIMAL, BIG_INTEGER,
                  INSTANT, LOCAL_DATE, LOCAL_TIME, LOCAL_DATE_TIME,
                  OFFSET_DATE_TIME, ZONED_DATE_TIME, YEAR, YEAR_MONTH,
                  MONTH_DAY, OFFSET_TIME, UUID, DURATION, PERIOD,

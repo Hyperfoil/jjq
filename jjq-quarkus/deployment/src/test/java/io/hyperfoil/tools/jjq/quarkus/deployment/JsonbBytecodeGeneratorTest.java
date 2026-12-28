@@ -12,6 +12,8 @@ import org.junit.jupiter.api.Test;
 
 import java.lang.reflect.ParameterizedType;
 import java.lang.reflect.Type;
+import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.time.LocalDate;
 import java.util.ArrayList;
@@ -62,6 +64,8 @@ class JsonbBytecodeGeneratorTest {
         private char grade;
         private LocalDate date;
         private UUID uuid;
+        private BigDecimal amount;
+        private BigInteger bigCount;
         private Optional<String> maybe;
         private List<String> tags;
         private Map<String, Integer> counts;
@@ -92,6 +96,10 @@ class JsonbBytecodeGeneratorTest {
         public void setDate(LocalDate date) { this.date = date; }
         public UUID getUuid() { return uuid; }
         public void setUuid(UUID uuid) { this.uuid = uuid; }
+        public BigDecimal getAmount() { return amount; }
+        public void setAmount(BigDecimal amount) { this.amount = amount; }
+        public BigInteger getBigCount() { return bigCount; }
+        public void setBigCount(BigInteger bigCount) { this.bigCount = bigCount; }
         public Optional<String> getMaybe() { return maybe; }
         public void setMaybe(Optional<String> maybe) { this.maybe = maybe; }
         public List<String> getTags() { return tags; }
@@ -293,6 +301,8 @@ class JsonbBytecodeGeneratorTest {
             rich.setGrade('A');
             rich.setDate(LocalDate.of(2026, 12, 17));
             rich.setUuid(UUID.fromString("123e4567-e89b-12d3-a456-426614174000"));
+            rich.setAmount(new BigDecimal("12.50"));
+            rich.setBigCount(new BigInteger("1234567890123456789012345"));
             rich.setMaybe(Optional.of("present"));
             rich.setTags(List.of("t1", "t2"));
             rich.setCounts(Map.of("k", 9));
@@ -306,6 +316,8 @@ class JsonbBytecodeGeneratorTest {
             assertEquals(expectedRich, jsonb.toJson(rich));
             assertTrue(richBytesJson.contains("\"ratio\":1.0"));
             assertTrue(richBytesJson.contains("\"score\":2.0"));
+            assertTrue(richBytesJson.contains("\"amount\":12.50"));
+            assertTrue(richBytesJson.contains("\"bigCount\":1234567890123456789012345"));
             assertTrue(richBytesJson.contains("\"veryLongJsonPropertyNameExceedingSixteenBytes\":\"long-val\""));
 
             // Absent Optional omitted in NON_NULL mode

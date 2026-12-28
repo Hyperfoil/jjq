@@ -4,6 +4,8 @@ import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
+import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.nio.ByteOrder;
 import java.util.Arrays;
 import java.util.Objects;
@@ -599,6 +601,14 @@ public final class ByteOutput {
         if (neg) {
             b[start] = '-';
         }
+        writePositiveLongAt(b, end, v);
+    }
+
+    /**
+     * Write the exact base-10 digits of a positive {@code long} backward ending at {@code end}.
+     * Caller guarantees {@code v > 0} and capacity for {@code longDigitCount(v)} bytes.
+     */
+    private static void writePositiveLongAt(byte[] b, int end, long v) {
         // Paired emission, backward: one division by 100 and one 16-bit store per two digits.
         // Long arithmetic throughout — an int cast would overflow past
         // ~2^31, and the pair remainder past ~10^11.
@@ -615,6 +625,447 @@ public final class ByteOutput {
         } else {
             b[end - 1] = (byte) ('0' + v);
         }
+    }
+
+    // --- BigInteger / BigDecimal direct serialization (issue #351) ---
+
+    private static final BigInteger TEN_18 = BigInteger.valueOf(1_000_000_000_000_000_000L);
+    private static final int MAX_POW10_SQUARE_INDEX = 25; // 18 << 25 = 603,979,776 digits
+
+    /** Cached squares {@code 10^(18 * 2^k)} for balanced divide-and-conquer BigInteger emission. */
+    private static volatile BigInteger[] pow10Squares = initPow10Squares();
+
+    private static BigInteger[] initPow10Squares() {
+        BigInteger[] arr = new BigInteger[5]; // 10^18 .. 10^288 (~250 B total)
+        arr[0] = TEN_18;
+        for (int i = 1; i < arr.length; i++) {
+            arr[i] = arr[i - 1].multiply(arr[i - 1]);
+        }
+        return arr;
+    }
+
+    private static BigInteger pow10Square(int k) {
+        BigInteger[] cur = pow10Squares;
+        if (k < cur.length) {
+            return cur[k];
+        }
+        return growPow10Squares(k);
+    }
+
+    private static synchronized BigInteger growPow10Squares(int k) {
+        BigInteger[] cur = pow10Squares;
+        if (k < cur.length) {
+            return cur[k];
+        }
+        BigInteger[] next = Arrays.copyOf(cur, k + 1);
+        for (int i = cur.length; i <= k; i++) {
+            next[i] = next[i - 1].multiply(next[i - 1]);
+        }
+        pow10Squares = next;
+        return next[k];
+    }
+
+    /**
+     * Write a {@link BigInteger} as exact base-10 JSON digits directly into this
+     * buffer without intermediate {@link String} or {@link JqNumber} allocation.
+     * Null renders as {@code null}.
+     *
+     * @param value the integer to write (may be null)
+     */
+    public void writeBigInteger(BigInteger value) {
+        if (value == null) {
+            writeNull();
+            return;
+        }
+        if (value.bitLength() < 64) {
+            writeLong(value.longValue());
+            return;
+        }
+        if (value.signum() < 0) {
+            writeByte('-');
+            value = value.negate();
+        }
+        writePositiveBigInteger(value);
+    }
+
+    /**
+     * Write a {@link BigDecimal} using jq's canonical formatting directly into
+     * this buffer without intermediate {@link JqNumber}, {@code stripTrailingZeros()},
+     * or {@link String} allocation on the compact path (issue #351).
+     *
+     * <p>Matches {@link JqNumber#of(BigDecimal)} serialization exactly: any zero
+     * renders as {@code 0}; trailing zeros are stripped; stripped scale in
+     * {@code [-20, 20]} renders in plain notation; outside {@code [-20, 20]}
+     * matches {@link BigDecimal#toString()}.</p>
+     *
+     * @param value the decimal to write (may be null)
+     */
+    public void writeBigDecimal(BigDecimal value) {
+        if (value == null) {
+            writeNull();
+            return;
+        }
+        int sign = value.signum();
+        if (sign == 0) {
+            writeByte('0');
+            return;
+        }
+        int scale = value.scale();
+        int prec = value.precision();
+        if (prec <= 18) {
+            // Compact BigDecimal: intCompact is guaranteed populated and != INFLATED.
+            // scaleByPowerOfTen(scale).longValue() avoids unscaledValue()'s BigInteger
+            // allocation and scalar-replaces under C2 escape analysis.
+            long unscaled = (scale == 0) ? value.longValue() : value.scaleByPowerOfTen(scale).longValue();
+            long abs = sign < 0 ? -unscaled : unscaled;
+            writeDecimalLong(sign < 0, abs, prec, scale, true, value);
+            return;
+        }
+        BigInteger unscaled = value.unscaledValue();
+        if (unscaled.bitLength() < 64) {
+            long u = unscaled.longValue();
+            if (u != Long.MIN_VALUE) {
+                long abs = sign < 0 ? -u : u;
+                writeDecimalLong(sign < 0, abs, prec, scale, true, value);
+                return;
+            }
+        }
+        writeDecimalLarge(sign < 0, sign < 0 ? unscaled.negate() : unscaled, scale, true, value);
+    }
+
+    /**
+     * Write a {@link BigDecimal} preserving its exact scale (matching
+     * {@link BigDecimal#toString()} for JSON-B parity) directly into this buffer
+     * without intermediate {@link JqNumber} or {@link String} allocation.
+     * Null renders as {@code null}.
+     *
+     * @param value the decimal to write (may be null)
+     */
+    public void writeJavaBigDecimal(BigDecimal value) {
+        if (value == null) {
+            writeNull();
+            return;
+        }
+        int sign = value.signum();
+        int scale = value.scale();
+        if (sign == 0) {
+            writeScaledZero(scale);
+            return;
+        }
+        int prec = value.precision();
+        if (prec <= 18) {
+            long unscaled = (scale == 0) ? value.longValue() : value.scaleByPowerOfTen(scale).longValue();
+            long abs = sign < 0 ? -unscaled : unscaled;
+            writeDecimalLong(sign < 0, abs, prec, scale, false, value);
+            return;
+        }
+        BigInteger unscaled = value.unscaledValue();
+        if (unscaled.bitLength() < 64) {
+            long u = unscaled.longValue();
+            if (u != Long.MIN_VALUE) {
+                long abs = sign < 0 ? -u : u;
+                writeDecimalLong(sign < 0, abs, prec, scale, false, value);
+                return;
+            }
+        }
+        writeDecimalLarge(sign < 0, sign < 0 ? unscaled.negate() : unscaled, scale, false, value);
+    }
+
+    /** Exact {@link BigDecimal#toString()} formatting for zero with arbitrary {@code scale}. */
+    private void writeScaledZero(int scale) {
+        if (scale == 0) {
+            writeByte('0');
+            return;
+        }
+        if (scale > 0 && scale <= 6) {
+            int total = 2 + scale;
+            ensureCapacity(total);
+            int p = pos;
+            byte[] b = buf;
+            pos = p + total;
+            b[p] = '0';
+            b[p + 1] = '.';
+            for (int i = 0; i < scale; i++) {
+                b[p + 2 + i] = '0';
+            }
+            return;
+        }
+        // Scientific zero: "0E+" / "0E-" + |-(long) scale|
+        long adj = -(long) scale;
+        long absExp = adj < 0 ? -adj : adj;
+        int expDigits = longDigitCount(absExp);
+        int total = 3 + expDigits;
+        ensureCapacity(total);
+        int p = pos;
+        byte[] b = buf;
+        pos = p + total;
+        Objects.checkFromIndexSize(p, total, b.length);
+        b[p] = '0';
+        b[p + 1] = 'E';
+        b[p + 2] = (byte) (adj >= 0 ? '+' : '-');
+        writePositiveLongAt(b, p + total, absExp);
+    }
+
+    /**
+     * Format a non-zero decimal whose magnitude fits in a positive {@code long}
+     * ({@code 1 <= abs <= Long.MAX_VALUE}) directly into {@code buf}.
+     */
+    private void writeDecimalLong(boolean neg, long abs, int prec, long scale,
+                                  boolean jqMode, BigDecimal original) {
+        if (jqMode) {
+            long q = abs / 10;
+            if (abs == q * 10) {
+                abs = q;
+                scale--;
+                prec--;
+                while (abs >= 100) {
+                    long q100 = abs / 100;
+                    if (abs != q100 * 100) {
+                        break;
+                    }
+                    abs = q100;
+                    scale -= 2;
+                    prec -= 2;
+                }
+                q = abs / 10;
+                if (abs == q * 10) {
+                    abs = q;
+                    scale--;
+                    prec--;
+                }
+                if (scale < Integer.MIN_VALUE) {
+                    // Match BigDecimal.stripTrailingZeros() scale underflow exception
+                    original.stripTrailingZeros();
+                }
+            }
+        }
+        long adj = -scale + (prec - 1);
+        if (jqMode ? (scale <= 0 && scale >= -20) : (scale == 0)) {
+            int tz = (int) (-scale);
+            int total = (neg ? 1 : 0) + prec + tz;
+            ensureCapacity(total);
+            int p = pos;
+            byte[] b = buf;
+            pos = p + total;
+            Objects.checkFromIndexSize(p, total, b.length);
+            if (neg) {
+                b[p++] = '-';
+            }
+            writePositiveLongAt(b, p + prec, abs);
+            if (tz > 0) {
+                int zStart = p + prec;
+                for (int i = 0; i < tz; i++) {
+                    b[zStart + i] = '0';
+                }
+            }
+            return;
+        }
+        if (scale > 0 && (adj >= -6 || (jqMode && scale <= 20))) {
+            int s = (int) scale;
+            if (s < prec) {
+                int intDigits = prec - s;
+                int total = (neg ? 1 : 0) + prec + 1;
+                ensureCapacity(total);
+                int p = pos;
+                byte[] b = buf;
+                pos = p + total;
+                Objects.checkFromIndexSize(p, total, b.length);
+                if (neg) {
+                    b[p++] = '-';
+                }
+                writePositiveLongAt(b, p + 1 + prec, abs);
+                for (int i = 0; i < intDigits; i++) {
+                    b[p + i] = b[p + i + 1];
+                }
+                b[p + intDigits] = '.';
+            } else {
+                int leadingZeros = s - prec;
+                int total = (neg ? 1 : 0) + 2 + leadingZeros + prec;
+                ensureCapacity(total);
+                int p = pos;
+                byte[] b = buf;
+                pos = p + total;
+                Objects.checkFromIndexSize(p, total, b.length);
+                if (neg) {
+                    b[p++] = '-';
+                }
+                b[p++] = '0';
+                b[p++] = '.';
+                for (int i = 0; i < leadingZeros; i++) {
+                    b[p++] = '0';
+                }
+                writePositiveLongAt(b, p + prec, abs);
+            }
+            return;
+        }
+        // Scientific notation: optional '-', first digit, optional '.' + remaining digits, 'E', sign, exp
+        long absExp = adj < 0 ? -adj : adj;
+        int expDigits = absExp == 0 ? 1 : longDigitCount(absExp);
+        int total = (neg ? 1 : 0) + prec + (prec > 1 ? 1 : 0) + 2 + expDigits;
+        ensureCapacity(total);
+        int p = pos;
+        byte[] b = buf;
+        pos = p + total;
+        Objects.checkFromIndexSize(p, total, b.length);
+        if (neg) {
+            b[p++] = '-';
+        }
+        if (prec == 1) {
+            b[p++] = (byte) ('0' + abs);
+        } else {
+            writePositiveLongAt(b, p + 1 + prec, abs);
+            b[p] = b[p + 1];
+            b[p + 1] = '.';
+            p += prec + 1;
+        }
+        b[p++] = 'E';
+        b[p++] = (byte) (adj >= 0 ? '+' : '-');
+        if (absExp == 0) {
+            b[p] = '0';
+        } else {
+            writePositiveLongAt(b, p + expDigits, absExp);
+        }
+    }
+
+    /**
+     * Format a non-zero decimal whose magnitude exceeds {@link Long#MAX_VALUE}
+     * directly into {@code buf} without creating an intermediate {@link String}.
+     */
+    private void writeDecimalLarge(boolean neg, BigInteger abs, long scale,
+                                   boolean jqMode, BigDecimal original) {
+        // Reserve maxDigits + 32 up front so buf never grows mid-number (safe under parkOnFirstGrow).
+        int maxDigits = (int) (((long) abs.bitLength() * 30103L) / 100000L) + 2;
+        ensureCapacity(maxDigits + 32);
+        if (neg) {
+            buf[pos++] = '-';
+        }
+        int digitStart = pos;
+        writePositiveBigInteger(abs);
+        int digitEnd = pos;
+        byte[] b = buf;
+        if (jqMode) {
+            while (digitEnd > digitStart && b[digitEnd - 1] == '0') {
+                digitEnd--;
+                scale--;
+            }
+            if (scale < Integer.MIN_VALUE) {
+                pos = neg ? digitStart - 1 : digitStart;
+                original.stripTrailingZeros();
+            }
+        }
+        int p = digitEnd - digitStart;
+        long adj = -scale + (p - 1);
+        if (jqMode ? (scale <= 0 && scale >= -20) : (scale == 0)) {
+            int tz = (int) (-scale);
+            if (tz > 0) {
+                Arrays.fill(b, digitEnd, digitEnd + tz, (byte) '0');
+            }
+            pos = digitEnd + tz;
+            return;
+        }
+        if (scale > 0 && (adj >= -6 || (jqMode && scale <= 20))) {
+            int s = (int) scale;
+            if (s < p) {
+                int intDigits = p - s;
+                System.arraycopy(b, digitStart + intDigits, b, digitStart + intDigits + 1, s);
+                b[digitStart + intDigits] = '.';
+                pos = digitEnd + 1;
+            } else {
+                int prefix = 2 + (s - p);
+                System.arraycopy(b, digitStart, b, digitStart + prefix, p);
+                b[digitStart] = '0';
+                b[digitStart + 1] = '.';
+                Arrays.fill(b, digitStart + 2, digitStart + prefix, (byte) '0');
+                pos = digitStart + prefix + p;
+            }
+            return;
+        }
+        if (p > 1) {
+            System.arraycopy(b, digitStart + 1, b, digitStart + 2, p - 1);
+            b[digitStart + 1] = '.';
+            digitEnd++;
+        }
+        int cur = digitEnd;
+        b[cur++] = 'E';
+        b[cur++] = (byte) (adj >= 0 ? '+' : '-');
+        long absExp = adj < 0 ? -adj : adj;
+        if (absExp == 0) {
+            b[cur++] = '0';
+        } else {
+            int expDigits = longDigitCount(absExp);
+            writePositiveLongAt(b, cur + expDigits, absExp);
+            cur += expDigits;
+        }
+        pos = cur;
+    }
+
+    /** Emit positive {@code v} ({@code v >= 0}) in base 10 via balanced {@code 10^(18 * 2^k)} splitting. */
+    private void writePositiveBigInteger(BigInteger v) {
+        int bits = v.bitLength();
+        if (bits < 64) {
+            writeLong(v.longValue());
+            return;
+        }
+        if (bits <= 119) {
+            // Guaranteed < 2^119 < 10^36: single division by 10^18 yields two longs.
+            BigInteger[] qr = v.divideAndRemainder(TEN_18);
+            writeLong(qr[0].longValue());
+            writeFixed18(qr[1].longValue());
+            return;
+        }
+        int halfBits = bits >>> 1;
+        int k = 0;
+        while (k < MAX_POW10_SQUARE_INDEX && pow10Square(k + 1).bitLength() <= halfBits) {
+            k++;
+        }
+        BigInteger[] qr = v.divideAndRemainder(pow10Square(k));
+        writePositiveBigInteger(qr[0]);
+        writePaddedBigInteger(qr[1], k);
+    }
+
+    /** Emit {@code 0 <= v < 10^(18 << k)} padded with leading zeros to exact width {@code 18 << k}. */
+    private void writePaddedBigInteger(BigInteger v, int k) {
+        if (v.signum() == 0) {
+            int count = 18 << k;
+            ensureCapacity(count);
+            int p = pos;
+            Arrays.fill(buf, p, p + count, (byte) '0');
+            pos = p + count;
+            return;
+        }
+        if (k == 0) {
+            writeFixed18(v.longValue());
+            return;
+        }
+        BigInteger[] qr = v.divideAndRemainder(pow10Square(k - 1));
+        writePaddedBigInteger(qr[0], k - 1);
+        writePaddedBigInteger(qr[1], k - 1);
+    }
+
+    /** Emit {@code 0 <= v < 10^18} as exactly 18 zero-padded ASCII digits. */
+    private void writeFixed18(long v) {
+        ensureCapacity(18);
+        int p = pos;
+        int end = p + 18;
+        pos = end;
+        byte[] b = buf;
+        Objects.checkFromIndexSize(p, 18, b.length);
+        int hi = (int) (v / 1_000_000_000L);
+        int lo = (int) (v - (long) hi * 1_000_000_000L);
+        writeFixed9At(b, p + 9, hi);
+        writeFixed9At(b, end, lo);
+    }
+
+    private static void writeFixed9At(byte[] b, int end, int v) {
+        int q = v / 100;
+        SHORT_NATIVE.set(b, end - 2, LONG_DIGIT_PAIRS[v - q * 100]);
+        v = q; q = v / 100;
+        SHORT_NATIVE.set(b, end - 4, LONG_DIGIT_PAIRS[v - q * 100]);
+        v = q; q = v / 100;
+        SHORT_NATIVE.set(b, end - 6, LONG_DIGIT_PAIRS[v - q * 100]);
+        v = q; q = v / 100;
+        SHORT_NATIVE.set(b, end - 8, LONG_DIGIT_PAIRS[v - q * 100]);
+        b[end - 9] = (byte) ('0' + q);
     }
 
     /**

@@ -299,6 +299,9 @@ final class FieldMapping {
     }
 
     boolean hasCustomConverter() { return customConverter != null; }
+    boolean hasSerializingCustomConverter() {
+        return customConverter != null && customConverter.supportsSerialization();
+    }
     boolean hasSetter() { return setter != null; }
     /** True when CharSequence content serializes verbatim as raw JSON. */
     boolean isRawValue() { return rawValue; }

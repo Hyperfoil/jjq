@@ -73,6 +73,12 @@ final class JsonbBytecodeGenerator {
             MethodDesc.of(ByteOutput.class, "writeJavaDouble", void.class, double.class);
     private static final MethodDesc M_WRITE_JAVA_FLOAT =
             MethodDesc.of(ByteOutput.class, "writeJavaFloat", void.class, float.class);
+    private static final MethodDesc M_WRITE_BIG_DECIMAL =
+            MethodDesc.of(ByteOutput.class, "writeBigDecimal", void.class, java.math.BigDecimal.class);
+    private static final MethodDesc M_WRITE_JAVA_BIG_DECIMAL =
+            MethodDesc.of(ByteOutput.class, "writeJavaBigDecimal", void.class, java.math.BigDecimal.class);
+    private static final MethodDesc M_WRITE_BIG_INTEGER =
+            MethodDesc.of(ByteOutput.class, "writeBigInteger", void.class, java.math.BigInteger.class);
     private static final MethodDesc M_WRITE_JSON_STRING =
             MethodDesc.of(ByteOutput.class, "writeJsonString", void.class, String.class);
     private static final MethodDesc M_WRITE_KEY4_1 =
@@ -117,6 +123,8 @@ final class JsonbBytecodeGenerator {
             MethodDesc.of(JqValues.class, "appendJavaFloat", void.class, StringBuilder.class, float.class);
     private static final MethodDesc M_JQV_APPEND_JSON_DOUBLE_SB =
             MethodDesc.of(JqValues.class, "appendJsonDouble", void.class, StringBuilder.class, double.class);
+    private static final MethodDesc M_JQV_APPEND_JSON_DECIMAL_SB =
+            MethodDesc.of(JqValues.class, "appendJsonDecimal", void.class, StringBuilder.class, java.math.BigDecimal.class);
 
     private static final MethodDesc M_REFLECTIVE_FROM =
             MethodDesc.of(GeneratedMapping.class, "reflectiveFromJqValue",
@@ -626,6 +634,10 @@ final class JsonbBytecodeGenerator {
                 bc.invokeVirtual(M_WRITE_JSON_STRING, out,
                         bc.invokeStatic(M_CHAR_TO_STRING, List.of(ch)));
             }
+            case BIG_DECIMAL ->
+                    bc.invokeVirtual(preserveFloat ? M_WRITE_JAVA_BIG_DECIMAL : M_WRITE_BIG_DECIMAL, out, val);
+            case BIG_INTEGER ->
+                    bc.invokeVirtual(M_WRITE_BIG_INTEGER, out, val);
             case INSTANT, LOCAL_DATE, LOCAL_TIME, LOCAL_DATE_TIME,
                  OFFSET_DATE_TIME, ZONED_DATE_TIME, YEAR, YEAR_MONTH,
                  MONTH_DAY, OFFSET_TIME, UUID, DURATION, PERIOD,
@@ -722,6 +734,15 @@ final class JsonbBytecodeGenerator {
                 bc.invokeStatic(M_JQV_APPEND_STR_SB,
                         List.of(sb, bc.invokeStatic(M_CHAR_TO_STRING, List.of(ch))));
             }
+            case BIG_DECIMAL -> {
+                if (preserveFloat) {
+                    bc.invokeVirtual(M_SB_APPEND_STR, sb, bc.invokeVirtual(M_OBJ_TO_STRING, val));
+                } else {
+                    bc.invokeStatic(M_JQV_APPEND_JSON_DECIMAL_SB, List.of(sb, val));
+                }
+            }
+            case BIG_INTEGER ->
+                    bc.invokeVirtual(M_SB_APPEND_STR, sb, bc.invokeVirtual(M_OBJ_TO_STRING, val));
             case INSTANT, LOCAL_DATE, LOCAL_TIME, LOCAL_DATE_TIME,
                  OFFSET_DATE_TIME, ZONED_DATE_TIME, YEAR, YEAR_MONTH,
                  MONTH_DAY, OFFSET_TIME, UUID, DURATION, PERIOD,
