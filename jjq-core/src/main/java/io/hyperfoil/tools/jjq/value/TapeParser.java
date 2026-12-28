@@ -341,7 +341,15 @@ final class TapeParser {
             }
         }
 
+        // Callers ensure p < end && d[p] <= ' '.
         private int skipInternalWs(byte[] d, int p, int end) {
+            if (d[p] == ' ' && !compactLayout && p + 1 < end && d[p + 1] > ' ') {
+                return p + 1;
+            }
+            return skipInternalWsSlow(d, p, end);
+        }
+
+        private int skipInternalWsSlow(byte[] d, int p, int end) {
             int q = skipWs(d, p, end);
             if (q != p) disableCompact(p);
             return q;
