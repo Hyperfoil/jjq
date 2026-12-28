@@ -1062,6 +1062,92 @@ class JqDocumentCompactSerializeTest {
         assertEquals(60L, prog.apply(sumDoc).longValue());
     }
 
+    @Test
+    void shortAndCleanScalarFieldBoundaries() throws Exception {
+        // 1. Exhaustive key-length boundaries across 8B (kLen=6) and 16B (kLen=14) handoffs
+        //    paired with string, canonical number, null, true, and false values.
+        int[] kLens = {0, 1, 5, 6, 7, 8, 13, 14, 15, 16, 30, 32, 40};
+        String[] vals = {
+                "\"\"", "\"a\"", "\"123456\"", "\"1234567\"", "\"12345678901234\"",
+                "\"123456789012345\"", "\"long_string_value_exceeding_32_bytes_1234\"",
+                "0", "12345678", "123456789", "1234567890123456", "12345678901234567",
+                "null", "true", "false"
+        };
+        for (String val : vals) {
+            StringBuilder sb = new StringBuilder("{ ");
+            for (int i = 0; i < kLens.length; i++) {
+                if (i > 0) sb.append(", ");
+                int len = kLens[i];
+                String key = len == 0 ? "" : ("k" + (char) ('a' + i)).repeat((len / 2) + 1).substring(0, len);
+                sb.append('"').append(key).append("\": ").append(val);
+            }
+            sb.append(" }");
+            JqDocument doc = JqValues.parseDocument(utf8(sb.toString()));
+            assertFalse(doc.compactLayout);
+            assertEquals(JqDocument.KEYS_CLEAN, doc.cleanKeysState);
+            assertAllSerializationApisMatch(doc, doc.toJqValue(), "boundary-val:" + val);
+        }
+
+        // 2. Near-EOF data lengths (< 16 B and straddling data.length - 16)
+        String[] nearEofDocs = {
+                "{ \"a\": 1 }",
+                "{ \"\": \"\" }",
+                "{ \"a\": 1, \"b\": 2 }",
+                "{ \"a\": 1, \"b\": 2, \"c\": 3, \"d\": 4 }",
+                "{ \"abcdef\": 12345678, \"abcdefg\": 123456789, \"x\": true, \"y\": false, \"z\": null }"
+        };
+        for (String json : nearEofDocs) {
+            JqDocument doc = JqValues.parseDocument(utf8(json));
+            assertFalse(doc.compactLayout);
+            assertAllSerializationApisMatch(doc, doc.toJqValue(), "near-eof:" + json);
+        }
+
+        // 3. ByteOutput.forExactSize and small-buffer growth inside both short and clean scalar loops
+        //    (verifies dstSafe = dst.length - 36 handoff and parkOnFirstGrow on first & mid fields)
+        String growJson = "{ \"a\": 1, \"b\": 1234567890, \"c\": \"short\", \"d\": true, \"e\": false, "
+                + "\"f\": null, \"very_long_key_past_16_bytes\": \"very_long_value_past_32_bytes_abcdef\", "
+                + "\"g\": 42 }";
+        JqDocument growDoc = JqValues.parseDocument(utf8(growJson));
+        assertFalse(growDoc.compactLayout);
+        byte[] expectedGrow = JqValues.serializeToBytes(growDoc.toJqValue());
+        int[] capacities = {1, 4, 16, 35, 36, 37, 40, expectedGrow.length - 37,
+                expectedGrow.length - 36, expectedGrow.length - 1, expectedGrow.length, expectedGrow.length + 64};
+        for (int cap : capacities) {
+            if (cap <= 0) continue;
+            ByteOutput exactOut = ByteOutput.forExactSize(cap);
+            growDoc.toLazyJqValue().appendToBytes(exactOut);
+            assertArrayEquals(expectedGrow, exactOut.toByteArray(), "forExactSize cap=" + cap);
+
+            ByteOutput plainOut = new ByteOutput(new byte[cap]);
+            growDoc.toLazyJqValue().appendToBytes(plainOut);
+            assertArrayEquals(expectedGrow, plainOut.toByteArray(), "plain ByteOutput cap=" + cap);
+        }
+
+        // 4. KEEP_LAST (TAG_SKIP) before, inside, and after short-scalar runs
+        ParseOptions keepLast = ParseOptions.defaults()
+                .withDuplicatePolicy(ParseOptions.DuplicatePolicy.KEEP_LAST);
+        String[] keepLastDocs = {
+                "{ \"a\": 1, \"a\": 2, \"b\": 3 }",
+                "{ \"x\": 1, \"a\": 2, \"b\": 3, \"a\": 4, \"long_key_over_16_chars\": 5 }",
+                "{ \"k1\": 1, \"k2\": 2, \"k3\": 3, \"k1\": \"replaced\", \"k4\": true }"
+        };
+        for (String json : keepLastDocs) {
+            JqDocument doc = JqValues.parseDocumentStrict(utf8(json), keepLast);
+            assertFalse(doc.compactLayout);
+            assertEquals(JqDocument.KEYS_CLEAN, doc.cleanKeysState);
+            assertAllSerializationApisMatch(doc, doc.toJqValue(), "keep-last:" + json);
+        }
+
+        // 5. Mixed short-scalar -> container -> short-scalar -> escaped string -> non-canon num -> long-scalar
+        String mixed = "{ \"id\": 1, \"ok\": true, \"nested\": { \"x\": 10, \"y\": 20 }, "
+                + "\"arr\": [ 1, 2 ], \"esc\": \"a\\nb\", \"nc\": 1.0, "
+                + "\"long_key_exceeding_16_bytes\": \"long_value_1234567890\", \"tail\": null }";
+        JqDocument mixedDoc = JqValues.parseDocument(utf8(mixed));
+        assertFalse(mixedDoc.compactLayout);
+        assertEquals(JqDocument.KEYS_CLEAN, mixedDoc.cleanKeysState);
+        assertAllSerializationApisMatch(mixedDoc, mixedDoc.toJqValue(), "mixed-handoff");
+    }
+
     private static byte[] concat(byte[]... parts) {
         int total = 0;
         for (byte[] p : parts) total += p.length;
