@@ -28,6 +28,14 @@ public final class ByteOutput {
     private static final VarHandle SHORT_NATIVE =
             MethodHandles.byteArrayViewVarHandle(short[].class, ByteOrder.nativeOrder());
 
+    /** Little-endian views for forward jeaiii integer formatting (issue #357). */
+    private static final VarHandle SHORT_LE =
+            MethodHandles.byteArrayViewVarHandle(short[].class, ByteOrder.LITTLE_ENDIAN);
+    private static final VarHandle INT_LE =
+            MethodHandles.byteArrayViewVarHandle(int[].class, ByteOrder.LITTLE_ENDIAN);
+    private static final VarHandle LONG_LE =
+            MethodHandles.byteArrayViewVarHandle(long[].class, ByteOrder.LITTLE_ENDIAN);
+
     /** Big-endian views for packed constant-key writes (issue #312). */
     private static final VarHandle INT_BE =
             MethodHandles.byteArrayViewVarHandle(int[].class, ByteOrder.BIG_ENDIAN);
@@ -55,12 +63,16 @@ public final class ByteOutput {
 
     /** Two-digit ASCII pairs {@code "00".."99"} packed in native byte order for single-store emission. */
     private static final short[] LONG_DIGIT_PAIRS = new short[100];
+    /** Little-endian two-digit ASCII pairs {@code "00".."99"} (positive shorts in 0x3030..0x3939) for jeaiii. */
+    private static final short[] DIGIT_PAIRS_LE = new short[100];
     static {
         boolean le = ByteOrder.nativeOrder() == ByteOrder.LITTLE_ENDIAN;
         for (int i = 0; i < 100; i++) {
             int d0 = '0' + (i / 10);
             int d1 = '0' + (i % 10);
-            LONG_DIGIT_PAIRS[i] = (short) (le ? (d0 | (d1 << 8)) : ((d0 << 8) | d1));
+            short lePair = (short) (d0 | (d1 << 8));
+            DIGIT_PAIRS_LE[i] = lePair;
+            LONG_DIGIT_PAIRS[i] = le ? lePair : (short) ((d0 << 8) | d1);
         }
     }
 
@@ -520,9 +532,66 @@ public final class ByteOutput {
         FloatDecimalBytes.writeJavaFloat(this, f);
     }
 
-    // --- Long to ASCII digits ---
+    // --- Int / Long to ASCII digits (modular jeaiii, issue #357) ---
 
-    public void writeLong(long v) {
+    /**
+     * Write a 32-bit signed integer as base-10 ASCII digits directly into this
+     * buffer using modular forward {@code jeaiii} fixed-point multiply-shifts
+     * (zero divisions and zero digit-count pre-pass on the hot path).
+     *
+     * <p>When fewer than 11 bytes remain in {@code buf}, delegates to
+     * {@link #writeLongExact(long)} so {@link #forExactSize(int)} buffers never
+     * spuriously overflow.</p>
+     *
+     * @param x the integer to write
+     */
+    public void writeInt(int x) {
+        byte[] b = buf;
+        int p = pos;
+        if (b.length - p < 11) {
+            writeLongExact(x);
+            return;
+        }
+        int q0 = x;
+        if (x < 0) {
+            q0 = -q0;
+            SHORT_LE.set(b, p, (short) 0x322D); // "-2"
+            p++;
+            if (q0 == x) { // Integer.MIN_VALUE
+                q0 = 147_483_648;
+                p++;
+            }
+        }
+        pos = writePositiveIntModular(q0, p, b, DIGIT_PAIRS_LE);
+    }
+
+    /**
+     * Write a 64-bit signed integer as base-10 ASCII digits directly into this
+     * buffer using modular forward {@code jeaiii} and 8-digit
+     * {@link Math#multiplyHigh} chunking (issue #357).
+     *
+     * <p>When fewer than 20 bytes remain in {@code buf}, delegates to
+     * {@link #writeLongExact(long)} so {@link #forExactSize(int)} buffers never
+     * spuriously overflow.</p>
+     *
+     * @param x the long value to write
+     */
+    public void writeLong(long x) {
+        byte[] b = buf;
+        int p = pos;
+        if (b.length - p < 20) {
+            writeLongExact(x);
+            return;
+        }
+        pos = writeLongJeaiii(x, p, b, DIGIT_PAIRS_LE);
+    }
+
+    /**
+     * Exact-capacity fallback for {@link #writeInt(int)} and {@link #writeLong(long)}
+     * when the remaining buffer headroom is tighter than the worst-case digit count
+     * (11 / 20 bytes), preserving zero-copy {@link #forExactSize(int)} guarantees.
+     */
+    private void writeLongExact(long v) {
         boolean neg = false;
         if (v <= 0) {
             if (v == 0) {
@@ -548,6 +617,133 @@ public final class ByteOutput {
             b[start] = '-';
         }
         writePositiveLongAt(b, end, v);
+    }
+
+    private static int writeLongJeaiii(long x, int pos, byte[] buf, short[] ds) {
+        long q0 = x;
+        if (x < 0L) {
+            q0 = -q0;
+            INT_LE.set(buf, pos, 0x3232392D); // "-922"
+            pos++;
+            if (q0 == x) { // Long.MIN_VALUE
+                q0 = 3_372_036_854_775_808L;
+                pos += 3;
+            }
+        }
+        if (q0 < 100_000_000L) {
+            return writePositiveIntModular((int) q0, pos, buf, ds);
+        }
+        long q1 = Math.multiplyHigh(q0, 6189700196426901375L) >>> 25; // q0 / 10^8
+        if (q1 < 100_000_000L) {
+            pos = writePositiveIntModular((int) q1, pos, buf, ds);
+        } else {
+            long q2 = Math.multiplyHigh(q0, 8307674973655724206L) >>> 52; // q0 / 10^16
+            pos = write1To4Digits((int) q2, pos, buf, ds); // q2 <= 922
+            pos = write8Digits(q1 - q2 * 100_000_000L, pos, buf, ds);
+        }
+        return write8Digits(q0 - q1 * 100_000_000L, pos, buf, ds);
+    }
+
+    /**
+     * Modular dispatcher for James Anhalt's {@code jeaiii} forward formatting.
+     * Kept split into three &lt; 325 B range helpers so every tier stays below
+     * HotSpot C2's {@code FreqInlineSize} ceiling and inlines selectively per
+     * callsite MDO profile.
+     */
+    private static int writePositiveIntModular(int q0, int pos, byte[] buf, short[] ds) {
+        if (q0 < 10_000) {
+            return write1To4Digits(q0, pos, buf, ds);
+        }
+        if (q0 < 100_000_000) {
+            return write5To8Digits(q0, pos, buf, ds);
+        }
+        return write9To10Digits(q0, pos, buf, ds);
+    }
+
+    private static int write1To4Digits(int q0, int pos, byte[] buf, short[] ds) {
+        if (q0 < 100) {
+            if (q0 < 10) {
+                buf[pos] = (byte) (q0 | '0');
+                return pos + 1;
+            }
+            SHORT_LE.set(buf, pos, ds[q0]);
+            return pos + 2;
+        }
+        int q1 = (q0 * 5243) >>> 19; // q0 / 100 (exact for 0..16383)
+        int d2 = ds[q0 - q1 * 100] << 8;
+        if (q0 < 1000) {
+            INT_LE.set(buf, pos, q1 | d2 | '0');
+            return pos + 3;
+        }
+        INT_LE.set(buf, pos, ds[q1] | (d2 << 8));
+        return pos + 4;
+    }
+
+    private static int write5To8Digits(int q0, int pos, byte[] buf, short[] ds) {
+        if (q0 < 1_000_000) {
+            long q1 = q0 * 429497L;
+            long q2 = (q1 & 0xFFFFFFFFL) * 100L;
+            long q3 = (q2 & 0xFFFFFFFFL) * 100L;
+            int r1 = (int) (q1 >>> 32);
+            long d2 = (long) ds[(int) (q2 >>> 32)] << 8;
+            long d3 = (long) ds[(int) (q3 >>> 32)] << 24;
+            if (q0 < 100_000) {
+                LONG_LE.set(buf, pos, r1 | d2 | d3 | '0');
+                return pos + 5;
+            }
+            LONG_LE.set(buf, pos, ds[r1] | ((d2 | d3) << 8));
+            return pos + 6;
+        }
+        long q1 = q0 * 140737489L;
+        long q2 = (q1 & 0x7FFFFFFFFFFFL) * 100L;
+        long q3 = (q2 & 0x7FFFFFFFFFFFL) * 100L;
+        long q4 = (q3 & 0x7FFFFFFFFFFFL) * 100L;
+        int r1 = (int) (q1 >>> 47);
+        long d2 = (long) ds[(int) (q2 >>> 47)] << 8;
+        long d3 = (long) ds[(int) (q3 >>> 47)] << 24;
+        long d4 = (long) ds[(int) (q4 >>> 47)] << 40;
+        if (q0 < 10_000_000) {
+            LONG_LE.set(buf, pos, r1 | d2 | d3 | d4 | '0');
+            return pos + 7;
+        }
+        LONG_LE.set(buf, pos, ds[r1] | ((d2 | d3 | d4) << 8));
+        return pos + 8;
+    }
+
+    private static int write9To10Digits(int q0, int pos, byte[] buf, short[] ds) {
+        long q1 = q0 * 1441151881L;
+        long q2 = (q1 & 0x1FFFFFFFFFFFFFFL) * 100L;
+        long q3 = (q2 & 0x1FFFFFFFFFFFFFFL) * 100L;
+        long q4 = (q3 & 0x1FFFFFFFFFFFFFFL) * 100L;
+        long q5 = (q4 & 0x1FFFFFFFFFFFFFFL) * 100L;
+        int r1 = (int) (q1 >>> 57);
+        int end;
+        if (q0 < 1_000_000_000) {
+            SHORT_LE.set(buf, pos, (short) (r1 | '0'));
+            end = pos + 9;
+        } else {
+            SHORT_LE.set(buf, pos, ds[r1]);
+            end = pos + 10;
+        }
+        long d2 = ds[(int) (q2 >>> 57)];
+        long d3 = (long) ds[(int) (q3 >>> 57)] << 16;
+        long d4 = (long) ds[(int) (q4 >>> 57)] << 32;
+        long d5 = (long) ds[(int) (q5 >>> 57)] << 48;
+        LONG_LE.set(buf, end - 8, d2 | d3 | d4 | d5);
+        return end;
+    }
+
+    private static int write8Digits(long x, int pos, byte[] buf, short[] ds) {
+        long q1 = x * 140737489L;
+        long q2 = (q1 & 0x7FFFFFFFFFFFL) * 100L;
+        long q3 = (q2 & 0x7FFFFFFFFFFFL) * 100L;
+        long q4 = (q3 & 0x7FFFFFFFFFFFL) * 100L;
+        long d1 = ds[(int) (q1 >>> 47)];
+        long d2 = (long) ds[(int) (q2 >>> 47)] << 16;
+        long d3 = (long) ds[(int) (q3 >>> 47)] << 32;
+        long d4 = (long) ds[(int) (q4 >>> 47)] << 48;
+        LONG_LE.set(buf, pos, d1 | d2 | d3 | d4);
+        return pos + 8;
     }
 
     /**

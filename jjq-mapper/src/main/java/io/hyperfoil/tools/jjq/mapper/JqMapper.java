@@ -3958,7 +3958,7 @@ public final class JqMapper {
                 }
             }
             case ELEM_STRING -> JqValues.appendJsonString(out, (String) element);
-            case ELEM_INT -> out.writeLong((Integer) element);
+            case ELEM_INT -> out.writeInt((Integer) element);
             case ELEM_LONG -> out.writeLong((Long) element);
             case ELEM_BOOL -> {
                 if ((Boolean) element) out.writeTrue();
@@ -3972,8 +3972,8 @@ public final class JqMapper {
                 if (preserveFloatingDecimal) out.writeJavaFloat((Float) element);
                 else out.writeDouble(((Float) element).doubleValue());
             }
-            case ELEM_SHORT -> out.writeLong((Short) element);
-            case ELEM_BYTE -> out.writeLong((Byte) element);
+            case ELEM_SHORT -> out.writeInt((Short) element);
+            case ELEM_BYTE -> out.writeInt((Byte) element);
             case ELEM_BIG_DECIMAL -> {
                 if (preserveFloatingDecimal) out.writeJavaBigDecimal((java.math.BigDecimal) element);
                 else out.writeBigDecimal((java.math.BigDecimal) element);

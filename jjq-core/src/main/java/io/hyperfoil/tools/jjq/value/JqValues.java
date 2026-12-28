@@ -761,7 +761,7 @@ public final class JqValues {
             out.writeNull();
             return;
         }
-        out.writeLong((long) value);
+        out.writeInt(value);
     }
 
     /**
@@ -791,7 +791,7 @@ public final class JqValues {
             out.writeNull();
             return;
         }
-        out.writeLong((long) value);
+        out.writeInt(value);
     }
 
     /**
@@ -806,7 +806,7 @@ public final class JqValues {
             out.writeNull();
             return;
         }
-        out.writeLong((long) value);
+        out.writeInt(value);
     }
 
     /**

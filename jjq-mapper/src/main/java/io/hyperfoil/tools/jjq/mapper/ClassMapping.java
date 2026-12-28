@@ -3242,9 +3242,13 @@ final class ClassMapping<T> implements Mapping<T> {
                 else if ((Boolean) value) out.writeTrue();
                 else out.writeFalse();
             }
-            case INT, LONG, SHORT, BYTE -> {
+            case INT, SHORT, BYTE -> {
                 if (value == null) out.writeNull();
-                else if (value instanceof Integer v) out.writeLong(v);
+                else if (value instanceof Integer v) out.writeInt(v);
+                else out.writeInt(((Number) value).intValue());
+            }
+            case LONG -> {
+                if (value == null) out.writeNull();
                 else out.writeLong(((Number) value).longValue());
             }
             case DOUBLE -> {

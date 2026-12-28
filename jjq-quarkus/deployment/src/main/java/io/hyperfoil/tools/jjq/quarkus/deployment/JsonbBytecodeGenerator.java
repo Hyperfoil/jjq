@@ -65,6 +65,8 @@ final class JsonbBytecodeGenerator {
             MethodDesc.of(ByteOutput.class, "writeTrue", void.class);
     private static final MethodDesc M_WRITE_FALSE =
             MethodDesc.of(ByteOutput.class, "writeFalse", void.class);
+    private static final MethodDesc M_WRITE_INT =
+            MethodDesc.of(ByteOutput.class, "writeInt", void.class, int.class);
     private static final MethodDesc M_WRITE_LONG =
             MethodDesc.of(ByteOutput.class, "writeLong", void.class, long.class);
     private static final MethodDesc M_WRITE_DOUBLE =
@@ -606,10 +608,9 @@ final class JsonbBytecodeGenerator {
             }
             case INT -> {
                 Expr v = jt == int.class
-                        ? bc.cast(val, long.class)
-                        : bc.cast(bc.invokeVirtual(MethodDesc.of(Integer.class, "intValue", int.class), val),
-                                long.class);
-                bc.invokeVirtual(M_WRITE_LONG, out, v);
+                        ? val
+                        : bc.invokeVirtual(MethodDesc.of(Integer.class, "intValue", int.class), val);
+                bc.invokeVirtual(M_WRITE_INT, out, v);
             }
             case LONG -> {
                 Expr v = jt == long.class
@@ -619,17 +620,17 @@ final class JsonbBytecodeGenerator {
             }
             case SHORT -> {
                 Expr v = jt == short.class
-                        ? bc.cast(val, long.class)
+                        ? bc.cast(val, int.class)
                         : bc.cast(bc.invokeVirtual(MethodDesc.of(Short.class, "shortValue", short.class), val),
-                                long.class);
-                bc.invokeVirtual(M_WRITE_LONG, out, v);
+                                int.class);
+                bc.invokeVirtual(M_WRITE_INT, out, v);
             }
             case BYTE -> {
                 Expr v = jt == byte.class
-                        ? bc.cast(val, long.class)
+                        ? bc.cast(val, int.class)
                         : bc.cast(bc.invokeVirtual(MethodDesc.of(Byte.class, "byteValue", byte.class), val),
-                                long.class);
-                bc.invokeVirtual(M_WRITE_LONG, out, v);
+                                int.class);
+                bc.invokeVirtual(M_WRITE_INT, out, v);
             }
             case DOUBLE -> {
                 Expr d = jt == double.class

@@ -2232,7 +2232,9 @@ final class MappingCodeGenerator {
         switch (comp.typeName()) {
             case "java.lang.String", "char", "java.lang.Character" ->
                 sb.append("        io.hyperfoil.tools.jjq.value.JqValues.appendJsonString(_out, ").append(accessor).append(");\n");
-            case "int", "long", "short", "byte" ->
+            case "int", "short", "byte" ->
+                sb.append("        _out.writeInt(").append(accessor).append(");\n");
+            case "long" ->
                 sb.append("        _out.writeLong(").append(accessor).append(");\n");
             case "java.lang.Integer", "java.lang.Long", "java.lang.Short", "java.lang.Byte" ->
                 sb.append("        io.hyperfoil.tools.jjq.value.JqValues.appendJsonLong(_out, ").append(accessor).append(");\n");
@@ -3752,7 +3754,9 @@ final class MappingCodeGenerator {
         switch (prop.typeName()) {
             case "java.lang.String", "char", "java.lang.Character" ->
                 sb.append("        io.hyperfoil.tools.jjq.value.JqValues.appendJsonString(_out, ").append(readExpr).append(");\n");
-            case "int", "long", "short", "byte" ->
+            case "int", "short", "byte" ->
+                sb.append("        _out.writeInt(").append(readExpr).append(");\n");
+            case "long" ->
                 sb.append("        _out.writeLong(").append(readExpr).append(");\n");
             case "java.lang.Integer", "java.lang.Long", "java.lang.Short", "java.lang.Byte" ->
                 sb.append("        io.hyperfoil.tools.jjq.value.JqValues.appendJsonLong(_out, ").append(readExpr).append(");\n");
