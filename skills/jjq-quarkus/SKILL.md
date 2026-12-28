@@ -86,6 +86,13 @@ public class PayloadEntity {
 }
 ```
 
+## GraalVM Native Image (Out of the Box)
+
+`jjq-quarkus` requires no extra `quarkus.native.additional-build-args` for GraalVM Native Image optimization:
+- **Automatic `ByteOutput` SWAR + FFM dead-code pruning:** `ByteOutput` automatically detects Native Image (`org.graalvm.nativeimage.imagecode`) and switches clean-ASCII string scanning (`>= 32` chars) from FFM `MemorySegment` to 4-char `char[]`-packed SWAR (20.6–30.2x faster on 128–2048 char strings in native images). Both Quarkus's default build-time class init and `jjq-core`'s bundled `META-INF/native-image/io.hyperfoil.tools/jjq-core/native-image.properties` constant-fold `IS_NATIVE_IMAGE` away automatically with zero warnings and no extra `quarkus.native.additional-build-args`, while JVM / GraalVM JIT runs keep FFM SWAR enabled.
+- **Build-time Gizmo 2 codegen & direct wiring:** Pre-registers `@JqMapped` `_JqMapping` constructors directly (no `Class.forName`), compiles `DirectReader` byte readers for eligible REST models, compiles `JjqJsonbGeneratedRegistry` mappings/readers for `quarkus-rest-jsonb`, compiles `_EnumBinding` classes, and bakes `@JqType`/`@JqKeys` polymorphic dispatch tables (since sealed `getPermittedSubclasses()` metadata does not survive into native images).
+- **Automatic reflection metadata:** Registers discovered `@JqMapped`, REST/REST Client (`@RestForm`, `@BeanParam`), JSON-B, polymorphic, builder/converter/adapter, and Hibernate JSON/JSON_ARRAY models (including unindexed external JARs).
+
 ## Critical Pitfalls to Avoid
 
 1. **Never mix `quarkus-jackson` (or `quarkus-rest-jackson`) with `jjq-quarkus`.** They are mutually exclusive and fail the build fast. Find transitive carriers with `mvn dependency:tree | grep -i jackson`. (Quarkus extensions that hard-depend on `quarkus-jackson` — e.g. `quarkus-websockets-next`, `quarkus-redis-client`, Kafka/Messaging in Quarkus 4.0.1 — cannot coexist yet. `quarkus-rest-jsonb` and `quarkus-rest-client-jsonb` *can* coexist and are accelerated.)

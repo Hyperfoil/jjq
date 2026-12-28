@@ -73,7 +73,9 @@ The native binary is a self-contained ~17MB executable with no JVM dependency. C
 cp jjq-cli/target/jjq ~/.local/bin/jjq
 ```
 
-The CLI module has zero external dependencies (only `jjq-core`), so native-image compilation requires no reflection configuration or resource bundles.
+The CLI module depends only on dependency-free jjq modules (`jjq-core`, `jjq-yaml`, `jjq-xml`), so native-image compilation requires no reflection configuration or resource bundles. Under GraalVM Native Image, `jjq-core`'s `ByteOutput` automatically detects the native image (`org.graalvm.nativeimage.imagecode`) and switches clean-ASCII string scanning (`>= 32` chars) from FFM `MemorySegment` to a 4-char `char[]`-packed SWAR loop (avoiding Substrate VM AOT per-access check overhead for 20.6–30.2x faster string serialization at 128–2048 chars).
+
+`jjq-core` also ships `META-INF/native-image/io.hyperfoil.tools/jjq-core/native-image.properties` with `Args = --initialize-at-build-time=io.hyperfoil.tools.jjq.value.ByteOutput`, so `jjq-cli` and standalone `native-image` applications automatically constant-fold the native-image check during build-time analysis and prune FFM `MemorySegment` (~1.5 MiB smaller executable; pass `--initialize-at-build-time=io.hyperfoil.tools.jjq.value.ByteOutput` manually only if a custom repackager strips `META-INF/native-image/` metadata). Quarkus native builds apply this automatically as well.
 
 ### Basic Usage
 

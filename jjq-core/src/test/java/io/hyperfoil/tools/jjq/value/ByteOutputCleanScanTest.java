@@ -3,11 +3,15 @@ package io.hyperfoil.tools.jjq.value;
 import org.junit.jupiter.api.Test;
 
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
+import java.util.Properties;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -202,6 +206,20 @@ class ByteOutputCleanScanTest {
         String pairAtWindow = "a".repeat(SCRATCH - 1) + "\uD83D\uDE00" + "z".repeat(SWAR_MIN);
         assertMatchesOracle(pairAtWindow);
         assertTrue(escapedBody(pairAtWindow).length > SCRATCH);
+    }
+
+    @Test
+    void nativeImagePropertiesInitializesByteOutputAtBuildTime() throws IOException {
+        String resource = "META-INF/native-image/io.hyperfoil.tools/jjq-core/native-image.properties";
+        try (InputStream in = ByteOutput.class.getClassLoader().getResourceAsStream(resource)) {
+            assertNotNull(in, "Missing " + resource + " on classpath");
+            Properties props = new Properties();
+            props.load(in);
+            String args = props.getProperty("Args");
+            assertNotNull(args, "Args property missing in " + resource);
+            assertTrue(args.contains("--initialize-at-build-time=" + ByteOutput.class.getName()),
+                    "Expected build-time init for ByteOutput in Args, got: " + args);
+        }
     }
 
     @Test

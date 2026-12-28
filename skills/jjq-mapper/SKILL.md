@@ -78,6 +78,7 @@ public record CreateOrder(
 - `JqMapper` auto-discovers generated `*_JqMapping` classes in the same package (or pre-register via `JqMappingRegistry`).
 - If `maven-compiler-plugin` declares an explicit `<annotationProcessorPaths>`, **you must include `jjq-mapper-processor` there** — otherwise javac silently skips it and types fall back to reflection.
 - Types using advanced reflection-only features (`@JsonValue`, `@JsonGetter`/`@JsonSetter`, `@JsonDeserialize(as/contentAs)`, field-level `@JsonAnySetter`/`@JsonAnyGetter`, non-default `@JsonAutoDetect(fieldVisibility)`, `@JsonbTypeSerializer`/`@JsonbTypeDeserializer`) automatically stay on the reflection path with zero wire drift.
+- **GraalVM Native Image:** Register generated mappings without `Class.forName` via `JqMappingRegistry.registerAll(builder)`. `jjq-core`'s `ByteOutput` automatically switches clean-ASCII string scanning (`>= 32` chars) to 4-char `char[]`-packed SWAR in native images (20.6–30.2x faster at 128–2048 chars), and `jjq-core`'s bundled `META-INF/native-image/io.hyperfoil.tools/jjq-core/native-image.properties` (`--initialize-at-build-time=io.hyperfoil.tools.jjq.value.ByteOutput`) prunes FFM `MemorySegment` automatically in both standalone `native-image` (~1.5 MiB smaller) and `jjq-quarkus` builds (pass the flag manually only if packaging strips `META-INF/native-image/` resources).
 
 ## Jakarta JSON-B 3.0 (`jjq-jsonb`)
 

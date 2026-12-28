@@ -975,6 +975,31 @@ All JqValue types implement `Serializable` for Hibernate second-level cache supp
 - **Hybrid-pooled buffer reuse** — segmented `CharOutput`, `StringBuilder`, and `ByteOutput` buffers use exclusive per-caller borrows (thread-local on platform threads, bounded striped lock-free pool on virtual threads). `CharOutput` grows without copying completed segments and streams `char[]` chunks directly to `Writer` in `JqValues.serializeTo(JqValue, Writer)` without an intermediate `String`
 - **Direct byte serialization** (`JqValues.serializeToBytes(JqValue)`) — serializes directly to UTF-8 bytes without intermediate String. Deferred-bytes strings copy raw source bytes (zero encoding). Interned field names use pre-computed byte forms. Numbers serialize directly to ASCII digits.
 
+### GraalVM & Native Image Optimizations
+
+`jjq` is designed for GraalVM JIT and GraalVM Native Image out of the box with no Graal SDK dependency:
+
+- **Zero-reflection, zero-`Unsafe` core** — `jjq-core`, `jjq-yaml`, and `jjq-xml` have zero external dependencies, use no runtime reflection or JNI, and build their byte-direct codecs (SWAR scanning, `jeaiii` integer formatting, XJB float/double formatting, Moderate Path double parsing, tiered `BigDecimal`/`BigInteger`, UUID/temporal/Base64 codecs, and fused `ByteOutput` escaping) on standard portable `VarHandle` and `Math.multiplyHigh`/`unsignedMultiplyHigh` intrinsics. No reflection config or resource bundles are needed for `jjq-core`.
+- **Automatic Native Image `ByteOutput` SWAR dispatch & FFM pruning** — `ByteOutput` detects GraalVM Native Image automatically via the standard JDK property `org.graalvm.nativeimage.imagecode` (works under both build-time and runtime initialization). Because Substrate VM AOT cannot fold FFM `MemorySegment.get` checks inside loops (~45 ns/iter), Native Image builds automatically switch clean-ASCII string scanning (`>= 32` chars) from FFM `MemorySegment` to a 4-char `char[]`-packed SWAR loop and skip `MemorySegment.ofArray` allocation (**20.6–30.2x faster** at 128–2048 chars on Native Image). `jjq-core` also ships `META-INF/native-image/io.hyperfoil.tools/jjq-core/native-image.properties` (`Args = --initialize-at-build-time=io.hyperfoil.tools.jjq.value.ByteOutput`), so standalone `native-image` builds (including `jjq-cli`) constant-fold the native-image check during analysis and dead-code-eliminate the FFM `MemorySegment` reachability graph automatically (**~1.5 MiB smaller** binary; measured −1.56 MiB, −219 types, −2,148 methods on GraalVM CE 25.4.4.1.1). On **GraalVM JIT (JVM mode)** and HotSpot C2, the FFM `MemorySegment` SWAR path stays active (**1.8–2.0x faster** than scalar table scanning on GraalVM CE 25 JIT).
+- **Compile-time zero-reflection data binding** — annotating hot DTOs with `@JqMapped` + [`jjq-mapper-processor`](jjq-mapper-processor/README.md) generates static `*_JqMapping` classes (no `Class.getRecordComponents()` or `MethodHandle` lookups, registerable via `JqMappingRegistry.registerAll(builder)` without `Class.forName`). In Quarkus, [`jjq-quarkus`](jjq-quarkus/README.md) adds build-time Gizmo 2 direct byte readers, compiled `_EnumBinding` classes, build-time JSON-B mappings/readers (`JjqJsonbGeneratedRegistry`), baked polymorphic dispatch tables (`@JqType`/`@JqKeys`), and automatic native-image reflection metadata for discovered models.
+- **Clean `jjq-vector` exclusion** — optional JDK 27+ Vector API kernels (`jjq-vector`) are excluded from Native Image builds by construction; scalar SWAR paths handle every call with zero configuration.
+
+#### Manual override when stripping `META-INF/native-image/` metadata
+
+Both standalone GraalVM `native-image` builds (via `jjq-core`'s bundled `native-image.properties`) and **Quarkus native builds** (whose generated `Feature` initializes library classes at build time by default and honors `jjq-core`'s `native-image.properties` with zero extra `quarkus.native.additional-build-args`) apply `ByteOutput` build-time initialization and FFM `MemorySegment` pruning automatically. If a custom packaging step strips `META-INF/native-image/` resources or excludes them with `--exclude-config`, pass `--initialize-at-build-time=io.hyperfoil.tools.jjq.value.ByteOutput` manually to keep FFM pruning (the fast `char[]` SWAR runtime dispatch still stays active either way):
+
+```bash
+native-image --initialize-at-build-time=io.hyperfoil.tools.jjq.value.ByteOutput ...
+```
+
+Or in `native-maven-plugin`:
+
+```xml
+<buildArgs>
+    <buildArg>--initialize-at-build-time=io.hyperfoil.tools.jjq.value.ByteOutput</buildArg>
+</buildArgs>
+```
+
 ## Building
 
 ```bash
@@ -987,8 +1012,8 @@ mvn test
 # Build CLI
 mvn package -pl jjq-cli
 
-# Build native binary (requires GraalVM 21+)
-mvn package -pl jjq-core,jjq-cli -Pnative -DskipTests
+# Build native binary (requires GraalVM 22+; jjq-core ships META-INF/native-image metadata automatically)
+mvn package -pl jjq-core,jjq-yaml,jjq-xml,jjq-cli -Pnative -DskipTests
 
 # Run benchmarks
 mvn package -pl jjq-core,jjq-jackson,jjq-fastjson2,jjq-benchmark -DskipTests

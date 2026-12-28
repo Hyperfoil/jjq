@@ -5,8 +5,9 @@ description: >-
   in Java 22+ projects: JSON parsing, jq querying, on-demand byte[] extraction,
   JqDocument tape queries, NDJSON/array streaming, pooled serialization, YAML/XML
   parsing and emission, JSON Schema validation, RFC 6902 diff/patch, JSONPath/JSONata,
-  CLI usage, and JDK 27 SIMD acceleration (jjq-vector). Use when choosing a jjq module
-  or API, optimizing JSON/YAML/XML workloads, or troubleshooting jjq-core/CLI usage.
+  CLI usage, GraalVM native-image optimization, and JDK 27 SIMD acceleration
+  (jjq-vector). Use when choosing a jjq module or API, optimizing JSON/YAML/XML
+  workloads, configuring GraalVM native images, or troubleshooting jjq-core/CLI usage.
 license: Apache-2.0
 metadata:
   author: Hyperfoil
@@ -91,6 +92,14 @@ try (CharOutput charOut = CharOutput.acquire()) {
     charOut.writeTo(writer);
 }
 ```
+
+## GraalVM & Native Image
+
+Out of the box (zero Graal SDK dependency):
+- **Zero reflection, zero `Unsafe`:** `jjq-core`, `jjq-yaml`, and `jjq-xml` have zero external dependencies and build all SWAR scanners and byte-direct codecs (numbers, UUID, `java.time.*`, Base64, fused string escaping) on standard `VarHandle` and `Math.multiplyHigh` — compiles with `native-image` with zero reflection config.
+- **Automatic `ByteOutput` Native Image SWAR adaptation:** `ByteOutput` checks `org.graalvm.nativeimage.imagecode != null` (works under both build-time and runtime init) and automatically switches clean-ASCII scanning (`>= 32` chars) from FFM `MemorySegment` (which hits a ~45 ns/iter AOT check cliff in Substrate VM) to 4-char `char[]`-packed SWAR while skipping `MemorySegment.ofArray` allocation (**20.6–30.2x faster** on 128–2048 char strings in native images). On **GraalVM JIT (JVM mode)** and HotSpot C2, the FFM `MemorySegment` SWAR path stays active (1.8–2.0x faster than scalar table scanning on GraalVM CE 25 JIT).
+- **Clean `jjq-vector` exclusion:** Optional JDK 27+ Vector API kernels are excluded from native images by construction; scalar SWAR paths run cleanly with no config.
+- **Automatic build-time init & FFM pruning (OOTB):** `jjq-core` ships `META-INF/native-image/io.hyperfoil.tools/jjq-core/native-image.properties` (`Args = --initialize-at-build-time=io.hyperfoil.tools.jjq.value.ByteOutput`), so standalone `native-image` builds (and `jjq-cli`) automatically constant-fold `IS_NATIVE_IMAGE` during analysis and dead-code-eliminate the FFM `MemorySegment` reachability graph (**~1.5 MiB smaller** binary; −1.56 MiB / −219 types on GraalVM CE 25.4.4.1.1) with zero extra CLI flags. **Quarkus native builds** also initialize library classes at build time by default and honor `jjq-core`'s `native-image.properties` cleanly with no extra `quarkus.native.additional-build-args`. Pass `--initialize-at-build-time=io.hyperfoil.tools.jjq.value.ByteOutput` manually only if a custom repackager strips `META-INF/native-image/` metadata.
 
 ## Critical Pitfalls to Avoid
 

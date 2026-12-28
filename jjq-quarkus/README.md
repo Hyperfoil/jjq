@@ -417,6 +417,37 @@ Hibernate 7/8's Oracle OSON streaming hooks (`readFromSource`/
 keeps the standard `CharSequence` path, matching Hibernate's JSON-B format
 mapper.
 
+## GraalVM Native Image optimizations
+
+`jjq-quarkus` applies several native-image optimizations out of the box with no
+extra `quarkus.native.additional-build-args` required:
+
+- **Automatic `ByteOutput` SWAR adaptation and FFM pruning** — `ByteOutput`
+  detects GraalVM Native Image via `org.graalvm.nativeimage.imagecode` and
+  automatically switches clean-ASCII string scanning (`>= 32` chars) from FFM
+  `MemorySegment` (which suffers Substrate VM AOT per-access check overhead) to
+  a 4-char `char[]`-packed SWAR loop (20.6–30.2x faster on 128–2048 char
+  strings in native images). Both Quarkus's default build-time class
+  initialization (`RuntimeClassInitialization.initializeAtBuildTime("")`) and
+  `jjq-core`'s bundled `META-INF/native-image/io.hyperfoil.tools/jjq-core/native-image.properties`
+  constant-fold `IS_NATIVE_IMAGE` during analysis so GraalVM dead-code-eliminates
+  `ByteOutput`'s FFM `MemorySegment` path automatically with zero warnings and
+  no extra `quarkus.native.additional-build-args`. On JVM / GraalVM JIT, the
+  FFM `MemorySegment` SWAR path stays active.
+- **Build-time Gizmo 2 codegen and direct wiring** — `@JqMapped` `_JqMapping`
+  classes are wired with direct constructor calls (no `Class.forName`), eligible
+  REST request models get compiled `DirectReader`s, `quarkus-rest-jsonb` models
+  get build-time `JjqJsonbGeneratedRegistry` mappings and direct readers, and
+  eligible enums get compiled `_EnumBinding` classes.
+- **Baked polymorphic dispatch tables** — `@JqType` and `@JqKeys` families
+  resolve during augmentation and bake their subtype dispatch tables into the
+  CDI producer because `Class.getPermittedSubclasses()` sealed metadata does not
+  survive into native images.
+- **Zero-`Unsafe` portable codecs** — `jjq-core`'s SWAR scanners and
+  byte-direct number/UUID/temporal/Base64 codecs use standard `VarHandle` and
+  `Math.multiplyHigh` intrinsics, and optional `jjq-vector` SIMD kernels stay
+  excluded from native builds cleanly.
+
 ## Native-image reflection
 
 Quarkus augmentation registers model metadata for native images without

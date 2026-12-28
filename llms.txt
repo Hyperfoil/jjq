@@ -13,12 +13,13 @@
 - **Quarkus 4 REST / REST Client / Hibernate**: `jjq-quarkus` — Jackson-free REST replacement (never mix with `quarkus-jackson`) OR drop-in acceleration alongside `quarkus-rest-jsonb` / `quarkus-rest-client-jsonb`, plus Hibernate `@JqValueColumn` (`BYTEA`) and `FormatMapper`.
 - **YAML / XML / JSON Schema / JSONPath / JSONata**: `jjq-yaml`, `jjq-xml`, `jjq-schema`, `jjq-jsonpath`, `jjq-jsonata`.
 - **JDK 27+ SIMD acceleration**: `jjq-vector` + JVM flag `--add-modules jdk.incubator.vector`.
+- **GraalVM Native Image**: `jjq-core` is zero-reflection/zero-`Unsafe`, automatically switches `ByteOutput` clean-ASCII SWAR (`>= 32` chars) from FFM `MemorySegment` to 4-char `char[]` SWAR in native images (20.6–30.2x faster on 128–2048 char strings; JVM/GraalVM JIT keeps FFM SWAR), and bundles `META-INF/native-image/io.hyperfoil.tools/jjq-core/native-image.properties` (`--initialize-at-build-time=io.hyperfoil.tools.jjq.value.ByteOutput`) so both standalone `native-image` (~1.5 MiB smaller binary) and `jjq-quarkus` builds prune FFM `MemorySegment` automatically with zero extra flags.
 
 ## Agent Skills (agentskills.io)
 
 Install into Claude Code, Cursor, Codex, GitHub Copilot, Gemini CLI, or Antigravity via `npx skills add Hyperfoil/jjq`:
 
-- [skills/jjq/SKILL.md](skills/jjq/SKILL.md): Module selection, `jjq-core` byte/tape/streaming/pooled-buffer APIs, `jjq-vector`, pitfalls
+- [skills/jjq/SKILL.md](skills/jjq/SKILL.md): Module selection, `jjq-core` byte/tape/streaming/pooled-buffer APIs, GraalVM native image, `jjq-vector`, pitfalls
 - [skills/jjq/references/formats-and-validation.md](skills/jjq/references/formats-and-validation.md): `jjq-yaml`, `jjq-xml`, `jjq-schema`, RFC 6902 diff/patch, JSONPath/JSONata, Jackson/fastjson2 adapters, CLI
 - [skills/jjq-mapper/SKILL.md](skills/jjq-mapper/SKILL.md): `jjq-mapper`, `@JqMapped` / `jjq-mapper-processor`, `jjq-jsonb` (JSON-B 3.0), Jackson/JSON-B bridges
 - [skills/jjq-mapper/references/annotations.md](skills/jjq-mapper/references/annotations.md): Side-by-side jjq / Jackson / JSON-B annotation & `JqMapper.Builder` reference

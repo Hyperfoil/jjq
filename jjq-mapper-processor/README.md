@@ -220,6 +220,8 @@ Generated mappings are native-image friendly by default:
 - No `MethodHandle` lookup at runtime
 - `JqProgram` static fields are initialized at build time
 - No service loader configuration needed
+- `jjq-core`'s `ByteOutput` automatically detects Native Image (`org.graalvm.nativeimage.imagecode`) and switches clean-ASCII SWAR string scanning (`>= 32` chars) from FFM `MemorySegment` to 4-char `char[]`-packed SWAR (20.6–30.2x faster on 128–2048 char strings in native images)
+- `jjq-core` ships `META-INF/native-image/io.hyperfoil.tools/jjq-core/native-image.properties` (`Args = --initialize-at-build-time=io.hyperfoil.tools.jjq.value.ByteOutput`), so both standalone `native-image` and Quarkus native builds constant-fold that check at build time and prune unused FFM `MemorySegment` code automatically (~1.5 MiB smaller standalone binary; pass the flag manually only if custom packaging strips `META-INF/native-image/` resources)
 
 ## Performance
 
