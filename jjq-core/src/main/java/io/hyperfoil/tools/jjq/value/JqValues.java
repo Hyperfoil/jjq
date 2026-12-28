@@ -3952,6 +3952,20 @@ public final class JqValues {
         }
 
         /**
+         * Decode a canonical quoted RFC 4648 Base64 JSON string directly from
+         * UTF-8 bytes into an exact-size {@code byte[]} without allocating an
+         * intermediate {@link String} (issue #354). Returns {@code null}
+         * without advancing the cursor on non-canonical, whitespace-containing,
+         * unpadded, escaped, non-string (e.g. legacy JSON number array),
+         * invalid, or over-{@code maxStringLength} inputs.
+         *
+         * @return the decoded bytes, or null to fall back
+         */
+        public byte[] readBase64() {
+            return Base64Bytes.readBase64(r);
+        }
+
+        /**
          * Scan a canonical integer capped at {@code cap * 10 + 7/8}: the
          * quotient cap keeps the accumulator in range while the final digit
          * limit admits one extra unit for negative targets (so Long.MIN and

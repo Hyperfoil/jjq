@@ -707,6 +707,40 @@ public final class ByteOutput {
         TemporalUuidBytes.writeDuration(this, value);
     }
 
+    // --- Base64 direct serialization for byte[] and ByteBuffer (issue #354) ---
+
+    /**
+     * Write a {@code byte[]} as a quoted RFC 4648 Base64 JSON string directly
+     * into this buffer with zero {@link String} allocation and zero escape
+     * scanning. Null renders as {@code null}.
+     */
+    public void writeBase64(byte[] src) {
+        if (src == null) {
+            writeNull();
+            return;
+        }
+        Base64Bytes.writeBase64(this, src, 0, src.length);
+    }
+
+    /**
+     * Write {@code src[off..off+len)} as a quoted RFC 4648 Base64 JSON string
+     * directly into this buffer with zero {@link String} allocation and zero
+     * escape scanning. Null {@code src} renders as {@code null}.
+     */
+    public void writeBase64(byte[] src, int off, int len) {
+        Base64Bytes.writeBase64(this, src, off, len);
+    }
+
+    /**
+     * Write the remaining bytes of a {@link java.nio.ByteBuffer} as a quoted
+     * RFC 4648 Base64 JSON string directly into this buffer without mutating
+     * the buffer's position/limit or allocating intermediate arrays or strings.
+     * Null renders as {@code null}.
+     */
+    public void writeBase64(java.nio.ByteBuffer buf) {
+        Base64Bytes.writeBase64(this, buf);
+    }
+
     /**
      * Write a {@link BigDecimal} using jq's canonical formatting directly into
      * this buffer without intermediate {@link JqNumber}, {@code stripTrailingZeros()},

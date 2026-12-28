@@ -367,7 +367,8 @@ public final class BindingSchema {
                  SHORT, BYTE, CHAR,
                  BIG_DECIMAL, BIG_INTEGER, UUID,
                  INSTANT, LOCAL_DATE, LOCAL_TIME, LOCAL_DATE_TIME,
-                 OFFSET_DATE_TIME, ZONED_DATE_TIME, DURATION -> true;
+                 OFFSET_DATE_TIME, ZONED_DATE_TIME, DURATION,
+                 BYTE_ARRAY, BYTE_BUFFER -> true;
             default -> false;
         };
     }

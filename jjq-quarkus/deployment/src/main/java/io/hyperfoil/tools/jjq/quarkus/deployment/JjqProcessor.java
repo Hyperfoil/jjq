@@ -221,6 +221,8 @@ public class JjqProcessor {
     private static final MethodDesc M_DR_OFFSET_DATE_TIME = MethodDesc.of(DirectReader.class, "readOffsetDateTime", java.time.OffsetDateTime.class, JqValues.JqCursor.class, JqValues.JqCursor.ValueKind.class);
     private static final MethodDesc M_DR_ZONED_DATE_TIME = MethodDesc.of(DirectReader.class, "readZonedDateTime", java.time.ZonedDateTime.class, JqValues.JqCursor.class, JqValues.JqCursor.ValueKind.class);
     private static final MethodDesc M_DR_DURATION = MethodDesc.of(DirectReader.class, "readDuration", java.time.Duration.class, JqValues.JqCursor.class, JqValues.JqCursor.ValueKind.class);
+    private static final MethodDesc M_DR_BYTE_ARRAY_B64 = MethodDesc.of(DirectReader.class, "readByteArray", byte[].class, JqValues.JqCursor.class, JqValues.JqCursor.ValueKind.class);
+    private static final MethodDesc M_DR_BYTE_BUFFER = MethodDesc.of(DirectReader.class, "readByteBuffer", java.nio.ByteBuffer.class, JqValues.JqCursor.class, JqValues.JqCursor.ValueKind.class);
     private static final MethodDesc M_DR_INT_ARRAY = MethodDesc.of(DirectReader.class, "readIntArray", int[].class, JqValues.JqCursor.class);
     private static final MethodDesc M_DR_LONG_ARRAY = MethodDesc.of(DirectReader.class, "readLongArray", long[].class, JqValues.JqCursor.class);
     private static final MethodDesc M_DR_DOUBLE_ARRAY = MethodDesc.of(DirectReader.class, "readDoubleArray", double[].class, JqValues.JqCursor.class);
@@ -3127,6 +3129,8 @@ public class JjqProcessor {
             case OFFSET_DATE_TIME -> e.set(value, e.invokeStatic(M_DR_OFFSET_DATE_TIME, cursor, peek));
             case ZONED_DATE_TIME -> e.set(value, e.invokeStatic(M_DR_ZONED_DATE_TIME, cursor, peek));
             case DURATION -> e.set(value, e.invokeStatic(M_DR_DURATION, cursor, peek));
+            case BYTE_ARRAY -> e.set(value, e.invokeStatic(M_DR_BYTE_ARRAY_B64, cursor, peek));
+            case BYTE_BUFFER -> e.set(value, e.invokeStatic(M_DR_BYTE_BUFFER, cursor, peek));
             default -> throw new IllegalArgumentException(
                     "jjq: field '" + field.wireName() + "' has kind " + field.kind());
         }
@@ -3330,6 +3334,8 @@ public class JjqProcessor {
             case OFFSET_DATE_TIME -> { return e.invokeStatic(M_DR_OFFSET_DATE_TIME, cursor, peek); }
             case ZONED_DATE_TIME -> { return e.invokeStatic(M_DR_ZONED_DATE_TIME, cursor, peek); }
             case DURATION -> { return e.invokeStatic(M_DR_DURATION, cursor, peek); }
+            case BYTE_ARRAY -> { return e.invokeStatic(M_DR_BYTE_ARRAY_B64, cursor, peek); }
+            case BYTE_BUFFER -> { return e.invokeStatic(M_DR_BYTE_BUFFER, cursor, peek); }
             case ENUM -> {
                 ifNotFallback(e, e.eq(peek, cString));
                 MethodDesc wireHelper = wireEnumHelpers.get(javaType);

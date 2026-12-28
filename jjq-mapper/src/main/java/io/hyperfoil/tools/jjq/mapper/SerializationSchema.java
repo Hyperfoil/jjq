@@ -141,6 +141,7 @@ public final class SerializationSchema {
                  OFFSET_DATE_TIME, ZONED_DATE_TIME, YEAR, YEAR_MONTH,
                  MONTH_DAY, OFFSET_TIME, UUID, DURATION, PERIOD,
                  ZONE_ID, ZONE_OFFSET, URI, URL,
+                 BYTE_ARRAY, BYTE_BUFFER,
                  RECORD, DEFAULT, LIST, SET, MAP, OPTIONAL -> true;
             default -> false;
         };

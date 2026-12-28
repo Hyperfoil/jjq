@@ -417,6 +417,7 @@ final class ClassMapping<T> implements Mapping<T> {
         return switch (kind) {
             case STRING, INT, LONG, SHORT, BYTE, DOUBLE, FLOAT, BOOLEAN, CHAR,
                  BIG_DECIMAL, BIG_INTEGER, UUID, URI, URL,
+                 BYTE_ARRAY, BYTE_BUFFER,
                  INSTANT, LOCAL_DATE, LOCAL_TIME, LOCAL_DATE_TIME,
                  OFFSET_DATE_TIME, ZONED_DATE_TIME, DURATION, PERIOD,
                  YEAR, YEAR_MONTH, MONTH_DAY, OFFSET_TIME, ZONE_ID, ZONE_OFFSET -> true;
@@ -3340,6 +3341,16 @@ final class ClassMapping<T> implements Mapping<T> {
                 if (value == null) out.writeNull();
                 else if (mapper.hasBigIntegerOverride()) TypeConverter.toJqValue(value, mapper).appendToBytes(out);
                 else out.writeBigInteger((java.math.BigInteger) value);
+            }
+            case BYTE_ARRAY -> {
+                if (value == null) out.writeNull();
+                else if (mapper.hasByteArrayOverride()) field.toJqValue(value, mapper).appendToBytes(out);
+                else out.writeBase64((byte[]) value);
+            }
+            case BYTE_BUFFER -> {
+                if (value == null) out.writeNull();
+                else if (mapper.hasByteBufferOverride()) field.toJqValue(value, mapper).appendToBytes(out);
+                else out.writeBase64((java.nio.ByteBuffer) value);
             }
             case ARRAY ->
                 TypeConverter.toJqValue(value, mapper).appendToBytes(out);

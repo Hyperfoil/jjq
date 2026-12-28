@@ -14,6 +14,7 @@ import java.lang.reflect.ParameterizedType;
 import java.lang.reflect.Type;
 import java.math.BigDecimal;
 import java.math.BigInteger;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
@@ -83,6 +84,7 @@ class JsonbBytecodeGeneratorTest {
         private Optional<String> maybe;
         private List<String> tags;
         private Map<String, Integer> counts;
+        private ByteBuffer buffer;
         @JsonbProperty("veryLongJsonPropertyNameExceedingSixteenBytes")
         private String longKey;
 
@@ -132,6 +134,8 @@ class JsonbBytecodeGeneratorTest {
         public void setTags(List<String> tags) { this.tags = tags; }
         public Map<String, Integer> getCounts() { return counts; }
         public void setCounts(Map<String, Integer> counts) { this.counts = counts; }
+        public ByteBuffer getBuffer() { return buffer; }
+        public void setBuffer(ByteBuffer buffer) { this.buffer = buffer; }
         public String getLongKey() { return longKey; }
         public void setLongKey(String longKey) { this.longKey = longKey; }
     }
@@ -204,6 +208,15 @@ class JsonbBytecodeGeneratorTest {
         public int getF18() { return f18; } public void setF18(int v) { order.add("f18"); f18 = v; }
     }
 
+    public static class BinaryDto {
+        private ByteBuffer buffer;
+
+        public BinaryDto() {}
+
+        public ByteBuffer getBuffer() { return buffer; }
+        public void setBuffer(ByteBuffer buffer) { this.buffer = buffer; }
+    }
+
     private static final class MemoryClassLoader extends ClassLoader {
         private final Map<String, byte[]> classes = new LinkedHashMap<>();
 
@@ -235,7 +248,8 @@ class JsonbBytecodeGeneratorTest {
                 RichDto.class.getName(),
                 NillableDto.class.getName(),
                 OrderTrackingPojo.class.getName(),
-                WideOrderPojo.class.getName());
+                WideOrderPojo.class.getName(),
+                BinaryDto.class.getName());
         RestModelDiscovery.Result discovered = new RestModelDiscovery.Result(
                 all,
                 Set.of(InheritedHero.class.getName()),
@@ -254,10 +268,14 @@ class JsonbBytecodeGeneratorTest {
         GeneratedMapping<?> nillableMap = (GeneratedMapping<?>) mcl.loadClass(
                 JsonbBytecodeGenerator.mappingClassNameFor(NillableDto.class.getName()))
                 .getDeclaredConstructor().newInstance();
+        GeneratedMapping<?> binaryMap = (GeneratedMapping<?>) mcl.loadClass(
+                JsonbBytecodeGenerator.mappingClassNameFor(BinaryDto.class.getName()))
+                .getDeclaredConstructor().newInstance();
 
         assertTrue(heroMap.isFlatScalar(), "InheritedHero has only flat scalar fields");
         assertFalse(richMap.isFlatScalar(), "RichDto has List/Map/Optional fields");
         assertTrue(nillableMap.isFlatScalar(), "NillableDto has only String fields");
+        assertTrue(binaryMap.isFlatScalar(), "BinaryDto has only flat scalar fields");
 
         DirectReader<?> heroReader = (DirectReader<?>) mcl.loadClass(
                 JsonbBytecodeGenerator.directReaderClassNameFor(InheritedHero.class.getName()))
@@ -274,11 +292,14 @@ class JsonbBytecodeGeneratorTest {
         DirectReader<?> wideReader = (DirectReader<?>) mcl.loadClass(
                 JsonbBytecodeGenerator.directReaderClassNameFor(WideOrderPojo.class.getName()))
                 .getDeclaredConstructor().newInstance();
+        DirectReader<?> binaryReader = (DirectReader<?>) mcl.loadClass(
+                JsonbBytecodeGenerator.directReaderClassNameFor(BinaryDto.class.getName()))
+                .getDeclaredConstructor().newInstance();
 
         try (JjqJsonb jsonb = (JjqJsonb) new JjqJsonbBuilder()
                 .withGeneratedFastPaths(
-                        List.of(heroMap, richMap, nillableMap),
-                        List.of(heroReader, orderReader, wideReader),
+                        List.of(heroMap, richMap, nillableMap, binaryMap),
+                        List.of(heroReader, orderReader, wideReader, binaryReader),
                         Map.of(InheritedHero.class, heroListReader),
                         Map.of(InheritedHero.class, heroArrayReader))
                 .build();
@@ -338,6 +359,7 @@ class JsonbBytecodeGeneratorTest {
             rich.setMaybe(Optional.of("present"));
             rich.setTags(List.of("t1", "t2"));
             rich.setCounts(Map.of("k", 9));
+            rich.setBuffer(ByteBuffer.wrap(new byte[]{1, 2, 3, 4, 5}));
             rich.setLongKey("long-val");
 
             out.reset();
@@ -383,6 +405,20 @@ class JsonbBytecodeGeneratorTest {
             assertEquals(List.of("f18", "f01", "f17", "f05", "f10"), wide.order);
             assertEquals(18, wide.getF18());
             assertEquals(1, wide.getF01());
+
+            // 6. BinaryDto: ByteBuffer byte-direct serialize + DirectReader round-trip
+            // (byte[] uses JSON-B BinaryDataStrategy.BYTE via bridge converter by default)
+            BinaryDto bin = new BinaryDto();
+            ByteBuffer directBuf = ByteBuffer.allocateDirect(6);
+            directBuf.put(new byte[]{10, 20, 30, 40, 50, 60}).flip();
+            bin.setBuffer(directBuf);
+            out.reset();
+            jsonb.writeToBuffer(bin, out);
+            byte[] binBytes = out.toByteArray();
+            assertEquals(reflective.toJson(bin), new String(binBytes, StandardCharsets.UTF_8));
+            assertEquals(0, directBuf.position());
+            BinaryDto decodedBin = jsonb.fromJsonBytes(binBytes, 0, binBytes.length, BinaryDto.class, true);
+            assertEquals(ByteBuffer.wrap(new byte[]{10, 20, 30, 40, 50, 60}), decodedBin.getBuffer());
         }
     }
 }

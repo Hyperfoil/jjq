@@ -197,6 +197,8 @@ public final class JqMapper {
     private static final int ELEM_OFFSET_DATE_TIME = 19;
     private static final int ELEM_ZONED_DATE_TIME = 20;
     private static final int ELEM_DURATION = 21;
+    private static final int ELEM_BYTE_ARRAY = 22;
+    private static final int ELEM_BYTE_BUFFER = 23;
 
     private static final int BIT_STRING = 1 << 0;
     private static final int BIT_INT = 1 << 1;
@@ -216,6 +218,8 @@ public final class JqMapper {
     private static final int BIT_OFFSET_DATE_TIME = 1 << 15;
     private static final int BIT_ZONED_DATE_TIME = 1 << 16;
     private static final int BIT_DURATION = 1 << 17;
+    private static final int BIT_BYTE_ARRAY = 1 << 18;
+    private static final int BIT_BYTE_BUFFER = 1 << 19;
     // Resolved @JsonValue/@JsonCreator handlers per enum class (empty = none present).
     private final ConcurrentHashMap<Class<?>, Optional<TypeConverter.EnumHandlers>> enumHandlers =
             new ConcurrentHashMap<>();
@@ -3453,6 +3457,8 @@ public final class JqMapper {
         if (hasTypeOverrideFor(java.time.OffsetDateTime.class)) mask |= BIT_OFFSET_DATE_TIME;
         if (hasTypeOverrideFor(java.time.ZonedDateTime.class)) mask |= BIT_ZONED_DATE_TIME;
         if (hasTypeOverrideFor(java.time.Duration.class)) mask |= BIT_DURATION;
+        if (hasTypeOverrideFor(byte[].class)) mask |= BIT_BYTE_ARRAY;
+        if (hasTypeOverrideFor(java.nio.ByteBuffer.class)) mask |= BIT_BYTE_BUFFER;
         return mask;
     }
 
@@ -3462,6 +3468,14 @@ public final class JqMapper {
 
     boolean hasBigIntegerOverride() {
         return (scalarOverrideMask & BIT_BIG_INTEGER) != 0;
+    }
+
+    boolean hasByteArrayOverride() {
+        return (scalarOverrideMask & BIT_BYTE_ARRAY) != 0;
+    }
+
+    boolean hasByteBufferOverride() {
+        return (scalarOverrideMask & BIT_BYTE_BUFFER) != 0;
     }
 
     /**
@@ -3494,6 +3508,10 @@ public final class JqMapper {
         if (cls == java.math.BigInteger.class) return (scalarOverrideMask & BIT_BIG_INTEGER) == 0 ? ELEM_BIG_INTEGER : ELEM_FALLBACK;
         if (cls == java.util.UUID.class) return (scalarOverrideMask & BIT_UUID) == 0 ? ELEM_UUID : ELEM_FALLBACK;
         if (cls == java.time.Duration.class) return (scalarOverrideMask & BIT_DURATION) == 0 ? ELEM_DURATION : ELEM_FALLBACK;
+        if (cls == byte[].class) return (scalarOverrideMask & BIT_BYTE_ARRAY) == 0 ? ELEM_BYTE_ARRAY : ELEM_FALLBACK;
+        if (java.nio.ByteBuffer.class.isAssignableFrom(cls)) {
+            return (scalarOverrideMask & BIT_BYTE_BUFFER) == 0 ? ELEM_BYTE_BUFFER : ELEM_FALLBACK;
+        }
         if (!writeDatesAsTimestamps) {
             if (cls == java.time.Instant.class) return (scalarOverrideMask & BIT_INSTANT) == 0 ? ELEM_INSTANT : ELEM_FALLBACK;
             if (cls == java.time.LocalDate.class) return (scalarOverrideMask & BIT_LOCAL_DATE) == 0 ? ELEM_LOCAL_DATE : ELEM_FALLBACK;
@@ -3969,6 +3987,8 @@ public final class JqMapper {
             case ELEM_OFFSET_DATE_TIME -> out.writeOffsetDateTime((java.time.OffsetDateTime) element);
             case ELEM_ZONED_DATE_TIME -> out.writeZonedDateTime((java.time.ZonedDateTime) element);
             case ELEM_DURATION -> out.writeDuration((java.time.Duration) element);
+            case ELEM_BYTE_ARRAY -> out.writeBase64((byte[]) element);
+            case ELEM_BYTE_BUFFER -> out.writeBase64((java.nio.ByteBuffer) element);
             case ELEM_COLLECTION -> appendJsonArrayBytes((java.util.Collection<?>) element, out);
             case ELEM_MAP -> appendJsonMapBytes((java.util.Map<?, ?>) element, out);
             default -> TypeConverter.toJqValue(element, this).appendToBytes(out);
@@ -6110,6 +6130,14 @@ public final class JqMapper {
             }
             if (value instanceof java.time.Duration dur && (scalarOverrideMask & BIT_DURATION) == 0) {
                 out.writeDuration(dur);
+                return;
+            }
+            if (value instanceof byte[] bytes && (scalarOverrideMask & BIT_BYTE_ARRAY) == 0) {
+                out.writeBase64(bytes);
+                return;
+            }
+            if (value instanceof java.nio.ByteBuffer bb && (scalarOverrideMask & BIT_BYTE_BUFFER) == 0) {
+                out.writeBase64(bb);
                 return;
             }
             if (!writeDatesAsTimestamps) {

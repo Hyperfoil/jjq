@@ -620,6 +620,24 @@ public interface DirectReader<T> {
         throw DirectReadFallbackException.INSTANCE;
     }
 
+    static byte[] readByteArray(JqValues.JqCursor cursor, JqValues.JqCursor.ValueKind pk) {
+        if (pk != JqValues.JqCursor.ValueKind.STRING) {
+            throw DirectReadFallbackException.INSTANCE;
+        }
+        byte[] fast = cursor.readBase64();
+        if (fast != null) return fast;
+        throw DirectReadFallbackException.INSTANCE;
+    }
+
+    static java.nio.ByteBuffer readByteBuffer(JqValues.JqCursor cursor, JqValues.JqCursor.ValueKind pk) {
+        if (pk != JqValues.JqCursor.ValueKind.STRING) {
+            throw DirectReadFallbackException.INSTANCE;
+        }
+        byte[] fast = cursor.readBase64();
+        if (fast != null) return java.nio.ByteBuffer.wrap(fast);
+        throw DirectReadFallbackException.INSTANCE;
+    }
+
     static int[] readIntArray(JqValues.JqCursor cursor) {
         if (!cursor.beginArray()) throw DirectReadFallbackException.INSTANCE;
         if (!cursor.nextElement()) return new int[0];

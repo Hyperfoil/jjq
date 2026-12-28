@@ -33,6 +33,7 @@ final class DirectReaderCodeGenerator {
         BIG_DECIMAL, BIG_INTEGER, UUID,
         INSTANT, LOCAL_DATE, LOCAL_TIME, LOCAL_DATE_TIME,
         OFFSET_DATE_TIME, ZONED_DATE_TIME, DURATION,
+        BYTE_ARRAY, BYTE_BUFFER,
         ENUM, NESTED,
         OPTIONAL, LIST, SET, ARRAY, PRIMITIVE_ARRAY, MAP
     }
@@ -151,10 +152,9 @@ final class DirectReaderCodeGenerator {
             case "java.time.OffsetDateTime" -> new TypeSpec(Kind.OFFSET_DATE_TIME, "java.time.OffsetDateTime", null);
             case "java.time.ZonedDateTime" -> new TypeSpec(Kind.ZONED_DATE_TIME, "java.time.ZonedDateTime", null);
             case "java.time.Duration" -> new TypeSpec(Kind.DURATION, "java.time.Duration", null);
-            // byte[]/char[] excluded (issue #289 review): their wire form
-            // changed from JSON number arrays to Base64/JSON strings; the
-            // inline readByteArray/readCharArray decoders are now wrong.
-            // They keep tree-path eligibility in BindingSchema.
+            case "byte[]" -> new TypeSpec(Kind.BYTE_ARRAY, "byte[]", null);
+            case "java.nio.ByteBuffer" -> new TypeSpec(Kind.BYTE_BUFFER, "java.nio.ByteBuffer", null);
+            // char[] excluded (issue #289 review): its wire form is a JSON string.
             case "int[]", "long[]", "double[]", "float[]", "boolean[]", "short[]" ->
                     allowContainer ? new TypeSpec(Kind.PRIMITIVE_ARRAY, typeName, null) : null;
             default -> {
@@ -545,6 +545,8 @@ final class DirectReaderCodeGenerator {
             case OFFSET_DATE_TIME -> sb.append(ind).append(targetVar).append(" = io.hyperfoil.tools.jjq.mapper.DirectReader.readOffsetDateTime(_c, ").append(pkVar).append(");\n");
             case ZONED_DATE_TIME -> sb.append(ind).append(targetVar).append(" = io.hyperfoil.tools.jjq.mapper.DirectReader.readZonedDateTime(_c, ").append(pkVar).append(");\n");
             case DURATION -> sb.append(ind).append(targetVar).append(" = io.hyperfoil.tools.jjq.mapper.DirectReader.readDuration(_c, ").append(pkVar).append(");\n");
+            case BYTE_ARRAY -> sb.append(ind).append(targetVar).append(" = io.hyperfoil.tools.jjq.mapper.DirectReader.readByteArray(_c, ").append(pkVar).append(");\n");
+            case BYTE_BUFFER -> sb.append(ind).append(targetVar).append(" = io.hyperfoil.tools.jjq.mapper.DirectReader.readByteBuffer(_c, ").append(pkVar).append(");\n");
             case PRIMITIVE_ARRAY -> {
                 String helper = switch (spec.javaType()) {
                     case "int[]" -> "readIntArray";

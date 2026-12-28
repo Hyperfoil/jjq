@@ -1823,6 +1823,8 @@ final class MappingCodeGenerator {
                 line = "_out.writeZonedDateTime(" + expr + ");";
             case "java.time.Duration" ->
                 line = "_out.writeDuration(" + expr + ");";
+            case "byte[]", "java.nio.ByteBuffer" ->
+                line = "_out.writeBase64(" + expr + ");";
             default -> {
                 if (elementType.equals("io.hyperfoil.tools.jjq.value.JqValue")
                         || elementType.equals("JqValue")
@@ -2262,6 +2264,8 @@ final class MappingCodeGenerator {
                 sb.append("        _out.writeZonedDateTime(").append(accessor).append(");\n");
             case "java.time.Duration" ->
                 sb.append("        _out.writeDuration(").append(accessor).append(");\n");
+            case "byte[]", "java.nio.ByteBuffer" ->
+                sb.append("        _out.writeBase64(").append(accessor).append(");\n");
             case "java.net.URI", "java.net.URL",
                     "java.time.Period",
                     "java.time.Year", "java.time.YearMonth", "java.time.MonthDay",
@@ -3781,6 +3785,8 @@ final class MappingCodeGenerator {
                 sb.append("        _out.writeZonedDateTime(").append(readExpr).append(");\n");
             case "java.time.Duration" ->
                 sb.append("        _out.writeDuration(").append(readExpr).append(");\n");
+            case "byte[]", "java.nio.ByteBuffer" ->
+                sb.append("        _out.writeBase64(").append(readExpr).append(");\n");
             case "java.net.URI", "java.net.URL",
                     "java.time.Period",
                     "java.time.Year", "java.time.YearMonth", "java.time.MonthDay",

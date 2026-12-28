@@ -9,6 +9,7 @@ import org.junit.jupiter.api.Test;
 
 import java.math.BigDecimal;
 import java.math.BigInteger;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
@@ -63,7 +64,9 @@ class DirectReaderExtendedTypesTest {
             Map<String, Tag> tags,
             Optional<BigDecimal> discount,
             Optional<Map<String, Integer>> counts,
-            Optional<int[]> optBuckets
+            Optional<int[]> optBuckets,
+            byte[] payload,
+            ByteBuffer buffer
     ) {}
 
     private final JqMapper oracle = JqMapper.create();
@@ -96,7 +99,9 @@ class DirectReaderExtendedTypesTest {
                   "tags": {"t1": {"k": "cpu", "weight": 7}, "t2": null},
                   "discount": 100,
                   "counts": {"x": 3, "y": 4},
-                  "optBuckets": [9, 8]
+                  "optBuckets": [9, 8],
+                  "payload": "SGVsbG8gd29ybGQ=",
+                  "buffer": "AQIDBA=="
                 }
                 """;
         byte[] bytes = json.getBytes(StandardCharsets.UTF_8);
@@ -131,6 +136,8 @@ class DirectReaderExtendedTypesTest {
         assertEquals(tree.counts(), direct.counts());
         assertTrue(direct.optBuckets().isPresent());
         assertArrayEquals(tree.optBuckets().orElseThrow(), direct.optBuckets().orElseThrow());
+        assertArrayEquals(tree.payload(), direct.payload());
+        assertEquals(tree.buffer(), direct.buffer());
     }
 
     @Test
@@ -170,7 +177,10 @@ class DirectReaderExtendedTypesTest {
                 "{\"day\":\"2025-02-29\"}",
                 "{\"createdAt\":\"2025-02-29T00:00:00Z\"}",
                 "{\"createdAt\":1733250600.25}",
-                "{\"buckets\":[\"1\"]}"
+                "{\"buckets\":[\"1\"]}",
+                "{\"payload\":[65,66,67]}",
+                "{\"payload\":\"SGVs\\nbG8=\"}",
+                "{\"buffer\":\"!!!!\"}"
         )) {
             assertThrows(DirectReadFallbackException.class,
                     () -> reader.read(doc.getBytes(StandardCharsets.UTF_8), oracle),

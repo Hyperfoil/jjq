@@ -1273,4 +1273,103 @@ class DirectReaderProcessorTest {
         assertEquals(zdt, pojoCls.getMethod("getZonedDateTime").invoke(decodedPojo));
         assertEquals(dur, pojoCls.getMethod("getDuration").invoke(decodedPojo));
     }
+
+    @Test
+    void base64DirectReadAndByteSerializeRoundTrip() throws Exception {
+        String recSrc = """
+                package drtest;
+                import io.hyperfoil.tools.jjq.mapper.JqMapped;
+                import java.nio.ByteBuffer;
+                import java.util.List;
+                import java.util.Optional;
+                @JqMapped
+                public record BinaryRec(
+                        byte[] payload,
+                        ByteBuffer buffer,
+                        List<byte[]> chunks,
+                        Optional<byte[]> optPayload) {}
+                """;
+        String pojoSrc = """
+                package drtest;
+                import io.hyperfoil.tools.jjq.mapper.JqMapped;
+                import java.nio.ByteBuffer;
+                @JqMapped
+                public class BinaryPojo {
+                    private byte[] payload;
+                    private ByteBuffer buffer;
+                    public BinaryPojo() {}
+                    public byte[] getPayload() { return payload; }
+                    public void setPayload(byte[] payload) { this.payload = payload; }
+                    public ByteBuffer getBuffer() { return buffer; }
+                    public void setBuffer(ByteBuffer buffer) { this.buffer = buffer; }
+                }
+                """;
+        URLClassLoader loader = compile(
+                new String[]{"drtest.BinaryRec", "drtest.BinaryPojo"},
+                new String[]{recSrc, pojoSrc});
+        Class<?> recCls = Class.forName("drtest.BinaryRec", true, loader);
+        Class<?> pojoCls = Class.forName("drtest.BinaryPojo", true, loader);
+        GeneratedMapping<?> recMap = loadMapping(loader, "drtest.BinaryRec");
+        GeneratedMapping<?> pojoMap = loadMapping(loader, "drtest.BinaryPojo");
+        DirectReader<?> recDr = recMap.directReader();
+        DirectReader<?> pojoDr = pojoMap.directReader();
+        assertNotNull(recDr, "BinaryRec must emit DirectReader");
+        assertNotNull(pojoDr, "BinaryPojo must emit DirectReader");
+
+        JqMapper mapper = JqMapper.builder().register(recMap).register(pojoMap).build();
+        byte[] data = new byte[100];
+        for (int i = 0; i < data.length; i++) data[i] = (byte) (i * 31 - 128);
+        java.nio.ByteBuffer directBuf = java.nio.ByteBuffer.allocateDirect(5);
+        directBuf.put(new byte[]{10, 20, 30, 40, 50}).flip();
+
+        Object rec = recCls.getDeclaredConstructors()[0].newInstance(
+                data, directBuf, List.of(new byte[0], new byte[]{1, 2, 3}), Optional.of(new byte[]{9, 8}));
+        byte[] recBytes = mapper.toJsonBytes(rec);
+        assertEquals(mapper.toJson(rec), new String(recBytes, StandardCharsets.UTF_8));
+        assertEquals(0, directBuf.position(), "direct ByteBuffer position must not move on serialize");
+        assertEquals(5, directBuf.limit());
+
+        // DirectReader completes directly (no fallback!)
+        Object decodedRec = recDr.read(recBytes, mapper);
+        assertArrayEquals(data, (byte[]) recCls.getMethod("payload").invoke(decodedRec));
+        assertEquals(java.nio.ByteBuffer.wrap(new byte[]{10, 20, 30, 40, 50}),
+                recCls.getMethod("buffer").invoke(decodedRec));
+        @SuppressWarnings("unchecked")
+        List<byte[]> decodedChunks = (List<byte[]>) recCls.getMethod("chunks").invoke(decodedRec);
+        assertEquals(2, decodedChunks.size());
+        assertArrayEquals(new byte[0], decodedChunks.get(0));
+        assertArrayEquals(new byte[]{1, 2, 3}, decodedChunks.get(1));
+        @SuppressWarnings("unchecked")
+        Optional<byte[]> decodedOpt = (Optional<byte[]>) recCls.getMethod("optPayload").invoke(decodedRec);
+        assertArrayEquals(new byte[]{9, 8}, decodedOpt.orElseThrow());
+
+        // Null & empty fields
+        Object nullRec = recCls.getDeclaredConstructors()[0].newInstance(
+                null, null, null, Optional.empty());
+        byte[] nullRecBytes = mapper.toJsonBytes(nullRec);
+        assertEquals(mapper.toJson(nullRec), new String(nullRecBytes, StandardCharsets.UTF_8));
+        Object decodedNullRec = recDr.read(nullRecBytes, mapper);
+        assertNull(recCls.getMethod("payload").invoke(decodedNullRec));
+        assertNull(recCls.getMethod("buffer").invoke(decodedNullRec));
+
+        // Legacy JSON number array and CR/LF Base64 trigger DirectReadFallbackException and bind via tree
+        byte[] legacyJson = utf8("{\"payload\":[65,66,67,68],\"buffer\":\"SGVs\\nbG8=\"}");
+        assertThrows(DirectReadFallbackException.class, () -> recDr.read(legacyJson, mapper));
+        Object fallbackRec = mapper.fromJsonStrict(legacyJson, recCls);
+        assertArrayEquals("ABCD".getBytes(StandardCharsets.UTF_8),
+                (byte[]) recCls.getMethod("payload").invoke(fallbackRec));
+        assertEquals(java.nio.ByteBuffer.wrap("Hello".getBytes(StandardCharsets.UTF_8)),
+                recCls.getMethod("buffer").invoke(fallbackRec));
+
+        // POJO round-trip via DirectReader & byte serializer
+        Object pojo = pojoCls.getDeclaredConstructor().newInstance();
+        pojoCls.getMethod("setPayload", byte[].class).invoke(pojo, data);
+        pojoCls.getMethod("setBuffer", java.nio.ByteBuffer.class).invoke(pojo, directBuf);
+        byte[] pojoBytes = mapper.toJsonBytes(pojo);
+        assertEquals(mapper.toJson(pojo), new String(pojoBytes, StandardCharsets.UTF_8));
+        Object decodedPojo = pojoDr.read(pojoBytes, mapper);
+        assertArrayEquals(data, (byte[]) pojoCls.getMethod("getPayload").invoke(decodedPojo));
+        assertEquals(java.nio.ByteBuffer.wrap(new byte[]{10, 20, 30, 40, 50}),
+                pojoCls.getMethod("getBuffer").invoke(decodedPojo));
+    }
 }

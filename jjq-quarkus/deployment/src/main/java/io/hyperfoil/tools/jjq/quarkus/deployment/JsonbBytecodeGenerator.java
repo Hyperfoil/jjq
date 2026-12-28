@@ -95,6 +95,10 @@ final class JsonbBytecodeGenerator {
             MethodDesc.of(ByteOutput.class, "writeZonedDateTime", void.class, java.time.ZonedDateTime.class);
     private static final MethodDesc M_WRITE_DURATION =
             MethodDesc.of(ByteOutput.class, "writeDuration", void.class, java.time.Duration.class);
+    private static final MethodDesc M_WRITE_BASE64_BYTES =
+            MethodDesc.of(ByteOutput.class, "writeBase64", void.class, byte[].class);
+    private static final MethodDesc M_WRITE_BASE64_BUFFER =
+            MethodDesc.of(ByteOutput.class, "writeBase64", void.class, java.nio.ByteBuffer.class);
     private static final MethodDesc M_WRITE_JSON_STRING =
             MethodDesc.of(ByteOutput.class, "writeJsonString", void.class, String.class);
     private static final MethodDesc M_WRITE_KEY4_1 =
@@ -662,6 +666,8 @@ final class JsonbBytecodeGenerator {
             case OFFSET_DATE_TIME -> bc.invokeVirtual(M_WRITE_OFFSET_DATE_TIME, out, val);
             case ZONED_DATE_TIME -> bc.invokeVirtual(M_WRITE_ZONED_DATE_TIME, out, val);
             case DURATION -> bc.invokeVirtual(M_WRITE_DURATION, out, val);
+            case BYTE_ARRAY -> bc.invokeVirtual(M_WRITE_BASE64_BYTES, out, val);
+            case BYTE_BUFFER -> bc.invokeVirtual(M_WRITE_BASE64_BUFFER, out, val);
             case YEAR, YEAR_MONTH, MONTH_DAY, OFFSET_TIME, PERIOD,
                  ZONE_ID, ZONE_OFFSET, URI, URL ->
                     bc.invokeVirtual(M_WRITE_JSON_STRING, out,

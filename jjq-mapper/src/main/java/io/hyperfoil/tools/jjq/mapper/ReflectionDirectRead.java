@@ -214,7 +214,7 @@ final class ReflectionDirectRead {
                     BIG_DECIMAL, BIG_INTEGER, UUID, ENUM, URI, URL,
                     INSTANT, LOCAL_DATE, LOCAL_TIME, LOCAL_DATE_TIME, OFFSET_DATE_TIME,
                     ZONED_DATE_TIME, DURATION, PERIOD, YEAR, YEAR_MONTH, MONTH_DAY,
-                    OFFSET_TIME, ZONE_ID, ZONE_OFFSET, RECORD -> element = null;
+                    OFFSET_TIME, ZONE_ID, ZONE_OFFSET, BYTE_ARRAY, BYTE_BUFFER, RECORD -> element = null;
             case OPTIONAL -> {
                 Type inner = typeArgument(generic, 0);
                 element = buildSlot(null, TypeConverter.rawClass(inner), inner, depth + 1, 0);
@@ -534,6 +534,12 @@ final class ReflectionDirectRead {
             }
             case DURATION -> {
                 return DirectReader.readDuration(c, pk);
+            }
+            case BYTE_ARRAY -> {
+                return DirectReader.readByteArray(c, pk);
+            }
+            case BYTE_BUFFER -> {
+                return DirectReader.readByteBuffer(c, pk);
             }
             case ENUM, URI, URL, PERIOD, YEAR, YEAR_MONTH, MONTH_DAY, OFFSET_TIME,
                     ZONE_ID, ZONE_OFFSET -> {
