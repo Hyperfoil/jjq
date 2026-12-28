@@ -424,36 +424,35 @@ class JqCursorTest {
         assertCompletes("{\"name\":\"a\",\"score\":0}", names, kinds);
         // Integer-lexed tokens bind to double exactly like the tree path.
         assertCompletes("{\"name\":\"a\",\"score\":30}", names, kinds);
-        // 19-digit integers fall back (the parser's own fast path stops at
-        // 18 digits); the tree path binds them exactly.
-        assertFallsBack(bytes("{\"name\":\"a\",\"score\":9223372036854775807}"), names, kinds);
-        assertFallsBack(bytes("{\"name\":\"a\",\"score\":-9223372036854775808}"), names, kinds);
+        // 19-digit integers and high-precision/scientific literals complete directly (#355).
+        assertCompletes("{\"name\":\"a\",\"score\":9223372036854775807}", names, kinds);
+        assertCompletes("{\"name\":\"a\",\"score\":-9223372036854775808}", names, kinds);
         // Exponent forms, including exp-without-dot and both signs.
         assertCompletes("{\"name\":\"a\",\"score\":1e2}", names, kinds);
         assertCompletes("{\"name\":\"a\",\"score\":1.5e-3}", names, kinds);
         assertCompletes("{\"name\":\"a\",\"score\":1.5E+3}", names, kinds);
         assertCompletes("{\"name\":\"a\",\"score\":2.5e18}", names, kinds);
         assertCompletes("{\"name\":\"a\",\"score\":1e-18}", names, kinds);
+        assertCompletes("{\"name\":\"a\",\"score\":1e19}", names, kinds);
+        assertCompletes("{\"name\":\"a\",\"score\":1e-19}", names, kinds);
+        assertCompletes("{\"name\":\"a\",\"score\":1.5e-25}", names, kinds);
+        assertCompletes("{\"name\":\"a\",\"score\":6.02214076e23}", names, kinds);
         assertCompletes("{\"name\":\"a\",\"score\":0.0}", names, kinds);
         assertCompletes("{\"name\":\"a\",\"score\":0.5}", names, kinds);
-        // 15 total digits: the fast-window boundary.
+        // 15-17 total digits: both Clinger fast path and rust-lexical Moderate Path.
         assertCompletes("{\"name\":\"a\",\"score\":123.456789012345}", names, kinds);
         assertCompletes("{\"name\":\"a\",\"score\":1.23456789012345e6}", names, kinds);
+        assertCompletes("{\"name\":\"a\",\"score\":1.234567890123456}", names, kinds);
+        assertCompletes("{\"name\":\"a\",\"score\":3.141592653589793}", names, kinds);
+        assertCompletes("{\"name\":\"a\",\"score\":0.12345678901234567}", names, kinds);
+        assertCompletes("{\"name\":\"a\",\"score\":1234567890123456789}", names, kinds);
     }
 
     @Test
     void nonCanonicalOrExoticDoublesFallBack() {
         String[] names = {"name", "score"};
         Kind[] kinds = {Kind.STRING, Kind.DOUBLE};
-        // 16 total digits: decimals fall outside the fast window; plain
-        // integers stay inside the <=18 integer window.
-        assertFallsBack(bytes("{\"name\":\"a\",\"score\":1.234567890123456}"), names, kinds);
-        assertCompletes("{\"name\":\"a\",\"score\":1234567890123456}", names, kinds);
-        // 19 integer digits: beyond the long fast path.
-        assertFallsBack(bytes("{\"name\":\"a\",\"score\":1234567890123456789}"), names, kinds);
-        // Exponent outside [-18, 18] and 10+ significant-digit exponents.
-        assertFallsBack(bytes("{\"name\":\"a\",\"score\":1e19}"), names, kinds);
-        assertFallsBack(bytes("{\"name\":\"a\",\"score\":1e-19}"), names, kinds);
+        // Scale exceeding default ParseOptions.maxNumberScale (10000) falls back.
         assertFallsBack(bytes("{\"name\":\"a\",\"score\":1e1234567890}"), names, kinds);
         assertFallsBack(bytes("{\"name\":\"a\",\"score\":1e+}"), names, kinds);
         // Non-canonical grammar: the tree path reports the strict error.
@@ -939,12 +938,19 @@ class JqCursorTest {
 
     @Test
     void readDoubleFastPathAndBoundaries() {
-        // Accepted integers, decimals, and exponents must match parseStrict bit-for-bit
+        // Accepted integers, decimals, and scientific notation must match parseStrict bit-for-bit
         String[] accepted = {
                 "0", "-0", "1", "-42", "999999999999999999", "-999999999999999999",
+                "1000000000000000000",   // 19-digit integer (Moderate Path)
                 "0.0", "-0.0", "3.14", "-0.125", "1234567890.12345", "0.00000000000001",
+                "1234567890.123456",     // 16 total digits (Clinger / Moderate Path)
+                "3.141592653589793",     // 16-digit IEEE double
+                "0.12345678901234567",   // 17-digit IEEE double
+                "0." + "9".repeat(50),   // long fraction digit run
                 "1e0", "1E0", "1e+5", "1e-5", "-2.5e3", "1.25E-2",
-                "1e0000000000005", "1e0000000000", "1e18", "1e-18", "0.0001e-18"
+                "1e0000000000005", "1e0000000000", "1e18", "1e-18", "0.0001e-18",
+                "1e19", "1e-19", "0.000001e-17", "1.5e-25", "6.02214076e23",
+                "1.7976931348623157e308", "4.9e-324"
         };
         for (String lit : accepted) {
             byte[] raw = bytes(lit);
@@ -957,15 +963,11 @@ class JqCursorTest {
                     "bit mismatch for: " + lit);
         }
 
-        // Fallback cases (out of fast window or invalid syntax): must return false
+        // Fallback cases (invalid syntax or ParseOptions limit violation): must return false
         String[] fallback = {
                 "", "-", ".", ".5", "00", "01", "-01", "01.5",
-                "1000000000000000000",   // 19-digit integer
-                "1234567890.123456",     // 16 total digits
-                "0." + "9".repeat(50),   // huge fraction digit run (long wraparound)
-                "1.", "1.e2", "1e", "1e+", "1e-", "1e19", "1e-19",
-                "1e1234567890",          // 10-digit exponent
-                "0.000001e-17",          // scale = 23 > 22
+                "1.", "1.e2", "1e", "1e+", "1e-",
+                "1e1234567890",          // exceeds default maxNumberScale (10000)
                 "abc", "true"
         };
         for (String lit : fallback) {

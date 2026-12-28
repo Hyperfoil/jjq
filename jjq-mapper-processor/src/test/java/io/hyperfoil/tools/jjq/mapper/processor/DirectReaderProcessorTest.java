@@ -1372,4 +1372,56 @@ class DirectReaderProcessorTest {
         assertEquals(java.nio.ByteBuffer.wrap(new byte[]{10, 20, 30, 40, 50}),
                 pojoCls.getMethod("getBuffer").invoke(decodedPojo));
     }
+
+    @Test
+    void directReaderHandles16To17DigitDoublesAndScientificNotationWithoutFallback() throws Exception {
+        String recSrc = """
+                package drtest;
+                import io.hyperfoil.tools.jjq.mapper.JqMapped;
+                @JqMapped
+                public record SciMetrics(
+                        double pi,
+                        double frac17,
+                        double tiny,
+                        double avogadro,
+                        double minSubnormal,
+                        double negZero,
+                        float single,
+                        double[] series) {}
+                """;
+        URLClassLoader loader = compile(new String[]{"drtest.SciMetrics"}, new String[]{recSrc});
+        Class<?> cls = Class.forName("drtest.SciMetrics", true, loader);
+        GeneratedMapping<?> mapping = loadMapping(loader, "drtest.SciMetrics");
+        DirectReader<?> dr = mapping.directReader();
+        assertNotNull(dr, "SciMetrics must emit DirectReader");
+
+        JqMapper mapper = JqMapper.create();
+        byte[] json = utf8("{\"pi\":3.141592653589793,"
+                + "\"frac17\":0.12345678901234567,"
+                + "\"tiny\":1.5e-25,"
+                + "\"avogadro\":6.02214076e23,"
+                + "\"minSubnormal\":4.9e-324,"
+                + "\"negZero\":-0.0,"
+                + "\"single\":1.2345678901234567e-10,"
+                + "\"series\":[1.7976931348623157e308,2.2250738585072014e-308,1e23,9007199254740993.0]}");
+
+        // Route pin: DirectReader.read must succeed directly without throwing DirectReadFallbackException!
+        Object direct = dr.read(json, mapper);
+        Object tree = mapper.fromJqValue(JqValues.parseStrict(json), cls);
+
+        for (String m : new String[]{"pi", "frac17", "tiny", "avogadro", "minSubnormal", "negZero"}) {
+            double exp = (double) cls.getMethod(m).invoke(tree);
+            double act = (double) cls.getMethod(m).invoke(direct);
+            assertEquals(Double.doubleToRawLongBits(exp), Double.doubleToRawLongBits(act), "field " + m);
+        }
+        assertEquals(Float.floatToRawIntBits((float) cls.getMethod("single").invoke(tree)),
+                Float.floatToRawIntBits((float) cls.getMethod("single").invoke(direct)));
+        double[] expSeries = (double[]) cls.getMethod("series").invoke(tree);
+        double[] actSeries = (double[]) cls.getMethod("series").invoke(direct);
+        assertEquals(expSeries.length, actSeries.length);
+        for (int i = 0; i < expSeries.length; i++) {
+            assertEquals(Double.doubleToRawLongBits(expSeries[i]), Double.doubleToRawLongBits(actSeries[i]),
+                    "series[" + i + "]");
+        }
+    }
 }

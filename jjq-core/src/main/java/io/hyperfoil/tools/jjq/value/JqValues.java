@@ -458,7 +458,7 @@ public final class JqValues {
     // Only the uncommon number fallback uses this buffer. Bound retention so
     // one unusually long literal does not enlarge every subsequent parse.
     private static final int MAX_NUMBER_BUFFER_CHARS = 4096;
-    private static final long NUMBER_EXP_SATURATION = 1L << 40;
+    static final long NUMBER_EXP_SATURATION = 1L << 40;
     private static final ThreadLocal<char[]> NUMBER_BUFFER =
             ThreadLocal.withInitial(() -> new char[64]);
 
@@ -2455,7 +2455,8 @@ public final class JqValues {
         1L, 10L, 100L, 1_000L, 10_000L, 100_000L, 1_000_000L, 10_000_000L,
         100_000_000L, 1_000_000_000L, 10_000_000_000L, 100_000_000_000L,
         1_000_000_000_000L, 10_000_000_000_000L, 100_000_000_000_000L,
-        1_000_000_000_000_000L
+        1_000_000_000_000_000L, 10_000_000_000_000_000L,
+        100_000_000_000_000_000L, 1_000_000_000_000_000_000L
     };
 
     // ========================================================================
@@ -2676,7 +2677,7 @@ public final class JqValues {
         private long longHolder;
         private int intHolder;
         private boolean boolHolder;
-        private double doubleHolder;
+        double doubleHolder;
 
         /**
          * Expected field position for the positional fast path in
@@ -3642,14 +3643,29 @@ public final class JqValues {
         public int intValue() { return intHolder; }
 
         /**
-         * Decode a canonical JSON number as a double, replicating the byte
-         * parser's fast paths bit-for-bit: integer-lexed tokens of up to 18
-         * digits convert from the accumulated long, and decimals with at
-         * most 15 total digits and an exponent in [-18, 18] use the same
-         * POW10 accumulation. Longer digit runs, larger exponents,
-         * exponents of 10 or more digits, and non-canonical forms (leading
-         * zeros, bare dot, bare exponent) report fallback — the existing
-         * path then produces the identical value or error.
+         * Decode a canonical JSON number as an IEEE 754 {@code double},
+         * matching {@link Double#parseDouble} bit-for-bit across all finite,
+         * subnormal, halfway-tie, overflow ({@code ±Infinity}), and underflow
+         * ({@code ±0.0}) inputs that satisfy the active {@link ParseOptions}
+         * limits ({@code maxNumberLength}, {@code maxNumberScale}):
+         * <ul>
+         *   <li>Plain integers of up to 18 digits convert directly from the
+         *       accumulated {@code long}; wider integers route through
+         *       {@link DoubleParseBytes#parseWideInteger}.</li>
+         *   <li>Decimals and scientific notation with exact significand
+         *       {@code m10 <= 2^53} and {@code e10 in [-22, 38 - sigDigits]}
+         *       use the widened Clinger fast path (including exact two-step
+         *       {@code slop} scaling for {@code e10 > 22}).</li>
+         *   <li>All remaining 16–19+ digit and wide-exponent literals route
+         *       through {@link DoubleParseBytes#toDouble} (the
+         *       {@code rust-lexical} Moderate Path with exact
+         *       {@link Double#parseDouble} halfway resolution) without
+         *       aborting {@code DirectReader}.</li>
+         * </ul>
+         * Invalid JSON number syntax (leading zeros, bare dot, bare exponent)
+         * and {@link ParseOptions} limit violations return {@code false}
+         * without advancing the cursor so the fallback path reports identical
+         * diagnostics.
          *
          * @return true with {@link #doubleValue} set, false to fall back
          */
@@ -3679,30 +3695,41 @@ public final class JqValues {
             // Fast exit for plain integers (no '.', 'e', 'E'): avoids decimal/exponent checks.
             byte sep = p < e ? d[p] : 0;
             if (sep != '.' && sep != 'e' && sep != 'E') {
-                if (intDigits > 18) return false;
                 if (!withinNumberLimits(r, start, p, 0L)) return false;
-                // Integer-lexed: the same double the parser's long-backed
-                // number yields (negating zero keeps negative zero).
-                double value = (double) acc;
+                double value = intDigits <= 18
+                        ? (double) acc
+                        : DoubleParseBytes.parseWideInteger(d, intStart, p);
                 doubleHolder = negative ? -value : value;
                 r.pos = p;
                 return true;
             }
-            long fracPart = 0;
-            int fracCount = 0;
+            if (intDigits > 18) {
+                return DoubleParseBytes.parseWideDecimalOrExp(this, r, start, intStart, p, negative, sep);
+            }
+            long m10 = acc;
+            int sigDigits = m10 == 0L ? 0 : intDigits;
+            int e10 = 0;
+            int rawFracCount = 0;
+            boolean truncated = false;
             if (sep == '.') {
                 p++;
                 int fracStart = p;
                 while (p < e) {
                     int c = d[p] - '0';
                     if (Integer.compareUnsigned(c, 9) > 0) break;
-                    fracPart = fracPart * 10 + c;
+                    if (m10 < DoubleParseBytes.MAX_M10_BEFORE_MUL10) {
+                        m10 = m10 * 10L + c;
+                        if (m10 != 0L) sigDigits++;
+                        e10--;
+                    } else if (c != 0) {
+                        truncated = true;
+                    }
                     p++;
                 }
-                fracCount = p - fracStart;
-                if (fracCount == 0) return false;
+                rawFracCount = p - fracStart;
+                if (rawFracCount == 0) return false;
             }
-            int expValue = 0;
+            long signedExp = 0L;
             if (p < e && (d[p] == 'e' || d[p] == 'E')) {
                 p++;
                 boolean expNegative = false;
@@ -3716,37 +3743,48 @@ public final class JqValues {
                     }
                 }
                 // Leading zeros are not significant in an exponent (issue
-                // #216, same skip as the parser): only significant digits
-                // count toward the fallback boundary below.
+                // #216, same skip as the parser).
                 while (p + 1 < e && d[p] == '0'
                         && Integer.compareUnsigned(d[p + 1] - '0', 9) <= 0) {
                     p++;
                 }
                 int expStart = p;
+                long expMag = 0L;
                 while (p < e) {
                     int c = d[p] - '0';
                     if (Integer.compareUnsigned(c, 9) > 0) break;
-                    expValue = expValue * 10 + c;
+                    if (expMag < NUMBER_EXP_SATURATION) {
+                        expMag = expMag * 10L + c;
+                        if (expMag > NUMBER_EXP_SATURATION) expMag = NUMBER_EXP_SATURATION;
+                    }
                     p++;
                 }
-                int expDigits = p - expStart;
-                // Exponents of 10+ significant digits sit outside every fast
-                // path (int accumulation cannot carry them exactly) — leave
-                // them to the existing path, which parses the full literal.
-                if (expDigits == 0 || expDigits > 9) return false;
-                if (expNegative) expValue = -expValue;
+                if (p == expStart) return false;
+                signedExp = expNegative ? -expMag : expMag;
             }
-            // Decimal fast window, mirroring the byte parser exactly.
-            if (intDigits + fracCount > 15 || expValue < -18 || expValue > 18) {
-                return false;
+            long decimalScale = (long) rawFracCount - signedExp;
+            if (!withinNumberLimits(r, start, p, decimalScale)) return false;
+            double value;
+            if (m10 == 0L) {
+                value = 0.0d;
+            } else {
+                long e10Long = (long) e10 + signedExp;
+                int finalE10 = e10Long > Integer.MAX_VALUE ? Integer.MAX_VALUE
+                        : (e10Long < Integer.MIN_VALUE ? Integer.MIN_VALUE : (int) e10Long);
+                if (!truncated && m10 <= 9_007_199_254_740_992L
+                        && finalE10 >= -22 && finalE10 <= 38 - sigDigits) {
+                    if (finalE10 < 0) {
+                        value = (double) m10 / POW10[-finalE10];
+                    } else if (finalE10 <= 22) {
+                        value = (double) m10 * POW10[finalE10];
+                    } else {
+                        int slop = 16 - sigDigits;
+                        value = ((double) m10 * POW10[slop]) * POW10[finalE10 - slop];
+                    }
+                } else {
+                    value = DoubleParseBytes.toDouble(m10, finalE10, truncated, d, intStart, p);
+                }
             }
-            // Scales beyond +-22 have no exact power-of-ten double —
-            // decline so the parser's exact fallback serves the literal.
-            int scale = fracCount - expValue;
-            if (scale < -22 || scale > 22) return false;
-            if (!withinNumberLimits(r, start, p, scale)) return false;
-            long n = fracCount > 0 ? acc * POW10_LONG[fracCount] + fracPart : acc;
-            double value = scale >= 0 ? (double) n / POW10[scale] : (double) n * POW10[-scale];
             doubleHolder = negative ? -value : value;
             r.pos = p;
             return true;
@@ -7119,7 +7157,9 @@ public final class JqValues {
         int expCount = 0;
         long expMagnitude = 0;
         boolean expNegative = false;
+        boolean hasExp = false;
         if (p < e && (d[p] == 'e' || d[p] == 'E')) {
+            hasExp = true;
             p++;
             if (p < e) {
                 byte sign = d[p];
@@ -7207,6 +7247,21 @@ public final class JqValues {
                             : (double) n * POW10[-scale];
                     return JqNumber.ofParsedDouble(negative ? -value : value, scale);
                 }
+            }
+        }
+
+        // Exact BigDecimal.valueOf(long, int) fast path for 16..18-digit decimals
+        // and scientific literals (e.g. 3.141592653589793, 1.5e-25, 6.02214076e23)
+        // that miss the <= 15-digit double window: avoids char[] copy and
+        // new BigDecimal(char[]) re-parsing while preserving exact decimalValue()
+        // and toJsonString() semantics (issue #355).
+        if (intDigitCount <= 18 && fracCount <= 18 && intDigitCount + fracCount <= 18
+                && (intDigitCount > 0 || fracCount > 0)
+                && (!hasExp || (expCount > 0 && expCount <= 9))
+                && decimalScale >= Integer.MIN_VALUE && decimalScale <= Integer.MAX_VALUE) {
+            long n = fracCount > 0 ? acc * POW10_LONG[fracCount] + fracPart : acc;
+            if (n != 0L || !negative) {
+                return JqNumber.of(BigDecimal.valueOf(negative ? -n : n, (int) decimalScale), true);
             }
         }
 
