@@ -222,7 +222,7 @@ final class TapeParser {
 
     /** Fast seeded 64-bit word hash over a raw UTF-8 slice (zero allocation). */
     private static int hashBytes(byte[] d, int start, int len, int end) {
-        long h = JqValues.DUP_HASH_SEED ^ ((long) len * 0x9E3779B97F4A7C15L);
+        long h = JqValues.DupHashSeed.SEED ^ ((long) len * 0x9E3779B97F4A7C15L);
         if (len >= 8) {
             long w0 = SwarUtil.loadLong(d, start);
             long wLast = SwarUtil.loadLong(d, start + len - 8);

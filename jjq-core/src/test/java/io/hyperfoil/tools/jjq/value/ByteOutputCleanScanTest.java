@@ -11,6 +11,7 @@ import java.util.Properties;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -209,16 +210,70 @@ class ByteOutputCleanScanTest {
     }
 
     @Test
-    void nativeImagePropertiesInitializesByteOutputAtBuildTime() throws IOException {
+    void nativeImagePropertiesInitializesStatelessClassesAndKeepsDupHashSeedRuntime() throws Exception {
         String resource = "META-INF/native-image/io.hyperfoil.tools/jjq-core/native-image.properties";
-        try (InputStream in = ByteOutput.class.getClassLoader().getResourceAsStream(resource)) {
+        ClassLoader cl = ByteOutput.class.getClassLoader();
+        try (InputStream in = cl.getResourceAsStream(resource)) {
             assertNotNull(in, "Missing " + resource + " on classpath");
             Properties props = new Properties();
             props.load(in);
             String args = props.getProperty("Args");
             assertNotNull(args, "Args property missing in " + resource);
-            assertTrue(args.contains("--initialize-at-build-time=" + ByteOutput.class.getName()),
-                    "Expected build-time init for ByteOutput in Args, got: " + args);
+
+            java.util.Set<String> buildTime = new java.util.LinkedHashSet<>();
+            java.util.Set<String> runTime = new java.util.LinkedHashSet<>();
+            for (String token : args.trim().split("\\s+")) {
+                if (token.startsWith("--initialize-at-build-time=")) {
+                    for (String cls : token.substring("--initialize-at-build-time=".length()).split(",")) {
+                        if (!cls.isEmpty()) buildTime.add(cls);
+                    }
+                } else if (token.startsWith("--initialize-at-run-time=")) {
+                    for (String cls : token.substring("--initialize-at-run-time=".length()).split(",")) {
+                        if (!cls.isEmpty()) runTime.add(cls);
+                    }
+                }
+            }
+
+            assertTrue(buildTime.contains(ByteOutput.class.getName()),
+                    "Expected build-time init for ByteOutput, got: " + buildTime);
+            assertTrue(buildTime.contains(SwarUtil.class.getName()),
+                    "Expected build-time init for SwarUtil, got: " + buildTime);
+            assertTrue(buildTime.contains(JqDocument.class.getName()),
+                    "Expected build-time init for JqDocument, got: " + buildTime);
+            assertTrue(buildTime.contains(TapeParser.class.getName()),
+                    "Expected build-time init for TapeParser, got: " + buildTime);
+            assertTrue(buildTime.contains(StrictByteValidator.class.getName()),
+                    "Expected build-time init for StrictByteValidator, got: " + buildTime);
+            assertTrue(buildTime.contains(JsonByteSkipper.class.getName()),
+                    "Expected build-time init for JsonByteSkipper, got: " + buildTime);
+            assertTrue(buildTime.contains(FloatDecimalBytes.class.getName()),
+                    "Expected build-time init for FloatDecimalBytes, got: " + buildTime);
+            assertTrue(buildTime.contains(DoubleParseBytes.class.getName()),
+                    "Expected build-time init for DoubleParseBytes, got: " + buildTime);
+            assertTrue(buildTime.contains(TemporalUuidBytes.class.getName()),
+                    "Expected build-time init for TemporalUuidBytes, got: " + buildTime);
+            assertTrue(buildTime.contains(BigNumberBytes.class.getName()),
+                    "Expected build-time init for BigNumberBytes, got: " + buildTime);
+            assertTrue(buildTime.contains(Base64Bytes.class.getName()),
+                    "Expected build-time init for Base64Bytes, got: " + buildTime);
+
+            String seedClass = JqValues.DupHashSeed.class.getName();
+            assertTrue(runTime.contains(seedClass),
+                    "Expected runtime init for " + seedClass + ", got: " + runTime);
+            assertFalse(buildTime.contains(seedClass),
+                    seedClass + " must not be build-time initialized");
+            assertFalse(buildTime.contains(JqValues.class.getName()),
+                    "JqValues should not be build-time initialized in standalone native images");
+
+            // Every referenced class must resolve on the classpath (catches renames/typos)
+            for (String cls : buildTime) {
+                assertNotNull(Class.forName(cls, false, cl), "Missing build-time class: " + cls);
+            }
+            for (String cls : runTime) {
+                assertNotNull(Class.forName(cls, false, cl), "Missing runtime class: " + cls);
+            }
+
+            assertEquals(1L, JqValues.DupHashSeed.SEED & 1L, "DupHashSeed.SEED must be odd");
         }
     }
 

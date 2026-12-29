@@ -417,7 +417,6 @@ final class StrictByteValidator {
     private static final int DUP_TABLE_DEPTHS = 32;
     private static final int DUP_TABLE_MAX_CACHED = 4096;
     private static final int DUP_SCHEMA_MAX_KEYS = 512;
-    private static final long HASH_SEED = JqValues.DUP_HASH_SEED;
     private static final long HASH_MULT = 0x9E3779B97F4A7C15L;
 
     static final class DupScratch {
@@ -621,7 +620,7 @@ final class StrictByteValidator {
                 dup.lastKeyHash = ((long) (idx + 1) << 56) | (word & mask);
                 return p + idx + 1;
             }
-            long h = mix64(HASH_SEED ^ word);
+            long h = mix64(JqValues.DupHashSeed.SEED ^ word);
             p += 8;
             while (p + 8 <= end) {
                 word = SwarUtil.loadLong(d, p);

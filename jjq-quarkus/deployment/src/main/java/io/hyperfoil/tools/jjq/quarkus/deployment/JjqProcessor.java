@@ -89,6 +89,7 @@ import io.quarkus.deployment.builditem.CombinedIndexBuildItem;
 import io.quarkus.deployment.builditem.FeatureBuildItem;
 import io.quarkus.deployment.builditem.MainClassBuildItem;
 import io.quarkus.deployment.builditem.nativeimage.ReflectiveClassBuildItem;
+import io.quarkus.deployment.builditem.nativeimage.RuntimeInitializedClassBuildItem;
 import io.quarkus.deployment.builditem.nativeimage.ServiceProviderBuildItem;
 import io.quarkus.deployment.pkg.builditem.CurateOutcomeBuildItem;
 import io.quarkus.devui.spi.page.CardPageBuildItem;
@@ -660,6 +661,12 @@ public class JjqProcessor {
     @BuildStep
     FeatureBuildItem feature() {
         return new FeatureBuildItem("jjq");
+    }
+
+    @BuildStep
+    RuntimeInitializedClassBuildItem runtimeInitializedDupHashSeed() {
+        return new RuntimeInitializedClassBuildItem(
+                "io.hyperfoil.tools.jjq.value.JqValues$DupHashSeed");
     }
 
     /**

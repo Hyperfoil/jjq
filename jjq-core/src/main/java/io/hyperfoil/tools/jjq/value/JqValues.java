@@ -249,11 +249,24 @@ public final class JqValues {
      * as a single atomic reference. Concurrent writes to the same slot are benign
      * (worst case: one write is lost, no corruption or torn reads).
      */
-    // Per-JVM randomized hash seed for duplicate-key open-addressed tables
-    // (breaks offline hash-flooding attacks without affecting deterministic
-    // compile-time hashFieldName() constants; avoids SecureRandom for GraalVM).
-    static final long DUP_HASH_SEED = new java.util.Random().nextLong() | 1L;
-    private static final int DUP_HASH_SEED_32 = (int) (DUP_HASH_SEED ^ (DUP_HASH_SEED >>> 32));
+    /**
+     * Runtime-initialized per-process randomized hash seed for duplicate-key
+     * open-addressed tables (breaks offline hash-flooding attacks without
+     * affecting deterministic compile-time {@link #hashFieldName} constants;
+     * avoids {@code SecureRandom} for GraalVM startup).
+     *
+     * <p>Isolated in its own holder marked {@code --initialize-at-run-time} in
+     * {@code jjq-core}'s {@code native-image.properties} (and Quarkus
+     * {@code RuntimeInitializedClassBuildItem}) so build-time initialization of
+     * {@link JqValues}, {@link TapeParser}, {@link StrictByteValidator}, or
+     * {@link JsonChunkReader} never freezes the seed into the image heap.</p>
+     */
+    static final class DupHashSeed {
+        static final long SEED = new java.util.Random().nextLong() | 1L;
+        static final int SEED_32 = (int) (SEED ^ (SEED >>> 32));
+
+        private DupHashSeed() {}
+    }
     /** Maximum key length (in bytes/chars) eligible for static INTERN_SLOTS caching. */
     private static final int INTERN_MAX_KEY_LEN = 256;
 
@@ -5924,8 +5937,9 @@ public final class JqValues {
     private static long[] dupGrow(long[] slots, String[] keys, int count) {
         long[] grown = new long[slots.length * 2];
         int mask = grown.length - 1;
+        int seed32 = DupHashSeed.SEED_32;
         for (int i = 0; i <= count; i++) {
-            int hash = JqObject.mix(keys[i].hashCode() ^ DUP_HASH_SEED_32);
+            int hash = JqObject.mix(keys[i].hashCode() ^ seed32);
             int slot = hash & mask;
             while (grown[slot] != 0) slot = (slot + 1) & mask;
             grown[slot] = ((long) hash << 32) | (i + 1);
@@ -6259,7 +6273,7 @@ public final class JqValues {
                 }
                 if (exemptShape == null) {
                     if (dupSlots != null) {
-                        int hash = JqObject.mix(key.hashCode() ^ DUP_HASH_SEED_32);
+                        int hash = JqObject.mix(key.hashCode() ^ DupHashSeed.SEED_32);
                         int mask = dupSlots.length - 1;
                         int slot = hash & mask;
                         while (true) {
@@ -6304,8 +6318,9 @@ public final class JqValues {
                                 dupSlots = new long[minCap];
                             }
                             int mask = dupSlots.length - 1;
+                            int seed32 = DupHashSeed.SEED_32;
                             for (int i = 0; i <= count; i++) {
-                                int hash = JqObject.mix(keys[i].hashCode() ^ DUP_HASH_SEED_32);
+                                int hash = JqObject.mix(keys[i].hashCode() ^ seed32);
                                 int slot = hash & mask;
                                 while (dupSlots[slot] != 0) slot = (slot + 1) & mask;
                                 dupSlots[slot] = ((long) hash << 32) | (i + 1);

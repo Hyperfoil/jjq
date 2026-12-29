@@ -131,6 +131,15 @@ class JjqReflectionRegistrationTest {
         assertTrue(itemFor(items, JsonPayload.class).isFields());
     }
 
+    @Test
+    void dupHashSeedIsRuntimeInitialized() throws Exception {
+        var item = new JjqProcessor().runtimeInitializedDupHashSeed();
+        String expected = "io.hyperfoil.tools.jjq.value.JqValues$DupHashSeed";
+        org.junit.jupiter.api.Assertions.assertEquals(expected, item.getClassName());
+        org.junit.jupiter.api.Assertions.assertNotNull(
+                Class.forName(expected, false, getClass().getClassLoader()));
+    }
+
     private static List<ReflectiveClassBuildItem> register(
             List<JjqMappedTypeBuildItem> mappedTypes, Class<?>... indexed) throws Exception {
         var index = Index.of(indexed);

@@ -154,7 +154,6 @@ public final class JsonChunkReader {
     private static final int DUP_TABLE_MAX_CACHED = 8192;
     private static final int SCRATCH_SHRINK_THRESHOLD = 64 * 1024;
     private static final int MAX_ARRAY_SIZE = Integer.MAX_VALUE - 8;
-    private static final long HASH_SEED = JqValues.DUP_HASH_SEED;
     private static final long HASH_MULT = 0x9E3779B97F4A7C15L;
 
     // Options & handler
@@ -1614,7 +1613,7 @@ public final class JsonChunkReader {
     }
 
     private static long hashBytes(byte[] d, int off, int len) {
-        long h = HASH_SEED ^ (len * HASH_MULT);
+        long h = JqValues.DupHashSeed.SEED ^ (len * HASH_MULT);
         int i = off;
         int end = off + len;
         while (i + 8 <= end) {

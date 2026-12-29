@@ -443,10 +443,14 @@ extra `quarkus.native.additional-build-args` required:
   resolve during augmentation and bake their subtype dispatch tables into the
   CDI producer because `Class.getPermittedSubclasses()` sealed metadata does not
   survive into native images.
-- **Zero-`Unsafe` portable codecs** — `jjq-core`'s SWAR scanners and
-  byte-direct number/UUID/temporal/Base64 codecs use standard `VarHandle` and
-  `Math.multiplyHigh` intrinsics, and optional `jjq-vector` SIMD kernels stay
-  excluded from native builds cleanly.
+- **Zero-`Unsafe` portable codecs & runtime-isolated hash seed** — `jjq-core`'s
+  SWAR scanners and byte-direct number/UUID/temporal/Base64 codecs use standard
+  `VarHandle` and `Math.multiplyHigh` intrinsics, optional `jjq-vector` SIMD
+  kernels stay excluded and pruned from native builds cleanly, and
+  `JjqProcessor` marks `io.hyperfoil.tools.jjq.value.JqValues$DupHashSeed` via
+  `RuntimeInitializedClassBuildItem` (matching `jjq-core`'s
+  `native-image.properties`) so duplicate-key hash randomization stays fresh
+  per native process launch instead of freezing at build time.
 
 ## Native-image reflection
 
