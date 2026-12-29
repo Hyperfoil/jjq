@@ -160,7 +160,8 @@ final class JsonataParser {
 
             case NAME -> {
                 advance();
-                if ("function".equals(t.value()) && peek().type() == TokenType.LPAREN) {
+                if (("function".equals(t.value()) || "λ".equals(t.value()))
+                        && peek().type() == TokenType.LPAREN) {
                     yield parseLambda();
                 }
                 yield new FieldNode(t.value());
@@ -327,11 +328,24 @@ final class JsonataParser {
                    b.op().equals("<") || b.op().equals(">") ||
                    b.op().equals("<=") || b.op().equals(">=") ||
                    b.op().equals("and") || b.op().equals("or") ||
-                   b.op().equals("in") || b.op().equals("%");
+                   b.op().equals("in");
         }
-        // Unary minus on a number is NOT a predicate (it's a negative index)
-        if (node instanceof UnaryNode u && "-".equals(u.op()) && u.operand() instanceof NumberNode) {
-            return false;
+        if (node instanceof UnaryNode u) {
+            if ("not".equals(u.op())) return true;
+            // Unary minus on a number is a negative index, not a predicate
+            if ("-".equals(u.op()) && u.operand() instanceof NumberNode) {
+                return false;
+            }
+        }
+        if (node instanceof GroupNode g) {
+            return isPredicate(g.expr());
+        }
+        // Boolean literals, field/path truthiness checks (items[active]),
+        // and function calls (items[$exists(x)]) are predicates
+        if (node instanceof BooleanNode || node instanceof FieldNode
+                || node instanceof QuotedFieldNode || node instanceof PathNode
+                || node instanceof FunctionCallNode) {
+            return true;
         }
         // Expressions involving $ in brackets are predicates
         if (containsVariable(node)) return true;

@@ -85,7 +85,16 @@ final class JsonataLexer {
                 case '+' -> { tokens.add(new Token(TokenType.PLUS, "+", i)); i++; continue; }
                 case '-' -> { tokens.add(new Token(TokenType.MINUS, "-", i)); i++; continue; }
                 case '*' -> { tokens.add(new Token(TokenType.STAR, "*", i)); i++; continue; }
-                case '/' -> { tokens.add(new Token(TokenType.SLASH, "/", i)); i++; continue; }
+                case '/' -> {
+                    if (i + 1 < len && input.charAt(i + 1) == '/') {
+                        tokens.add(new Token(TokenType.DEFAULT, "//", i));
+                        i += 2;
+                    } else {
+                        tokens.add(new Token(TokenType.SLASH, "/", i));
+                        i++;
+                    }
+                    continue;
+                }
                 case '%' -> { tokens.add(new Token(TokenType.PERCENT, "%", i)); i++; continue; }
                 case '&' -> { tokens.add(new Token(TokenType.AMPERSAND, "&", i)); i++; continue; }
                 case '?' -> { tokens.add(new Token(TokenType.QUESTION, "?", i)); i++; continue; }
@@ -94,12 +103,6 @@ final class JsonataLexer {
             // ~> (chain/transform operator)
             if (c == '~' && i + 1 < len && input.charAt(i + 1) == '>') {
                 tokens.add(new Token(TokenType.CHAIN, "~>", i));
-                i += 2; continue;
-            }
-
-            // // (default/coalescing operator)
-            if (c == '/' && i + 1 < len && input.charAt(i + 1) == '/') {
-                tokens.add(new Token(TokenType.DEFAULT, "//", i));
                 i += 2; continue;
             }
 
@@ -152,10 +155,15 @@ final class JsonataLexer {
                                 // Unicode escape: 4-digit hex
                                 if (i + 4 < len) {
                                     String hex = input.substring(i + 1, i + 5);
-                                    sb.append((char) Integer.parseInt(hex, 16));
+                                    try {
+                                        sb.append((char) Integer.parseInt(hex, 16));
+                                    } catch (NumberFormatException e) {
+                                        throw new JsonataException(
+                                                "Invalid unicode escape \\u" + hex + " at position " + i, e);
+                                    }
                                     i += 4;
                                 } else {
-                                    sb.append(esc);
+                                    throw new JsonataException("Incomplete unicode escape at position " + i);
                                 }
                             }
                             default -> sb.append(esc);
@@ -184,13 +192,14 @@ final class JsonataLexer {
                 continue;
             }
 
-            // Numbers
-            if (Character.isDigit(c) || (c == '-' && i + 1 < len && Character.isDigit(input.charAt(i + 1))
-                    && (tokens.isEmpty() || isOperator(tokens.getLast().type)))) {
+            // Numbers (unary '-' is handled by the parser as UnaryNode)
+            if (Character.isDigit(c)) {
                 int start = i;
-                if (c == '-') i++;
                 while (i < len && Character.isDigit(input.charAt(i))) i++;
-                if (i < len && input.charAt(i) == '.') {
+                // Only consume '.' as decimal point when followed by a digit,
+                // so range literals like [0..9] lex as NUMBER(0), DOTDOT(..), NUMBER(9).
+                if (i < len && input.charAt(i) == '.'
+                        && i + 1 < len && Character.isDigit(input.charAt(i + 1))) {
                     i++;
                     while (i < len && Character.isDigit(input.charAt(i))) i++;
                 }
@@ -243,14 +252,5 @@ final class JsonataLexer {
 
         tokens.add(new Token(TokenType.EOF, null, len));
         return tokens;
-    }
-
-    private static boolean isOperator(TokenType type) {
-        return switch (type) {
-            case PLUS, MINUS, STAR, SLASH, PERCENT, AMPERSAND,
-                 EQ, NEQ, LT, GT, LE, GE, QUESTION, COLON,
-                 COMMA, LPAREN, LBRACKET, LBRACE -> true;
-            default -> false;
-        };
     }
 }

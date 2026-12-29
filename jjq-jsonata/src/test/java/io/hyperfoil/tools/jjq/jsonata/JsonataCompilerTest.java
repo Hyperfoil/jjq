@@ -521,4 +521,317 @@ class JsonataCompilerTest {
                     eval("Age >= 18 ? 'adult' : 'minor'"));
         }
     }
+
+    // ========================================================================
+    //  Regression tests — #373 (lexer)
+    // ========================================================================
+
+    @Nested
+    class LexerRegressionTests {
+
+        @Test
+        void integerRanges() {
+            assertEquals(JqValues.parse("[0,1,2,3,4]"), eval("[0..4]", JqNull.NULL));
+            assertEquals(JqValues.parse("[1,2,3,4,5]"), eval("[1..5]", JqNull.NULL));
+            assertEquals(JqValues.parse("[-2,-1,0,1]"), eval("[-2..1]", JqNull.NULL));
+        }
+
+        @Test
+        void nonAsciiIdentifiers() {
+            JqValue data = JqValues.parse("{\"Español\": \"hola\", \"敷\": 42}");
+            assertEquals(JqString.of("hola"), eval("Español", data));
+            assertEquals(JqNumber.of(42), eval("敷", data));
+        }
+
+        @Test
+        void malformedUnicodeEscapeThrowsJsonataException() {
+            assertThrows(JsonataException.class, () -> JsonataCompiler.compile("'\\uZZZZ'"));
+            assertThrows(JsonataException.class, () -> JsonataCompiler.compile("'\\u12'"));
+            assertThrows(JsonataException.class, () -> JsonataCompiler.compile("\"\\u123\""));
+        }
+
+        @Test
+        void defaultOperator() {
+            assertEquals(JqString.of("fallback"), eval("Missing // 'fallback'"));
+            assertEquals(JqString.of("Smith"), eval("Surname // 'fallback'"));
+        }
+    }
+
+    // ========================================================================
+    //  Regression tests — #371 (paths, wildcards, predicates, blocks)
+    // ========================================================================
+
+    @Nested
+    class PathWildcardPredicateBlockTests {
+
+        @Test
+        void multiStepPathsInsideConstructors() {
+            JqValue data = JqValues.parse("{\"foo\": {\"blah\": {\"baz\": 7}}}");
+            assertEquals(JqValues.parse("[\"x\",7]"), eval("['x', foo.blah.baz]", data));
+            assertEquals(JqValues.parse("{\"city\":\"Winchester\",\"first\":\"home\"}"),
+                    eval("{\"city\": Address.City, \"first\": Phone[0].type}"));
+        }
+
+        @Test
+        void booleanFalsePreservedInMultiStepPaths() {
+            JqValue data = JqValues.parse("{\"a\": {\"b\": {\"enabled\": false}}}");
+            assertEquals(JqBoolean.FALSE, eval("a.b.enabled", data));
+            assertEquals(JqBoolean.FALSE, eval("a.b.enabled", data));
+            JqValue listData = JqValues.parse("{\"items\": [{\"flag\": false}, {\"flag\": true}]}");
+            assertEquals(JqValues.parse("[false,true]"), eval("items.flag", listData));
+        }
+
+        @Test
+        void deepNestedArrayAutoMapping() {
+            JqValue data = JqValues.parse("""
+                    {
+                      "Account": {
+                        "Order": [
+                          {"Product": [{"Price": 10, "Quantity": 2}, {"Price": 20, "Quantity": 1}]},
+                          {"Product": [{"Price": 5, "Quantity": 4}]}
+                        ]
+                      }
+                    }
+                    """);
+            assertEquals(JqValues.parse("[10,20,5]"), eval("Account.Order.Product.Price", data));
+            assertEquals(JqValues.parse("[40,20]"), eval("Account.Order.$sum(Product.(Price * Quantity))", data));
+            JqValue deep = JqValues.parse("{\"a\": [{\"b\": [{\"c\": [{\"d\": 1}, {\"d\": 2}]}]}]}");
+            assertEquals(JqValues.parse("[1,2]"), eval("a.b.c.d", deep));
+        }
+
+        @Test
+        void wildcardDescendantAndDollarInPaths() {
+            JqValue data = JqValues.parse("{\"foo\": {\"a\": {\"blah\": 1}, \"b\": {\"c\": {\"blah\": 2}}}}");
+            assertEquals(JqValues.parse("[1,2]"), eval("foo.**.blah", data));
+            assertEquals(JqValues.parse("[1,2,3]"), eval("[1,2,3].$", JqNull.NULL));
+            JqValue wild = JqValues.parse("{\"foo\": {\"x\": {\"baz\": {\"k\": 10}}, \"y\": {\"baz\": {\"m\": 20}}}}");
+            assertEquals(JqValues.parse("[10,20]"), eval("foo.*.baz.*", wild));
+            assertEquals(JqValues.parse("[\"Hursley Park\",\"Winchester\",\"SO21 2JN\"]"), eval("Address.*"));
+            assertEquals(JqValues.parse("[1,2]"), eval("*", JqValues.parse("{\"a\": 1, \"b\": 2}")));
+        }
+
+        @Test
+        void predicateExpressionsAndNestedArrayBase() {
+            JqValue books = JqValues.parse("""
+                    {"books": [
+                      {"title": "Compilers", "authors": ["Aho", "Lam"]},
+                      {"title": "SICP", "authors": ["Abelson", "Sussman"]}
+                    ]}
+                    """);
+            assertEquals(JqString.of("Compilers"), eval("books['Aho' in authors].title", books));
+
+            JqValue items = JqValues.parse("{\"items\": [{\"name\": \"a\", \"active\": true}, {\"name\": \"b\", \"active\": false}]}");
+            assertEquals(JqString.of("a"), eval("items[active].name", items));
+            assertEquals(JqString.of("b"), eval("items[not active].name", items));
+
+            assertEquals(JqString.of("077 7700 1234"), eval("Phone[type & '' = 'mobile'].number"));
+            assertEquals(JqNull.NULL, eval("Missing[type='mobile']"));
+
+            JqValue orders = JqValues.parse("""
+                    {"Order": [
+                      {"Product": [{"Price": 15}, {"Price": 40}]},
+                      {"Product": [{"Price": 50}]}
+                    ]}
+                    """);
+            assertEquals(JqValues.parse("[40,50]"), eval("Order.Product[Price > 30].Price", orders));
+        }
+
+        @Test
+        void blocksAndAssignments() {
+            assertEquals(JqNumber.of(5), eval("$a := 5", JqNull.NULL));
+            assertEquals(JqNumber.of(10), eval("($a := $b := 5; $a + $b)", JqNull.NULL));
+            assertEquals(JqNumber.of(1), eval("($x := 1; ($x := 2); $x)", JqNull.NULL));
+            assertEquals(JqString.of("Smith"), eval("(99; Surname)"));
+        }
+    }
+
+    // ========================================================================
+    //  Regression tests — #372 (builtins and operators)
+    // ========================================================================
+
+    @Nested
+    class BuiltinAndOperatorRegressionTests {
+
+        @Test
+        void chainOperator() {
+            assertEquals(JqString.of("home, office, office, mobile"),
+                    eval("Phone.type ~> $join(', ')"));
+            assertEquals(JqString.of("HI"),
+                    eval("'  hi  ' ~> $trim ~> $uppercase", JqNull.NULL));
+            assertEquals(JqNumber.of(10),
+                    eval("5 ~> function($x) { $x * 2 }", JqNull.NULL));
+        }
+
+        @Test
+        void multiArgOuterScopeResolution() {
+            JqValue data = JqValues.parse("""
+                    {
+                      "items": ["a", "b", "c"],
+                      "sep": "-",
+                      "text": "hello world",
+                      "needle": "world",
+                      "delim": " ",
+                      "lim": 1,
+                      "pat": "world",
+                      "rep": "jjq",
+                      "obj": {"k": 42},
+                      "key": "k"
+                    }
+                    """);
+            assertEquals(JqString.of("a-b-c"), eval("$join(items, sep)", data));
+            assertEquals(JqBoolean.TRUE, eval("$contains(text, needle)", data));
+            assertEquals(JqValues.parse("[\"hello\"]"), eval("$split(text, delim, lim)", data));
+            assertEquals(JqString.of("hello jjq"), eval("$replace(text, pat, rep)", data));
+            assertEquals(JqNumber.of(42), eval("$lookup(obj, key)", data));
+        }
+
+        @Test
+        void notTypeAndBooleanSemantics() {
+            assertEquals(JqBoolean.TRUE, eval("$not(null)", JqNull.NULL));
+            assertEquals(JqBoolean.TRUE, eval("$not(Missing)"));
+            assertEquals(JqString.of("null"), eval("$type(null)", JqNull.NULL));
+
+            assertEquals(JqBoolean.FALSE, eval("$boolean(null)", JqNull.NULL));
+            assertEquals(JqBoolean.FALSE, eval("$boolean(0)", JqNull.NULL));
+            assertEquals(JqBoolean.FALSE, eval("$boolean('')", JqNull.NULL));
+            assertEquals(JqBoolean.FALSE, eval("$boolean([])", JqNull.NULL));
+            assertEquals(JqBoolean.FALSE, eval("$boolean({})", JqNull.NULL));
+            assertEquals(JqBoolean.FALSE, eval("$boolean([false])", JqNull.NULL));
+            assertEquals(JqBoolean.TRUE, eval("$boolean([1])", JqNull.NULL));
+            assertEquals(JqBoolean.TRUE, eval("$boolean([0, 1])", JqNull.NULL));
+            assertEquals(JqBoolean.TRUE, eval("$boolean({'a': 0})", JqNull.NULL));
+        }
+
+        @Test
+        void formatBaseSemantics() {
+            assertEquals(JqString.of("-1100100"), eval("$formatBase(-100, 2)", JqNull.NULL));
+            assertEquals(JqString.of("2s"), eval("$formatBase(100, 36)", JqNull.NULL));
+            assertEquals(JqString.of("1100100"), eval("$formatBase(99.5, 2.5)", JqNull.NULL));
+            assertEquals(JqNull.NULL, eval("$formatBase(Missing)"));
+        }
+
+        @Test
+        void existsSemantics() {
+            assertEquals(JqBoolean.FALSE, eval("$exists(Missing.Nested)"));
+            assertEquals(JqBoolean.TRUE, eval("$exists(Other.Misc)"));
+            assertEquals(JqBoolean.TRUE, eval("$exists(Other.`Over 18 ?`)"));
+        }
+
+        @Test
+        void concatWithNullAndMissing() {
+            assertEquals(JqString.of("hello"), eval("'hello' & Missing"));
+            assertEquals(JqString.of(""), eval("Missing & AlsoMissing"));
+        }
+
+        @Test
+        void replacePadAndSubstringSemantics() {
+            assertEquals(JqString.of("a-b-c"), eval("$replace('a.b.c', '.', '-')", JqNull.NULL));
+            assertEquals(JqString.of("the cat sat on the mat"),
+                    eval("$replace('the cat sat on the mat', 'at', 'it', 0)", JqNull.NULL));
+            assertEquals(JqString.of("the cit sit on the mat"),
+                    eval("$replace('the cat sat on the mat', 'at', 'it', 2)", JqNull.NULL));
+
+            assertEquals(JqString.of("foo-+-+-"), eval("$pad('foo', 8, '-+')", JqNull.NULL));
+            assertEquals(JqString.of("foo  "), eval("$pad('foo', 5, '')", JqNull.NULL));
+            assertEquals(JqNull.NULL, eval("$pad(Missing, 5)"));
+
+            assertEquals(JqString.of(""), eval("$substringBefore('Hola', '')", JqNull.NULL));
+            assertEquals(JqString.of("Hola"), eval("$substringAfter('Hola', '')", JqNull.NULL));
+            assertEquals(JqString.of(" Worl"), eval("$substring('Hello World', 5.5, 5)", JqNull.NULL));
+        }
+
+        @Test
+        void splitRoundMathKeysAndLookupSemantics() {
+            assertEquals(JqValues.parse("[\"a\",\"b\"]"),
+                    eval("$split('a, b, c, d', ', ', 2.5)", JqNull.NULL));
+            assertEquals("0", eval("$round(-0.5)", JqNull.NULL).toJsonString());
+            assertEquals(JqNumber.of(2), eval("$round(2.5)", JqNull.NULL));
+            assertEquals(JqNumber.of(4), eval("$round(3.5)", JqNull.NULL));
+
+            assertEquals(JqNull.NULL, eval("$power(Missing, 2)"));
+            assertEquals(JqNull.NULL, eval("$sqrt(Missing)"));
+
+            assertEquals(JqNull.NULL, eval("$keys({})", JqNull.NULL));
+            assertEquals(JqString.of("a"), eval("$keys({'a': 1})", JqNull.NULL));
+            assertEquals(JqValues.parse("[\"a\",\"b\"]"),
+                    eval("$keys([{'a': 1}, {'b': 2, 'a': 3}])", JqNull.NULL));
+            assertEquals(JqValues.parse("[1,2]"),
+                    eval("$lookup([{'a': 1}, {'a': 2}], 'a')", JqNull.NULL));
+        }
+    }
+
+    // ========================================================================
+    //  Regression tests — #370 (HOF lambdas and fail-fast stubs)
+    // ========================================================================
+
+    @Nested
+    class HigherOrderFunctionTests {
+
+        @Test
+        void mapWithComplexLambdasAndBuiltinRef() {
+            assertEquals(JqValues.parse("[\"HOME\",\"OFFICE\",\"OFFICE\",\"MOBILE\"]"),
+                    eval("$map(Phone.type, function($v) { $uppercase($v) })"));
+            assertEquals(JqValues.parse("[\"HOME\",\"OFFICE\",\"OFFICE\",\"MOBILE\"]"),
+                    eval("$map(Phone.type, $uppercase)"));
+            assertEquals(JqValues.parse("[{\"n\":\"0203 544 1234\"},{\"n\":\"01962 001234\"},{\"n\":\"01962 001235\"},{\"n\":\"077 7700 1234\"}]"),
+                    eval("$map(Phone, function($v) { {'n': $v.number} })"));
+            assertEquals(JqValues.parse("[\"0:home\",\"1:office\",\"2:office\",\"3:mobile\"]"),
+                    eval("$map(Phone.type, λ($v, $i) { $i & ':' & $v })"));
+            assertEquals(JqValues.parse("[\"SMITH\"]"),
+                    eval("$map(Surname, $uppercase)"));
+            assertEquals(JqNull.NULL, eval("$map(Missing, $uppercase)"));
+        }
+
+        @Test
+        void filterWithIndexArrayAndChain() {
+            assertEquals(JqValues.parse("[10,30]"),
+                    eval("$filter([10, 20, 30], λ($v, $i, $a) { $i != 1 and $count($a) = 3 })", JqNull.NULL));
+            assertEquals(JqValues.parse("[2,4]"),
+                    eval("[1, 2, 3, 4] ~> $filter(function($v) { $v % 2 = 0 })", JqNull.NULL));
+            assertEquals(JqNull.NULL, eval("$filter(Missing, function($v) { true })"));
+        }
+
+        @Test
+        void reduceTwoAndThreeArg() {
+            assertEquals(JqNumber.of(10),
+                    eval("$reduce([1, 2, 3, 4], function($acc, $v) { $acc + $v })", JqNull.NULL));
+            assertEquals(JqNumber.of(110),
+                    eval("$reduce([1, 2, 3, 4], function($acc, $v) { $acc + $v }, 100)", JqNull.NULL));
+            assertEquals(JqString.of("a-b-c"),
+                    eval("$reduce(['a', 'b', 'c'], λ($acc, $v) { $acc & '-' & $v })", JqNull.NULL));
+        }
+
+        @Test
+        void eachExecutesLambda() {
+            assertEquals(JqValues.parse("[\"Street: Hursley Park\",\"City: Winchester\",\"Postcode: SO21 2JN\"]"),
+                    eval("$each(Address, λ($v, $k) { $k & ': ' & $v })"));
+        }
+
+        @Test
+        void sortComparators() {
+            JqValue products = JqValues.parse("""
+                    {"Product": [
+                      {"name": "b", "Price": 20, "Quantity": 2},
+                      {"name": "a", "Price": 50, "Quantity": 1},
+                      {"name": "c", "Price": 10, "Quantity": 3}
+                    ]}
+                    """);
+            assertEquals(JqValues.parse("[\"c\",\"b\",\"a\"]"),
+                    eval("$sort(Product, function($a, $b) { $a.Price > $b.Price }).name", products));
+            assertEquals(JqValues.parse("[\"a\",\"b\",\"c\"]"),
+                    eval("$sort(Product, function($a, $b) { $a.Price < $b.Price }).name", products));
+            assertEquals(JqValues.parse("[\"c\",\"b\",\"a\"]"),
+                    eval("$sort(Product, function($a, $b) { $a.(Price * Quantity) > $b.(Price * Quantity) }).name", products));
+            assertThrows(JsonataException.class,
+                    () -> JsonataCompiler.compile("$sort(Product, function($a, $b) { $a.Price > $b.Quantity })"));
+        }
+
+        @Test
+        void unsupportedStubsFailFast() {
+            assertThrows(JsonataException.class,
+                    () -> JsonataCompiler.compile("$formatNumber(123, '#0.00')"));
+            assertThrows(JsonataException.class,
+                    () -> JsonataCompiler.compile("$shuffle([1, 2, 3])"));
+        }
+    }
 }

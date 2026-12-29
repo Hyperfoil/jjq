@@ -22,19 +22,30 @@ final class JsonataToJq {
             Map.entry("$uppercase", "ascii_upcase"),
             Map.entry("$lowercase", "ascii_downcase"),
             Map.entry("$trim", "gsub(\"[\\\\s]+\"; \" \") | ltrimstr(\" \") | rtrimstr(\" \")"),
-            // $number handled as special case in emitFunctionCall (boolean/null support)
-            // Type
-            Map.entry("$type", "type"),
+            // $number, $type, $keys, $not, $boolean handled as special cases in emitFunctionCall
             // Array
             Map.entry("$sort", "sort"),
             Map.entry("$reverse", "reverse"),
             Map.entry("$distinct", "unique"),
-            Map.entry("$keys", "if type == \"object\" then keys elif type == \"array\" then keys else null end"),
-            Map.entry("$values", "[.[]]"),
-            // Boolean
-            Map.entry("$not", "if . == null or . == false then true else (. | not) end"),
-            Map.entry("$boolean", "if . == null or . == false then false else true end")
+            Map.entry("$values", "[.[]]")
     );
+
+    /** JSONata truthiness helper (jq def body). */
+    private static final String JSONATA_BOOLEAN_DEF =
+            "def _jb: if . == null or . == false then false"
+            + " elif type == \"boolean\" then ."
+            + " elif type == \"number\" then . != 0"
+            + " elif type == \"string\" then length > 0"
+            + " elif type == \"object\" then length > 0"
+            + " elif type == \"array\" then (length > 0 and ([.[] | _jb] | any))"
+            + " else true end;";
+
+    /** JSONata banker's rounding (half-to-even) helper, normalizing -0 to 0. */
+    private static final String BANKERS_ROUND =
+            "((. | floor) as $f | (. | ceil) as $c | "
+            + "if (. - $f) == 0.5 then (if ($f % 2) == 0 then $f else $c end) "
+            + "elif ($c - .) == 0.5 then (if ($c % 2) == 0 then $c else $f end) "
+            + "else round end | if . == 0 then 0 else . end)";
 
     static String translate(Node node) {
         var sb = new StringBuilder();
@@ -68,15 +79,15 @@ final class JsonataToJq {
             }
 
             case PredicateNode pred -> {
-                // Phone[type='mobile'] → [.Phone[] | select(.type == "mobile")]
-                // Null-safe: if base is null, return empty array
+                // Phone[type='mobile'] → null-safe, flattens nested arrays from multi-step paths;
+                // returns array for array bases and matched value/null for singleton bases.
                 sb.append("(");
                 emit(pred.base(), sb, false);
-                sb.append(" | if . == null then [] elif type == \"array\" then [.[] | select(");
+                sb.append(" | if . == null then null elif type == \"array\" then [flatten[] | select(");
                 emitPredicate(pred.predicate(), sb);
-                sb.append(")] elif type == \"object\" then if ");
+                sb.append(")] else (if ");
                 emitPredicate(pred.predicate(), sb);
-                sb.append(" then [.] else [] end else [] end)");
+                sb.append(" then . else null end) end)");
             }
 
             case NumberNode n -> sb.append(n.value());
@@ -171,21 +182,13 @@ final class JsonataToJq {
                 throw new JsonataException("Unsupported: standalone lambda expression (lambdas are only supported as arguments to $map, $filter, $reduce, $sort)");
             }
 
-            case JsonataParser.BlockNode block -> {
-                // (expr1; expr2; expr3) → chain with | pipe, assignments become "as $var"
-                sb.append('(');
-                for (int i = 0; i < block.statements().size(); i++) {
-                    if (i > 0) sb.append(" | ");
-                    emit(block.statements().get(i), sb, false);
-                }
-                sb.append(')');
-            }
+            case JsonataParser.BlockNode block -> emitBlock(block, sb);
 
             case JsonataParser.AssignNode assign -> {
-                // $var := expr → (expr) as $var
-                sb.append('(');
+                // Standalone $var := expr evaluates to the assigned value
+                sb.append("((");
                 emit(assign.value(), sb, false);
-                sb.append(") as ").append(assign.varName());
+                sb.append(") as ").append(assign.varName()).append(" | ").append(assign.varName()).append(')');
             }
 
             case JsonataParser.MapNode m -> {
@@ -197,8 +200,12 @@ final class JsonataToJq {
             }
 
             case WildcardNode ignored -> {
-                if (!inPath) sb.append('.');
-                sb.append("[]");
+                if (inPath) {
+                    sb.append("[]");
+                } else {
+                    // Standalone '*' collects object values / array elements with singleton unwrap
+                    sb.append("([if type == \"object\" then .[] elif type == \"array\" then .[] else empty end] | if length == 0 then null elif length == 1 then .[0] else . end)");
+                }
             }
 
             case DescendantNode ignored -> {
@@ -209,17 +216,60 @@ final class JsonataToJq {
     }
 
     /**
+     * Emit a block expression {@code (stmt1; stmt2; ...; stmtN)}.
+     * Chained assignments ({@code $a := $b := 5}) are flattened so all bound
+     * variables stay in scope for subsequent statements, and non-assignment
+     * statements preserve {@code .} by binding to {@code $_discard}.
+     */
+    private static void emitBlock(BlockNode block, StringBuilder sb) {
+        List<Node> stmts = block.statements();
+        if (stmts.isEmpty()) {
+            sb.append("null");
+            return;
+        }
+        sb.append('(');
+        for (int i = 0; i < stmts.size(); i++) {
+            Node stmt = stmts.get(i);
+            boolean isLast = (i == stmts.size() - 1);
+            if (isLast) {
+                emit(stmt, sb, false);
+            } else if (stmt instanceof AssignNode assign) {
+                emitChainedAssignBindings(assign, sb);
+            } else {
+                sb.append('(');
+                emit(stmt, sb, false);
+                sb.append(") as $_discard | ");
+            }
+        }
+        sb.append(')');
+    }
+
+    /** Flatten {@code $a := $b := expr} into {@code (expr) as $b | ($b) as $a | }. */
+    private static void emitChainedAssignBindings(AssignNode assign, StringBuilder sb) {
+        var vars = new ArrayList<String>();
+        Node cur = assign;
+        while (cur instanceof AssignNode a) {
+            vars.add(a.varName());
+            cur = a.value();
+        }
+        // Bind innermost variable first, then propagate outward
+        String innerVar = vars.get(vars.size() - 1);
+        sb.append('(');
+        emit(cur, sb, false);
+        sb.append(") as ").append(innerVar).append(" | ");
+        for (int i = vars.size() - 2; i >= 0; i--) {
+            sb.append('(').append(vars.get(i + 1)).append(") as ").append(vars.get(i)).append(" | ");
+        }
+    }
+
+    /**
      * Emit a path expression, handling implicit array mapping.
      *
      * <p>JSONata automatically iterates arrays encountered in a path: {@code foo.blah.baz}
      * where {@code blah} is an array iterates each element and collects {@code .baz} values.
-     * Since we can't know at compile time which steps are arrays, we generate jq that
-     * handles both cases at each intermediate step:</p>
-     *
-     * <pre>{@code
-     * foo.blah.baz → [.foo | (.blah? // empty | if type == "array" then .[] else . end)
-     *                      | (.baz? // empty)] | <singleton-unwrap>
-     * }</pre>
+     * Wrapped in outer parentheses so internal {@code |} never leaks into surrounding
+     * array/object constructors, and filters {@code select(. != null)} instead of
+     * {@code // empty} so boolean {@code false} values are preserved.</p>
      */
     private static void emitPath(List<Node> steps, StringBuilder sb) {
         if (steps.isEmpty()) return;
@@ -231,86 +281,74 @@ final class JsonataToJq {
             return;
         }
 
-        if (steps.size() <= 1) {
+        if (steps.size() == 1) {
             sb.append('.');
             emitFieldName(steps.get(0), sb);
             return;
         }
 
-        // Two-step paths (A.B): use simple direct access (.A.B)
-        // This is the common case for object field access and avoids
-        // the auto-mapping overhead that breaks binary expressions.
-        if (steps.size() == 2) {
-            sb.append('.');
-            emitFieldName(steps.get(0), sb);
-            sb.append('.');
-            emitFieldName(steps.get(1), sb);
-            return;
-        }
-
-        // 3+ step paths: use auto-mapping with singleton unwrap
-        // Generate: [.step1 | (auto-map intermediate steps) | .lastStep]
-        //           | remove nulls | singleton-unwrap
-        sb.append("[.");
-        emitFieldName(steps.get(0), sb);
-        for (int i = 1; i < steps.size(); i++) {
-            sb.append(" | (.");
+        // 2+ step paths: auto-map arrays at every step (including step 0 and intermediate
+        // nested arrays via flatten[]), preserve boolean false, and singleton-unwrap.
+        sb.append("([");
+        for (int i = 0; i < steps.size(); i++) {
+            if (i > 0) sb.append(" | ");
+            sb.append("(if type == \"array\" then flatten[] else . end | .");
             emitFieldName(steps.get(i), sb);
-            sb.append("? // empty");
-            if (i < steps.size() - 1) {
-                // Intermediate step: auto-map arrays
-                sb.append(" | if type == \"array\" then .[] else . end");
-            }
-            sb.append(')');
+            sb.append("? | select(. != null))");
         }
-        sb.append("] | [.[] | select(. != null)] | if length == 0 then null elif length == 1 then .[0] else . end");
+        sb.append("] | if length == 0 then null elif length == 1 then .[0] else . end)");
     }
 
     /**
-     * Emit a complex path containing non-field steps (indices, predicates, functions, map).
-     * Uses auto-mapping at each field step to handle arrays transparently.
+     * Emit a complex path containing non-field steps (indices, predicates, functions,
+     * map, wildcards, descendants, variables). Always wrapped in outer parentheses.
      */
     private static void emitComplexPath(List<Node> steps, StringBuilder sb) {
-        // Wrap in collection with singleton unwrap for implicit array mapping
-        sb.append("[");
+        sb.append("([");
         emit(steps.get(0), sb, false);
         for (int i = 1; i < steps.size(); i++) {
             Node step = steps.get(i);
             Node prevStep = steps.get(i - 1);
             if (step instanceof FieldNode || step instanceof QuotedFieldNode) {
-                // Auto-map: if previous result is array, iterate
-                if (prevStep instanceof PredicateNode) {
-                    sb.append("[] | .");
-                } else if (prevStep instanceof DescendantNode || prevStep instanceof WildcardNode) {
-                    // After ** or *, use ? to suppress errors on non-objects
-                    sb.append(" | .");
+                if (prevStep instanceof DescendantNode) {
+                    sb.append(" | (.");
                     emitFieldName(step, sb);
-                    sb.append("? // empty");
-                    continue; // skip the normal emitFieldName below
+                    sb.append("? | select(. != null))");
                 } else {
-                    sb.append(" | if type == \"array\" then .[] else . end | .");
+                    sb.append(" | (if type == \"array\" then flatten[] else . end | .");
+                    emitFieldName(step, sb);
+                    sb.append("? | select(. != null))");
                 }
-                emitFieldName(step, sb);
+            } else if (step instanceof DescendantNode) {
+                sb.append(" | ..");
+            } else if (step instanceof WildcardNode) {
+                sb.append(" | (if type == \"object\" then .[] elif type == \"array\" then flatten[] else empty end)");
+            } else if (step instanceof VariableNode v) {
+                if ("$".equals(v.name())) {
+                    sb.append(" | (if type == \"array\" then .[] else . end)");
+                } else {
+                    sb.append(" | ").append(v.name());
+                }
             } else if (step instanceof FunctionCallNode fn) {
-                sb.append(" | ");
+                sb.append(" | (if type == \"array\" then .[] else . end) | ");
                 emitFunctionCall(fn, sb);
             } else if (step instanceof JsonataParser.MapNode m) {
-                sb.append(" | if type == \"array\" then .[] else . end | ");
+                sb.append(" | (if type == \"array\" then flatten[] else . end) | ");
                 emit(m.expr(), sb, false);
             } else if (step instanceof PredicateNode pred) {
-                // Predicate in path: iterate and select
-                sb.append(" | if type == \"array\" then .[] else . end | select(");
+                sb.append(" | (if type == \"array\" then flatten[] else . end) | select(");
                 emitPredicate(pred.predicate(), sb);
                 sb.append(")");
             } else if (step instanceof IndexNode idx) {
-                sb.append("[");
+                sb.append(" | .[");
                 emit(idx.index(), sb, false);
                 sb.append("]");
             } else {
-                emit(step, sb, true);
+                sb.append(" | ");
+                emit(step, sb, false);
             }
         }
-        sb.append("] | [.[] | select(. != null)] | if length == 0 then null elif length == 1 then .[0] else . end");
+        sb.append("] | [.[] | select(. != null)] | if length == 0 then null elif length == 1 then .[0] else . end)");
     }
 
     private static boolean isSimpleFieldPath(List<Node> steps) {
@@ -335,17 +373,16 @@ final class JsonataToJq {
      */
     private static void emitIteratingArg(Node arg, StringBuilder sb) {
         if (arg instanceof PathNode p && p.steps().size() >= 2 && isSimpleFieldPath(p.steps())) {
-            // Emit the auto-mapping collection without singleton unwrap
-            // Every intermediate step (including the first field) gets array auto-mapping
-            sb.append("[.");
-            emitFieldName(p.steps().get(0), sb);
-            for (int i = 1; i < p.steps().size(); i++) {
-                // Auto-map the PREVIOUS step (it might be an array)
-                sb.append(" | if type == \"array\" then .[] else . end | (.");
+            // Emit the auto-mapping collection without singleton unwrap,
+            // preserving boolean false and flattening nested arrays.
+            sb.append('[');
+            for (int i = 0; i < p.steps().size(); i++) {
+                if (i > 0) sb.append(" | ");
+                sb.append("(if type == \"array\" then flatten[] else . end | .");
                 emitFieldName(p.steps().get(i), sb);
-                sb.append("? // empty)");
+                sb.append("? | select(. != null))");
             }
-            sb.append(']');
+            sb.append(" | if type == \"array\" then flatten[] else . end]");
         } else {
             emit(arg, sb, false);
         }
@@ -364,44 +401,33 @@ final class JsonataToJq {
     }
 
     private static void emitPredicate(Node pred, StringBuilder sb) {
-        if (pred instanceof BinaryNode bin) {
-            // Translate predicate comparison
-            // Handle $ as current element (.) in predicate context
-            emitPredicateExpr(bin.left(), sb);
-            sb.append(' ');
-            sb.append(translateComparisonOp(bin.op()));
-            sb.append(' ');
-            emitPredicateExpr(bin.right(), sb);
-        } else {
-            emitPredicateExpr(pred, sb);
-        }
-    }
-
-    private static void emitPredicateExpr(Node node, StringBuilder sb) {
-        if (node instanceof VariableNode v && "$".equals(v.name())) {
-            sb.append('.'); // $ in predicate = current element
-        } else if (node instanceof FieldNode f) {
-            sb.append('.');
-            if (needsQuoting(f.name())) {
-                sb.append('"').append(escapeJqString(f.name())).append('"');
-            } else {
-                sb.append(f.name());
-            }
-        } else if (node instanceof PathNode p) {
-            sb.append('.');
-            for (int i = 0; i < p.steps().size(); i++) {
-                if (i > 0) sb.append('.');
-                emitFieldName(p.steps().get(i), sb);
-            }
-        } else {
-            emit(node, sb, false);
-        }
+        // Standard emit() handles $, field access, nested paths, 'in', '&',
+        // comparisons, boolean ops, and function calls consistently.
+        emit(pred, sb, false);
     }
 
     private static void emitBinary(BinaryNode bin, StringBuilder sb) {
         if ("~>".equals(bin.op())) {
-            // Chain/transform: A ~> B → (A | B)
-            // If B is a function call, pipe A into it
+            // Chain operator: A ~> $fn(b, c) → $fn(A, b, c); A ~> $fn → $fn(A)
+            if (bin.right() instanceof FunctionCallNode fn) {
+                var newArgs = new ArrayList<Node>(fn.args().size() + 1);
+                newArgs.add(bin.left());
+                newArgs.addAll(fn.args());
+                emitFunctionCall(new FunctionCallNode(fn.name(), newArgs), sb);
+                return;
+            }
+            if (bin.right() instanceof VariableNode v && !"$".equals(v.name())) {
+                emitFunctionCall(new FunctionCallNode(v.name(), List.of(bin.left())), sb);
+                return;
+            }
+            if (bin.right() instanceof LambdaNode lambda && lambda.params().size() == 1) {
+                sb.append("((");
+                emit(bin.left(), sb, false);
+                sb.append(") as ").append(lambda.params().get(0)).append(" | ");
+                emit(lambda.body(), sb, false);
+                sb.append(')');
+                return;
+            }
             sb.append('(');
             emit(bin.left(), sb, false);
             sb.append(" | ");
@@ -410,19 +436,19 @@ final class JsonataToJq {
             return;
         }
         if ("&".equals(bin.op())) {
-            // String concatenation: a & b → ((a | tostring) + (b | tostring))
-            sb.append("((");
+            // String concatenation: undefined/null maps to "" in JSONata
+            sb.append("(((");
             emit(bin.left(), sb, false);
-            sb.append(" | tostring) + (");
+            sb.append(") | if . == null then \"\" else tostring end) + ((");
             emit(bin.right(), sb, false);
-            sb.append(" | tostring))");
+            sb.append(") | if . == null then \"\" else tostring end))");
         } else if ("in".equals(bin.op())) {
-            // a in b → (b | index(a)) != null
+            // a in b → (b | index(a)) != null (evaluate both in outer scope)
             sb.append("((");
-            emit(bin.right(), sb, false);
-            sb.append(" | index(");
             emit(bin.left(), sb, false);
-            sb.append(")) != null)");
+            sb.append(") as $__needle | (");
+            emit(bin.right(), sb, false);
+            sb.append(") | if type == \"array\" then (index($__needle) != null) else (. == $__needle) end)");
         } else {
             sb.append('(');
             emit(bin.left(), sb, false);
@@ -440,17 +466,19 @@ final class JsonataToJq {
 
         // Handle $sort with 2 args (comparator function) before builtin check
         if ("$sort".equals(name) && args.size() == 2 && args.get(1) instanceof LambdaNode lambda) {
-            // $sort(array, function($a, $b) { $a.field > $b.field })
-            // Try to detect sort_by pattern: if body is $a.field > $b.field → sort_by(.field)
-            Node sortField = detectSortByField(lambda);
-            if (sortField != null) {
+            SortBySpec spec = detectSortBySpec(lambda);
+            if (spec != null) {
                 sb.append("(");
                 emitIteratingArg(args.get(0), sb);
-                sb.append(" | if . == null then null elif type != \"array\" then [.] else . end | if . == null then null else sort_by(.");
-                emitFieldName(sortField, sb);
-                sb.append(") end)");
+                sb.append(" | if . == null then null elif type != \"array\" then [.] else . end | sort_by(");
+                emit(spec.keyExpr(), sb, false);
+                sb.append(")");
+                if (spec.descending()) {
+                    sb.append(" | reverse");
+                }
+                sb.append(")");
             } else {
-                throw new JsonataException("$sort comparator must be a simple field comparison (e.g., function($a,$b) { $a.field > $b.field })");
+                throw new JsonataException("$sort comparator must compare the same key expression on both parameters (e.g., function($a,$b) { $a.field > $b.field })");
             }
             return;
         }
@@ -488,33 +516,80 @@ final class JsonataToJq {
                     throw new JsonataException("$average requires exactly 1 argument");
                 }
             }
-            case "$contains" -> {
-                if (args.size() == 2) {
+            case "$type" -> {
+                if (args.isEmpty()) {
+                    sb.append("type");
+                } else if (args.size() == 1) {
                     sb.append('(');
                     emit(args.get(0), sb, false);
-                    sb.append(" | contains(");
+                    sb.append(" | type)");
+                } else {
+                    throw new JsonataException("$type requires 0 or 1 arguments");
+                }
+            }
+            case "$boolean" -> {
+                if (args.isEmpty()) {
+                    sb.append('(').append(JSONATA_BOOLEAN_DEF).append(" _jb)");
+                } else if (args.size() == 1) {
+                    sb.append('(');
+                    emit(args.get(0), sb, false);
+                    sb.append(" | ").append(JSONATA_BOOLEAN_DEF).append(" _jb)");
+                } else {
+                    throw new JsonataException("$boolean requires 0 or 1 arguments");
+                }
+            }
+            case "$not" -> {
+                if (args.isEmpty()) {
+                    sb.append('(').append(JSONATA_BOOLEAN_DEF).append(" _jb | not)");
+                } else if (args.size() == 1) {
+                    sb.append('(');
+                    emit(args.get(0), sb, false);
+                    sb.append(" | ").append(JSONATA_BOOLEAN_DEF).append(" _jb | not)");
+                } else {
+                    throw new JsonataException("$not requires 0 or 1 arguments");
+                }
+            }
+            case "$keys" -> {
+                String keysBody = "if type == \"object\" then (keys_unsorted | if length == 0 then null elif length == 1 then .[0] else . end)"
+                        + " elif type == \"array\" then (reduce (flatten[] | select(type == \"object\") | keys_unsorted[]) as $k ([]; if index($k) == null then . + [$k] else . end) | if length == 0 then null elif length == 1 then .[0] else . end)"
+                        + " else null end";
+                if (args.isEmpty()) {
+                    sb.append('(').append(keysBody).append(')');
+                } else if (args.size() == 1) {
+                    sb.append('(');
+                    emit(args.get(0), sb, false);
+                    sb.append(" | ").append(keysBody).append(')');
+                } else {
+                    throw new JsonataException("$keys requires 0 or 1 arguments");
+                }
+            }
+            case "$contains" -> {
+                if (args.size() == 2) {
+                    sb.append("((");
+                    emit(args.get(0), sb, false);
+                    sb.append(") as $__s | (");
                     emit(args.get(1), sb, false);
-                    sb.append("))");
+                    sb.append(") as $__p | if $__s == null then null elif ($__s | type) != \"string\" then false else ($__s | contains($__p)) end)");
                 } else {
                     throw new JsonataException("$contains requires exactly 2 arguments");
                 }
             }
             case "$split" -> {
                 if (args.size() == 2) {
-                    sb.append('(');
+                    sb.append("((");
                     emit(args.get(0), sb, false);
-                    sb.append(" | if . == null then null elif type != \"string\" then null else split(");
+                    sb.append(") as $__s | (");
                     emit(args.get(1), sb, false);
-                    sb.append(") end)");
+                    sb.append(") as $__sep | if $__s == null or ($__s | type) != \"string\" then null else ($__s | split($__sep)) end)");
                 } else if (args.size() == 3) {
-                    // $split(str, sep, limit) — split and take first N elements
-                    sb.append('(');
+                    // $split(str, sep, limit) — floor limit to match JSONata truncation
+                    sb.append("((");
                     emit(args.get(0), sb, false);
-                    sb.append(" | split(");
+                    sb.append(") as $__s | (");
                     emit(args.get(1), sb, false);
-                    sb.append(")[:"); 
+                    sb.append(") as $__sep | (");
                     emit(args.get(2), sb, false);
-                    sb.append("])");
+                    sb.append(") as $__lim | if $__s == null or ($__s | type) != \"string\" then null elif $__lim <= 0 then [] else ($__s | split($__sep)[:($__lim | floor)]) end)");
                 } else {
                     throw new JsonataException("$split requires 2 or 3 arguments");
                 }
@@ -523,38 +598,36 @@ final class JsonataToJq {
                 if (args.size() == 1) {
                     sb.append('(');
                     emit(args.get(0), sb, false);
-                    sb.append(" | if type == \"string\" then . elif type == \"array\" then join(\"\") else null end)");
+                    sb.append(" | if . == null then null elif type == \"string\" then . elif type == \"array\" then join(\"\") else null end)");
                 } else if (args.size() == 2) {
-                    sb.append('(');
+                    sb.append("((");
                     emit(args.get(0), sb, false);
-                    sb.append(" | if type == \"string\" then . elif type == \"array\" then join(");
+                    sb.append(") as $__a | (");
                     emit(args.get(1), sb, false);
-                    sb.append(") else null end)");
+                    sb.append(") as $__sep | if $__a == null then null elif ($__a | type) == \"string\" then $__a elif ($__a | type) == \"array\" then ($__a | join($__sep // \"\")) else null end)");
                 } else {
                     throw new JsonataException("$join requires 1 or 2 arguments");
                 }
             }
             case "$substring" -> {
-                // JSONata $substring uses JavaScript substr semantics:
+                // JSONata $substring uses JavaScript substr semantics with floored start/length:
+                // - null input → null
                 // - negative start counts from end, clamped to 0
-                // - length is max chars to return (not end position)
-                // - negative length = empty string
+                // - length is max chars to return (not end position); <= 0 → ""
                 if (args.size() == 2) {
-                    // $substring(str, start) — no length limit
-                    sb.append("(");
+                    sb.append("((");
                     emit(args.get(0), sb, false);
-                    sb.append(" as $__s | ");
+                    sb.append(") as $__s | (");
                     emit(args.get(1), sb, false);
-                    sb.append(" as $__i | $__s[(if $__i < 0 then ([($__s | length) + $__i, 0] | max) else $__i end):])");
+                    sb.append(") as $__rawi | if $__s == null then null else ($__rawi | floor) as $__i | $__s[(if $__i < 0 then ([($__s | length) + $__i, 0] | max) else $__i end):] end)");
                 } else if (args.size() == 3) {
-                    // $substring(str, start, length)
-                    sb.append("(");
+                    sb.append("((");
                     emit(args.get(0), sb, false);
-                    sb.append(" as $__s | ");
+                    sb.append(") as $__s | (");
                     emit(args.get(1), sb, false);
-                    sb.append(" as $__i | ");
+                    sb.append(") as $__rawi | (");
                     emit(args.get(2), sb, false);
-                    sb.append(" as $__l | if $__l <= 0 then \"\" else $__s[(if $__i < 0 then ([($__s | length) + $__i, 0] | max) else $__i end):(if $__i < 0 then ([($__s | length) + $__i, 0] | max) else $__i end) + $__l] end)");
+                    sb.append(") as $__rawl | if $__s == null then null else ($__rawi | floor) as $__i | ($__rawl | floor) as $__l | (if $__i < 0 then ([($__s | length) + $__i, 0] | max) else $__i end) as $__start | if $__l <= 0 then \"\" else $__s[$__start:($__start + $__l)] end end)");
                 } else {
                     throw new JsonataException("$substring requires 2 or 3 arguments");
                 }
@@ -624,14 +697,26 @@ final class JsonataToJq {
                             || arg instanceof ArrayNode || arg instanceof ObjectNode) {
                         // Literal value always exists
                         sb.append("true");
-                    } else if (arg instanceof FieldNode f) {
-                        // Check if field exists using has()
-                        sb.append("has(\"").append(escapeJqString(f.name())).append("\")");
-                    } else if (arg instanceof PathNode p && p.steps().size() == 2
-                            && p.steps().get(0) instanceof FieldNode f1
-                            && p.steps().get(1) instanceof FieldNode f2) {
-                        // Two-step path: .a.b — check has on nested
-                        sb.append("(.").append(f1.name()).append(" | has(\"").append(escapeJqString(f2.name())).append("\"))");
+                    } else if (arg instanceof FieldNode || arg instanceof QuotedFieldNode) {
+                        String key = arg instanceof FieldNode f ? f.name() : ((QuotedFieldNode) arg).name();
+                        String esc = escapeJqString(key);
+                        sb.append("(if type == \"object\" then has(\"").append(esc)
+                          .append("\") elif type == \"array\" then ([flatten[] | select(type == \"object\" and has(\"")
+                          .append(esc).append("\"))] | length > 0) else false end)");
+                    } else if (arg instanceof PathNode p && p.steps().size() >= 2 && isSimpleFieldPath(p.steps())) {
+                        // Walk parent steps with array unwrapping, then check has(lastKey) with object guard
+                        // so explicit JSON null counts as existing and non-objects never throw.
+                        Node last = p.steps().get(p.steps().size() - 1);
+                        String lastKey = last instanceof FieldNode f ? f.name() : ((QuotedFieldNode) last).name();
+                        sb.append("([");
+                        for (int i = 0; i < p.steps().size() - 1; i++) {
+                            if (i > 0) sb.append(" | ");
+                            sb.append("(if type == \"array\" then flatten[] else . end | .");
+                            emitFieldName(p.steps().get(i), sb);
+                            sb.append("? | select(. != null))");
+                        }
+                        sb.append(" | if type == \"array\" then flatten[] else . end | select(type == \"object\" and has(\"")
+                          .append(escapeJqString(lastKey)).append("\"))] | length > 0)");
                     } else {
                         // General case: evaluate and check not null
                         sb.append("((");
@@ -670,23 +755,19 @@ final class JsonataToJq {
                 }
             }
             case "$round" -> {
-                // JSONata uses banker's rounding (half-to-even)
-                String bankersRound = "((. | floor) as $f | (. | ceil) as $c | " +
-                        "if (. - $f) == 0.5 then (if ($f % 2) == 0 then $f else $c end) " +
-                        "elif ($c - .) == 0.5 then (if ($c % 2) == 0 then $c else $f end) " +
-                        "else round end)";
+                // JSONata uses banker's rounding (half-to-even), normalizing -0 to 0
                 if (args.size() == 1) {
                     sb.append('(');
                     emit(args.get(0), sb, false);
-                    sb.append(" | if . == null then null else ").append(bankersRound).append(" end)");
+                    sb.append(" | if . == null then null else ").append(BANKERS_ROUND).append(" end)");
                 } else if (args.size() == 2) {
                     sb.append("((");
                     emit(args.get(0), sb, false);
                     sb.append(") as $__n | (");
                     emit(args.get(1), sb, false);
-                    sb.append(") as $__p | if $__n == null then null else ($__n * pow(10; $__p) | ");
-                    sb.append(bankersRound);
-                    sb.append(") / pow(10; $__p) end)");
+                    sb.append(") as $__p | if $__n == null then null else (($__n * pow(10; $__p) | ");
+                    sb.append(BANKERS_ROUND);
+                    sb.append(") / pow(10; $__p) | if . == 0 then 0 else . end) end)");
                 } else {
                     throw new JsonataException("$round requires 1 or 2 arguments");
                 }
@@ -697,7 +778,7 @@ final class JsonataToJq {
                     emit(args.get(0), sb, false);
                     sb.append(") as $__s | (");
                     emit(args.get(1), sb, false);
-                    sb.append(") as $__c | if ($__s | contains($__c)) then $__s | split($__c) | .[0] else $__s end)");
+                    sb.append(") as $__c | if $__s == null then null elif $__c == \"\" then \"\" elif ($__s | contains($__c)) then ($__s | split($__c) | .[0]) else $__s end)");
                 } else {
                     throw new JsonataException("$substringBefore requires exactly 2 arguments");
                 }
@@ -708,18 +789,18 @@ final class JsonataToJq {
                     emit(args.get(0), sb, false);
                     sb.append(") as $__s | (");
                     emit(args.get(1), sb, false);
-                    sb.append(") as $__c | if ($__s | contains($__c)) then $__s | split($__c) | .[1:] | join($__c) else $__s end)");
+                    sb.append(") as $__c | if $__s == null then null elif $__c == \"\" then $__s elif ($__s | contains($__c)) then ($__s | split($__c) | .[1:] | join($__c)) else $__s end)");
                 } else {
                     throw new JsonataException("$substringAfter requires exactly 2 arguments");
                 }
             }
             case "$power" -> {
                 if (args.size() == 2) {
-                    sb.append("pow(");
+                    sb.append("((");
                     emit(args.get(0), sb, false);
-                    sb.append("; ");
+                    sb.append(") as $__b | (");
                     emit(args.get(1), sb, false);
-                    sb.append(')');
+                    sb.append(") as $__e | if $__b == null or $__e == null then null else pow($__b; $__e) end)");
                 } else {
                     throw new JsonataException("$power requires exactly 2 arguments");
                 }
@@ -728,87 +809,133 @@ final class JsonataToJq {
                 if (args.size() == 1) {
                     sb.append('(');
                     emit(args.get(0), sb, false);
-                    sb.append(" | sqrt)");
+                    sb.append(" | if . == null then null else sqrt end)");
                 } else {
                     throw new JsonataException("$sqrt requires exactly 1 argument");
                 }
             }
             case "$map" -> {
                 if (args.size() == 2 && args.get(1) instanceof LambdaNode lambda) {
-                    // $map(array, function($v) { body }) → [array[] | inlined_body]
-                    sb.append("[");
-                    emit(args.get(0), sb, false);
-                    sb.append("[] | ");
-                    emitInlinedLambdaBody(lambda, sb);
-                    sb.append("]");
+                    // Bind lambda parameters ($v, $i, $a) via jq 'as' so any JSONata
+                    // expression works inside the lambda body without AST rewriting.
+                    sb.append("((");
+                    emitIteratingArg(args.get(0), sb);
+                    sb.append(") as $__arr | if $__arr == null then null else ($__arr | if type != \"array\" then [.] else . end) as $__list | [range(0; $__list | length) as $__idx");
+                    emitLambdaParamBindings(lambda.params(), "$__list[$__idx]", "$__idx", "$__list", sb);
+                    sb.append(" | ");
+                    emit(lambda.body(), sb, false);
+                    sb.append("] end)");
+                } else if (args.size() == 2 && args.get(1) instanceof VariableNode fnRef && !"$".equals(fnRef.name())) {
+                    // Builtin function reference: $map(arr, $uppercase)
+                    sb.append("((");
+                    emitIteratingArg(args.get(0), sb);
+                    sb.append(") as $__arr | if $__arr == null then null else ($__arr | if type != \"array\" then [.] else . end) as $__list | [$__list[] as $__v | ");
+                    emitFunctionCall(new FunctionCallNode(fnRef.name(), List.of(new VariableNode("$__v"))), sb);
+                    sb.append("] end)");
                 } else {
                     throw new JsonataException("$map requires an array and a function argument");
                 }
             }
             case "$filter" -> {
                 if (args.size() == 2 && args.get(1) instanceof LambdaNode lambda) {
-                    // $filter(array, function($v) { pred }) → [array[] | select(pred)]
-                    sb.append("[");
-                    emit(args.get(0), sb, false);
-                    sb.append("[] | select(");
-                    emitInlinedLambdaBody(lambda, sb);
-                    sb.append(")]");
+                    // Null-safe, coerces non-array to [x], binds ($v, $i, $a), applies JSONata truthiness,
+                    // and singleton-unwraps single matches / returns null for no matches.
+                    sb.append("((");
+                    emitIteratingArg(args.get(0), sb);
+                    sb.append(") as $__arr | if $__arr == null then null else ").append(JSONATA_BOOLEAN_DEF)
+                      .append(" ($__arr | if type != \"array\" then [.] else . end) as $__list | [range(0; $__list | length) as $__idx | ($__list[$__idx]) as $__val");
+                    emitLambdaParamBindings(lambda.params(), "$__val", "$__idx", "$__list", sb);
+                    sb.append(" | select((");
+                    emit(lambda.body(), sb, false);
+                    sb.append(") | _jb) | $__val] | if length == 0 then null elif length == 1 then .[0] else . end end)");
+                } else if (args.size() == 2 && args.get(1) instanceof VariableNode fnRef && !"$".equals(fnRef.name())) {
+                    sb.append("((");
+                    emitIteratingArg(args.get(0), sb);
+                    sb.append(") as $__arr | if $__arr == null then null else ").append(JSONATA_BOOLEAN_DEF)
+                      .append(" ($__arr | if type != \"array\" then [.] else . end) as $__list | [$__list[] as $__val | select((");
+                    emitFunctionCall(new FunctionCallNode(fnRef.name(), List.of(new VariableNode("$__val"))), sb);
+                    sb.append(") | _jb) | $__val] | if length == 0 then null elif length == 1 then .[0] else . end end)");
                 } else {
                     throw new JsonataException("$filter requires an array and a function argument");
                 }
             }
             case "$reduce" -> {
-                if (args.size() == 3 && args.get(1) instanceof LambdaNode lambda) {
-                    // $reduce(array, function($prev, $curr) { body }, init)
-                    // → reduce array[] as $curr (init; body_with_$prev_replaced_by_.)
-                    if (lambda.params().size() != 2) {
-                        throw new JsonataException("$reduce function must have exactly 2 parameters");
+                if ((args.size() == 2 || args.size() == 3) && args.get(1) instanceof LambdaNode lambda) {
+                    // $reduce(array, function($acc, $v [, $i [, $a]]) { body } [, init])
+                    if (lambda.params().size() < 2) {
+                        throw new JsonataException("$reduce function must have at least 2 parameters");
                     }
-                    sb.append("reduce (");
-                    emit(args.get(0), sb, false);
-                    sb.append(")[] as ").append(lambda.params().get(1)).append(" (");
-                    emit(args.get(2), sb, false);
-                    sb.append("; ");
-                    // In the body, replace $prev with . (accumulator)
-                    emitLambdaBodyWithReplacement(lambda.body(), lambda.params().get(0), ".", sb);
-                    sb.append(")");
+                    String accParam = lambda.params().get(0);
+                    List<String> elemParams = lambda.params().subList(1, lambda.params().size());
+                    if (args.size() == 3) {
+                        sb.append("((");
+                        emitIteratingArg(args.get(0), sb);
+                        sb.append(") as $__arr | (");
+                        emit(args.get(2), sb, false);
+                        sb.append(") as $__init | if $__arr == null then $__init else ($__arr | if type != \"array\" then [.] else . end) as $__list | reduce range(0; $__list | length) as $__idx ($__init; . as ")
+                          .append(accParam);
+                        emitLambdaParamBindings(elemParams, "$__list[$__idx]", "$__idx", "$__list", sb);
+                        sb.append(" | ");
+                        emit(lambda.body(), sb, false);
+                        sb.append(") end)");
+                    } else {
+                        sb.append("((");
+                        emitIteratingArg(args.get(0), sb);
+                        sb.append(") as $__arr | if $__arr == null then null else ($__arr | if type != \"array\" then [.] else . end) as $__list | if ($__list | length) == 0 then null elif ($__list | length) == 1 then $__list[0] else reduce range(1; $__list | length) as $__idx ($__list[0]; . as ")
+                          .append(accParam);
+                        emitLambdaParamBindings(elemParams, "$__list[$__idx]", "$__idx", "$__list", sb);
+                        sb.append(" | ");
+                        emit(lambda.body(), sb, false);
+                        sb.append(") end end)");
+                    }
                 } else {
-                    throw new JsonataException("$reduce requires array, function, and initial value");
+                    throw new JsonataException("$reduce requires array, function, and optional initial value");
                 }
             }
             case "$pad" -> {
-                // $pad(str, width [, char])
-                // Positive width: right-pad. Negative width: left-pad.
-                if (args.size() >= 2) {
-                    String padChar = args.size() >= 3 ? null : "\" \"";
+                // $pad(str, width [, char]): null-safe, empty char defaults to " ",
+                // multi-char pad strings are truncated to exact target width.
+                if (args.size() >= 2 && args.size() <= 3) {
                     sb.append("((");
                     emit(args.get(0), sb, false);
                     sb.append(") as $__s | (");
                     emit(args.get(1), sb, false);
                     sb.append(") as $__w | ");
-                    if (args.size() >= 3) {
+                    if (args.size() == 3) {
                         sb.append("(");
                         emit(args.get(2), sb, false);
-                        sb.append(") as $__c | ");
+                        sb.append(") as $__rawc | ");
                     } else {
-                        sb.append("\" \" as $__c | ");
+                        sb.append("\" \" as $__rawc | ");
                     }
-                    sb.append("if $__w > 0 then ($__s + ($__c * ([($__w - ($__s | length)), 0] | max))) else (($__c * ([(- $__w - ($__s | length)), 0] | max)) + $__s) end)");
+                    sb.append("if $__s == null then null else (if $__rawc == null or $__rawc == \"\" then \" \" else $__rawc end) as $__c | (($__w | fabs | floor) - ($__s | length)) as $__need | if $__need <= 0 then $__s else (($__c * (($__need / ($__c | length)) | ceil))[:$__need]) as $__pad | if $__w > 0 then ($__s + $__pad) else ($__pad + $__s) end end end)");
                 } else {
-                    throw new JsonataException("$pad requires at least 2 arguments");
+                    throw new JsonataException("$pad requires 2 or 3 arguments");
                 }
             }
             case "$replace" -> {
-                if (args.size() >= 3) {
-                    sb.append("(");
+                // $replace(str, pattern, replacement [, limit]): literal string replace
+                // (not regex gsub), evaluates all args in outer scope, respects limit.
+                if (args.size() == 3) {
+                    sb.append("((");
                     emit(args.get(0), sb, false);
-                    sb.append(" | if . == null then null elif type != \"string\" then null else gsub(");
+                    sb.append(") as $__s | (");
                     emit(args.get(1), sb, false);
-                    sb.append("; ");
+                    sb.append(") as $__p | (");
                     emit(args.get(2), sb, false);
-                    sb.append(") end)");
+                    sb.append(") as $__r | if $__s == null or ($__s | type) != \"string\" then null elif $__p == \"\" then error(\"Second argument of $replace cannot be empty string\") else ($__s | split($__p) | join($__r)) end)");
+                } else if (args.size() == 4) {
+                    sb.append("((");
+                    emit(args.get(0), sb, false);
+                    sb.append(") as $__s | (");
+                    emit(args.get(1), sb, false);
+                    sb.append(") as $__p | (");
+                    emit(args.get(2), sb, false);
+                    sb.append(") as $__r | (");
+                    emit(args.get(3), sb, false);
+                    sb.append(") as $__lim | if $__s == null or ($__s | type) != \"string\" then null elif $__p == \"\" then error(\"Second argument of $replace cannot be empty string\") else ($__s | split($__p)) as $__parts | ($__lim | floor) as $__k | if $__k <= 0 or ($__parts | length) <= 1 then $__s elif $__k >= (($__parts | length) - 1) then ($__parts | join($__r)) else (($__parts[:($__k + 1)] | join($__r)) + $__p + ($__parts[($__k + 1):] | join($__p))) end end)");
                 } else {
-                    throw new JsonataException("$replace requires at least 3 arguments");
+                    throw new JsonataException("$replace requires 3 or 4 arguments");
                 }
             }
             case "$spread" -> {
@@ -821,167 +948,117 @@ final class JsonataToJq {
                 }
             }
             case "$formatBase" -> {
-                if (args.size() == 1) {
-                    // Default base 10
-                    sb.append("(");
-                    emit(args.get(0), sb, false);
-                    sb.append(" | tostring)");
-                } else if (args.size() == 2) {
-                    // $formatBase(number, radix) — convert to base representation
+                // $formatBase(number [, radix]): null-safe, banker's-rounds number,
+                // truncates radix (2..36), handles negative numbers without looping.
+                if (args.size() == 1 || args.size() == 2) {
                     sb.append("((");
                     emit(args.get(0), sb, false);
-                    sb.append(") as $__n | (");
-                    emit(args.get(1), sb, false);
-                    sb.append(") as $__r | if $__r == 10 then ($__n | tostring) elif $__r == 16 then (def hex: if . < 10 then (48 + .) elif . < 16 then (87 + .) else . end | implode; if $__n == 0 then \"0\" else ({n: $__n, s: \"\"} | until(.n == 0; {n: (.n / $__r | floor), s: ((.n % $__r | hex) + .s)}) | .s) end) elif $__r == 2 then (if $__n == 0 then \"0\" else ({n: $__n, s: \"\"} | until(.n == 0; {n: (.n / 2 | floor), s: ((if (.n % 2) == 0 then \"0\" else \"1\" end) + .s)}) | .s) end) elif $__r == 8 then (if $__n == 0 then \"0\" else ({n: $__n, s: \"\"} | until(.n == 0; {n: (.n / 8 | floor), s: (((.n % 8) | tostring) + .s)}) | .s) end) else ($__n | tostring) end)");
+                    sb.append(") as $__rawn | ");
+                    if (args.size() == 2) {
+                        sb.append("(");
+                        emit(args.get(1), sb, false);
+                        sb.append(") as $__rawr | ");
+                    } else {
+                        sb.append("10 as $__rawr | ");
+                    }
+                    sb.append("if $__rawn == null then null else ($__rawn | ").append(BANKERS_ROUND).append(") as $__n | ($__rawr | floor) as $__r | if $__r < 2 or $__r > 36 then error(\"Radix must be between 2 and 36\") elif $__n == 0 then \"0\" else (if $__n < 0 then \"-\" else \"\" end) as $__sign | ({n: ($__n | fabs), s: \"\"} | until(.n == 0; ((.n % $__r) | floor) as $d | {n: ((.n / $__r) | floor), s: (\"0123456789abcdefghijklmnopqrstuvwxyz\"[$d:($d + 1)] + .s)}) | $__sign + .s) end end)");
                 } else {
                     throw new JsonataException("$formatBase requires 1 or 2 arguments");
                 }
             }
             case "$lookup" -> {
                 if (args.size() == 2) {
-                    sb.append("(");
+                    sb.append("((");
                     emit(args.get(0), sb, false);
-                    sb.append(" | .[");
+                    sb.append(") as $__o | (");
                     emit(args.get(1), sb, false);
-                    sb.append("])");
+                    sb.append(") as $__k | if $__o == null then null elif ($__o | type) == \"object\" then $__o[$__k] elif ($__o | type) == \"array\" then ([$__o | flatten[] | select(type == \"object\") | .[$__k] | select(. != null)] | if length == 0 then null elif length == 1 then .[0] else . end) else null end)");
                 } else {
                     throw new JsonataException("$lookup requires exactly 2 arguments");
                 }
             }
-            case "$formatNumber" -> {
-                // Basic $formatNumber — only handles simple patterns
-                // Full locale-dependent formatting is not supported
-                if (args.size() >= 2) {
-                    // For basic patterns, just format to string with limited precision
-                    sb.append("(");
-                    emit(args.get(0), sb, false);
-                    sb.append(" | tostring)");
-                } else {
-                    throw new JsonataException("$formatNumber requires at least 2 arguments");
-                }
-            }
             case "$each" -> {
                 if (args.size() == 2 && args.get(1) instanceof LambdaNode lambda) {
-                    // $each(obj, function($v, $k) { body })
-                    // → [obj | to_entries[] | body_with_$v→.value, $k→.key]
-                    sb.append("[");
+                    // $each(obj, function($v [, $k]) { body })
+                    sb.append("((");
                     emit(args.get(0), sb, false);
-                    sb.append(" | to_entries[] | ");
-                    if (lambda.params().size() >= 2) {
-                        emitLambdaBodyWithReplacement(lambda.body(), lambda.params().get(0), ".value",
-                                new StringBuilder());
-                        // Can't easily do double replacement — simplify
-                        sb.append("(.value)");
-                    } else {
-                        sb.append("(.value)");
+                    sb.append(") as $__o | if $__o == null or ($__o | type) != \"object\" then null else [$__o | to_entries[]");
+                    if (!lambda.params().isEmpty()) {
+                        sb.append(" | .value as ").append(lambda.params().get(0));
                     }
-                    sb.append("]");
+                    if (lambda.params().size() >= 2) {
+                        sb.append(" | .key as ").append(lambda.params().get(1));
+                    }
+                    sb.append(" | ");
+                    emit(lambda.body(), sb, false);
+                    sb.append("] | if length == 0 then null elif length == 1 then .[0] else . end end)");
                 } else {
                     throw new JsonataException("$each requires an object and a function argument");
-                }
-            }
-            case "$shuffle" -> {
-                // $shuffle can't be deterministically translated — just pass through as-is
-                // The result order is random, so conformance tests may not match
-                if (args.size() == 1) {
-                    sb.append("(");
-                    emit(args.get(0), sb, false);
-                    sb.append(" | if . == null then null else . end)");
-                } else {
-                    throw new JsonataException("$shuffle requires exactly 1 argument");
                 }
             }
             default -> throw new JsonataException("Unsupported JSONata function: " + name);
         }
     }
 
-    /**
-     * Inline a lambda body: replace parameter references with jq current value (.).
-     * Only supports simple lambdas (field access + arithmetic).
-     */
-    private static void emitInlinedLambdaBody(LambdaNode lambda, StringBuilder sb) {
-        if (lambda.params().isEmpty()) {
-            emit(lambda.body(), sb, false);
-        } else {
-            // Replace $param.field with .field, $param with .
-            emitLambdaBodyWithReplacement(lambda.body(), lambda.params().get(0), ".", sb);
+    /** Emit jq `| <expr> as $p` bindings for up to 3 HOF lambda parameters (value, index, array). */
+    private static void emitLambdaParamBindings(List<String> params, String valExpr,
+                                                String idxExpr, String arrExpr, StringBuilder sb) {
+        if (!params.isEmpty()) {
+            sb.append(" | (").append(valExpr).append(") as ").append(params.get(0));
+        }
+        if (params.size() >= 2) {
+            sb.append(" | (").append(idxExpr).append(") as ").append(params.get(1));
+        }
+        if (params.size() >= 3) {
+            sb.append(" | (").append(arrExpr).append(") as ").append(params.get(2));
         }
     }
 
-    /**
-     * Emit a lambda body with a specific variable replaced by a jq expression.
-     */
-    private static void emitLambdaBodyWithReplacement(Node body, String varName, String replacement, StringBuilder sb) {
-        switch (body) {
-            case VariableNode v -> {
-                if (v.name().equals(varName)) {
-                    sb.append(replacement);
-                } else {
-                    sb.append(v.name());
-                }
-            }
-            case PathNode p -> {
-                // Check if path starts with the variable
-                if (!p.steps().isEmpty() && p.steps().get(0) instanceof VariableNode v && v.name().equals(varName)) {
-                    // $param.field.field2 → .field.field2
-                    sb.append(".");
-                    for (int i = 1; i < p.steps().size(); i++) {
-                        if (i > 1) sb.append(".");
-                        emitFieldName(p.steps().get(i), sb);
-                    }
-                } else {
-                    emit(body, sb, false);
-                }
-            }
-            case BinaryNode bin -> {
-                sb.append("(");
-                emitLambdaBodyWithReplacement(bin.left(), varName, replacement, sb);
-                sb.append(" ");
-                sb.append(translateComparisonOp(bin.op()));
-                sb.append(" ");
-                emitLambdaBodyWithReplacement(bin.right(), varName, replacement, sb);
-                sb.append(")");
-            }
-            case UnaryNode un -> {
-                if ("-".equals(un.op())) {
-                    sb.append("-(");
-                    emitLambdaBodyWithReplacement(un.operand(), varName, replacement, sb);
-                    sb.append(")");
-                } else {
-                    emit(body, sb, false);
-                }
-            }
-            case FunctionCallNode fn -> {
-                // Recursively replace in function args
-                var newArgs = new ArrayList<Node>();
-                for (Node arg : fn.args()) {
-                    var argSb = new StringBuilder();
-                    emitLambdaBodyWithReplacement(arg, varName, replacement, argSb);
-                    // Wrap the replacement as a raw string node for re-emission
-                    newArgs.add(arg); // keep original for now
-                }
-                // Just emit normally — variable references in args will be caught by VariableNode case
-                emitFunctionCall(fn, sb);
-            }
-            default -> emit(body, sb, false);
-        }
-    }
+    private record SortBySpec(Node keyExpr, boolean descending) {}
 
     /**
-     * Detect if a lambda is a simple sort-by pattern: function($a, $b) { $a.field > $b.field }
-     * Returns the field node if detected, null otherwise.
+     * Detect if a $sort comparator lambda compares the same key expression on
+     * both parameters, e.g. {@code function($a, $b) { $a.Price > $b.Price }}
+     * (ascending), {@code $a.Price < $b.Price} (descending), or
+     * {@code $a.(Price * Quantity) > $b.(Price * Quantity)}.
      */
-    private static Node detectSortByField(LambdaNode lambda) {
+    private static SortBySpec detectSortBySpec(LambdaNode lambda) {
         if (lambda.params().size() != 2) return null;
         if (!(lambda.body() instanceof BinaryNode bin)) return null;
-        if (!">".equals(bin.op()) && !"<".equals(bin.op())) return null;
+        boolean isGt = ">".equals(bin.op());
+        boolean isLt = "<".equals(bin.op());
+        if (!isGt && !isLt) return null;
 
-        // Check if left is $a.field and right is $b.field (or vice versa for <)
-        Node fieldSide = ">".equals(bin.op()) ? bin.left() : bin.right();
-        if (fieldSide instanceof PathNode p && p.steps().size() == 2
-                && p.steps().get(0) instanceof VariableNode v
-                && v.name().equals(lambda.params().get(0))) {
-            return p.steps().get(1);
+        String pA = lambda.params().get(0);
+        String pB = lambda.params().get(1);
+
+        Node leftA = extractSortKey(bin.left(), pA);
+        Node rightB = extractSortKey(bin.right(), pB);
+        if (leftA != null && leftA.equals(rightB)) {
+            return new SortBySpec(leftA, isLt);
+        }
+
+        Node leftB = extractSortKey(bin.left(), pB);
+        Node rightA = extractSortKey(bin.right(), pA);
+        if (leftB != null && leftB.equals(rightA)) {
+            return new SortBySpec(leftB, isGt);
+        }
+        return null;
+    }
+
+    private static Node extractSortKey(Node side, String param) {
+        if (side instanceof VariableNode v && v.name().equals(param)) {
+            return new VariableNode("$");
+        }
+        if (side instanceof PathNode p && p.steps().size() == 2
+                && p.steps().get(0) instanceof VariableNode v && v.name().equals(param)) {
+            Node step = p.steps().get(1);
+            if (step instanceof FieldNode || step instanceof QuotedFieldNode) {
+                return step;
+            }
+            if (step instanceof MapNode m) {
+                return m.expr();
+            }
         }
         return null;
     }
@@ -1005,9 +1082,10 @@ final class JsonataToJq {
         for (int i = 0; i < name.length(); i++) {
             char c = name.charAt(i);
             if (i == 0) {
-                if (!Character.isLetter(c) && c != '_') return true;
+                if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_')) return true;
             } else {
-                if (!Character.isLetterOrDigit(c) && c != '_') return true;
+                if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+                        || (c >= '0' && c <= '9') || c == '_')) return true;
             }
         }
         // Check for jq keywords

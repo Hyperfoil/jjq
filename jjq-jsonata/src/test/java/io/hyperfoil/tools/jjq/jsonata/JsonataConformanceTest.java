@@ -1,6 +1,7 @@
 package io.hyperfoil.tools.jjq.jsonata;
 
 import io.hyperfoil.tools.jjq.JqProgram;
+import io.hyperfoil.tools.jjq.evaluator.Environment;
 import io.hyperfoil.tools.jjq.value.*;
 
 import org.junit.jupiter.api.DynamicTest;
@@ -133,13 +134,28 @@ class JsonataConformanceTest {
             }
         }
 
+        // Populate variable bindings from test case (if any)
+        Environment env = new Environment();
+        JqValue bindingsField = testCase.getField("bindings");
+        if (bindingsField instanceof JqObject bindingsObj) {
+            bindingsObj.entries().forEach(e -> env.setVariable(e.getKey(), e.getValue()));
+        }
+
         // Get expected result
         JqValue expectedField = testCase.getField("result");
+        boolean expectsUndefined = testCase.getField("undefinedResult").isBoolean()
+                && testCase.getField("undefinedResult").booleanValue();
+        boolean hasResultField = testCase instanceof JqObject obj && obj.has("result");
+        if (!hasResultField && !expectsUndefined) {
+            skipped++;
+            org.junit.jupiter.api.Assumptions.assumeTrue(false, "No expected result in test case");
+            return;
+        }
 
         // Evaluate
         JqValue result;
         try {
-            result = program.apply(input);
+            result = program.apply(input, env);
         } catch (Exception e) {
             failed++;
             // Skip evaluation errors — some translated expressions hit jq runtime
@@ -152,14 +168,16 @@ class JsonataConformanceTest {
 
         // Compare result
         // JSONata "undefined" (missing result) maps to JqNull.NULL in jjq
-        if (expectedField.isNull()) {
-            // Expected undefined/null result
+        if (expectsUndefined || expectedField.isNull()) {
             if (result.isNull()) {
                 passed++;
-                return;
+            } else {
+                failed++;
+                String jq = JsonataCompiler.toJq(expr);
+                org.junit.jupiter.api.Assumptions.assumeTrue(false,
+                        "MISMATCH[" + testName + "] expr='" + expr + "' jq='" + jq
+                        + "' expected=null/undefined actual=" + result.toJsonString());
             }
-            // Some tests have no result field meaning "undefined"
-            passed++;
             return;
         }
 
