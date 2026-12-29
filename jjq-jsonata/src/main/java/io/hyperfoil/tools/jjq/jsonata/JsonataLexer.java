@@ -86,7 +86,23 @@ final class JsonataLexer {
                 case '-' -> { tokens.add(new Token(TokenType.MINUS, "-", i)); i++; continue; }
                 case '*' -> { tokens.add(new Token(TokenType.STAR, "*", i)); i++; continue; }
                 case '/' -> {
-                    if (i + 1 < len && input.charAt(i + 1) == '/') {
+                    if (i + 1 < len && input.charAt(i + 1) == '*') {
+                        // Block comment: /* ... */
+                        int start = i;
+                        i += 2;
+                        boolean closed = false;
+                        while (i + 1 < len) {
+                            if (input.charAt(i) == '*' && input.charAt(i + 1) == '/') {
+                                i += 2;
+                                closed = true;
+                                break;
+                            }
+                            i++;
+                        }
+                        if (!closed) {
+                            throw new JsonataException("Unterminated comment at position " + start);
+                        }
+                    } else if (i + 1 < len && input.charAt(i + 1) == '/') {
                         tokens.add(new Token(TokenType.DEFAULT, "//", i));
                         i += 2;
                     } else {

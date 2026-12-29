@@ -91,20 +91,39 @@ final class JsonataParser {
     /** Descendant: `**` */
     record DescendantNode() implements Node {}
 
+    /** Object grouping: `path{key: val, ...}` — groups elements into a single merged object */
+    record GroupByNode(Node base, List<Entry> entries) implements Node {}
+
+    /** Force-array postfix: `expr[]` — prevents singleton unwrapping */
+    record KeepArrayNode(Node base) implements Node {}
+
     // ========================================================================
     //  Parser state
     // ========================================================================
 
+    private static final int MAX_PARSE_DEPTH = 256;
+
     private final List<Token> tokens;
     private int pos;
+    private int depth;
 
     JsonataParser(List<Token> tokens) {
         this.tokens = tokens;
         this.pos = 0;
+        this.depth = 0;
+    }
+
+    private void enterDepth() {
+        if (++depth > MAX_PARSE_DEPTH) {
+            throw new JsonataException("Expression exceeds maximum nesting depth (" + MAX_PARSE_DEPTH + ")");
+        }
     }
 
     static Node parse(String input) {
         var tokens = JsonataLexer.tokenize(input);
+        if (tokens.get(0).type() == TokenType.EOF) {
+            return new BlockNode(List.of());
+        }
         var parser = new JsonataParser(tokens);
         Node result = parser.parseExpression(0);
         if (parser.peek().type() != TokenType.EOF) {
@@ -118,142 +137,181 @@ final class JsonataParser {
     // ========================================================================
 
     private Node parseExpression(int minPrec) {
-        Node left = parsePrimary();
-        left = parsePostfix(left);
+        enterDepth();
+        try {
+            Node left = parsePrimary();
+            left = parsePostfix(left);
 
-        while (true) {
-            Token t = peek();
-            int prec = infixPrecedence(t.type());
-            if (prec < minPrec) break;
+            while (true) {
+                Token t = peek();
+                int prec = infixPrecedence(t.type());
+                if (prec < minPrec) break;
 
-            if (t.type() == TokenType.QUESTION) {
-                // Ternary: a ? b : c
-                advance(); // skip ?
-                Node then = parseExpression(0);
-                expect(TokenType.COLON, "Expected ':' in ternary expression");
-                Node otherwise = parseExpression(0);
-                left = new TernaryNode(left, then, otherwise);
+                if (t.type() == TokenType.QUESTION) {
+                    // Ternary: a ? b : c
+                    advance(); // skip ?
+                    Node then = parseExpression(0);
+                    expect(TokenType.COLON, "Expected ':' in ternary expression");
+                    Node otherwise = parseExpression(0);
+                    left = new TernaryNode(left, then, otherwise);
+                    left = parsePostfix(left);
+                    continue;
+                }
+
+                String op = infixOp(t.type());
+                if (op == null) break;
+
+                advance();
+                Node right = parseExpression(prec + 1);
+                left = new BinaryNode(op, left, right);
                 left = parsePostfix(left);
-                continue;
             }
 
-            String op = infixOp(t.type());
-            if (op == null) break;
-
-            advance();
-            Node right = parseExpression(prec + 1);
-            left = new BinaryNode(op, left, right);
-            left = parsePostfix(left);
+            return left;
+        } finally {
+            depth--;
         }
-
-        return left;
     }
 
     private Node parsePrimary() {
-        Token t = peek();
-        return switch (t.type()) {
-            case NUMBER -> { advance(); yield new NumberNode(t.value()); }
-            case STRING -> { advance(); yield new StringNode(t.value()); }
-            case TRUE -> { advance(); yield new BooleanNode(true); }
-            case FALSE -> { advance(); yield new BooleanNode(false); }
-            case NULL -> { advance(); yield new NullNode(); }
+        enterDepth();
+        try {
+            Token t = peek();
+            return switch (t.type()) {
+                case NUMBER -> { advance(); yield new NumberNode(t.value()); }
+                case STRING -> { advance(); yield new StringNode(t.value()); }
+                case TRUE -> { advance(); yield new BooleanNode(true); }
+                case FALSE -> { advance(); yield new BooleanNode(false); }
+                case NULL -> { advance(); yield new NullNode(); }
 
-            case NAME -> {
-                advance();
-                if (("function".equals(t.value()) || "λ".equals(t.value()))
-                        && peek().type() == TokenType.LPAREN) {
-                    yield parseLambda();
+                case NAME -> {
+                    advance();
+                    if (("function".equals(t.value()) || "λ".equals(t.value()))
+                            && peek().type() == TokenType.LPAREN) {
+                        yield parseLambda();
+                    }
+                    yield new FieldNode(t.value());
                 }
-                yield new FieldNode(t.value());
-            }
 
-            // and/or as field names when in primary position (not infix)
-            case AND, OR -> { advance(); yield new FieldNode(t.value()); }
+                // and/or as field names when in primary position (not infix)
+                case AND, OR -> { advance(); yield new FieldNode(t.value()); }
 
-            case BACKTICK_NAME -> { advance(); yield new QuotedFieldNode(t.value()); }
+                case BACKTICK_NAME -> { advance(); yield new QuotedFieldNode(t.value()); }
 
-            case VARIABLE -> {
-                advance();
-                if (t.value().equals("$")) {
-                    yield new VariableNode("$");
+                case VARIABLE -> {
+                    advance();
+                    if (t.value().equals("$")) {
+                        yield new VariableNode("$");
+                    }
+                    // Check for assignment: $var := expr
+                    if (peek().type() == TokenType.ASSIGN) {
+                        advance(); // skip :=
+                        Node value = parseExpression(0);
+                        yield new AssignNode(t.value(), value);
+                    }
+                    // Check if this is a function call: $func(...)
+                    if (peek().type() == TokenType.LPAREN) {
+                        yield parseFunctionCall(t.value());
+                    }
+                    yield new VariableNode(t.value());
                 }
-                // Check for assignment: $var := expr
-                if (peek().type() == TokenType.ASSIGN) {
-                    advance(); // skip :=
-                    Node value = parseExpression(0);
-                    yield new AssignNode(t.value(), value);
+
+                case PLUS -> {
+                    advance();
+                    Node operand = parsePrimary();
+                    operand = parsePostfix(operand);
+                    yield new UnaryNode("+", operand);
                 }
-                // Check if this is a function call: $func(...)
-                if (peek().type() == TokenType.LPAREN) {
-                    yield parseFunctionCall(t.value());
+
+                case MINUS -> {
+                    advance();
+                    Node operand = parsePrimary();
+                    operand = parsePostfix(operand);
+                    yield new UnaryNode("-", operand);
                 }
-                yield new VariableNode(t.value());
-            }
 
-            case MINUS -> {
-                advance();
-                Node operand = parsePrimary();
-                operand = parsePostfix(operand);
-                yield new UnaryNode("-", operand);
-            }
+                case NOT -> {
+                    advance();
+                    Node operand = parseExpression(70); // high precedence
+                    yield new UnaryNode("not", operand);
+                }
 
-            case NOT -> {
-                advance();
-                Node operand = parseExpression(70); // high precedence
-                yield new UnaryNode("not", operand);
-            }
-
-            case LPAREN -> {
-                advance();
-                Node expr = parseExpression(0);
-                if (peek().type() == TokenType.SEMICOLON) {
-                    // Block expression: (expr1; expr2; expr3)
-                    var stmts = new ArrayList<Node>();
-                    stmts.add(expr);
-                    while (peek().type() == TokenType.SEMICOLON) {
-                        advance(); // skip ;
-                        if (peek().type() == TokenType.RPAREN) break; // trailing semicolon
-                        stmts.add(parseExpression(0));
+                case LPAREN -> {
+                    advance();
+                    if (peek().type() == TokenType.RPAREN) {
+                        advance();
+                        yield new BlockNode(List.of());
+                    }
+                    Node expr = parseExpression(0);
+                    if (peek().type() == TokenType.SEMICOLON) {
+                        // Block expression: (expr1; expr2; expr3)
+                        var stmts = new ArrayList<Node>();
+                        stmts.add(expr);
+                        while (peek().type() == TokenType.SEMICOLON) {
+                            advance(); // skip ;
+                            if (peek().type() == TokenType.RPAREN) break; // trailing semicolon
+                            stmts.add(parseExpression(0));
+                        }
+                        expect(TokenType.RPAREN, "Expected ')'");
+                        yield new BlockNode(stmts);
                     }
                     expect(TokenType.RPAREN, "Expected ')'");
-                    yield new BlockNode(stmts);
+                    yield new GroupNode(expr);
                 }
-                expect(TokenType.RPAREN, "Expected ')'");
-                yield new GroupNode(expr);
-            }
 
-            case LBRACKET -> parseArrayConstruction();
+                case LBRACKET -> parseArrayConstruction();
 
-            case LBRACE -> parseObjectConstruction();
+                case LBRACE -> parseObjectConstruction();
 
-            case STAR -> {
-                advance();
-                if (peek().type() == TokenType.STAR) {
+                case STAR -> {
                     advance();
-                    yield new DescendantNode();
+                    if (peek().type() == TokenType.STAR) {
+                        advance();
+                        yield new DescendantNode();
+                    }
+                    yield new WildcardNode();
                 }
-                yield new WildcardNode();
-            }
 
-            default -> throw new JsonataException(
-                    "Unexpected token " + t.type() + " at position " + t.pos());
-        };
+                default -> throw new JsonataException(
+                        "Unexpected token " + t.type() + " at position " + t.pos());
+            };
+        } finally {
+            depth--;
+        }
+    }
+
+    private static boolean isFieldNameToken(TokenType type) {
+        return type == TokenType.NAME
+                || type == TokenType.AND || type == TokenType.OR
+                || type == TokenType.IN || type == TokenType.NOT
+                || type == TokenType.TRUE || type == TokenType.FALSE
+                || type == TokenType.NULL;
     }
 
     private Node parsePostfix(Node node) {
+        int chain = 0;
         while (true) {
             Token t = peek();
             if (t.type() == TokenType.DOT) {
+                if (++chain > MAX_PARSE_DEPTH) {
+                    throw new JsonataException("Expression exceeds maximum nesting depth (" + MAX_PARSE_DEPTH + ")");
+                }
                 advance();
                 Token field = peek();
-                if (field.type() == TokenType.NAME || field.type() == TokenType.AND || field.type() == TokenType.OR) {
+                // Leading quoted field selector: "foo"."bar", "foo".**.fud, "foo".bar
+                if (node instanceof StringNode s
+                        && (isFieldNameToken(field.type()) || field.type() == TokenType.BACKTICK_NAME
+                        || field.type() == TokenType.STRING || field.type() == TokenType.STAR)) {
+                    node = new QuotedFieldNode(s.value());
+                }
+                if (isFieldNameToken(field.type())) {
                     advance();
                     node = new PathNode(flattenPath(node, new FieldNode(field.value())));
                 } else if (field.type() == TokenType.BACKTICK_NAME) {
                     advance();
                     node = new PathNode(flattenPath(node, new QuotedFieldNode(field.value())));
                 } else if (field.type() == TokenType.STRING) {
-                    // Product."Product Name" — quoted field access with double quotes
+                    // Product."Product Name" — quoted field access with double/single quotes
                     advance();
                     node = new PathNode(flattenPath(node, new QuotedFieldNode(field.value())));
                 } else if (field.type() == TokenType.LPAREN) {
@@ -262,6 +320,14 @@ final class JsonataParser {
                     Node mapExpr = parseExpression(0);
                     expect(TokenType.RPAREN, "Expected ')' in map expression");
                     node = new PathNode(flattenPath(node, new MapNode(mapExpr)));
+                } else if (field.type() == TokenType.LBRACKET) {
+                    // .[...] — mapped array construction for each element
+                    Node arrConstruct = parseArrayConstruction();
+                    node = new PathNode(flattenPath(node, new MapNode(arrConstruct)));
+                } else if (field.type() == TokenType.LBRACE) {
+                    // .{...} — mapped object construction for each element
+                    Node objConstruct = parseObjectConstruction();
+                    node = new PathNode(flattenPath(node, new MapNode(objConstruct)));
                 } else if (field.type() == TokenType.STAR) {
                     advance();
                     if (peek().type() == TokenType.STAR) {
@@ -282,7 +348,15 @@ final class JsonataParser {
                     throw new JsonataException("Expected field name after '.' at position " + field.pos());
                 }
             } else if (t.type() == TokenType.LBRACKET) {
+                if (++chain > MAX_PARSE_DEPTH) {
+                    throw new JsonataException("Expression exceeds maximum nesting depth (" + MAX_PARSE_DEPTH + ")");
+                }
                 advance();
+                if (peek().type() == TokenType.RBRACKET) {
+                    advance();
+                    node = new KeepArrayNode(node);
+                    continue;
+                }
                 // Check for range [start..end]
                 Node indexExpr = parseExpression(0);
                 if (peek().type() == TokenType.DOTDOT) {
@@ -300,10 +374,13 @@ final class JsonataParser {
                     }
                 }
             } else if (t.type() == TokenType.LBRACE) {
+                if (++chain > MAX_PARSE_DEPTH) {
+                    throw new JsonataException("Expression exceeds maximum nesting depth (" + MAX_PARSE_DEPTH + ")");
+                }
                 // Object grouping: path{key: val, ...}
-                // Constructs an object for each element of the path result
-                Node objConstruct = parseObjectConstruction();
-                node = new PathNode(flattenPath(node, new MapNode(objConstruct)));
+                // Groups elements by key into a single merged object
+                ObjectNode objConstruct = (ObjectNode) parseObjectConstruction();
+                node = new GroupByNode(node, objConstruct.entries());
             } else {
                 break;
             }
@@ -332,8 +409,8 @@ final class JsonataParser {
         }
         if (node instanceof UnaryNode u) {
             if ("not".equals(u.op())) return true;
-            // Unary minus on a number is a negative index, not a predicate
-            if ("-".equals(u.op()) && u.operand() instanceof NumberNode) {
+            // Unary +/- on a number is a numeric index, not a predicate
+            if (("-".equals(u.op()) || "+".equals(u.op())) && u.operand() instanceof NumberNode) {
                 return false;
             }
         }
@@ -438,17 +515,7 @@ final class JsonataParser {
     }
 
     private Entry parseObjectEntry() {
-        Node key;
-        Token t = peek();
-        if (t.type() == TokenType.STRING) {
-            advance();
-            key = new StringNode(t.value());
-        } else if (t.type() == TokenType.NAME) {
-            advance();
-            key = new StringNode(t.value());
-        } else {
-            key = parseExpression(0);
-        }
+        Node key = parseExpression(0);
         expect(TokenType.COLON, "Expected ':' in object entry");
         Node value = parseExpression(0);
         return new Entry(key, value);

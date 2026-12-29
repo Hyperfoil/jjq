@@ -834,4 +834,174 @@ class JsonataCompilerTest {
                     () -> JsonataCompiler.compile("$shuffle([1, 2, 3])"));
         }
     }
+
+    // ========================================================================
+    //  Regression tests — #374 (object keys/grouping, depth cap, syntax, escaping, Unicode)
+    // ========================================================================
+
+    @Nested
+    class MediumAudit374Tests {
+
+        private static final String ORDERS_JSON = """
+                {
+                  "Account": {
+                    "Order": [
+                      {
+                        "OrderID": "order103",
+                        "Product": [
+                          {"Product Name": "Bowler Hat", "ProductID": 858383, "SKU": "0406654608", "Price": 34.45},
+                          {"Product Name": "Trilby hat", "ProductID": 858236, "SKU": "0406634348", "Price": 21.67}
+                        ]
+                      },
+                      {
+                        "OrderID": "order104",
+                        "Product": [
+                          {"Product Name": "Bowler Hat", "ProductID": 858383, "SKU": "040657863", "Price": 34.45},
+                          {"Product Name": "Cloak", "ProductID": 345664, "SKU": "0406654603", "Price": 107.99}
+                        ]
+                      }
+                    ]
+                  }
+                }
+                """;
+
+        @Test
+        void objectConstructorDynamicKeysAndGrouping() {
+            JqValue orders = JqValues.parse(ORDERS_JSON);
+
+            // Backtick and dynamic unquoted keys with multi-entry grouping
+            JqValue grouped = eval("Account.Order.Product{`Product Name`: Price, SKU: Price}", orders);
+            assertEquals(JqValues.parse("""
+                    {
+                      "Bowler Hat": [34.45, 34.45],
+                      "Trilby hat": 21.67,
+                      "Cloak": 107.99,
+                      "0406654608": 34.45,
+                      "0406634348": 21.67,
+                      "040657863": 34.45,
+                      "0406654603": 107.99
+                    }
+                    """), grouped);
+
+            // Grouping vs mapping (.{...})
+            assertEquals(JqValues.parse("""
+                    {"order103": ["Bowler Hat", "Trilby hat"], "order104": ["Bowler Hat", "Cloak"]}
+                    """), eval("Account.Order{OrderID: Product.\"Product Name\"}", orders));
+            assertEquals(JqValues.parse("""
+                    [{"order103": ["Bowler Hat", "Trilby hat"]}, {"order104": ["Bowler Hat", "Cloak"]}]
+                    """), eval("Account.Order.{OrderID: Product.\"Product Name\"}", orders));
+
+            // Indexing scalar vs grouped array inside grouping value
+            assertEquals(JqValues.parse("""
+                    {"858383": 34.45, "858236": 21.67, "345664": 107.99}
+                    """), eval("Account.Order.Product{$string(ProductID): (Price)[0]}", orders));
+
+            // Phone grouping with $join over auto-mapped field
+            assertEquals(JqValues.parse("""
+                    {
+                      "home": "0203 544 1234",
+                      "office": "01962 001234, 01962 001235",
+                      "mobile": "077 7700 1234",
+                      "phone": ["0203 544 1234", "01962 001234", "01962 001235", "077 7700 1234"]
+                    }
+                    """), eval("Phone{type: $join(number, ', '), 'phone': number}"));
+
+            // Non-string key and duplicate key errors
+            assertThrows(RuntimeException.class,
+                    () -> eval("Account.Order.Product{ProductID: 'x'}", orders));
+            assertThrows(RuntimeException.class,
+                    () -> eval("Account.Order.Product{$.\"Product Name\": Price, $.\"Product Name\": Price}", orders));
+
+            // Empty block entry omitted; missing base .{...} returns null
+            assertEquals(JqValues.parse("{}"), eval("{\"test\": ()}", JqNull.NULL));
+            assertEquals(JqNull.NULL, eval("Missing.{}"));
+        }
+
+        @Test
+        void parseDepthLimitPreventsStackOverflow() {
+            String deepParens = "(".repeat(300) + "1" + ")".repeat(300);
+            assertThrows(JsonataException.class, () -> JsonataCompiler.compile(deepParens));
+
+            String deepPath = "a" + ".b".repeat(300);
+            assertThrows(JsonataException.class, () -> JsonataCompiler.compile(deepPath));
+
+            String deepUnary = "-".repeat(300) + "1";
+            assertThrows(JsonataException.class, () -> JsonataCompiler.compile(deepUnary));
+        }
+
+        @Test
+        void commentsEmptyBlockUnaryPlusAndKeywordFields() {
+            // /* ... */ block comments
+            assertEquals(JqNumber.of(3), eval("/* lead */ 1 + /* multi\nline */ 2 /**/", JqNull.NULL));
+            assertEquals(JqNull.NULL, eval("/* comment only */", JqNull.NULL));
+            assertThrows(JsonataException.class, () -> JsonataCompiler.compile("/* unterminated"));
+            assertThrows(JsonataException.class, () -> JsonataCompiler.compile("/*/"));
+
+            // Empty block ()
+            assertEquals(JqNull.NULL, eval("()", JqNull.NULL));
+
+            // Unary +
+            assertEquals(JqNumber.of(5), eval("+5", JqNull.NULL));
+            assertEquals(JqNumber.of(28), eval("+Age"));
+            assertEquals(JqNull.NULL, eval("+Missing"));
+            assertEquals(JqString.of("home"), eval("Phone[+0].type"));
+
+            // Keyword field names after '.'
+            JqValue kw = JqValues.parse("""
+                    {"obj": {"in": 1, "not": 2, "true": 3, "false": 4, "null": 5, "and": 6, "or": 7}}
+                    """);
+            assertEquals(JqNumber.of(1), eval("obj.in", kw));
+            assertEquals(JqNumber.of(2), eval("obj.not", kw));
+            assertEquals(JqNumber.of(3), eval("obj.true", kw));
+            assertEquals(JqNumber.of(4), eval("obj.false", kw));
+            assertEquals(JqNumber.of(5), eval("obj.null", kw));
+            assertEquals(JqNumber.of(6), eval("obj.and", kw));
+            assertEquals(JqNumber.of(7), eval("obj.or", kw));
+        }
+
+        @Test
+        void mappedArrayStepsKeepArrayAndLeadingQuotedSelectors() {
+            JqValue nested = JqValues.parse("""
+                    {"foo": {"blah": [{"baz": {"fud": "hello"}}, {"baz": {"fud": "world"}}]}}
+                    """);
+            assertEquals(JqValues.parse("[[\"hello\",\"hello\"],[\"world\",\"world\"]]"),
+                    eval("foo.blah.baz.[fud, fud]", nested));
+            assertEquals(JqValues.parse("[\"hello\",\"world\"]"),
+                    eval("\"foo\".\"blah\".\"baz\".\"fud\"", nested));
+            assertEquals(JqValues.parse("[\"hello\",\"world\"]"),
+                    eval("\"foo\".**.fud", nested));
+
+            // Keep-array [] postfix prevents singleton unwrap
+            JqValue single = JqValues.parse("[{\"value\": 3, \"ts\": 100}]");
+            assertEquals(JqValues.parse("[3,100]"), eval("$.[value, ts]", single));
+            assertEquals(JqValues.parse("[[3,100]]"), eval("$.[value, ts][]", single));
+        }
+
+        @Test
+        void controlCharEscapingInStringLiterals() {
+            assertEquals(JqString.of("a\bb\fc\u0000\u0001\u001f"),
+                    eval("'a\\bb\\fc\\u0000\\u0001\\u001f'", JqNull.NULL));
+            assertEquals(JqNumber.of(6),
+                    eval("$length('a\\bb\\fc\\u0001')", JqNull.NULL));
+        }
+
+        @Test
+        void unicodeCodePointStringFunctions() {
+            // $length counts Unicode code points, not UTF-16 code units
+            assertEquals(JqNumber.of(1), eval("$length('𝄞')", JqNull.NULL));
+            assertEquals(JqNumber.of(1), eval("$length('\\uD834\\uDD1E')", JqNull.NULL));
+            assertEquals(JqNumber.of(2), eval("$length('𝄞💩')", JqNull.NULL));
+
+            // $substring slices by Unicode code points
+            assertEquals(JqString.of("𝄞"), eval("$substring('𝄞💩', 0, 1)", JqNull.NULL));
+            assertEquals(JqString.of("💩"), eval("$substring('𝄞💩', 1, 1)", JqNull.NULL));
+            assertEquals(JqString.of("😁"), eval("$substring('😂😁😀', -2, 1)", JqNull.NULL));
+
+            // $pad measures and slices by Unicode code points
+            assertEquals(JqString.of("a𝄞💩    "), eval("$pad('a𝄞💩', 7)", JqNull.NULL));
+            assertEquals(JqString.of("     𝄞💩"), eval("$pad('𝄞💩', -7)", JqNull.NULL));
+            assertEquals(JqString.of("a𝄞💩💩💩💩💩"), eval("$pad('a𝄞💩', 7, '💩')", JqNull.NULL));
+            assertEquals(JqString.of("foo𝄞+𝄞+𝄞"), eval("$pad('foo', 8, '𝄞+')", JqNull.NULL));
+        }
+    }
 }
