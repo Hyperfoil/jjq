@@ -167,8 +167,7 @@ public final class JsonpathTranslator {
                 if (peek().is(INTEGER) || peek().is(DECIMAL) || peek().is(NAMED_VARIABLE) || peek().is(ROOT)) {
                     jq.append(" * ");
                 } else {
-                    // .* wildcard — emit []?
-                    jq.append("[]?");
+                    appendObjectWildcard();
                 }
             }
             case DOUBLESTAR -> {
@@ -208,43 +207,77 @@ public final class JsonpathTranslator {
     //  Dot access: .field, .*, ."quoted", .method()
     // ========================================================================
 
+    /**
+     * True if the token is an identifier or a keyword that is valid as an
+     * unquoted member name after {@code .} (PostgreSQL SQL/JSONPath allows
+     * keywords as member names, e.g. {@code $.config.flag}, issue #363).
+     */
+    private static boolean isMemberNameToken(JsonpathToken token) {
+        return switch (token.type()) {
+            case IDENT, TRUE, FALSE, NULL,
+                 KW_STRICT, KW_LAX, KW_LAST, KW_TO, KW_EXISTS,
+                 KW_IS, KW_UNKNOWN, KW_LIKE_REGEX, KW_FLAG,
+                 KW_STARTS, KW_WITH -> true;
+            default -> false;
+        };
+    }
+
+    /** Append a member access using bare dot notation when valid, else bracket notation. */
+    private void appendMemberAccess(String name) {
+        if (isBareJqIdentifier(name)) {
+            jq.append(".").append(name);
+        } else {
+            jq.append(".[\"");
+            appendJqEscaped(name);
+            jq.append("\"]");
+        }
+    }
+
+    /**
+     * Emit an object member wildcard ({@code .*}). In STRICT mode this stays
+     * {@code []?}; in LAX mode it unwraps arrays first and then iterates only
+     * object member values (empty for scalars), keeping {@code $.*} distinct
+     * from array auto-wrap {@code $[*]} (issue #364).
+     */
+    private void appendObjectWildcard() {
+        if (mode == JsonpathToJq.Mode.LAX) {
+            jq.append(" | (if type == \"array\" then .[]? else . end | if type == \"object\" then .[]? else empty end)");
+        } else {
+            jq.append("[]?");
+        }
+    }
+
     private void translateDotAccess() {
         advance(); // consume DOT
 
         JsonpathToken next = peek();
+        if (isMemberNameToken(next)) {
+            String name = next.value();
+            advance();
+            // Check if this is a method call: name LPAREN ... RPAREN
+            if (peek().is(LPAREN) && METHODS.contains(name)) {
+                advance(); // consume LPAREN
+                var methodArgs = consumeMethodArgs();
+                translateMethod(name, methodArgs);
+            } else if (peek().is(LPAREN)) {
+                // Unknown method — fail loudly instead of emitting
+                // garbage that fails later with a confusing error
+                throw new IllegalArgumentException(
+                        "Unknown jsonpath method: ." + name + "()");
+            } else {
+                appendMemberAccess(name);
+            }
+            return;
+        }
+
         switch (next.type()) {
             case STAR -> {
                 advance();
-                // .* → []?
-                jq.append("[]?");
+                appendObjectWildcard();
             }
             case DOUBLESTAR -> {
                 advance();
                 translateRecursiveDescent();
-            }
-             case IDENT -> {
-                String name = next.value();
-                advance();
-                // Check if this is a method call: IDENT LPAREN ... RPAREN
-                if (peek().is(LPAREN) && METHODS.contains(name)) {
-                    advance(); // consume LPAREN
-                    // Collect method arguments (if any) before consuming RPAREN
-                    var methodArgs = consumeMethodArgs();
-                    translateMethod(name, methodArgs);
-                } else if (peek().is(LPAREN)) {
-                    // Unknown method — fail loudly instead of emitting
-                    // garbage that fails later with a confusing error
-                    throw new IllegalArgumentException(
-                            "Unknown jsonpath method: ." + name + "()");
-                } else if (isBareJqIdentifier(name)) {
-                    jq.append(".").append(name);
-                } else {
-                    // Key needs quoting (hyphen, dot, space, leading digit,
-                    // or backslash-escaped chars from the lexer) → bracket notation
-                    jq.append(".[\"");
-                    appendJqEscaped(name);
-                    jq.append("\"]");
-                }
             }
             case STRING -> {
                 // ."quoted field" → .["quoted field"]
@@ -350,9 +383,10 @@ public final class JsonpathTranslator {
                     // [*].keyvalue() → .keyvalue() (collapse iteration before keyvalue)
                     return;
                 }
-                // Check if followed by .* — collapse [*].* to just []?
-                if (peek().is(DOT) && peekAt(1) != null && peekAt(1).is(STAR)) {
-                    // [*].* → []? (already emitting []? below, consume the .*)
+                // Check if followed by .* — collapse [*].* to []? only in STRICT mode
+                // (in LAX mode .* iterates object member values of each element, issue #364)
+                if (mode == JsonpathToJq.Mode.STRICT
+                        && peek().is(DOT) && peekAt(1) != null && peekAt(1).is(STAR)) {
                     advance(); // consume DOT
                     advance(); // consume STAR
                 }
@@ -592,16 +626,23 @@ public final class JsonpathTranslator {
                 }
                 case DOT -> {
                     advance();
-                    if (peek().is(IDENT)) {
+                    if (isMemberNameToken(peek())) {
                         String name = advance().value();
                         // Check for method call inside brackets
                         if (peek().is(LPAREN) && METHODS.contains(name)) {
                             advance(); // LPAREN
                             var mArgs = consumeMethodArgs();
                             translateMethod(name, mArgs);
+                        } else if (peek().is(LPAREN)) {
+                            throw new IllegalArgumentException(
+                                    "Unknown jsonpath method: ." + name + "()");
                         } else {
-                            jq.append(".").append(name);
+                            appendMemberAccess(name);
                         }
+                    } else if (peek().is(STRING)) {
+                        jq.append(".[\"");
+                        appendJqEscaped(advance().value());
+                        jq.append("\"]");
                     }
                 }
                 case IDENT -> jq.append(advance().value());
@@ -832,28 +873,37 @@ public final class JsonpathTranslator {
         if (peek().is(RPAREN)) advance(); // consume RPAREN
     }
 
-    /** Translate @ plus one access step: @.field, @["key"], @[idx], @.*, or bare @. */
+    /** Translate @ plus one access step: @.field, @.method(), @["key"], @[idx], @.*, or bare @. */
     private void translateCurrentAccess() {
         advance(); // consume @
         if (peek().is(DOT)) {
             advance(); // consume DOT
-            if (peek().is(IDENT)) {
+            if (isMemberNameToken(peek())) {
                 String name = advance().value();
-                if (isBareJqIdentifier(name)) {
-                    jq.append(".").append(name);
+                if (peek().is(LPAREN) && METHODS.contains(name)) {
+                    advance(); // consume LPAREN
+                    var methodArgs = consumeMethodArgs();
+                    jq.append("(.");
+                    translateMethod(name, methodArgs);
+                    jq.append(")");
+                } else if (peek().is(LPAREN)) {
+                    throw new IllegalArgumentException(
+                            "Unknown jsonpath method: ." + name + "()");
                 } else {
-                    jq.append(".[\"");
-                    appendJqEscaped(name);
-                    jq.append("\"]");
+                    appendMemberAccess(name);
                 }
             } else if (peek().is(STRING)) {
                 jq.append(".[\"");
                 appendJqEscaped(advance().value());
                 jq.append("\"]");
             } else if (peek().is(STAR)) {
-                // @.* — wildcard on the current item
+                // @.* — object member wildcard on the current item
                 advance();
-                jq.append(".[]?");
+                if (mode == JsonpathToJq.Mode.LAX) {
+                    jq.append("(. | if type == \"array\" then .[]? else . end | if type == \"object\" then .[]? else empty end)");
+                } else {
+                    jq.append(".[]?");
+                }
             }
         } else if (peek().is(LBRACKET)) {
             jq.append(".");
@@ -905,12 +955,13 @@ public final class JsonpathTranslator {
     /** Translate the body of a filter expression. Handles @, &&, ||, exists, like_regex, etc. */
     private void translateFilterBody() {
         int termStart = jq.length();
+        int valueStart = jq.length();
         while (!peek().is(RPAREN) && !peek().is(EOF)) {
             JsonpathToken token = peek();
             switch (token.type()) {
                 case CURRENT -> translateCurrentAccess();
-                case AND -> { advance(); jq.append(" and "); termStart = jq.length(); }
-                case OR -> { advance(); jq.append(" or "); termStart = jq.length(); }
+                case AND -> { advance(); jq.append(" and "); termStart = jq.length(); valueStart = termStart; }
+                case OR -> { advance(); jq.append(" or "); termStart = jq.length(); valueStart = termStart; }
                 case NOT -> {
                     // PostgreSQL ! is prefix and binds to one operand: !(expr).
                     // jq 'not' is postfix: (expr | not).
@@ -919,17 +970,17 @@ public final class JsonpathTranslator {
                     translateNegatedOperand();
                     jq.append(" | not)");
                 }
-                case EQ -> { advance(); jq.append(" == "); }
-                case NEQ, LTGT -> { advance(); jq.append(" != "); }
-                case LT -> { advance(); jq.append(" < "); }
-                case GT -> { advance(); jq.append(" > "); }
-                case LE -> { advance(); jq.append(" <= "); }
-                case GE -> { advance(); jq.append(" >= "); }
-                case PLUS -> { advance(); jq.append(" + "); }
-                case MINUS -> { advance(); jq.append(" - "); }
-                case STAR -> { advance(); jq.append(" * "); }
-                case SLASH -> { advance(); jq.append(" / "); }
-                case PERCENT -> { advance(); jq.append(" % "); }
+                case EQ -> { advance(); jq.append(" == "); valueStart = jq.length(); }
+                case NEQ, LTGT -> { advance(); jq.append(" != "); valueStart = jq.length(); }
+                case LT -> { advance(); jq.append(" < "); valueStart = jq.length(); }
+                case GT -> { advance(); jq.append(" > "); valueStart = jq.length(); }
+                case LE -> { advance(); jq.append(" <= "); valueStart = jq.length(); }
+                case GE -> { advance(); jq.append(" >= "); valueStart = jq.length(); }
+                case PLUS -> { advance(); jq.append(" + "); valueStart = jq.length(); }
+                case MINUS -> { advance(); jq.append(" - "); valueStart = jq.length(); }
+                case STAR -> { advance(); jq.append(" * "); valueStart = jq.length(); }
+                case SLASH -> { advance(); jq.append(" / "); valueStart = jq.length(); }
+                case PERCENT -> { advance(); jq.append(" % "); valueStart = jq.length(); }
                 case INTEGER, DECIMAL -> { advance(); jq.append(token.value()); }
                 case STRING -> { advance(); jq.append("\"").append(escapeJq(token.value())).append("\""); }
                 case TRUE -> { advance(); jq.append("true"); }
@@ -955,21 +1006,35 @@ public final class JsonpathTranslator {
                     translateBracket();
                 }
                 case DOT -> {
-                    // .field access (after @ was already converted)
+                    // .field or .method() access inside filter body (issue #363)
                     advance();
-                    if (peek().is(IDENT)) {
+                    if (isMemberNameToken(peek())) {
                         String name = advance().value();
-                        if (isBareJqIdentifier(name)) {
-                            jq.append(".").append(name);
+                        if (peek().is(LPAREN) && METHODS.contains(name)) {
+                            advance(); // consume LPAREN
+                            var methodArgs = consumeMethodArgs();
+                            jq.insert(valueStart, '(');
+                            translateMethod(name, methodArgs);
+                            jq.append(')');
+                        } else if (peek().is(LPAREN)) {
+                            throw new IllegalArgumentException(
+                                    "Unknown jsonpath method: ." + name + "()");
                         } else {
-                            jq.append(".[\"");
-                            appendJqEscaped(name);
-                            jq.append("\"]");
+                            appendMemberAccess(name);
                         }
                     } else if (peek().is(STRING)) {
                         jq.append(".[\"");
                         appendJqEscaped(advance().value());
                         jq.append("\"]");
+                    } else if (peek().is(STAR)) {
+                        advance();
+                        if (mode == JsonpathToJq.Mode.LAX) {
+                            jq.insert(valueStart, '(');
+                            appendObjectWildcard();
+                            jq.append(')');
+                        } else {
+                            jq.append("[]?");
+                        }
                     }
                 }
                 case IDENT -> {
@@ -992,63 +1057,47 @@ public final class JsonpathTranslator {
         }
     }
 
-    /** exists(@.field) → has("field") or (try .path // null) != null */
+    /**
+     * Translate {@code exists(<expr>)} (issue #365).
+     *
+     * <p>Simple member/index paths ({@code @.a}, {@code @."my-field"}, {@code @.a.b.c},
+     * {@code @[0]}, {@code $.a.b}) use {@code has(...)} with container type guards so
+     * explicit {@code null} and {@code false} values count as existing while missing
+     * keys and non-object/non-array items cleanly return {@code false} without throwing.
+     * General expressions ({@code @[*].x}, {@code @.x ? (@ >= 2)}, {@code @.x + "3"})
+     * collect non-null outputs under {@code try ... catch empty}.</p>
+     */
     private void translateExists() {
         advance(); // consume KW_EXISTS
         if (!peek().is(LPAREN)) return;
         advance(); // consume LPAREN
 
-        if (peek().is(CURRENT)) {
-            advance(); // consume @
-            if (peek().is(DOT)) {
-                advance(); // consume DOT
-                if (peek().is(IDENT)) {
-                    String field = advance().value();
-                    // Check if there are more dots (nested path)
-                    if (peek().is(DOT)) {
-                        // exists(@.a.b.c) — walk with existence checks so
-                        // explicit nulls count as existing but missing keys don't
-                        StringBuilder path = new StringBuilder();
-                        appendExistsSegment(path, field);
-                        while (peek().is(DOT)) {
-                            advance();
-                            if (peek().is(IDENT)) {
-                                appendExistsSegment(path, advance().value());
-                            } else {
-                                break;
-                            }
-                        }
-                        jq.append("((try .").append(path).append(" // null) != null)");
-                    } else {
-                        // exists(@.field) → has("field")
-                        jq.append("has(\"").append(escapeJq(field)).append("\")");
-                    }
-                } else if (peek().is(STAR)) {
-                    // exists(@.*) — any values present
-                    advance();
-                    jq.append("(length > 0)");
+        int savedPos = pos;
+        if (peek().is(CURRENT) || peek().is(ROOT)) {
+            boolean isCurrent = peek().is(CURRENT);
+            advance(); // consume @ or $
+
+            // exists(@.*) — any object member values present
+            if (isCurrent && peek().is(DOT) && peekAt(1) != null && peekAt(1).is(STAR)
+                    && peekAt(2) != null && peekAt(2).is(RPAREN)) {
+                advance(); // DOT
+                advance(); // STAR
+                advance(); // RPAREN
+                if (mode == JsonpathToJq.Mode.LAX) {
+                    jq.append("([if type == \"array\" then .[]? else . end | if type == \"object\" then .[]? else empty end] | length > 0)");
+                } else {
+                    jq.append("(type == \"object\" and length > 0)");
                 }
-            } else if (peek().is(LBRACKET)) {
-                advance(); // consume LBRACKET
-                if (peek().is(INTEGER)) {
-                    // exists(@[N]) → has(N) (true even for explicit nulls)
-                    jq.append("has(").append(advance().value()).append(")");
-                    if (peek().is(RBRACKET)) advance();
-                }
-                // Anything else: leave unhandled (contributes nothing,
-                // downstream select() fails loudly like before)
+                return;
             }
-        } else if (peek().is(ROOT)) {
-            // exists($.a.b.c) — walk from root with key-existence checks:
-            // ((try OBJ catch {}) | has("LAST")) is true for explicit nulls
-            // (has sees the key) and false for missing keys or type errors.
-            advance(); // consume $
+
+            // Try parsing a simple chain of .member / ."quoted" / [N] segments ending at ')'
             var segments = new java.util.ArrayList<String>();
             var indexFlags = new java.util.ArrayList<Boolean>();
             while (true) {
                 if (peek().is(DOT)) {
                     advance();
-                    if (peek().is(IDENT) || peek().is(STRING)) {
+                    if (isMemberNameToken(peek()) || peek().is(STRING)) {
                         segments.add(advance().value());
                         indexFlags.add(false);
                         continue;
@@ -1067,33 +1116,61 @@ public final class JsonpathTranslator {
                 }
                 break;
             }
-            if (!segments.isEmpty()) {
-                StringBuilder obj = new StringBuilder();
-                for (int i = 0; i < segments.size() - 1; i++) {
-                    if (indexFlags.get(i)) {
-                        obj.append('[').append(segments.get(i)).append(']');
+
+            if (!segments.isEmpty() && peek().is(RPAREN)) {
+                advance(); // consume RPAREN
+                String lastKey = segments.get(segments.size() - 1);
+                boolean lastIsIndex = indexFlags.get(indexFlags.size() - 1);
+                String leafCheck = lastIsIndex
+                        ? "type == \"array\" and has(" + lastKey + ")"
+                        : "type == \"object\" and has(\"" + escapeJq(lastKey) + "\")";
+
+                if (segments.size() == 1) {
+                    if (mode == JsonpathToJq.Mode.LAX && !lastIsIndex) {
+                        jq.append("([if type == \"array\" then .[]? else . end | select(")
+                          .append(leafCheck).append(")] | length > 0)");
                     } else {
-                        appendExistsSegment(obj, segments.get(i));
+                        jq.append("(").append(leafCheck).append(")");
+                    }
+                } else {
+                    StringBuilder parent = new StringBuilder();
+                    for (int i = 0; i < segments.size() - 1; i++) {
+                        if (indexFlags.get(i)) {
+                            parent.append('[').append(segments.get(i)).append(']');
+                        } else {
+                            appendExistsSegment(parent, segments.get(i));
+                        }
+                    }
+                    if (mode == JsonpathToJq.Mode.LAX && !lastIsIndex) {
+                        jq.append("([try .").append(parent)
+                          .append(" catch empty | if type == \"array\" then .[]? else . end | select(")
+                          .append(leafCheck).append(")] | length > 0)");
+                    } else {
+                        jq.append("([try .").append(parent)
+                          .append(" catch empty | select(")
+                          .append(leafCheck).append(")] | length > 0)");
                     }
                 }
-                jq.append("((try .").append(obj).append(" catch {}) | has(");
-                String lastKey = segments.get(segments.size() - 1);
-                if (indexFlags.get(indexFlags.size() - 1)) {
-                    jq.append(lastKey);
-                } else {
-                    jq.append("\"").append(escapeJq(lastKey)).append("\"");
-                }
-                jq.append("))");
+                return;
             }
-            // No segments (bare $): contributes nothing, as before
         }
+
+        // General exists(<expr>) fallback: restore position and translate full sub-expression
+        pos = savedPos;
+        if (peek().is(RPAREN) || peek().is(EOF)) {
+            if (peek().is(RPAREN)) advance();
+            return;
+        }
+        jq.append("([try (");
+        translateFilterBody();
+        jq.append(") catch empty | select(. != null)] | length > 0)");
         if (peek().is(RPAREN)) advance();
     }
 
     /** Append one exists-path segment with bracket notation when needed. */
     private void appendExistsSegment(StringBuilder path, String name) {
+        if (path.length() > 0) path.append('.');
         if (isBareJqIdentifier(name)) {
-            if (path.length() > 0) path.append('.');
             path.append(name);
         } else {
             path.append("[\"").append(escapeJq(name)).append("\"]");

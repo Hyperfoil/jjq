@@ -189,9 +189,9 @@ public final class JsonpathToJq {
             // Has iterators — [...] naturally produces [] when no matches
             return "[" + jq + "]";
         } else {
-            // Scalar path — filter null to produce [] for missing paths,
-            // matching jsonb_path_query_array behavior
-            return "[" + jq + " // empty]";
+            // Scalar path — omit null (missing paths) while preserving false,
+            // unlike `// empty` which drops both null and false (issue #366).
+            return "[" + jq + " | select(. != null)]";
         }
     }
 

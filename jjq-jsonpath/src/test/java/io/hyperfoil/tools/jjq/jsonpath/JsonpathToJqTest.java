@@ -334,11 +334,28 @@ class JsonpathToJqTest {
 
     @Nested
     class ArrayConversion {
-        @Test void scalarPathWrapsWithEmpty() {
+        @Test void scalarPathFiltersNullPreservingFalse() {
             String result = JsonpathToJq.convertArray("$.a.b", JsonpathToJq.Mode.STRICT);
             assertTrue(result.startsWith("["), "Should start with [: " + result);
             assertTrue(result.endsWith("]"), "Should end with ]: " + result);
-            assertTrue(result.contains("// empty"), "Scalar path should use // empty: " + result);
+            assertTrue(result.contains("select(. != null)"),
+                    "Scalar path should filter null without dropping false: " + result);
+            assertFalse(result.contains("// empty"),
+                    "Scalar path must not use // empty which drops false: " + result);
+        }
+
+        @Test void scalarPathPreservesFalseValues() {
+            // Issue #366: convertArray must preserve boolean false while omitting missing keys
+            assertEquals("[false]", JqProgram.compile(JsonpathToJq.convertArray("$.isWarmup"))
+                    .apply(JqValues.parse("{\"isWarmup\":false}")).toJsonString());
+            assertEquals("[true]", JqProgram.compile(JsonpathToJq.convertArray("$.isWarmup"))
+                    .apply(JqValues.parse("{\"isWarmup\":true}")).toJsonString());
+            assertEquals("[]", JqProgram.compile(JsonpathToJq.convertArray("$.isWarmup"))
+                    .apply(JqValues.parse("{}")).toJsonString());
+            assertEquals("[false,true]", JqProgram.compile(JsonpathToJq.convertArray("$.a.b"))
+                    .apply(JqValues.parse("{\"a\":[{\"b\":false},{\"b\":true}]}")).toJsonString());
+            assertEquals("[false,false]", JqProgram.compile(JsonpathToJq.convertArray("$.items ? (@ == false)"))
+                    .apply(JqValues.parse("{\"items\":[false,true,false]}")).toJsonString());
         }
 
         @Test void iteratorPathWrapsPlain() {
@@ -1466,5 +1483,241 @@ class JsonpathToJqTest {
         JqValue input = JqValues.parse("[{\"a\": 1}, {\"a\": 2}, {\"a\": 3}, {\"a\": 5}]");
         assertEquals(List.of("2", "3"), program.applyAll(input, env).stream()
                 .map(v -> v.toJsonString()).toList());
+    }
+
+    // ========================================================================
+    //  Issue #363: Keyword field names after '.' and methods inside filters
+    // ========================================================================
+
+    @Nested
+    class KeywordFieldsAndFilterMethods {
+        @Test void keywordFieldNamesAfterDot() {
+            String json = """
+                    {
+                      "config": {
+                        "flag": "on",
+                        "strict": true,
+                        "lax": false,
+                        "unknown": 404,
+                        "exists": "yes",
+                        "is": 1,
+                        "starts": "2026-01-01",
+                        "with": "tls",
+                        "to": "dest",
+                        "last": 99,
+                        "like_regex": "abc",
+                        "true": "t",
+                        "false": "f",
+                        "null": "n"
+                      }
+                    }
+                    """;
+            for (JsonpathToJq.Mode mode : JsonpathToJq.Mode.values()) {
+                assertRoundTrip(json, "$.config.flag", mode, "\"on\"");
+                assertRoundTrip(json, "$.config.strict", mode, "true");
+                assertRoundTrip(json, "$.config.lax", mode, "false");
+                assertRoundTrip(json, "$.config.unknown", mode, "404");
+                assertRoundTrip(json, "$.config.exists", mode, "\"yes\"");
+                assertRoundTrip(json, "$.config.is", mode, "1");
+                assertRoundTrip(json, "$.config.starts", mode, "\"2026-01-01\"");
+                assertRoundTrip(json, "$.config.with", mode, "\"tls\"");
+                assertRoundTrip(json, "$.config.to", mode, "\"dest\"");
+                assertRoundTrip(json, "$.config.last", mode, "99");
+                assertRoundTrip(json, "$.config.like_regex", mode, "\"abc\"");
+                assertRoundTrip(json, "$.config.true", mode, "\"t\"");
+                assertRoundTrip(json, "$.config.false", mode, "\"f\"");
+                assertRoundTrip(json, "$.config.null", mode, "\"n\"");
+            }
+        }
+
+        @Test void keywordFieldNamesInsideFilter() {
+            String json = "{\"items\":[{\"flag\":\"on\",\"strict\":true},{\"flag\":\"off\",\"strict\":false}]}";
+            JqValue input = JqValues.parse(json);
+            for (JsonpathToJq.Mode mode : JsonpathToJq.Mode.values()) {
+                String jq = JsonpathToJq.convertArray("$.items[*] ? (@.flag == \"on\" && @.strict == true)", mode);
+                assertEquals("[{\"flag\":\"on\",\"strict\":true}]",
+                        JqProgram.compile(jq).apply(input).toJsonString(), "mode=" + mode + " jq=" + jq);
+            }
+        }
+
+        @Test void methodsInsideFilterExpressions() {
+            String json = """
+                    {
+                      "items": [
+                        {"name": "  SteadyState  ", "tags": ["a", "b"], "a": {"b": [1, 2]}, "x": -5, "y": 3},
+                        {"name": "Warmup", "tags": [], "a": [{"b": [1]}], "x": -2, "y": 4}
+                      ]
+                    }
+                    """;
+            JqValue input = JqValues.parse(json);
+
+            assertEquals("[\"  SteadyState  \"]",
+                    JqProgram.compile(JsonpathToJq.convertArray("$.items[*] ? (@.tags.size() > 0).name"))
+                            .apply(input).toJsonString());
+            assertEquals("[\"  SteadyState  \",\"Warmup\"]",
+                    JqProgram.compile(JsonpathToJq.convertArray("$.items[*] ? (@.a.b.size() > 0).name"))
+                            .apply(input).toJsonString());
+            assertEquals("[\"Warmup\"]",
+                    JqProgram.compile(JsonpathToJq.convertArray("$.items[*] ? (@.name.lower() == \"warmup\").name"))
+                            .apply(input).toJsonString());
+            assertEquals("[\"  SteadyState  \"]",
+                    JqProgram.compile(JsonpathToJq.convertArray("$.items[*] ? (@.name.btrim().lower() starts with \"steady\").name"))
+                            .apply(input).toJsonString());
+            assertEquals("[\"  SteadyState  \"]",
+                    JqProgram.compile(JsonpathToJq.convertArray("$.items[*] ? (@.x.abs() >= @.y.abs()).name"))
+                            .apply(input).toJsonString());
+            assertEquals("[\"  SteadyState  \"]",
+                    JqProgram.compile(JsonpathToJq.convertArray("$.items[*] ? (@.tags.size() + @.a.b.size() > 3).name"))
+                            .apply(input).toJsonString());
+
+            // @.type() directly on current item
+            assertEquals("[1,3]",
+                    JqProgram.compile(JsonpathToJq.convertArray("$[*] ? (@.type() == \"number\")"))
+                            .apply(JqValues.parse("[1,\"two\",3,true]")).toJsonString());
+
+            // Unknown method inside filter must fail loudly
+            assertThrows(IllegalArgumentException.class,
+                    () -> JsonpathToJq.convert("$.items[*] ? (@.name.noSuchMethod() == \"x\")"));
+            assertThrows(IllegalArgumentException.class,
+                    () -> JsonpathToJq.convert("$[*] ? (@.noSuchMethod() == 1)"));
+        }
+    }
+
+    // ========================================================================
+    //  Issue #364 & #367: LAX object wildcard (.*) and optional iteration
+    // ========================================================================
+
+    @Nested
+    class LaxObjectWildcard {
+        @Test void rootObjectWildcardSemantics() {
+            String jq = JsonpathToJq.convertArray("lax $.*");
+            JqProgram prog = JqProgram.compile(jq);
+            assertEquals("[1,2]", prog.apply(JqValues.parse("{\"a\":1,\"b\":2}")).toJsonString(), "jq=" + jq);
+            assertEquals("[1,2]", prog.apply(JqValues.parse("[{\"a\":1},{\"b\":2}]")).toJsonString(), "jq=" + jq);
+            assertEquals("[]", prog.apply(JqValues.parse("[1,2]")).toJsonString(), "jq=" + jq);
+            assertEquals("[]", prog.apply(JqValues.parse("42")).toJsonString(), "jq=" + jq);
+        }
+
+        @Test void wildcardFollowedByFieldDoesNotAbortOnScalars() {
+            String jq = JsonpathToJq.convertArray("lax $.*.a");
+            assertEquals("[13]",
+                    JqProgram.compile(jq).apply(JqValues.parse("{\"a\":12,\"b\":{\"a\":13}}")).toJsonString(),
+                    "jq=" + jq);
+
+            String nestedJq = JsonpathToJq.convertArray("lax $.*.a.b");
+            assertEquals("[99,100]",
+                    JqProgram.compile(nestedJq)
+                            .apply(JqValues.parse("{\"x\":12,\"y\":{\"a\":{\"b\":99}},\"z\":{\"a\":[{\"b\":100}]}}"))
+                            .toJsonString(),
+                    "jq=" + nestedJq);
+        }
+
+        @Test void arrayWildcardFollowedByObjectWildcard() {
+            String jq = JsonpathToJq.convertArray("lax $[*].*");
+            assertEquals("[13,14]",
+                    JqProgram.compile(jq).apply(JqValues.parse("[12,{\"a\":13},{\"b\":14}]")).toJsonString(),
+                    "jq=" + jq);
+
+            // Issue #367: lax $[*].a must continue past scalar 12
+            String fieldJq = JsonpathToJq.convert("lax $[*].a");
+            assertEquals(List.of("13", "null"),
+                    JqProgram.compile(fieldJq).applyAll(JqValues.parse("[12,{\"a\":13},{\"b\":14}]")).stream()
+                            .map(JqValue::toJsonString).toList(),
+                    "jq=" + fieldJq);
+        }
+
+        @Test void nestedObjectWildcardAndFilterWildcard() {
+            String jq = JsonpathToJq.convertArray("lax $.results.*.throughput");
+            JqProgram prog = JqProgram.compile(jq);
+            assertEquals("[100,200]",
+                    prog.apply(JqValues.parse("{\"results\":{\"r1\":{\"throughput\":100},\"r2\":{\"throughput\":200}}}")).toJsonString(),
+                    "jq=" + jq);
+            assertEquals("[100,200]",
+                    prog.apply(JqValues.parse("{\"results\":[{\"r1\":{\"throughput\":100}},{\"r2\":{\"throughput\":200}}]}")).toJsonString(),
+                    "jq=" + jq);
+            assertEquals("[100]",
+                    prog.apply(JqValues.parse("{\"results\":{\"meta\":\"info\",\"r1\":{\"throughput\":100}}}")).toJsonString(),
+                    "jq=" + jq);
+
+            // @.* and @.meta.* inside filter in LAX mode
+            assertEquals("[{\"x\":2}]",
+                    JqProgram.compile(JsonpathToJq.convertArray("lax $[*] ? (@.* > 1)"))
+                            .apply(JqValues.parse("[5,{\"x\":1},{\"x\":2}]")).toJsonString());
+            assertEquals("[{\"meta\":{\"k\":20}}]",
+                    JqProgram.compile(JsonpathToJq.convertArray("lax $[*] ? (@.meta.* > 10)"))
+                            .apply(JqValues.parse("[{\"meta\":[99]},{\"meta\":{\"k\":5}},{\"meta\":{\"k\":20}}]")).toJsonString());
+        }
+    }
+
+    // ========================================================================
+    //  Issue #365: exists() predicate edge cases
+    // ========================================================================
+
+    @Nested
+    class ExistsPredicates {
+        @Test void existsQuotedAndKeywordKeys() {
+            String json = "[{\"my-field\":1},{\"other\":2},{\"my-field\":null},{\"my-field\":false}]";
+            assertEquals("[{\"my-field\":1},{\"my-field\":null},{\"my-field\":false}]",
+                    JqProgram.compile(JsonpathToJq.convertArray("$[*] ? (exists(@.\"my-field\"))"))
+                            .apply(JqValues.parse(json)).toJsonString());
+
+            String kwJson = "[{\"flag\":null},{\"flag\":false},{\"other\":1}]";
+            assertEquals("[{\"flag\":null},{\"flag\":false}]",
+                    JqProgram.compile(JsonpathToJq.convertArray("$[*] ? (exists(@.flag))"))
+                            .apply(JqValues.parse(kwJson)).toJsonString());
+        }
+
+        @Test void existsDoesNotThrowOnHeterogeneousNonObjects() {
+            String json = "[1,\"str\",true,null,[1,2],{\"a\":2},{\"b\":3}]";
+            for (JsonpathToJq.Mode mode : JsonpathToJq.Mode.values()) {
+                String jq = JsonpathToJq.convertArray("$[*] ? (exists(@.a))", mode);
+                assertEquals("[{\"a\":2}]",
+                        JqProgram.compile(jq).apply(JqValues.parse(json)).toJsonString(),
+                        "mode=" + mode + " jq=" + jq);
+            }
+        }
+
+        @Test void existsNestedExplicitNullAndFalse() {
+            String json = "[{\"meta\":{\"tag\":null}},{\"meta\":{\"tag\":false}},{\"meta\":{}},{\"meta\":42},{}]";
+            for (JsonpathToJq.Mode mode : JsonpathToJq.Mode.values()) {
+                String jq = JsonpathToJq.convertArray("$[*] ? (exists(@.meta.tag))", mode);
+                assertEquals("[{\"meta\":{\"tag\":null}},{\"meta\":{\"tag\":false}}]",
+                        JqProgram.compile(jq).apply(JqValues.parse(json)).toJsonString(),
+                        "mode=" + mode + " jq=" + jq);
+            }
+
+            // Quoted multi-level path with intermediate lax array unwrapping
+            String quotedNested = "[{\"my-a\":[{\"my-b\":{\"c\":null}}]},{\"my-a\":{\"my-b\":{}}}]";
+            assertEquals("[{\"my-a\":[{\"my-b\":{\"c\":null}}]}]",
+                    JqProgram.compile(JsonpathToJq.convertArray("$[*] ? (exists(@.\"my-a\".\"my-b\".c))"))
+                            .apply(JqValues.parse(quotedNested)).toJsonString());
+
+            // Mixed index + member path
+            String indexed = "[{\"a\":[{\"b\":null}]},{\"a\":[{}]},{\"a\":[]}]";
+            assertEquals("[{\"a\":[{\"b\":null}]}]",
+                    JqProgram.compile(JsonpathToJq.convertArray("$[*] ? (exists(@.a[0].b))"))
+                            .apply(JqValues.parse(indexed)).toJsonString());
+        }
+
+        @Test void existsWildcardAndGeneralFallback() {
+            String wcJson = "[{},{\"a\":1},[1,2],[{\"b\":2}],42]";
+            assertEquals("[{\"a\":1},[{\"b\":2}]]",
+                    JqProgram.compile(JsonpathToJq.convertArray("lax $[*] ? (exists(@.*))"))
+                            .apply(JqValues.parse(wcJson)).toJsonString());
+            assertEquals("[{\"a\":1}]",
+                    JqProgram.compile(JsonpathToJq.convertArray("strict $[*] ? (exists(@.*))"))
+                            .apply(JqValues.parse(wcJson)).toJsonString());
+
+            // General expressions: exists(@[*].x) and exists(@.x ? (@ >= 2))
+            String generalJson = "{\"g\":[[{\"x\":1},{\"y\":2}],[{\"x\":3}]]}";
+            assertEquals("[[{\"x\":1},{\"y\":2}],[{\"x\":3}]]",
+                    JqProgram.compile(JsonpathToJq.convertArray("$.g[*] ? (exists(@[*].x))"))
+                            .apply(JqValues.parse(generalJson)).toJsonString());
+
+            String predJson = "{\"g\":[{\"x\":1},{\"x\":2},{\"y\":3}]}";
+            assertEquals("[{\"x\":2}]",
+                    JqProgram.compile(JsonpathToJq.convertArray("$.g[*] ? (exists(@.x ? (@ >= 2)))"))
+                            .apply(JqValues.parse(predJson)).toJsonString());
+        }
     }
 }
