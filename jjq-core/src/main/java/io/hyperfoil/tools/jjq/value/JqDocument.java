@@ -975,11 +975,12 @@ public final class JqDocument {
     /**
      * Serialize a tape {@code TAG_OBJECT} subtree. When {@code allKeysClean} is
      * proven, runs of clean-key scalar fields execute inside isolated static
-     * helpers ({@link #appendShortScalarFields} for leading {@code <= 16}-byte
-     * short scalars with zero {@code System.arraycopy} calls, and
-     * {@link #appendCleanScalarFields} for arbitrary-length scalars) so C2 keeps
-     * the scalar loops free of {@code this}, {@code reader}, {@code allKeysClean},
-     * and recursive container call sites (issues #335, #350).
+     * helpers ({@link #appendShortScalarFields} for leading {@code <= 45}-byte
+     * keys and {@code <= 55}-byte values with zero {@code System.arraycopy} calls,
+     * and {@link #appendCleanScalarFields} for arbitrary-length scalars) so C2
+     * keeps the scalar loops free of {@code this}, {@code reader},
+     * {@code allKeysClean}, and recursive container call sites (issues #335,
+     * #350, #369).
      */
     private void appendTapeObjectToBytes(ByteOutput out, JqValues.JsonByteReader reader,
                                          int objIdx, int endIdx, boolean allKeysClean) {
@@ -1006,12 +1007,12 @@ public final class JqDocument {
                     long vw = tape[i + 1];
                     int vTag = (int) (vw >>> 60);
                     if (vTag <= TAG_NUMBER_CANON && vTag != TAG_STRING_ESC) {
-                        if (IS_LITTLE_ENDIAN && ((int) kw & MASK_29_INT) <= 13
+                        if (IS_LITTLE_ENDIAN && ((int) kw & MASK_29_INT) <= 45
                                 && (vTag <= TAG_TRUE
-                                || (vTag == TAG_NUMBER_CANON && ((int) vw & MASK_29_INT) <= 15)
-                                || (vTag == TAG_STRING_CLEAN && ((int) vw & MASK_29_INT) <= 13))) {
-                            if (out.buf.length - out.pos < 36 && !out.parkOnFirstGrow) {
-                                out.ensureCapacity(36);
+                                || (vTag == TAG_NUMBER_CANON && ((int) vw & MASK_29_INT) <= 55)
+                                || (vTag == TAG_STRING_CLEAN && ((int) vw & MASK_29_INT) <= 53))) {
+                            if (out.buf.length - out.pos < 108 && !out.parkOnFirstGrow) {
+                                out.ensureCapacity(108);
                             }
                             int next = appendShortScalarFields(tape, data, out, i, endIdx, sep);
                             if (next > i) {
@@ -1050,23 +1051,24 @@ public final class JqDocument {
     }
 
     /**
-     * Call-free, byte-store-free short-scalar fast path for
-     * {@link #appendTapeObjectToBytes} on little-endian architectures (issue #350).
-     * Packs the leading {@code ','} into the key's first 8-byte {@link #LONG_NATIVE}
-     * store (patching {@code dst[startPos] = sep} once after the loop) and packs
-     * {@code ':'} into the value's first 8-byte store (including single-store
-     * {@code ":null"}/{@code ":true"}/{@code ":false"} literals). Removing every
-     * {@code dst[...]} byte store frees both the {@code dst.length} and {@code sep}
-     * GPRs and eliminates two redundant bounds checks per field.
+     * Call-free, loop-free, byte-store-free short/medium-scalar fast path for
+     * {@link #appendTapeObjectToBytes} on little-endian architectures (issues
+     * #350, #369). Handles keys up to 45 bytes (up to 6 constant-offset 8-byte
+     * {@link #LONG_NATIVE} copies) and values up to 55 bytes (canonical numbers
+     * up to 55 bytes, clean strings up to 53 content bytes, and single-store
+     * {@code ":null"}/{@code ":true"}/{@code ":false"} literals). Packs the
+     * leading {@code ','} into the key's first 8-byte store (patching
+     * {@code dst[startPos] = sep} once after the loop) and packs {@code ':'}
+     * into the value's first 8-byte store.
      */
     private static int appendShortScalarFields(long[] tape, byte[] data, ByteOutput out,
                                                int i, int endIdx, byte sep) {
         if (i < 0 || endIdx > tape.length) {
             throw new IndexOutOfBoundsException(endIdx);
         }
-        final int dataSafe = data.length - 16;
+        final int dataSafe = data.length - 56;
         final byte[] dst = out.buf;
-        final int dstSafe = dst.length - 36;
+        final int dstSafe = dst.length - 108;
         int pos = out.pos;
         if (dataSafe < 0 || dstSafe < 0) {
             return i;
@@ -1083,7 +1085,7 @@ public final class JqDocument {
                 break;
             }
             int kLen = (int) kw & MASK_29_INT;
-            if (kLen > 13) {
+            if (kLen > 45) {
                 break;
             }
             int kOff = ((int) (kw >>> 29) & MASK_31_INT) - 1;
@@ -1091,67 +1093,81 @@ public final class JqDocument {
                 break;
             }
             int vTag = (int) (vw >>> 60);
+            int vOff;
+            int vLen;
             if (vTag == TAG_NUMBER_CANON) {
-                int vLen = (int) vw & MASK_29_INT;
-                if (vLen > 15) {
+                vLen = (int) vw & MASK_29_INT;
+                if (vLen > 55) {
                     break;
                 }
-                int vOff = (int) (vw >>> 29) & MASK_31_INT;
+                vOff = (int) (vw >>> 29) & MASK_31_INT;
                 if (Integer.compareUnsigned(vOff, dataSafe) > 0) {
                     break;
                 }
-                long k0 = (long) LONG_NATIVE.get(data, kOff);
-                LONG_NATIVE.set(dst, pos, (k0 << 8) | ',');
-                if (kLen > 5) {
-                    LONG_NATIVE.set(dst, pos + 8, (long) LONG_NATIVE.get(data, kOff + 7));
-                }
-                int vp = pos + 3 + kLen;
-                long v0 = (long) LONG_NATIVE.get(data, vOff);
-                LONG_NATIVE.set(dst, vp, (v0 << 8) | ':');
-                if (vLen > 7) {
-                    LONG_NATIVE.set(dst, vp + 8, (long) LONG_NATIVE.get(data, vOff + 7));
-                }
-                pos = vp + 1 + vLen;
             } else if (vTag == TAG_STRING_CLEAN) {
-                int vLen = ((int) vw & MASK_29_INT) + 2;
-                if (vLen > 15) {
+                vLen = ((int) vw & MASK_29_INT) + 2;
+                if (vLen > 55) {
                     break;
                 }
-                int vOff = ((int) (vw >>> 29) & MASK_31_INT) - 1;
+                vOff = ((int) (vw >>> 29) & MASK_31_INT) - 1;
                 if (Integer.compareUnsigned(vOff, dataSafe) > 0) {
                     break;
                 }
-                long k0 = (long) LONG_NATIVE.get(data, kOff);
-                LONG_NATIVE.set(dst, pos, (k0 << 8) | ',');
-                if (kLen > 5) {
-                    LONG_NATIVE.set(dst, pos + 8, (long) LONG_NATIVE.get(data, kOff + 7));
-                }
-                int vp = pos + 3 + kLen;
-                long v0 = (long) LONG_NATIVE.get(data, vOff);
-                LONG_NATIVE.set(dst, vp, (v0 << 8) | ':');
-                if (vLen > 7) {
-                    LONG_NATIVE.set(dst, vp + 8, (long) LONG_NATIVE.get(data, vOff + 7));
-                }
-                pos = vp + 1 + vLen;
             } else if (vTag <= TAG_TRUE) {
-                long k0 = (long) LONG_NATIVE.get(data, kOff);
-                LONG_NATIVE.set(dst, pos, (k0 << 8) | ',');
-                if (kLen > 5) {
-                    LONG_NATIVE.set(dst, pos + 8, (long) LONG_NATIVE.get(data, kOff + 7));
-                }
-                int vp = pos + 3 + kLen;
-                if (vTag == TAG_NULL) {
-                    LONG_NATIVE.set(dst, vp, COLON_NULL_LE);
-                    pos = vp + 5;
-                } else if (vTag == TAG_TRUE) {
-                    LONG_NATIVE.set(dst, vp, COLON_TRUE_LE);
-                    pos = vp + 5;
-                } else {
-                    LONG_NATIVE.set(dst, vp, COLON_FALSE_LE);
-                    pos = vp + 6;
-                }
+                vOff = -1;
+                vLen = 0;
             } else {
                 break;
+            }
+            long k0 = (long) LONG_NATIVE.get(data, kOff);
+            LONG_NATIVE.set(dst, pos, (k0 << 8) | ',');
+            if (kLen > 5) {
+                LONG_NATIVE.set(dst, pos + 8, (long) LONG_NATIVE.get(data, kOff + 7));
+                if (kLen > 13) {
+                    LONG_NATIVE.set(dst, pos + 16, (long) LONG_NATIVE.get(data, kOff + 15));
+                    if (kLen > 21) {
+                        LONG_NATIVE.set(dst, pos + 24, (long) LONG_NATIVE.get(data, kOff + 23));
+                        if (kLen > 29) {
+                            LONG_NATIVE.set(dst, pos + 32, (long) LONG_NATIVE.get(data, kOff + 31));
+                            if (kLen > 37) {
+                                LONG_NATIVE.set(dst, pos + 40, (long) LONG_NATIVE.get(data, kOff + 39));
+                            }
+                        }
+                    }
+                }
+            }
+            int vp = pos + 3 + kLen;
+            if (vOff >= 0) {
+                long v0 = (long) LONG_NATIVE.get(data, vOff);
+                LONG_NATIVE.set(dst, vp, (v0 << 8) | ':');
+                if (vLen > 7) {
+                    LONG_NATIVE.set(dst, vp + 8, (long) LONG_NATIVE.get(data, vOff + 7));
+                    if (vLen > 15) {
+                        LONG_NATIVE.set(dst, vp + 16, (long) LONG_NATIVE.get(data, vOff + 15));
+                        if (vLen > 23) {
+                            LONG_NATIVE.set(dst, vp + 24, (long) LONG_NATIVE.get(data, vOff + 23));
+                            if (vLen > 31) {
+                                LONG_NATIVE.set(dst, vp + 32, (long) LONG_NATIVE.get(data, vOff + 31));
+                                if (vLen > 39) {
+                                    LONG_NATIVE.set(dst, vp + 40, (long) LONG_NATIVE.get(data, vOff + 39));
+                                    if (vLen > 47) {
+                                        LONG_NATIVE.set(dst, vp + 48, (long) LONG_NATIVE.get(data, vOff + 47));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                pos = vp + 1 + vLen;
+            } else if (vTag == TAG_NULL) {
+                LONG_NATIVE.set(dst, vp, COLON_NULL_LE);
+                pos = vp + 5;
+            } else if (vTag == TAG_TRUE) {
+                LONG_NATIVE.set(dst, vp, COLON_TRUE_LE);
+                pos = vp + 5;
+            } else {
+                LONG_NATIVE.set(dst, vp, COLON_FALSE_LE);
+                pos = vp + 6;
             }
             i += 2;
         }
