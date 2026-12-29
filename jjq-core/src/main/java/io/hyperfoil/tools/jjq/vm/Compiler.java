@@ -49,10 +49,6 @@ public final class Compiler {
         return objectLayouts.size() - 1;
     }
 
-    private int allocSlot(String name) {
-        return varSlots.computeIfAbsent(name, n -> nextVarSlot++);
-    }
-
     private int addConstant(JqValue value) {
         int idx = constants.indexOf(value);
         if (idx >= 0) return idx;
@@ -330,7 +326,7 @@ public final class Compiler {
                     emit(LOAD_INPUT); // save current input on stack
                 }
                 compileExpr(vb.expr());
-                int slot = allocSlot(vb.variable());
+                int slot = nextVarSlot++;
                 boolean needsEnv = bodyUsesTreeWalker(vb.body());
                 if (needsEnv) {
                     emit(PUSH_SCOPE);
@@ -344,7 +340,16 @@ public final class Compiler {
                     // saved input is now on top of stack (expr result was consumed by STORE_SLOT/STORE_VAR)
                     emit(SET_INPUT); // restore original input
                 }
-                compileExpr(vb.body());
+                Integer prevSlot = varSlots.put(vb.variable(), slot);
+                try {
+                    compileExpr(vb.body());
+                } finally {
+                    if (prevSlot != null) {
+                        varSlots.put(vb.variable(), prevSlot);
+                    } else {
+                        varSlots.remove(vb.variable());
+                    }
+                }
                 if (needsEnv) {
                     emit(POP_SCOPE);
                 }
@@ -355,11 +360,9 @@ public final class Compiler {
                 if (tryEmitFusedReduce(red)) break;
 
                 // reduce .source as $x (init; update)
-                int accSlot = allocSlot("_reduce_acc");
-                int origSlot = allocSlot("_reduce_orig");
-                int varSlot = allocSlot(red.variable());
-                int accName = addName("_reduce_acc");
-                int origInputName = addName("_reduce_orig");
+                int accSlot = nextVarSlot++;
+                int origSlot = nextVarSlot++;
+                int varSlot = nextVarSlot++;
                 emit(LOAD_INPUT);
                 emit(STORE_SLOT, origSlot); // save original input
                 compileExpr(red.init());
@@ -369,7 +372,8 @@ public final class Compiler {
                 emit(LOAD_SLOT, origSlot);
                 emit(SET_INPUT);
                 compileExpr(red.source());
-                if (bodyUsesTreeWalker(red.update())) {
+                boolean needsEnv = bodyUsesTreeWalker(red.update());
+                if (needsEnv) {
                     emit(DUP);
                     emit(STORE_SLOT, varSlot);
                     emit(PUSH_SCOPE);
@@ -380,8 +384,17 @@ public final class Compiler {
                 // Set input = accumulator for update expression
                 emit(LOAD_SLOT, accSlot);
                 emit(SET_INPUT);
-                compileExpr(red.update());
-                if (bodyUsesTreeWalker(red.update())) {
+                Integer prevSlot = varSlots.put(red.variable(), varSlot);
+                try {
+                    compileExpr(red.update());
+                } finally {
+                    if (prevSlot != null) {
+                        varSlots.put(red.variable(), prevSlot);
+                    } else {
+                        varSlots.remove(red.variable());
+                    }
+                }
+                if (needsEnv) {
                     emit(POP_SCOPE);
                 }
                 emit(STORE_SLOT, accSlot);
@@ -745,8 +758,20 @@ public final class Compiler {
             }
             case PipeExpr p -> isSingleOutputExpr(p.left()) && isSingleOutputExpr(p.right());
             case IndexExpr i -> !i.optional() && isSingleOutputExpr(i.expr()) && isSingleOutputExpr(i.index());
-            case IfExpr ifE -> isSingleOutputExpr(ifE.condition()) && isSingleOutputExpr(ifE.thenBranch())
-                    && (ifE.elseBranch() == null || isSingleOutputExpr(ifE.elseBranch()));
+            case IfExpr ifE -> {
+                if (!isSingleOutputExpr(ifE.condition()) || !isSingleOutputExpr(ifE.thenBranch())
+                        || (ifE.elseBranch() != null && !isSingleOutputExpr(ifE.elseBranch()))) {
+                    yield false;
+                }
+                boolean allSingle = true;
+                for (var elif : ifE.elifs()) {
+                    if (!isSingleOutputExpr(elif.condition()) || !isSingleOutputExpr(elif.body())) {
+                        allSingle = false;
+                        break;
+                    }
+                }
+                yield allSingle;
+            }
             default -> false;
         };
     }
@@ -768,8 +793,20 @@ public final class Compiler {
             case ArrayConstructExpr a -> a.body() != null && bodyUsesTreeWalker(a.body());
             case IterateExpr i -> bodyUsesTreeWalker(i.expr());
             case CommaExpr c -> bodyUsesTreeWalker(c.left()) || bodyUsesTreeWalker(c.right());
-            case IfExpr i -> bodyUsesTreeWalker(i.condition()) || bodyUsesTreeWalker(i.thenBranch())
-                    || (i.elseBranch() != null && bodyUsesTreeWalker(i.elseBranch()));
+            case IfExpr i -> {
+                if (bodyUsesTreeWalker(i.condition()) || bodyUsesTreeWalker(i.thenBranch())
+                        || (i.elseBranch() != null && bodyUsesTreeWalker(i.elseBranch()))) {
+                    yield true;
+                }
+                boolean uses = false;
+                for (var elif : i.elifs()) {
+                    if (bodyUsesTreeWalker(elif.condition()) || bodyUsesTreeWalker(elif.body())) {
+                        uses = true;
+                        break;
+                    }
+                }
+                yield uses;
+            }
             case NotExpr n -> bodyUsesTreeWalker(n.expr());
             case LogicalExpr l -> modifiesInput(l.left()) || modifiesInput(l.right())
                     || containsGenerator(l.left()) || containsGenerator(l.right())
@@ -778,9 +815,11 @@ public final class Compiler {
             case VariableBindExpr vb -> bodyUsesTreeWalker(vb.expr()) || bodyUsesTreeWalker(vb.body());
             case FuncCallExpr fc -> fc.args().isEmpty() && inlineBuiltin(fc.name()) >= 0 ? false : true;
             case TryCatchExpr tc -> bodyUsesTreeWalker(tc.tryExpr()) || (tc.catchExpr() != null && bodyUsesTreeWalker(tc.catchExpr()));
-            case AlternativeExpr a -> modifiesInput(a.left()) || modifiesInput(a.right())
+            case AlternativeExpr a -> !isSingleOutputExpr(a.left()) || !isSingleOutputExpr(a.right())
+                    || modifiesInput(a.left()) || modifiesInput(a.right())
                     || bodyUsesTreeWalker(a.left()) || bodyUsesTreeWalker(a.right());
-            case IndexExpr i -> i.optional() || modifiesInput(i.expr()) || modifiesInput(i.index())
+            case IndexExpr i -> i.optional() || containsGenerator(i.index())
+                    || modifiesInput(i.expr()) || modifiesInput(i.index())
                     || bodyUsesTreeWalker(i.expr()) || bodyUsesTreeWalker(i.index());
             case ObjectConstructExpr obj -> {
                 boolean usesTreeWalker = false;
@@ -925,6 +964,20 @@ public final class Compiler {
             // Function calls may produce multiple outputs (range, recurse, etc.)
             case FuncCallExpr fc -> !fc.args().isEmpty() || isMultiOutputBuiltin(fc.name());
             case PipeExpr p -> containsGenerator(p.left()) || containsGenerator(p.right());
+            case IfExpr i -> {
+                if (containsGenerator(i.condition()) || containsGenerator(i.thenBranch())
+                        || (i.elseBranch() != null && containsGenerator(i.elseBranch()))) {
+                    yield true;
+                }
+                boolean gen = false;
+                for (var elif : i.elifs()) {
+                    if (containsGenerator(elif.condition()) || containsGenerator(elif.body())) {
+                        gen = true;
+                        break;
+                    }
+                }
+                yield gen;
+            }
             default -> false;
         };
     }

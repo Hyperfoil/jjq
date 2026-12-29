@@ -120,12 +120,47 @@ class VirtualMachineTest {
         @Test void ifTrue() { assertEquals(JqString.of("yes"), vmOne("if true then \"yes\" else \"no\" end", "null")); }
         @Test void ifFalse() { assertEquals(JqString.of("no"), vmOne("if false then \"yes\" else \"no\" end", "null")); }
         @Test void elif() { assertEquals(JqString.of("two"), vmOne("if . == 1 then \"one\" elif . == 2 then \"two\" else \"other\" end", "2")); }
+
+        @Test void elifWithGeneratorInArrayCollect() {
+            assertEquals(JqValues.parse("[10,20,21,30]"),
+                    vmOne("[.[] | if . == 1 then 10 elif . == 2 then (20, 21) else 30 end]", "[1,2,3]"));
+        }
     }
 
     @Nested
     class Variables {
         @Test void variableBinding() {
             assertEquals(JqNumber.of(2), vmOne(". as $x | $x + 1", "1"));
+        }
+
+        @Test void variableUsedInElifTreeWalker() {
+            String filter = ". as $x | if $x == null then \"n\" elif ($x | type) == \"string\" then $x elif ($x | type) == \"array\" then ($x | join(\",\")) else \"other\" end";
+            assertEquals(JqString.of("a,b"), vmOne(filter, "[\"a\",\"b\"]"));
+            assertEquals(JqString.of("hi"), vmOne(filter, "\"hi\""));
+            assertEquals(JqString.of("n"), vmOne(filter, "null"));
+            assertEquals(JqString.of("other"), vmOne(filter, "42"));
+        }
+
+        @Test void variableUsedInAlternativeTreeWalker() {
+            assertEquals(JqString.of("a,b"), vmOne(". as $x | (null // ($x | join(\",\")))", "[\"a\",\"b\"]"));
+        }
+
+        @Test void variableUsedInIndexWithGenerator() {
+            assertEquals(List.of(JqNumber.of(10), JqNumber.of(20)),
+                    vm(". as $x | [10, 20, 30][($x, $x + 1)]", "0"));
+        }
+
+        @Test void shadowedVariablePreservesOuterScope() {
+            assertEquals(JqNumber.of(1), vmOne("1 as $x | (2 as $x | $x) as $_ | $x", "null"));
+            assertEquals(JqValues.parse("[2,1]"), vmOne("[1 as $x | ((2 as $x | $x), $x)]", "null"));
+            assertEquals(JqNumber.of(2), vmOne("1 as $x | ($x + 1) as $x | $x", "null"));
+        }
+
+        @Test void nestedReducePreservesOuterAccumulatorAndVariable() {
+            assertEquals(JqNumber.of(63),
+                    vmOne("reduce ([1, 2][]) as $x (0; . + (reduce ([10, 20][]) as $x (0; . + $x)) + $x)", "null"));
+            assertEquals(JqNumber.of(16),
+                    vmOne("5 as $x | reduce ([$x, $x + 1][]) as $x ($x; . + $x)", "null"));
         }
     }
 
