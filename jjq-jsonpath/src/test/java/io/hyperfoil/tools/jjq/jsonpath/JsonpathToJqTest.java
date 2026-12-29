@@ -397,6 +397,108 @@ class JsonpathToJqTest {
             String defaultMode = JsonpathToJq.convert("$.a.b.c");
             assertEquals(laxExplicit, defaultMode);
         }
+
+        @Test void quotedKeyChainNotAutoWrappedAsArrayIndex() {
+            // Issue #362 exact reproducer: $."qdup"."state"."TX_RATE" must not wrap root in [.]
+            String json = "{\"qdup\":{\"state\":{\"TX_RATE\":100}}}";
+            String jq = JsonpathToJq.convert("$.\"qdup\".\"state\".\"TX_RATE\"", JsonpathToJq.Mode.LAX);
+            assertFalse(jq.contains("[.][\"qdup\"]"), "Must not wrap quoted key in [.]: " + jq);
+            assertEquals("100", JqProgram.compile(jq).apply(JqValues.parse(json)).toJsonString(),
+                    "Should evaluate quoted key chain on object root, jq: " + jq);
+
+            // Intermediate array unwrapping parity with unquoted paths
+            String arrayJson = "{\"qdup\":[{\"state\":{\"TX_RATE\":250}}]}";
+            assertEquals("250", JqProgram.compile(jq).apply(JqValues.parse(arrayJson)).toJsonString(),
+                    "Should unwrap intermediate array in lax mode, jq: " + jq);
+
+            // Missing key / wrong-typed value suppresses error cleanly in lax mode
+            assertEquals("[]", JqProgram.compile(
+                            JsonpathToJq.convertArray("$.\"qdup\".\"state\".\"TX_RATE\"", JsonpathToJq.Mode.LAX))
+                    .apply(JqValues.parse("{\"qdup\":\"not-an-object\"}")).toJsonString(),
+                    "Wrong-typed intermediate should suppress error in lax mode");
+            assertEquals("[]", JqProgram.compile(
+                            JsonpathToJq.convertArray("$.\"qdup\".\"state\".\"TX_RATE\"", JsonpathToJq.Mode.LAX))
+                    .apply(JqValues.parse("123")).toJsonString(),
+                    "Scalar root should suppress error in lax mode");
+        }
+
+        @Test void mixedQuotedAndUnquotedKeyPathsLax() {
+            // Issue #362 mixed path: $."qdup".state.STEADY_DURATION
+            String json = "{\"qdup\":{\"state\":{\"STEADY_DURATION\":60}}}";
+            String jq = JsonpathToJq.convert("$.\"qdup\".state.STEADY_DURATION", JsonpathToJq.Mode.LAX);
+            assertFalse(jq.contains("[.][\"qdup\"]"), "Must not wrap quoted key in [.]: " + jq);
+            assertEquals("60", JqProgram.compile(jq).apply(JqValues.parse(json)).toJsonString(),
+                    "Should evaluate mixed quoted/unquoted path, jq: " + jq);
+
+            // Unwrap intermediate array on the quoted root segment too
+            String arrayJson = "{\"qdup\":[{\"state\":{\"STEADY_DURATION\":90}}]}";
+            assertEquals("90", JqProgram.compile(jq).apply(JqValues.parse(arrayJson)).toJsonString(),
+                    "Should unwrap array under quoted root key, jq: " + jq);
+
+            // Unquoted -> quoted -> quoted
+            String uq = JsonpathToJq.convert("$.qdup.\"state\".\"TX_RATE\"", JsonpathToJq.Mode.LAX);
+            assertEquals("100", JqProgram.compile(uq)
+                    .apply(JqValues.parse("{\"qdup\":{\"state\":{\"TX_RATE\":100}}}")).toJsonString(),
+                    "Should evaluate unquoted-to-quoted chain, jq: " + uq);
+        }
+
+        @Test void singleQuotedRootAndSpecialQuotedKeysLax() {
+            // Single quoted root key
+            String singleJq = JsonpathToJq.convert("$.\"qdup\"", JsonpathToJq.Mode.LAX);
+            assertFalse(singleJq.contains("[.]"), "Single quoted key must not wrap in [.]: " + singleJq);
+            assertEquals("42", JqProgram.compile(singleJq).apply(JqValues.parse("{\"qdup\":42}")).toJsonString(),
+                    "Single quoted key, jq: " + singleJq);
+            assertTrue(JqProgram.compile(singleJq).applyAll(JqValues.parse("123")).isEmpty(),
+                    "Single quoted key on scalar should suppress error, jq: " + singleJq);
+
+            // Hyphenated root key (translator emits .["my-root"])
+            String hyphenJq = JsonpathToJq.convert("$.my-root.state.val", JsonpathToJq.Mode.LAX);
+            assertFalse(hyphenJq.contains("[.]"), "Hyphenated root key must not wrap in [.]: " + hyphenJq);
+            assertEquals("7", JqProgram.compile(hyphenJq)
+                    .apply(JqValues.parse("{\"my-root\":{\"state\":{\"val\":7}}}")).toJsonString(),
+                    "Hyphenated root key chain, jq: " + hyphenJq);
+
+            // Dotted quoted keys
+            String dottedJq = JsonpathToJq.convert("$.\"special.key\".\"sub.key\"", JsonpathToJq.Mode.LAX);
+            assertEquals("\"ok\"", JqProgram.compile(dottedJq)
+                    .apply(JqValues.parse("{\"special.key\":{\"sub.key\":\"ok\"}}")).toJsonString(),
+                    "Dotted quoted keys, jq: " + dottedJq);
+
+            // Quoted key followed by array index / wildcard / filter
+            String idxJq = JsonpathToJq.convert("$.\"qdup\"[0]", JsonpathToJq.Mode.LAX);
+            assertEquals("10", JqProgram.compile(idxJq)
+                    .apply(JqValues.parse("{\"qdup\":[10,20]}")).toJsonString(),
+                    "Quoted key with index, jq: " + idxJq);
+
+            String wcJq = JsonpathToJq.convertArray("$.\"qdup\"[*].state.val", JsonpathToJq.Mode.LAX);
+            assertEquals("[1,2]", JqProgram.compile(wcJq)
+                    .apply(JqValues.parse("{\"qdup\":[{\"state\":{\"val\":1}},{\"state\":{\"val\":2}}]}")).toJsonString(),
+                    "Quoted key with wildcard chain, jq: " + wcJq);
+
+            String filterJq = JsonpathToJq.convertArray("$.\"qdup\" ? (@.active == true).val", JsonpathToJq.Mode.LAX);
+            assertEquals("[9]", JqProgram.compile(filterJq)
+                    .apply(JqValues.parse("{\"qdup\":{\"active\":true,\"val\":9}}")).toJsonString(),
+                    "Quoted key with filter, jq: " + filterJq);
+
+            // Underscore-leading root key suppresses error in lax mode
+            String underJq = JsonpathToJq.convert("$._id", JsonpathToJq.Mode.LAX);
+            assertTrue(JqProgram.compile(underJq).applyAll(JqValues.parse("123")).isEmpty(),
+                    "Underscore key on scalar should suppress error, jq: " + underJq);
+        }
+
+        @Test void arraySubscriptRootAutoWrapPreserved() {
+            // Confirm array subscripts still auto-wrap non-array roots in lax mode (issue #362)
+            assertEquals("1", JqProgram.compile(JsonpathToJq.convert("$[0]", JsonpathToJq.Mode.LAX))
+                    .apply(JqValues.parse("1")).toJsonString());
+            assertEquals("{\"a\":1}", JqProgram.compile(JsonpathToJq.convert("$[0]", JsonpathToJq.Mode.LAX))
+                    .apply(JqValues.parse("{\"a\":1}")).toJsonString());
+            assertEquals("1", JqProgram.compile(JsonpathToJq.convert("$[last]", JsonpathToJq.Mode.LAX))
+                    .apply(JqValues.parse("1")).toJsonString());
+            assertEquals("[1]", JqProgram.compile(JsonpathToJq.convert("$[0 to 2]", JsonpathToJq.Mode.LAX))
+                    .apply(JqValues.parse("1")).toJsonString());
+            assertEquals("1", JqProgram.compile(JsonpathToJq.convert("$[*]", JsonpathToJq.Mode.LAX))
+                    .apply(JqValues.parse("1")).toJsonString());
+        }
     }
 
     // ========================================================================

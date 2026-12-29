@@ -258,8 +258,9 @@ public final class JsonpathToJq {
                 String elseExpr = rest.startsWith(".") ? rest : "." + rest;
                 jq = "(if type == \"array\" then .[]?" + rest + " else " + elseExpr + " end)";
             }
-        } else if (jq.startsWith(".[")) {
-            // .[0], .[0,1], .[0:11] — find the closing bracket
+        } else if (jq.startsWith(".[") && !isQuotedKeyBracket(jq, 1)) {
+            // .[0], .[0,1], .[0:11] — numeric/slice array subscript (not quoted key .["k"],
+            // issue #362); find the closing bracket and auto-wrap non-array roots.
             int closeBracket = findClosingBracket(jq, 1);
             if (closeBracket > 0) {
                 String bracketExpr = jq.substring(1, closeBracket + 1); // [N] or [N:M] or [N,M]
@@ -272,20 +273,41 @@ public final class JsonpathToJq {
         return jq;
     }
 
+    /**
+     * True when {@code s.charAt(openBracketPos)} is {@code '['} starting a
+     * quoted object-key lookup such as {@code ["key"]}, as opposed to an array
+     * subscript ({@code [0]}, {@code [-1]}, {@code [0:3]}, {@code []}).
+     */
+    private static boolean isQuotedKeyBracket(String s, int openBracketPos) {
+        if (openBracketPos < 0 || openBracketPos >= s.length() || s.charAt(openBracketPos) != '[') {
+            return false;
+        }
+        int j = openBracketPos + 1;
+        while (j < s.length() && Character.isWhitespace(s.charAt(j))) {
+            j++;
+        }
+        return j < s.length() && s.charAt(j) == '"';
+    }
+
     /** Find the closing bracket matching the one at position {@code openPos}. */
     private static int findClosingBracket(String s, int openPos) {
         int depth = 0;
         boolean inQuotes = false;
         for (int i = openPos; i < s.length(); i++) {
             char c = s.charAt(i);
-            if (c == '"' && (i == 0 || s.charAt(i - 1) != '\\')) {
-                inQuotes = !inQuotes;
-            } else if (!inQuotes) {
-                if (c == '[') depth++;
-                else if (c == ']') {
-                    depth--;
-                    if (depth == 0) return i;
+            if (inQuotes) {
+                if (c == '\\' && i + 1 < s.length()) {
+                    i++;
+                } else if (c == '"') {
+                    inQuotes = false;
                 }
+            } else if (c == '"') {
+                inQuotes = true;
+            } else if (c == '[') {
+                depth++;
+            } else if (c == ']') {
+                depth--;
+                if (depth == 0) return i;
             }
         }
         return -1;
@@ -332,7 +354,24 @@ public final class JsonpathToJq {
                 parenDepth--;
                 sb.append(c);
                 i++;
-            } else if (c == '.' && i + 1 < jq.length() && Character.isLetter(jq.charAt(i + 1))) {
+            } else if (c == '.' && i + 1 < jq.length() && isQuotedKeyBracket(jq, i + 1)) {
+                // .["key"] — quoted object key access; suppress errors like .field? (issue #362)
+                int close = findClosingBracket(jq, i + 1);
+                if (close > i + 1) {
+                    sb.append(jq, i, close + 1);
+                    i = close + 1;
+                    if (i < jq.length() && jq.charAt(i) == '?') {
+                        sb.append('?');
+                        i++;
+                    } else {
+                        sb.append('?');
+                    }
+                } else {
+                    sb.append(c);
+                    i++;
+                }
+            } else if (c == '.' && i + 1 < jq.length()
+                    && (Character.isLetter(jq.charAt(i + 1)) || jq.charAt(i + 1) == '_')) {
                 // .field — find the end of the identifier
                 int start = i;
                 i++; // skip the dot
@@ -475,15 +514,36 @@ public final class JsonpathToJq {
                     inQuote = true;
                     quoteChar = c;
                 } else if (c == '.') {
-                    if (!inChain) {
+                    if (i + 1 < input.length() && input.charAt(i + 1) == '[') {
+                        if (isQuotedKeyBracket(input, i + 1)) {
+                            int close = findClosingBracket(input, i + 1);
+                            if (close > i + 1) {
+                                if (!inChain) {
+                                    chainStart = i;
+                                    inChain = true;
+                                    keyCount = 1;
+                                } else {
+                                    keyCount++;
+                                }
+                                i = close;
+                                continue;
+                            }
+                        }
+                        // Non-quoted bracket access (.[0], .[]?, .[0:2]) is an array
+                        // subscript, not a key segment — close any preceding chain.
+                        if (inChain) {
+                            if (keyCount > 1) {
+                                result.add(new Range(chainStart, i));
+                            }
+                            inChain = false;
+                            keyCount = 0;
+                        }
+                    } else if (!inChain) {
                         chainStart = i;
                         inChain = true;
                         keyCount = 1;
                     } else {
-                        // Don't count dots followed by [ (array index, not key access)
-                        if (i == input.length() - 1 || input.charAt(i + 1) != '[') {
-                            keyCount++;
-                        }
+                        keyCount++;
                     }
                 } else if (" \t|?[=!><()+*/%,]".indexOf(c) >= 0) {
                     if (inChain) {
@@ -513,11 +573,13 @@ public final class JsonpathToJq {
         for (int i = 0; i < input.length(); i++) {
             char c = input.charAt(i);
             if (inQuote) {
-                if (quoteChar == c && (i == 0 || input.charAt(i - 1) != '\\')) {
+                if (c == '\\' && i + 1 < input.length()) {
+                    i++;
+                } else if (quoteChar == c) {
                     inQuote = false;
                 }
             } else {
-                if ((c == '"' || c == '\'') && (i == 0 || input.charAt(i - 1) != '\\')) {
+                if (c == '"' || c == '\'') {
                     inQuote = true;
                     quoteChar = c;
                 } else if (input.startsWith(split, i)) {
