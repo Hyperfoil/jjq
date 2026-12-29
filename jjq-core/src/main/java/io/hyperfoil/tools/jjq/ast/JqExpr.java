@@ -29,12 +29,15 @@ public sealed interface JqExpr {
         @Override public SourceLocation location() { return loc; }
     }
 
-    record IndexExpr(JqExpr expr, JqExpr index, SourceLocation loc) implements JqExpr {
-        public IndexExpr(JqExpr expr, JqExpr index) { this(expr, index, SourceLocation.UNKNOWN); }
+    record IndexExpr(JqExpr expr, JqExpr index, SourceLocation loc, boolean optional) implements JqExpr {
+        public IndexExpr(JqExpr expr, JqExpr index) { this(expr, index, SourceLocation.UNKNOWN, false); }
+        public IndexExpr(JqExpr expr, JqExpr index, SourceLocation loc) { this(expr, index, loc, false); }
         @Override public SourceLocation location() { return loc; }
     }
 
-    record SliceExpr(JqExpr expr, JqExpr from, JqExpr to) implements JqExpr {}
+    record SliceExpr(JqExpr expr, JqExpr from, JqExpr to, boolean optional) implements JqExpr {
+        public SliceExpr(JqExpr expr, JqExpr from, JqExpr to) { this(expr, from, to, false); }
+    }
 
     record IterateExpr(JqExpr expr, SourceLocation loc) implements JqExpr {
         public IterateExpr(JqExpr expr) { this(expr, SourceLocation.UNKNOWN); }

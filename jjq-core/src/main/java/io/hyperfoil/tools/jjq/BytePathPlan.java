@@ -750,7 +750,7 @@ final class BytePathPlan {
             cur = p.left();
         }
         // Unwrap trailing IndexExpr(base, string/int) wrapping IterateExpr
-        while (cur instanceof JqExpr.IndexExpr idx && idx.expr() != null) {
+        while (cur instanceof JqExpr.IndexExpr idx && !idx.optional() && idx.expr() != null) {
             rightParts.add(new JqExpr.IndexExpr(new JqExpr.IdentityExpr(), idx.index(), idx.location()));
             cur = idx.expr();
         }
@@ -826,6 +826,7 @@ final class BytePathPlan {
             return df.field();
         }
         if (expr instanceof JqExpr.IndexExpr idx
+                && !idx.optional()
                 && (idx.expr() == null || idx.expr() instanceof JqExpr.IdentityExpr)
                 && idx.index() instanceof JqExpr.LiteralExpr lit
                 && lit.value() instanceof JqString s) {
@@ -848,6 +849,7 @@ final class BytePathPlan {
             return extractChain(pipe.left(), out) && extractChain(pipe.right(), out);
         }
         if (expr instanceof JqExpr.IndexExpr idx) {
+            if (idx.optional()) return false;
             if (idx.expr() != null && !(idx.expr() instanceof JqExpr.IdentityExpr)) {
                 if (!extractChain(idx.expr(), out)) return false;
             }

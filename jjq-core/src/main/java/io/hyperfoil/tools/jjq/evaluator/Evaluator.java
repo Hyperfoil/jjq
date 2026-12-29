@@ -54,27 +54,31 @@ final class Evaluator implements ExprEvaluator {
                 List<JqValue> exprs = eval(idx.expr(), input, env);
                 for (JqValue base : exprs) {
                     for (JqValue index : eval(idx.index(), input, env)) {
-                        output.accept(indexValue(base, index));
+                        if (idx.optional()) {
+                            try {
+                                output.accept(indexValue(base, index));
+                            } catch (JqException | JqTypeError ignored) {
+                                // optional indexing suppresses type errors per element
+                            }
+                        } else {
+                            output.accept(indexValue(base, index));
+                        }
                     }
                 }
             }
 
             case SliceExpr sl -> {
                 for (JqValue base : eval(sl.expr(), input, env)) {
-                    Integer from = sl.from() != null ? sliceIndexOrNull(eval(sl.from(), input, env).getFirst(), true) : null;
-                    Integer to = sl.to() != null ? sliceIndexOrNull(eval(sl.to(), input, env).getFirst(), false) : null;
-                    if (base instanceof JqArray arr) {
-                        output.accept(arr.slice(from, to));
-                    } else if (base instanceof JqString s) {
-                        String str = s.stringValue();
-                        int len = str.length();
-                        int start = from == null ? 0 : (from < 0 ? Math.max(0, len + from) : from);
-                        int end = to == null ? len : (to < 0 ? Math.max(0, len + to) : Math.min(to, len));
-                        output.accept(JqString.of(start < end ? str.substring(start, end) : ""));
-                    } else if (base instanceof JqNull) {
-                        output.accept(JqNull.NULL);
+                    JqValue fromVal = sl.from() != null ? eval(sl.from(), input, env).getFirst() : null;
+                    JqValue toVal = sl.to() != null ? eval(sl.to(), input, env).getFirst() : null;
+                    if (sl.optional()) {
+                        try {
+                            output.accept(sliceValue(base, fromVal, toVal));
+                        } catch (JqException | JqTypeError ignored) {
+                            // optional slicing suppresses type errors per element
+                        }
                     } else {
-                        throw new JqException("Cannot slice " + base.type().jqName());
+                        output.accept(sliceValue(base, fromVal, toVal));
                     }
                 }
             }
@@ -473,6 +477,24 @@ final class Evaluator implements ExprEvaluator {
         }
     }
 
+    private JqValue sliceValue(JqValue base, JqValue fromVal, JqValue toVal) {
+        Integer from = fromVal != null ? sliceIndexOrNull(fromVal, true) : null;
+        Integer to = toVal != null ? sliceIndexOrNull(toVal, false) : null;
+        if (base instanceof JqArray arr) {
+            return arr.slice(from, to);
+        } else if (base instanceof JqString s) {
+            String str = s.stringValue();
+            int len = str.length();
+            int start = from == null ? 0 : (from < 0 ? Math.max(0, len + from) : from);
+            int end = to == null ? len : (to < 0 ? Math.max(0, len + to) : Math.min(to, len));
+            return JqString.of(start < end ? str.substring(start, end) : "");
+        } else if (base instanceof JqNull) {
+            return JqNull.NULL;
+        } else {
+            throw new JqException("Cannot slice " + base.type().jqName());
+        }
+    }
+
     /** Convert a JqValue to an integer slice index. Floor for start, ceil for end. */
     /** Returns null for NaN (treat as unbounded), otherwise converts to int with clamping */
     private Integer sliceIndexOrNull(JqValue val, boolean isStart) {
@@ -562,10 +584,24 @@ final class Evaluator implements ExprEvaluator {
                     yield updatePath(idx.expr(), input, env, old -> {
                         JqValue base = old.getFirst();
                         List<JqValue> indices = eval(idx.index(), input, env);
+                        if (idx.optional()) {
+                            try {
+                                return List.of(multiIndexUpdate(base, indices, updater));
+                            } catch (JqException | JqTypeError ignored) {
+                                return List.of(base);
+                            }
+                        }
                         return List.of(multiIndexUpdate(base, indices, updater));
                     });
                 }
                 List<JqValue> indices = eval(idx.index(), input, env);
+                if (idx.optional()) {
+                    try {
+                        yield multiIndexUpdate(input, indices, updater);
+                    } catch (JqException | JqTypeError ignored) {
+                        yield input;
+                    }
+                }
                 yield multiIndexUpdate(input, indices, updater);
             }
             case IterateExpr iter -> {
@@ -635,6 +671,8 @@ final class Evaluator implements ExprEvaluator {
                     arr = a;
                 } else if (base instanceof JqNull) {
                     arr = JqArray.of(List.of());
+                } else if (sl.optional()) {
+                    yield input;
                 } else {
                     throw new JqException("Cannot update " + base.type().jqName() + " slices");
                 }
@@ -672,6 +710,13 @@ final class Evaluator implements ExprEvaluator {
                     JqValue result = updatePath(pipe.right(), old.getFirst(), env, updater);
                     return result == null ? List.of() : List.of(result);
                 });
+            }
+            case OptionalExpr opt -> {
+                try {
+                    yield updatePath(opt.expr(), input, env, updater);
+                } catch (JqException | JqTypeError ignored) {
+                    yield input;
+                }
             }
             case VariableBindExpr vb -> {
                 // .a as $x | .b — bind the variable and continue with the body path
@@ -954,14 +999,31 @@ final class Evaluator implements ExprEvaluator {
         switch (expr) {
             case IdentityExpr ignored -> output.accept(JqArray.of(new ArrayList<>(prefix)));
             case DotFieldExpr df -> {
+                if (!(input instanceof JqObject || input instanceof JqNull)) {
+                    throw new JqException("Cannot index " + input.type().jqName() + " with string (\"" + df.field() + "\")");
+                }
                 prefix.add(JqString.of(df.field()));
                 output.accept(JqArray.of(new ArrayList<>(prefix)));
                 prefix.removeLast();
+            }
+            case OptionalExpr opt -> {
+                try {
+                    evalPathComponents(opt.expr(), input, env, prefix, output);
+                } catch (JqException | JqTypeError ignored) {
+                    // suppress optional path errors
+                }
             }
             case IndexExpr idx -> {
                 if (idx.expr() instanceof IdentityExpr) {
                     // .[0,1] — just output prefix + each index
                     for (JqValue index : eval(idx.index(), input, env)) {
+                        if (idx.optional()) {
+                            try {
+                                indexValue(input, index);
+                            } catch (JqException | JqTypeError ignored) {
+                                continue;
+                            }
+                        }
                         prefix.add(index);
                         output.accept(JqArray.of(new ArrayList<>(prefix)));
                         prefix.removeLast();
@@ -972,6 +1034,13 @@ final class Evaluator implements ExprEvaluator {
                         var baseComponents = new ArrayList<>(((JqArray) basePath).arrayValue());
                         JqValue baseVal = getAtPath(input, baseComponents);
                         for (JqValue index : eval(idx.index(), baseVal, env)) {
+                            if (idx.optional()) {
+                                try {
+                                    indexValue(baseVal, index);
+                                } catch (JqException | JqTypeError ignored) {
+                                    continue;
+                                }
+                            }
                             baseComponents.add(index);
                             output.accept(JqArray.of(new ArrayList<>(baseComponents)));
                             baseComponents.removeLast();

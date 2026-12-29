@@ -1561,8 +1561,9 @@ public final class BuiltinRegistry {
 
             // For flat array deletions (mix of indices and slices), collect all indices to remove
             boolean allFlat = input instanceof JqArray && subExprs.stream().allMatch(
-                    e -> e instanceof JqExpr.IndexExpr || e instanceof JqExpr.SliceExpr
-                            || e instanceof JqExpr.IterateExpr);
+                    e -> (e instanceof JqExpr.IndexExpr idx && idx.expr() instanceof JqExpr.IdentityExpr && !idx.optional())
+                            || (e instanceof JqExpr.SliceExpr sl && sl.expr() instanceof JqExpr.IdentityExpr && !sl.optional())
+                            || (e instanceof JqExpr.IterateExpr iter && iter.expr() instanceof JqExpr.IdentityExpr));
             if (allFlat) {
                 JqArray arr = (JqArray) input;
                 int len = arr.arrayValue().size();

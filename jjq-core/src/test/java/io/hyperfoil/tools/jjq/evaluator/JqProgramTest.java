@@ -626,6 +626,100 @@ class JqProgramTest {
         assertFalse(JqProgram.compile(".keys").referencesBuiltin("keys"));
     }
 
+    // ---- Optional chaining & scoping (issue #367) ----
+
+    @Test
+    void optionalChaining_continuesIterationOnElementTypeError() {
+        String mixed = "[12,{\"a\":13},{\"b\":14}]";
+        JqValue parsed = parseJson(mixed);
+
+        // .[]?.a? must suppress the error on 12 without aborting iteration
+        assertEquals(List.of("13", "null"),
+                JqProgram.compile(".[]?.a?").applyAll(parsed).stream()
+                        .map(JqValue::toJsonString).toList());
+        assertEquals("[13,null]",
+                JqProgram.compile("[.[]?.a?]").apply(parsed).toJsonString());
+        assertEquals("[13,null]",
+                JqProgram.compile("[.[]?.a?]").apply(mixed.getBytes(java.nio.charset.StandardCharsets.UTF_8))
+                        .toJsonString());
+        assertEquals("[13,null]",
+                JqProgram.compile("[.[]?.a?]")
+                        .apply(JqValues.parseDocument(mixed.getBytes(java.nio.charset.StandardCharsets.UTF_8)))
+                        .toJsonString());
+
+        // Quoted bracket index: .[]?["a"]?
+        assertEquals("[13,null]",
+                JqProgram.compile("[.[]?[\"a\"]?]").apply(parsed).toJsonString());
+
+        // Numeric index & nested iterate & slice after .[]?
+        JqValue arrMixed = parseJson("[12,[10,20],{\"x\":1}]");
+        assertEquals("[10]",
+                JqProgram.compile("[.[]?[0]?]").apply(arrMixed).toJsonString());
+        assertEquals("[10,20,1]",
+                JqProgram.compile("[.[]?[]?]").apply(arrMixed).toJsonString());
+        assertEquals("[[10,20],\"he\"]",
+                JqProgram.compile("[.[]?[0:2]?]").apply(parseJson("[12,[10,20,30],\"hello\"]")).toJsonString());
+
+        // Dynamic index expression still evaluates against the outer input
+        assertEquals("[20]",
+                JqProgram.compile("[.arr[]?[.i]?]")
+                        .apply(parseJson("{\"arr\":[12,[10,20]],\"i\":1}")).toJsonString());
+
+        // Chained .[]?.a?[]?
+        assertEquals("[1,2]",
+                JqProgram.compile("[.[]?.a?[]?]")
+                        .apply(parseJson("[12,{\"a\":[1,2]}]")).toJsonString());
+    }
+
+    @Test
+    void optionalChaining_bindsTightlyToLastPostfixStep() {
+        JqValue twelve = parseJson("12");
+        JqValue wrapped = parseJson("{\"a\":12}");
+
+        // ? binds only to the final step, NOT to preceding non-optional steps
+        assertThrows(JqException.class, () -> JqProgram.compile(".a.b?").applyAll(twelve));
+        assertThrows(JqException.class, () -> JqProgram.compile(".a[]?").applyAll(twelve));
+        assertThrows(JqException.class, () -> JqProgram.compile(".a[0]?").applyAll(twelve));
+        assertThrows(JqException.class, () -> JqProgram.compile(".a[0:1]?").applyAll(twelve));
+        assertThrows(JqException.class, () -> JqProgram.compile(".[]?.a[]?")
+                .applyAll(parseJson("[12,{\"a\":[1,2]}]")));
+
+        // When .a succeeds (yielding 12), the final optional step suppresses the error
+        assertTrue(JqProgram.compile(".a.b?").applyAll(wrapped).isEmpty());
+        assertTrue(JqProgram.compile(".a[]?").applyAll(wrapped).isEmpty());
+        assertTrue(JqProgram.compile(".a[0]?").applyAll(wrapped).isEmpty());
+        assertTrue(JqProgram.compile(".a[0:1]?").applyAll(wrapped).isEmpty());
+
+        // Parentheses or double ?? wrap the entire expression
+        assertTrue(JqProgram.compile("(.a.b)?").applyAll(twelve).isEmpty());
+        assertTrue(JqProgram.compile(".a.b??").applyAll(twelve).isEmpty());
+        assertTrue(JqProgram.compile(".a[0]??").applyAll(twelve).isEmpty());
+        assertTrue(JqProgram.compile(".a[]??").applyAll(twelve).isEmpty());
+
+        // Index/slice sub-expression errors are not swallowed by single [idx]?
+        assertThrows(JqException.class, () -> JqProgram.compile(".a[error(\"boom\")]?")
+                .applyAll(parseJson("{\"a\":[1,2]}")));
+        assertThrows(JqException.class, () -> JqProgram.compile(".[error(\"boom\")]?")
+                .applyAll(twelve));
+        assertTrue(JqProgram.compile("(.[error(\"boom\")])?").applyAll(twelve).isEmpty());
+        assertTrue(JqProgram.compile(".[error(\"boom\")]??").applyAll(twelve).isEmpty());
+    }
+
+    @Test
+    void optionalChaining_pathDeleteAndUpdate() {
+        assertEquals("[]",
+                JqProgram.compile("[path(.a?.b?)]").apply(parseJson("{\"a\":12}")).toJsonString());
+        assertEquals("[[\"a\",\"b\"]]",
+                JqProgram.compile("[path(.a?.b?)]").apply(parseJson("{\"a\":{\"b\":1}}")).toJsonString());
+        assertEquals("[[1,\"a\"]]",
+                JqProgram.compile("[path(.[]?.a?)]").apply(parseJson("[12,{\"a\":1}]")).toJsonString());
+        assertEquals("[12,{}]",
+                JqProgram.compile("del(.[]?.a?)").apply(parseJson("[12,{\"a\":1}]")).toJsonString());
+        assertEquals("[12,{\"a\":2},{\"b\":2,\"a\":1}]",
+                JqProgram.compile("(.[]?.a?) |= (. // 0) + 1")
+                        .apply(parseJson("[12,{\"a\":1},{\"b\":2}]")).toJsonString());
+    }
+
     // ---- Helpers ----
 
     private static JqValue parseJson(String json) {

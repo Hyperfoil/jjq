@@ -151,6 +151,10 @@ public final class Compiler {
             }
 
             case IndexExpr idx -> {
+                if (idx.optional()) {
+                    emitEvalAst(expr);
+                    break;
+                }
                 // Relax guard for literal indices: LiteralExpr never reads the input
                 // register, so it's safe even when idx.expr() modifies input (e.g.,
                 // .data[0] where .data is compiled as a PipeExpr that sets input).
@@ -581,7 +585,7 @@ public final class Compiler {
                 emit(COLLECT_FIELD, addName(df.field()), 0);
                 return true;
             }
-            if (part instanceof IndexExpr idx && idx.expr() instanceof IdentityExpr
+            if (part instanceof IndexExpr idx && !idx.optional() && idx.expr() instanceof IdentityExpr
                     && idx.index() instanceof LiteralExpr lit && lit.value() instanceof JqString s) {
                 compileExpr(iterSource);
                 emit(COLLECT_FIELD, addName(s.stringValue()), 1);
@@ -740,7 +744,7 @@ public final class Compiler {
                 yield allSingle;
             }
             case PipeExpr p -> isSingleOutputExpr(p.left()) && isSingleOutputExpr(p.right());
-            case IndexExpr i -> isSingleOutputExpr(i.expr()) && isSingleOutputExpr(i.index());
+            case IndexExpr i -> !i.optional() && isSingleOutputExpr(i.expr()) && isSingleOutputExpr(i.index());
             case IfExpr ifE -> isSingleOutputExpr(ifE.condition()) && isSingleOutputExpr(ifE.thenBranch())
                     && (ifE.elseBranch() == null || isSingleOutputExpr(ifE.elseBranch()));
             default -> false;
@@ -776,7 +780,7 @@ public final class Compiler {
             case TryCatchExpr tc -> bodyUsesTreeWalker(tc.tryExpr()) || (tc.catchExpr() != null && bodyUsesTreeWalker(tc.catchExpr()));
             case AlternativeExpr a -> modifiesInput(a.left()) || modifiesInput(a.right())
                     || bodyUsesTreeWalker(a.left()) || bodyUsesTreeWalker(a.right());
-            case IndexExpr i -> modifiesInput(i.expr()) || modifiesInput(i.index())
+            case IndexExpr i -> i.optional() || modifiesInput(i.expr()) || modifiesInput(i.index())
                     || bodyUsesTreeWalker(i.expr()) || bodyUsesTreeWalker(i.index());
             case ObjectConstructExpr obj -> {
                 boolean usesTreeWalker = false;

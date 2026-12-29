@@ -373,6 +373,9 @@ public final class OnDemandPlan {
             if (base == null || !base.isView()) return null;
             Node step = compileIndexStep(index.index());
             if (step == null) return null;
+            if (index.optional()) {
+                step = new OptionalView(step);
+            }
             return base instanceof IdentityView ? step : new PipeView(base, step);
         }
         if (expr instanceof JqExpr.IterateExpr iter) {

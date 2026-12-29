@@ -615,6 +615,7 @@ public final class StrictExtractPlan {
                 return extractChain(p.left(), out) && extractChain(p.right(), out);
             }
             if (expr instanceof JqExpr.IndexExpr idx) {
+                if (idx.optional()) return false;
                 if (idx.expr() != null && !(idx.expr() instanceof JqExpr.IdentityExpr)) {
                     if (!extractChain(idx.expr(), out)) return false;
                 }

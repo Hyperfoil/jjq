@@ -67,12 +67,7 @@ public final class Parser {
                 while (peek().type() == TokenType.QUESTION
                         || (peek().type() == TokenType.DOT && peekIsPostfixDot())
                         || peek().type() == TokenType.LBRACKET) {
-                    if (peek().type() == TokenType.QUESTION) {
-                        advance();
-                        left = new OptionalExpr(left);
-                    } else {
-                        left = parsePostfix(left);
-                    }
+                    left = parsePostfix(left);
                 }
                 Token t = peek();
                 int prec = infixPrecedence(t);
@@ -258,12 +253,15 @@ public final class Parser {
         };
 
         // Parse postfix operations: .field, [index], .[], [start:end], ?
-        expr = parsePostfix(expr);
-        while (peek().type() == TokenType.QUESTION) {
+        return parsePostfix(expr);
+    }
+
+    private boolean consumeQuestion() {
+        if (peek().type() == TokenType.QUESTION) {
             advance();
-            expr = new OptionalExpr(expr);
+            return true;
         }
-        return expr;
+        return false;
     }
 
     private boolean peekIsPostfixDot() {
@@ -288,10 +286,14 @@ public final class Parser {
                         throw new ParseException("Expression exceeds maximum nesting depth (" + MAX_PARSE_DEPTH + ")", t);
                     }
                     if (t.value() != null) {
-                        // .field access
+                        // .field access (with optional ? bound to this field lookup only)
                         advance();
                         var loc = SourceLocation.from(t);
-                        expr = new PipeExpr(expr, new DotFieldExpr(t.value(), loc), loc);
+                        JqExpr step = new DotFieldExpr(t.value(), loc);
+                        if (consumeQuestion()) {
+                            step = new OptionalExpr(step);
+                        }
+                        expr = new PipeExpr(expr, step, loc);
                     } else {
                         // bare dot — check for ."string" field access or .[...] iteration/indexing
                         var loc = SourceLocation.from(t);
@@ -299,7 +301,11 @@ public final class Parser {
                         if (next.type() == TokenType.STRING) {
                             advance(); // consume bare dot
                             advance(); // consume string
-                            expr = new PipeExpr(expr, new DotFieldExpr(next.value(), loc), loc);
+                            JqExpr step = new DotFieldExpr(next.value(), loc);
+                            if (consumeQuestion()) {
+                                step = new OptionalExpr(step);
+                            }
+                            expr = new PipeExpr(expr, step, loc);
                         } else if (next.type() == TokenType.LBRACKET) {
                             advance(); // consume bare dot
                             // let the LBRACKET case handle the rest on next iteration
@@ -312,9 +318,17 @@ public final class Parser {
                     var loc = SourceLocation.from(t);
                     advance();
                     if (peek().type() == TokenType.RBRACKET) {
-                        // .[]
+                        // .[] (with optional ? bound to this iteration step only)
                         advance();
-                        expr = new IterateExpr(expr, loc);
+                        if (consumeQuestion()) {
+                            if (expr instanceof IdentityExpr) {
+                                expr = new OptionalExpr(new IterateExpr(expr, loc));
+                            } else {
+                                expr = new PipeExpr(expr, new OptionalExpr(new IterateExpr(new IdentityExpr(), loc)), loc);
+                            }
+                        } else {
+                            expr = new IterateExpr(expr, loc);
+                        }
                     } else if (isSliceStart()) {
                         expr = parseSlice(expr);
                     } else {
@@ -324,12 +338,16 @@ public final class Parser {
                             advance();
                             JqExpr to = peek().type() == TokenType.RBRACKET ? null : parseExpr(0);
                             expect(TokenType.RBRACKET);
-                            expr = new SliceExpr(expr, index, to);
+                            expr = new SliceExpr(expr, index, to, consumeQuestion());
                         } else {
                             expect(TokenType.RBRACKET);
-                            expr = new IndexExpr(expr, index, loc);
+                            expr = new IndexExpr(expr, index, loc, consumeQuestion());
                         }
                     }
+                }
+                case QUESTION -> {
+                    advance();
+                    expr = new OptionalExpr(expr);
                 }
                 default -> { return expr; }
             }
@@ -345,7 +363,7 @@ public final class Parser {
         advance(); // skip :
         JqExpr to = peek().type() == TokenType.RBRACKET ? null : parseExpr(0);
         expect(TokenType.RBRACKET);
-        return new SliceExpr(expr, null, to);
+        return new SliceExpr(expr, null, to, consumeQuestion());
     }
 
     private JqExpr parseDot() {
@@ -353,37 +371,40 @@ public final class Parser {
         var loc = SourceLocation.from(t);
         if (t.value() != null) {
             // .field
-            return new DotFieldExpr(t.value(), loc);
+            JqExpr step = new DotFieldExpr(t.value(), loc);
+            return consumeQuestion() ? new OptionalExpr(step) : step;
         }
         // bare .
         if (peek().type() == TokenType.STRING) {
             // ."string-field" — field access with quoted string key
             Token strToken = advance();
-            return new DotFieldExpr(strToken.value(), loc);
+            JqExpr step = new DotFieldExpr(strToken.value(), loc);
+            return consumeQuestion() ? new OptionalExpr(step) : step;
         }
         if (peek().type() == TokenType.LBRACKET) {
             var bracketLoc = SourceLocation.from(peek());
             advance();
             if (peek().type() == TokenType.RBRACKET) {
                 advance();
-                return new IterateExpr(new IdentityExpr(), bracketLoc);
+                JqExpr iter = new IterateExpr(new IdentityExpr(), bracketLoc);
+                return consumeQuestion() ? new OptionalExpr(iter) : iter;
             }
             // .[expr] or .[start:end]
             if (peek().type() == TokenType.COLON) {
                 advance();
                 JqExpr to = peek().type() == TokenType.RBRACKET ? null : parseExpr(0);
                 expect(TokenType.RBRACKET);
-                return new SliceExpr(new IdentityExpr(), null, to);
+                return new SliceExpr(new IdentityExpr(), null, to, consumeQuestion());
             }
             JqExpr index = parseExpr(0);
             if (peek().type() == TokenType.COLON) {
                 advance();
                 JqExpr to = peek().type() == TokenType.RBRACKET ? null : parseExpr(0);
                 expect(TokenType.RBRACKET);
-                return new SliceExpr(new IdentityExpr(), index, to);
+                return new SliceExpr(new IdentityExpr(), index, to, consumeQuestion());
             }
             expect(TokenType.RBRACKET);
-            return new IndexExpr(new IdentityExpr(), index, bracketLoc);
+            return new IndexExpr(new IdentityExpr(), index, bracketLoc, consumeQuestion());
         }
         return new IdentityExpr();
     }
