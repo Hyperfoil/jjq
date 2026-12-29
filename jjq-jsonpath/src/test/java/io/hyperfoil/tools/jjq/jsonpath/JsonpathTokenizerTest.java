@@ -127,6 +127,28 @@ class JsonpathTokenizerTest {
             assertTokenTypes(tokens, ROOT, DOT, DOUBLESTAR, LBRACE, INTEGER, RBRACE, EOF);
         }
 
+        @Test void stringEscapesDecodedProperly() {
+            var tokens = lex("\"a\\nb\\tc\\rd\\be\\ff\\vg\\\"\\\\\\/\\x41\\u0042\\u{43}\\u{1F600}\"");
+            assertTokenTypes(tokens, STRING, EOF);
+            assertEquals("a\nb\tc\rd\be\ff\u000Bg\"\\/ABC\uD83D\uDE00", tokens.get(0).value());
+        }
+
+        @Test void namedVariableStopsBeforeMinus() {
+            var tokens = lex("$var-1");
+            assertTokenTypes(tokens, NAMED_VARIABLE, MINUS, INTEGER, EOF);
+            assertEquals("var", tokens.get(0).value());
+            assertEquals("1", tokens.get(2).value());
+        }
+
+        @Test void bracketMinusAfterValueIsBinary() {
+            var tokens = lex("$.a[last -1]");
+            assertTokenTypes(tokens, ROOT, DOT, IDENT, LBRACKET, KW_LAST, MINUS, INTEGER, RBRACKET, EOF);
+            assertEquals("1", tokens.get(6).value());
+
+            var rangeTokens = lex("$.a[0 to last -1]");
+            assertTokenTypes(rangeTokens, ROOT, DOT, IDENT, LBRACKET, INTEGER, KW_TO, KW_LAST, MINUS, INTEGER, RBRACKET, EOF);
+        }
+
         private List<JsonpathToken> lex(String input) {
             return new JsonpathLexer(input).tokenize();
         }

@@ -44,11 +44,13 @@ public final class JsonpathLexer {
     private final String input;
     private int pos;
     private int bracketDepth;
+    private JsonpathTokenType lastTokenType;
 
     public JsonpathLexer(String input) {
         this.input = input;
         this.pos = 0;
         this.bracketDepth = 0;
+        this.lastTokenType = null;
     }
 
     /** Tokenize the entire input. */
@@ -57,6 +59,7 @@ public final class JsonpathLexer {
         while (true) {
             JsonpathToken token = nextToken();
             tokens.add(token);
+            lastTokenType = token.type();
             if (token.type() == EOF) break;
         }
         return tokens;
@@ -121,9 +124,9 @@ public final class JsonpathLexer {
     private JsonpathToken lexDollar(int startPos) {
         pos++; // consume $
         if (pos < input.length() && isIdentStart(input.charAt(pos))) {
-            // $varname
+            // $varname — SQL/JSONPath & jq variable names do not allow '-'
             int nameStart = pos;
-            while (pos < input.length() && isIdentPart(input.charAt(pos))) pos++;
+            while (pos < input.length() && isVarPart(input.charAt(pos))) pos++;
             return new JsonpathToken(NAMED_VARIABLE, input.substring(nameStart, pos), startPos);
         }
         return new JsonpathToken(ROOT, startPos);
@@ -138,14 +141,25 @@ public final class JsonpathLexer {
         return new JsonpathToken(DOT, startPos);
     }
 
-    /** - could be MINUS or start of a negative number (inside brackets) */
+    /** - could be MINUS or start of a negative number (inside brackets, unary position only) */
     private JsonpathToken lexMinusOrNumber(int startPos) {
-        if (bracketDepth > 0 && pos + 1 < input.length() && Character.isDigit(input.charAt(pos + 1))) {
-            // Negative number inside brackets: [-1], [last - 3]
+        if (bracketDepth > 0 && !isValueEnd(lastTokenType)
+                && pos + 1 < input.length() && Character.isDigit(input.charAt(pos + 1))) {
+            // Negative number literal in unary bracket position: [-1], [0 to -1], [0,-1]
+            // After a value (e.g. [last -1], [$.count -1]), '-' is binary subtraction.
             return lexNumber(startPos);
         }
         pos++;
         return new JsonpathToken(MINUS, startPos);
+    }
+
+    private static boolean isValueEnd(JsonpathTokenType type) {
+        if (type == null) return false;
+        return switch (type) {
+            case KW_LAST, IDENT, INTEGER, DECIMAL, RPAREN, RBRACKET,
+                 NAMED_VARIABLE, ROOT, CURRENT -> true;
+            default -> false;
+        };
     }
 
     /** == */
@@ -211,7 +225,7 @@ public final class JsonpathLexer {
         return new JsonpathToken(OR, startPos);
     }
 
-    /** Quoted string: "..." with escape handling */
+    /** Quoted string: "..." with SQL/JSONPath escape decoding */
     private JsonpathToken lexString(int startPos) {
         pos++; // consume opening "
         var sb = new StringBuilder();
@@ -219,8 +233,51 @@ public final class JsonpathLexer {
             char c = input.charAt(pos);
             if (c == '\\' && pos + 1 < input.length()) {
                 pos++;
-                sb.append(input.charAt(pos));
-                pos++;
+                char esc = input.charAt(pos++);
+                switch (esc) {
+                    case 'n' -> sb.append('\n');
+                    case 'r' -> sb.append('\r');
+                    case 't' -> sb.append('\t');
+                    case 'b' -> sb.append('\b');
+                    case 'f' -> sb.append('\f');
+                    case 'v' -> sb.append('\u000B');
+                    case '\\' -> sb.append('\\');
+                    case '"' -> sb.append('"');
+                    case '/' -> sb.append('/');
+                    case 'x' -> {
+                        if (pos + 2 <= input.length()) {
+                            int val = parseHex(input, pos, 2);
+                            if (val >= 0) {
+                                sb.append((char) val);
+                                pos += 2;
+                                break;
+                            }
+                        }
+                        sb.append('x');
+                    }
+                    case 'u' -> {
+                        if (pos < input.length() && input.charAt(pos) == '{') {
+                            int close = input.indexOf('}', pos + 1);
+                            if (close > pos + 1 && close - (pos + 1) <= 6) {
+                                int cp = parseHex(input, pos + 1, close - (pos + 1));
+                                if (cp >= 0 && cp <= Character.MAX_CODE_POINT) {
+                                    sb.appendCodePoint(cp);
+                                    pos = close + 1;
+                                    break;
+                                }
+                            }
+                        } else if (pos + 4 <= input.length()) {
+                            int val = parseHex(input, pos, 4);
+                            if (val >= 0) {
+                                sb.append((char) val);
+                                pos += 4;
+                                break;
+                            }
+                        }
+                        sb.append('u');
+                    }
+                    default -> sb.append(esc);
+                }
             } else if (c == '"') {
                 pos++; // consume closing "
                 return new JsonpathToken(STRING, sb.toString(), startPos);
@@ -231,6 +288,16 @@ public final class JsonpathLexer {
         }
         // Unterminated string — return what we have
         return new JsonpathToken(STRING, sb.toString(), startPos);
+    }
+
+    private static int parseHex(String s, int start, int len) {
+        int val = 0;
+        for (int i = 0; i < len; i++) {
+            int digit = Character.digit(s.charAt(start + i), 16);
+            if (digit < 0) return -1;
+            val = (val << 4) | digit;
+        }
+        return val;
     }
 
     /** Number: integer or decimal (including negative, scientific notation) */
@@ -334,5 +401,10 @@ public final class JsonpathLexer {
     /** Can continue an identifier: letter, digit, underscore, or hyphen */
     private static boolean isIdentPart(char c) {
         return Character.isLetterOrDigit(c) || c == '_' || c == '-';
+    }
+
+    /** Can continue a $variable name: letter, digit, or underscore (never '-') */
+    private static boolean isVarPart(char c) {
+        return Character.isLetterOrDigit(c) || c == '_';
     }
 }

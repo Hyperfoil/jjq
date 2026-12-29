@@ -58,7 +58,11 @@ public final class JsonpathToJq {
             if (inSingle) {
                 if (c == '\'') inSingle = false;
             } else if (inDouble) {
-                if (c == '"') inDouble = false;
+                if (c == '\\' && i + 1 < trimmed.length()) {
+                    i++; // skip escaped character inside double-quoted string
+                } else if (c == '"') {
+                    inDouble = false;
+                }
             } else if (c == '\'') {
                 inSingle = true;
             } else if (c == '"') {
@@ -372,10 +376,10 @@ public final class JsonpathToJq {
                 }
             } else if (c == '.' && i + 1 < jq.length()
                     && (Character.isLetter(jq.charAt(i + 1)) || jq.charAt(i + 1) == '_')) {
-                // .field — find the end of the identifier
+                // .field — find the end of the bare jq identifier (never includes '-')
                 int start = i;
                 i++; // skip the dot
-                while (i < jq.length() && (Character.isLetterOrDigit(jq.charAt(i)) || jq.charAt(i) == '_' || jq.charAt(i) == '-')) {
+                while (i < jq.length() && (Character.isLetterOrDigit(jq.charAt(i)) || jq.charAt(i) == '_')) {
                     i++;
                 }
                 String fieldAccess = jq.substring(start, i);

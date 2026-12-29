@@ -2,6 +2,8 @@ package io.hyperfoil.tools.jjq.jsonpath;
 
 import io.hyperfoil.tools.jjq.JqProgram;
 import io.hyperfoil.tools.jjq.evaluator.Environment;
+import io.hyperfoil.tools.jjq.value.JqBoolean;
+import io.hyperfoil.tools.jjq.value.JqNull;
 import io.hyperfoil.tools.jjq.value.JqNumber;
 import io.hyperfoil.tools.jjq.value.JqValue;
 import io.hyperfoil.tools.jjq.value.JqValues;
@@ -1718,6 +1720,185 @@ class JsonpathToJqTest {
             assertEquals("[{\"x\":2}]",
                     JqProgram.compile(JsonpathToJq.convertArray("$.g[*] ? (exists(@.x ? (@ >= 2)))"))
                             .apply(JqValues.parse(predJson)).toJsonString());
+        }
+    }
+
+    // ========================================================================
+    //  Issue #368: Escapes, prefix !, brackets/ranges, parens & robustness
+    // ========================================================================
+
+    @Nested
+    class EdgeCaseAudit368 {
+        @Test void stringEscapesAndPathLevelQuotedStrings() {
+            // Standard, hex, and Unicode escapes in filter string literals
+            String json = "[{\"s\":\"a\\nb\"},{\"s\":\"anb\"},{\"s\":\"a\\tb\\rc\\fd\"},{\"s\":\"ABC\\uD83D\\uDE00\"}]";
+            JqValue parsed = JqValues.parse(json);
+
+            assertEquals("[{\"s\":\"a\\nb\"}]",
+                    JqProgram.compile(JsonpathToJq.convertArray("$[*] ? (@.s == \"a\\nb\")"))
+                            .apply(parsed).toJsonString());
+            assertEquals("[{\"s\":\"a\\tb\\rc\\fd\"}]",
+                    JqProgram.compile(JsonpathToJq.convertArray("$[*] ? (@.s == \"a\\tb\\rc\\fd\")"))
+                            .apply(parsed).toJsonString());
+            assertEquals("[{\"s\":\"ABC\uD83D\uDE00\"}]",
+                    JqProgram.compile(JsonpathToJq.convertArray("$[*] ? (@.s == \"\\x41\\u0042\\u{43}\\u{1F600}\")"))
+                            .apply(parsed).toJsonString());
+            assertEquals("[{\"s\":\"ABC\uD83D\uDE00\"}]",
+                    JqProgram.compile(JsonpathToJq.convertArray("$[*] ? (@.s == \"\\x41\\u0042\\u{43}\\uD83D\\uDE00\")"))
+                            .apply(parsed).toJsonString());
+
+            // String method arguments with decoded escapes (.replace("\n", " "))
+            assertEquals("\"a b\"",
+                    JqProgram.compile(JsonpathToJq.convert("$.s.replace(\"\\n\", \" \")"))
+                            .apply(JqValues.parse("{\"s\":\"a\\nb\"}")).toJsonString());
+
+            // Path-level string comparison with embedded quotes & newlines
+            assertEquals("true",
+                    JqProgram.compile(JsonpathToJq.convert("$.a == \"x\\\"y\""))
+                            .apply(JqValues.parse("{\"a\":\"x\\\"y\"}")).toJsonString());
+            assertEquals("true",
+                    JqProgram.compile(JsonpathToJq.convert("$.a == \"line1\\nline2\""))
+                            .apply(JqValues.parse("{\"a\":\"line1\\nline2\"}")).toJsonString());
+
+            // like_regex with newline escape compiles and matches cleanly
+            assertEquals("[\"a\\nb\"]",
+                    JqProgram.compile(JsonpathToJq.convertArray("$[*] ? (@ like_regex \"a\\nb\")"))
+                            .apply(JqValues.parse("[\"a\\nb\",\"anb\"]")).toJsonString());
+        }
+
+        @Test void prefixNotChainedDoubleAndVariable() {
+            // !@.a.b across STRICT, LAX, and LAX intermediate array unwrapping
+            String nested = "[{\"a\":{\"b\":true}},{\"a\":{\"b\":false}}]";
+            for (JsonpathToJq.Mode mode : JsonpathToJq.Mode.values()) {
+                assertEquals("[{\"a\":{\"b\":false}}]",
+                        JqProgram.compile(JsonpathToJq.convertArray("$[*] ? (!@.a.b)", mode))
+                                .apply(JqValues.parse(nested)).toJsonString(), "mode=" + mode);
+            }
+            assertEquals("[{\"a\":[{\"b\":false}]}]",
+                    JqProgram.compile(JsonpathToJq.convertArray("$[*] ? (!@.a.b)", JsonpathToJq.Mode.LAX))
+                            .apply(JqValues.parse("[{\"a\":[{\"b\":true}]},{\"a\":[{\"b\":false}]}]")).toJsonString());
+
+            // !@.a[0]
+            assertEquals("[{\"a\":[false]}]",
+                    JqProgram.compile(JsonpathToJq.convertArray("$[*] ? (!@.a[0])"))
+                            .apply(JqValues.parse("[{\"a\":[true]},{\"a\":[false]}]")).toJsonString());
+
+            // !!@.a (double negation)
+            assertEquals("[{\"a\":true}]",
+                    JqProgram.compile(JsonpathToJq.convertArray("$[*] ? (!!@.a)"))
+                            .apply(JqValues.parse("[{\"a\":true},{\"a\":false}]")).toJsonString());
+
+            // !@.a.b && @.keep == true (tight binding stops at &&)
+            assertEquals("[{\"a\":{\"b\":false},\"keep\":true}]",
+                    JqProgram.compile(JsonpathToJq.convertArray("$[*] ? (!@.a.b && @.keep == true)"))
+                            .apply(JqValues.parse("[{\"a\":{\"b\":false},\"keep\":true},{\"a\":{\"b\":false},\"keep\":false},{\"a\":{\"b\":true},\"keep\":true}]"))
+                            .toJsonString());
+
+            // !$flag variable negation
+            JqProgram prog = JsonpathToJq.compile("$[*] ? (!$flag && @.v > 0)", JsonpathToJq.Mode.LAX);
+            var envFalse = new Environment();
+            envFalse.setVariable("flag", JqBoolean.FALSE);
+            var envTrue = new Environment();
+            envTrue.setVariable("flag", JqBoolean.TRUE);
+            JqValue items = JqValues.parse("[{\"v\":1},{\"v\":-1}]");
+            assertEquals(List.of("{\"v\":1}"),
+                    prog.applyAll(items, envFalse).stream().map(JqValue::toJsonString).toList());
+            assertTrue(prog.applyAll(items, envTrue).isEmpty());
+        }
+
+        @Test void bracketVariableSubtractionRangesAndFilterUnion() {
+            // $.data[$idx] — variable subscript
+            var env = new Environment();
+            env.setVariable("idx", JqNumber.of(1));
+            JqValue data = JqValues.parse("{\"data\":[10,20,30],\"count\":2,\"meta\":{\"count\":3}}");
+            for (JsonpathToJq.Mode mode : JsonpathToJq.Mode.values()) {
+                assertEquals("20",
+                        JsonpathToJq.compile("$.data[$idx]", mode).apply(data, env).toJsonString(),
+                        "mode=" + mode);
+                assertEquals("20",
+                        JsonpathToJq.compile("$.data[$.count - 1]", mode).apply(data).toJsonString(),
+                        "mode=" + mode);
+                assertEquals("30",
+                        JsonpathToJq.compile("$.data[$.meta.count - 1]", mode).apply(data).toJsonString(),
+                        "mode=" + mode);
+            }
+
+            // [last -1] and [0 to last -1] without space after '-'
+            JqValue five = JqValues.parse("{\"data\":[10,20,30,40,50]}");
+            assertEquals("40",
+                    JsonpathToJq.compile("$.data[last -1]", JsonpathToJq.Mode.STRICT).apply(five).toJsonString());
+            assertEquals("[10,20,30,40]",
+                    JsonpathToJq.compile("$.data[0 to last -1]", JsonpathToJq.Mode.STRICT).apply(five).toJsonString());
+
+            // [last - N to last - M] ranges
+            assertEquals("[20,30,40]",
+                    JsonpathToJq.compile("$.data[last - 3 to last - 1]", JsonpathToJq.Mode.STRICT).apply(five).toJsonString());
+            assertEquals("[30]",
+                    JsonpathToJq.compile("$.data[last - 2 to last - 2]", JsonpathToJq.Mode.STRICT).apply(five).toJsonString());
+            assertEquals("[30,40,50]",
+                    JsonpathToJq.compile("$.data[last - 2 to last - 0]", JsonpathToJq.Mode.STRICT).apply(five).toJsonString());
+            assertEquals("[]",
+                    JqProgram.compile(JsonpathToJq.convertArray("$.data[last - 1 to last - 3]", JsonpathToJq.Mode.STRICT))
+                            .apply(five).toJsonString());
+            assertEquals("[]",
+                    JqProgram.compile(JsonpathToJq.convertArray("$.data[last to last - 1]", JsonpathToJq.Mode.STRICT))
+                            .apply(five).toJsonString());
+
+            // Union @[0,1] / @.arr[0,1] inside compound filter
+            String unionJson = "[{\"keep\":true,\"arr\":[1,2,3]},{\"keep\":false,\"arr\":[1,2,3]},{\"keep\":true,\"arr\":[4,5,6]}]";
+            assertEquals("[{\"keep\":true,\"arr\":[1,2,3]}]",
+                    JqProgram.compile(JsonpathToJq.convertArray("$[*] ? (@.keep == true && @.arr[0,1] == 2)"))
+                            .apply(JqValues.parse(unionJson)).toJsonString());
+            assertEquals("[[1,2,9]]",
+                    JqProgram.compile(JsonpathToJq.convertArray("$[*] ? (@[0,1] == 2 && @[2] == 9)"))
+                            .apply(JqValues.parse("[[1,2,9],[1,2,0],[4,5,9]]")).toJsonString());
+        }
+
+        @Test void parenthesizedPathsArithmeticUnaryPlusAndVariables() {
+            JqValue ab = JqValues.parse("{\"a\":2,\"b\":3}");
+            for (JsonpathToJq.Mode mode : JsonpathToJq.Mode.values()) {
+                assertEquals("10", JsonpathToJq.compile("($.a + $.b) * 2", mode).apply(ab).toJsonString(), "mode=" + mode);
+                assertEquals("10", JsonpathToJq.compile("2 * ($.a + $.b)", mode).apply(ab).toJsonString(), "mode=" + mode);
+            }
+
+            // -($.a * $.a).floor() % 4 — floor binds tighter than unary minus
+            assertEquals("-2",
+                    JsonpathToJq.compile("-($.a * $.a).floor() % 4", JsonpathToJq.Mode.STRICT)
+                            .apply(JqValues.parse("{\"a\":1.5}")).toJsonString());
+
+            // Methods combined with arithmetic operators
+            JqValue items = JqValues.parse("{\"items\":[1,2,3]}");
+            assertEquals("4", JsonpathToJq.compile("1 + $.items.size()", JsonpathToJq.Mode.STRICT).apply(items).toJsonString());
+            assertEquals("4", JsonpathToJq.compile("$.items.size() + 1", JsonpathToJq.Mode.STRICT).apply(items).toJsonString());
+
+            // Unary '+'
+            assertEquals("[{\"x\":5}]",
+                    JqProgram.compile(JsonpathToJq.convertArray("$[*] ? (@.x == +5)"))
+                            .apply(JqValues.parse("[{\"x\":5},{\"x\":-5}]")).toJsonString());
+            assertEquals("5", JsonpathToJq.compile("+5", JsonpathToJq.Mode.STRICT).apply(JqNull.NULL).toJsonString());
+
+            // $var-1 stops variable name before '-'
+            assertEquals(Set.of("var"), JsonpathToJq.variablesUsed("$var-1"));
+            var env = new Environment();
+            env.setVariable("var", JqNumber.of(10));
+            assertEquals("9", JsonpathToJq.compile("$var-1", JsonpathToJq.Mode.STRICT).apply(JqNull.NULL, env).toJsonString());
+
+            // Bare $ after first token
+            assertEquals("6", JsonpathToJq.compile("1 + $", JsonpathToJq.Mode.STRICT).apply(JqNumber.of(5)).toJsonString());
+            assertEquals("10", JsonpathToJq.compile("($ + 1) * 2", JsonpathToJq.Mode.STRICT).apply(JqNumber.of(4)).toJsonString());
+            assertEquals("false", JsonpathToJq.compile("$.a == $", JsonpathToJq.Mode.STRICT)
+                    .apply(JqValues.parse("{\"a\":1}")).toJsonString());
+        }
+
+        @Test void robustnessMalformedRegexAndEscapedQuotesInDepthCheck() {
+            // Malformed like_regex throws IllegalArgumentException, not NullPointerException
+            assertThrows(IllegalArgumentException.class, () -> JsonpathToJq.convert("$[*] ? (@ like_regex 123)"));
+            assertThrows(IllegalArgumentException.class, () -> JsonpathToJq.convert("$[*] ? (@ like_regex)"));
+            assertThrows(IllegalArgumentException.class, () -> JsonpathToJq.convert("$[*] ? (@ like_regex \"a\" flag 123)"));
+
+            // Escaped quote inside string literal must not break depth counter
+            String manyDotsInString = "$ ? (@.s == \"a\\\"" + ".".repeat(300) + "\")";
+            assertDoesNotThrow(() -> JsonpathToJq.convert(manyDotsInString));
         }
     }
 }

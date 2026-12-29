@@ -102,105 +102,127 @@ public final class JsonpathTranslator {
 
     /** Translate a complete path expression: $ .field [idx] .method() ?(filter) ... */
     private void translatePath() {
-        // Handle parenthesized expression: (expr).method() or (expr)[idx]
-        if (peek().is(LPAREN)) {
-            advance(); // consume (
-            translateParenthesizedExpr();
-        }
-        // Handle root reference
-        else if (peek().is(ROOT)) {
-            advance();
-            // If nothing follows $, emit identity
-            if (peek().is(EOF)) {
-                jq.append(".");
-                return;
-            }
-            // Don't emit anything for ROOT — the first path step emits the leading dot
-            // ($.name → translateDotAccess emits ".name")
-            // But if the next token is LBRACKET, we need the root dot
-            if (!peek().is(DOT) && !peek().is(STAR)) {
-                jq.append(".");
-            } else if (peek().is(STAR)) {
-                // $* — the STAR step emits []? without a dot
-                jq.append(".");
-            } else if (peek().is(DOT) && peekAt(1) != null && peekAt(1).is(STAR)) {
-                // $.* — same: DOT+STAR emits []? without a dot
-                jq.append(".");
-            }
-        } else if (peek().is(EOF)) {
+        if (peek().is(EOF)) {
             jq.append(".");
             return;
         }
+        translatePathSequence(jq.length());
+    }
 
-        // Translate chain of path steps
+    /**
+     * Translate a sequence of path steps, comparisons, arithmetic, and nested
+     * parenthesized expressions until {@code EOF} or a matching {@code )}.
+     */
+    private void translatePathSequence(int startOffset) {
+        int valueStart = jq.length();
         while (!peek().is(EOF) && !peek().is(RPAREN)) {
-            translatePathStep();
+            JsonpathToken token = peek();
+            switch (token.type()) {
+                case ROOT -> translateRootRef();
+                case LPAREN -> {
+                    advance(); // consume (
+                    translateParenthesizedExpr();
+                }
+                case DOT -> translateDotAccess(startOffset, valueStart);
+                case LBRACKET -> translateBracket(-1);
+                case QUESTION -> translateFilter();
+                case STAR -> {
+                    advance();
+                    // Context: if followed by an operand (number, var, root, paren, unary sign),
+                    // this is multiplication rather than wildcard.
+                    if (peek().is(INTEGER) || peek().is(DECIMAL) || peek().is(NAMED_VARIABLE)
+                            || peek().is(ROOT) || peek().is(LPAREN) || peek().is(MINUS) || peek().is(PLUS)) {
+                        jq.append(" * ");
+                        valueStart = jq.length();
+                    } else {
+                        appendObjectWildcard();
+                    }
+                }
+                case DOUBLESTAR -> {
+                    advance();
+                    translateRecursiveDescent();
+                }
+                case NAMED_VARIABLE -> {
+                    // $varname at path level — emit as jq variable reference
+                    jq.append("$").append(advance().value());
+                }
+                // Comparison/arithmetic operators at path level (e.g., $.s < $s)
+                case EQ -> { advance(); jq.append(" == "); valueStart = jq.length(); }
+                case NEQ, LTGT -> { advance(); jq.append(" != "); valueStart = jq.length(); }
+                case LT -> { advance(); jq.append(" < "); valueStart = jq.length(); }
+                case GT -> { advance(); jq.append(" > "); valueStart = jq.length(); }
+                case LE -> { advance(); jq.append(" <= "); valueStart = jq.length(); }
+                case GE -> { advance(); jq.append(" >= "); valueStart = jq.length(); }
+                case PLUS -> {
+                    advance();
+                    if (jq.length() == valueStart) {
+                        // Unary '+' (jq has no unary plus) — skip
+                    } else {
+                        jq.append(" + ");
+                        valueStart = jq.length();
+                    }
+                }
+                case MINUS -> {
+                    advance();
+                    if (jq.length() == valueStart) {
+                        jq.append("-");
+                    } else {
+                        jq.append(" - ");
+                    }
+                    valueStart = jq.length();
+                }
+                case SLASH -> { advance(); jq.append(" / "); valueStart = jq.length(); }
+                case PERCENT -> { advance(); jq.append(" % "); valueStart = jq.length(); }
+                case INTEGER, DECIMAL -> jq.append(advance().value());
+                case STRING -> jq.append("\"").append(escapeJq(advance().value())).append("\"");
+                case TRUE -> { advance(); jq.append("true"); }
+                case FALSE -> { advance(); jq.append("false"); }
+                case NULL -> { advance(); jq.append("null"); }
+                case KW_STARTS -> translateStartsWith(-1);
+                case KW_LIKE_REGEX -> translateLikeRegex(-1);
+                default -> {
+                    // Unexpected token — skip to avoid infinite loop
+                    advance();
+                }
+            }
+        }
+    }
+
+    /** Translate a {@code $} root reference in path or bracket position. */
+    private void translateRootRef() {
+        advance(); // consume $
+        if (peek().is(DOT)) {
+            JsonpathToken afterDot = peekAt(1);
+            // $.field / ."key" / .0 emit their own leading '.', whereas $.*, $.**, and
+            // $.method() emit pipes or []? and require an explicit leading '.'.
+            if (afterDot != null && (afterDot.is(STAR) || afterDot.is(DOUBLESTAR)
+                    || (isMemberNameToken(afterDot) && peekAt(2) != null && peekAt(2).is(LPAREN)))) {
+                jq.append(".");
+            }
+        } else {
+            // Bare $, $[...], $*, $?(), $ + 1, 1 + $, $.a == $
+            jq.append(".");
         }
     }
 
     /**
-     * Translate a parenthesized expression: (expr).method() or (expr)[idx].
-     * The opening LPAREN has already been consumed.
-     * Emits the inner expression, consumes RPAREN, then any trailing path steps
-     * are handled by the main loop.
+     * Translate a parenthesized expression: {@code ($.a + $.b) * 2}, {@code (expr).method()},
+     * or {@code -($.a * $.a).floor() % 4.3}. Preserves parentheses in jq output so operator
+     * precedence is maintained (issue #368).
      */
     private void translateParenthesizedExpr() {
-        // Translate the inner expression — it may be a full path or a comparison
-        while (!peek().is(RPAREN) && !peek().is(EOF)) {
-            translatePathStep();
-        }
+        jq.append("(");
+        translatePathSequence(jq.length());
         if (peek().is(RPAREN)) advance(); // consume )
-        // Any subsequent .method() or [idx] will be handled by the main translatePath loop
+        jq.append(")");
     }
 
-    /** Translate a single path step: .field, [idx], .method(), ?(filter), *, ** */
-    private void translatePathStep() {
-        JsonpathToken token = peek();
-        switch (token.type()) {
-            case DOT -> translateDotAccess();
-            case LBRACKET -> translateBracket();
-            case QUESTION -> translateFilter();
-            case STAR -> {
-                advance();
-                // Context: if preceded by a method/operator or followed by a number,
-                // this is multiplication, not wildcard
-                if (peek().is(INTEGER) || peek().is(DECIMAL) || peek().is(NAMED_VARIABLE) || peek().is(ROOT)) {
-                    jq.append(" * ");
-                } else {
-                    appendObjectWildcard();
-                }
-            }
-            case DOUBLESTAR -> {
-                advance();
-                translateRecursiveDescent();
-            }
-            case NAMED_VARIABLE -> {
-                // $varname at path level — emit as jq variable reference
-                jq.append("$").append(advance().value());
-            }
-            // Comparison/arithmetic operators at path level (e.g., $.s < $s)
-            case EQ -> { advance(); jq.append(" == "); }
-            case NEQ, LTGT -> { advance(); jq.append(" != "); }
-            case LT -> { advance(); jq.append(" < "); }
-            case GT -> { advance(); jq.append(" > "); }
-            case LE -> { advance(); jq.append(" <= "); }
-            case GE -> { advance(); jq.append(" >= "); }
-            case PLUS -> { advance(); jq.append(" + "); }
-            case MINUS -> { advance(); jq.append(" - "); }
-            case SLASH -> { advance(); jq.append(" / "); }
-            case PERCENT -> { advance(); jq.append(" % "); }
-            case INTEGER, DECIMAL -> jq.append(advance().value());
-            case STRING -> { jq.append("\"").append(advance().value()).append("\""); }
-            case TRUE -> { advance(); jq.append("true"); }
-            case FALSE -> { advance(); jq.append("false"); }
-            case NULL -> { advance(); jq.append("null"); }
-            case KW_STARTS -> translateStartsWith(-1);
-            case KW_LIKE_REGEX -> translateLikeRegex(-1);
-            default -> {
-                // Unexpected token — skip to avoid infinite loop
-                advance();
-            }
-        }
+    private static boolean isPathBinaryOperator(JsonpathToken token) {
+        return switch (token.type()) {
+            case EQ, NEQ, LTGT, LT, GT, LE, GE,
+                 PLUS, MINUS, STAR, SLASH, PERCENT -> true;
+            default -> false;
+        };
     }
 
     // ========================================================================
@@ -247,7 +269,7 @@ public final class JsonpathTranslator {
         }
     }
 
-    private void translateDotAccess() {
+    private void translateDotAccess(int startOffset, int valueStart) {
         advance(); // consume DOT
 
         JsonpathToken next = peek();
@@ -258,7 +280,14 @@ public final class JsonpathTranslator {
             if (peek().is(LPAREN) && METHODS.contains(name)) {
                 advance(); // consume LPAREN
                 var methodArgs = consumeMethodArgs();
+                boolean wrapMethod = valueStart > startOffset || isPathBinaryOperator(peek());
+                if (wrapMethod) {
+                    jq.insert(valueStart, '(');
+                }
                 translateMethod(name, methodArgs);
+                if (wrapMethod) {
+                    jq.append(')');
+                }
             } else if (peek().is(LPAREN)) {
                 // Unknown method — fail loudly instead of emitting
                 // garbage that fails later with a confusing error
@@ -333,14 +362,36 @@ public final class JsonpathTranslator {
     }
 
     /**
-     * Escape only double quotes for jq string embedding, preserving backslashes
-     * verbatim. Used for regex patterns without the quote flag: PostgreSQL ARE
-     * constructs (e.g. \b = backspace) must reach the regex engine exactly as
-     * the lexer value holds them, with jq string decoding doing the rest.
+     * Escape double quotes and JSON control characters for jq string embedding,
+     * preserving backslashes verbatim. Used for regex patterns without the quote
+     * flag: PostgreSQL ARE constructs (e.g. {@code \b} = backspace) must reach the
+     * regex engine via jq string decoding while actual control characters (such as
+     * a newline decoded from {@code \n}) remain valid jq string syntax.
      */
     private static String escapeJqQuotesOnly(String value) {
-        if (value.indexOf('"') < 0) return value;
-        return value.replace("\"", "\\\"");
+        StringBuilder sb = null;
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            String esc = switch (c) {
+                case '"' -> "\\\"";
+                case '\n' -> "\\n";
+                case '\r' -> "\\r";
+                case '\t' -> "\\t";
+                case '\b' -> "\\b";
+                case '\f' -> "\\f";
+                default -> c < 0x20 ? String.format("\\u%04x", (int) c) : null;
+            };
+            if (esc != null) {
+                if (sb == null) {
+                    sb = new StringBuilder(value.length() + 8);
+                    sb.append(value, 0, i);
+                }
+                sb.append(esc);
+            } else if (sb != null) {
+                sb.append(c);
+            }
+        }
+        return sb != null ? sb.toString() : value;
     }
 
     /**
@@ -367,7 +418,7 @@ public final class JsonpathTranslator {
     //  Bracket access: [N], [*], [N to M], [last], [last-N], [N,M,...]
     // ========================================================================
 
-    private void translateBracket() {
+    private void translateBracket(int filterValueStart) {
         advance(); // consume LBRACKET
 
         JsonpathToken first = peek();
@@ -399,32 +450,42 @@ public final class JsonpathTranslator {
         }
 
         if (first.is(KW_LAST)) {
-            translateBracketLast();
+            translateBracketLast(filterValueStart);
             return;
         }
 
         if (first.is(IDENT) && LAST_OFFSET.matcher(first.value()).matches()) {
             // Unspaced `last-N`: normalize to KW_LAST, MINUS, INTEGER
             splitLastOffset();
-            translateBracketLast();
+            translateBracketLast(filterValueStart);
             return;
         }
 
         if (first.is(INTEGER) || first.is(DECIMAL) || first.is(MINUS)) {
-            translateBracketIndex();
+            translateBracketIndex(filterValueStart);
             return;
         }
 
-        // Complex bracket expression — may contain path expressions, .size(), arithmetic
+        // Complex bracket expression — may contain variables, path expressions, .size(), arithmetic
         // Translate as a jq bracket expression
         jq.append("[");
-        translateBracketExpression();
+        translateBracketExpression(RBRACKET);
         jq.append("]");
         if (peek().is(RBRACKET)) advance();
     }
 
-    /** [last], [last - N] */
-    private void translateBracketLast() {
+    /** Append a pipe to {@code empty}, parenthesizing inside filter expressions. */
+    private void appendEmptyRange(int filterValueStart) {
+        if (filterValueStart >= 0) {
+            jq.insert(filterValueStart, '(');
+            jq.append(" | empty)");
+        } else {
+            jq.append(" | empty");
+        }
+    }
+
+    /** [last], [last - N], [last - N to last - M], [last to M] */
+    private void translateBracketLast(int filterValueStart) {
         advance(); // consume KW_LAST
 
         if (peek().is(RBRACKET)) {
@@ -442,15 +503,36 @@ public final class JsonpathTranslator {
             if (peek().is(KW_TO)) {
                 // [last - N to ...] → [-(N+1):...]
                 advance(); // consume TO
+                if (peekLastOffset()) {
+                    splitLastOffset();
+                }
                 if (peek().is(KW_LAST)) {
-                    // [last - N to last] → [-(N+1):]
                     advance();
-                    expect(RBRACKET);
-                    jq.append("[").append(-(offset + 1)).append(":]");
+                    if (peek().is(MINUS)) {
+                        // [last - N to last - M] → [-(N+1):-M] (inclusive end len-1-M => jq exclusive -M)
+                        advance(); // consume MINUS
+                        JsonpathToken m = expect(INTEGER);
+                        int endOffset = Integer.parseInt(m.value());
+                        expect(RBRACKET);
+                        if (endOffset == 0) {
+                            jq.append("[").append(-(offset + 1)).append(":]");
+                        } else if (endOffset > offset) {
+                            appendEmptyRange(filterValueStart);
+                        } else {
+                            jq.append("[").append(-(offset + 1)).append(":").append(-endOffset).append("]");
+                        }
+                    } else {
+                        // [last - N to last] → [-(N+1):]
+                        expect(RBRACKET);
+                        jq.append("[").append(-(offset + 1)).append(":]");
+                    }
                 } else {
                     // [last - N to M] → [-(N+1):M+1]
+                    boolean negTo = false;
+                    if (peek().is(MINUS)) { negTo = true; advance(); }
                     JsonpathToken to = expect(INTEGER);
                     int toVal = Integer.parseInt(to.value());
+                    if (negTo) toVal = -toVal;
                     expect(RBRACKET);
                     jq.append("[").append(-(offset + 1)).append(":").append(toVal + 1).append("]");
                 }
@@ -472,8 +554,6 @@ public final class JsonpathTranslator {
                 advance();
                 if (peek().is(MINUS)) {
                     // [last to last - N]: descending for N >= 1 → empty result set.
-                    // jq `empty` produces zero outputs, matching PG exactly
-                    // (in both bare and convertArray contexts).
                     advance(); // consume MINUS
                     JsonpathToken n = expect(INTEGER);
                     int offset = Integer.parseInt(n.value());
@@ -482,7 +562,7 @@ public final class JsonpathTranslator {
                         // [last to last - 0] == [last to last]
                         jq.append("[-1:]");
                     } else {
-                        jq.append("empty");
+                        appendEmptyRange(filterValueStart);
                     }
                 } else {
                     // [last to last] → [-1:]
@@ -493,8 +573,6 @@ public final class JsonpathTranslator {
             }
             if (peek().is(INTEGER)) {
                 // [last to M]: lower bound is last (len-1), upper is M.
-                // jq clamps and empties naturally: [-1:M+1] yields the
-                // clamped tail when len <= M+1, [] when descending.
                 JsonpathToken to = expect(INTEGER);
                 int toVal = Integer.parseInt(to.value());
                 expect(RBRACKET);
@@ -505,7 +583,7 @@ public final class JsonpathTranslator {
             // dangling tokens corrupting the rest of the expression
             while (!peek().is(RBRACKET) && !peek().is(EOF)) advance();
             if (peek().is(RBRACKET)) advance();
-            jq.append("empty");
+            appendEmptyRange(filterValueStart);
             return;
         }
 
@@ -514,7 +592,7 @@ public final class JsonpathTranslator {
     }
 
     /** [N], [N.M], [N to M], [N to last], [N,M,...] */
-    private void translateBracketIndex() {
+    private void translateBracketIndex(int filterValueStart) {
         // Parse the first number
         boolean negative = false;
         if (peek().is(MINUS)) {
@@ -575,9 +653,12 @@ public final class JsonpathTranslator {
         }
 
         if (peek().is(COMMA)) {
-            // Union: [N,M,...] → | (.[N], .[M], ...) — multiple outputs
-            // jq doesn't have [N,M] syntax but comma produces multiple outputs
-            // Need a pipe to separate from the preceding path
+            // Union: [N,M,...] → | (.[N], .[M], ...) — multiple outputs.
+            // Inside a filter expression, wrap the entire (receiver | (...)) pipeline
+            // in parentheses so `|` cannot bind looser than surrounding `and`/`or`.
+            if (filterValueStart >= 0) {
+                jq.insert(filterValueStart, '(');
+            }
             jq.append(" | (.[").append(firstVal).append("]");
             while (peek().is(COMMA)) {
                 advance(); // consume comma
@@ -606,6 +687,9 @@ public final class JsonpathTranslator {
                 // Anything else: skip the arm (documented limitation)
             }
             jq.append(")");
+            if (filterValueStart >= 0) {
+                jq.append(")");
+            }
             if (peek().is(RBRACKET)) advance();
             return;
         }
@@ -615,15 +699,15 @@ public final class JsonpathTranslator {
         jq.append("[").append(firstVal).append("]");
     }
 
-    /** Translate a complex expression inside brackets (e.g., $.path.size()-1). */
-    private void translateBracketExpression() {
-        while (!peek().is(RBRACKET) && !peek().is(EOF)) {
+    /** Translate a complex expression inside brackets (e.g., $.path.size() - 1, $idx). */
+    private void translateBracketExpression(JsonpathTokenType endToken) {
+        int valueStart = jq.length();
+        while (!peek().is(endToken) && !peek().is(EOF)) {
             JsonpathToken token = peek();
             switch (token.type()) {
-                case ROOT -> {
-                    advance();
-                    // $ inside brackets refers to root
-                }
+                case ROOT -> translateRootRef();
+                case CURRENT -> translateCurrentAccess(valueStart);
+                case NAMED_VARIABLE -> jq.append("$").append(advance().value());
                 case DOT -> {
                     advance();
                     if (isMemberNameToken(peek())) {
@@ -647,14 +731,37 @@ public final class JsonpathTranslator {
                 }
                 case IDENT -> jq.append(advance().value());
                 case INTEGER, DECIMAL -> jq.append(advance().value());
-                case PLUS -> { advance(); jq.append("+"); }
-                case MINUS -> { advance(); jq.append("-"); }
-                case STAR -> { advance(); jq.append("*"); }
-                case SLASH -> { advance(); jq.append("/"); }
+                case STRING -> { jq.append("\""); appendJqEscaped(advance().value()); jq.append("\""); }
+                case PLUS -> {
+                    advance();
+                    if (jq.length() != valueStart) {
+                        jq.append(" + ");
+                        valueStart = jq.length();
+                    }
+                }
+                case MINUS -> {
+                    advance();
+                    if (jq.length() == valueStart) {
+                        jq.append("-");
+                    } else {
+                        jq.append(" - ");
+                    }
+                    valueStart = jq.length();
+                }
+                case STAR -> { advance(); jq.append(" * "); valueStart = jq.length(); }
+                case SLASH -> { advance(); jq.append(" / "); valueStart = jq.length(); }
+                case PERCENT -> { advance(); jq.append(" % "); valueStart = jq.length(); }
+                case LPAREN -> {
+                    advance();
+                    jq.append("(");
+                    translateBracketExpression(RPAREN);
+                    jq.append(")");
+                    if (peek().is(RPAREN)) advance();
+                }
                 case LBRACKET -> {
                     advance();
                     jq.append("[");
-                    translateBracketExpression();
+                    translateBracketExpression(RBRACKET);
                     jq.append("]");
                     if (peek().is(RBRACKET)) advance();
                 }
@@ -792,7 +899,7 @@ public final class JsonpathTranslator {
 
     /** Escape a string for use inside a jq string literal (inside double quotes). */
     private static String escapeJqString(String s) {
-        return s.replace("\\", "\\\\").replace("\"", "\\\"");
+        return escapeJq(s);
     }
 
     /**
@@ -874,7 +981,7 @@ public final class JsonpathTranslator {
     }
 
     /** Translate @ plus one access step: @.field, @.method(), @["key"], @[idx], @.*, or bare @. */
-    private void translateCurrentAccess() {
+    private void translateCurrentAccess(int valueStart) {
         advance(); // consume @
         if (peek().is(DOT)) {
             advance(); // consume DOT
@@ -908,29 +1015,86 @@ public final class JsonpathTranslator {
         } else if (peek().is(LBRACKET)) {
             jq.append(".");
             // Don't consume — let translateBracket handle it
-            translateBracket();
+            translateBracket(valueStart);
         } else {
             jq.append(".");
         }
     }
 
     /**
-     * Translate exactly one operand for prefix ! — an @-access, a balanced
-     * parenthesized expression, an exists() call, or a literal. Unlike the
-     * filter body loop, this stops after one operand so ! binds tightly
-     * (PostgreSQL precedence), instead of swallowing the rest of the body.
+     * Translate a {@code .field}, {@code ."quoted"}, {@code .*}, or {@code .method()}
+     * step inside a filter expression, wrapping method/wildcard pipelines from
+     * {@code valueStart} so jq's {@code |} stays tightly scoped.
+     */
+    private void translateFilterDotAccess(int valueStart) {
+        advance(); // consume DOT
+        if (isMemberNameToken(peek())) {
+            String name = advance().value();
+            if (peek().is(LPAREN) && METHODS.contains(name)) {
+                advance(); // consume LPAREN
+                var methodArgs = consumeMethodArgs();
+                jq.insert(valueStart, '(');
+                translateMethod(name, methodArgs);
+                jq.append(')');
+            } else if (peek().is(LPAREN)) {
+                throw new IllegalArgumentException(
+                        "Unknown jsonpath method: ." + name + "()");
+            } else {
+                appendMemberAccess(name);
+            }
+        } else if (peek().is(STRING)) {
+            jq.append(".[\"");
+            appendJqEscaped(advance().value());
+            jq.append("\"]");
+        } else if (peek().is(STAR)) {
+            advance();
+            if (mode == JsonpathToJq.Mode.LAX) {
+                jq.insert(valueStart, '(');
+                appendObjectWildcard();
+                jq.append(')');
+            } else {
+                jq.append("[]?");
+            }
+        }
+    }
+
+    /**
+     * Translate exactly one operand for prefix ! — a full chained @-access or
+     * $variable access (including trailing .field, [idx], .method()), a nested
+     * !operand, a balanced parenthesized expression, an exists() call, or a literal.
+     * Stops before infix operators (&&, ||, ==, ...) so ! binds tightly per
+     * PostgreSQL precedence (issue #368).
      */
     private void translateNegatedOperand() {
+        int valueStart = jq.length();
         if (peek().is(LPAREN)) {
             advance(); // consume (
             jq.append("(");
             translateFilterBody(); // nesting handled recursively; stops at matching paren
             jq.append(")");
             if (peek().is(RPAREN)) advance(); // consume )
+            translateNegatedTrailingAccess(valueStart);
+        } else if (peek().is(NOT)) {
+            // Double/nested negation: !!@.a → ((.a | not) | not)
+            advance();
+            jq.append("(");
+            translateNegatedOperand();
+            jq.append(" | not)");
         } else if (peek().is(CURRENT)) {
-            translateCurrentAccess();
+            translateCurrentAccess(valueStart);
+            translateNegatedTrailingAccess(valueStart);
+        } else if (peek().is(NAMED_VARIABLE)) {
+            jq.append("$").append(advance().value());
+            translateNegatedTrailingAccess(valueStart);
         } else if (peek().is(KW_EXISTS)) {
             translateExists();
+        } else if (peek().is(PLUS)) {
+            advance();
+            translateNegatedOperand();
+        } else if (peek().is(MINUS)) {
+            advance();
+            jq.append("-");
+            translateNegatedOperand();
         } else if (peek().is(INTEGER) || peek().is(DECIMAL)) {
             jq.append(advance().value());
         } else if (peek().is(STRING)) {
@@ -952,6 +1116,16 @@ public final class JsonpathTranslator {
         }
     }
 
+    private void translateNegatedTrailingAccess(int valueStart) {
+        while (peek().is(DOT) || peek().is(LBRACKET)) {
+            if (peek().is(DOT)) {
+                translateFilterDotAccess(valueStart);
+            } else {
+                translateBracket(valueStart);
+            }
+        }
+    }
+
     /** Translate the body of a filter expression. Handles @, &&, ||, exists, like_regex, etc. */
     private void translateFilterBody() {
         int termStart = jq.length();
@@ -959,7 +1133,7 @@ public final class JsonpathTranslator {
         while (!peek().is(RPAREN) && !peek().is(EOF)) {
             JsonpathToken token = peek();
             switch (token.type()) {
-                case CURRENT -> translateCurrentAccess();
+                case CURRENT -> translateCurrentAccess(valueStart);
                 case AND -> { advance(); jq.append(" and "); termStart = jq.length(); valueStart = termStart; }
                 case OR -> { advance(); jq.append(" or "); termStart = jq.length(); valueStart = termStart; }
                 case NOT -> {
@@ -976,8 +1150,22 @@ public final class JsonpathTranslator {
                 case GT -> { advance(); jq.append(" > "); valueStart = jq.length(); }
                 case LE -> { advance(); jq.append(" <= "); valueStart = jq.length(); }
                 case GE -> { advance(); jq.append(" >= "); valueStart = jq.length(); }
-                case PLUS -> { advance(); jq.append(" + "); valueStart = jq.length(); }
-                case MINUS -> { advance(); jq.append(" - "); valueStart = jq.length(); }
+                case PLUS -> {
+                    advance();
+                    if (jq.length() != valueStart) {
+                        jq.append(" + ");
+                        valueStart = jq.length();
+                    }
+                }
+                case MINUS -> {
+                    advance();
+                    if (jq.length() == valueStart) {
+                        jq.append("-");
+                    } else {
+                        jq.append(" - ");
+                    }
+                    valueStart = jq.length();
+                }
                 case STAR -> { advance(); jq.append(" * "); valueStart = jq.length(); }
                 case SLASH -> { advance(); jq.append(" / "); valueStart = jq.length(); }
                 case PERCENT -> { advance(); jq.append(" % "); valueStart = jq.length(); }
@@ -1002,41 +1190,10 @@ public final class JsonpathTranslator {
                     translateFilter();
                 }
                 case LBRACKET -> {
-                    // Bracket access in filter body: @.a[*], @.a[0], etc.
-                    translateBracket();
+                    // Bracket access in filter body: @.a[*], @.a[0], @.a[0,1], etc.
+                    translateBracket(valueStart);
                 }
-                case DOT -> {
-                    // .field or .method() access inside filter body (issue #363)
-                    advance();
-                    if (isMemberNameToken(peek())) {
-                        String name = advance().value();
-                        if (peek().is(LPAREN) && METHODS.contains(name)) {
-                            advance(); // consume LPAREN
-                            var methodArgs = consumeMethodArgs();
-                            jq.insert(valueStart, '(');
-                            translateMethod(name, methodArgs);
-                            jq.append(')');
-                        } else if (peek().is(LPAREN)) {
-                            throw new IllegalArgumentException(
-                                    "Unknown jsonpath method: ." + name + "()");
-                        } else {
-                            appendMemberAccess(name);
-                        }
-                    } else if (peek().is(STRING)) {
-                        jq.append(".[\"");
-                        appendJqEscaped(advance().value());
-                        jq.append("\"]");
-                    } else if (peek().is(STAR)) {
-                        advance();
-                        if (mode == JsonpathToJq.Mode.LAX) {
-                            jq.insert(valueStart, '(');
-                            appendObjectWildcard();
-                            jq.append(')');
-                        } else {
-                            jq.append("[]?");
-                        }
-                    }
-                }
+                case DOT -> translateFilterDotAccess(valueStart);
                 case IDENT -> {
                     // Bare identifier in filter — could be a field reference
                     jq.append(advance().value());
@@ -1187,11 +1344,18 @@ public final class JsonpathTranslator {
     private void translateLikeRegex(int termStart) {
         advance(); // consume KW_LIKE_REGEX
         JsonpathToken pattern = expect(STRING);
+        if (!pattern.is(STRING) || pattern.value() == null) {
+            throw new IllegalArgumentException("like_regex requires a string pattern");
+        }
 
         String flags = null;
         if (peek().is(KW_FLAG)) {
             advance(); // consume FLAG
-            flags = expect(STRING).value();
+            JsonpathToken flagTok = expect(STRING);
+            if (!flagTok.is(STRING) || flagTok.value() == null) {
+                throw new IllegalArgumentException("like_regex flag requires a string literal");
+            }
+            flags = flagTok.value();
         }
 
         // Flag "q" quotes the whole pattern (literal match): regex-escape it
