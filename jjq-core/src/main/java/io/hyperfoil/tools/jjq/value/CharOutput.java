@@ -303,7 +303,7 @@ public final class CharOutput implements AutoCloseable {
     }
 
     private void appendKey(String key) {
-        String quoted = JqValues.internedJsonKey(key);
+        String quoted = JqValues.internedJsonKeyFast(key);
         if (quoted != null) append(quoted);
         else {
             appendJsonString(key);

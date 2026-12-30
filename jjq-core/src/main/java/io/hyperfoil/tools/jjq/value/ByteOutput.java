@@ -127,7 +127,7 @@ public final class ByteOutput {
     int pos;
     private char[] charScratch;
     private MemorySegment charSegment;
-    final boolean parkOnFirstGrow;
+    boolean parkOnFirstGrow;
     byte[] overflowHead;
     int overflowHeadLen;
 
@@ -193,11 +193,17 @@ public final class ByteOutput {
 
     public void reset() {
         pos = 0;
-        overflowHead = null;
-        overflowHeadLen = 0;
-        hotKeys = null;
-        hotPrefixes = null;
-        keyPrefixRing = null;
+        if (overflowHead != null) {
+            overflowHead = null;
+            overflowHeadLen = 0;
+        }
+        if (hotKeys != null) {
+            hotKeys = null;
+            hotPrefixes = null;
+        }
+        if (keyPrefixRing != null) {
+            keyPrefixRing = null;
+        }
     }
 
     /**
@@ -224,9 +230,24 @@ public final class ByteOutput {
         return prev;
     }
 
+    /**
+     * Exact-size variant of {@link #swapBuffer(byte[])} that enables
+     * {@code parkOnFirstGrow} for the duration of the swapped call so
+     * exact-fit {@link JqValues#serializeToBytes} calls return zero-copy and
+     * slight overshoots spill without 2x doubling, while reusing {@code charScratch}.
+     */
+    byte[] swapBufferExact(byte[] target) {
+        byte[] prev = this.buf;
+        this.buf = target;
+        this.parkOnFirstGrow = true;
+        reset();
+        return prev;
+    }
+
     /** Restore a previously swapped backing array and clear per-call caches. */
     void restoreBuffer(byte[] prev) {
         this.buf = prev;
+        this.parkOnFirstGrow = false;
         reset();
     }
 
@@ -312,34 +333,39 @@ public final class ByteOutput {
         return null;
     }
 
-    private static KeyPrefixes buildKeyPrefixes(String[] keys, int size) {
+    private KeyPrefixes buildKeyPrefixes(String[] keys, int size) {
+        if (size > keys.length) {
+            throw new IndexOutOfBoundsException();
+        }
         int[] ends = new int[size];
         ByteOutput tmp = new ByteOutput(Math.max(64, size * 16));
-        for (int i = 0; i < size; i++) {
-            if (i == 0) {
-                tmp.writeByte('{');
-                byte[] kb = JqValues.internedJsonKeyBytes(keys[0]);
-                if (kb != null) {
-                    tmp.writeBytes(kb);
-                } else {
-                    tmp.writeByte('"');
-                    tmp.escapeJsonToBytes(keys[0]);
-                    tmp.writeByte('"');
-                    tmp.writeByte(':');
-                }
+        // Reuse this pooled ByteOutput's charScratch/charSegment so a key-cache
+        // miss does not allocate and zero a throwaway 16 KB char[8192] per schema.
+        tmp.charScratch = this.charScratch;
+        tmp.charSegment = this.charSegment;
+        if (size > 0) {
+            String k0 = keys[0];
+            byte[] kb0 = JqValues.internedJsonKeyBytes(k0);
+            if (kb0 != null) {
+                tmp.writeOpenKey(kb0);
             } else {
-                byte[] kb = JqValues.internedCommaJsonKeyBytes(keys[i]);
-                if (kb != null) {
-                    tmp.writeBytes(kb);
-                } else {
-                    tmp.writeByte(',');
-                    tmp.writeByte('"');
-                    tmp.escapeJsonToBytes(keys[i]);
-                    tmp.writeByte('"');
-                    tmp.writeByte(':');
-                }
+                tmp.writeJsonKey(k0, '{');
             }
-            ends[i] = tmp.pos;
+            ends[0] = tmp.pos;
+            for (int i = 1; i < size; i++) {
+                String ki = keys[i];
+                byte[] kb = JqValues.internedCommaJsonKeyBytes(ki);
+                if (kb != null) {
+                    tmp.writeKey(kb);
+                } else {
+                    tmp.writeJsonKey(ki, ',');
+                }
+                ends[i] = tmp.pos;
+            }
+        }
+        if (this.charScratch == null && tmp.charScratch != null) {
+            this.charScratch = tmp.charScratch;
+            this.charSegment = tmp.charSegment;
         }
         return new KeyPrefixes(tmp.buf, ends);
     }
@@ -418,6 +444,20 @@ public final class ByteOutput {
      */
     public void writeKey(byte[] key) {
         writeBytes(key, 0, key.length);
+    }
+
+    /**
+     * Write {@code '{'} followed by a precomputed JSON key prefix ({@code "key":})
+     * with a single capacity check and one {@code pos} update.
+     */
+    void writeOpenKey(byte[] key) {
+        int len = key.length;
+        ensureCapacity(len + 1);
+        int p = pos;
+        byte[] dst = buf;
+        dst[p++] = '{';
+        System.arraycopy(key, 0, dst, p, len);
+        pos = p + len;
     }
 
     /** Write two ASCII bytes (e.g. {@code "{}"} or {@code "[]"}) with a single capacity check. */
@@ -1566,6 +1606,129 @@ public final class ByteOutput {
         } else {
             buf[pos++] = '"';
         }
+    }
+
+    /**
+     * Write a JSON-escaped object key ({@code [prefix]"key":}) directly into this
+     * buffer with a single capacity reservation and {@code pos} update (issue #376).
+     * {@code prefixByte} is {@code '{'}, {@code ','}, or {@code 0} for no prefix.
+     */
+    @SuppressWarnings("deprecation")
+    void writeJsonKey(String s, int prefixByte) {
+        final int len = s.length();
+        if (len > CHAR_SCRATCH_SIZE) {
+            writeJsonKeyLong(s, prefixByte);
+            return;
+        }
+        ensureCapacity(len * 3 + 16); // worst clean/UTF-8 reservation + prefix + "":
+        char[] scratch = charScratch();
+        s.getChars(0, len, scratch, 0);
+        int i = 0;
+        byte[] dst;
+        int p;
+        if (len < ESCAPE_CHAR_MIN_LEN) {
+            dst = buf;
+            p = pos;
+            if (prefixByte != 0) {
+                SHORT_LE.set(dst, p, (short) (prefixByte | ('"' << 8)));
+                p += 2;
+            } else {
+                dst[p++] = '"';
+            }
+            i = writeShortAscii(scratch, len, dst, p);
+            p += i;
+        } else if (ESCAPE_KERNEL_PRESENT) {
+            dst = buf;
+            p = pos;
+            if (prefixByte != 0) {
+                SHORT_LE.set(dst, p, (short) (prefixByte | ('"' << 8)));
+                p += 2;
+            } else {
+                dst[p++] = '"';
+            }
+            long res = escapeCharsVector(scratch, len, dst, p);
+            if (res >= 0L) {
+                i = (int) res;
+                p += i;
+                if (i == len) {
+                    SHORT_LE.set(dst, p, (short) 0x3A22);
+                    pos = p + 2;
+                    return;
+                }
+                final int start = i;
+                i = scanCleanAscii(scratch, start, len);
+                if (i > start) {
+                    s.getBytes(start, i, dst, p);
+                    p += i - start;
+                }
+            } else {
+                finishVectorEscapedKey(scratch, len, p, res);
+                return;
+            }
+        } else {
+            i = scanCleanAscii(scratch, 0, len);
+            dst = buf;
+            p = pos;
+            if (prefixByte != 0) {
+                SHORT_LE.set(dst, p, (short) (prefixByte | ('"' << 8)));
+                p += 2;
+            } else {
+                dst[p++] = '"';
+            }
+            if (i == len) {
+                s.getBytes(0, len, dst, p);
+                p += len;
+                SHORT_LE.set(dst, p, (short) 0x3A22);
+                pos = p + 2;
+                return;
+            }
+            if (i > 0) {
+                s.getBytes(0, i, dst, p);
+                p += i;
+            }
+            pos = p;
+            finishEscapedKey(scratch, i, len);
+            return;
+        }
+        if (i == len) {
+            SHORT_LE.set(dst, p, (short) 0x3A22);
+            pos = p + 2;
+            return;
+        }
+        pos = p;
+        finishEscapedKey(scratch, i, len);
+    }
+
+    private void finishEscapedKey(char[] scratch, int i, int len) {
+        if (escapeWindow(scratch, i, len)) {
+            writeTwoBytes('"', ':');
+        } else {
+            int p = pos;
+            SHORT_LE.set(buf, p, (short) 0x3A22);
+            pos = p + 2;
+        }
+    }
+
+    private void finishVectorEscapedKey(char[] scratch, int len, int p, long res) {
+        int i = (int) ((res >>> 31) & 0x7FFF_FFFFL);
+        pos = p + (int) (res & 0x7FFF_FFFFL);
+        boolean vecEscaped = (res & (1L << 62)) != 0L;
+        if (i < len) {
+            vecEscaped |= escapeWindow(scratch, i, len);
+        }
+        if (vecEscaped) {
+            writeTwoBytes('"', ':');
+        } else {
+            int q = pos;
+            SHORT_LE.set(buf, q, (short) 0x3A22);
+            pos = q + 2;
+        }
+    }
+
+    private void writeJsonKeyLong(String s, int prefixByte) {
+        if (prefixByte != 0) writeByte(prefixByte);
+        writeJsonString(s);
+        writeByte(':');
     }
 
     /**

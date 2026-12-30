@@ -177,4 +177,78 @@ class JsonKeyCacheTest {
             pool.shutdownNow();
         }
     }
+
+    @Test
+    void writeJsonKeyAndExactSizeSwapHandleEdgeCases() {
+        String longKey = "k".repeat(9000) + "\"\\end";
+        String ctrlShort = "\u0000\u0001\u001f";
+        String ctrlLong = "prefix_0123456789_" + "\u0000\u0007\u001b\n\t\"\\";
+        String utf8Short = "café🚀";
+        String utf8Long = "telemetry.東京性能.metric_0123456789_🚀_café";
+        String unpaired = "bad_\ud800_surrogate_0123456789";
+
+        String[] keys = new String[]{
+                "",
+                "a",
+                "short_clean_15c",
+                "exact_16_chars!!",
+                "longer_clean_ascii_key_spanning_swar_threshold_0123456789",
+                ctrlShort,
+                ctrlLong,
+                utf8Short,
+                utf8Long,
+                unpaired,
+                longKey
+        };
+
+        // Direct ByteOutput.writeJsonKey with '{', ',', and 0 prefixes (small initial cap forces grow)
+        for (String key : keys) {
+            for (int prefix : new int[]{0, '{', ','}) {
+                ByteOutput actual = new ByteOutput(8);
+                actual.writeJsonKey(key, prefix);
+
+                ByteOutput expected = new ByteOutput(8);
+                if (prefix != 0) expected.writeByte(prefix);
+                expected.writeJsonString(key);
+                expected.writeByte(':');
+
+                assertArrayEquals(expected.toByteArray(), actual.toByteArray(),
+                        "writeJsonKey mismatch for len=" + key.length() + ", prefix=" + prefix);
+            }
+        }
+
+        // Full object serialization (uncached, shared KeyPrefixes, external map, exact-size bytes + overflow)
+        JqValue[] vals = new JqValue[keys.length];
+        java.util.LinkedHashMap<String, JqValue> extMap = new java.util.LinkedHashMap<>();
+        for (int i = 0; i < keys.length; i++) {
+            vals[i] = JqNumber.of(i);
+            extMap.put(keys[i], vals[i]);
+        }
+        JqObject obj = JqObject.ofArrays(keys, vals, keys.length);
+        JqObject mapObj = JqObject.of(extMap);
+        JqArray repeated = JqArray.of(obj, JqObject.ofArrays(keys, vals, keys.length), obj);
+
+        byte[] expectedObjBytes = obj.toJsonString().getBytes(StandardCharsets.UTF_8);
+        assertArrayEquals(expectedObjBytes, JqValues.serializeToBytes(obj));
+        JqValues.SerializedBytes sbObj = JqValues.serializeToByteOutput(obj);
+        assertArrayEquals(expectedObjBytes,
+                java.util.Arrays.copyOf(sbObj.data(), sbObj.length()));
+        assertArrayEquals(expectedObjBytes, JqValues.serializeToBytes(mapObj));
+        assertArrayEquals(repeated.toJsonString().getBytes(StandardCharsets.UTF_8),
+                JqValues.serializeToBytes(repeated));
+
+        // Parsed document with estimatedSizeInBytes > 1 exercising swapBufferExact + parkOnFirstGrow spill
+        StringBuilder raw = new StringBuilder("{\"k0\":\"v0\"");
+        for (int i = 1; i <= 40; i++) {
+            raw.append(",\"non_interned_parsed_key_").append(System.nanoTime()).append('_').append(i)
+                    .append("\":\"line\\n\\u0000café").append(i).append('"');
+        }
+        raw.append('}');
+        JqValue parsed = JqValues.parse(raw.toString().getBytes(StandardCharsets.UTF_8));
+        assertEquals(parsed.toJsonString(),
+                new String(JqValues.serializeToBytes(parsed), StandardCharsets.UTF_8));
+        JqValues.SerializedBytes parsedOut = JqValues.serializeToByteOutput(parsed);
+        assertEquals(parsed.toJsonString(),
+                new String(parsedOut.data(), 0, parsedOut.length(), StandardCharsets.UTF_8));
+    }
 }

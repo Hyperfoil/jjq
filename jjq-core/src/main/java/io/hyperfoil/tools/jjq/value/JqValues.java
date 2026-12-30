@@ -76,36 +76,42 @@ public final class JqValues {
         }
     }
 
-    /** Lazily computed {@code ""key":"} form (see class note above). */
+    /** Lazily computed {@code "\"key\":"} form (see class note above). */
     private static String jsonKeyOf(InternSlot slot) {
         String j = slot.jsonKey;
-        if (j == null) {
-            j = buildJsonKey(slot.key);
-            slot.jsonKey = j;
-        }
+        return j != null ? j : initJsonKey(slot);
+    }
+
+    private static String initJsonKey(InternSlot slot) {
+        String j = buildJsonKey(slot.key);
+        slot.jsonKey = j;
         return j;
     }
 
     /** Lazily computed UTF-8 bytes of {@link #jsonKeyOf}. */
     private static byte[] jsonKeyBytesOf(InternSlot slot) {
         byte[] b = slot.jsonKeyBytes;
-        if (b == null) {
-            b = jsonKeyOf(slot).getBytes(java.nio.charset.StandardCharsets.UTF_8);
-            slot.jsonKeyBytes = b;
-        }
+        return b != null ? b : initJsonKeyBytes(slot);
+    }
+
+    private static byte[] initJsonKeyBytes(InternSlot slot) {
+        byte[] b = jsonKeyOf(slot).getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        slot.jsonKeyBytes = b;
         return b;
     }
 
     /** Lazily computed UTF-8 bytes of {@code ,"key":} for subsequent fields. */
     private static byte[] commaJsonKeyBytesOf(InternSlot slot) {
         byte[] b = slot.commaJsonKeyBytes;
-        if (b == null) {
-            byte[] base = jsonKeyBytesOf(slot);
-            b = new byte[base.length + 1];
-            b[0] = ',';
-            System.arraycopy(base, 0, b, 1, base.length);
-            slot.commaJsonKeyBytes = b;
-        }
+        return b != null ? b : initCommaJsonKeyBytes(slot);
+    }
+
+    private static byte[] initCommaJsonKeyBytes(InternSlot slot) {
+        byte[] base = jsonKeyBytesOf(slot);
+        byte[] b = new byte[base.length + 1];
+        b[0] = ',';
+        System.arraycopy(base, 0, b, 1, base.length);
+        slot.commaJsonKeyBytes = b;
         return b;
     }
 
@@ -290,10 +296,10 @@ public final class JqValues {
             int s = (hash + probe) & INTERN_MASK;
             InternSlot slot = INTERN_SLOTS[s];
             if (slot == null) {
-                InternSlot newSlot = createInternSlot(name, hash);
-                INTERN_SLOTS[s] = newSlot;
-                if (l1 != null) storeL1(l1, hash, newSlot); // promote to L1
-                return name;
+                InternSlot resolved = reuseOrCreateJsonKeySlot(name, hash);
+                INTERN_SLOTS[s] = resolved;
+                if (l1 != null) storeL1(l1, hash, resolved); // promote to L1
+                return resolved.key;
             }
             if (name.equals(slot.key)) {
                 if (l1 != null) storeL1(l1, hash, slot); // promote to L1
@@ -302,10 +308,42 @@ public final class JqValues {
         }
         // All probes occupied — evict first slot
         int s = hash & INTERN_MASK;
-        InternSlot newSlot = createInternSlot(name, hash);
-        INTERN_SLOTS[s] = newSlot;
-        if (l1 != null) storeL1(l1, hash, newSlot); // promote to L1
-        return name;
+        InternSlot resolved = reuseOrCreateJsonKeySlot(name, hash);
+        INTERN_SLOTS[s] = resolved;
+        if (l1 != null) storeL1(l1, hash, resolved); // promote to L1
+        return resolved.key;
+    }
+
+    /**
+     * Look up {@code name} in the 16K-slot {@link #JSON_KEY_SLOTS} table before
+     * creating a fresh {@link InternSlot}, populating {@link #JSON_KEY_SLOTS} on
+     * insert. Reuses canonical {@code String} instances and lazily built serialized
+     * key bytes when a key was evicted from the smaller 4K {@link #INTERN_SLOTS}.
+     */
+    private static InternSlot reuseOrCreateJsonKeySlot(String name, int hash) {
+        int hc = name.hashCode();
+        int b = (mix(hc) & JSON_KEY_BUCKET_MASK) << 1;
+        InternSlot s0 = JSON_KEY_SLOTS[b];
+        if (s0 == null) {
+            InternSlot created = createInternSlot(name, hash);
+            JSON_KEY_SLOTS[b] = created;
+            return created;
+        }
+        if (s0.hash == hash && s0.key.hashCode() == hc && s0.key.equals(name)) {
+            return s0;
+        }
+        InternSlot s1 = JSON_KEY_SLOTS[b + 1];
+        if (s1 == null) {
+            InternSlot created = createInternSlot(name, hash);
+            JSON_KEY_SLOTS[b + 1] = created;
+            return created;
+        }
+        if (s1.hash == hash && s1.key.hashCode() == hc && s1.key.equals(name)) {
+            return s1;
+        }
+        InternSlot created = createInternSlot(name, hash);
+        JSON_KEY_SLOTS[b + (hash & 1)] = created;
+        return created;
     }
 
     static boolean hasUnpairedSurrogate(String name) {
@@ -335,33 +373,59 @@ public final class JqValues {
         return new InternSlot(name, qlen > 24 ? keyBytes : null, hash, w0, w1, wLast, byteLength);
     }
 
-    private static InternSlot findJsonKeySlot(String key) {
-        int b = (mix(key.hashCode()) & JSON_KEY_BUCKET_MASK) << 1;
-        InternSlot s0 = JSON_KEY_SLOTS[b];
-        if (s0 != null && s0.key == key) return s0;
-        InternSlot s1 = JSON_KEY_SLOTS[b + 1];
-        if (s1 != null && s1.key == key) return s1;
-        // Content-equality fallback for non-interned keys (e.g., application/GraalJS
-        // JqObject.ofArrays() or re-interned strings): hits in O(1) within the same
-        // cache line without hashKeyString, ThreadLocal, INTERN_SLOTS, or table writes.
-        if (s0 != null && s0.key.equals(key)) return s0;
-        if (s1 != null && s1.key.equals(key)) return s1;
-        return findJsonKeySlotSlow(key, b, s0, s1);
+    private static void storeJsonKeySlot(int strHash, int hash, InternSlot slot) {
+        int jb = (mix(strHash) & JSON_KEY_BUCKET_MASK) << 1;
+        if (JSON_KEY_SLOTS[jb] == null) {
+            JSON_KEY_SLOTS[jb] = slot;
+        } else if (JSON_KEY_SLOTS[jb + 1] == null) {
+            JSON_KEY_SLOTS[jb + 1] = slot;
+        } else {
+            JSON_KEY_SLOTS[jb + (hash & 1)] = slot;
+        }
     }
 
-    private static InternSlot findJsonKeySlotSlow(String key, int b, InternSlot s0, InternSlot s1) {
+    private static InternSlot findJsonKeySlot(String key) {
+        int hc = key.hashCode();
+        int b = (mix(hc) & JSON_KEY_BUCKET_MASK) << 1;
+        InternSlot s0 = JSON_KEY_SLOTS[b];
+        if (s0 == null) return null;
+        if (s0.key == key) return s0;
+        InternSlot s1 = JSON_KEY_SLOTS[b + 1];
+        if (s1 != null && s1.key == key) return s1;
+        // Content-equality fallback for non-interned copies (e.g., application/GraalJS
+        // JqObject.ofArrays() or keys evicted from INTERN_SLOTS) kept out-of-line from
+        // the identity fast path so String.equals does not bloat the hot caller.
+        return findJsonKeySlotEquals(key, hc, s0, s1);
+    }
+
+    private static InternSlot findJsonKeySlotEquals(String key, int hc, InternSlot s0, InternSlot s1) {
+        if (s0.key.hashCode() == hc && s0.key.equals(key)) return s0;
+        if (s1 != null && s1.key.hashCode() == hc && s1.key.equals(key)) return s1;
+        return null;
+    }
+
+    /**
+     * Fallback for the public {@link #internedJsonKey(String)} API: if an interned
+     * key is still live in {@link #INTERN_L1} or {@link #INTERN_SLOTS} after being
+     * evicted from {@link #JSON_KEY_SLOTS} by a 3-way bucket collision, recover it
+     * and refresh {@link #JSON_KEY_SLOTS}. Internal serializers call
+     * {@link #findJsonKeySlot(String)} directly so misses fall back immediately to
+     * direct escaping without probing {@link #INTERN_SLOTS}.
+     */
+    private static InternSlot findJsonKeySlotInIntern(String key) {
+        if (key.length() > INTERN_MAX_KEY_LEN) return null;
         int hash = hashKeyString(key);
         InternSlot[] l1 = internL1();
         if (l1 != null) {
             int l1b = (hash & L1_BUCKET_MASK) << 1;
             InternSlot c0 = l1[l1b];
             if (c0 != null && (c0.key == key || c0.key.equals(key))) {
-                storeJsonKeySlot(b, s0, s1, c0);
+                storeJsonKeySlot(key.hashCode(), hash, c0);
                 return c0;
             }
             InternSlot c1 = l1[l1b + 1];
             if (c1 != null && (c1.key == key || c1.key.equals(key))) {
-                storeJsonKeySlot(b, s0, s1, c1);
+                storeJsonKeySlot(key.hashCode(), hash, c1);
                 return c1;
             }
         }
@@ -371,24 +435,11 @@ public final class JqValues {
             if (slot == null) break;
             if (slot.key == key || slot.key.equals(key)) {
                 if (l1 != null) storeL1(l1, hash, slot);
-                storeJsonKeySlot(b, s0, s1, slot);
+                storeJsonKeySlot(key.hashCode(), hash, slot);
                 return slot;
             }
         }
         return null;
-    }
-
-    private static void storeJsonKeySlot(int b, InternSlot s0, InternSlot s1, InternSlot slot) {
-        if (s0 == null) {
-            JSON_KEY_SLOTS[b] = slot;
-        } else if (s1 == null) {
-            JSON_KEY_SLOTS[b + 1] = slot;
-        } else {
-            int victim = b + (slot.hash & 1);
-            if (JSON_KEY_SLOTS[victim] != slot) {
-                JSON_KEY_SLOTS[victim] = slot;
-            }
-        }
     }
 
     /**
@@ -405,6 +456,19 @@ public final class JqValues {
      * @return the pre-computed {@code "\"key\":"} string, or {@code null} on miss
      */
     public static String internedJsonKey(String key) {
+        InternSlot slot = findJsonKeySlot(key);
+        if (slot == null) {
+            slot = findJsonKeySlotInIntern(key);
+        }
+        return slot != null ? jsonKeyOf(slot) : null;
+    }
+
+    /**
+     * Fast-path lookup of the pre-computed {@code "\"key\":"} form backed solely by
+     * {@link #JSON_KEY_SLOTS} (no {@link #INTERN_SLOTS} probe on miss). Used by
+     * internal String/char serializers that immediately fall back to direct escaping.
+     */
+    static String internedJsonKeyFast(String key) {
         InternSlot slot = findJsonKeySlot(key);
         return slot != null ? jsonKeyOf(slot) : null;
     }
@@ -1330,12 +1394,20 @@ public final class JqValues {
         int estimate = value.estimatedSizeInBytes();
         if (estimate > 1) {
             // Known size — allocate exact buffer so exact-fit inputs return
-            // zero-copy. If output expands slightly or a speculative write
-            // reservation overshoots, forExactSize() parks the primary buffer
-            // and spills the tail into a small buffer instead of doubling 2x.
-            ByteOutput out = ByteOutput.forExactSize(estimate);
-            value.appendToBytes(out);
-            return out.toByteArray();
+            // zero-copy, while borrowing the pooled ByteOutput's warm charScratch.
+            // If output expands slightly or a speculative write reservation
+            // overshoots, parkOnFirstGrow parks the primary buffer and spills
+            // the tail into a small buffer instead of doubling 2x.
+            byte[] target = new byte[estimate];
+            ByteOutput out = BYTE_SERIALIZER_BUFFER.acquireExclusive();
+            byte[] saved = out.swapBufferExact(target);
+            try {
+                value.appendToBytes(out);
+                return out.toByteArray();
+            } finally {
+                out.restoreBuffer(saved);
+                BYTE_SERIALIZER_BUFFER.releaseExclusive(out);
+            }
         }
         int hint = structuralSizeHint(value);
         if (hint > SERIALIZE_BUFFER_MAX_RETAINED) {
@@ -1420,10 +1492,19 @@ public final class JqValues {
         }
         int estimate = value.estimatedSizeInBytes();
         if (estimate > 1) {
-            // Known size — allocate buffer with headroom to avoid near-exact 2x doubling
-            ByteOutput out = new ByteOutput(new byte[withSerializeHeadroom(estimate)]);
-            value.appendToBytes(out);
-            return new SerializedBytes(out.buf, out.pos);
+            // Known size — allocate buffer with headroom while reusing the pooled
+            // ByteOutput's warm charScratch so every parsed-document serialization
+            // avoids allocating and zeroing a throwaway 16 KB char[8192].
+            byte[] target = new byte[withSerializeHeadroom(estimate)];
+            ByteOutput out = BYTE_SERIALIZER_BUFFER.acquireExclusive();
+            byte[] saved = out.swapBuffer(target);
+            try {
+                value.appendToBytes(out);
+                return new SerializedBytes(out.buf, out.pos);
+            } finally {
+                out.restoreBuffer(saved);
+                BYTE_SERIALIZER_BUFFER.releaseExclusive(out);
+            }
         }
         int hint = structuralSizeHint(value);
         if (hint > SERIALIZE_BUFFER_INIT) {
@@ -6670,11 +6751,12 @@ public final class JqValues {
             return slot.key;
         }
         String result = new String(data, start, keyLen, java.nio.charset.StandardCharsets.UTF_8);
-        result.hashCode();
+        int hc = result.hashCode();
         int storeSlot = firstEmpty >= 0 ? firstEmpty : (hash & INTERN_MASK);
         // keyBytes is only ever read for keys > 24 bytes (w0 + keyLen uniquely identify < 8 bytes).
         InternSlot newSlot = new InternSlot(result, null, hash, w0, 0L, 0L, keyLen);
         INTERN_SLOTS[storeSlot] = newSlot;
+        storeJsonKeySlot(hc, hash, newSlot);
         if (l1 != null) storeL1(l1, hash, newSlot);
         return result;
     }
@@ -6735,12 +6817,13 @@ public final class JqValues {
         }
 
         String result = new String(data, start, keyLen, java.nio.charset.StandardCharsets.UTF_8);
-        result.hashCode();
+        int hc = result.hashCode();
         int storeSlot = firstEmpty >= 0 ? firstEmpty : (hash & INTERN_MASK);
         // keyBytes is only needed for keys > 24 bytes (w0 + w1 + wLast + keyLen uniquely identify 8..24 bytes).
         byte[] storedBytes = keyLen > 24 ? java.util.Arrays.copyOfRange(data, start, end) : null;
         InternSlot newSlot = new InternSlot(result, storedBytes, hash, w0, w1, wLast, keyLen);
         INTERN_SLOTS[storeSlot] = newSlot;
+        storeJsonKeySlot(hc, hash, newSlot);
         if (l1 != null) storeL1(l1, hash, newSlot);
         return result;
     }
