@@ -1232,6 +1232,84 @@ class JqDocumentCompactSerializeTest {
         }
     }
 
+    @Test
+    void widenedShortScalarFieldBoundaries376() throws Exception {
+        // 1. Key-length boundaries across the 16-byte stepped ladder (<=5, 6..13, 14..29, 30..45,
+        //    46..61, 62..77, >77) interleaved with short/medium/long string & number values and
+        //    branchless null/false/true literals (verifying appendSingleCleanScalarField fallback
+        //    and immediate re-entry into appendShortScalarFields).
+        int[] keyLens = {0, 1, 5, 6, 13, 14, 29, 30, 45, 46, 61, 62, 65, 76, 77, 78, 80, 128};
+        int[] strLens = {0, 1, 5, 6, 13, 14, 29, 30, 45, 46, 61, 62, 76, 77, 78, 79, 80, 200};
+        StringBuilder sb = new StringBuilder("{ ");
+        int idx = 0;
+        for (int kl : keyLens) {
+            String key = kl == 0 ? "" : (kl <= 3 ? "k".repeat(kl) : "k".repeat(kl - 3) + String.format("%03d", idx));
+            if (idx > 0) sb.append(", ");
+            sb.append('"').append(key).append("\": ");
+            int sl = strLens[idx % strLens.length];
+            sb.append('"').append("v".repeat(sl)).append('"');
+            idx++;
+        }
+        // Pair 61-, 62-, 77-, and 78-byte keys with every string length boundary and literal
+        for (int kl : new int[]{61, 62, 77, 78}) {
+            for (int sl : strLens) {
+                sb.append(", \"").append("p".repeat(kl - 4)).append(String.format("%04d", idx)).append("\": ")
+                  .append('"').append("w".repeat(sl)).append('"');
+                idx++;
+            }
+            sb.append(", \"").append("n".repeat(kl - 4)).append(String.format("%04d", idx++)).append("\": null");
+            sb.append(", \"").append("f".repeat(kl - 4)).append(String.format("%04d", idx++)).append("\": false");
+            sb.append(", \"").append("t".repeat(kl - 4)).append(String.format("%04d", idx++)).append("\": true");
+        }
+        // Canonical number boundaries across 7, 8, 15, 16, 31, 32, 47, 48, 63, 64, 78, 79, 80 bytes
+        int[] numLens = {1, 7, 8, 15, 16, 31, 32, 47, 48, 63, 64, 78, 79, 80};
+        for (int nl : numLens) {
+            String num = nl == 1 ? "9" : (nl <= 18 ? "1" + "3".repeat(nl - 1) : "0." + "0".repeat(nl - 3) + "7");
+            sb.append(", \"").append("d".repeat(60)).append(String.format("%04d", idx++)).append("\": ").append(num);
+        }
+        // Short key followed by every non-short value type (exercises key-slack write rollback on break)
+        sb.append(", \"s1\": \"ok\", \"esc\": \"line1\\nline2\", \"s2\": 42")
+          .append(", \"noncanon\": 1.0, \"s3\": true, \"obj\": { \"a\": 1, \"b\": \"two\" }")
+          .append(", \"s4\": false, \"arr\": [ 1, 2, 3 ], \"s5\": null")
+          .append(", \"longval\": \"").append("L".repeat(140)).append("\", \"afterlong\": 99 }");
+
+        byte[] raw = utf8(sb.toString());
+        JqDocument doc = JqValues.parseDocumentStrict(raw, ParseOptions.defaults());
+        assertFalse(doc.compactLayout);
+        assertEquals(JqDocument.KEYS_CLEAN, doc.cleanKeysState);
+        assertAllSerializationApisMatch(doc, doc.toJqValue(), "widened-376-matrix");
+
+        // 2. Near-EOF dataSafe (= data.length - 80) and dstSafe (= dst.length - 160) boundaries
+        String[] boundaryDocs = {
+                "{ \"k\": 1 }",
+                "{ \"" + "a".repeat(77) + "\": \"" + "b".repeat(77) + "\" }",
+                "{ \"" + "a".repeat(77) + "\": \"" + "b".repeat(77) + "\", \"" + "c".repeat(77) + "\": \"" + "d".repeat(77) + "\" }",
+                "{ \"" + "e".repeat(78) + "\": null, \"" + "f".repeat(77) + "\": false, \"" + "g".repeat(65) + "\": true }",
+                "{ \"a\": 1, \"" + "h".repeat(77) + "\": \"" + "z".repeat(80) + "\", \"b\": 2 }"
+        };
+        for (String json : boundaryDocs) {
+            JqDocument bdoc = JqValues.parseDocument(utf8(json));
+            assertFalse(bdoc.compactLayout);
+            byte[] expected = JqValues.serializeToBytes(bdoc.toJqValue());
+            assertAllSerializationApisMatch(bdoc, bdoc.toJqValue(), "boundary-376");
+            int[] caps = {1, 79, 80, 81, 159, 160, 161,
+                    expected.length - 161, expected.length - 160, expected.length - 159,
+                    expected.length - 1, expected.length, expected.length + 160};
+            for (int cap : caps) {
+                if (cap <= 0) continue;
+                ByteOutput exact = ByteOutput.forExactSize(cap);
+                bdoc.toLazyJqValue().appendToBytes(exact);
+                assertArrayEquals(expected, exact.toByteArray(), "exact-376 cap=" + cap);
+                if (cap >= expected.length) {
+                    assertNull(exact.overflowHead, "exact-fit must not overflow at cap=" + cap);
+                }
+                ByteOutput plain = new ByteOutput(new byte[cap]);
+                bdoc.toLazyJqValue().appendToBytes(plain);
+                assertArrayEquals(expected, plain.toByteArray(), "plain-376 cap=" + cap);
+            }
+        }
+    }
+
     private static byte[] concat(byte[]... parts) {
         int total = 0;
         for (byte[] p : parts) total += p.length;
