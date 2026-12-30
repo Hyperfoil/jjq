@@ -211,6 +211,131 @@ final class TapeParser {
         return Integer.MIN_VALUE;
     }
 
+    /**
+     * Loop-free SWAR fast path for RFC 8259 number scanning shared by lenient
+     * and strict modes (issue #376). Handles 1..16 integer digits, optional
+     * 1..15 fraction digits, and optional 1..3 exponent digits (max token
+     * length 38 bytes, max absolute scale 1014) with zero loops (eliminating
+     * C2 strip-mining, register spills, and variable-length exit-branch
+     * mispredictions) and extracts the terminating delimiter and last fraction
+     * digit directly from the loaded 8-byte word.
+     *
+     * <p>Returns:
+     * <ul>
+     *   <li>{@code >= 0}: canonical number ending at {@code res}</li>
+     *   <li>{@code < 0, != Integer.MIN_VALUE}: valid non-canonical number ending
+     *       at {@code ~res} (caller marks dirty if {@code compactLayout})</li>
+     *   <li>{@code Integer.MIN_VALUE}: fallback to slow scalar scanner
+     *       (near EOF, &gt; 16 digits, &gt; 3 exponent digits, NaN/Infinity,
+     *       leading-zero integer, or invalid syntax)</li>
+     * </ul>
+     */
+    private static int scanNumberFast(byte[] d, int start, int end) {
+        int p = start;
+        if (p + 9 > end) return Integer.MIN_VALUE;
+        byte b = d[p];
+        if (b == '-') {
+            p++;
+            if (p + 9 > end) return Integer.MIN_VALUE;
+            b = d[p];
+        }
+        int intStart = p;
+        byte next;
+        if (b == '0') {
+            p++;
+            next = d[p];
+        } else if (Integer.compareUnsigned(b - '1', 8) <= 0) {
+            p++;
+            long w = SwarUtil.loadLong(d, p);
+            long nonDigit = SwarUtil.nonDigitMask(w);
+            if (nonDigit != 0) {
+                int shift = Long.numberOfTrailingZeros(nonDigit) & ~7;
+                p += shift >>> 3;
+                next = (byte) (w >>> shift);
+            } else {
+                p += 8;
+                if (p + 8 > end) return Integer.MIN_VALUE;
+                w = SwarUtil.loadLong(d, p);
+                nonDigit = SwarUtil.nonDigitMask(w);
+                if (nonDigit == 0) return Integer.MIN_VALUE;
+                int shift = Long.numberOfTrailingZeros(nonDigit) & ~7;
+                p += shift >>> 3;
+                next = (byte) (w >>> shift);
+            }
+        } else {
+            return Integer.MIN_VALUE;
+        }
+        int intDigits = p - intStart;
+        if (next == ',' || next == '}' || next == ']') {
+            return p; // intDigits <= 16 <= 21, always canonical
+        }
+        if (next == '.') {
+            int fracStart = p + 1;
+            if (fracStart + 8 > end) return Integer.MIN_VALUE;
+            long w = SwarUtil.loadLong(d, fracStart);
+            long nonDigit = SwarUtil.nonDigitMask(w);
+            int fracDigits;
+            byte lastFrac;
+            if (nonDigit != 0) {
+                int shift = Long.numberOfTrailingZeros(nonDigit) & ~7;
+                fracDigits = shift >>> 3;
+                if (fracDigits == 0) return Integer.MIN_VALUE;
+                p = fracStart + fracDigits;
+                next = (byte) (w >>> shift);
+                lastFrac = (byte) (w >>> (shift - 8));
+            } else {
+                int p2 = fracStart + 8;
+                if (p2 + 8 > end) return Integer.MIN_VALUE;
+                long w2 = SwarUtil.loadLong(d, p2);
+                nonDigit = SwarUtil.nonDigitMask(w2);
+                if (nonDigit == 0) return Integer.MIN_VALUE;
+                int shift = Long.numberOfTrailingZeros(nonDigit) & ~7;
+                int adv2 = shift >>> 3;
+                fracDigits = 8 + adv2;
+                p = p2 + adv2;
+                next = (byte) (w2 >>> shift);
+                lastFrac = adv2 == 0 ? (byte) (w >>> 56) : (byte) (w2 >>> (shift - 8));
+            }
+            if (next == ',' || next == '}' || next == ']' || next <= ' ') {
+                // fracDigits <= 15 <= 20, so the non-canonical check reduces to:
+                if (lastFrac == '0' || (intDigits > 7 && intDigits + fracDigits <= 15)) {
+                    return ~p;
+                }
+                return p;
+            }
+            if (next == 'e' || next == 'E') {
+                return scanExponentFast(d, p + 1, end);
+            }
+            return Integer.MIN_VALUE;
+        }
+        if (next <= ' ') {
+            return p; // intDigits <= 16 <= 21, always canonical
+        }
+        if (next == 'e' || next == 'E') {
+            return scanExponentFast(d, p + 1, end);
+        }
+        return Integer.MIN_VALUE;
+    }
+
+    private static int scanExponentFast(byte[] d, int ep, int end) {
+        if (ep + 9 > end) return Integer.MIN_VALUE;
+        byte sign = d[ep];
+        if (sign == '+' || sign == '-') {
+            ep++;
+        }
+        long w = SwarUtil.loadLong(d, ep);
+        long nonDigit = SwarUtil.nonDigitMask(w);
+        if (nonDigit == 0) return Integer.MIN_VALUE;
+        int shift = Long.numberOfTrailingZeros(nonDigit) & ~7;
+        int eDigits = shift >>> 3;
+        if (eDigits == 0 || eDigits > 3) return Integer.MIN_VALUE;
+        byte next = (byte) (w >>> shift);
+        if (next == ',' || next == '}' || next == ']' || next <= ' ') {
+            return ~(ep + eDigits); // exponent numbers are always non-canonical
+        }
+        return Integer.MIN_VALUE;
+    }
+
     private static int scanNumberLenient(byte[] d, int p, int end) {
         while (p < end) {
             byte c = d[p];
@@ -264,6 +389,7 @@ final class TapeParser {
         final boolean loneReplace;
         final int maxNumberLength;
         final int maxNumberScale;
+        final boolean fastStrictNumber;
         final int maxStringLength;
         final int maxKeyLength;
         final int maxDirty;
@@ -315,6 +441,10 @@ final class TapeParser {
             this.loneReplace = loneReplace;
             this.maxNumberLength = maxNumberLength;
             this.maxNumberScale = maxNumberScale;
+            // scanNumberFast accepts at most 38 bytes (sign + 16 int + '.' + 15 frac + 'e' + sign + 3 exp)
+            // and absolute scale at most 15 + 999 = 1014.
+            this.fastStrictNumber = (maxNumberLength < 0 || maxNumberLength >= 38)
+                    && (maxNumberScale < 0 || maxNumberScale >= 1014);
             this.maxStringLength = maxStringLength;
             this.maxKeyLength = maxKeyLength;
             this.maxDirty = Math.max(64, length >>> 5);
@@ -1570,6 +1700,23 @@ final class TapeParser {
          * {@code TAG_NUMBER}.
          */
         private int scanNumberStrict(int p, int numTapeIdx) {
+            if (fastStrictNumber) {
+                int res = scanNumberFast(d, p, end);
+                if (res >= 0) return res;
+                return finishNumberStrict(p, res, numTapeIdx);
+            }
+            return scanNumberStrictSlow(p, numTapeIdx);
+        }
+
+        private int finishNumberStrict(int start, int res, int numTapeIdx) {
+            if (res != Integer.MIN_VALUE) {
+                if (compactLayout) markDirty(numTapeIdx, false);
+                return res;
+            }
+            return scanNumberStrictSlow(start, numTapeIdx);
+        }
+
+        private int scanNumberStrictSlow(int p, int numTapeIdx) {
             final byte[] d = this.d;
             final int end = this.end;
             final int start = p;
@@ -1648,6 +1795,20 @@ final class TapeParser {
          * {@code TAG_NUMBER}.
          */
         private int scanNumberLenient(int start, int numTapeIdx) {
+            int res = scanNumberFast(d, start, end);
+            if (res >= 0) return res;
+            return finishNumberLenient(start, res, numTapeIdx);
+        }
+
+        private int finishNumberLenient(int start, int res, int numTapeIdx) {
+            if (res != Integer.MIN_VALUE) {
+                if (compactLayout) markDirty(numTapeIdx, false);
+                return res;
+            }
+            return scanNumberLenientSlow(start, numTapeIdx);
+        }
+
+        private int scanNumberLenientSlow(int start, int numTapeIdx) {
             final byte[] d = this.d;
             final int end = this.end;
             int p = start;
@@ -1671,36 +1832,26 @@ final class TapeParser {
             int intDigits = p - intStart;
             if (p < end) {
                 byte next = d[p];
-                if (next == ',' || next == '}' || next == ']') {
-                    if (intDigits > 21) {
-                        if (compactLayout) markDirty(numTapeIdx, false);
-                        return ~p;
-                    }
-                    return p;
-                }
-                if (next == '.') {
-                    p++;
-                    int fracStart = p;
-                    while (p < end && Integer.compareUnsigned(d[p] - '0', 9) <= 0) p++;
-                    int fracDigits = p - fracStart;
-                    if (fracDigits > 0 && (p >= end || d[p] == ',' || d[p] == '}' || d[p] == ']' || d[p] <= ' ')) {
-                        int total = intDigits + fracDigits;
-                        if (d[p - 1] == '0' || (total <= 15 ? intDigits > 7 : fracDigits > 20)) {
-                            if (compactLayout) markDirty(numTapeIdx, false);
-                            return ~p;
+                if (next != ',' && next != '}' && next != ']') {
+                    if (next == '.') {
+                        int fracStart = p + 1;
+                        p = fracStart;
+                        while (p < end && Integer.compareUnsigned(d[p] - '0', 9) <= 0) p++;
+                        int fracDigits = p - fracStart;
+                        if (fracDigits > 0 && (p >= end || d[p] == ',' || d[p] == '}' || d[p] == ']' || d[p] <= ' ')) {
+                            int total = intDigits + fracDigits;
+                            if (d[p - 1] == '0' || (total <= 15 ? intDigits > 7 : fracDigits > 20)) {
+                                if (compactLayout) markDirty(numTapeIdx, false);
+                                return ~p;
+                            }
+                            return p;
                         }
-                        return p;
+                        return ~finishNonCanonicalLenientNumber(start, numTapeIdx);
                     }
-                    return ~finishNonCanonicalLenientNumber(start, numTapeIdx);
-                }
-                if (next <= ' ') {
-                    if (intDigits > 21) {
-                        if (compactLayout) markDirty(numTapeIdx, false);
-                        return ~p;
+                    if (next > ' ') {
+                        return ~finishNonCanonicalLenientNumber(start, numTapeIdx);
                     }
-                    return p;
                 }
-                return ~finishNonCanonicalLenientNumber(start, numTapeIdx);
             }
             if (intDigits > 21) {
                 if (compactLayout) markDirty(numTapeIdx, false);

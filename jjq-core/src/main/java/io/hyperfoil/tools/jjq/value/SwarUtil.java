@@ -155,8 +155,24 @@ final class SwarUtil {
      * digits {@code '0'..'9'}.
      */
     static boolean isEightDigits(long word) {
-        return (((word + 0x4646464646464646L) | (word - 0x3030303030303030L))
-                & 0x8080808080808080L) == 0;
+        return nonDigitMask(word) == 0;
+    }
+
+    /**
+     * Return a bitmask whose lowest set bit identifies the first non-digit
+     * byte ({@code < '0'} or {@code > '9'}) in little-endian {@code word},
+     * or {@code 0} when all 8 bytes are ASCII digits.
+     *
+     * <p>For every leading digit byte ({@code 0x30..0x39}), both {@code b + 0x46}
+     * ({@code 0x76..0x7F}) and {@code b - 0x30} ({@code 0x00..0x09}) clear bit 7
+     * with zero carry/borrow into the next lane. For the first non-digit byte
+     * (all 246 remaining values in {@code 0x00..0xFF}), at least one of those two
+     * operations sets bit 7, so {@code Long.numberOfTrailingZeros(mask) >>> 3}
+     * gives the exact leading digit count in {@code [0..7]}.</p>
+     */
+    static long nonDigitMask(long word) {
+        return ((word + 0x4646464646464646L) | (word - 0x3030303030303030L))
+                & 0x8080808080808080L;
     }
 
     /**

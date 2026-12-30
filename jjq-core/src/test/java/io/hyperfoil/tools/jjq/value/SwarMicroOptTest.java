@@ -375,4 +375,120 @@ class SwarMicroOptTest {
             assertArrayEquals(mix.getBytes(StandardCharsets.UTF_8), o3.toByteArray(), () -> "writeUTF8 cap=" + cap);
         }
     }
+
+    // -------------------------------------------------------------------------
+    // SwarUtil.nonDigitMask and TapeParser SWAR number scanner (issue #376)
+    // -------------------------------------------------------------------------
+
+    @Test
+    void nonDigitMaskExactAcrossAllBytesAndLanes() {
+        byte[] buf = new byte[8];
+        for (byte fill : new byte[]{'0', '5', '9'}) {
+            for (int lane = 0; lane < 8; lane++) {
+                final int laneIdx = lane;
+                for (int b = 0; b < 256; b++) {
+                    final int bv = b;
+                    Arrays.fill(buf, fill);
+                    buf[lane] = (byte) b;
+                    // Put arbitrary trailing non-digits after lane to verify earlier lanes are unaffected
+                    for (int t = lane + 1; t < 8; t++) {
+                        buf[t] = (byte) ((t * 73) & 0xFF);
+                    }
+                    long w = SwarUtil.loadLong(buf, 0);
+                    long mask = SwarUtil.nonDigitMask(w);
+                    if (b >= '0' && b <= '9') {
+                        int firstAfter = 8;
+                        for (int t = lane + 1; t < 8; t++) {
+                            int tb = buf[t] & 0xFF;
+                            if (tb < '0' || tb > '9') {
+                                firstAfter = t;
+                                break;
+                            }
+                        }
+                        if (firstAfter == 8) {
+                            assertEquals(0L, mask, () -> "expected 0 mask at lane=" + laneIdx);
+                        } else {
+                            assertNotEquals(0L, mask);
+                            assertEquals(firstAfter, Long.numberOfTrailingZeros(mask) >>> 3);
+                        }
+                    } else {
+                        assertNotEquals(0L, mask,
+                                () -> "missed non-digit 0x" + Integer.toHexString(bv) + " at lane=" + laneIdx);
+                        assertEquals(laneIdx, Long.numberOfTrailingZeros(mask) >>> 3,
+                                () -> "wrong index for 0x" + Integer.toHexString(bv) + " at lane=" + laneIdx);
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    void tapeParserSwarNumbersMatchEagerLenientAndStrictAcrossBoundaries() {
+        String[] validNumbers = {
+                "0", "-0", "1", "-1", "42", "-99",
+                "1234567", "12345678", "123456789",                     // 7, 8, 9 digits
+                "123456789012345", "1234567890123456",                  // 15, 16 digits
+                "12345678901234567", "123456789012345678901",           // 17, 21 digits (canon limit)
+                "1234567890123456789012", "-123456789012345678901234",  // >21 digits (non-canon)
+                "0.0", "-0.0", "0.5", "0.1234567", "0.12345678",        // frac 1, 7, 8 digits
+                "0.12345670", "0.123456780", "0.123456789012345",       // trailing '0' & 15 frac digits
+                "0.1234567890123450", "0.1234567890123456",             // 16 frac digits
+                "0.123456789012345678901",                              // >20 frac digits
+                "1234567.1", "12345678.1", "12345678.1234567",          // intDigits 7 vs 8, total <= 15
+                "12345678.12345678",                                    // total 16 (>15)
+                "1e0", "1E+0", "1.5e-3", "-0.25E+12", "1.23e-308",      // 1..3 digit exponents
+                "1e+0010", "1.23e-0005", "1e999", "-9.5e999"            // 3..4 digit exponents
+        };
+        ParseOptions strictOpts = ParseOptions.defaults();
+        for (String num : validNumbers) {
+            // Test with varying trailing padding (EOF 0..10 bytes) and delimiters (',', '}', ']', whitespace)
+            String[] docs = {
+                    num,
+                    "[" + num + "]",
+                    "{\"a\":" + num + "}",
+                    "{\"a\":" + num + ",\"b\":1,\"pad\":\"0123456789\"}",
+                    "{\"a\": " + num + " , \"b\": 1, \"pad\": \"0123456789\"}"
+            };
+            for (String doc : docs) {
+                byte[] bytes = doc.getBytes(StandardCharsets.UTF_8);
+                String expected = new String(
+                        JqValues.serializeToBytes(JqValues.parse(bytes)),
+                        StandardCharsets.UTF_8);
+                JqDocument lenient = JqValues.parseDocument(bytes);
+                assertEquals(expected, new String(lenient.toJsonBytes(), StandardCharsets.UTF_8),
+                        () -> "lenient tape mismatch on " + doc);
+                JqDocument strict = JqValues.parseDocumentStrict(bytes, strictOpts);
+                assertEquals(expected, new String(strict.toJsonBytes(), StandardCharsets.UTF_8),
+                        () -> "strict tape mismatch on " + doc);
+            }
+        }
+
+        // Strict syntax & limit rejections still enforced on SWAR path
+        String[] invalidStrict = {
+                "{\"a\":01,\"pad\":\"0123456789\"}",
+                "{\"a\":-01,\"pad\":\"0123456789\"}",
+                "{\"a\":1.,\"pad\":\"0123456789\"}",
+                "{\"a\":1.2e,\"pad\":\"0123456789\"}",
+                "{\"a\":1.2e+,\"pad\":\"0123456789\"}",
+                "{\"a\":123x,\"pad\":\"0123456789\"}",
+                "{\"a\":123\u0001,\"pad\":\"0123456789\"}",
+                "{\"a\":1e10001,\"pad\":\"0123456789\"}",
+                "{\"a\":NaN,\"pad\":\"0123456789\"}",
+                "{\"a\":Infinity,\"pad\":\"0123456789\"}"
+        };
+        for (String bad : invalidStrict) {
+            byte[] bytes = bad.getBytes(StandardCharsets.UTF_8);
+            assertThrows(IllegalArgumentException.class,
+                    () -> JqValues.parseDocumentStrict(bytes, strictOpts),
+                    () -> "expected strict error for " + bad);
+        }
+
+        // Tight custom strict limits bypass fastStrictNumber and still enforce limits
+        ParseOptions tightLen = ParseOptions.defaults().withMaxNumberLength(5);
+        assertThrows(IllegalArgumentException.class,
+                () -> JqValues.parseDocumentStrict("{\"a\":123456,\"pad\":\"0123456789\"}".getBytes(StandardCharsets.UTF_8), tightLen));
+        ParseOptions tightScale = ParseOptions.defaults().withMaxNumberScale(50);
+        assertThrows(IllegalArgumentException.class,
+                () -> JqValues.parseDocumentStrict("{\"a\":1e51,\"pad\":\"0123456789\"}".getBytes(StandardCharsets.UTF_8), tightScale));
+    }
 }
