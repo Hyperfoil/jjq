@@ -196,6 +196,120 @@
   and byte-comparison passes after `klen > len` rejection in `tapeKeyEquals` — cutting lazy
   tape `JqObject` lookup latency by 60.8–83.8% (2.55–6.17× faster on 12-field linear lookups
   and h5m-style object scans, and -15.6% on 64-field indexed `get`) on Temurin 27 (#349).
+- `jjq-core`: eliminated C2 register spilling in `JqDocument.appendTapeObjectToBytes` by
+  extracting `appendShortScalarFields` (call-free `LONG_NATIVE` loop with packed `,`/`:`/literal
+  stores widened to 45 B keys and 55 B values) and `appendCleanScalarFields`, and added a
+  loop-free single-space `skipInternalWs` fast path in `TapeParser` — cutting `jsonb`-spaced
+  1 MB numeric serialization by 24.8%, 14 MB `jsonb`-spaced serialization by 13.4% (~12%
+  end-to-end parse+serialize), and pretty `twitter.json` serialization by 4.0% on Temurin 27
+  (#350, #369).
+- Byte-direct codecs and number/string micro-optimizations across `jjq-core`, `jjq-mapper`,
+  `jjq-mapper-processor`, `jjq-jsonb`, and `jjq-quarkus`:
+  - Direct `BigDecimal` / `BigInteger` byte writer (`ByteOutput.writeBigDecimal`,
+    `writeJavaBigDecimal`, `writeBigInteger`) with 0-alloc `intCompact` extraction for compact
+    values and cached `10^(18·2^k)` recursive splitting — 1.55–2.29× faster `BigDecimal`
+    (0 B/op compact), 1.29–1.31× faster `BigInteger`, and 1.82× faster mapped records
+    (352 → 0 B/op) (#351).
+  - Direct-to-`byte[]` `double`/`float` formatting via `FloatDecimalBytes` (XJB / optimized
+    Schubfach, reverse-Clinger fast path, `jeaiii` paired digits, `Math.unsignedMultiplyHigh`)
+    with exact JDK 19+ / JSON-B byte parity — 1.91–3.24× faster doubles and 2.66–6.38× faster
+    floats at 0 B/op (#352).
+  - Zero-allocation byte-direct `UUID` and `java.time.*` codecs (`TemporalUuidBytes`,
+    `JqCursor.readUuid`/`readInstant`/`readLocalDate`/`readLocalTime`/`readLocalDateTime`/
+    `readOffsetDateTime`/`readZonedDateTime`/`readDuration`, and matching `ByteOutput.write*`)
+    with SWAR decoders, Hinnant civil-date arithmetic, and quarter-hour `ZoneOffset` / byte-keyed
+    `ZoneId` caches (#353).
+  - Hybrid byte-direct RFC 4648 Base64 codecs (`Base64Bytes`, `ByteOutput.writeBase64(byte[]|
+    ByteBuffer)`, `JqCursor.readBase64()`) combining in-place LUT / pre-shifted `DEC0..DEC3`
+    tables for small payloads with virtual-thread-safe `HybridPool` L1d chunks delegating to
+    JDK AVX2/AVX-512 `Base64` intrinsics for medium/large payloads, plus outlined
+    `decodeBytesChunked` for AOT (-10.2% at 64 B / -8.0% at 512 B on GraalVM CE 25 Native
+    Image) (#354).
+  - Moderate Path `double` parser (`DoubleParseBytes` + widened Clinger/slop scaling in
+    `JqCursor.readDouble()`) eliminating `DirectReader` fallbacks on 16–17 digit doubles and
+    scientific notation, plus an exact `BigDecimal.valueOf(long, int)` fast path in
+    `parseDecimalOrExpBytes` for ≤18-digit literals (#355).
+  - Four-tier byte-direct `BigDecimal`/`BigInteger` parser (`BigNumberBytes` with 8-byte SWAR
+    digit scanning across 1–18 `long`, 19–36 128-bit `Math.multiplyHigh`, 37–308 pooled
+    base-2^64, and >308 O(n^1.5) divide-and-conquer) wired into `JqCursor.readBigDecimal()` /
+    `readBigInteger()`, `DirectReader.readBigInteger()`, `parseDecimalOrExpBytes()`, and
+    `JqNumber.decimalFromDeferred()` while preserving wide scales in `JqNumber.ofDecimal()`
+    (#356).
+  - Forward modular `jeaiii` integer formatting in `ByteOutput.writeInt` / `writeLong` with
+    `<325 B` range helpers and 8-digit `Math.multiplyHigh` chunking (preserving exact-fit
+    `ByteOutput.forExactSize`), wired across mapper and JSON-B codegen (#357).
+  - 4-digit SWAR integer/fractional scanning (`SwarUtil.loadIntLE` / `isFourDigitsDec` /
+    `parseFourDigitsDec`) in `JqCursor.scanInteger` and `readDouble`, fused `ByteOutput`
+    `escapeWindow`/`writeSegmentChars` with `ESCAPE_PAIRS_LE`/`CTRL_HEX_PAIRS_LE` tables, and
+    `SHORT_LE`/`INT_LE` packed UTF-8 stores (#358).
+- GraalVM & Native Image optimizations out of the box:
+  - `jjq-core`: gated `ByteOutput`'s FFM `MemorySegment` clean-ASCII SWAR scan off under
+    GraalVM Native Image (`org.graalvm.nativeimage.imagecode != null`), switching native builds
+    to 4-char `char[]`-packed SWAR (`scanCleanAsciiSwarChars`, 20.6–30.2× faster at 128–2048
+    chars on Native Image while lowering `CLEAN_SWAR_MIN` to 32 and keeping FFM SWAR on JVM /
+    GraalVM JIT) (#359); shipped
+    `META-INF/native-image/io.hyperfoil.tools/jjq-core/native-image.properties` to build-time
+    initialize `ByteOutput` plus 25 stateless `VarHandle`, lookup-table, singleton, and
+    optional Vector-SPI classes (~2.1 MiB smaller standalone binaries, 6.3× faster 38-digit
+    `BigDecimal` parsing, -33% `Instant` byte write) while isolating `JqValues$DupHashSeed` as
+    runtime-initialized (`--initialize-at-run-time`) for per-process anti-hash-flooding
+    randomization.
+  - `jjq-quarkus`: registered `JqValues$DupHashSeed` via `RuntimeInitializedClassBuildItem` and
+    trimmed redundant `ReflectiveClassBuildItem` registrations when no runtime escape hatch can
+    disable fast paths — skipping verified zero-reflection `@JqMapped` records, compiled
+    `_EnumBinding` enums, and baked `@JqKeys` interfaces, narrowing `@JqType`/`@JsonTypeInfo`/
+    `@JsonbTypeInfo` interfaces to class metadata only, plain unannotated enums to a single
+    `values()` `ReflectiveMethodBuildItem`, JSON-B provider reflection to the two
+    `ServiceLoader` classes' constructors (dropping `JjqJsonbBridge` et al.), and Hibernate
+    `JqValue*` descriptors to constructors only.
+  - `jjq-mapper-processor`: automatically emits deterministic, collision-free
+    `META-INF/native-image/io.hyperfoil.tools/jjq-mapper-<slug>/reachability-metadata.json`
+    (mapping constructors, exact private/inherited POJO field handles, minimal enum members,
+    polymorphic base metadata, and reflection-only fallbacks) conditioned on `JqMapper` /
+    `*_JqMapping` so standalone non-Quarkus GraalVM Native Image builds work out of the box
+    with `JqMapper.create()` (configurable via `-Ajjq.nativeImage.metadata=false` and
+    `-Ajjq.nativeImage.metadataPath=...`).
+- `jjq-core` jq engine correctness:
+  - Scoped trailing `?` in `Parser.parseDot` / `parsePostfix` per postfix step (`.field?`,
+    `."key"?`, `[]?`, `[idx]?`, `[from:to]?`) across `Evaluator`, `OnDemandPlan`, `Compiler`,
+    `BytePathPlan`, `StrictExtractPlan`, and `del/1` so a non-object element in `.[]?.a?` no
+    longer aborts remaining items (#367).
+  - Fixed VM `Compiler` `IfExpr.elifs()` analysis (plus `AlternativeExpr` / `IndexExpr`
+    generator detection) and allocated fresh scoped `varSlots` per `VariableBindExpr` and
+    `ReduceExpr` to prevent shadowed-variable and nested `reduce` accumulator clobbering.
+- `jjq-jsonpath` correctness & audit fixes:
+  - Parenthesized `starts with`, `like_regex`, and `is unknown` pipelines inside boolean
+    filters (with `type == "string"` guard on `starts with`) and isolated LAX nested-field
+    chains inside `select(...)` (#361).
+  - Skipped LAX root auto-wrapping for quoted object-key lookups (`.["k"]`) while aligning
+    quoted/mixed key chains and `._ident` error suppression (#362).
+  - Accepted SQL/JSONPath keywords as `.member` names and `.method()` calls inside filters
+    (#363); fixed LAX object wildcard `.*` and restricted `[*].*` collapsing to STRICT (#364);
+    rewrote `exists()` with type-guarded `has(...)` for simple paths and `try ... catch empty`
+    for complex expressions (#365); preserved boolean `false` in `convertArray()` via
+    `select(. != null)` (#366); and fixed lexer `\x`/`\u`/`\u{...}` escapes, chained `!`,
+    bracket `$var`/`@`/`(...)`/`%`/`[last - N to last - M]` expressions, parenthesized
+    paths/methods, unary `+`, malformed `like_regex` validation, and `\"` handling in
+    `rejectDeepPaths()` (#368).
+- `jjq-jsonata` audit fixes:
+  - Replaced HOF lambda AST rewriting with native jq `as-$param` bindings for
+    `$map`/`$filter`/`$reduce`/`$each` and failed fast on unimplemented `$formatNumber`/
+    `$shuffle` stubs (#370); fixed multi-step path parenthesization, `false` preservation
+    (`select(. != null)`), deep path auto-mapping, wildcards/descendants/predicates, and
+    block/assignment codegen (#371); fixed `~>` chaining, outer-scope multi-arg bindings, and
+    built-ins (`$not`, `$type`, `$boolean`, `$keys`, `$exists`, `$formatBase`, `$replace`,
+    `$pad`, `$substring*`, `$split`, `$round`, `$power`, `$sqrt`, `&`, `in`) (#372); fixed
+    `[0..9]` range lexing, non-ASCII field quoting, `//` lexing, and malformed `\uXXXX` errors
+    (#373); added dynamic object constructor keys, separated grouping (`path{k: v}`) from
+    mapping (`path.{k: v}`), enforced `MAX_PARSE_DEPTH = 256`, added `/* ... */` comments,
+    empty blocks, unary `+`, keyword fields, `.[...]`/`.{...}`/`[]` steps, control-char
+    escaping, and Unicode code-point semantics for `$length`/`$substring`/`$pad` (#374); and
+    fixed conformance harness bindings and null/undefined assertions (conformance pass rate
+    460 → 589/1219, 0 translated-jq compile failures) (#375).
+- `jjq-benchmark`: added `MixedCorpusBenchmark` and `MixedCorpusGenerator` cycling across 512
+  distinct RFC 8259-valid documents spanning 8 archetypes (`warm` 7.5 MiB, `cold` 210 MiB > L3,
+  and opt-in `single` control) to detect branch-predictor, C2 MDO, and L3 cache overfitting
+  hidden by single-file benchmarks.
 
 ## [Unreleased] - 0.3.1
 
