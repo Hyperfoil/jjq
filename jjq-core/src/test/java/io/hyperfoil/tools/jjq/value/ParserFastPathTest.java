@@ -795,4 +795,187 @@ class ParserFastPathTest {
             }
         }
     }
+
+    @Test
+    void swarParseLeadingDigitsAndEightDigitsDec() {
+        // Full 8-digit SWAR parsing across boundary values
+        String[] eightCases = {"00000000", "00000001", "10000000", "09080706", "12345678", "99999999"};
+        for (String s : eightCases) {
+            long w = SwarUtil.loadLong(s.getBytes(StandardCharsets.US_ASCII), 0);
+            assertEquals(0L, SwarUtil.nonDigitMask(w), s);
+            assertEquals(Integer.parseInt(s), SwarUtil.parseEightDigits(w), s);
+            assertEquals(Integer.parseInt(s), SwarUtil.parseEightDigitsDec(w - 0x3030303030303030L), s);
+        }
+
+        // Leading 1..7 digits followed by tricky non-digit delimiter & trailing garbage bytes:
+        // verifies subtract-before-shift never borrows into valid digit lanes.
+        byte[] delimiters = {
+                0x00, 0x01, '\n', ' ', ',', '.', '/', ':', 'e', 'E', ']', '}', 0x7F, (byte) 0x80, (byte) 0xFF
+        };
+        String[] digitPrefixes = {"0000000", "9999999", "1234567", "9876543", "0070409"};
+        for (int n = 1; n <= 7; n++) {
+            for (String digits : digitPrefixes) {
+                int expected = Integer.parseInt(digits.substring(0, n));
+                for (byte delim : delimiters) {
+                    byte[] buf = new byte[8];
+                    for (int i = 0; i < n; i++) buf[i] = (byte) digits.charAt(i);
+                    buf[n] = delim;
+                    for (int i = n + 1; i < 8; i++) buf[i] = (byte) ((i & 1) == 0 ? 0x00 : 0xFF);
+                    long w = SwarUtil.loadLong(buf, 0);
+                    long nd = SwarUtil.nonDigitMask(w);
+                    assertNotEquals(0L, nd, "n=" + n + " delim=" + (delim & 0xFF));
+                    int shift = Long.numberOfTrailingZeros(nd) & ~7;
+                    assertEquals(n * 8, shift, "shift for n=" + n + " delim=" + (delim & 0xFF));
+                    assertEquals(delim, (byte) (w >>> shift), "sep byte for n=" + n);
+                    assertEquals(expected, SwarUtil.parseLeadingDigits(w, shift),
+                            "n=" + n + " digits=" + digits.substring(0, n) + " delim=" + (delim & 0xFF));
+                }
+            }
+        }
+    }
+
+    @Test
+    void swarNumberBytesAcrossDigitEofAndStrictBoundaries() {
+        // 1. Plain integers across lengths 1..22 (1..7 SWAR, 8..15 wide SWAR, 16..18 tail long, 19..22 fallback)
+        String allDigits = "1234567890123456789012";
+        for (int len = 1; len <= 22; len++) {
+            String pos = allDigits.substring(0, len);
+            for (String lit : new String[] {pos, "-" + pos}) {
+                assertNumberParity(lit);
+            }
+        }
+        for (String lit : new String[] {
+                "0", "-0", "9999999", "-9999999", "10000000", "-10000000",
+                "999999999999999999", "-999999999999999999",
+                "1000000000000000000", "-1000000000000000000",
+                Long.toString(Long.MAX_VALUE), Long.toString(Long.MIN_VALUE),
+                "18446744073709551615", "18446744073709551616"
+        }) {
+            assertNumberParity(lit);
+        }
+
+        // 2. Plain decimals across fraction lengths 1..22 (1..7 1-word SWAR, 8..15 2-word SWAR,
+        //    16..18 tail BigDecimal.valueOf, 19..22 BigNumberBytes) and multiple integer lengths.
+        String fracSource = "9876543210123456789012";
+        for (String intPart : new String[] {"0", "1", "1234567", "12345678", "123456789012345", "1234567890123456789"}) {
+            for (int flen = 1; flen <= 22; flen++) {
+                String frac = fracSource.substring(0, flen);
+                assertNumberParity(intPart + "." + frac);
+                assertNumberParity("-" + intPart + "." + frac);
+            }
+        }
+        // Integral decimals & -0.0 across SWAR (<=15 total digits) and BigDecimal (>=16 total digits) boundaries
+        for (String lit : new String[] {
+                "0.0", "-0.0", "0.0000000", "-0.0000000", "0.00000000", "-0.00000000",
+                "0.00000000000000", "-0.00000000000000",
+                "0.000000000000000", "-0.000000000000000", "0.0000000000000000", "-0.0000000000000000",
+                "0.000000000000000000", "-0.000000000000000000",
+                "42.00000000", "-42.00000000", "12345678.0000000", "123456789012345.0"
+        }) {
+            assertNumberParity(lit);
+            JqNumber strRef = (JqNumber) JqValues.parseStrict(lit);
+            JqNumber bare = (JqNumber) JqValues.parseStrict(lit.getBytes(StandardCharsets.UTF_8));
+            JqNumber padded = (JqNumber) ((JqArray) JqValues.parseStrict(
+                    ("[" + lit + ",\"trailing_padding\"]").getBytes(StandardCharsets.UTF_8))).get(0);
+            assertEquals(strRef.isNegativeZero(), bare.isNegativeZero(), "bare -0.0 for " + lit);
+            assertEquals(strRef.isNegativeZero(), padded.isNegativeZero(), "padded -0.0 for " + lit);
+        }
+
+        // 3. Exponent literals (with & without decimal point, padded & bare)
+        for (String lit : new String[] {
+                "0e0", "-0e0", "1e0", "42e0", "-42E0", "1e20", "1e-20", "1E+20",
+                "1e0000000001", "1e0000000000", "1234567e3", "12345678e5", "-12345678E-5",
+                "123456789012345678e-5", "1234567890123456789e2",
+                "1.5e0", "-1.5e0", "1.234567e2", "1.2345678e5", "-1.23456789012345e-3",
+                "1.2345678901234567e4", "0.0000000000000001e16", "12345678.12345678e-4"
+        }) {
+            assertNumberParity(lit);
+        }
+
+        // 4. Lenient shorthand, leading zeros, and special floats (both padded & bare)
+        String[] lenientCases = {
+                ".5", "-.5", ".0", "-.0", ".123456789012345678",
+                "1.", "-1.", "12345678.", "01", "-01", "012345678", "01.5", "-01.5", "01e2",
+                "-Infinity", "-NaN"
+        };
+        for (String lit : lenientCases) {
+            byte[] bare = lit.getBytes(StandardCharsets.UTF_8);
+            byte[] padded = ("[" + lit + ",\"trailing_padding\"]").getBytes(StandardCharsets.UTF_8);
+            JqNumber a = assertInstanceOf(JqNumber.class, JqValues.parse(bare), "bare lenient " + lit);
+            JqNumber b = assertInstanceOf(JqNumber.class, ((JqArray) JqValues.parse(padded)).get(0),
+                    "padded lenient " + lit);
+            assertEquals(Double.doubleToRawLongBits(a.doubleValue()),
+                    Double.doubleToRawLongBits(b.doubleValue()), "lenient bits " + lit);
+            assertEquals(a.toJsonString(), b.toJsonString(), "lenient json " + lit);
+        }
+
+        // 5. Strict syntax errors across SWAR, wide, near-EOF, decimal, and exponent paths
+        String[] strictErrors = {
+                "01", "-01", "00", "-00", "01234567", "-01234567", "012345678", "-012345678",
+                "01234567890123456789",
+                "01.5", "-01.5", "012345678.5", "1.", "-1.", "12345678.", ".5", "-.5", ".",
+                "01e2", "-01e2", "012345678e2", "1e", "1e+", "1e-", "1.5e", "1.5e+",
+                "1.12345678e", "1.1234567890123456e",
+                "-", "-x", "-Infinity", "-NaN"
+        };
+        for (String bad : strictErrors) {
+            assertThrows(IllegalArgumentException.class,
+                    () -> JqValues.parseStrict(bad.getBytes(StandardCharsets.UTF_8)),
+                    "bare strict must reject: " + bad);
+            assertThrows(IllegalArgumentException.class,
+                    () -> JqValues.parseStrict(("[" + bad + ",\"trailing_padding\"]").getBytes(StandardCharsets.UTF_8)),
+                    "padded strict must reject: " + bad);
+        }
+
+        // 6. maxNumberLength and maxNumberScale limits enforced across SWAR, wide, near-EOF, decimal, exp
+        ParseOptions maxLen6 = ParseOptions.defaults().withMaxNumberLength(6);
+        assertDoesNotThrow(() -> JqValues.parseStrict("[123456,\"trailing_padding\"]".getBytes(StandardCharsets.UTF_8), maxLen6));
+        assertThrows(IllegalArgumentException.class,
+                () -> JqValues.parseStrict("[1234567,\"trailing_padding\"]".getBytes(StandardCharsets.UTF_8), maxLen6));
+        assertThrows(IllegalArgumentException.class,
+                () -> JqValues.parseStrict("[123456789,\"trailing_padding\"]".getBytes(StandardCharsets.UTF_8), maxLen6));
+        assertThrows(IllegalArgumentException.class,
+                () -> JqValues.parseStrict("1234567".getBytes(StandardCharsets.UTF_8), maxLen6));
+        assertThrows(IllegalArgumentException.class,
+                () -> JqValues.parseStrict("[1.23456,\"trailing_padding\"]".getBytes(StandardCharsets.UTF_8), maxLen6));
+        assertThrows(IllegalArgumentException.class,
+                () -> JqValues.parseStrict("[1e12345,\"trailing_padding\"]".getBytes(StandardCharsets.UTF_8), maxLen6));
+
+        ParseOptions maxScale4 = ParseOptions.defaults().withMaxNumberScale(4);
+        assertDoesNotThrow(() -> JqValues.parseStrict("[1.2345,\"trailing_padding\"]".getBytes(StandardCharsets.UTF_8), maxScale4));
+        assertThrows(IllegalArgumentException.class,
+                () -> JqValues.parseStrict("[1.23456,\"trailing_padding\"]".getBytes(StandardCharsets.UTF_8), maxScale4));
+        assertThrows(IllegalArgumentException.class,
+                () -> JqValues.parseStrict("[1e5,\"trailing_padding\"]".getBytes(StandardCharsets.UTF_8), maxScale4));
+    }
+
+    private static void assertNumberParity(String lit) {
+        byte[] bare = lit.getBytes(StandardCharsets.UTF_8);
+        byte[] padded = ("[" + lit + ",\"trailing_padding\"]").getBytes(StandardCharsets.UTF_8);
+        java.math.BigDecimal expectedBd = new java.math.BigDecimal(lit);
+        JqNumber strRef = assertInstanceOf(JqNumber.class, JqValues.parseStrict(lit), "string ref " + lit);
+        long expectedBits = Double.doubleToRawLongBits(strRef.doubleValue());
+
+        JqNumber[] actuals = {
+                assertInstanceOf(JqNumber.class, JqValues.parse(bare), "lenient bare " + lit),
+                assertInstanceOf(JqNumber.class, JqValues.parseStrict(bare), "strict bare " + lit),
+                assertInstanceOf(JqNumber.class, ((JqArray) JqValues.parse(padded)).get(0), "lenient padded " + lit),
+                assertInstanceOf(JqNumber.class, ((JqArray) JqValues.parseStrict(padded)).get(0), "strict padded " + lit),
+                assertInstanceOf(JqNumber.class, ((JqArray) JqValues.parseDocument(padded).toJqValue()).get(0),
+                        "doc padded " + lit)
+        };
+        for (JqNumber actual : actuals) {
+            assertEquals(expectedBits,
+                    Double.doubleToRawLongBits(actual.doubleValue()), "double bits for " + lit);
+            if ("-0".equals(lit)) {
+                assertTrue(actual.isNegativeZero(), "isNegativeZero for -0");
+                assertEquals(0, expectedBd.compareTo(actual.decimalValue()), "BigDecimal value for -0");
+            } else {
+                assertEquals(expectedBd, actual.decimalValue(), "BigDecimal for " + lit);
+            }
+            assertEquals(strRef.toJsonString(), actual.toJsonString(), "toJsonString for " + lit);
+            assertEquals(strRef.isLongBacked(), actual.isLongBacked(), "isLongBacked for " + lit);
+            assertEquals(strRef.isFloatLexed(), actual.isFloatLexed(), "isFloatLexed for " + lit);
+        }
+    }
 }

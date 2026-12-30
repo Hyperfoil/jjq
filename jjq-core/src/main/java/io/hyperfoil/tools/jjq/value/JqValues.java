@@ -7279,36 +7279,132 @@ public final class JqValues {
             }
         }
 
-        long acc = 0;
-        int intStart = p;
-        while (p < e) {
-            int digit = d[p] - '0';
-            if (Integer.compareUnsigned(digit, 9) > 0) break;
-            // No overflow bookkeeping: at most 18 digits reach the fast
-            // paths below and 10^18-1 fits in a long, so any wraparound
-            // implies 19+ digits, which the count gates reject anyway.
-            acc = acc * 10 + digit;
-            p++;
-        }
-        int intDigitCount = p - intStart;
-
-        // Fast exit for plain integers (no '.', 'e', 'E'): avoids all decimal/exponent checks.
-        byte sep = p < e ? d[p] : 0;
-        if (sep != '.' && sep != 'e' && sep != 'E') {
-            r.pos = p;
-            if (r.strict && (intDigitCount == 0 || (intDigitCount > 1 && d[intStart] == '0'))) {
-                if (intDigitCount > 1 && d[intStart] == '0') r.pos = intStart + 1;
-                throw strictError(r, "Invalid number");
-            }
-            checkNumberTokenLength(r, start, p);
-            if (intDigitCount <= 18) {
+        if (p + 8 <= e) {
+            long w = SwarUtil.loadLong(d, p);
+            long nonDigit = SwarUtil.nonDigitMask(w);
+            if (nonDigit != 0) {
+                int shift = Long.numberOfTrailingZeros(nonDigit) & ~7;
+                int intDigitCount = shift >>> 3;
+                long acc = shift != 0 ? SwarUtil.parseLeadingDigits(w, shift) : 0L;
+                byte sep = (byte) (w >>> shift);
+                int endPos = p + intDigitCount;
+                if (sep == '.') {
+                    return parseDecimalBytes(r, start, endPos, acc, negative);
+                }
+                if (sep == 'e' || sep == 'E') {
+                    return parseExpIntBytes(r, start, endPos, acc, negative);
+                }
+                r.pos = endPos;
+                if (r.strict && (intDigitCount == 0 || (intDigitCount > 1 && (byte) w == '0'))) {
+                    throw invalidStrictInt(r, p, intDigitCount);
+                }
+                checkNumberTokenLength(r, start, endPos);
                 if (negative && acc == 0) return JqNumber.of(-0.0, true);
                 return JqNumber.of(negative ? -acc : acc);
             }
-            return parseNumberFallback(d, start, p, false, negative);
+            return parseWideNumberBytes(r, start, p, w, negative);
         }
+        return parseNearEofNumberBytes(r, start, p, negative);
+    }
 
-        return parseDecimalOrExpBytes(r, start, p, intStart, intDigitCount, acc, negative, sep);
+    private static IllegalArgumentException invalidStrictInt(JsonByteReader r, int intStart, int intDigitCount) {
+        if (intDigitCount > 1) r.pos = intStart + 1;
+        return strictError(r, "Invalid number");
+    }
+
+    /**
+     * Near-EOF integer path ({@code e - p < 8}, so at most 7 integer digits —
+     * never overflows {@code long} or needs BigInteger fallback). Between C2's
+     * {@code MaxInlineSize} (35 B) and {@code FreqInlineSize} (325 B): stays
+     * out-of-line when cold in large documents so {@link #parseValueBytes}
+     * stays compact, and inlines when hot on tiny standalone JSON documents.
+     */
+    private static JqNumber parseNearEofNumberBytes(JsonByteReader r, int start, int p, boolean negative) {
+        final byte[] d = r.data;
+        final int e = r.end;
+        final int intStart = p;
+        long acc = 0;
+        while (p < e) {
+            int digit = d[p] - '0';
+            if (Integer.compareUnsigned(digit, 9) > 0) break;
+            acc = acc * 10 + digit;
+            p++;
+        }
+        byte sep = p < e ? d[p] : 0;
+        if (sep == '.') {
+            return parseDecimalBytes(r, start, p, acc, negative);
+        }
+        if (sep == 'e' || sep == 'E') {
+            return parseExpIntBytes(r, start, p, acc, negative);
+        }
+        int intDigitCount = p - intStart;
+        r.pos = p;
+        if (r.strict && (intDigitCount == 0 || (intDigitCount > 1 && d[intStart] == '0'))) {
+            throw invalidStrictInt(r, intStart, intDigitCount);
+        }
+        checkNumberTokenLength(r, start, p);
+        if (negative && acc == 0) return JqNumber.of(-0.0, true);
+        return JqNumber.of(negative ? -acc : acc);
+    }
+
+    /**
+     * Wide integer path for >= 8 leading digits (SWAR 8+8 + scalar tail).
+     * Sized above C2's {@code FreqInlineSize} (325 B) so its scalar tail loop
+     * never inlines into {@link #parseValueBytes} or evicts
+     * {@link #parseStringBytes} from {@code parseValueBytes}'s inline budget.
+     */
+    private static JqNumber parseWideNumberBytes(JsonByteReader r, int start, int p, long w, boolean negative) {
+        final byte[] d = r.data;
+        final int e = r.end;
+        final int intStart = p;
+        long acc = SwarUtil.parseEightDigits(w);
+        p += 8;
+        byte sep = 0;
+        boolean haveSep = false;
+        if (p + 8 <= e) {
+            long w2 = SwarUtil.loadLong(d, p);
+            long nd2 = SwarUtil.nonDigitMask(w2);
+            if (nd2 != 0) {
+                int shift2 = Long.numberOfTrailingZeros(nd2) & ~7;
+                int n2 = shift2 >>> 3;
+                if (n2 != 0) {
+                    acc = acc * POW10_LONG[n2] + SwarUtil.parseLeadingDigits(w2, shift2);
+                    p += n2;
+                }
+                sep = (byte) (w2 >>> shift2);
+                haveSep = true;
+            } else {
+                acc = acc * 100_000_000L + SwarUtil.parseEightDigits(w2);
+                p += 8;
+            }
+        }
+        if (!haveSep) {
+            while (p < e) {
+                int digit = d[p] - '0';
+                if (Integer.compareUnsigned(digit, 9) > 0) break;
+                acc = acc * 10 + digit;
+                p++;
+            }
+            sep = p < e ? d[p] : 0;
+        }
+        int intDigitCount = p - intStart;
+        if (sep == '.') {
+            return parseDecimalBytes(r, start, p, acc, negative);
+        }
+        if (sep == 'e' || sep == 'E') {
+            return parseExpIntBytes(r, start, p, acc, negative);
+        }
+        r.pos = p;
+        if (r.strict && d[intStart] == '0') {
+            r.pos = intStart + 1;
+            throw strictError(r, "Invalid number");
+        }
+        checkNumberTokenLength(r, start, p);
+        if (intDigitCount <= 18) {
+            if (negative && acc == 0) return JqNumber.of(-0.0, true);
+            return JqNumber.of(negative ? -acc : acc);
+        }
+        return parseNumberFallback(d, start, p, false, negative);
     }
 
     private static void checkNumberTokenLength(JsonByteReader r, int start, int end) {
@@ -7341,82 +7437,201 @@ public final class JqValues {
         return JqNumber.of(Double.NaN);
     }
 
-    /** Decimal / exponent tail of {@link #parseNumberBytes}, kept out-of-line so plain integers inline. */
-    private static JqNumber parseDecimalOrExpBytes(JsonByteReader r, int start, int p,
-                                                   int intStart, int intDigitCount,
-                                                   long acc, boolean negative, byte sep) {
+    /**
+     * Loop-free SWAR decimal fast path of {@link #parseNumberBytes} (issue #376).
+     * Takes 5 register arguments (zero stack args) and handles plain decimals with
+     * 1..15 fraction digits without loops, exponent state, or stack spills.
+     */
+    private static JqNumber parseDecimalBytes(JsonByteReader r, int start, int p,
+                                              long acc, boolean negative) {
         final byte[] d = r.data;
         final int e = r.end;
-        // Reaching here guarantees sep is '.', 'e', or 'E' (plain integers
-        // already returned above), so the literal is always float-lexed.
+        final int intStart = start + (negative ? 1 : 0);
+        final int intDigitCount = p - intStart;
         if (r.strict && (intDigitCount == 0 || (intDigitCount > 1 && d[intStart] == '0'))) {
             r.pos = intDigitCount == 0 ? intStart : intStart + 1;
             throw strictError(r, "Invalid number");
         }
-        long fracPart = 0;
-        int fracCount = 0;
-        int dotPos = -1;
-        if (sep == '.') {
-            dotPos = p++;
-            while (p < e) {
-                int digit = d[p] - '0';
-                if (Integer.compareUnsigned(digit, 9) > 0) break;
-                if (fracCount < 18) fracPart = fracPart * 10 + digit;
-                fracCount++;
-                p++;
+        int dotPos = p++;
+        long fracPart;
+        int fracCount;
+        byte next;
+        if (p + 8 <= e) {
+            long w = SwarUtil.loadLong(d, p);
+            long nonDigit = SwarUtil.nonDigitMask(w);
+            if (nonDigit != 0) {
+                int shift = Long.numberOfTrailingZeros(nonDigit) & ~7;
+                fracCount = shift >>> 3;
+                fracPart = shift != 0 ? SwarUtil.parseLeadingDigits(w, shift) : 0L;
+                p += fracCount;
+                next = (byte) (w >>> shift);
+            } else {
+                fracPart = SwarUtil.parseEightDigits(w);
+                fracCount = 8;
+                p += 8;
+                if (p + 8 <= e) {
+                    long w2 = SwarUtil.loadLong(d, p);
+                    long nd2 = SwarUtil.nonDigitMask(w2);
+                    if (nd2 != 0) {
+                        int shift2 = Long.numberOfTrailingZeros(nd2) & ~7;
+                        int n2 = shift2 >>> 3;
+                        if (n2 != 0) {
+                            fracPart = fracPart * POW10_LONG[n2] + SwarUtil.parseLeadingDigits(w2, shift2);
+                            fracCount += n2;
+                            p += n2;
+                        }
+                        next = (byte) (w2 >>> shift2);
+                    } else {
+                        return parseTailDecimal(r, start, p + 8, dotPos,
+                                acc, fracPart * 100_000_000L + SwarUtil.parseEightDigits(w2), 16, negative);
+                    }
+                } else {
+                    return parseTailDecimal(r, start, p, dotPos, acc, fracPart, 8, negative);
+                }
             }
-            if (r.strict && fracCount == 0) {
-                r.pos = p;
-                throw strictError(r, "Invalid number");
+        } else {
+            return parseTailDecimal(r, start, p, dotPos, acc, 0L, 0, negative);
+        }
+        if (r.strict && fracCount == 0) {
+            r.pos = p;
+            throw strictError(r, "Invalid number");
+        }
+        if (next != 'e' && next != 'E') {
+            return finishPlainDecimal(r, start, p, dotPos, acc, fracPart, fracCount, negative);
+        }
+        return finishExpDecimal(r, start, p, dotPos, acc, fracPart, fracCount, negative);
+    }
+
+    /** Exponent entry for literals with no decimal point (e.g. {@code 1e20}, {@code 42e0}). */
+    private static JqNumber parseExpIntBytes(JsonByteReader r, int start, int p,
+                                             long acc, boolean negative) {
+        int intStart = start + (negative ? 1 : 0);
+        int intDigitCount = p - intStart;
+        if (r.strict && (intDigitCount == 0 || (intDigitCount > 1 && r.data[intStart] == '0'))) {
+            r.pos = intDigitCount == 0 ? intStart : intStart + 1;
+            throw strictError(r, "Invalid number");
+        }
+        return finishExpDecimal(r, start, p, -1, acc, 0L, 0, negative);
+    }
+
+    /** Scalar fraction tail for >= 16 fraction digits or near-EOF slices (< 8 bytes remaining). */
+    private static JqNumber parseTailDecimal(JsonByteReader r, int start, int p, int dotPos,
+                                             long acc, long fracPart, int fracCount, boolean negative) {
+        final byte[] d = r.data;
+        final int e = r.end;
+        while (p < e) {
+            int digit = d[p] - '0';
+            if (Integer.compareUnsigned(digit, 9) > 0) break;
+            if (fracCount < 18) fracPart = fracPart * 10 + digit;
+            fracCount++;
+            p++;
+        }
+        if (r.strict && fracCount == 0) {
+            r.pos = p;
+            throw strictError(r, "Invalid number");
+        }
+        byte next = p < e ? d[p] : 0;
+        if (next != 'e' && next != 'E') {
+            return finishPlainDecimal(r, start, p, dotPos, acc, fracPart, fracCount, negative);
+        }
+        return finishExpDecimal(r, start, p, dotPos, acc, fracPart, fracCount, negative);
+    }
+
+    /** Finalize a decimal literal with no exponent. */
+    private static JqNumber finishPlainDecimal(JsonByteReader r, int start, int p, int dotPos,
+                                               long acc, long fracPart, int fracCount, boolean negative) {
+        r.pos = p;
+        checkNumberTokenLength(r, start, p);
+        checkNumberScale(r, p, fracCount);
+        int intStart = start + (negative ? 1 : 0);
+        int intDigitCount = dotPos - intStart;
+        if (intDigitCount <= 15 && fracCount <= 15 && intDigitCount + fracCount <= 15) {
+            if (fracPart != 0) {
+                // 1 <= n < 10^15 < 2^53 and 1 <= fracCount <= 15 <= 22:
+                // both (double) n and POW10[fracCount] are exact, and
+                // the distance to every integer (>= 10^-fracCount) exceeds
+                // 0.5 ULP by >= 9x (10^15 / 2^53 < 0.12), so the quotient
+                // is guaranteed finite, non-zero, and strictly non-integral.
+                long n = acc * POW10_LONG[fracCount] + fracPart;
+                double value = (double) n / POW10[fracCount];
+                return JqNumber.ofParsedFiniteDouble(negative ? -value : value, fracCount);
+            }
+            // Integral decimal (e.g. 0.0, -0.0, 100.0): avoid FP divide and classification.
+            if (negative && acc == 0) return JqNumber.ofParsedDouble(-0.0, fracCount);
+            return JqNumber.ofParsedFloatLong(negative ? -acc : acc, fracCount);
+        }
+        return finishWidePlainDecimal(r.data, start, p, intStart, dotPos, intDigitCount,
+                acc, fracPart, fracCount, negative);
+    }
+
+    /** Cold BigDecimal path for plain decimals exceeding the <= 15-digit exact double window. */
+    private static JqNumber finishWidePlainDecimal(byte[] d, int start, int p,
+                                                   int intStart, int dotPos, int intDigitCount,
+                                                   long acc, long fracPart, int fracCount, boolean negative) {
+        if (intDigitCount <= 18 && fracCount <= 18 && intDigitCount + fracCount <= 18
+                && (intDigitCount > 0 || fracCount > 0)) {
+            long n = fracCount > 0 ? acc * POW10_LONG[fracCount] + fracPart : acc;
+            if (n != 0L || !negative) {
+                return JqNumber.of(BigDecimal.valueOf(negative ? -n : n, fracCount), true);
             }
         }
-        int numEnd = p;
+        if (intDigitCount > 0 && (dotPos < 0 || fracCount > 0)) {
+            return JqNumber.of(
+                    BigNumberBytes.parseBigDecimalRange(d, intStart, dotPos, p, negative, fracCount),
+                    true);
+        }
+        return parseNumberFallback(d, start, p, true, negative);
+    }
 
+    /** Exponent tail of {@link #parseDecimalBytes}/{@link #parseExpIntBytes}, kept out-of-line from plain decimals. */
+    private static JqNumber finishExpDecimal(JsonByteReader r, int start, int p, int dotPos,
+                                             long acc, long fracPart, int fracCount, boolean negative) {
+        final byte[] d = r.data;
+        final int e = r.end;
+        final int intStart = start + (negative ? 1 : 0);
+        final int intDigitCount = (dotPos >= 0 ? dotPos : p) - intStart;
+        final int numEnd = p;
         int expValue = 0;
         int expCount = 0;
         long expMagnitude = 0;
         boolean expNegative = false;
-        boolean hasExp = false;
-        if (p < e && (d[p] == 'e' || d[p] == 'E')) {
-            hasExp = true;
-            p++;
-            if (p < e) {
-                byte sign = d[p];
-                if (sign == '-') { expNegative = true; p++; }
-                else if (sign == '+') { p++; }
-            }
-            // Leading zeros are not significant in an exponent (valid JSON
-            // per RFC 8259): skip them so the 9-digit accumulation window
-            // and the fast-path digit count cover significant digits only.
-            // Without this, 10+ digit exponents burned the window on zeros
-            // and "1e0000000001" read as 1e0 (issue #216). A lone trailing
-            // zero is the exponent's value and stays counted.
-            while (p + 1 < e && d[p] == '0'
-                    && Integer.compareUnsigned(d[p + 1] - '0', 9) <= 0) {
-                p++;
-            }
-            while (p < e) {
-                int digit = d[p] - '0';
-                if (Integer.compareUnsigned(digit, 9) > 0) break;
-                // Past 9 digits the magnitude is decisive (far outside the
-                // ±18 fast-path window); keep counting digits for validation
-                // but stop accumulating so the int cannot wrap around.
-                if (expCount < 9) expValue = expValue * 10 + digit;
-                if (expMagnitude < NUMBER_EXP_SATURATION) {
-                    expMagnitude = expMagnitude * 10 + digit;
-                    if (expMagnitude > NUMBER_EXP_SATURATION) {
-                        expMagnitude = NUMBER_EXP_SATURATION;
-                    }
-                }
-                expCount++;
-                p++;
-            }
-            if (r.strict && expCount == 0) {
-                r.pos = p;
-                throw strictError(r, "Invalid number");
-            }
-            if (expNegative) expValue = -expValue;
+        p++; // skip 'e' / 'E'
+        if (p < e) {
+            byte sign = d[p];
+            if (sign == '-') { expNegative = true; p++; }
+            else if (sign == '+') { p++; }
         }
+        // Leading zeros are not significant in an exponent (valid JSON
+        // per RFC 8259): skip them so the 9-digit accumulation window
+        // and the fast-path digit count cover significant digits only.
+        // Without this, 10+ digit exponents burned the window on zeros
+        // and "1e0000000001" read as 1e0 (issue #216). A lone trailing
+        // zero is the exponent's value and stays counted.
+        while (p + 1 < e && d[p] == '0'
+                && Integer.compareUnsigned(d[p + 1] - '0', 9) <= 0) {
+            p++;
+        }
+        while (p < e) {
+            int digit = d[p] - '0';
+            if (Integer.compareUnsigned(digit, 9) > 0) break;
+            // Past 9 digits the magnitude is decisive (far outside the
+            // +-18 fast-path window); keep counting digits for validation
+            // but stop accumulating so the int cannot wrap around.
+            if (expCount < 9) expValue = expValue * 10 + digit;
+            if (expMagnitude < NUMBER_EXP_SATURATION) {
+                expMagnitude = expMagnitude * 10 + digit;
+                if (expMagnitude > NUMBER_EXP_SATURATION) {
+                    expMagnitude = NUMBER_EXP_SATURATION;
+                }
+            }
+            expCount++;
+            p++;
+        }
+        if (r.strict && expCount == 0) {
+            r.pos = p;
+            throw strictError(r, "Invalid number");
+        }
+        if (expNegative) expValue = -expValue;
 
         r.pos = p;
 
@@ -7428,36 +7643,16 @@ public final class JqValues {
         if (intDigitCount <= 15 && fracCount <= 15) {
             int totalDigits = intDigitCount + fracCount;
             if (totalDigits <= 15 && expValue >= -18 && expValue <= 18) {
-                // Single-conversion decimal fast path: fold all significant
-                // digits into one exact long (< 10^15 < 2^53), then ONE
-                // correctly-rounded division or multiplication by an exact
-                // power of ten. The previous two-step form (fraction
-                // divide, add, exponent divide) double-rounded: about 21%
-                // of in-domain literals landed 1 ULP off the fallback's
-                // correctly-rounded double (3M-case sweep vs
-                // Double.parseDouble). Scales beyond +-22 have no exact
-                // power-of-ten double, so those literals take the exact
-                // BigDecimal fallback below rather than a second rounding.
                 if (expValue == 0) {
                     if (fracPart != 0) {
-                        // 1 <= n < 10^15 < 2^53 and 1 <= fracCount <= 15 <= 22:
-                        // both (double) n and POW10[fracCount] are exact, and
-                        // the distance to every integer (>= 10^-fracCount) exceeds
-                        // 0.5 ULP by >= 9x (10^15 / 2^53 < 0.12), so the quotient
-                        // is guaranteed finite, non-zero, and strictly non-integral.
                         long n = acc * POW10_LONG[fracCount] + fracPart;
                         double value = (double) n / POW10[fracCount];
                         return JqNumber.ofParsedFiniteDouble(negative ? -value : value, fracCount);
                     }
-                    // Integral decimal (e.g. 0.0, -0.0, 100.0, 42e0): avoid FP divide and classification.
                     if (negative && acc == 0) return JqNumber.ofParsedDouble(-0.0, fracCount);
                     return JqNumber.ofParsedFloatLong(negative ? -acc : acc, fracCount);
                 }
                 int scale = fracCount - expValue; // value = N / 10^scale
-                // Negative scales multiply the coefficient by 10^(-scale): only
-                // take the double fast path when the resulting integer still
-                // fits in the 15-digit exact range (< 2^53). Wider values take
-                // the BigDecimal fallback so decimalValue() keeps exact digits.
                 if (scale >= -22 && scale <= 22
                         && (scale >= 0 || totalDigits - scale <= 15)) {
                     long n = fracCount > 0 ? acc * POW10_LONG[fracCount] + fracPart : acc;
@@ -7469,14 +7664,9 @@ public final class JqValues {
             }
         }
 
-        // Exact BigDecimal.valueOf(long, int) fast path for 16..18-digit decimals
-        // and scientific literals (e.g. 3.141592653589793, 1.5e-25, 6.02214076e23)
-        // that miss the <= 15-digit double window: avoids char[] copy and
-        // new BigDecimal(char[]) re-parsing while preserving exact decimalValue()
-        // and toJsonString() semantics (issue #355).
         if (intDigitCount <= 18 && fracCount <= 18 && intDigitCount + fracCount <= 18
                 && (intDigitCount > 0 || fracCount > 0)
-                && (!hasExp || (expCount > 0 && expCount <= 9))
+                && expCount > 0 && expCount <= 9
                 && decimalScale >= Integer.MIN_VALUE && decimalScale <= Integer.MAX_VALUE) {
             long n = fracCount > 0 ? acc * POW10_LONG[fracCount] + fracPart : acc;
             if (n != 0L || !negative) {
@@ -7484,11 +7674,8 @@ public final class JqValues {
             }
         }
 
-        // Byte-direct 19-36 / 37-308 / >308 O(n^1.5) BigDecimal path (issue #356):
-        // eliminates char[] copy and JDK's O(n^2) new BigDecimal(char[]) for all
-        // well-formed high-precision decimals whose scale fits in int.
         if (intDigitCount > 0 && (dotPos < 0 || fracCount > 0)
-                && (!hasExp || expCount > 0)
+                && expCount > 0
                 && decimalScale >= Integer.MIN_VALUE && decimalScale <= Integer.MAX_VALUE) {
             return JqNumber.of(
                     BigNumberBytes.parseBigDecimalRange(

@@ -176,15 +176,34 @@ final class SwarUtil {
     }
 
     /**
+     * Parse 8 decimal digits already biased by {@code -0x3030303030303030L}
+     * in little-endian byte order (byte 0 = most significant digit, each byte
+     * in {@code [0..9]}) into an int in {@code [0..99_999_999]}.
+     */
+    static int parseEightDigitsDec(long val) {
+        val = ((val * 2561L) >>> 8) & 0x00FF_00FF_00FF_00FFL;
+        val = ((val * 6553601L) >>> 16) & 0x0000_FFFF_0000_FFFFL;
+        return (int) ((val * ((10000L << 32) | 1L)) >>> 32);
+    }
+
+    /**
      * Parse 8 ASCII digits packed in little-endian {@code word} (byte 0 = most
      * significant digit) into an int in {@code [0..99_999_999]}. Caller must
      * verify {@link #isEightDigits(long)} first.
      */
     static int parseEightDigits(long word) {
-        long val = word - 0x3030303030303030L;
-        val = ((val & 0x00FF00FF00FF00FFL) * 10) + ((val >>> 8) & 0x00FF00FF00FF00FFL);
-        val = ((val & 0x0000FFFF0000FFFFL) * 100) + ((val >>> 16) & 0x0000FFFF0000FFFFL);
-        return (int) (((val & 0x00000000FFFFFFFFL) * 10000) + (val >>> 32));
+        return parseEightDigitsDec(word - 0x3030303030303030L);
+    }
+
+    /**
+     * Parse {@code n = shift >>> 3} leading ASCII digits ({@code 1..7}) packed
+     * in little-endian {@code word} (byte 0 = most significant digit) into an
+     * int in {@code [0..9_999_999]}. Caller must verify {@code shift} is in
+     * {@code {8, 16, 24, 32, 40, 48, 56}} and bytes {@code 0..n-1} are
+     * {@code '0'..'9'}.
+     */
+    static int parseLeadingDigits(long word, int shift) {
+        return parseEightDigitsDec((word - 0x3030303030303030L) << (64 - shift));
     }
 
     /**
