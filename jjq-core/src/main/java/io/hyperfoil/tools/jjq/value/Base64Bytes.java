@@ -393,73 +393,12 @@ final class Base64Bytes {
         int o = 0;
 
         if (fullEnd - i >= SIMD_DECODE_CHUNK_MIN) {
-            Scratch s = SCRATCH_POOL.acquire();
-            try {
-                while (fullEnd - i >= B64_LARGE) {
-                    System.arraycopy(d, i, s.b64Large, 0, B64_LARGE);
-                    if (o == 0) {
-                        if (JDK_DECODER.decode(s.b64Large, out) != RAW_LARGE) {
-                            return null;
-                        }
-                    } else {
-                        if (JDK_DECODER.decode(s.b64Large, s.rawLarge) != RAW_LARGE) {
-                            return null;
-                        }
-                        System.arraycopy(s.rawLarge, 0, out, o, RAW_LARGE);
-                    }
-                    i += B64_LARGE;
-                    o += RAW_LARGE;
-                }
-                while (fullEnd - i >= B64_MED) {
-                    System.arraycopy(d, i, s.b64Med, 0, B64_MED);
-                    if (o == 0) {
-                        if (JDK_DECODER.decode(s.b64Med, out) != RAW_MED) {
-                            return null;
-                        }
-                    } else {
-                        if (JDK_DECODER.decode(s.b64Med, s.rawMed) != RAW_MED) {
-                            return null;
-                        }
-                        System.arraycopy(s.rawMed, 0, out, o, RAW_MED);
-                    }
-                    i += B64_MED;
-                    o += RAW_MED;
-                }
-                while (fullEnd - i >= B64_SMALL) {
-                    System.arraycopy(d, i, s.b64Small, 0, B64_SMALL);
-                    if (o == 0) {
-                        if (JDK_DECODER.decode(s.b64Small, out) != RAW_SMALL) {
-                            return null;
-                        }
-                    } else {
-                        if (JDK_DECODER.decode(s.b64Small, s.rawSmall) != RAW_SMALL) {
-                            return null;
-                        }
-                        System.arraycopy(s.rawSmall, 0, out, o, RAW_SMALL);
-                    }
-                    i += B64_SMALL;
-                    o += RAW_SMALL;
-                }
-                while (fullEnd - i >= B64_TINY) {
-                    System.arraycopy(d, i, s.b64Tiny, 0, B64_TINY);
-                    if (o == 0) {
-                        if (JDK_DECODER.decode(s.b64Tiny, out) != RAW_TINY) {
-                            return null;
-                        }
-                    } else {
-                        if (JDK_DECODER.decode(s.b64Tiny, s.rawTiny) != RAW_TINY) {
-                            return null;
-                        }
-                        System.arraycopy(s.rawTiny, 0, out, o, RAW_TINY);
-                    }
-                    i += B64_TINY;
-                    o += RAW_TINY;
-                }
-            } catch (IllegalArgumentException invalid) {
+            int nextI = decodeBytesChunked(d, i, fullEnd, out);
+            if (nextI < 0) {
                 return null;
-            } finally {
-                SCRATCH_POOL.release(s);
             }
+            o = ((nextI - i) >>> 2) * 3;
+            i = nextI;
         }
 
         int[] d0 = DEC0;
@@ -497,6 +436,85 @@ final class Base64Bytes {
         }
         r.pos = q + 1;
         return out;
+    }
+
+    /**
+     * Out-of-line chunked SIMD Base64 decode (mirrors {@link #encodeBytesChunked}):
+     * keeps {@link #readBase64} small and exception-handler-free for short payloads
+     * (&lt; {@value #SIMD_DECODE_CHUNK_MIN} Base64 chars) on both HotSpot C2 and
+     * GraalVM Native Image AOT. Returns the updated input offset, or {@code -1} on
+     * invalid input.
+     */
+    private static int decodeBytesChunked(byte[] d, int i, int fullEnd, byte[] out) {
+        int o = 0;
+        Scratch s = SCRATCH_POOL.acquire();
+        try {
+            while (fullEnd - i >= B64_LARGE) {
+                System.arraycopy(d, i, s.b64Large, 0, B64_LARGE);
+                if (o == 0) {
+                    if (JDK_DECODER.decode(s.b64Large, out) != RAW_LARGE) {
+                        return -1;
+                    }
+                } else {
+                    if (JDK_DECODER.decode(s.b64Large, s.rawLarge) != RAW_LARGE) {
+                        return -1;
+                    }
+                    System.arraycopy(s.rawLarge, 0, out, o, RAW_LARGE);
+                }
+                i += B64_LARGE;
+                o += RAW_LARGE;
+            }
+            while (fullEnd - i >= B64_MED) {
+                System.arraycopy(d, i, s.b64Med, 0, B64_MED);
+                if (o == 0) {
+                    if (JDK_DECODER.decode(s.b64Med, out) != RAW_MED) {
+                        return -1;
+                    }
+                } else {
+                    if (JDK_DECODER.decode(s.b64Med, s.rawMed) != RAW_MED) {
+                        return -1;
+                    }
+                    System.arraycopy(s.rawMed, 0, out, o, RAW_MED);
+                }
+                i += B64_MED;
+                o += RAW_MED;
+            }
+            while (fullEnd - i >= B64_SMALL) {
+                System.arraycopy(d, i, s.b64Small, 0, B64_SMALL);
+                if (o == 0) {
+                    if (JDK_DECODER.decode(s.b64Small, out) != RAW_SMALL) {
+                        return -1;
+                    }
+                } else {
+                    if (JDK_DECODER.decode(s.b64Small, s.rawSmall) != RAW_SMALL) {
+                        return -1;
+                    }
+                    System.arraycopy(s.rawSmall, 0, out, o, RAW_SMALL);
+                }
+                i += B64_SMALL;
+                o += RAW_SMALL;
+            }
+            while (fullEnd - i >= B64_TINY) {
+                System.arraycopy(d, i, s.b64Tiny, 0, B64_TINY);
+                if (o == 0) {
+                    if (JDK_DECODER.decode(s.b64Tiny, out) != RAW_TINY) {
+                        return -1;
+                    }
+                } else {
+                    if (JDK_DECODER.decode(s.b64Tiny, s.rawTiny) != RAW_TINY) {
+                        return -1;
+                    }
+                    System.arraycopy(s.rawTiny, 0, out, o, RAW_TINY);
+                }
+                i += B64_TINY;
+                o += RAW_TINY;
+            }
+            return i;
+        } catch (IllegalArgumentException invalid) {
+            return -1;
+        } finally {
+            SCRATCH_POOL.release(s);
+        }
     }
 
     private static int findClosingQuote(byte[] d, int i, int end) {
