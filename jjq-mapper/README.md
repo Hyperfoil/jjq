@@ -464,7 +464,12 @@ record User(String name, int age) {}
 
 ## Builder API (GraalVM Native Image)
 
-For native-image builds where `Class.forName()` is not available:
+When compiling with `jjq-mapper-processor`, GraalVM Native Image metadata
+(`META-INF/native-image/io.hyperfoil.tools/jjq-mapper-<slug>/reachability-metadata.json`)
+is emitted automatically, so `JqMapper.create()` discovers generated
+`*_JqMapping` classes out of the box. For explicit zero-`Class.forName`
+registration (or when disabling emitted metadata via
+`-Ajjq.nativeImage.metadata=false`):
 
 ```java
 JqMapper mapper = JqMapper.builder()

@@ -22,6 +22,7 @@ import io.hyperfoil.tools.jjq.mapper.JqVisibility;
 import javax.annotation.processing.AbstractProcessor;
 import javax.annotation.processing.RoundEnvironment;
 import javax.annotation.processing.SupportedAnnotationTypes;
+import javax.annotation.processing.SupportedOptions;
 import javax.annotation.processing.SupportedSourceVersion;
 import javax.lang.model.SourceVersion;
 import javax.lang.model.element.Element;
@@ -40,7 +41,9 @@ import javax.lang.model.type.TypeVariable;
 import javax.lang.model.type.WildcardType;
 import javax.lang.model.util.SimpleTypeVisitor9;
 import javax.tools.Diagnostic;
+import javax.tools.FileObject;
 import javax.tools.JavaFileObject;
+import javax.tools.StandardLocation;
 import java.io.IOException;
 import java.io.PrintWriter;
 import java.util.ArrayList;
@@ -56,7 +59,22 @@ import java.util.Set;
  * direct constructor calls, direct accessor calls, and inlined type conversions.</p>
  */
 @SupportedAnnotationTypes("io.hyperfoil.tools.jjq.mapper.JqMapped")
+@SupportedOptions({
+        JqMapperProcessor.OPT_NATIVE_IMAGE_METADATA,
+        JqMapperProcessor.OPT_NATIVE_IMAGE_METADATA_PATH
+})
 public class JqMapperProcessor extends AbstractProcessor {
+
+    /** Processor option ({@code -Ajjq.nativeImage.metadata=false}) to disable emitting {@code reachability-metadata.json}. */
+    static final String OPT_NATIVE_IMAGE_METADATA = "jjq.nativeImage.metadata";
+
+    /** Optional custom resource path under {@code CLASS_OUTPUT} for {@code reachability-metadata.json}. */
+    static final String OPT_NATIVE_IMAGE_METADATA_PATH = "jjq.nativeImage.metadataPath";
+
+    private final ReachabilityMetadataGenerator nativeMetadata = new ReachabilityMetadataGenerator();
+    private final Set<String> generatedTargetBinaryNames = new java.util.LinkedHashSet<>();
+    private final List<TypeElement> generatedRootTypes = new ArrayList<>();
+    private final List<TypeElement> reflectionOnlyRootTypes = new ArrayList<>();
 
     /** Creates a new JqMapperProcessor. */
     public JqMapperProcessor() {}
@@ -168,6 +186,7 @@ public class JqMapperProcessor extends AbstractProcessor {
                                 + " variable resolution (bind it through a"
                                 + " parameterized type, e.g. TypeToken)",
                         element);
+                reflectionOnlyRootTypes.add(typeElement);
                 continue;
             }
             TypeMirror typeAdapter = typeLevelJsonbAdapter(typeElement);
@@ -178,6 +197,7 @@ public class JqMapperProcessor extends AbstractProcessor {
                             .getQualifiedName().toString();
                     mappingsByPackage.computeIfAbsent(pkg, k -> new ArrayList<>())
                             .add(mappingClassName);
+                    recordGeneratedMappingMetadata(typeElement, pkg, mappingClassName);
                 }
                 continue;
             }
@@ -190,6 +210,7 @@ public class JqMapperProcessor extends AbstractProcessor {
                         "@JqMapped type " + typeElement.getQualifiedName() + " uses "
                                 + reflectionOnly + " — staying on the reflection path",
                         element);
+                reflectionOnlyRootTypes.add(typeElement);
                 continue;
             }
             String mappingClassName;
@@ -201,6 +222,7 @@ public class JqMapperProcessor extends AbstractProcessor {
             if (mappingClassName != null) {
                 String pkg = processingEnv.getElementUtils().getPackageOf(typeElement).getQualifiedName().toString();
                 mappingsByPackage.computeIfAbsent(pkg, k -> new ArrayList<>()).add(mappingClassName);
+                recordGeneratedMappingMetadata(typeElement, pkg, mappingClassName);
             }
         }
 
@@ -209,7 +231,53 @@ public class JqMapperProcessor extends AbstractProcessor {
             generateRegistry(entry.getKey(), entry.getValue());
         }
 
+        if (roundEnv.processingOver() && !roundEnv.errorRaised()) {
+            emitNativeImageMetadata();
+        }
+
         return true;
+    }
+
+    private void recordGeneratedMappingMetadata(TypeElement typeElement, String pkg,
+            String mappingClassName) {
+        String targetBinary = processingEnv.getElementUtils().getBinaryName(typeElement).toString();
+        String mappingBinary = pkg.isEmpty() ? mappingClassName : pkg + "." + mappingClassName;
+        List<String> polyAncestors = ReachabilityMetadataGenerator.polymorphicAncestorBinaryNames(
+                typeElement, processingEnv.getElementUtils(), processingEnv.getTypeUtils());
+        nativeMetadata.recordGeneratedMapping(targetBinary, mappingBinary,
+                new ReachabilityMetadataGenerator.CollectionOfStrings(polyAncestors));
+        generatedTargetBinaryNames.add(targetBinary);
+        generatedRootTypes.add(typeElement);
+    }
+
+    private void emitNativeImageMetadata() {
+        String enabledOpt = processingEnv.getOptions().get(OPT_NATIVE_IMAGE_METADATA);
+        if ("false".equalsIgnoreCase(enabledOpt)) {
+            return;
+        }
+        if (generatedRootTypes.isEmpty() && reflectionOnlyRootTypes.isEmpty()) {
+            return;
+        }
+        nativeMetadata.resolveReferencedTypes(generatedRootTypes, reflectionOnlyRootTypes,
+                generatedTargetBinaryNames, processingEnv);
+        if (nativeMetadata.isEmpty()) {
+            return;
+        }
+        String customPath = processingEnv.getOptions().get(OPT_NATIVE_IMAGE_METADATA_PATH);
+        String resourcePath = (customPath != null && !customPath.isBlank())
+                ? customPath.replaceFirst("^/+", "")
+                : nativeMetadata.defaultResourcePath();
+        try {
+            FileObject resource = processingEnv.getFiler().createResource(
+                    StandardLocation.CLASS_OUTPUT, "", resourcePath);
+            try (PrintWriter writer = new PrintWriter(resource.openWriter())) {
+                writer.print(nativeMetadata.toJson());
+            }
+        } catch (IOException e) {
+            processingEnv.getMessager().printMessage(Diagnostic.Kind.ERROR,
+                    "Failed to write GraalVM reachability metadata " + resourcePath
+                            + ": " + e.getMessage());
+        }
     }
 
     /**
@@ -496,6 +564,7 @@ public class JqMapperProcessor extends AbstractProcessor {
         // transient, and compiler-synthetic fields are not properties
         // (transient mirrors ClassMapping; runtime skips synthetic).
         var seenFieldNames = new java.util.HashSet<String>();
+        var fieldOwnerBinaryNames = new java.util.HashMap<String, String>();
         List<VariableElement> fields = new ArrayList<>();
         for (TypeElement level = classType; level != null; level = superclassOf(level)) {
             for (Element enclosed : level.getEnclosedElements()) {
@@ -506,6 +575,8 @@ public class JqMapperProcessor extends AbstractProcessor {
                 if (field.getSimpleName().toString().startsWith("this$")) continue;
                 if (!seenFieldNames.add(field.getSimpleName().toString())) continue;
                 fields.add(field);
+                fieldOwnerBinaryNames.put(field.getSimpleName().toString(),
+                        processingEnv.getElementUtils().getBinaryName(level).toString());
             }
         }
         for (VariableElement field : fields) {
@@ -818,6 +889,27 @@ public class JqMapperProcessor extends AbstractProcessor {
             processingEnv.getMessager().printMessage(Diagnostic.Kind.ERROR,
                     "Failed to write generated mapping: " + e.getMessage(), classType);
             return null;
+        }
+        // Record any private/cross-package POJO fields accessed via
+        // Class.getDeclaredField(...) / findDeclaredField(...) in the
+        // generated mapping's static initializer.
+        boolean hasPojoDelegating = pojoCreator != null && pojoCreator.delegating();
+        boolean hasBuilder = pojoBuilder != null;
+        Set<String> creatorWires = new java.util.HashSet<>();
+        if (pojoCreator != null && !pojoCreator.delegating()) {
+            for (var p : pojoCreator.params()) {
+                creatorWires.add(p.jsonName());
+            }
+        }
+        String mappingBinary = packageName.isEmpty()
+                ? mappingClassName : packageName + "." + mappingClassName;
+        for (PropertyInfo prop : properties) {
+            if (MappingCodeGenerator.needsFieldHandle(prop, hasPojoDelegating,
+                    hasBuilder, creatorWires)) {
+                String ownerBinary = fieldOwnerBinaryNames.getOrDefault(prop.name(),
+                        processingEnv.getElementUtils().getBinaryName(classType).toString());
+                nativeMetadata.recordPojoFieldHandle(mappingBinary, ownerBinary, prop.name());
+            }
         }
         return mappingClassName;
     }

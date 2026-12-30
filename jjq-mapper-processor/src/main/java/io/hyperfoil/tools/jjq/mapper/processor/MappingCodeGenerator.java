@@ -4255,10 +4255,10 @@ final class MappingCodeGenerator {
      * (active directions only — mirrors the skip logic at the emission sites,
      * issues #104 and #265).
      */
-    private static boolean needsFieldHandle(JqMapperProcessor.PropertyInfo prop,
-                                            boolean hasPojoDelegating,
-                                            boolean hasBuilder,
-                                            java.util.Set<String> creatorWires) {
+    static boolean needsFieldHandle(JqMapperProcessor.PropertyInfo prop,
+                                    boolean hasPojoDelegating,
+                                    boolean hasBuilder,
+                                    java.util.Set<String> creatorWires) {
         if (prop.ignored() || !prop.privateField()) return false;
         boolean needsRead = !prop.skipSerialize() && prop.getterName() == null;
         boolean needsWrite = !hasPojoDelegating && !hasBuilder

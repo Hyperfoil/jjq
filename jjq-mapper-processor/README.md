@@ -7,8 +7,10 @@ than Jackson 3.
 
 Generates:
 - `_JqMapping` classes with direct constructor/setter calls, inlined type conversions,
-  and direct-to-JSON/byes serialization (`appendJson`/`appendJsonBytes`)
+  and direct-to-JSON/bytes serialization (`appendJson`/`appendJsonBytes`)
 - `JqMappingRegistry` per package for bulk registration (`JqMapper.builder()`)
+- GraalVM Native Image `META-INF/native-image/io.hyperfoil.tools/jjq-mapper-<slug>/reachability-metadata.json`
+  for zero-config standalone `native-image` builds
 - Supports `@JqField`, `@JqIgnore`, `@JqInclude` (including `NON_ABSENT`), `@JqNaming`,
   `@JqConverter`, and Jackson/JSON-B annotations including `@JsonIgnoreProperties(ignoreUnknown = true)`
 
@@ -219,7 +221,14 @@ Generated mappings are native-image friendly by default:
 - No `Class.getRecordComponents()` reflection needed
 - No `MethodHandle` lookup at runtime
 - `JqProgram` static fields are initialized at build time
-- No service loader configuration needed
+- **Automatic `reachability-metadata.json` emission:** The processor emits a
+  deterministic, collision-free `META-INF/native-image/io.hyperfoil.tools/jjq-mapper-<slug>/reachability-metadata.json`
+  resource into `CLASS_OUTPUT`, so standalone (non-Quarkus) `native-image` apps work out of the box with `JqMapper.create()` — no manual `reflect-config.json` or `JqMappingRegistry.registerAll(...)` wiring required. All entries are minimal and condition-gated on `io.hyperfoil.tools.jjq.mapper.JqMapper` (or the owning `*_JqMapping` for private POJO fields):
+  - Generated `*_JqMapping` no-arg constructors (leaving zero-reflection `@JqMapped` records themselves unregistered)
+  - Exact private/inherited POJO fields accessed via `getDeclaredField` handles in `*_JqMapping`
+  - Minimal enum metadata (`values()` only for plain enums; exact `@JsonValue`/`@JsonCreator` methods and annotated constant fields for customized enums)
+  - Class-level metadata for polymorphic `@JqType`/`@JqKeys`/`@JsonTypeInfo`/`@JsonbTypeInfo` bases (plus full reflection for unmapped concrete nested types/subtypes and reflection-only `@JqMapped` fallbacks such as generic records or `@JqRawValue`)
+  - Control emission with compiler processor options `-Ajjq.nativeImage.metadata=false` (disable) or `-Ajjq.nativeImage.metadataPath=<relative-path>` (override output path).
 - `jjq-core`'s `ByteOutput` automatically detects Native Image (`org.graalvm.nativeimage.imagecode`) and switches clean-ASCII SWAR string scanning (`>= 32` chars) from FFM `MemorySegment` to 4-char `char[]`-packed SWAR (20.6–30.2x faster on 128–2048 char strings in native images)
 - `jjq-core` ships `META-INF/native-image/io.hyperfoil.tools/jjq-core/native-image.properties` to build-time initialize `ByteOutput` along with `jjq-core`'s stateless `VarHandle`, lookup-table, singleton, and Vector-SPI classes (while keeping `JqValues$DupHashSeed` runtime-initialized), so both standalone `native-image` and Quarkus native builds automatically prune FFM `MemorySegment` and unused `jjq-vector` SPIs and constant-fold `VarHandle` codecs (pass the flags manually only if custom packaging strips `META-INF/native-image/` resources)
 

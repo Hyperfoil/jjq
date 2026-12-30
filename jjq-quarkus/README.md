@@ -455,18 +455,25 @@ extra `quarkus.native.additional-build-args` required:
 ## Native-image reflection
 
 Quarkus augmentation registers model metadata for native images without
-manual `@RegisterForReflection`:
+manual `@RegisterForReflection`, while skipping or narrowing classes served
+entirely by zero-reflection generated code whenever no escape hatch (custom
+`AnnotationBridge`, `JqMapperCustomizer`, custom `@Produces JqMapper`,
+`quarkus-jsonb`, `@ClientObjectMapper`, `@CustomSerialization`/
+`@CustomDeserialization`, or non-default mapper option) can disable fast paths:
 
-- `@JqMapped` types and the transitive closure reached from their members
-  (fields, superclasses, creator and builder signatures).
-- REST-replacement models discovered from server and client endpoints,
-  including multipart `@RestForm` parts and nested `@BeanParam` beans, as
-  well as discovered `quarkus-rest-jsonb` REST models.
-- `@JqBuilder` builders, `@JqConverter` converters, `@JqAdapter` target
-  types, and Jackson `@JsonDeserialize(builder = ...)` builders.
-- Polymorphic family bases and their sealed or annotated subtypes.
-- Hibernate `@JdbcTypeCode(SqlTypes.JSON / JSON_ARRAY)` field types.
-- Enums that fall back to reflection-based handling.
+- Verified `@JqMapped` records with loadable `*_JqMapping` classes, compiled
+  `_EnumBinding` enums, and baked `@JqKeys` interfaces skip reflection
+  completely (weak `*_JqMapping` constructor registration stays intact for
+  `JqMapper.create()`).
+- `@JqType`/`@JsonTypeInfo`/`@JsonbTypeInfo` interfaces narrow to class-level
+  metadata only (0 methods/fields/constructors), plain unannotated enums narrow
+  to `values()` only, and Hibernate `JqValue*` descriptors and JSON-B
+  `ServiceLoader` providers narrow to constructors only.
+- Unmapped nested types, mutable POJOs, REST-replacement models (including
+  `@RestForm` / `@BeanParam` and `quarkus-rest-jsonb` REST models),
+  `@JqBuilder`/`@JqConverter`/`@JqAdapter`/Jackson builder targets, Hibernate
+  `@JdbcTypeCode(SqlTypes.JSON / JSON_ARRAY)` fields, and reflective enum
+  fallbacks keep full reflection metadata automatically.
 
 Classes from external, unindexed JARs are resolved through the deployment
 classloader, so their superclasses, nested DTOs, record components, and
