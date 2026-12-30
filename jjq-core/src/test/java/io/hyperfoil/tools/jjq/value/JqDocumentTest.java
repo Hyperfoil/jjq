@@ -478,4 +478,126 @@ class JqDocumentTest {
         doc.writeTo(baos);
         assertArrayEquals(expected, baos.toByteArray());
     }
+
+    @Test
+    void strictDuplicateTrackingFingerprintsAndExemptTransitions() {
+        ParseOptions reject = ParseOptions.defaults();
+        ParseOptions keepLast = ParseOptions.defaults()
+                .withDuplicatePolicy(ParseOptions.DuplicatePolicy.KEEP_LAST);
+
+        // 1. Guaranteed fingerprint collisions (> 16 B keys sharing length, first 8 B, and last 8 B,
+        //    differing only in middle bytes): exercises findFpIndex -> verifyLinearDup continuing
+        //    past a collision and still rejecting a true duplicate later in the same object.
+        String fpA = "prefix01_MIDDLE_A_suffix01"; // 26 B
+        String fpB = "prefix01_MIDDLE_B_suffix01"; // 26 B (identical keyFingerprint to fpA)
+        String fpC = "prefix01_MIDDLE_C_suffix01"; // 26 B (identical keyFingerprint to fpA)
+        String fpNonDup = "{\"" + fpA + "\":1,\"x\":2,\"" + fpB + "\":3,\"" + fpC + "\":4}";
+        assertStrictParity(fpNonDup, reject);
+        String fpDupSecond = "{\"" + fpA + "\":1,\"x\":2,\"" + fpB + "\":3,\"" + fpC + "\":4,\"" + fpB + "\":5}";
+        assertStrictRejectsBoth(utf8(fpDupSecond), reject, "fp-collision-then-dup");
+        assertStrictParity(fpDupSecond, keepLast);
+
+        // Same fingerprint-collision pattern across key lengths 17..48 (single-byte middle diff at every position)
+        for (int len : new int[] {17, 24, 25, 32, 33, 48}) {
+            String base = "abcdefgh" + "m".repeat(len - 16) + "ijklmnop";
+            for (int diffPos = 8; diffPos < len - 8; diffPos++) {
+                char[] chars = base.toCharArray();
+                chars[diffPos] = 'X';
+                String variant = new String(chars);
+                // Put base at count=0, variant at count=2 (linearFp scan), and also test exempt divergence
+                String ok = "[{\"" + base + "\":1,\"k1\":2,\"" + variant + "\":3},"
+                        + "{\"" + base + "\":4,\"k1\":5,\"" + base + "_other\":6}]";
+                assertStrictParity(ok, reject);
+                // Exempt sibling with identical prefix+suffix+len but different middle byte at count=2 must diverge
+                String exDiv = "[{\"" + base + "\":1,\"k1\":2,\"" + base + "\":3}]";
+                assertStrictRejectsBoth(utf8(exDiv), reject, "mid-dup len=" + len);
+                String exDivSibling = "[{\"" + base + "\":1,\"k1\":2,\"k2\":3,\"" + variant + "\":4},"
+                        + "{\"" + base + "\":1,\"k1\":2,\"k2\":3,\"" + base + "\":5}]";
+                assertStrictRejectsBoth(utf8(exDivSibling), reject, "exempt-div-dup len=" + len);
+                assertStrictParity(exDivSibling, keepLast);
+            }
+        }
+
+        // 2. KEEP_LAST duplicates at count==1 and count==2 followed by more keys & matching sibling:
+        //    verifies lazy linearFp init after dup at count==1/2 and that hadDup blocks exempt saving.
+        String klAt1And2 = "[{\"a\":1,\"a\":2,\"b\":3,\"b\":4,\"c\":5,\"a\":6},"
+                + "{\"a\":10,\"b\":20,\"c\":30,\"b\":40}]";
+        assertStrictParity(klAt1And2, keepLast);
+        assertStrictRejectsBoth(utf8("{\"a\":1,\"b\":2,\"a\":3}"), reject, "dup-at-count2-key0");
+        assertStrictRejectsBoth(utf8("{\"a\":1,\"b\":2,\"b\":3}"), reject, "dup-at-count2-key1");
+
+        // 3. Exact boundary around DUP_LINEAR_MAX (32): dup at count==32 (linear) and count==33 (promoted hash)
+        StringBuilder obj32 = new StringBuilder("{");
+        for (int i = 0; i < 32; i++) {
+            if (i > 0) obj32.append(',');
+            obj32.append("\"key_").append(i).append("\":").append(i);
+        }
+        String dupAt32 = obj32 + ",\"key_31\":99}";
+        assertStrictRejectsBoth(utf8(dupAt32), reject, "dup-at-32");
+        assertStrictParity(dupAt32, keepLast);
+        String dupAt33 = obj32 + ",\"key_32\":32,\"key_0\":99}";
+        assertStrictRejectsBoth(utf8(dupAt33), reject, "dup-at-33-promoted");
+        assertStrictParity(dupAt33, keepLast);
+
+        // 4. Exempt divergence at count==2, count==10, count==32 (linear recovery), and count==35 (hash recovery)
+        for (int divAt : new int[] {2, 10, 32, 35}) {
+            int total = Math.max(divAt + 3, 5);
+            StringBuilder first = new StringBuilder("{");
+            for (int i = 0; i < total; i++) {
+                if (i > 0) first.append(',');
+                first.append("\"f").append(i).append("\":").append(i);
+            }
+            first.append('}');
+            StringBuilder second = new StringBuilder("{");
+            for (int i = 0; i < divAt; i++) {
+                if (i > 0) second.append(',');
+                second.append("\"f").append(i).append("\":").append(i + 100);
+            }
+            // Diverge at divAt with a new key, then duplicate f0
+            second.append(",\"div_new\":77,\"f0\":88}");
+            String arr = "[" + first + "," + second + "]";
+            assertStrictRejectsBoth(utf8(arr), reject, "diverge-then-dup at " + divAt);
+            assertStrictParity(arr, keepLast);
+        }
+
+        // 5. O(1) saveLinearExemptShape swap: alternating narrow schemas + wide-to-narrow transition
+        StringBuilder wideFirst = new StringBuilder("{");
+        for (int i = 0; i < 40; i++) {
+            if (i > 0) wideFirst.append(',');
+            wideFirst.append("\"w").append(i).append("\":").append(i);
+        }
+        wideFirst.append('}');
+        String transitions = "["
+                + wideFirst + ","
+                + "{\"a\":1,\"b\":2,\"c\":3,\"d\":4},"
+                + "{\"x\":1,\"y\":2,\"z\":3,\"w\":4},"
+                + "{\"a\":5,\"b\":6,\"c\":7,\"d\":8},"
+                + "{\"a\":9,\"b\":10,\"c\":11,\"a\":12}"
+                + "]";
+        assertStrictRejectsBoth(utf8(transitions), reject, "wide-to-narrow-swap-dup");
+        assertStrictParity(transitions, keepLast);
+
+        // 6. Deep nesting across depth-table growth (depth 7, 8, 31, 32, 35)
+        for (int depth : new int[] {7, 8, 31, 32, 35}) {
+            StringBuilder open = new StringBuilder();
+            StringBuilder close = new StringBuilder();
+            for (int d = 0; d < depth; d++) {
+                open.append("{\"n\":");
+                close.append('}');
+            }
+            String validDeep = open + "[{\"k0\":1,\"k1\":2,\"k2\":3},{\"k0\":4,\"k1\":5,\"k2\":6}]" + close;
+            assertStrictParity(validDeep, reject);
+            String dupDeep = open + "[{\"k0\":1,\"k1\":2,\"k2\":3},{\"k0\":4,\"k1\":5,\"k0\":6}]" + close;
+            assertStrictRejectsBoth(utf8(dupDeep), reject, "deep-dup depth=" + depth);
+            assertStrictParity(dupDeep, keepLast);
+        }
+
+        // 7. Non-compact printable-ASCII input (provenPrintableAscii==true, compactLayout==false)
+        //    with escaped keys colliding with clean keys (short, medium, and >16B).
+        String spacedCleanVsEsc = " { \"prefix01_middle_suffix01\" : 1 , \"b\" : 2 , \"prefix01_\\u006diddle_suffix01\" : 3 } ";
+        assertStrictRejectsBoth(utf8(spacedCleanVsEsc), reject, "spaced-long-escaped-dup");
+        assertStrictParity(spacedCleanVsEsc, keepLast);
+        String spacedEscOk = " { \"a\\\"b\" : 1 , \"c\\\\d\" : 2 , \"e\\u0066g\" : 3 } ";
+        assertStrictParity(spacedEscOk, reject);
+    }
 }
