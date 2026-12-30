@@ -527,4 +527,23 @@ public class JjqResourceTest {
         assertTrue(detail.length() < 600, "Problem detail must retain the request-error size bound");
         assertFalse(detail.contains("x".repeat(1000)));
     }
+
+    @Test
+    public void nonRestTrimmedModelsRoundTripInNativeImage() {
+        given()
+                .contentType("application/json")
+                .body("{\"id\":\"ev-1\",\"priority\":\"HIGH\",\"kind\":\"alert\","
+                        + "\"payload\":{\"message\":\"disk full\"},"
+                        + "\"tag\":{\"type\":\"LabelTag\",\"key\":\"env\",\"val\":\"prod\"}}")
+                .when().post("/jjq/internal")
+                .then()
+                .statusCode(200)
+                .body("id", equalTo("ev-1"))
+                .body("priority", equalTo("HIGH"))
+                .body("kind", equalTo("alert"))
+                .body("payload.message", equalTo("disk full"))
+                .body("tag.type", equalTo("LabelTag"))
+                .body("tag.key", equalTo("env"))
+                .body("tag.val", equalTo("prod"));
+    }
 }

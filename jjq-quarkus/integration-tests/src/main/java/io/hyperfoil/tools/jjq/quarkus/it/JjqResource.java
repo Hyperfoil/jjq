@@ -4,6 +4,7 @@ import io.hyperfoil.tools.jjq.mapper.JqMapper;
 import io.hyperfoil.tools.jjq.quarkus.it.model.Channel;
 import io.hyperfoil.tools.jjq.quarkus.it.model.ChannelSecret;
 import io.hyperfoil.tools.jjq.quarkus.it.model.Greeting;
+import io.hyperfoil.tools.jjq.quarkus.it.model.InternalEvent;
 import io.hyperfoil.tools.jjq.quarkus.it.model.JacksonGreeting;
 import io.hyperfoil.tools.jjq.quarkus.it.model.NodeConfig;
 import io.hyperfoil.tools.jjq.quarkus.it.model.Repository;
@@ -97,6 +98,13 @@ public class JjqResource {
     @Produces(MediaType.TEXT_PLAIN)
     public String direct() {
         return Boolean.toString(mapper.directReaderFor(Greeting.class) != null);
+    }
+
+    @POST
+    @Path("/internal")
+    public String internal(String json) {
+        InternalEvent event = mapper.fromJson(json, InternalEvent.class);
+        return mapper.toJson(event);
     }
 
     @GET

@@ -89,6 +89,7 @@ import io.quarkus.deployment.builditem.CombinedIndexBuildItem;
 import io.quarkus.deployment.builditem.FeatureBuildItem;
 import io.quarkus.deployment.builditem.MainClassBuildItem;
 import io.quarkus.deployment.builditem.nativeimage.ReflectiveClassBuildItem;
+import io.quarkus.deployment.builditem.nativeimage.ReflectiveMethodBuildItem;
 import io.quarkus.deployment.builditem.nativeimage.RuntimeInitializedClassBuildItem;
 import io.quarkus.deployment.builditem.nativeimage.ServiceProviderBuildItem;
 import io.quarkus.deployment.pkg.builditem.CurateOutcomeBuildItem;
@@ -246,6 +247,17 @@ public class JjqProcessor {
     private static final DotName JQ_BUILDER = DotName.createSimple("io.hyperfoil.tools.jjq.mapper.JqBuilder");
     private static final DotName JQ_CONVERTER = DotName.createSimple("io.hyperfoil.tools.jjq.mapper.JqConverter");
     private static final DotName JQ_ADAPTER = DotName.createSimple("io.hyperfoil.tools.jjq.mapper.JqAdapter");
+    private static final DotName JQ_ID = DotName.createSimple("io.hyperfoil.tools.jjq.mapper.JqId");
+    private static final DotName JQ_ROOT_NAME = DotName.createSimple("io.hyperfoil.tools.jjq.mapper.JqRootName");
+    private static final DotName JQ_MAPPER = DotName.createSimple(JqMapper.class.getName());
+    private static final DotName JSON_IDENTITY_INFO =
+            DotName.createSimple("com.fasterxml.jackson.annotation.JsonIdentityInfo");
+    private static final DotName JSON_ROOT_NAME =
+            DotName.createSimple("com.fasterxml.jackson.annotation.JsonRootName");
+    private static final DotName JSON_SERIALIZE =
+            DotName.createSimple("com.fasterxml.jackson.databind.annotation.JsonSerialize");
+    private static final DotName TOOLS_JSON_SERIALIZE =
+            DotName.createSimple("tools.jackson.databind.annotation.JsonSerialize");
     private static final DotName JSON_DESERIALIZE =
             DotName.createSimple("com.fasterxml.jackson.databind.annotation.JsonDeserialize");
     private static final DotName TOOLS_JSON_DESERIALIZE =
@@ -283,6 +295,21 @@ public class JjqProcessor {
             DotName.createSimple("jakarta.json.bind.serializer.JsonbSerializer");
     private static final DotName JSONB_DESERIALIZER =
             DotName.createSimple("jakarta.json.bind.serializer.JsonbDeserializer");
+    /**
+     * Class-level annotations that {@code JqMapper}, {@code PolyMapping},
+     * {@code IdInfo}, or built-in annotation bridges still inspect via
+     * {@link Class#getAnnotation} at runtime (or that disable generated
+     * view support, as with {@code @JqId}). Verified {@code @JqMapped}
+     * records carrying any of these keep full reflection registration.
+     */
+    private static final Set<DotName> RUNTIME_CLASS_ANNOTATIONS = Set.of(
+            JQ_ID, JSON_IDENTITY_INFO,
+            JQ_NAME, JQ_ROOT_NAME, JSON_ROOT_NAME,
+            JQ_BUILDER, JQ_CONVERTER,
+            JSON_SERIALIZE, JSON_DESERIALIZE,
+            TOOLS_JSON_SERIALIZE, TOOLS_JSON_DESERIALIZE,
+            JSONB_TYPE_ADAPTER, JSONB_VISIBILITY,
+            JSONB_TYPE_SERIALIZER, JSONB_TYPE_DESERIALIZER);
     private static final DotName JAKARTA_INJECT =
             DotName.createSimple("jakarta.inject.Inject");
     private static final DotName SINGLETON = DotName.createSimple(Singleton.class.getName());
@@ -3404,13 +3431,45 @@ public class JjqProcessor {
                 List.of(name)));
     }
 
-    @BuildStep
+    /** Test/legacy entry point assuming default mapper options and no JSON-B capability. */
     void registerForReflection(JjqRestReplacementBuildItem restReplacement,
             CombinedIndexBuildItem combinedIndex,
             List<JjqMappedTypeBuildItem> mappedTypes,
             List<JjqPolyFamilyBuildItem> polyFamilies,
             List<JjqRestModelsBuildItem> restModelItems,
             BuildProducer<ReflectiveClassBuildItem> reflective) {
+        registerForReflection(ProducerOptions.defaults(false), false, restReplacement,
+                combinedIndex, mappedTypes, List.of(), polyFamilies, restModelItems,
+                reflective, m -> {});
+    }
+
+    @BuildStep
+    void registerForReflection(JjqBuildTimeConfig config,
+            Capabilities capabilities,
+            JjqRestReplacementBuildItem restReplacement,
+            CombinedIndexBuildItem combinedIndex,
+            List<JjqMappedTypeBuildItem> mappedTypes,
+            List<JjqEnumBindingBuildItem> enumBindings,
+            List<JjqPolyFamilyBuildItem> polyFamilies,
+            List<JjqRestModelsBuildItem> restModelItems,
+            BuildProducer<ReflectiveClassBuildItem> reflective,
+            BuildProducer<ReflectiveMethodBuildItem> reflectiveMethods) {
+        registerForReflection(mapperOptions(config),
+                capabilities.isPresent(Capability.JSONB),
+                restReplacement, combinedIndex, mappedTypes, enumBindings,
+                polyFamilies, restModelItems, reflective, reflectiveMethods);
+    }
+
+    void registerForReflection(ProducerOptions options,
+            boolean jsonbPresent,
+            JjqRestReplacementBuildItem restReplacement,
+            CombinedIndexBuildItem combinedIndex,
+            List<JjqMappedTypeBuildItem> mappedTypes,
+            List<JjqEnumBindingBuildItem> enumBindings,
+            List<JjqPolyFamilyBuildItem> polyFamilies,
+            List<JjqRestModelsBuildItem> restModelItems,
+            BuildProducer<ReflectiveClassBuildItem> reflective,
+            BuildProducer<ReflectiveMethodBuildItem> reflectiveMethods) {
         IndexView index = combinedIndex.getIndex();
         ClassLoader loader = Thread.currentThread().getContextClassLoader();
         Set<String> models = new LinkedHashSet<>();
@@ -3441,6 +3500,11 @@ public class JjqProcessor {
         }
         models.addAll(RestModelDiscovery.expandTypes(index, hibernateJsonFields, loader));
 
+        // Explicit reflection targets (builders, converters, package-info,
+        // @JqAdapter target types) are never skipped even when fast paths
+        // are guaranteed for compiled model types.
+        Set<DotName> explicitRoots = new LinkedHashSet<>();
+
         // Builder and converter classes are referenced only from
         // annotations, so the model closure never reaches them. Register
         // them for the reflection fallback used when a generated mapping is
@@ -3453,6 +3517,7 @@ public class JjqProcessor {
                 DotName target = reflectedAnnotationClass(annotation, annotationName);
                 if (target != null && !VOID.equals(target)) {
                     roots.add(target);
+                    explicitRoots.add(target);
                 }
             }
         }
@@ -3473,6 +3538,7 @@ public class JjqProcessor {
                     ClassInfo targetClass = annotation.target().asClass();
                     if (targetClass.name().local().equals("package-info")) {
                         roots.add(targetClass.name());
+                        explicitRoots.add(targetClass.name());
                     }
                 }
             }
@@ -3486,12 +3552,103 @@ public class JjqProcessor {
             Type target = adapterTargetType(annotation.target());
             if (target != null) {
                 collectRootType(target, roots);
+                collectRootType(target, explicitRoots);
             }
         }
 
         models.addAll(RestModelDiscovery.expand(index, roots, loader));
 
+        Set<String> explicitReflectiveTargets = new LinkedHashSet<>();
+        for (DotName name : explicitRoots) {
+            explicitReflectiveTargets.add(name.toString());
+        }
+
+        // When no runtime escape hatch can disable compile-time generated
+        // mappings / enum bindings / baked polymorphic tables, types served
+        // entirely by zero-reflection generated code can skip or narrow
+        // native-image reflection metadata.
+        boolean fastPathsGuaranteed = !jsonbPresent
+                && !anyCustomBridgeInIndex(index, loader)
+                && index.getAllKnownImplementors(JQ_MAPPER_CUSTOMIZER).isEmpty()
+                && !hasCustomMapperProducer(index)
+                && index.getAnnotations(CLIENT_OBJECT_MAPPER).isEmpty()
+                && index.getAnnotations(CUSTOM_SERIALIZATION).isEmpty()
+                && index.getAnnotations(CUSTOM_DESERIALIZATION).isEmpty()
+                && options.generatedMappingsEnabled()
+                && !options.hasIntrospectionOverrides()
+                && !options.acceptCaseInsensitiveProperties()
+                && !options.acceptCaseInsensitiveEnums()
+                && !options.readUnknownEnumValuesAsNull()
+                && !options.acceptSingleValueAsArray()
+                && !options.failOnNullForPrimitives()
+                && !options.orderMapEntriesByKeys()
+                && !options.writeDatesAsTimestamps()
+                && !options.failOnEmptyBeans()
+                && options.parseOptions().duplicatePolicy() == ParseOptions.DuplicatePolicy.REJECT;
+
+        Set<String> compiledEnumNames = Set.of();
+        Set<String> verifiedMappedRecords = Set.of();
+        Set<String> bakedKeyOnlyInterfaces = Set.of();
+        Set<String> bakedTypeInterfaces = Set.of();
+        if (fastPathsGuaranteed) {
+            compiledEnumNames = new LinkedHashSet<>();
+            for (JjqEnumBindingBuildItem binding : enumBindings) {
+                compiledEnumNames.add(binding.getEnumClassName());
+            }
+            verifiedMappedRecords = verifiedZeroReflectionRecords(index, mappedTypes, loader);
+            bakedKeyOnlyInterfaces = new LinkedHashSet<>();
+            bakedTypeInterfaces = new LinkedHashSet<>();
+            for (JjqPolyFamilyBuildItem family : polyFamilies) {
+                ClassInfo info = index.getClassByName(DotName.createSimple(family.getClassName()));
+                if (info == null || !info.isInterface()) {
+                    continue;
+                }
+                boolean hasDiscriminator = info.hasDeclaredAnnotation(JQ_TYPE)
+                        || info.hasDeclaredAnnotation(JSON_TYPE_INFO)
+                        || info.hasDeclaredAnnotation(JSONB_TYPE_INFO);
+                if (hasDiscriminator) {
+                    bakedTypeInterfaces.add(family.getClassName());
+                } else if (info.hasDeclaredAnnotation(JQ_KEYS)) {
+                    bakedKeyOnlyInterfaces.add(family.getClassName());
+                }
+            }
+        }
+
         for (String modelClass : models) {
+            if (fastPathsGuaranteed && !explicitReflectiveTargets.contains(modelClass)) {
+                if (compiledEnumNames.contains(modelClass)
+                        || verifiedMappedRecords.contains(modelClass)
+                        || bakedKeyOnlyInterfaces.contains(modelClass)) {
+                    continue;
+                }
+                if (bakedTypeInterfaces.contains(modelClass)) {
+                    // PolyMapping.resolvePolyMember inspects @JqType / permitted
+                    // subclasses on ancestor interfaces; class-level metadata
+                    // suffices without registering methods, constructors, or fields.
+                    reflective.produce(ReflectiveClassBuildItem.builder(modelClass)
+                            .constructors(false).methods(false).fields(false)
+                            .reason("jjq: polymorphic interface metadata for subtype resolution")
+                            .build());
+                    continue;
+                }
+                ClassInfo info = index.getClassByName(DotName.createSimple(modelClass));
+                if (info != null && info.isEnum() && info.annotations().isEmpty()) {
+                    // Plain unannotated enums only need static values() for
+                    // Enum.valueOf / getEnumConstants (annotated enums that fell
+                    // back from _EnumBinding keep full registration).
+                    MethodInfo valuesMethod = info.method("values");
+                    if (valuesMethod != null) {
+                        reflectiveMethods.produce(new ReflectiveMethodBuildItem(
+                                "jjq: plain enum valueOf lookup", valuesMethod));
+                    } else {
+                        reflective.produce(ReflectiveClassBuildItem.builder(modelClass)
+                                .constructors(false).methods()
+                                .reason("jjq: plain enum valueOf lookup")
+                                .build());
+                    }
+                    continue;
+                }
+            }
             reflective.produce(ReflectiveClassBuildItem.builder(modelClass)
                     .methods().constructors().fields()
                     .reason("jjq: native-image reflection for model types")
@@ -3505,6 +3662,77 @@ public class JjqProcessor {
                     .reason("jjq: generated mapping fallback loading (JqMapper.loadGenerated)")
                     .build());
         }
+    }
+
+    /**
+     * Whether any user bean defines a {@code @Produces} method or field
+     * returning {@link JqMapper} (which supersedes the extension's
+     * {@code @Reserve} producer and could use arbitrary runtime options).
+     */
+    private static boolean hasCustomMapperProducer(IndexView index) {
+        for (AnnotationInstance produces : index.getAnnotations(PRODUCES)) {
+            AnnotationTarget target = produces.target();
+            if (target == null) {
+                continue;
+            }
+            if (target.kind() == AnnotationTarget.Kind.METHOD) {
+                MethodInfo method = target.asMethod();
+                if (!PRODUCER_CLASS.equals(method.declaringClass().name().toString())
+                        && JQ_MAPPER.equals(method.returnType().name())) {
+                    return true;
+                }
+            } else if (target.kind() == AnnotationTarget.Kind.FIELD) {
+                FieldInfo field = target.asField();
+                if (!PRODUCER_CLASS.equals(field.declaringClass().name().toString())
+                        && JQ_MAPPER.equals(field.type().name())) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
+     * {@code @JqMapped} Java records whose compile-time {@code *_JqMapping} is
+     * loadable on the classpath and covers views and secure fields without
+     * runtime reflection. Mutable POJOs are excluded because
+     * {@code JqMapper.updateValue} and private-field handles use reflection,
+     * and records with class-level runtime annotations (such as {@code @JqId}
+     * or {@code @JqName}) keep their registration.
+     */
+    private static Set<String> verifiedZeroReflectionRecords(IndexView index,
+            List<JjqMappedTypeBuildItem> mappedTypes, ClassLoader loader) {
+        Set<String> verified = new LinkedHashSet<>();
+        for (JjqMappedTypeBuildItem type : mappedTypes) {
+            ClassInfo info = index.getClassByName(DotName.createSimple(type.getClassName()));
+            if (info == null || !info.isRecord() || hasRuntimeClassAnnotations(info)) {
+                continue;
+            }
+            Class<?> mappingCls;
+            try {
+                mappingCls = Class.forName(type.getMappingClassName(), false, loader);
+            } catch (ClassNotFoundException | LinkageError e) {
+                continue;
+            }
+            if (!GeneratedMapping.class.isAssignableFrom(mappingCls)) {
+                continue;
+            }
+            if (hasDeclaredMethod(index, type.getMappingClassName(), mappingCls, "supportsViews")
+                    && hasDeclaredMethod(index, type.getMappingClassName(), mappingCls,
+                            "supportsSecureFields")) {
+                verified.add(type.getClassName());
+            }
+        }
+        return verified;
+    }
+
+    private static boolean hasRuntimeClassAnnotations(ClassInfo info) {
+        for (DotName annotation : RUNTIME_CLASS_ANNOTATIONS) {
+            if (info.hasDeclaredAnnotation(annotation)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static boolean isJjqJdbcType(AnnotationInstance annotation) {
@@ -3761,19 +3989,24 @@ public class JjqProcessor {
      */
     static boolean hasDeclaredDirectReader(IndexView index, String mappingClassName,
             Class<?> mappingCls) {
+        return hasDeclaredMethod(index, mappingClassName, mappingCls, "directReader");
+    }
+
+    private static boolean hasDeclaredMethod(IndexView index, String className,
+            Class<?> cls, String methodName) {
         org.jboss.jandex.ClassInfo info =
-                index.getClassByName(DotName.createSimple(mappingClassName));
+                index.getClassByName(DotName.createSimple(className));
         if (info != null) {
-            return info.method("directReader") != null;
+            return info.method(methodName) != null;
         }
         try {
             // No <clinit>: loading happened with initialize=false and
             // method lookup reads metadata only.
-            return mappingCls.getDeclaredMethod("directReader") != null;
+            return cls.getDeclaredMethod(methodName) != null;
         } catch (NoSuchMethodException | LinkageError e) {
             // Same defensive fallback as the previous instantiation check:
             // an unindexed mapping referencing a missing optional type in
-            // a method signature reports no reader, and build-time
+            // a method signature reports no method, and build-time
             // generation still serves the type if eligible.
             return false;
         }
@@ -5036,7 +5269,7 @@ public class JjqProcessor {
                 "io.hyperfoil.tools.jjq.jakarta.JqValueJavaType",
                 "io.hyperfoil.tools.jjq.jakarta.JqValueLazyJavaType",
                 "io.hyperfoil.tools.jjq.jakarta.JqValueColumnBinder")
-                .constructors().methods()
+                .constructors()
                 .reason("jjq: Hibernate JqValue column types and attribute binder")
                 .build());
         hibernateRecorder.configureLazyParse(config.hibernate().lazyParse());
@@ -5118,16 +5351,15 @@ public class JjqProcessor {
                 JJQ_JSONB_CREATOR_SPI, JJQ_JSONB_COMPONENT_CREATOR_CLASS));
         serviceProviders.produce(new ServiceProviderBuildItem(
                 "jakarta.json.bind.spi.JsonbProvider", JJQ_JSONB_PROVIDER_CLASS));
+        // Only the two ServiceLoader / JsonbProvider.provider(...) entry points
+        // are instantiated reflectively; JjqJsonbBuilder, JjqJsonb,
+        // JjqJsonbBridge, JjqJsonbComponentCreator, and JjqJsonbProducer are
+        // constructed directly or managed by ArC bytecode.
         reflective.produce(ReflectiveClassBuildItem.builder(
-                "io.hyperfoil.tools.jjq.jsonb.JjqJsonbProvider",
-                "io.hyperfoil.tools.jjq.jsonb.JjqJsonbBuilder",
-                "io.hyperfoil.tools.jjq.jsonb.JjqJsonb",
-                "io.hyperfoil.tools.jjq.jsonb.JjqJsonbBridge",
-                "io.hyperfoil.tools.jjq.jsonb.JjqJsonbComponentCreator",
-                JJQ_JSONB_PRODUCER_CLASS,
+                JJQ_JSONB_PROVIDER_CLASS,
                 JJQ_JSONB_COMPONENT_CREATOR_CLASS)
-                .constructors().methods().fields()
-                .reason("jjq: JSON-B provider reflection paths")
+                .constructors()
+                .reason("jjq: JSON-B ServiceLoader provider constructors")
                 .build());
 
         // Adapter/serializer/deserializer classes become CDI beans with a
