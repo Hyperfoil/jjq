@@ -19,6 +19,7 @@ class JjqHibernateXmlTest {
     @RegisterExtension
     static final QuarkusExtensionTest UNIT_TEST = new QuarkusExtensionTest()
             .withApplicationRoot(jar -> jar.addClasses(NoteXml.class, PlainPayload.class))
+            .overrideConfigKey("quarkus.hibernate-orm.enabled", "true")
             .overrideConfigKey("quarkus.datasource.db-kind", "h2")
             .overrideConfigKey("quarkus.datasource.jdbc.url", "jdbc:h2:mem:jjqxml")
             .overrideConfigKey("quarkus.hibernate-orm.schema-management.strategy", "drop-and-create");

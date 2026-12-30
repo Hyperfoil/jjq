@@ -30,6 +30,7 @@ class JjqHibernateReplacementTest {
             .withApplicationRoot(jar -> jar.addClasses(
                     NoteReplacement.class, PlainPayload.class, Animal.class, Cat.class))
             .overrideConfigKey("quarkus.jjq.rest-replacement", "true")
+            .overrideConfigKey("quarkus.hibernate-orm.enabled", "true")
             .overrideConfigKey("quarkus.datasource.db-kind", "h2")
             .overrideConfigKey("quarkus.datasource.jdbc.url", "jdbc:h2:mem:jjqreplacement")
             .overrideConfigKey("quarkus.hibernate-orm.schema-management.strategy", "drop-and-create");

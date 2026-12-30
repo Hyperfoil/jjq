@@ -9,6 +9,8 @@ import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 
+import static io.hyperfoil.tools.jjq.mapper.processor.JqMapperProcessorTest.compileAndLoad;
+import static io.hyperfoil.tools.jjq.mapper.processor.JqMapperProcessorTest.compileSources;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -20,7 +22,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * members stream field-first with the discriminator appended last —
  * byte-identical to the injected tree on every path.
  */
-class EnumWireSerializationTest extends JqMapperProcessorTest {
+class EnumWireSerializationTest {
 
     @Test
     void plainEnumsBakeWireNamesOnEveryPath() throws Exception {

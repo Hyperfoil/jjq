@@ -12,6 +12,14 @@
     <name>jjq :: Quarkus Extension (deployment)</name>
     <description>Quarkus extension deployment module for jjq — @BuildStep processors for mapper discovery, provider registration, and native-image support</description>
 
+    <properties>
+        <jjq.quarkus.test.forkCount>0.5C</jjq.quarkus.test.forkCount>
+        <!-- 0.5C forks x ActiveProcessorCount=2 = 1.0C total logical cores across
+             all machines (avoids Quarkus build-* / GC thread explosion); C1-only
+             skips C2 JIT warmup overhead in short-lived test forks. -->
+        <jjq.quarkus.test.argLine>-XX:TieredStopAtLevel=1 -XX:ActiveProcessorCount=2</jjq.quarkus.test.argLine>
+    </properties>
+
     <dependencies>
         <dependency>
             <groupId>io.hyperfoil.tools</groupId>
@@ -145,8 +153,15 @@
             <plugin>
                 <artifactId>maven-surefire-plugin</artifactId>
                 <configuration>
+                    <forkCount>${jjq.quarkus.test.forkCount}</forkCount>
+                    <reuseForks>true</reuseForks>
+                    <argLine>${jjq.quarkus.test.argLine}</argLine>
                     <systemPropertyVariables>
                         <java.util.logging.manager>org.jboss.logmanager.LogManager</java.util.logging.manager>
+                        <quarkus.http.test-port>0</quarkus.http.test-port>
+                        <quarkus.devservices.enabled>false</quarkus.devservices.enabled>
+                        <quarkus.datasource.devservices.enabled>false</quarkus.datasource.devservices.enabled>
+                        <smallrye.config.locations>${project.basedir}/src/test/resources/deployment-test-defaults.properties</smallrye.config.locations>
                     </systemPropertyVariables>
                 </configuration>
             </plugin>

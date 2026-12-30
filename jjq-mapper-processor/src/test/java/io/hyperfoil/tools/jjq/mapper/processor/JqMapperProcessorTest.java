@@ -5329,21 +5329,21 @@ class JqMapperProcessorTest {
     //  Helpers
     // ========================================================================
 
-    Class<?> compileAndLoad(String className, String source) throws Exception {
+    static Class<?> compileAndLoad(String className, String source) throws Exception {
         Path outDir = Files.createTempDirectory("jjq-proc-test");
         boolean success = compileSource(className, source, outDir);
         assertTrue(success, "Compilation failed");
 
         URLClassLoader loader = new URLClassLoader(
                 new URL[]{outDir.toUri().toURL()},
-                this.getClass().getClassLoader()
+                JqMapperProcessorTest.class.getClassLoader()
         );
         Class<?> cls = Class.forName(className, true, loader);
         return cls;
     }
 
     /** Compile several sources in one round (so nested types see each other) and return a loader. */
-    URLClassLoader compileSources(String[] classNames, String[] sources) throws Exception {
+    static URLClassLoader compileSources(String[] classNames, String[] sources) throws Exception {
         Path outDir = Files.createTempDirectory("jjq-proc-test");
         JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
         if (compiler == null) {
@@ -5367,10 +5367,10 @@ class JqMapperProcessorTest {
         assertTrue(success, "Compilation failed");
         return new URLClassLoader(
                 new URL[]{outDir.toUri().toURL()},
-                this.getClass().getClassLoader());
+                JqMapperProcessorTest.class.getClassLoader());
     }
 
-    private boolean compileSource(String className, String source, Path outDir) throws IOException {
+    private static boolean compileSource(String className, String source, Path outDir) throws IOException {
         JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
         if (compiler == null) {
             throw new IllegalStateException("No Java compiler available — run tests with a JDK, not a JRE");
