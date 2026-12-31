@@ -355,6 +355,41 @@
     (`mixedEscaped`), `JqEscapeBenchmark` by -4.0% to -4.6%, `KeyInternBenchmark` by -0.5% to
     -2.5%, and bringing `MixedCorpusBenchmark.serialize_document_lazyRoot_bytes` to `8.66 µs`
     (`warm`, 3.12× faster than Jackson 3) / `9.17 µs` (`cold`, 4.00× faster than Jackson 3).
+- `jjq-core`: follow-up mixed-corpus microarchitectural optimizations driven by post-`#376`
+  `instructive` profiling on Temurin 27 (`AMD Ryzen 7 7800X3D`, `znver4`) (#377):
+  - Classified wide canonical integers (>21 digits, ≤20 trailing zeros) and wide canonical
+    decimals (>20 fractional digits, `adjusted >= -6`) as `TAG_NUMBER_CANON` in `TapeParser`
+    (eliminating `JqDocument` `BigDecimal` parse + re-serialize round-trips), guarded
+    `BigDecimal.stripTrailingZeros()` in `JqNumber.ofDecimal` (`signum`, 1..19 integer-digit
+    range, `unscaled.getLowestSetBit() >= scale`, plus `ofParsedNonIntegralDecimal`), and
+    replaced 64..120-bit `BigInteger.divideAndRemainder(10^18)` in `ByteOutput` with exact
+    3-step signed-`long` divisions by `5^18` (multiply-shift) (`serialize_eager_bytes` -5.3% to
+    -6.3%, `parse_eager_lenient` -3.9%).
+  - Eliminated all `RegisterSpill` findings in `JqObject.appendToBytes` (outlined
+    `appendNonArrayToBytes`, single `appendWithKeyPrefixes` / `appendValueBytes` sites,
+    unaligned `LONG_LE` `ByteOutput.writeKeySlice` for ≤32 B `KeyPrefixes`, and
+    `writeOpenCommaKey`), and replaced `InternSlot.jsonKeyBytes` with inline `strHash` +
+    direct `commaJsonKeyBytes` construction.
+  - Eliminated per-element `raw` checks, duplicate `appendValueBytes` trees, and `(JqValue)`
+    interface `popcnt` checkcasts in `JqArray.appendToBytes` (13,048 B → 896 B, dispatching
+    concrete `final` subtypes directly from `Object`), and outlined cold metadata + bypassed
+    dead `(double)(long) d == d` / redundant `Double.isFinite` checks in
+    `JqNumber.appendToBytes` via `FloatDecimalBytes.writeJqFractionalOrLargeDouble`
+    (`serialize_eager_bytes warm`: `15.68 → 14.72 µs`, -6.1%; `serialize_eager_string warm`:
+    `25.24 → 24.23 µs`, -4.0%).
+  - Eliminated all `RegisterSpill` findings in `Utf8.validateCheckPrintable` / `validateMixed`
+    by keeping `validateMixed` / `validateNoNulMixed` above C2 `FreqInlineSize` (>325 B) with
+    a non-ASCII-first inner loop, `tzcnt`-resolved ASCII runs, signed-byte continuation/lead
+    comparisons, and a first-8-byte printable pre-check for pretty-printed inputs (`Utf8Probe`
+    12/12 paired wins: -3.0% to -10.5%; `validateMixed` IPC `6.00`; `parse_document_strict`
+    faster in 2/2 paired rounds).
+  - Eliminated all `RegisterSpill` findings and C2 RCE tail-loop bloat in
+    `JqString.unescapeJsonBytesLoop` via loop-free `4/2/1` SWAR-hit unpacking, dropping the
+    inner `<8`-byte tail loop, fusing single-load UTF-8 validation + decoding into a tight
+    multi-byte loop, and adding a consecutive-escape loop (`unescapeJsonBytesLoop` #3 8.6% /
+    IPC `3.48` → #7 5.7% / IPC `5.99`, 0 spills; paired `JsonStringDecodeBenchmark`:
+    `asciiEscaped` -7.6%, `mixedEscaped` -8.6%, `cursorMixedEscaped` -7.1%;
+    `serialize_document_lazyRoot_bytes warm` `6.03 → 5.99 µs` in 3/3 paired rounds).
 
 ## [Unreleased] - 0.3.1
 
