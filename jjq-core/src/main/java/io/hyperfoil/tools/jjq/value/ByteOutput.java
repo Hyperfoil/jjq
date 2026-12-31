@@ -1320,6 +1320,9 @@ public final class ByteOutput {
         pos = cur;
     }
 
+    /** {@code 5^18}: exact odd factor of {@code 10^18 = 2^18 * 5^18} for 120-bit division without {@code BigInteger}. */
+    private static final long FIVE_18 = 3_814_697_265_625L;
+
     /** Emit positive {@code v} ({@code v >= 0}) in base 10 via balanced {@code 10^(18 * 2^k)} splitting. */
     private void writePositiveBigInteger(BigInteger v) {
         int bits = v.bitLength();
@@ -1327,11 +1330,10 @@ public final class ByteOutput {
             writeLong(v.longValue());
             return;
         }
-        if (bits <= 119) {
-            // Guaranteed < 2^119 < 10^36: single division by 10^18 yields two longs.
-            BigInteger[] qr = v.divideAndRemainder(TEN_18);
-            writeLong(qr[0].longValue());
-            writeFixed18(qr[1].longValue());
+        if (bits <= 120) {
+            // Guaranteed 2^63 <= v < 2^120: exact 120-bit / 10^18 via 3 constant
+            // 5^18 divisions (compiled to multiply-shift), avoiding MutableBigInteger.
+            write120BitPositive(v, false);
             return;
         }
         int halfBits = bits >>> 1;
@@ -1342,6 +1344,41 @@ public final class ByteOutput {
         BigInteger[] qr = v.divideAndRemainder(pow10Square(k));
         writePositiveBigInteger(qr[0]);
         writePaddedBigInteger(qr[1], k);
+    }
+
+    /**
+     * Split a positive {@code BigInteger} with {@code 64 <= v.bitLength() <= 120}
+     * into {@code q = v / 10^18} and {@code r = v % 10^18} without allocating
+     * {@code MutableBigInteger} or calling {@code BigInteger.divideAndRemainder}.
+     * Since {@code 5^18 * 2^21 = 8 * 10^18 < Long.MAX_VALUE}, all three quotient
+     * steps stay non-negative signed {@code long} divisions by a compile-time constant.
+     */
+    private void write120BitPositive(BigInteger v, boolean padHigh) {
+        byte[] mag = v.toByteArray(); // length in [9, 16] for 64 <= bits <= 120
+        int hiLen = mag.length - 8;   // 1..8
+        long hi = ((long) LONG_BE.get(mag, 0)) >>> ((8 - hiLen) << 3);
+        long lo = (long) LONG_BE.get(mag, hiLen);
+        // Divide (hi * 2^64 + lo) by 10^18 = 2^18 * 5^18:
+        // shift right by 18 bits -> (vHi * 2^64 + vLo) < 2^102, then divide by 5^18 in 22/21/21-bit chunks.
+        long vHi = hi >>> 18;
+        long vLo = (hi << 46) | (lo >>> 18);
+        long a = (vHi << 22) | (vLo >>> 42);
+        long q1 = a / FIVE_18;
+        long r1 = a - q1 * FIVE_18;
+        long b = (r1 << 21) | ((vLo >>> 21) & 0x1F_FFFFL);
+        long q2 = b / FIVE_18;
+        long r2 = b - q2 * FIVE_18;
+        long c = (r2 << 21) | (vLo & 0x1F_FFFFL);
+        long q3 = c / FIVE_18;
+        long r3 = c - q3 * FIVE_18;
+        long q = (q1 << 42) | (q2 << 21) | q3;
+        long r = (r3 << 18) | (lo & 0x3_FFFFL);
+        if (padHigh) {
+            writeFixed18(q);
+        } else {
+            writeLong(q);
+        }
+        writeFixed18(r);
     }
 
     /** Emit {@code 0 <= v < 10^(18 << k)} padded with leading zeros to exact width {@code 18 << k}. */
@@ -1356,6 +1393,18 @@ public final class ByteOutput {
         }
         if (k == 0) {
             writeFixed18(v.longValue());
+            return;
+        }
+        if (k == 1) {
+            // Guaranteed 0 < v < 10^36 < 2^120: emit 36 digits without BigInteger division.
+            if (v.bitLength() < 64) {
+                long lv = v.longValue();
+                long q = lv / 1_000_000_000_000_000_000L;
+                writeFixed18(q);
+                writeFixed18(lv - q * 1_000_000_000_000_000_000L);
+                return;
+            }
+            write120BitPositive(v, true);
             return;
         }
         BigInteger[] qr = v.divideAndRemainder(pow10Square(k - 1));

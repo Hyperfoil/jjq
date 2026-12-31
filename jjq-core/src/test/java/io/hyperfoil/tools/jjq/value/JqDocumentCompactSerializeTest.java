@@ -139,7 +139,16 @@ class JqDocumentCompactSerializeTest {
                 "-9999999.99999999",
                 "1234567890123456.5",      // 16 + 1 = 17 digits (BigDecimal -> plain)
                 "0.3333333333333333",      // 1 + 16 = 17 digits (BigDecimal -> plain)
-                "0.00000000000000000001"   // 20 frac digits (BigDecimal scale 20 -> plain)
+                "0.00000000000000000001",  // 20 frac digits (BigDecimal scale 20 -> plain)
+                "1100000000000000000000",  // 22 int digits, 20 trailing zeros -> plain
+                "123456789012345678904567", // 24 int digits, 0 trailing zeros -> plain
+                "-123456789012345678901000", // 24 int digits, 3 trailing zeros -> plain
+                "3.141592653589793238457", // 21 frac digits, non-zero int part (adj=0 >= -6 -> plain)
+                "-3.141592653589793238457",
+                "0.123456789012345678901", // 21 frac digits, 0 leading frac zeros (adj=-1 >= -6 -> plain)
+                "0.000001234567890123456", // 21 frac digits, 5 leading frac zeros (adj=-6 >= -6 -> plain)
+                "-0.000001234567890123456",
+                "1000000000000000000000000.0000000000000000000000005" // 50-digit BigDecimal (adj=24 -> plain)
         };
         for (String num : canonicalNumbers) {
             String obj = "{\"n\":" + num + "}";
@@ -163,7 +172,11 @@ class JqDocumentCompactSerializeTest {
                 "-10000000.5",
                 "11593532.088347",         // real production-upload-14mb.json value
                 "1e5", "1E+5", "1.5e-2", "1e0", "0e0",
-                "1000000000000000000000",  // 10^21 (22 digits -> 1E+21)
+                "1000000000000000000000",  // 10^21 (22 digits, 21 trailing zeros -> 1E+21)
+                "123000000000000000000000", // 24 digits, 21 trailing zeros -> 1.23E+23
+                "0.000000123456789012345", // 21 frac digits, 6 leading frac zeros (adj=-7 < -6 -> 1.23456789012345E-7)
+                "-0.000000123456789012345",
+                "3.141592653589793238450", // 21 frac digits ending in 0 -> stripped
                 "0.000000000000000000001"  // 21 frac digits (BigDecimal scale 21 -> 1E-21)
         };
         for (String num : nonCanonicalStrictNumbers) {
@@ -974,11 +987,16 @@ class JqDocumentCompactSerializeTest {
         // root / object / array positions, and TapeNavigator primitive long add.
         String[] canonical = {
                 "0", "-0", "42", "-999", "9223372036854775807", "100000000000000000000",
-                "0.5", "-0.25", "9999999.99999999", "1234567890123456.5", "0.00000000000000000001"
+                "1100000000000000000000", "123456789012345678904567", "-123456789012345678901000",
+                "0.5", "-0.25", "9999999.99999999", "1234567890123456.5", "0.00000000000000000001",
+                "3.141592653589793238457", "-3.141592653589793238457",
+                "0.123456789012345678901", "0.000001234567890123456", "-0.000001234567890123456"
         };
         String[] nonCanonicalStrict = {
                 "1.0", "0.0", "-0.0", "1.50", "10000000.5", "11593532.088347",
-                "1e5", "1.5e-2", "1000000000000000000000", "0.000000000000000000001"
+                "1e5", "1.5e-2", "1000000000000000000000", "123000000000000000000000",
+                "0.000000123456789012345", "-0.000000123456789012345",
+                "3.141592653589793238450", "0.000000000000000000001"
         };
         String[] nonCanonicalLenient = {
                 "NaN", "-NaN", "nan", "Infinity", "-Infinity", "01", "-01", "00", "3."

@@ -1833,10 +1833,15 @@ final class TapeParser {
             if (hasExponent) {
                 canon = false;
             } else if (!hasDot) {
-                canon = intDigits <= 21;
+                canon = intDigits <= 21 || hasAtMost20TrailingZeros(d, p);
             } else {
                 int total = intDigits + fracDigits;
-                canon = d[p - 1] != '0' && (total <= 15 ? intDigits <= 7 : fracDigits <= 20);
+                canon = d[p - 1] != '0'
+                        && (total <= 15
+                                ? intDigits <= 7
+                                : (fracDigits <= 20
+                                        || d[intStart] != '0'
+                                        || hasAtMost5LeadingFracZeros(d, p - fracDigits)));
             }
             if (!canon) {
                 if (compactLayout) markDirty(numTapeIdx, false);
@@ -1902,7 +1907,13 @@ final class TapeParser {
                         int fracDigits = p - fracStart;
                         if (fracDigits > 0 && (p >= end || d[p] == ',' || d[p] == '}' || d[p] == ']' || d[p] <= ' ')) {
                             int total = intDigits + fracDigits;
-                            if (d[p - 1] == '0' || (total <= 15 ? intDigits > 7 : fracDigits > 20)) {
+                            boolean nonCanon = d[p - 1] == '0'
+                                    || (total <= 15
+                                            ? intDigits > 7
+                                            : (fracDigits > 20
+                                                    && d[intStart] == '0'
+                                                    && !hasAtMost5LeadingFracZeros(d, fracStart)));
+                            if (nonCanon) {
                                 if (compactLayout) markDirty(numTapeIdx, false);
                                 return ~p;
                             }
@@ -1915,11 +1926,40 @@ final class TapeParser {
                     }
                 }
             }
-            if (intDigits > 21) {
+            if (intDigits > 21 && !hasAtMost20TrailingZeros(d, p)) {
                 if (compactLayout) markDirty(numTapeIdx, false);
                 return ~p;
             }
             return p;
+        }
+
+        /**
+         * True iff the valid RFC 8259 integer ending at {@code p} (with
+         * {@code intDigits > 21}) has at most 20 trailing zeros — matching
+         * {@link JqNumber#renderDeferred} / {@link ByteOutput#writeBigDecimal}.
+         */
+        private static boolean hasAtMost20TrailingZeros(byte[] d, int p) {
+            if (d[p - 1] != '0') return true;
+            int min = p - 21;
+            for (int i = p - 2; i >= min; i--) {
+                if (d[i] != '0') return true;
+            }
+            return false;
+        }
+
+        /**
+         * True iff a {@code 0.<frac>} decimal with {@code fracDigits > 20} and
+         * non-zero final digit has at most 5 leading fractional zeros
+         * ({@code adjusted = -leadingFracZeros - 1 >= -6}), so
+         * {@link java.math.BigDecimal#toString()} renders in plain notation.
+         */
+        private static boolean hasAtMost5LeadingFracZeros(byte[] d, int fracStart) {
+            return d[fracStart] != '0'
+                    || d[fracStart + 1] != '0'
+                    || d[fracStart + 2] != '0'
+                    || d[fracStart + 3] != '0'
+                    || d[fracStart + 4] != '0'
+                    || d[fracStart + 5] != '0';
         }
 
         private int scanLenientNonDigit(int start, int litPos, byte litFirst, int numTapeIdx) {

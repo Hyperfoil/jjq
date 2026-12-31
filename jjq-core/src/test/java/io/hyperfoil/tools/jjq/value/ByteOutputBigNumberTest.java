@@ -262,4 +262,72 @@ class ByteOutputBigNumberTest {
             assertEquals(bi.toString(), bigIntBytes(bi), "random BigInteger bits=" + bits);
         }
     }
+
+    @Test
+    void everyBitLength63To125AndPaddedRemainderParity() {
+        Random rng = new Random(0x120_B175L);
+        BigInteger ten36 = BigInteger.TEN.pow(36);
+        for (int bits = 63; bits <= 125; bits++) {
+            BigInteger pow2 = BigInteger.ONE.shiftLeft(bits - 1);
+            BigInteger max = BigInteger.ONE.shiftLeft(bits).subtract(BigInteger.ONE);
+            for (BigInteger bi : new BigInteger[]{pow2, max, pow2.add(BigInteger.ONE)}) {
+                assertEquals(bi.toString(), bigIntBytes(bi), "edge bits=" + bits);
+                assertEquals(bi.negate().toString(), bigIntBytes(bi.negate()), "neg edge bits=" + bits);
+                assertDecimalParity(new BigDecimal(bi, 12));
+                // Also exercise writePaddedBigInteger(..., k=1) by embedding in 10^36 + remainder
+                if (bi.compareTo(ten36) < 0) {
+                    BigInteger withHigh = ten36.add(bi);
+                    assertEquals(withHigh.toString(), bigIntBytes(withHigh), "padded k=1 bits=" + bits);
+                }
+            }
+            for (int t = 0; t < 20; t++) {
+                BigInteger bi = new BigInteger(bits - 1, rng).setBit(bits - 1);
+                assertEquals(bi.toString(), bigIntBytes(bi), "rand bits=" + bits);
+                assertDecimalParity(new BigDecimal(bi, 21));
+            }
+        }
+    }
+
+    @Test
+    void jqNumberOfDecimalFastFoldingBoundaries() {
+        // Exact integral BigDecimals with scale > 0 must still fold to long-backed JqNumber
+        String[] integralLongCases = {
+                "0.0", "0.000000000000000000000", "3.000000000000000000000",
+                "-3.000000000000000000000",
+                "9223372036854775807.00000", "-9223372036854775808.00000",
+                "1.000000000000000000000000000000"
+        };
+        for (String s : integralLongCases) {
+            BigDecimal bd = new BigDecimal(s);
+            for (boolean floatLexed : new boolean[]{false, true}) {
+                JqNumber n = JqNumber.of(bd, floatLexed);
+                assertTrue(n.isLongBacked(), "expected long-backed for " + s + " floatLexed=" + floatLexed);
+                assertEquals(bd.longValueExact(), n.longValue());
+                assertEquals(bd.compareTo(n.decimalValue()), 0);
+                if (floatLexed) {
+                    assertEquals(bd.scale(), n.decimalValue().scale());
+                }
+            }
+        }
+        // Non-integral or beyond-long BigDecimals must stay BigDecimal-backed
+        String[] bigDecimalCases = {
+                "9223372036854775808.0000", "-9223372036854775809.0000",
+                "12345678901234567890.00",
+                "0.123456789012345678901", "-0.123456789012345678901",
+                "3.141592653589793238457", "-3.141592653589793238457",
+                "3.141592653589793238456", // even (divisible by 8, not 2^21)
+                "3.000000000000000000002", // even, non-integral
+                // Exact multiple of 2^21 but not 5^21 (triggers getLowestSetBit() >= scale fallback)
+                new BigDecimal(BigInteger.valueOf(3).shiftLeft(21), 21).toPlainString()
+        };
+        for (String s : bigDecimalCases) {
+            BigDecimal bd = new BigDecimal(s);
+            for (boolean floatLexed : new boolean[]{false, true}) {
+                JqNumber n = JqNumber.of(bd, floatLexed);
+                assertFalse(n.isLongBacked(), "expected BigDecimal-backed for " + s + " floatLexed=" + floatLexed);
+                assertEquals(0, bd.compareTo(n.decimalValue()));
+                assertDecimalParity(bd);
+            }
+        }
+    }
 }

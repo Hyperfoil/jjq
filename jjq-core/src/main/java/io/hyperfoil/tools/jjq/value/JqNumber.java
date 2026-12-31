@@ -347,6 +347,15 @@ public final class JqNumber implements JqValue {
         return ofDecimal(value, floatLexed);
     }
 
+    /**
+     * Package-private fast constructor for parser-proven non-integral float literals
+     * ({@code fracCount > 0} and final digit {@code != '0'}): skips
+     * {@link BigDecimal#stripTrailingZeros()} / {@code BigInteger} division.
+     */
+    static JqNumber ofParsedNonIntegralDecimal(BigDecimal value) {
+        return new JqNumber(0L, value, false, true, null, UNKNOWN_SCALE);
+    }
+
     private static JqNumber ofDecimal(BigDecimal value, boolean floatLexed) {
         int scale = value.scale();
         // When floatLexed, only fold into a long-backed JqNumber if the literal's
@@ -363,15 +372,30 @@ public final class JqNumber implements JqValue {
             // Too large for long (or wide scale) — keep as BigDecimal
             return new JqNumber(0L, value, false, floatLexed, null, UNKNOWN_SCALE);
         }
-        // Positive scale — has fractional digits. Strip trailing zeros first
-        // to handle cases like 3.00 which should be treated as integer 3.
+        // Positive scale — has fractional digits. Only strip trailing zeros when
+        // the value can actually fold into a long:
+        //  - signum == 0 folds directly to 0L
+        //  - |value| < 1 (intDigits <= 0) or >= 10^19 (intDigits >= 20) can never
+        //    be a long-fitting integer
+        //  - for inflated BigDecimals (> 18 digits), integrality requires
+        //    10^scale | unscaled => 2^scale | unscaled => getLowestSetBit() >= scale,
+        //    avoiding BigInteger.divideAndRemainder(TEN) on 99.99%+ of non-integers.
         if (scaleFitsByte) {
-            BigDecimal stripped = value.stripTrailingZeros();
-            int strippedScale = stripped.scale();
-            if (strippedScale <= 0 && fitsInLong(stripped, strippedScale)) {
-                long folded = stripped.longValueExact(); // guaranteed no exception
-                if (!floatLexed) return of(folded);
-                return new JqNumber(folded, null, true, true, null, scale);
+            if (value.signum() == 0) {
+                if (!floatLexed) return of(0L);
+                return new JqNumber(0L, null, true, true, null, scale);
+            }
+            int prec = value.precision();
+            long intDigits = (long) prec - (long) scale;
+            if (intDigits > 0 && intDigits <= 19
+                    && (prec <= 18 || value.unscaledValue().getLowestSetBit() >= scale)) {
+                BigDecimal stripped = value.stripTrailingZeros();
+                int strippedScale = stripped.scale();
+                if (strippedScale <= 0 && fitsInLong(stripped, strippedScale)) {
+                    long folded = stripped.longValueExact(); // guaranteed no exception
+                    if (!floatLexed) return of(folded);
+                    return new JqNumber(folded, null, true, true, null, scale);
+                }
             }
         }
         // Genuinely non-integer (or wide scale) — store as BigDecimal

@@ -7604,13 +7604,17 @@ public final class JqValues {
                 && (intDigitCount > 0 || fracCount > 0)) {
             long n = fracCount > 0 ? acc * POW10_LONG[fracCount] + fracPart : acc;
             if (n != 0L || !negative) {
-                return JqNumber.of(BigDecimal.valueOf(negative ? -n : n, fracCount), true);
+                BigDecimal bd = BigDecimal.valueOf(negative ? -n : n, fracCount);
+                return fracCount > 0 && d[p - 1] != '0'
+                        ? JqNumber.ofParsedNonIntegralDecimal(bd)
+                        : JqNumber.of(bd, true);
             }
         }
         if (intDigitCount > 0 && (dotPos < 0 || fracCount > 0)) {
-            return JqNumber.of(
-                    BigNumberBytes.parseBigDecimalRange(d, intStart, dotPos, p, negative, fracCount),
-                    true);
+            BigDecimal bd = BigNumberBytes.parseBigDecimalRange(d, intStart, dotPos, p, negative, fracCount);
+            return fracCount > 0 && d[p - 1] != '0'
+                    ? JqNumber.ofParsedNonIntegralDecimal(bd)
+                    : JqNumber.of(bd, true);
         }
         return parseNumberFallback(d, start, p, true, negative);
     }
