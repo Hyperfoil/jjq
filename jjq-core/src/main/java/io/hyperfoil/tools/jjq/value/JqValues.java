@@ -47,28 +47,30 @@ public final class JqValues {
     private static final int INTERN_MAX_PROBES = 8; // linear probing depth before eviction
 
     /**
-     * All interned data for a single field name slot. Key identity fields are
-     * final (safe publication via the table's atomic reference stores, issue
-     * #50); the JSON serialization forms are computed lazily on first
-     * {@link #internedJsonKey} use so parse-only workloads never pay for them.
-     * Duplicate lazy computation under races is benign (identical content).
+     * All interned data for a single field name slot (64 bytes with compact
+     * headers on JDK 27). Stores {@code strHash} ({@code key.hashCode()}) inline
+     * so {@link #findJsonKeySlot} rejects hash-mismatch misses with zero
+     * {@code String} dereferences, and shares a single {@code ,"key":} byte array
+     * for both {@code {"key":} and {@code ,"key":} writes (issue #377).
      */
     static final class InternSlot {
         final String key;
         final byte[] keyBytes;
         final int hash;
+        final int strHash;
         final long w0;
         final long w1;
         final long wLast;
         final int qlen;
         volatile String jsonKey;
-        volatile byte[] jsonKeyBytes;
         volatile byte[] commaJsonKeyBytes;
 
-        InternSlot(String key, byte[] keyBytes, int hash, long w0, long w1, long wLast, int qlen) {
+        InternSlot(String key, byte[] keyBytes, int hash, int strHash,
+                   long w0, long w1, long wLast, int qlen) {
             this.key = key;
             this.keyBytes = keyBytes;
             this.hash = hash;
+            this.strHash = strHash;
             this.w0 = w0;
             this.w1 = w1;
             this.wLast = wLast;
@@ -76,7 +78,7 @@ public final class JqValues {
         }
     }
 
-    /** Lazily computed {@code "\"key\":"} form (see class note above). */
+    /** Lazily computed {@code "\"key\":"} form for String/CharOutput serializers. */
     private static String jsonKeyOf(InternSlot slot) {
         String j = slot.jsonKey;
         return j != null ? j : initJsonKey(slot);
@@ -88,38 +90,49 @@ public final class JqValues {
         return j;
     }
 
-    /** Lazily computed UTF-8 bytes of {@link #jsonKeyOf}. */
-    private static byte[] jsonKeyBytesOf(InternSlot slot) {
-        byte[] b = slot.jsonKeyBytes;
-        return b != null ? b : initJsonKeyBytes(slot);
-    }
-
-    private static byte[] initJsonKeyBytes(InternSlot slot) {
-        byte[] b = jsonKeyOf(slot).getBytes(java.nio.charset.StandardCharsets.UTF_8);
-        slot.jsonKeyBytes = b;
-        return b;
-    }
-
-    /** Lazily computed UTF-8 bytes of {@code ,"key":} for subsequent fields. */
+    /** Lazily computed UTF-8 bytes of {@code ,"key":} (also serves {@code {"key":} via first-byte overwrite). */
     private static byte[] commaJsonKeyBytesOf(InternSlot slot) {
         byte[] b = slot.commaJsonKeyBytes;
         return b != null ? b : initCommaJsonKeyBytes(slot);
     }
 
     private static byte[] initCommaJsonKeyBytes(InternSlot slot) {
-        byte[] base = jsonKeyBytesOf(slot);
-        byte[] b = new byte[base.length + 1];
-        b[0] = ',';
-        System.arraycopy(base, 0, b, 1, base.length);
+        byte[] b = buildCommaJsonKeyBytes(slot.key);
         slot.commaJsonKeyBytes = b;
         return b;
     }
 
+    private static byte[] buildCommaJsonKeyBytes(String name) {
+        int len = name.length();
+        boolean cleanAscii = true;
+        for (int i = 0; i < len; i++) {
+            char c = name.charAt(i);
+            if (c < 0x20 || c >= 0x80 || c == '"' || c == '\\') {
+                cleanAscii = false;
+                break;
+            }
+        }
+        if (cleanAscii) {
+            byte[] b = new byte[len + 4];
+            b[0] = ',';
+            b[1] = '"';
+            for (int i = 0; i < len; i++) {
+                b[2 + i] = (byte) name.charAt(i);
+            }
+            b[len + 2] = '"';
+            b[len + 3] = ':';
+            return b;
+        }
+        ByteOutput tmp = new ByteOutput(len * 3 + 8);
+        tmp.writeJsonKey(name, ',');
+        return tmp.toByteArray();
+    }
+
     private static final InternSlot[] INTERN_SLOTS = new InternSlot[INTERN_TABLE_SIZE];
     // Secondary 2-way set-associative serialization lookup indexed by String.hashCode()
-    // (issue #327). 8192 buckets x 2 adjacent ways (64 KB): both ways share a single
-    // 64-byte cache line, read hits are store-free, and 2,000+ distinct keys stay well
-    // below 0.3% overflow (vs ~39% direct-mapped collisions at 4096x1).
+    // (issues #327, #377). 8192 buckets x 2 adjacent ways (64 KB): both ways share a single
+    // 64-byte cache line, read hits are store-free, and inline strHash avoids String
+    // dereferences on misses.
     private static final int JSON_KEY_BUCKETS = 8192;
     private static final int JSON_KEY_BUCKET_MASK = JSON_KEY_BUCKETS - 1;
     private static final InternSlot[] JSON_KEY_SLOTS = new InternSlot[JSON_KEY_BUCKETS << 1];
@@ -325,23 +338,23 @@ public final class JqValues {
         int b = (mix(hc) & JSON_KEY_BUCKET_MASK) << 1;
         InternSlot s0 = JSON_KEY_SLOTS[b];
         if (s0 == null) {
-            InternSlot created = createInternSlot(name, hash);
+            InternSlot created = createInternSlot(name, hash, hc);
             JSON_KEY_SLOTS[b] = created;
             return created;
         }
-        if (s0.hash == hash && s0.key.hashCode() == hc && s0.key.equals(name)) {
+        if (s0.hash == hash && s0.strHash == hc && s0.key.equals(name)) {
             return s0;
         }
         InternSlot s1 = JSON_KEY_SLOTS[b + 1];
         if (s1 == null) {
-            InternSlot created = createInternSlot(name, hash);
+            InternSlot created = createInternSlot(name, hash, hc);
             JSON_KEY_SLOTS[b + 1] = created;
             return created;
         }
-        if (s1.hash == hash && s1.key.hashCode() == hc && s1.key.equals(name)) {
+        if (s1.hash == hash && s1.strHash == hc && s1.key.equals(name)) {
             return s1;
         }
-        InternSlot created = createInternSlot(name, hash);
+        InternSlot created = createInternSlot(name, hash, hc);
         JSON_KEY_SLOTS[b + (hash & 1)] = created;
         return created;
     }
@@ -359,18 +372,18 @@ public final class JqValues {
         return false;
     }
 
-    private static InternSlot createInternSlot(String name, int hash) {
+    private static InternSlot createInternSlot(String name, int hash, int strHash) {
         byte[] keyBytes = name.getBytes(java.nio.charset.StandardCharsets.UTF_8);
         int qlen = keyBytes.length;
         // An unpaired surrogate encodes as '?': a length no key has keeps byte lookups off this slot.
         int byteLength = hasUnpairedSurrogate(name) ? -1 : qlen;
         if (qlen < 8) {
-            return new InternSlot(name, null, hash, packShortBytes(keyBytes, 0, qlen), 0L, 0L, byteLength);
+            return new InternSlot(name, null, hash, strHash, packShortBytes(keyBytes, 0, qlen), 0L, 0L, byteLength);
         }
         long w0 = SwarUtil.loadLong(keyBytes, 0);
         long w1 = qlen > 16 ? SwarUtil.loadLong(keyBytes, 8) : 0L;
         long wLast = SwarUtil.loadLong(keyBytes, qlen - 8);
-        return new InternSlot(name, qlen > 24 ? keyBytes : null, hash, w0, w1, wLast, byteLength);
+        return new InternSlot(name, qlen > 24 ? keyBytes : null, hash, strHash, w0, w1, wLast, byteLength);
     }
 
     private static void storeJsonKeySlot(int strHash, int hash, InternSlot slot) {
@@ -392,15 +405,17 @@ public final class JqValues {
         if (s0.key == key) return s0;
         InternSlot s1 = JSON_KEY_SLOTS[b + 1];
         if (s1 != null && s1.key == key) return s1;
-        // Content-equality fallback for non-interned copies (e.g., application/GraalJS
-        // JqObject.ofArrays() or keys evicted from INTERN_SLOTS) kept out-of-line from
-        // the identity fast path so String.equals does not bloat the hot caller.
-        return findJsonKeySlotEquals(key, hc, s0, s1);
+        // Inline strHash filter rejects hash-mismatch misses with zero String dereferences;
+        // String.equals stays out-of-line so AVX2 equals loops do not bloat the hot caller.
+        if (s0.strHash == hc || (s1 != null && s1.strHash == hc)) {
+            return findJsonKeySlotEquals(key, hc, s0, s1);
+        }
+        return null;
     }
 
     private static InternSlot findJsonKeySlotEquals(String key, int hc, InternSlot s0, InternSlot s1) {
-        if (s0.key.hashCode() == hc && s0.key.equals(key)) return s0;
-        if (s1 != null && s1.key.hashCode() == hc && s1.key.equals(key)) return s1;
+        if (s0.strHash == hc && s0.key.equals(key)) return s0;
+        if (s1 != null && s1.strHash == hc && s1.key.equals(key)) return s1;
         return null;
     }
 
@@ -420,12 +435,12 @@ public final class JqValues {
             int l1b = (hash & L1_BUCKET_MASK) << 1;
             InternSlot c0 = l1[l1b];
             if (c0 != null && (c0.key == key || c0.key.equals(key))) {
-                storeJsonKeySlot(key.hashCode(), hash, c0);
+                storeJsonKeySlot(c0.strHash, hash, c0);
                 return c0;
             }
             InternSlot c1 = l1[l1b + 1];
             if (c1 != null && (c1.key == key || c1.key.equals(key))) {
-                storeJsonKeySlot(key.hashCode(), hash, c1);
+                storeJsonKeySlot(c1.strHash, hash, c1);
                 return c1;
             }
         }
@@ -435,7 +450,7 @@ public final class JqValues {
             if (slot == null) break;
             if (slot.hash == hash && (slot.key == key || slot.key.equals(key))) {
                 if (l1 != null) storeL1(l1, hash, slot);
-                storeJsonKeySlot(key.hashCode(), hash, slot);
+                storeJsonKeySlot(slot.strHash, hash, slot);
                 return slot;
             }
         }
@@ -474,12 +489,13 @@ public final class JqValues {
     }
 
     /**
-     * Look up the pre-computed JSON key form as UTF-8 bytes for a cached field name.
-     * Returns the byte form of {@code "\"key\":"} on hit, or null otherwise.
+     * Look up the pre-computed JSON key form ({@code "key":}) as UTF-8 bytes.
+     * Derived from the shared {@code ,"key":} array on demand; internal hot paths
+     * use {@link #internedCommaJsonKeyBytes} + {@link ByteOutput#writeOpenCommaKey}.
      */
     static byte[] internedJsonKeyBytes(String key) {
-        InternSlot slot = findJsonKeySlot(key);
-        return slot != null ? jsonKeyBytesOf(slot) : null;
+        byte[] comma = internedCommaJsonKeyBytes(key);
+        return comma != null ? java.util.Arrays.copyOfRange(comma, 1, comma.length) : null;
     }
 
     /**
@@ -6761,7 +6777,7 @@ public final class JqValues {
         int hc = result.hashCode();
         int storeSlot = firstEmpty >= 0 ? firstEmpty : (hash & INTERN_MASK);
         // keyBytes is only ever read for keys > 24 bytes (w0 + keyLen uniquely identify < 8 bytes).
-        InternSlot newSlot = new InternSlot(result, null, hash, w0, 0L, 0L, keyLen);
+        InternSlot newSlot = new InternSlot(result, null, hash, hc, w0, 0L, 0L, keyLen);
         INTERN_SLOTS[storeSlot] = newSlot;
         storeJsonKeySlot(hc, hash, newSlot);
         if (l1 != null) storeL1(l1, hash, newSlot);
@@ -6853,7 +6869,7 @@ public final class JqValues {
         int storeSlot = firstEmpty >= 0 ? firstEmpty : (hash & INTERN_MASK);
         // keyBytes is only needed for keys > 24 bytes (w0 + w1 + wLast + keyLen uniquely identify 8..24 bytes).
         byte[] storedBytes = keyLen > 24 ? java.util.Arrays.copyOfRange(data, start, start + keyLen) : null;
-        InternSlot newSlot = new InternSlot(result, storedBytes, hash, w0, w1, wLast, keyLen);
+        InternSlot newSlot = new InternSlot(result, storedBytes, hash, hc, w0, w1, wLast, keyLen);
         INTERN_SLOTS[storeSlot] = newSlot;
         storeJsonKeySlot(hc, hash, newSlot);
         if (l1 != null) storeL1(l1, hash, newSlot);

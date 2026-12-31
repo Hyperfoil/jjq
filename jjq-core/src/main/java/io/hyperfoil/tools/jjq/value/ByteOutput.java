@@ -42,8 +42,10 @@ public final class ByteOutput {
     private static final VarHandle LONG_BE =
             MethodHandles.byteArrayViewVarHandle(long[].class, ByteOrder.BIG_ENDIAN);
 
-    /**
-     * True under GraalVM Native Image (both build-time and runtime initialization,
+    /** True on little-endian architectures (x86_64, aarch64). */
+    private static final boolean IS_LITTLE_ENDIAN = ByteOrder.nativeOrder() == ByteOrder.LITTLE_ENDIAN;
+
+    /** True under GraalVM Native Image (both build-time and runtime initialization,
      * issue #359). Standard JDK property check — zero external dependencies.
      * Native Image AOT cannot fold {@link MemorySegment#get} checks inside loops
      * (~45 ns/iter), so native builds use {@link #scanCleanAsciiSwarChars} and
@@ -345,9 +347,9 @@ public final class ByteOutput {
         tmp.charSegment = this.charSegment;
         if (size > 0) {
             String k0 = keys[0];
-            byte[] kb0 = JqValues.internedJsonKeyBytes(k0);
+            byte[] kb0 = JqValues.internedCommaJsonKeyBytes(k0);
             if (kb0 != null) {
-                tmp.writeOpenKey(kb0);
+                tmp.writeOpenCommaKey(kb0);
             } else {
                 tmp.writeJsonKey(k0, '{');
             }
@@ -363,6 +365,8 @@ public final class ByteOutput {
                 ends[i] = tmp.pos;
             }
         }
+        // Guarantee >= 32 readable slack bytes past every key offset for writeKeySlice.
+        tmp.ensureCapacity(32);
         if (this.charScratch == null && tmp.charScratch != null) {
             this.charScratch = tmp.charScratch;
             this.charSegment = tmp.charSegment;
@@ -386,6 +390,47 @@ public final class ByteOutput {
 
     public void writeBytes(byte[] src) {
         writeBytes(src, 0, src.length);
+    }
+
+    /**
+     * Fast-path slice copy for {@link KeyPrefixes} (issue #377): copies up to
+     * 32 bytes with 1–4 unaligned word stores without {@code System.arraycopy}
+     * bounds-check clutter or stub calls, preserving {@code forExactSize} slack.
+     */
+    void writeKeySlice(byte[] src, int off, int len) {
+        byte[] dst = this.buf;
+        int p = this.pos;
+        if (IS_LITTLE_ENDIAN && len <= 32
+                && p >= 0 && p <= dst.length - 32
+                && off >= 0 && off <= src.length - 32) {
+            LONG_LE.set(dst, p, (long) LONG_LE.get(src, off));
+            if (len > 8) {
+                LONG_LE.set(dst, p + 8, (long) LONG_LE.get(src, off + 8));
+                if (len > 16) {
+                    LONG_LE.set(dst, p + 16, (long) LONG_LE.get(src, off + 16));
+                    if (len > 24) {
+                        LONG_LE.set(dst, p + 24, (long) LONG_LE.get(src, off + 24));
+                    }
+                }
+            }
+            this.pos = p + len;
+            return;
+        }
+        writeBytes(src, off, len);
+    }
+
+    /**
+     * Write {@code {"key":} directly from a cached {@code ,"key":} byte array
+     * by copying all bytes and overwriting the leading comma with {@code '{'}.
+     */
+    void writeOpenCommaKey(byte[] commaKey) {
+        int len = commaKey.length;
+        ensureCapacity(len);
+        int p = pos;
+        byte[] dst = buf;
+        System.arraycopy(commaKey, 0, dst, p, len);
+        dst[p] = '{';
+        pos = p + len;
     }
 
     // Constant-key writes (issue #312) avoid the dual-loop System.arraycopy
@@ -1669,26 +1714,12 @@ public final class ByteOutput {
             writeJsonKeyLong(s, prefixByte);
             return;
         }
-        ensureCapacity(len * 3 + 16); // worst clean/UTF-8 reservation + prefix + "":
-        char[] scratch = charScratch();
-        s.getChars(0, len, scratch, 0);
-        int i = 0;
-        byte[] dst;
-        int p;
-        if (len < ESCAPE_CHAR_MIN_LEN) {
-            dst = buf;
-            p = pos;
-            if (prefixByte != 0) {
-                SHORT_LE.set(dst, p, (short) (prefixByte | ('"' << 8)));
-                p += 2;
-            } else {
-                dst[p++] = '"';
-            }
-            i = writeShortAscii(scratch, len, dst, p);
-            p += i;
-        } else if (ESCAPE_KERNEL_PRESENT) {
-            dst = buf;
-            p = pos;
+        if (ESCAPE_KERNEL_PRESENT && len >= ESCAPE_CHAR_MIN_LEN) {
+            ensureCapacity(len * 3 + 16);
+            char[] scratch = charScratch();
+            s.getChars(0, len, scratch, 0);
+            byte[] dst = buf;
+            int p = pos;
             if (prefixByte != 0) {
                 SHORT_LE.set(dst, p, (short) (prefixByte | ('"' << 8)));
                 p += 2;
@@ -1697,7 +1728,7 @@ public final class ByteOutput {
             }
             long res = escapeCharsVector(scratch, len, dst, p);
             if (res >= 0L) {
-                i = (int) res;
+                int i = (int) res;
                 p += i;
                 if (i == len) {
                     SHORT_LE.set(dst, p, (short) 0x3A22);
@@ -1710,24 +1741,51 @@ public final class ByteOutput {
                     s.getBytes(start, i, dst, p);
                     p += i - start;
                 }
-            } else {
-                finishVectorEscapedKey(scratch, len, p, res);
+                if (i == len) {
+                    SHORT_LE.set(dst, p, (short) 0x3A22);
+                    pos = p + 2;
+                    return;
+                }
+                pos = p;
+                finishEscapedKey(scratch, i, len);
                 return;
             }
+            finishVectorEscapedKey(scratch, len, p, res);
+            return;
+        }
+        // Reserve exact clean-ASCII byte size (safe under forExactSize / parkOnFirstGrow);
+        // rare escaped or non-ASCII keys grow inside escapeWindow().
+        ensureCapacity(len + (prefixByte != 0 ? 4 : 3));
+        char[] scratch = charScratch();
+        s.getChars(0, len, scratch, 0);
+        byte[] dst = buf;
+        int p = pos;
+        if (prefixByte != 0) {
+            if (IS_LITTLE_ENDIAN) {
+                SHORT_LE.set(dst, p, (short) (prefixByte | ('"' << 8)));
+            } else {
+                dst[p] = (byte) prefixByte;
+                dst[p + 1] = '"';
+            }
+            p += 2;
+        } else {
+            dst[p++] = '"';
+        }
+        int i;
+        if (len < ESCAPE_CHAR_MIN_LEN) {
+            i = writeShortAscii(scratch, len, dst, p);
+            p += i;
         } else {
             i = scanCleanAscii(scratch, 0, len);
-            dst = buf;
-            p = pos;
-            if (prefixByte != 0) {
-                SHORT_LE.set(dst, p, (short) (prefixByte | ('"' << 8)));
-                p += 2;
-            } else {
-                dst[p++] = '"';
-            }
             if (i == len) {
                 s.getBytes(0, len, dst, p);
                 p += len;
-                SHORT_LE.set(dst, p, (short) 0x3A22);
+                if (IS_LITTLE_ENDIAN) {
+                    SHORT_LE.set(dst, p, (short) 0x3A22);
+                } else {
+                    dst[p] = '"';
+                    dst[p + 1] = ':';
+                }
                 pos = p + 2;
                 return;
             }
@@ -1740,7 +1798,12 @@ public final class ByteOutput {
             return;
         }
         if (i == len) {
-            SHORT_LE.set(dst, p, (short) 0x3A22);
+            if (IS_LITTLE_ENDIAN) {
+                SHORT_LE.set(dst, p, (short) 0x3A22);
+            } else {
+                dst[p] = '"';
+                dst[p + 1] = ':';
+            }
             pos = p + 2;
             return;
         }
@@ -1749,13 +1812,8 @@ public final class ByteOutput {
     }
 
     private void finishEscapedKey(char[] scratch, int i, int len) {
-        if (escapeWindow(scratch, i, len)) {
-            writeTwoBytes('"', ':');
-        } else {
-            int p = pos;
-            SHORT_LE.set(buf, p, (short) 0x3A22);
-            pos = p + 2;
-        }
+        escapeWindow(scratch, i, len);
+        writeTwoBytes('"', ':');
     }
 
     private void finishVectorEscapedKey(char[] scratch, int len, int p, long res) {

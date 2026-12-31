@@ -251,4 +251,49 @@ class JsonKeyCacheTest {
         assertEquals(parsed.toJsonString(),
                 new String(parsedOut.data(), 0, parsedOut.length(), StandardCharsets.UTF_8));
     }
+
+    @Test
+    void writeKeySliceAndSharedCommaBytesCoverLengthAndHashCollisionBoundaries() {
+        // 1. KeyPrefixes writeKeySlice across lengths 1..64 (8/16/24/32 word boundaries + >32 fallback)
+        //    under both normal growth and tight ByteOutput.forExactSize (exact-fit & undersized).
+        int[] keyLens = {1, 4, 5, 7, 8, 9, 12, 13, 15, 16, 17, 20, 21, 24, 25, 28, 29, 32, 33, 48, 64};
+        String[] keys = new String[keyLens.length];
+        JqValue[] vals = new JqValue[keyLens.length];
+        for (int i = 0; i < keyLens.length; i++) {
+            keys[i] = JqValues.internFieldName("k" + "x".repeat(keyLens[i] - 1));
+            vals[i] = JqNumber.of(i);
+        }
+        JqArray shared = JqArray.of(
+                JqObject.ofArrays(keys, vals, keys.length),
+                JqObject.ofArrays(keys, vals, keys.length),
+                JqObject.ofArrays(keys, vals, keys.length));
+        byte[] expected = shared.toJsonString().getBytes(StandardCharsets.UTF_8);
+        for (int cap : new int[]{16, 64, expected.length - 1, expected.length, expected.length + 32}) {
+            ByteOutput exact = ByteOutput.forExactSize(cap);
+            shared.appendToBytes(exact);
+            assertArrayEquals(expected, exact.toByteArray(), "writeKeySlice forExactSize cap=" + cap);
+            if (cap >= expected.length) {
+                assertNull(exact.overflowHead, "exact-fit writeKeySlice must not overflow cap=" + cap);
+            }
+        }
+
+        // 2. Identical String.hashCode() collision pair ("Aa" and "BB", hash 2112):
+        //    verify strHash filter + equals fallback returns the right cached commaBytes for both.
+        String kAa = JqValues.internFieldName("Aa");
+        String kBB = JqValues.internFieldName("BB");
+        assertEquals(kAa.hashCode(), kBB.hashCode());
+        JqObject collisionObj = JqObject.ofArrays(
+                new String[]{new String("Aa".toCharArray()), new String("BB".toCharArray()),
+                        "a\"b\nc", "café"},
+                new JqValue[]{JqNumber.of(1), JqNumber.of(2), JqNumber.of(3), JqNumber.of(4)},
+                4);
+        JqValues.internFieldName("a\"b\nc");
+        JqValues.internFieldName("café");
+        byte[] expectedCol = collisionObj.toJsonString().getBytes(StandardCharsets.UTF_8);
+        assertArrayEquals(expectedCol, JqValues.serializeToBytes(collisionObj));
+        ByteOutput exactCol = ByteOutput.forExactSize(expectedCol.length);
+        collisionObj.appendToBytes(exactCol);
+        assertArrayEquals(expectedCol, exactCol.toByteArray());
+        assertNull(exactCol.overflowHead, "exact-fit writeOpenCommaKey/writeJsonKey must not overflow");
+    }
 }

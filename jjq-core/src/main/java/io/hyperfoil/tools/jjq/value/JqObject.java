@@ -2752,47 +2752,53 @@ public final class JqObject implements JqValue {
 
     @Override
     public void appendToBytes(ByteOutput out) {
-        if (keys == null) {
-            ColdState c = cold;
-            if (c.tapeDoc != null) {
-                TapeOverlay ov = c.overlay;
-                if (ov == null) {
-                    c.tapeDoc.appendValueToBytes(out, c.tapeIdx);
-                } else {
-                    c.tapeDoc.appendTapeOverlayToBytes(out, c.tapeIdx,
-                            ov.editBaseKeyIdx, ov.editValues,
-                            ov.addedKeys, ov.addedValues, ov.addedCount);
-                }
-            } else {
-                appendFromMapBytes(out);
-            }
+        final String[] ks = this.keys;
+        if (ks == null) {
+            appendNonArrayToBytes(out);
             return;
         }
-        if (size == 0) { out.writeTwoBytes('{', '}'); return; }
-        ByteOutput.KeyPrefixes prefixes = null;
-        if (keys == out.hotKeys) {
-            prefixes = out.hotPrefixes;
-            if (prefixes != null) {
-                if (prefixes.ends.length == size) {
-                    appendWithKeyPrefixes(out, prefixes);
-                    return;
-                }
-                prefixes = out.lookupKeyPrefixes(keys, size);
-            } else if (keys.length == size) {
-                prefixes = out.promoteHotKeys(keys, size);
+        final int n = this.size;
+        if (n == 0) {
+            out.writeTwoBytes('{', '}');
+            return;
+        }
+        ByteOutput.KeyPrefixes prefixes;
+        if (ks == out.hotKeys) {
+            ByteOutput.KeyPrefixes hot = out.hotPrefixes;
+            if (hot != null && hot.ends.length == n) {
+                prefixes = hot;
+            } else if (hot == null && ks.length == n) {
+                prefixes = out.promoteHotKeys(ks, n);
             } else {
-                prefixes = out.lookupKeyPrefixes(keys, size);
+                prefixes = out.lookupKeyPrefixes(ks, n);
             }
-        } else if (out.hotKeys == null && keys.length == size) {
-            out.hotKeys = keys;
+        } else if (out.hotKeys == null && ks.length == n) {
+            out.hotKeys = ks;
+            prefixes = null;
         } else {
-            prefixes = out.lookupKeyPrefixes(keys, size);
+            prefixes = out.lookupKeyPrefixes(ks, n);
         }
         if (prefixes != null) {
             appendWithKeyPrefixes(out, prefixes);
-            return;
+        } else {
+            appendUncachedToBytes(out);
         }
-        appendUncachedToBytes(out);
+    }
+
+    private void appendNonArrayToBytes(ByteOutput out) {
+        ColdState c = cold;
+        if (c.tapeDoc != null) {
+            TapeOverlay ov = c.overlay;
+            if (ov == null) {
+                c.tapeDoc.appendValueToBytes(out, c.tapeIdx);
+            } else {
+                c.tapeDoc.appendTapeOverlayToBytes(out, c.tapeIdx,
+                        ov.editBaseKeyIdx, ov.editValues,
+                        ov.addedKeys, ov.addedValues, ov.addedCount);
+            }
+        } else {
+            appendFromMapBytes(out);
+        }
     }
 
     private void appendWithKeyPrefixes(ByteOutput out, ByteOutput.KeyPrefixes prefixes) {
@@ -2806,7 +2812,7 @@ public final class JqObject implements JqValue {
         int off = 0;
         for (int i = 0; i < n; i++) {
             int end = ends[i];
-            out.writeBytes(blob, off, end - off);
+            out.writeKeySlice(blob, off, end - off);
             off = end;
             appendValueBytes(out, vs[i]);
         }
@@ -2820,21 +2826,17 @@ public final class JqObject implements JqValue {
         if (n > ks.length || n > vs.length) {
             throw new IndexOutOfBoundsException();
         }
-        String k0Key = ks[0];
-        byte[] k0 = JqValues.internedJsonKeyBytes(k0Key);
-        if (k0 != null) {
-            out.writeOpenKey(k0);
-        } else {
-            out.writeJsonKey(k0Key, '{');
-        }
-        appendValueBytes(out, vs[0]);
-        for (int i = 1; i < n; i++) {
+        for (int i = 0; i < n; i++) {
             String key = ks[i];
             byte[] ki = JqValues.internedCommaJsonKeyBytes(key);
             if (ki != null) {
-                out.writeKey(ki);
+                if (i == 0) {
+                    out.writeOpenCommaKey(ki);
+                } else {
+                    out.writeKey(ki);
+                }
             } else {
-                out.writeJsonKey(key, ',');
+                out.writeJsonKey(key, i == 0 ? '{' : ',');
             }
             appendValueBytes(out, vs[i]);
         }
@@ -2851,9 +2853,13 @@ public final class JqObject implements JqValue {
     }
 
     static void appendKeyAndValueBytes(ByteOutput out, String key, JqValue value, boolean comma) {
-        byte[] kb = comma ? JqValues.internedCommaJsonKeyBytes(key) : JqValues.internedJsonKeyBytes(key);
+        byte[] kb = JqValues.internedCommaJsonKeyBytes(key);
         if (kb != null) {
-            out.writeKey(kb);
+            if (comma) {
+                out.writeKey(kb);
+            } else {
+                out.writeBytes(kb, 1, kb.length - 1);
+            }
         } else {
             out.writeJsonKey(key, comma ? ',' : 0);
         }
@@ -2924,9 +2930,9 @@ public final class JqObject implements JqValue {
             String key = e.getKey();
             if (first) {
                 first = false;
-                byte[] keyBytes = JqValues.internedJsonKeyBytes(key);
+                byte[] keyBytes = JqValues.internedCommaJsonKeyBytes(key);
                 if (keyBytes != null) {
-                    out.writeOpenKey(keyBytes);
+                    out.writeOpenCommaKey(keyBytes);
                 } else {
                     out.writeJsonKey(key, '{');
                 }
