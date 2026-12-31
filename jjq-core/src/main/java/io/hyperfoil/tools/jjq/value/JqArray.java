@@ -415,27 +415,53 @@ public final class JqArray implements JqValue, Iterable<JqValue> {
 
     @Override
     public void appendToBytes(ByteOutput out) {
-        if (externalList instanceof TapeList tl) {
-            tl.doc.appendValueToBytes(out, tl.arrIdx);
+        final Object[] elems = this.raw;
+        if (elems == null) {
+            appendExternalToBytes(out);
             return;
         }
-        int len = size();
-        if (len == 0) { out.writeByte('['); out.writeByte(']'); return; }
-        out.writeByte('[');
-        appendValueBytes(elementAt(0), out);
-        for (int i = 1; i < len; i++) {
-            out.writeByte(',');
-            appendValueBytes(elementAt(i), out);
+        final int len = elems.length;
+        if (len == 0) {
+            out.writeTwoBytes('[', ']');
+            return;
+        }
+        byte sep = '[';
+        for (int i = 0; i < len; i++) {
+            out.writeByte(sep);
+            sep = ',';
+            appendValueBytes(elems[i], out);
         }
         out.writeByte(']');
     }
 
-    private static void appendValueBytes(JqValue v, ByteOutput out) {
+    private void appendExternalToBytes(ByteOutput out) {
+        List<JqValue> ext = this.externalList;
+        if (ext instanceof TapeList tl) {
+            tl.doc.appendValueToBytes(out, tl.arrIdx);
+            return;
+        }
+        int len = ext.size();
+        if (len == 0) {
+            out.writeTwoBytes('[', ']');
+            return;
+        }
+        byte sep = '[';
+        for (int i = 0; i < len; i++) {
+            out.writeByte(sep);
+            sep = ',';
+            appendValueBytes(ext.get(i), out);
+        }
+        out.writeByte(']');
+    }
+
+    private static void appendValueBytes(Object v, ByteOutput out) {
         if (v instanceof JqString s) s.appendToBytes(out);
         else if (v instanceof JqNumber n) n.appendToBytes(out);
+        else if (v instanceof JqObject o) o.appendToBytes(out);
+        else if (v instanceof JqArray a) a.appendToBytes(out);
         else if (v instanceof JqBoolean b) { if (b.booleanValue()) out.writeTrue(); else out.writeFalse(); }
         else if (v instanceof JqNull) out.writeNull();
-        else v.appendToBytes(out);
+        else ((JqValue) v).appendToBytes(out);
     }
 
     /** Type-specialize dispatch to help JIT devirtualize common cases (avoids itable stub). */

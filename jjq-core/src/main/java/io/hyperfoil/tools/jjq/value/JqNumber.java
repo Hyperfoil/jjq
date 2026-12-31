@@ -651,32 +651,54 @@ public final class JqNumber implements JqValue {
 
     @Override
     public void appendToBytes(ByteOutput out) {
-        ColdText cold = this.cold;
-        if (cold != null && cold.wireText != null) {
-            out.writeAsciiString(cold.wireText);
+        if (cold != null) {
+            appendColdToBytes(out);
             return;
         }
         if (isLong) {
             out.writeLong(bits);
             return;
         }
-        if (isSpecial()) {
+        if (decimalVal != null) {
+            out.writeBigDecimal(decimalVal);
+            return;
+        }
+        appendDoubleBitsToBytes(out, bits);
+    }
+
+    private void appendColdToBytes(ByteOutput out) {
+        ColdText c = this.cold;
+        if (c.wireText != null) {
+            out.writeAsciiString(c.wireText);
+            return;
+        }
+        if (c.deferredDigits != null) {
+            out.writeAsciiString(renderDeferred(c.deferredDigits));
+            return;
+        }
+        if (isLong) {
+            out.writeLong(bits);
+        } else if (decimalVal != null) {
+            out.writeBigDecimal(decimalVal);
+        } else {
+            appendDoubleBitsToBytes(out, bits);
+        }
+    }
+
+    private static void appendDoubleBitsToBytes(ByteOutput out, long bits) {
+        if ((bits & 0x7FF0_0000_0000_0000L) == 0x7FF0_0000_0000_0000L) {
             out.writeNull();
             return;
         }
-        if (cold != null && cold.deferredDigits != null) {
-            out.writeAsciiString(renderDeferred(cold.deferredDigits));
+        if (bits == Long.MIN_VALUE) {
+            out.writeTwoBytes('-', '0');
             return;
         }
-        if (decimalVal == null) {
-            appendDoubleBytes(out, rawDouble());
-            return;
-        }
-        out.writeBigDecimal(decimalVal);
-    }
-
-    private static void appendDoubleBytes(ByteOutput out, double d) {
-        out.writeDouble(d);
+        // Every non-long, non-decimal, finite, non--0.0 JqNumber is guaranteed
+        // non-zero and strictly non-integral (or |d| > 2^63), since all
+        // long-fitting integral doubles fold to isLong == true at construction.
+        FloatDecimalBytes.writeJqFractionalOrLargeDouble(out, bits,
+                Double.longBitsToDouble(bits & Long.MAX_VALUE));
     }
 
     /** Append a double to StringBuilder, matching jq's plain notation for common values. */

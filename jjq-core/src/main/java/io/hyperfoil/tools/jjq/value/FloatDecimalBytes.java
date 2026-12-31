@@ -784,11 +784,11 @@ final class FloatDecimalBytes {
      * {@code BigDecimal.valueOf(d).stripTrailingZeros().toPlainString()}
      * plain spelling outside that range, without allocating.
      *
-     * <p>Caller guarantees {@code Double.isFinite(d)}, {@code d != 0.0},
+     * <p>Caller guarantees {@code bits == Double.doubleToRawLongBits(d)},
+     * {@code ax == Math.abs(d)}, {@code Double.isFinite(d)}, {@code d != 0.0},
      * and {@code (double)(long) d != d}.</p>
      */
-    static void writeJqFractionalOrLargeDouble(ByteOutput out, double d) {
-        long bits = Double.doubleToRawLongBits(d);
+    static void writeJqFractionalOrLargeDouble(ByteOutput out, long bits, double ax) {
         boolean neg = bits < 0L;
         int e2IEEE = (int) (bits >>> 52) & 0x7FF;
         long m2IEEE = bits & 0xFFFFFFFFFFFFFL;
@@ -809,7 +809,6 @@ final class FloatDecimalBytes {
         }
         e10 >>= 20;
         long m10;
-        double ax = Math.abs(d);
         double r;
         boolean isShort;
         if (e10 < 0) {

@@ -4,6 +4,8 @@ import org.junit.jupiter.api.Test;
 
 import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
+import java.util.AbstractList;
+import java.util.List;
 import java.util.Random;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -254,6 +256,91 @@ class ByteOutputDoubleTest {
                         () -> "forExactSize javaFloat cap=" + cap + " f=" + f);
             }
         }
+    }
+
+    @Test
+    void jqNumberAppendToBytesMatchesByteOutputAcrossAllForms() {
+        double[] ds = {
+                Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY,
+                -0.0, 0.0, 1.0, -42.0, 1.5, -123.45678901234567, 1e-5, 1e20, -1e25,
+                Double.MIN_VALUE, -Double.MIN_VALUE, Double.MIN_NORMAL, Double.MAX_VALUE,
+                (double) Long.MIN_VALUE, (double) Long.MAX_VALUE,
+                Math.nextUp((double) Long.MAX_VALUE), Math.nextDown((double) Long.MIN_VALUE)
+        };
+        for (double d : ds) {
+            String expected = Double.isFinite(d) ? referenceJqDouble(d) : "null";
+            for (boolean withSource : new boolean[]{false, true}) {
+                JqNumber n = JqNumber.of(d);
+                if (withSource) n = n.withSourceText("src");
+                ByteOutput out = ByteOutput.forExactSize(2);
+                n.appendToBytes(out);
+                assertEquals(expected, new String(out.toByteArray(), StandardCharsets.US_ASCII),
+                        () -> "JqNumber d=" + d + " withSource=" + withSource);
+            }
+        }
+        // Cold metadata variants: wireText, deferredDigits, and BigDecimal with sourceText
+        ByteOutput out = ByteOutput.forExactSize(2);
+        JqNumber.ofWire(new BigDecimal("1.50"), "1.50").appendToBytes(out);
+        assertEquals("1.50", new String(out.toByteArray(), StandardCharsets.US_ASCII));
+
+        out = ByteOutput.forExactSize(2);
+        JqNumber.ofDeferredInteger("1234567890123456789012345").appendToBytes(out);
+        assertEquals("1234567890123456789012345", new String(out.toByteArray(), StandardCharsets.US_ASCII));
+
+        out = ByteOutput.forExactSize(2);
+        JqNumber.of(new BigDecimal("12345678901234567890.25")).withSourceText("raw").appendToBytes(out);
+        assertEquals("12345678901234567890.25", new String(out.toByteArray(), StandardCharsets.US_ASCII));
+
+        out = ByteOutput.forExactSize(2);
+        JqNumber.ofParsedFiniteDouble(42.37, 2).appendToBytes(out);
+        assertEquals("42.37", new String(out.toByteArray(), StandardCharsets.US_ASCII));
+    }
+
+    @Test
+    void jqArrayAppendToBytesCoversRawExternalAndTapeLists() {
+        JqValue[] mixed = {
+                JqString.of("hello"),
+                JqNumber.of(42L),
+                JqNumber.of(3.14),
+                JqNumber.of(-0.0),
+                JqNumber.of(Double.NaN),
+                JqNumber.of(new BigDecimal("99999999999999999999.5")),
+                JqBoolean.TRUE,
+                JqBoolean.FALSE,
+                JqNull.NULL,
+                JqObject.of("a", JqNumber.of(1.25), "b", JqArray.EMPTY),
+                JqArray.of(JqString.of("nested"))
+        };
+        String expected = "[\"hello\",42,3.14,-0,null,99999999999999999999.5,true,false,null,{\"a\":1.25,\"b\":[]},[\"nested\"]]";
+        for (int cap : new int[]{0, 1, 2, 8}) {
+            ByteOutput emptyOut = ByteOutput.forExactSize(cap);
+            JqArray.EMPTY.appendToBytes(emptyOut);
+            assertEquals("[]", new String(emptyOut.toByteArray(), StandardCharsets.UTF_8));
+
+            ByteOutput rawOut = ByteOutput.forExactSize(cap);
+            JqArray.of(mixed).appendToBytes(rawOut);
+            assertEquals(expected, new String(rawOut.toByteArray(), StandardCharsets.UTF_8));
+
+            ByteOutput extOut = ByteOutput.forExactSize(cap);
+            JqArray.ofTrusted(List.of(mixed)).appendToBytes(extOut);
+            assertEquals(expected, new String(extOut.toByteArray(), StandardCharsets.UTF_8));
+        }
+        // Empty externalList backing (size changes or non-empty check bypassed via custom List)
+        int[] dynSize = {1};
+        JqArray dynExt = JqArray.ofTrusted(new AbstractList<>() {
+            @Override public JqValue get(int index) { return JqNull.NULL; }
+            @Override public int size() { return dynSize[0]; }
+        });
+        dynSize[0] = 0;
+        ByteOutput dynOut = ByteOutput.forExactSize(1);
+        dynExt.appendToBytes(dynOut);
+        assertEquals("[]", new String(dynOut.toByteArray(), StandardCharsets.UTF_8));
+
+        // TapeList backing
+        JqValue tapeArr = JqValues.parseDocument("[1,2.5,\"a\",{\"k\":true}]").toLazyJqValue();
+        ByteOutput tapeOut = ByteOutput.forExactSize(2);
+        tapeArr.appendToBytes(tapeOut);
+        assertEquals("[1,2.5,\"a\",{\"k\":true}]", new String(tapeOut.toByteArray(), StandardCharsets.UTF_8));
     }
 
     private static String referenceJqDouble(double value) {

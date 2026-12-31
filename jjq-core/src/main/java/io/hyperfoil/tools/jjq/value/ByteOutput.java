@@ -610,12 +610,13 @@ public final class ByteOutput {
      * {@code null}, matching {@link JqNumber} tree serialization.
      */
     public void writeDouble(double d) {
-        if (!Double.isFinite(d)) {
+        long bits = Double.doubleToRawLongBits(d);
+        if ((bits & 0x7FF0_0000_0000_0000L) == 0x7FF0_0000_0000_0000L) {
             writeNull();
             return;
         }
-        if (Double.doubleToRawLongBits(d) == Long.MIN_VALUE) {
-            writeAsciiString("-0");
+        if (bits == Long.MIN_VALUE) {
+            writeTwoBytes('-', '0');
             return;
         }
         long asLong = (long) d;
@@ -623,7 +624,7 @@ public final class ByteOutput {
             writeLong(asLong);
             return;
         }
-        FloatDecimalBytes.writeJqFractionalOrLargeDouble(this, d);
+        FloatDecimalBytes.writeJqFractionalOrLargeDouble(this, bits, Math.abs(d));
     }
 
     /**

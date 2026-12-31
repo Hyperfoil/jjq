@@ -2847,6 +2847,8 @@ public final class JqObject implements JqValue {
         // Type-specialized dispatch (same pattern as appendTo)
         if (v instanceof JqString s) s.appendToBytes(out);
         else if (v instanceof JqNumber n) n.appendToBytes(out);
+        else if (v instanceof JqObject o) o.appendToBytes(out);
+        else if (v instanceof JqArray a) a.appendToBytes(out);
         else if (v instanceof JqBoolean b) { if (b.booleanValue()) out.writeTrue(); else out.writeFalse(); }
         else if (v instanceof JqNull) out.writeNull();
         else v.appendToBytes(out);
