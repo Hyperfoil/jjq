@@ -99,29 +99,43 @@ public final class Utf8 {
         int i = s;
         if (e - s >= 64) {
             Objects.checkFromToIndex(s, e, bytes.length);
-            int limit = e - 32;
-            while (i <= limit) {
-                long w0 = SwarUtil.loadLong(bytes, i);
-                long w1 = SwarUtil.loadLong(bytes, i + 8);
-                long w2 = SwarUtil.loadLong(bytes, i + 16);
-                long w3 = SwarUtil.loadLong(bytes, i + 24);
-                long bad = ((w0 | (w0 - 0x2020_2020_2020_2020L))
-                          | (w1 | (w1 - 0x2020_2020_2020_2020L)))
-                         | ((w2 | (w2 - 0x2020_2020_2020_2020L))
-                          | (w3 | (w3 - 0x2020_2020_2020_2020L)));
-                if ((bad & 0x8080_8080_8080_8080L) != 0) break;
-                i += 32;
-            }
-            int limit8 = e - 8;
-            while (i <= limit8) {
-                long w = SwarUtil.loadLong(bytes, i);
-                if (((w | (w - 0x2020_2020_2020_2020L)) & 0x8080_8080_8080_8080L) != 0) break;
+            // Check the first 8 bytes before the 32B loop so pretty-printed
+            // documents (leading "{\n  ...") exit immediately and the 32B loop's
+            // break stays cold for C2 range-check hoisting and unrolling.
+            long first = SwarUtil.loadLong(bytes, i);
+            long firstBad = (first | (first - 0x2020_2020_2020_2020L)) & 0x8080_8080_8080_8080L;
+            if (firstBad != 0) {
+                i += Long.numberOfTrailingZeros(firstBad) >>> 3;
+            } else {
                 i += 8;
+                int limit = e - 32;
+                while (i <= limit) {
+                    long w0 = SwarUtil.loadLong(bytes, i);
+                    long w1 = SwarUtil.loadLong(bytes, i + 8);
+                    long w2 = SwarUtil.loadLong(bytes, i + 16);
+                    long w3 = SwarUtil.loadLong(bytes, i + 24);
+                    long bad = ((w0 | (w0 - 0x2020_2020_2020_2020L))
+                              | (w1 | (w1 - 0x2020_2020_2020_2020L)))
+                             | ((w2 | (w2 - 0x2020_2020_2020_2020L))
+                              | (w3 | (w3 - 0x2020_2020_2020_2020L)));
+                    if ((bad & 0x8080_8080_8080_8080L) != 0) break;
+                    i += 32;
+                }
+                int limit8 = e - 8;
+                while (i <= limit8) {
+                    long w = SwarUtil.loadLong(bytes, i);
+                    long bad = (w | (w - 0x2020_2020_2020_2020L)) & 0x8080_8080_8080_8080L;
+                    if (bad != 0) {
+                        i += Long.numberOfTrailingZeros(bad) >>> 3;
+                        break;
+                    }
+                    i += 8;
+                }
+                while (i < e && bytes[i] >= 0x20) {
+                    i++;
+                }
+                if (i >= e) return VALID_PRINTABLE_ASCII;
             }
-            while (i < e && bytes[i] >= 0x20) {
-                i++;
-            }
-            if (i >= e) return VALID_PRINTABLE_ASCII;
             return validateNoNulFrom(bytes, i, e);
         }
         boolean allPrintable = true;
@@ -169,29 +183,40 @@ public final class Utf8 {
         int i = s;
         if (e - s >= 64) {
             Objects.checkFromToIndex(s, e, bytes.length);
-            int limit = e - 32;
-            while (i <= limit) {
-                long w0 = SwarUtil.loadLong(bytes, i);
-                long w1 = SwarUtil.loadLong(bytes, i + 8);
-                long w2 = SwarUtil.loadLong(bytes, i + 16);
-                long w3 = SwarUtil.loadLong(bytes, i + 24);
-                long bad = ((w0 | (w0 - 0x2020_2020_2020_2020L))
-                          | (w1 | (w1 - 0x2020_2020_2020_2020L)))
-                         | ((w2 | (w2 - 0x2020_2020_2020_2020L))
-                          | (w3 | (w3 - 0x2020_2020_2020_2020L)));
-                if ((bad & 0x8080_8080_8080_8080L) != 0) break;
-                i += 32;
-            }
-            int limit8 = e - 8;
-            while (i <= limit8) {
-                long w = SwarUtil.loadLong(bytes, i);
-                if (((w | (w - 0x2020_2020_2020_2020L)) & 0x8080_8080_8080_8080L) != 0) break;
+            long first = SwarUtil.loadLong(bytes, i);
+            long firstBad = (first | (first - 0x2020_2020_2020_2020L)) & 0x8080_8080_8080_8080L;
+            if (firstBad != 0) {
+                i += Long.numberOfTrailingZeros(firstBad) >>> 3;
+            } else {
                 i += 8;
+                int limit = e - 32;
+                while (i <= limit) {
+                    long w0 = SwarUtil.loadLong(bytes, i);
+                    long w1 = SwarUtil.loadLong(bytes, i + 8);
+                    long w2 = SwarUtil.loadLong(bytes, i + 16);
+                    long w3 = SwarUtil.loadLong(bytes, i + 24);
+                    long bad = ((w0 | (w0 - 0x2020_2020_2020_2020L))
+                              | (w1 | (w1 - 0x2020_2020_2020_2020L)))
+                             | ((w2 | (w2 - 0x2020_2020_2020_2020L))
+                              | (w3 | (w3 - 0x2020_2020_2020_2020L)));
+                    if ((bad & 0x8080_8080_8080_8080L) != 0) break;
+                    i += 32;
+                }
+                int limit8 = e - 8;
+                while (i <= limit8) {
+                    long w = SwarUtil.loadLong(bytes, i);
+                    long bad = (w | (w - 0x2020_2020_2020_2020L)) & 0x8080_8080_8080_8080L;
+                    if (bad != 0) {
+                        i += Long.numberOfTrailingZeros(bad) >>> 3;
+                        break;
+                    }
+                    i += 8;
+                }
+                while (i < e && bytes[i] >= 0x20) {
+                    i++;
+                }
+                if (i >= e) return VALID_PRINTABLE_ASCII;
             }
-            while (i < e && bytes[i] >= 0x20) {
-                i++;
-            }
-            if (i >= e) return VALID_PRINTABLE_ASCII;
             return validateBulk(bytes, i, e);
         }
         boolean allPrintable = true;
@@ -211,6 +236,7 @@ public final class Utf8 {
     }
 
     private static int validateNoNulFrom(byte[] bytes, int i, int end) {
+        Objects.checkFromToIndex(i, end, bytes.length);
         int limit = end - 32;
         while (i <= limit) {
             long w0 = SwarUtil.loadLong(bytes, i);
@@ -227,7 +253,11 @@ public final class Utf8 {
         int limit8 = end - 8;
         while (i <= limit8) {
             long w = SwarUtil.loadLong(bytes, i);
-            if (((w | (w - 0x0101010101010101L)) & 0x8080808080808080L) != 0) break;
+            long bad = (w | (w - 0x0101010101010101L)) & 0x8080808080808080L;
+            if (bad != 0) {
+                i += Long.numberOfTrailingZeros(bad) >>> 3;
+                break;
+            }
             i += 8;
         }
         while (i < end && bytes[i] > 0) {
@@ -241,51 +271,92 @@ public final class Utf8 {
         return validateNoNulMixed(bytes, i, end);
     }
 
+    /**
+     * Mixed ASCII / multi-byte UTF-8 NUL-rejecting validator. Kept as a
+     * self-contained method (> C2 FreqInlineSize) so it does not inline into
+     * the pure-ASCII SWAR fast paths and spill their registers.
+     */
     private static int validateNoNulMixed(byte[] bytes, int i, int end) {
         Objects.checkFromToIndex(i, end, bytes.length);
-        int limit = end - 32;
-        int limit8 = end - 8;
-        while (i < end) {
-            byte raw = bytes[i];
-            if (raw >= 0) {
-                if (raw == 0) {
-                    int bad = validateBulk(bytes, i + 1, end);
-                    return bad >= 0 ? bad : -(i + 2);
+        if (i >= end) return -1;
+        byte b = bytes[i];
+        while (true) {
+            while (b < 0) {
+                if (b < -62) return i;
+                if (b < -32) {
+                    if (i + 1 >= end || bytes[i + 1] >= -64) return i;
+                    i += 2;
+                } else if (b < -16) {
+                    if (i + 2 >= end) return i;
+                    byte b1 = bytes[i + 1];
+                    if (b1 >= -64 || bytes[i + 2] >= -64
+                            || (b == (byte) 0xE0 && b1 < -96)
+                            || (b == (byte) 0xED && b1 >= -96)) {
+                        return i;
+                    }
+                    i += 3;
+                } else if (b <= -12) {
+                    if (i + 3 >= end) return i;
+                    byte b1 = bytes[i + 1];
+                    if (b1 >= -64 || bytes[i + 2] >= -64 || bytes[i + 3] >= -64
+                            || (b == (byte) 0xF0 && b1 < -112)
+                            || (b == (byte) 0xF4 && b1 >= -112)) {
+                        return i;
+                    }
+                    i += 4;
+                } else {
+                    return i;
                 }
-                i++;
-                if (i <= limit8) {
-                    long w = SwarUtil.loadLong(bytes, i);
-                    if (((w | (w - 0x0101010101010101L)) & 0x8080808080808080L) == 0) {
+                if (i >= end) return -1;
+                b = bytes[i];
+            }
+            if (b == 0) {
+                int bad = validateBulk(bytes, i + 1, end);
+                return bad >= 0 ? bad : -(i + 2);
+            }
+            i++;
+            int limit8 = end - 8;
+            if (i <= limit8) {
+                long w = SwarUtil.loadLong(bytes, i);
+                long bad = (w | (w - 0x0101010101010101L)) & 0x8080808080808080L;
+                if (bad != 0) {
+                    i += Long.numberOfTrailingZeros(bad) >>> 3;
+                } else {
+                    i += 8;
+                    int limit = end - 32;
+                    while (i <= limit) {
+                        long w0 = SwarUtil.loadLong(bytes, i);
+                        long w1 = SwarUtil.loadLong(bytes, i + 8);
+                        long w2 = SwarUtil.loadLong(bytes, i + 16);
+                        long w3 = SwarUtil.loadLong(bytes, i + 24);
+                        long b4 = ((w0 | (w0 - 0x0101010101010101L))
+                                 | (w1 | (w1 - 0x0101010101010101L)))
+                                | ((w2 | (w2 - 0x0101010101010101L))
+                                 | (w3 | (w3 - 0x0101010101010101L)));
+                        if ((b4 & 0x8080808080808080L) != 0) break;
+                        i += 32;
+                    }
+                    while (i <= limit8) {
+                        long w8 = SwarUtil.loadLong(bytes, i);
+                        long b8 = (w8 | (w8 - 0x0101010101010101L)) & 0x8080808080808080L;
+                        if (b8 != 0) {
+                            i += Long.numberOfTrailingZeros(b8) >>> 3;
+                            break;
+                        }
                         i += 8;
-                        while (i <= limit) {
-                            long w0 = SwarUtil.loadLong(bytes, i);
-                            long w1 = SwarUtil.loadLong(bytes, i + 8);
-                            long w2 = SwarUtil.loadLong(bytes, i + 16);
-                            long w3 = SwarUtil.loadLong(bytes, i + 24);
-                            long bad = ((w0 | (w0 - 0x0101010101010101L))
-                                      | (w1 | (w1 - 0x0101010101010101L)))
-                                     | ((w2 | (w2 - 0x0101010101010101L))
-                                      | (w3 | (w3 - 0x0101010101010101L)));
-                            if ((bad & 0x8080808080808080L) != 0) break;
-                            i += 32;
-                        }
-                        while (i <= limit8) {
-                            long w8 = SwarUtil.loadLong(bytes, i);
-                            if (((w8 | (w8 - 0x0101010101010101L)) & 0x8080808080808080L) != 0) break;
-                            i += 8;
-                        }
+                    }
+                    while (i < end && bytes[i] > 0) {
+                        i++;
                     }
                 }
+            } else {
                 while (i < end && bytes[i] > 0) {
                     i++;
                 }
-                continue;
             }
-            int next = sequenceEnd(bytes, i, end);
-            if (next < 0) return i;
-            i = next;
+            if (i >= end) return -1;
+            b = bytes[i];
         }
-        return -1;
     }
 
     private static int validateBulk(byte[] bytes, int i, int end) {
@@ -300,7 +371,13 @@ public final class Utf8 {
             i += 32;
         }
         int limit8 = end - 8;
-        while (i <= limit8 && SwarUtil.isAscii8(SwarUtil.loadLong(bytes, i))) {
+        while (i <= limit8) {
+            long w = SwarUtil.loadLong(bytes, i);
+            long na = w & 0x8080_8080_8080_8080L;
+            if (na != 0) {
+                i += Long.numberOfTrailingZeros(na) >>> 3;
+                break;
+            }
             i += 8;
         }
         while (i < end && bytes[i] >= 0) {
@@ -310,35 +387,85 @@ public final class Utf8 {
         return validateMixed(bytes, i, end);
     }
 
+    /**
+     * Mixed ASCII / multi-byte UTF-8 validator. Kept as a self-contained method
+     * (> C2 FreqInlineSize) so it compiles with dedicated registers and does not
+     * inline into {@link #validateCheckPrintable} or {@link #validateBulk}.
+     */
     private static int validateMixed(byte[] bytes, int i, int end) {
         Objects.checkFromToIndex(i, end, bytes.length);
-        int limit = end - 32;
-        int limit8 = end - 8;
-        while (i < end) {
-            if (bytes[i] >= 0) {
-                i++;
-                if (i <= limit8 && SwarUtil.isAscii8(SwarUtil.loadLong(bytes, i))) {
+        if (i >= end) return -1;
+        byte b = bytes[i];
+        while (true) {
+            // Dedicated non-ASCII loop keeps SWAR limits and masks out of
+            // registers while validating runs of multi-byte UTF-8 sequences.
+            while (b < 0) {
+                if (b < -62) return i;
+                if (b < -32) {
+                    if (i + 1 >= end || bytes[i + 1] >= -64) return i;
+                    i += 2;
+                } else if (b < -16) {
+                    if (i + 2 >= end) return i;
+                    byte b1 = bytes[i + 1];
+                    if (b1 >= -64 || bytes[i + 2] >= -64
+                            || (b == (byte) 0xE0 && b1 < -96)
+                            || (b == (byte) 0xED && b1 >= -96)) {
+                        return i;
+                    }
+                    i += 3;
+                } else if (b <= -12) {
+                    if (i + 3 >= end) return i;
+                    byte b1 = bytes[i + 1];
+                    if (b1 >= -64 || bytes[i + 2] >= -64 || bytes[i + 3] >= -64
+                            || (b == (byte) 0xF0 && b1 < -112)
+                            || (b == (byte) 0xF4 && b1 >= -112)) {
+                        return i;
+                    }
+                    i += 4;
+                } else {
+                    return i;
+                }
+                if (i >= end) return -1;
+                b = bytes[i];
+            }
+            // b >= 0: skip ASCII run without reloading bytes[i]
+            i++;
+            int limit8 = end - 8;
+            if (i <= limit8) {
+                long w = SwarUtil.loadLong(bytes, i);
+                long na = w & 0x8080_8080_8080_8080L;
+                if (na != 0) {
+                    i += Long.numberOfTrailingZeros(na) >>> 3;
+                } else {
                     i += 8;
+                    int limit = end - 32;
                     while (i <= limit) {
-                        long w = (SwarUtil.loadLong(bytes, i) | SwarUtil.loadLong(bytes, i + 8))
+                        long w4 = (SwarUtil.loadLong(bytes, i) | SwarUtil.loadLong(bytes, i + 8))
                                 | (SwarUtil.loadLong(bytes, i + 16) | SwarUtil.loadLong(bytes, i + 24));
-                        if (!SwarUtil.isAscii8(w)) break;
+                        if (!SwarUtil.isAscii8(w4)) break;
                         i += 32;
                     }
-                    while (i <= limit8 && SwarUtil.isAscii8(SwarUtil.loadLong(bytes, i))) {
+                    while (i <= limit8) {
+                        long w8 = SwarUtil.loadLong(bytes, i);
+                        long na8 = w8 & 0x8080_8080_8080_8080L;
+                        if (na8 != 0) {
+                            i += Long.numberOfTrailingZeros(na8) >>> 3;
+                            break;
+                        }
                         i += 8;
                     }
+                    while (i < end && bytes[i] >= 0) {
+                        i++;
+                    }
                 }
+            } else {
                 while (i < end && bytes[i] >= 0) {
                     i++;
                 }
-                continue;
             }
-            int next = sequenceEnd(bytes, i, end);
-            if (next < 0) return i;
-            i = next;
+            if (i >= end) return -1;
+            b = bytes[i];
         }
-        return -1;
     }
 
     /**
@@ -380,40 +507,41 @@ public final class Utf8 {
      * @return the offset past the sequence, or -1 when malformed
      */
     public static int sequenceEnd(byte[] bytes, int i, int end) {
-        int b = bytes[i] & 0xFF;
-        if (b < 0xC2) return -1; // continuation byte or overlong C0/C1
-        if (b < 0xE0) {
-            // 2-byte: one continuation expected
-            if (i + 1 >= end || !isContinuation(bytes[i + 1])) return -1;
+        byte b = bytes[i];
+        if (b < -62) return -1; // continuation byte or overlong C0/C1
+        if (b < -32) {
+            // 2-byte (C2..DF): one continuation expected
+            if (i + 1 >= end || bytes[i + 1] >= -64) return -1;
             return i + 2;
-        } else if (b < 0xF0) {
-            // 3-byte: two continuations; E0 needs second >= A0
-            // (overlong), ED needs second <= 9F (surrogates)
-            if (i + 2 >= end
-                    || !isContinuation(bytes[i + 1]) || !isContinuation(bytes[i + 2])
-                    || (b == 0xE0 && (bytes[i + 1] & 0xFF) < 0xA0)
-                    || (b == 0xED && (bytes[i + 1] & 0xFF) > 0x9F)) {
+        } else if (b < -16) {
+            // 3-byte (E0..EF): two continuations; E0 needs second >= A0 (-96),
+            // ED needs second <= 9F (< -96)
+            if (i + 2 >= end) return -1;
+            byte b1 = bytes[i + 1];
+            if (b1 >= -64 || bytes[i + 2] >= -64
+                    || (b == (byte) 0xE0 && b1 < -96)
+                    || (b == (byte) 0xED && b1 >= -96)) {
                 return -1;
             }
             return i + 3;
-        } else if (b <= 0xF4) {
-            // 4-byte: three continuations; F0 needs second >= 90
-            // (overlong), F4 needs second <= 8F (above U+10FFFF)
-            if (i + 3 >= end
-                    || !isContinuation(bytes[i + 1]) || !isContinuation(bytes[i + 2])
-                    || !isContinuation(bytes[i + 3])
-                    || (b == 0xF0 && (bytes[i + 1] & 0xFF) < 0x90)
-                    || (b == 0xF4 && (bytes[i + 1] & 0xFF) > 0x8F)) {
+        } else if (b <= -12) {
+            // 4-byte (F0..F4): three continuations; F0 needs second >= 90 (-112),
+            // F4 needs second <= 8F (< -112)
+            if (i + 3 >= end) return -1;
+            byte b1 = bytes[i + 1];
+            if (b1 >= -64 || bytes[i + 2] >= -64 || bytes[i + 3] >= -64
+                    || (b == (byte) 0xF0 && b1 < -112)
+                    || (b == (byte) 0xF4 && b1 >= -112)) {
                 return -1;
             }
             return i + 4;
         } else {
-            return -1; // F5-FF can never start a sequence
+            return -1; // ASCII (00..7F) or F5..FF can never start a multi-byte sequence
         }
     }
 
     static boolean isContinuation(byte b) {
-        return (b & 0xC0) == 0x80;
+        return b < -64;
     }
 
     /**

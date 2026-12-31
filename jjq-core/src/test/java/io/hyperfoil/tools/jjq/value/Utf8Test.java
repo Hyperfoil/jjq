@@ -395,4 +395,57 @@ class Utf8Test {
         slice[80] = (byte) 0xFF;
         assertEquals(80, Utf8.validateCheckPrintable(slice, 5, 100));
     }
+
+    @Test
+    void mixedUtf8AllByteClassesAndNulPrecedence() {
+        // Exhaustive check of signed-byte isContinuation across all 256 byte values
+        for (int b = 0; b < 256; b++) {
+            assertEquals((b & 0xC0) == 0x80, Utf8.isContinuation((byte) b), "byte 0x" + Integer.toHexString(b));
+        }
+        // Valid mixed runs with ASCII gaps of length 0..40 between 2/3/4-byte sequences
+        for (int gap = 0; gap <= 40; gap++) {
+            String s = "a".repeat(70) + "\u00e9\u6771\uD83D\uDE80" + "x".repeat(gap)
+                    + "\u0800\uD7FF\uE000\uFFFF\uD800\uDC00\uDBFF\uDFFF" + "y".repeat(gap);
+            byte[] data = s.getBytes(StandardCharsets.UTF_8);
+            assertEquals(-1, Utf8.validate(data, 0, data.length), "validate gap=" + gap);
+            assertEquals(-1, Utf8.validateCheckPrintable(data, 0, data.length), "checkPrintable gap=" + gap);
+            assertEquals(-1, Utf8.validateNoNul(data, 0, data.length), "noNul gap=" + gap);
+            assertEquals(-1, Utf8.validateNoNulCheckPrintable(data, 0, data.length), "noNulCheck gap=" + gap);
+        }
+        // Malformed UTF-8 boundary sequences after a valid multi-byte prefix (inside validateMixed / validateNoNulMixed)
+        byte[] prefix = ("a".repeat(70) + "\u6771\u00e9" + "bc").getBytes(StandardCharsets.UTF_8);
+        byte[][] badSeqs = {
+                {(byte) 0x80},
+                {(byte) 0xC1, (byte) 0xBF},
+                {(byte) 0xC2},
+                {(byte) 0xC2, (byte) 0x41},
+                {(byte) 0xE0, (byte) 0x9F, (byte) 0x80},
+                {(byte) 0xED, (byte) 0xA0, (byte) 0x80},
+                {(byte) 0xE2, (byte) 0x82},
+                {(byte) 0xE2, (byte) 0x82, (byte) 0x41},
+                {(byte) 0xF0, (byte) 0x8F, (byte) 0x80, (byte) 0x80},
+                {(byte) 0xF4, (byte) 0x90, (byte) 0x80, (byte) 0x80},
+                {(byte) 0xF0, (byte) 0x9F, (byte) 0x98},
+                {(byte) 0xF0, (byte) 0x9F, (byte) 0x98, (byte) 0x41},
+                {(byte) 0xF5, (byte) 0x80, (byte) 0x80, (byte) 0x80},
+                {(byte) 0xFF}
+        };
+        for (byte[] seq : badSeqs) {
+            byte[] buf = new byte[prefix.length + seq.length];
+            System.arraycopy(prefix, 0, buf, 0, prefix.length);
+            System.arraycopy(seq, 0, buf, prefix.length, seq.length);
+            assertEquals(prefix.length, Utf8.validate(buf, 0, buf.length));
+            assertEquals(prefix.length, Utf8.validateCheckPrintable(buf, 0, buf.length));
+            assertEquals(prefix.length, Utf8.validateNoNul(buf, 0, buf.length));
+            assertEquals(prefix.length, Utf8.validateNoNulCheckPrintable(buf, 0, buf.length));
+        }
+        // NUL immediately after multi-byte UTF-8 and NUL before malformed UTF-8 in validateNoNulMixed
+        byte[] utf8ThenNul = ("a".repeat(70) + "\u6771\0" + "ok").getBytes(StandardCharsets.UTF_8);
+        int nulIdx = 73;
+        assertEquals(-(nulIdx + 2), Utf8.validateNoNul(utf8ThenNul, 0, utf8ThenNul.length));
+        assertEquals(-(nulIdx + 2), Utf8.validateNoNulCheckPrintable(utf8ThenNul, 0, utf8ThenNul.length));
+        utf8ThenNul[utf8ThenNul.length - 1] = (byte) 0xFF;
+        assertEquals(utf8ThenNul.length - 1, Utf8.validateNoNul(utf8ThenNul, 0, utf8ThenNul.length));
+        assertEquals(utf8ThenNul.length - 1, Utf8.validateNoNulCheckPrintable(utf8ThenNul, 0, utf8ThenNul.length));
+    }
 }
