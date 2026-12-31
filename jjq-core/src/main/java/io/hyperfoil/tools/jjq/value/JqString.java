@@ -145,59 +145,100 @@ public final class JqString implements JqValue {
         // existing byte/String fallback on VTs.
         if (Thread.currentThread().isVirtual()) return null;
         char[] chars = SCAN_SCRATCH.get();
-        if (chars == null || chars.length == 0) return null;
+        // Every JSON byte produces <= 1 decoded char and <= 1 raw UTF-16 unit, so
+        // chars.length >= length guarantees both written <= chars.length and
+        // rawUnits <= chars.length without per-byte bounds or rawUnits tracking.
+        // Inputs exceeding chars.length return null to preserve raw-size growth.
+        if (chars == null || chars.length < length) return null;
+        int written = unescapeJsonBytesLoop(bytes, start, end, loneReplace, chars);
+        return written >= 0 ? new String(chars, 0, written) : null;
+    }
+
+    /**
+     * Call-free decode loop of {@link #tryUnescapeJsonBytes}: separated from
+     * ThreadLocal lookup and String construction so C2 keeps {@code bytes},
+     * {@code chars}, {@code pos}, and {@code delta} in registers with zero
+     * stack/XMM spills across both the 8-byte SWAR and scalar clean-ASCII runs.
+     */
+    private static int unescapeJsonBytesLoop(byte[] bytes, int start, int end, boolean loneReplace, char[] chars) {
+        java.util.Objects.checkFromToIndex(start, end, bytes.length);
+        final int swarLim = end - 8;
         int pos = start;
         int written = 0;
-        int rawUnits = 0;
         while (pos < end) {
-            if (written == chars.length) return null;
-            int b = bytes[pos++] & 0xFF;
-            rawUnits++;
-            int code;
+            byte b = bytes[pos];
+            if (b >= 0 && b != '\\') {
+                // Fast clean-ASCII run: only enter SWAR after confirming a clean ASCII byte
+                // so consecutive multi-byte UTF-8 or dense escapes skip SWAR setup completely.
+                // Caller guarantees chars.length >= end - start, and written <= pos - start
+                // holds inductively, so chars.length - written >= end - pos always.
+                int delta = written - pos;
+                while (pos <= swarLim) {
+                    long w = SwarUtil.loadLong(bytes, pos);
+                    if (((w | ((w ^ 0x5C5C5C5C5C5C5C5CL) - 0x0101010101010101L))
+                            & 0x8080808080808080L) != 0L) {
+                        break;
+                    }
+                    int dst = pos + delta;
+                    chars[dst + 7] = (char) (w >>> 56);
+                    chars[dst + 6] = (char) ((w >>> 48) & 0xFF);
+                    chars[dst + 5] = (char) ((w >>> 40) & 0xFF);
+                    chars[dst + 4] = (char) ((w >>> 32) & 0xFF);
+                    chars[dst + 3] = (char) ((w >>> 24) & 0xFF);
+                    chars[dst + 2] = (char) ((w >>> 16) & 0xFF);
+                    chars[dst + 1] = (char) ((w >>> 8) & 0xFF);
+                    chars[dst]     = (char) (w & 0xFF);
+                    pos += 8;
+                }
+                for (; pos < end; pos++) {
+                    byte c = bytes[pos];
+                    if (c < 0 || c == '\\') break;
+                    chars[pos + delta] = (char) c;
+                }
+                written = pos + delta;
+                if (pos >= end) break;
+                b = bytes[pos];
+            }
+            pos++;
             if (b == '\\') {
-                if (pos == end) return null;
-                rawUnits++;
-                switch (bytes[pos++]) {
-                    case '"' -> { chars[written++] = '"'; continue; }
-                    case '\\' -> { chars[written++] = '\\'; continue; }
-                    case '/' -> { chars[written++] = '/'; continue; }
-                    case 'b' -> { chars[written++] = '\b'; continue; }
-                    case 'f' -> { chars[written++] = '\f'; continue; }
-                    case 'n' -> { chars[written++] = '\n'; continue; }
-                    case 'r' -> { chars[written++] = '\r'; continue; }
-                    case 't' -> { chars[written++] = '\t'; continue; }
+                if (pos == end) return -1;
+                byte esc = bytes[pos++];
+                switch (esc) {
+                    case '"', '\\', '/' -> chars[written++] = (char) esc;
+                    case 'b' -> chars[written++] = '\b';
+                    case 'f' -> chars[written++] = '\f';
+                    case 'n' -> chars[written++] = '\n';
+                    case 'r' -> chars[written++] = '\r';
+                    case 't' -> chars[written++] = '\t';
                     case 'u' -> {
                         long escape = decodeUnicodeEscape(bytes, pos, end, loneReplace);
-                        if (escape < 0) return null;
-                        int sourceUnits = (int) (escape >>> 32);
-                        pos += sourceUnits;
-                        rawUnits += sourceUnits;
-                        code = (int) escape;
+                        if (escape < 0) return -1;
+                        pos += (int) (escape >>> 32);
+                        int code = (int) escape;
+                        if (code >= 0x10000) {
+                            chars[written++] = Character.highSurrogate(code);
+                            chars[written++] = Character.lowSurrogate(code);
+                        } else {
+                            chars[written++] = (char) code;
+                        }
                     }
-                    default -> { return null; }
+                    default -> { return -1; }
                 }
-            } else if (b < 0x80) {
-                chars[written++] = (char) b;
-                continue;
             } else {
                 int from = pos - 1;
                 int next = Utf8.sequenceEnd(bytes, from, end);
-                if (next < 0) return null;
-                code = utf8CodePoint(bytes, from, next);
-                rawUnits += Character.charCount(code) - 1;
+                if (next < 0) return -1;
+                int code = utf8CodePoint(bytes, from, next);
                 pos = next;
-            }
-            if (code >= 0x10000) {
-                if (written + 1 == chars.length) return null;
-                chars[written++] = Character.highSurrogate(code);
-                chars[written++] = Character.lowSurrogate(code);
-            } else {
-                chars[written++] = (char) code;
+                if (code >= 0x10000) {
+                    chars[written++] = Character.highSurrogate(code);
+                    chars[written++] = Character.lowSurrogate(code);
+                } else {
+                    chars[written++] = (char) code;
+                }
             }
         }
-        // A shorter decoded result must not skip the existing raw-size growth
-        // contract. Cold admission and all growth stay on the original path.
-        return rawUnits <= chars.length ? new String(chars, 0, written) : null;
+        return written;
     }
 
     /** The sequence bounds have already been checked by Utf8.sequenceEnd. */
@@ -272,51 +313,69 @@ public final class JqString implements JqValue {
 
     /** Borrowed storage cannot escape; String copies the decoded result. */
     private static String unescapeJsonChars(String source, int start, int end, boolean loneReplace, char[] chars) {
+        int len = end - start;
         source.getChars(start, end, chars, 0);
-        int written = 0;
-        int pos = start;
-        while (pos < end) {
-            char c = chars[pos - start];
-            if (c == '\\' && pos + 1 < end) {
-                pos++;
-                char esc = chars[pos - start];
-                switch (esc) {
-                    case '"', '\\', '/' -> chars[written++] = esc;
-                    case 'b' -> chars[written++] = '\b';
-                    case 'f' -> chars[written++] = '\f';
-                    case 'n' -> chars[written++] = '\n';
-                    case 'r' -> chars[written++] = '\r';
-                    case 't' -> chars[written++] = '\t';
-                    case 'u' -> {
-                        // Keep the original parser and offsets for malformed
-                        // Unicode, including its exception class and message.
-                        int cp = Integer.parseInt(source, pos + 1, pos + 5, 16);
-                        boolean paired = false;
-                        if (cp >= 0xD800 && cp <= 0xDBFF && pos + 7 < end
-                                && chars[pos + 5 - start] == '\\'
-                                && chars[pos + 6 - start] == 'u') {
-                            int low = Integer.parseInt(source, pos + 7, pos + 11, 16);
-                            paired = low >= 0xDC00 && low <= 0xDFFF;
-                            if (paired) {
-                                chars[written++] = (char) cp;
-                                chars[written++] = (char) low;
-                                pos += 10;
-                            }
-                        }
-                        if (!paired) {
-                            if (cp >= 0xD800 && cp <= 0xDFFF && loneReplace) cp = 0xFFFD;
-                            chars[written++] = (char) cp;
-                            pos += 4;
-                        }
-                    }
-                    default -> chars[written++] = esc;
-                }
-            } else {
-                chars[written++] = c;
-            }
+        int pos = 0;
+        while (pos < len && chars[pos] != '\\') {
             pos++;
         }
+        if (pos == len) {
+            return new String(chars, 0, len);
+        }
+        int written = pos;
+        while (pos < len) {
+            for (; pos < len; pos++) {
+                char c = chars[pos];
+                if (c == '\\') break;
+                chars[written++] = c;
+            }
+            if (pos >= len) break;
+            pos++; // skip '\\'
+            if (pos >= len) {
+                chars[written++] = '\\';
+                break;
+            }
+            char esc = chars[pos++];
+            switch (esc) {
+                case '"', '\\', '/' -> chars[written++] = esc;
+                case 'b' -> chars[written++] = '\b';
+                case 'f' -> chars[written++] = '\f';
+                case 'n' -> chars[written++] = '\n';
+                case 'r' -> chars[written++] = '\r';
+                case 't' -> chars[written++] = '\t';
+                case 'u' -> {
+                    long res = decodeUnicodeEscapeChars(source, start, len, pos, loneReplace, chars, written);
+                    pos = (int) (res >>> 32);
+                    written = (int) res;
+                }
+                default -> chars[written++] = esc;
+            }
+        }
         return new String(chars, 0, written);
+    }
+
+    /** Cold Unicode-escape decoder kept out-of-line from {@link #unescapeJsonChars} to prevent loop spills. */
+    private static long decodeUnicodeEscapeChars(String source, int start, int len, int pos,
+                                                 boolean loneReplace, char[] chars, int written) {
+        // Keep the original parser and offsets for malformed Unicode, including exception class/message.
+        int cp = Integer.parseInt(source, start + pos, start + pos + 4, 16);
+        boolean paired = false;
+        if (cp >= 0xD800 && cp <= 0xDBFF && pos + 6 < len
+                && chars[pos + 4] == '\\' && chars[pos + 5] == 'u') {
+            int low = Integer.parseInt(source, start + pos + 6, start + pos + 10, 16);
+            paired = low >= 0xDC00 && low <= 0xDFFF;
+            if (paired) {
+                chars[written++] = (char) cp;
+                chars[written++] = (char) low;
+                pos += 10;
+            }
+        }
+        if (!paired) {
+            if (cp >= 0xD800 && cp <= 0xDFFF && loneReplace) cp = 0xFFFD;
+            chars[written++] = (char) cp;
+            pos += 4;
+        }
+        return ((long) pos << 32) | (written & 0xFFFF_FFFFL);
     }
 
     /** Original decoder for tiny, one-off, and oversized strings. */

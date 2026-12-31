@@ -978,4 +978,103 @@ class ParserFastPathTest {
             assertEquals(strRef.isFloatLexed(), actual.isFloatLexed(), "isFloatLexed for " + lit);
         }
     }
+
+    @Test
+    void escapeWindowLoopControlGrowthUtf8AndSurrogates() {
+        // 1. Dense control characters into a tiny initial ByteOutput so escapeWindowGrow triggers
+        StringBuilder ctrlOnly = new StringBuilder();
+        for (int r = 0; r < 20; r++) {
+            for (int c = 0; c < 0x20; c++) {
+                ctrlOnly.append((char) c);
+            }
+        }
+        String[] cases = {
+                ctrlOnly.toString(),
+                "prefix_clean_ascii_0123456789_" + ctrlOnly + "_suffix",
+                // All simple escapes + 2-byte UTF-8 + 3-byte BMP boundaries + surrogate pairs + unpaired surrogates
+                "\"\\\b\f\n\r\t"
+                        + "\u007f\u0080\u00e9\u07ff"
+                        + "\u0800\u4e2d\u20ac\ud7ff\ue000\uffff"
+                        + "\uD800\uDC00\uD83D\uDE00\uDBFF\uDFFF"
+                        + "\uD800x\uDBFF\uDC00\uDFFF"
+                        + "\uD800", // trailing unpaired high surrogate at exact end
+                // Multi-window (>8192 chars) with mixed clean runs, controls, UTF-8, and surrogates
+                ("clean_run_0123456789\"\\\n\u0001\u00e9\u4e2d\uD83D\uDE80").repeat(400)
+        };
+        for (String s : cases) {
+            ByteOutput out = new ByteOutput(16);
+            out.writeJsonString(s);
+            String viaBytes = new String(out.toByteArray(), StandardCharsets.UTF_8);
+            // Unpaired surrogates encode as '?' in UTF-8 bytes; check byte output matches ByteOutput's UTF-8 contract
+            String expectedUtf8 = new String(JqString.of(s).toJsonString().getBytes(StandardCharsets.UTF_8),
+                    StandardCharsets.UTF_8);
+            assertEquals(expectedUtf8, viaBytes, "writeJsonString mismatch len=" + s.length());
+            if (!s.contains("\uD800x") && !s.endsWith("\uD800")) {
+                assertEquals(s, JqValues.parseStrict(out.toByteArray()).stringValue(),
+                        "round-trip mismatch len=" + s.length());
+            }
+        }
+    }
+
+    @Test
+    void unescapeJsonBytesSwarAndCharsBoundaries() {
+        // Prime SCAN_SCRATCH so tryUnescapeJsonBytes / unescapeJsonBytesLoop is active
+        String primer = "p".repeat(512) + "\\n";
+        JqString.unescapeJson(primer, 0, primer.length(), false);
+        JqString.unescapeJson(primer, 0, primer.length(), false);
+
+        // Cover SWAR backslash/MSB detection at every lane 0..7 plus tricky ASCII bytes
+        // ('#' = 0x23 where 0x23^0x5C = 0x7F, '[' = 0x5B, ']' = 0x5D, 0x00, 0x7F)
+        StringBuilder trickyAscii = new StringBuilder();
+        for (int b = 0x20; b <= 0x7F; b++) {
+            if (b != '"' && b != '\\') trickyAscii.append((char) b);
+        }
+        String base300 = trickyAscii.toString().repeat(4); // > 256 bytes
+
+        for (int lane = 0; lane < 8; lane++) {
+            String pad = "a".repeat(lane);
+            String[] rawInputs = {
+                    base300 + pad + "\\n" + "b".repeat(40) + "\\t\\\"\\\\\\/\\b\\f\\r" + pad,
+                    base300 + pad + "é中😀".repeat(20) + "\\u0041\\u00e9\\u4e2d\\uD83D\\uDE00" + pad,
+                    "中".repeat(120) + pad + "\\n" + "é".repeat(50) + "\\uD800" + "z".repeat(40),
+                    "\\n\\t\\\"\\\\".repeat(40) + pad + "tail_clean_0123456789"
+            };
+            for (String raw : rawInputs) {
+                byte[] utf8 = raw.getBytes(StandardCharsets.UTF_8);
+                for (boolean loneReplace : new boolean[] {false, true}) {
+                    String expected = JqString.unescapeJson(raw, 0, raw.length(), loneReplace);
+                    String actual = JqString.deferredBytes(utf8, 0, utf8.length, true, loneReplace).stringValue();
+                    assertEquals(expected, actual, "lane=" + lane + " loneReplace=" + loneReplace);
+                }
+            }
+        }
+    }
+
+    @Test
+    void internKeyMissProbesAsciiAndNonAsciiLengths() {
+        // Exercise short (<8), 8..16, 17..24 (ISO_8859_1 ASCII fast path vs UTF-8), 25..48, and >256 keys
+        String[] keys = {
+                "a", "k5_01", "len7_ab",
+                "len8_abc", "len12_abcdef", "len16_0123456789",
+                "len17_0123456789a", "len24_0123456789abcdefgh",
+                "len25_0123456789abcdefghi", "len40_0123456789abcdefghijklmnopqrstuvwxyz",
+                "café", "utf8_8b_é", "utf8_18b_0123456_é", "utf8_30b_日本語_0123456789_end",
+                "oversized_key_" + "x".repeat(260)
+        };
+        for (String key : keys) {
+            byte[] utf8 = key.getBytes(StandardCharsets.UTF_8);
+            String first = JqValues.internFieldName(utf8, 0, utf8.length);
+            String second = JqValues.internFieldName(utf8, 0, utf8.length);
+            assertEquals(key, first, "first intern value for " + key);
+            if (utf8.length <= 256) {
+                assertSame(first, second, "repeated intern must return same instance for " + key);
+                String viaObj = new String(JqValues.serializeToBytes(
+                        JqObject.ofArrays(new String[]{first}, new JqValue[]{JqNumber.of(1)}, 1)),
+                        StandardCharsets.UTF_8);
+                assertEquals("{\"" + key + "\":1}", viaObj, "serialized key for " + key);
+            } else {
+                assertEquals(key, second);
+            }
+        }
+    }
 }

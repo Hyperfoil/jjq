@@ -301,7 +301,7 @@ public final class JqValues {
                 if (l1 != null) storeL1(l1, hash, resolved); // promote to L1
                 return resolved.key;
             }
-            if (name.equals(slot.key)) {
+            if (slot.hash == hash && name.equals(slot.key)) {
                 if (l1 != null) storeL1(l1, hash, slot); // promote to L1
                 return slot.key;
             }
@@ -433,7 +433,7 @@ public final class JqValues {
             int s = (hash + probe) & INTERN_MASK;
             InternSlot slot = INTERN_SLOTS[s];
             if (slot == null) break;
-            if (slot.key == key || slot.key.equals(key)) {
+            if (slot.hash == hash && (slot.key == key || slot.key.equals(key))) {
                 if (l1 != null) storeL1(l1, hash, slot);
                 storeJsonKeySlot(key.hashCode(), hash, slot);
                 return slot;
@@ -6743,14 +6743,21 @@ public final class JqValues {
             int s = (hash + probe) & INTERN_MASK;
             InternSlot slot = INTERN_SLOTS[s];
             if (slot == null) {
-                if (firstEmpty < 0) firstEmpty = s;
+                firstEmpty = s;
                 break;
             }
             if (slot.hash != hash || slot.qlen != keyLen || slot.w0 != w0) continue;
             if (l1 != null) storeL1(l1, hash, slot);
             return slot.key;
         }
-        String result = new String(data, start, keyLen, java.nio.charset.StandardCharsets.UTF_8);
+        return insertShortKey(data, start, keyLen, w0, hash, firstEmpty, l1);
+    }
+
+    /** Out-of-line allocation/insert path for short-key L2 misses so probe hits avoid String.hashCode bloat. */
+    private static String insertShortKey(byte[] data, int start, int keyLen, long w0,
+                                         int hash, int firstEmpty, InternSlot[] l1) {
+        String result = new String(data, start, keyLen,
+                (w0 & 0x8080808080808080L) == 0L ? StandardCharsets.ISO_8859_1 : StandardCharsets.UTF_8);
         int hc = result.hashCode();
         int storeSlot = firstEmpty >= 0 ? firstEmpty : (hash & INTERN_MASK);
         // keyBytes is only ever read for keys > 24 bytes (w0 + keyLen uniquely identify < 8 bytes).
@@ -6786,27 +6793,44 @@ public final class JqValues {
                 return cached.key;
             }
         }
-        return internLongKeyMiss(data, start, end, keyLen, w0, w1, wLast, hash, l1);
+        return internLongKeyMiss(data, start, keyLen, w0, w1, wLast, hash, l1);
     }
 
-    private static String internLongKeyMiss(byte[] data, int start, int end, int keyLen,
+    /**
+     * L2 lookup for keys &gt;= 8 bytes on L1 miss. Unrolls probe 0 before the
+     * linear probe loop so common first-slot hits avoid loop overhead while
+     * keeping bytecode above C2's {@code FreqInlineSize} (325 B) so this slow
+     * path never inlines into {@link #internLongKey}'s L1-hit fast path.
+     */
+    private static String internLongKeyMiss(byte[] data, int start, int keyLen,
                                             long w0, long w1, long wLast, int hash, InternSlot[] l1) {
-        if (l1 != null) {
+        if (keyLen > 24 && l1 != null) {
             // Handles the rare case where way 0 matched (hash, keyLen, w0, w1, wLast)
             // but failed middle-byte verification while way 1 holds the matching key.
             InternSlot c1 = l1[((hash & L1_BUCKET_MASK) << 1) + 1];
             if (c1 != null && c1.hash == hash && c1.qlen == keyLen
                     && ((c1.w0 ^ w0) | (c1.w1 ^ w1) | (c1.wLast ^ wLast)) == 0L
-                    && (keyLen <= 24 || matchMiddleLongs(c1.keyBytes, data, start, keyLen))) {
+                    && matchMiddleLongs(c1.keyBytes, data, start, keyLen)) {
                 return c1.key;
             }
         }
+        int s0 = hash & INTERN_MASK;
+        InternSlot slot0 = INTERN_SLOTS[s0];
+        if (slot0 == null) {
+            return insertLongKey(data, start, keyLen, w0, w1, wLast, hash, s0, l1);
+        }
+        if (slot0.hash == hash && slot0.qlen == keyLen
+                && ((slot0.w0 ^ w0) | (slot0.w1 ^ w1) | (slot0.wLast ^ wLast)) == 0L
+                && (keyLen <= 24 || matchMiddleLongs(slot0.keyBytes, data, start, keyLen))) {
+            if (l1 != null) storeL1(l1, hash, slot0);
+            return slot0.key;
+        }
         int firstEmpty = -1;
-        for (int probe = 0; probe < INTERN_MAX_PROBES; probe++) {
+        for (int probe = 1; probe < INTERN_MAX_PROBES; probe++) {
             int s = (hash + probe) & INTERN_MASK;
             InternSlot slot = INTERN_SLOTS[s];
             if (slot == null) {
-                if (firstEmpty < 0) firstEmpty = s;
+                firstEmpty = s;
                 break;
             }
             if (slot.hash != hash || slot.qlen != keyLen) continue;
@@ -6815,12 +6839,20 @@ public final class JqValues {
             if (l1 != null) storeL1(l1, hash, slot);
             return slot.key;
         }
+        return insertLongKey(data, start, keyLen, w0, w1, wLast, hash, firstEmpty, l1);
+    }
 
-        String result = new String(data, start, keyLen, java.nio.charset.StandardCharsets.UTF_8);
+    /** Out-of-line allocation/insert path for long-key L2 misses so L2 probe hits stay small and spill-free. */
+    private static String insertLongKey(byte[] data, int start, int keyLen,
+                                        long w0, long w1, long wLast,
+                                        int hash, int firstEmpty, InternSlot[] l1) {
+        boolean asciiFast = keyLen <= 24 && ((w0 | w1 | wLast) & 0x8080808080808080L) == 0L;
+        String result = new String(data, start, keyLen,
+                asciiFast ? StandardCharsets.ISO_8859_1 : StandardCharsets.UTF_8);
         int hc = result.hashCode();
         int storeSlot = firstEmpty >= 0 ? firstEmpty : (hash & INTERN_MASK);
         // keyBytes is only needed for keys > 24 bytes (w0 + w1 + wLast + keyLen uniquely identify 8..24 bytes).
-        byte[] storedBytes = keyLen > 24 ? java.util.Arrays.copyOfRange(data, start, end) : null;
+        byte[] storedBytes = keyLen > 24 ? java.util.Arrays.copyOfRange(data, start, start + keyLen) : null;
         InternSlot newSlot = new InternSlot(result, storedBytes, hash, w0, w1, wLast, keyLen);
         INTERN_SLOTS[storeSlot] = newSlot;
         storeJsonKeySlot(hc, hash, newSlot);

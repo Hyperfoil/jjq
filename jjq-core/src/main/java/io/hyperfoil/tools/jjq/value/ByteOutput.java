@@ -79,11 +79,11 @@ public final class ByteOutput {
     /** Little-endian lowercase hex pairs {@code "00".."1f"} for single-store control-char escaping (issue #358). */
     private static final short[] CTRL_HEX_PAIRS_LE = new short[32];
     /**
-     * Little-endian 2-byte escape pairs indexed by {@code c <= '\\'}; zero marks
+     * Little-endian 2-byte escape pairs indexed by {@code c & 0x7F}; zero marks
      * control chars emitted as 6-byte unicode escapes via {@link #CTRL_HEX_PAIRS_LE}.
-     * Replaces the 7-way {@code lookupswitch} in {@link #escapeWindow}.
+     * Padded to 128 entries so {@code ESCAPE_PAIRS_LE[c & 0x7F]} has no bounds check.
      */
-    private static final short[] ESCAPE_PAIRS_LE = new short[93];
+    private static final short[] ESCAPE_PAIRS_LE = new short[128];
     static {
         boolean le = ByteOrder.nativeOrder() == ByteOrder.LITTLE_ENDIAN;
         for (int i = 0; i < 100; i++) {
@@ -2050,33 +2050,48 @@ public final class ByteOutput {
      * @return true when any escape sequence was emitted in this window
      */
     private boolean escapeWindow(char[] a, int start, int end) {
-        // Reserve 3 bytes per remaining char once up front so ASCII (1B), simple
-        // escapes (2B), 2/3-byte UTF-8 (2-3B), and surrogate pairs (2 chars -> 4B)
-        // maintain the invariant (dst.length - p >= (end - i) * 3) without any
-        // per-char bounds/capacity checks; only 6-byte \\u00XX control escapes
-        // need to check and restore the invariant.
-        ensureCapacity((end - start) * 3);
+        int count = end - start;
+        if (count <= 0) {
+            return false;
+        }
+        ensureCapacity(count * 3);
+        long res = escapeWindowLoop(a, start, end, this.buf, this.pos);
+        if (res >= 0L) {
+            this.pos = (int) res;
+            return (res >>> 32) != 0L;
+        }
+        return escapeWindowGrow(a, end, res);
+    }
+
+    /**
+     * Call-free inner loop of {@link #escapeWindow}: single flat loop with zero
+     * method calls and no {@code this} reference so C2 keeps {@code a}, {@code i},
+     * {@code dst}, and {@code p} in registers with zero stack/XMM spills across
+     * both sparse-ASCII and dense-escape / multi-script UTF-8 strings.
+     *
+     * <p>Returns {@code (escaped ? 1L << 32 : 0L) | (newPos & 0xFFFF_FFFFL)} on
+     * completion, or {@code Long.MIN_VALUE | ((long) nextI << 32) | (p & 0xFFFF_FFFFL)}
+     * when a rare 6-byte \\u00XX control escape needs buffer growth.</p>
+     */
+    private static long escapeWindowLoop(char[] a, int start, int end, final byte[] dst, int p) {
+        Objects.checkFromToIndex(start, end, a.length);
         boolean escaped = false;
-        byte[] dst = buf;
-        int p = pos;
         for (int i = start; i < end; i++) {
             char c = a[i];
             if (c < 0x80) {
-                if (CLEAN_ASCII_ID[c] == c) {
+                if (CLEAN_ASCII_ID[c & 0x7F] == c) {
                     dst[p++] = (byte) c;
                 } else {
                     escaped = true;
-                    short pair = ESCAPE_PAIRS_LE[c];
+                    short pair = ESCAPE_PAIRS_LE[c & 0x7F];
                     if (pair != 0) {
                         SHORT_LE.set(dst, p, pair);
                         p += 2;
                     } else {
                         // Control character: \\u00XX (6 bytes > 3-byte per-char budget)
                         int needed = (end - i) * 3 + 3;
-                        if (p + needed > dst.length) {
-                            growFrom(p, needed);
-                            dst = buf;
-                            p = pos;
+                        if (needed > dst.length - p) {
+                            return Long.MIN_VALUE | ((long) i << 32) | (p & 0xFFFF_FFFFL);
                         }
                         INT_LE.set(dst, p, 0x3030755C);
                         SHORT_LE.set(dst, p + 4, CTRL_HEX_PAIRS_LE[c & 0x1F]);
@@ -2086,8 +2101,12 @@ public final class ByteOutput {
             } else if (c < 0x800) {
                 SHORT_LE.set(dst, p, (short) (0x80C0 | (c >> 6) | ((c & 0x3F) << 8)));
                 p += 2;
-            } else if (Character.isHighSurrogate(c) && i + 1 < end
-                    && Character.isLowSurrogate(a[i + 1])) {
+            } else if ((c & 0xF800) != 0xD800) {
+                dst[p + 2] = (byte) (0x80 | (c & 0x3F));
+                dst[p + 1] = (byte) (0x80 | ((c >> 6) & 0x3F));
+                dst[p] = (byte) (0xE0 | (c >> 12));
+                p += 3;
+            } else if (c < 0xDC00 && i + 1 < end && (a[i + 1] & 0xFC00) == 0xDC00) {
                 int cp = Character.toCodePoint(c, a[++i]);
                 INT_LE.set(dst, p, 0x808080F0
                         | (cp >> 18)
@@ -2095,24 +2114,23 @@ public final class ByteOutput {
                         | ((cp << 10) & 0x3F0000)
                         | ((cp << 24) & 0x3F000000));
                 p += 4;
-            } else if (Character.isSurrogate(c)) {
+            } else {
                 // Unpaired surrogate: Java's UTF-8 encoder writes '?'.
                 dst[p++] = '?';
-            } else {
-                dst[p + 2] = (byte) (0x80 | (c & 0x3F));
-                dst[p + 1] = (byte) (0x80 | ((c >> 6) & 0x3F));
-                dst[p] = (byte) (0xE0 | (c >> 12));
-                p += 3;
             }
         }
-        pos = p;
-        return escaped;
+        return (escaped ? (1L << 32) : 0L) | (p & 0xFFFF_FFFFL);
     }
 
-    /** Commit local {@code p} and grow {@code buf} for at least {@code needed} bytes. */
-    private void growFrom(int p, int needed) {
-        pos = p;
-        grow(needed);
+    /** Cold grow-and-resume when \\u00XX control escapes exhaust the initial 3x window budget. */
+    private boolean escapeWindowGrow(char[] a, int end, long res) {
+        this.pos = (int) res;
+        int nextI = (int) ((res >>> 32) & 0x7FFF_FFFFL);
+        // Reserve worst-case 6 bytes/char for the remainder so escapeWindowLoop completes in one pass.
+        grow((end - nextI) * 6);
+        long res2 = escapeWindowLoop(a, nextI, end, this.buf, this.pos);
+        this.pos = (int) res2;
+        return true;
     }
 
     /** Number of bytes currently written to this buffer. */
