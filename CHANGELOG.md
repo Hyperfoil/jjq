@@ -310,6 +310,51 @@
   distinct RFC 8259-valid documents spanning 8 archetypes (`warm` 7.5 MiB, `cold` 210 MiB > L3,
   and opt-in `single` control) to detect branch-predictor, C2 MDO, and L3 cache overfitting
   hidden by single-file benchmarks.
+- Build & test performance: sped up full `mvn clean verify` from `2m 34s` to `1m 14s` serial
+  (`~53–59 s` with `-T 1C`), with `jjq-quarkus-deployment` dropping from `74.0 s` to `18–21 s`
+  — decoupled `EnumWireSerializationTest` from extending `JqMapperProcessorTest` (avoiding
+  re-running 167 superclass javac tests), enabled method-level JUnit 5 parallelism in
+  `jjq-core`, `jjq-mapper-processor`, and `jjq-cli`, tuned `jjq-quarkus/deployment` Surefire
+  (`forkCount=0.5C`, `reuseForks=true`, `quarkus.http.test-port=0`, DevServices disabled,
+  `-XX:TieredStopAtLevel=1 -XX:ActiveProcessorCount=2`), and disabled Hibernate ORM by default
+  in deployment tests with per-test opt-in on the 4 Hibernate entity tests.
+- `jjq-core`: mixed-corpus microarchitectural optimizations driven by `instructive` profiling
+  on Temurin 27 (`AMD Ryzen 7 7800X3D`, `znver4`) (#376):
+  - Loop-free SWAR `1..7`-digit number scanner in `TapeParser.scanNumberLenient` /
+    `scanNumberFast` (`SwarUtil.nonDigitMask`), eliminating loop-carried stack spills
+    (`parse_document_lenient` `warm`: `12.22 → 11.41 µs`, -6.6%; `scanNumber` share `23.4% → 16.6%`,
+    zero spills).
+  - Removed the `INTERN_SLOTS` probe on `findJsonKeySlot` misses, added a single-reservation
+    `ByteOutput.writeJsonKey` path, and removed the memory-carried `ByteOutput.pos` chain in
+    `JqObject.appendUncachedToBytes` — cutting `MixedCorpusBenchmark.serialize_eager_bytes`
+    (`warm`) by ~18% (`20.80 → 17.05 µs`, 1.58× faster than Jackson 3).
+  - Eliminated 14 stack spills / 46 reloads in `JqDocument.appendCleanScalarFields` and kept
+    `appendShortScalarFields` spill-free at IPC `6.00` (-8.9% to -16.2% on 14 MB
+    `jsonb`-spaced serialization).
+  - Eliminated C2 `NodeCountInliningCutoff` and register spills in
+    `TapeParser$Builder.parseObjectTrackDup` by factoring shared `loadLong` loads in
+    `keyMatches`/`keysEqual`/`keyFingerprint`, keeping `keyMatches`/`keysEqual` below
+    `FreqInlineSize` (`<325 B`) via `bytesEqualLong`, and extracting call-free `findFpIndex`
+    (4× unrolled, zero spills; `parse_document_strict` `warm`: `19.52 → 17.46 µs`, -10.6%,
+    IPC `6.00`).
+  - Replaced scalar digit loops in `JqValues.parseNumberBytes` and `parseDecimalOrExpBytes`
+    with loop-free SWAR parsing (`SwarUtil.parseEightDigitsDec`, borrow-free
+    `parseLeadingDigits`, `<325 B` `parseNumberBytes`, `parseNearEofNumberBytes` for
+    `e - p < 8`, out-of-line `>325 B` `parseWideNumberBytes`, and 5-register-arg SWAR
+    `parseDecimalBytes` + out-of-line `finishExpDecimal`) — eliminating `LowIpc`
+    (`1.76 → 6.00`) in `parseValueBytes` / `appendTapeToBytes` and all register spills in
+    decimal parsing (`parse_eager_lenient warm` -6.1%, `parse_eager_strict warm` -7.1%,
+    `numbers-1mb.json` -3.5%, `strictFloat100` -19.7%, `strictEdge` -11.9%).
+  - Extracted call-free `ByteOutput.escapeWindowLoop` (`final byte[] dst`, 128-entry
+    `ESCAPE_PAIRS_LE`, BMP-first UTF-8, out-of-line `escapeWindowGrow`) and
+    `JqString.unescapeJsonBytesLoop` (guarded 8-byte SWAR ASCII-no-backslash run, zero
+    `rawUnits`/per-byte capacity checks when `chars.length >= length`), outlined Unicode
+    decoding in `unescapeJsonChars`, and unrolled probe 0 in `JqValues.internLongKeyMiss`
+    (`>325 B`) with out-of-line `insertLongKey`/`insertShortKey` (`ISO_8859_1` ASCII fast
+    path) — cutting `JsonStringDecodeBenchmark` by -22.0% (`asciiEscaped`) / -9.4%
+    (`mixedEscaped`), `JqEscapeBenchmark` by -4.0% to -4.6%, `KeyInternBenchmark` by -0.5% to
+    -2.5%, and bringing `MixedCorpusBenchmark.serialize_document_lazyRoot_bytes` to `8.66 µs`
+    (`warm`, 3.12× faster than Jackson 3) / `9.17 µs` (`cold`, 4.00× faster than Jackson 3).
 
 ## [Unreleased] - 0.3.1
 
