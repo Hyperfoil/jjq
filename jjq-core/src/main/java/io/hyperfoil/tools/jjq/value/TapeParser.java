@@ -40,7 +40,7 @@ final class TapeParser {
     static JqDocument parseLenient(byte[] d, int offset, int length) {
         JsonTapeParseKernel kernel = TAPE_KERNEL;
         if (kernel != null && kernel.isEnabled()) {
-            JqDocument fast = tryVectorParse(kernel, d, offset, length, false, JqValues.MAX_PARSE_DEPTH,
+            JqDocument fast = tryVectorParse(kernel, d, offset, length, false, false, JqValues.MAX_PARSE_DEPTH,
                     ParseOptions.BomPolicy.STRIP, -1, -1, -1, -1);
             if (fast != null) return fast;
         }
@@ -65,13 +65,14 @@ final class TapeParser {
                 // VectorTapeParseKernel rejects all control bytes (< 0x20, including 0x00)
                 // everywhere inside strings and only skips JSON whitespace outside strings,
                 // so a non-null result already proves NulPolicy.REJECT without an upfront scan.
-                JqDocument fast = tryVectorParse(kernel, d, offset, length, true,
+                boolean loneReplace = options.loneSurrogatePolicy() == ParseOptions.LoneSurrogatePolicy.REPLACE;
+                JqDocument fast = tryVectorParse(kernel, d, offset, length, true, loneReplace,
                         options.maxDepth(), options.bomPolicy(),
                         options.maxNumberLength(), options.maxNumberScale(),
                         options.maxStringLength(), options.maxKeyLength());
                 if (fast != null) {
                     if (dupPolicy == ParseOptions.DuplicatePolicy.TRUST_UNIQUE
-                            || new TapeUniqueVerifier(d, offset + length, fast.tape).verify(0, 0)) {
+                            || new TapeUniqueVerifier(d, offset + length, fast.tape, loneReplace).verify(0, 0)) {
                         return fast;
                     }
                 }
@@ -98,13 +99,14 @@ final class TapeParser {
                 || dupPolicy == ParseOptions.DuplicatePolicy.REJECT) {
             JsonTapeParseKernel kernel = TAPE_KERNEL;
             if (kernel != null && kernel.isEnabled()) {
-                JqDocument fast = tryVectorParse(kernel, d, 0, d.length, true,
+                boolean loneReplace = options.loneSurrogatePolicy() == ParseOptions.LoneSurrogatePolicy.REPLACE;
+                JqDocument fast = tryVectorParse(kernel, d, 0, d.length, true, loneReplace,
                         options.maxDepth(), options.bomPolicy(),
                         options.maxNumberLength(), options.maxNumberScale(),
                         options.maxStringLength(), options.maxKeyLength());
                 if (fast != null) {
                     if (dupPolicy == ParseOptions.DuplicatePolicy.TRUST_UNIQUE
-                            || new TapeUniqueVerifier(d, d.length, fast.tape).verify(0, 0)) {
+                            || new TapeUniqueVerifier(d, d.length, fast.tape, loneReplace).verify(0, 0)) {
                         return fast;
                     }
                 }
@@ -119,7 +121,7 @@ final class TapeParser {
     }
 
     private static JqDocument tryVectorParse(JsonTapeParseKernel kernel, byte[] d,
-                                             int offset, int length, boolean strict,
+                                             int offset, int length, boolean strict, boolean loneReplace,
                                              int maxDepth, ParseOptions.BomPolicy bomPolicy,
                                              int maxNumberLength, int maxNumberScale,
                                              int maxStringLength, int maxKeyLength) {
@@ -135,7 +137,7 @@ final class TapeParser {
         JsonTapeParseKernel.Result res = kernel.parse(d, p, end, maxDepth,
                 maxNumberLength, maxNumberScale, maxStringLength, maxKeyLength);
         if (res == null) return null;
-        return new JqDocument(d, offset, length, res.tape(), res.size(), false, strict,
+        return new JqDocument(d, offset, length, res.tape(), res.size(), loneReplace, strict,
                 p, res.valueEnd(), res.compactLayout(), res.dirtyTokens(), res.dirtyCount(), KEYS_CLEAN);
     }
 
@@ -382,6 +384,31 @@ final class TapeParser {
      * Equal byte sequences always produce identical fingerprints; any match is
      * still verified for exact equality via {@code keysEqual}.
      */
+    private static int findFpIndex(int[] linearFp, int count, int fp) {
+        for (int i = 0; i < count; i++) {
+            if (linearFp[i] == fp) return i;
+        }
+        return -1;
+    }
+
+    private static boolean bytesEqualLong(byte[] d, int s1, int s2, int len) {
+        if (len > 16) {
+            if (SwarUtil.loadLong(d, s1 + len - 8) != SwarUtil.loadLong(d, s2 + len - 8)) {
+                return false;
+            }
+            for (int off = 0; off < len - 8; off += 8) {
+                if (SwarUtil.loadLong(d, s1 + off) != SwarUtil.loadLong(d, s2 + off)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        for (int i = 0; i < len; i++) {
+            if (d[s1 + i] != d[s2 + i]) return false;
+        }
+        return true;
+    }
+
     private static int keyFingerprint(byte[] d, int start, int len, int end) {
         if (len > 0 && start + 8 <= end) {
             long w0 = SwarUtil.loadLong(d, start);
@@ -1079,13 +1106,6 @@ final class TapeParser {
             }
             this.p = p;
             this.ti = ti;
-        }
-
-        private static int findFpIndex(int[] linearFp, int count, int fp) {
-            for (int i = 0; i < count; i++) {
-                if (linearFp[i] == fp) return i;
-            }
-            return -1;
         }
 
         private int verifyLinearDup(long[] tape, byte[] d, int end,
@@ -2254,24 +2274,6 @@ final class TapeParser {
             return keysEqualSlow(tape, idx1, idx2);
         }
 
-        private static boolean bytesEqualLong(byte[] d, int s1, int s2, int len) {
-            if (len > 16) {
-                if (SwarUtil.loadLong(d, s1 + len - 8) != SwarUtil.loadLong(d, s2 + len - 8)) {
-                    return false;
-                }
-                for (int off = 0; off < len - 8; off += 8) {
-                    if (SwarUtil.loadLong(d, s1 + off) != SwarUtil.loadLong(d, s2 + off)) {
-                        return false;
-                    }
-                }
-                return true;
-            }
-            for (int i = 0; i < len; i++) {
-                if (d[s1 + i] != d[s2 + i]) return false;
-            }
-            return true;
-        }
-
         private boolean keysEqualSlow(long[] tape, int idx1, int idx2) {
             int t1 = effectiveTag(tape, idx1);
             int t2 = effectiveTag(tape, idx2);
@@ -2340,17 +2342,21 @@ final class TapeParser {
         final byte[] d;
         final int end;
         final long[] tape;
+        final boolean loneReplace;
         int[] prevFlatObjIdx;
         int[] prevFlatCount;
+        int[] flatFp;
         int[][] prevNonFlatKeys;
         int[] prevNonFlatCount;
         int[][] linearKeyScratch;
+        int[][] linearFpScratch;
         long[] dupSlots;
 
-        TapeUniqueVerifier(byte[] d, int end, long[] tape) {
+        TapeUniqueVerifier(byte[] d, int end, long[] tape, boolean loneReplace) {
             this.d = d;
             this.end = end;
             this.tape = tape;
+            this.loneReplace = loneReplace;
         }
 
         boolean verify(int idx, int depth) {
@@ -2392,18 +2398,16 @@ final class TapeParser {
             if (count == 0) return true;
             int endIdx = (int) (w & MASK_30);
             // Flat object fast path: every pair occupies exactly 2 tape words
-            // (1-word clean key + 1-word leaf or empty container) -> no child
+            // (1-word key + 1-word leaf or empty container) -> no child
             // recursion and O(1) key indexing at objIdx + 1 + 2 * k.
             if (endIdx == objIdx + 1 + (count << 1)) {
                 if (count == 1) {
-                    return ((int) (tape[objIdx + 1] >>> 60)) == TAG_STRING_CLEAN;
+                    return true;
                 }
                 if (count == 2) {
-                    return ((int) (tape[objIdx + 1] >>> 60)) == TAG_STRING_CLEAN
-                            && ((int) (tape[objIdx + 3] >>> 60)) == TAG_STRING_CLEAN
-                            && !cleanKeysEqual(objIdx + 1, objIdx + 3);
+                    return !keysEqual(objIdx + 1, objIdx + 3);
                 }
-                if (depth < 32 && prevFlatCount != null && prevFlatCount[depth] == count) {
+                if (depth < 32 && prevFlatCount != null && count <= prevFlatCount[depth]) {
                     int prevBase = prevFlatObjIdx[depth] + 1;
                     int curBase = objIdx + 1;
                     boolean match = true;
@@ -2415,19 +2419,46 @@ final class TapeParser {
                     }
                     if (match) return true;
                 }
-                if (count <= DUP_LINEAR_MAX) {
+                boolean allClean = true;
+                if (count == 3) {
+                    int b = objIdx + 1;
+                    if (keysEqual(b, b + 2) || keysEqual(b, b + 4) || keysEqual(b + 2, b + 4)) {
+                        return false;
+                    }
+                    allClean = ((int) (tape[b] >>> 60)) == TAG_STRING_CLEAN
+                            && ((int) (tape[b + 2] >>> 60)) == TAG_STRING_CLEAN
+                            && ((int) (tape[b + 4] >>> 60)) == TAG_STRING_CLEAN;
+                } else if (count <= DUP_LINEAR_MAX) {
+                    int[] fps = flatFp;
+                    if (fps == null) {
+                        fps = new int[DUP_LINEAR_MAX];
+                        flatFp = fps;
+                    }
                     int base = objIdx + 1;
                     for (int k = 0; k < count; k++) {
                         int ki = base + (k << 1);
-                        if (((int) (tape[ki] >>> 60)) != TAG_STRING_CLEAN) return false;
-                        for (int j = 0; j < k; j++) {
-                            if (cleanKeysEqual(base + (j << 1), ki)) return false;
+                        long kw = tape[ki];
+                        int fp;
+                        if (((int) (kw >>> 60)) == TAG_STRING_CLEAN) {
+                            fp = keyFingerprint(d, (int) ((kw >>> 29) & MASK_31), (int) (kw & MASK_29), end);
+                        } else {
+                            allClean = false;
+                            fp = keyFingerprintEsc(kw);
                         }
+                        int hit = findFpIndex(fps, k, fp);
+                        if (hit >= 0) {
+                            for (int j = hit; j < k; j++) {
+                                if (fps[j] == fp && keysEqual(base + (j << 1), ki)) return false;
+                            }
+                        }
+                        fps[k] = fp;
                     }
                 } else {
-                    if (!verifyFlatHash(objIdx + 1, count)) return false;
+                    int hr = verifyFlatHash(objIdx + 1, count);
+                    if (hr < 0) return false;
+                    allClean = hr != 0;
                 }
-                if (depth < 32) {
+                if (allClean && depth < 32) {
                     if (prevFlatObjIdx == null) {
                         prevFlatObjIdx = new int[32];
                         prevFlatCount = new int[32];
@@ -2446,29 +2477,25 @@ final class TapeParser {
         /**
          * Single-pass verification for non-flat objects up to {@link #DUP_LINEAR_MAX}
          * keys: zero-alloc fast paths for {@code count == 1} and {@code count == 2},
-         * per-depth exempt-shape matching for repeated schemas, and per-depth
-         * reusable scratch arrays to avoid per-object {@code int[]} allocations.
+         * per-depth exempt-shape prefix matching, and 32-bit key fingerprints to
+         * avoid quadratic byte comparisons.
          */
         private boolean verifyNonFlatLinear(int objIdx, int endIdx, int count, int depth) {
             final long[] tape = this.tape;
             if (count == 1) {
-                int k0 = objIdx + 1;
-                if (((int) (tape[k0] >>> 60)) != TAG_STRING_CLEAN) return false;
-                return verifyChild(k0 + 1, depth + 1);
+                return verifyChild(objIdx + 2, depth + 1);
             }
             if (count == 2) {
                 int k0 = objIdx + 1;
-                if (((int) (tape[k0] >>> 60)) != TAG_STRING_CLEAN) return false;
                 int v0 = k0 + 1;
                 int k1 = skip(tape, v0);
-                if (((int) (tape[k1] >>> 60)) != TAG_STRING_CLEAN) return false;
-                if (cleanKeysEqual(k0, k1)) return false;
+                if (keysEqual(k0, k1)) return false;
                 return verifyChild(v0, depth + 1) && verifyChild(k1 + 1, depth + 1);
             }
             int i = objIdx + 1;
             int seen = 0;
             int[] prevKeys = null;
-            if (depth < 32 && prevNonFlatCount != null && prevNonFlatCount[depth] == count) {
+            if (depth < 32 && prevNonFlatCount != null && count <= prevNonFlatCount[depth]) {
                 prevKeys = prevNonFlatKeys[depth];
                 if (cleanKeysEqual(prevKeys[0], i)) {
                     int v0 = i + 1;
@@ -2485,20 +2512,39 @@ final class TapeParser {
                 }
             }
             int[] keys = checkoutLinearKeys(depth);
-            if (seen > 0) {
-                System.arraycopy(prevKeys, 0, keys, 0, seen);
+            int[] fps = checkoutLinearFp(depth);
+            for (int j = 0; j < seen; j++) {
+                int kj = prevKeys[j];
+                keys[j] = kj;
+                long kw = tape[kj];
+                fps[j] = keyFingerprint(d, (int) ((kw >>> 29) & MASK_31), (int) (kw & MASK_29), end);
             }
+            boolean allClean = true;
             while (i < endIdx) {
-                if (((int) (tape[i] >>> 60)) != TAG_STRING_CLEAN) return false;
-                for (int j = 0; j < seen; j++) {
-                    if (cleanKeysEqual(keys[j], i)) return false;
+                long kw = tape[i];
+                int fp;
+                if (((int) (kw >>> 60)) == TAG_STRING_CLEAN) {
+                    fp = keyFingerprint(d, (int) ((kw >>> 29) & MASK_31), (int) (kw & MASK_29), end);
+                } else {
+                    allClean = false;
+                    fp = keyFingerprintEsc(kw);
                 }
-                if (seen < keys.length) keys[seen++] = i;
+                int hit = findFpIndex(fps, seen, fp);
+                if (hit >= 0) {
+                    for (int j = hit; j < seen; j++) {
+                        if (fps[j] == fp && keysEqual(keys[j], i)) return false;
+                    }
+                }
+                if (seen < keys.length) {
+                    keys[seen] = i;
+                    fps[seen] = fp;
+                    seen++;
+                }
                 int valIdx = i + 1;
                 if (!verifyChild(valIdx, depth + 1)) return false;
                 i = skip(tape, valIdx);
             }
-            if (depth < 32 && seen == count) {
+            if (allClean && depth < 32 && seen == count) {
                 saveNonFlatKeys(depth, keys, count);
             }
             return true;
@@ -2511,6 +2557,17 @@ final class TapeParser {
             if (arr == null) {
                 arr = new int[DUP_LINEAR_MAX];
                 linearKeyScratch[depth] = arr;
+            }
+            return arr;
+        }
+
+        private int[] checkoutLinearFp(int depth) {
+            if (depth >= 32) return new int[DUP_LINEAR_MAX];
+            if (linearFpScratch == null) linearFpScratch = new int[32][];
+            int[] arr = linearFpScratch[depth];
+            if (arr == null) {
+                arr = new int[DUP_LINEAR_MAX];
+                linearFpScratch[depth] = arr;
             }
             return arr;
         }
@@ -2537,8 +2594,7 @@ final class TapeParser {
             int lastChild = -1;
             int i = objIdx + 1;
             while (i < endIdx) {
-                if (((int) (tape[i] >>> 60)) != TAG_STRING_CLEAN) return false;
-                int h = hashCleanKey(i);
+                int h = hashKey(i);
                 int s = h & mask;
                 while (true) {
                     long entry = slots[s];
@@ -2547,7 +2603,7 @@ final class TapeParser {
                         break;
                     }
                     int existing = (int) entry - 1;
-                    if ((int) (entry >>> 32) == h && cleanKeysEqual(existing, i)) return false;
+                    if ((int) (entry >>> 32) == h && keysEqual(existing, i)) return false;
                     s = (s + 1) & mask;
                 }
                 int valIdx = i + 1;
@@ -2597,16 +2653,24 @@ final class TapeParser {
             return slots;
         }
 
-        private boolean verifyFlatHash(int base, int count) {
+        /** Returns -1 on duplicate, 0 if unique with escaped keys, 1 if unique and all keys clean. */
+        private int verifyFlatHash(int base, int count) {
             final long[] tape = this.tape;
             int cap = 128;
             while (cap * 3 <= count * 4) cap <<= 1;
             long[] slots = checkoutDupSlots(cap);
             int mask = cap - 1;
+            int allClean = 1;
             for (int k = 0; k < count; k++) {
                 int ki = base + (k << 1);
-                if (((int) (tape[ki] >>> 60)) != TAG_STRING_CLEAN) return false;
-                int h = hashCleanKey(ki);
+                long kw = tape[ki];
+                int h;
+                if (((int) (kw >>> 60)) == TAG_STRING_CLEAN) {
+                    h = hashBytes(d, (int) ((kw >>> 29) & MASK_31), (int) (kw & MASK_29), end);
+                } else {
+                    allClean = 0;
+                    h = hashKeyEsc(kw);
+                }
                 int s = h & mask;
                 while (true) {
                     long entry = slots[s];
@@ -2615,18 +2679,67 @@ final class TapeParser {
                         break;
                     }
                     int existing = (int) entry - 1;
-                    if ((int) (entry >>> 32) == h && cleanKeysEqual(existing, ki)) return false;
+                    if ((int) (entry >>> 32) == h && keysEqual(existing, ki)) return -1;
                     s = (s + 1) & mask;
                 }
             }
-            return true;
+            return allClean;
         }
 
-        private int hashCleanKey(int idx) {
+        private int hashKey(int idx) {
             long w = tape[idx];
+            if (((int) (w >>> 60)) == TAG_STRING_CLEAN) {
+                return hashBytes(d, (int) ((w >>> 29) & MASK_31), (int) (w & MASK_29), end);
+            }
+            return hashKeyEsc(w);
+        }
+
+        private int hashKeyEsc(long w) {
+            byte[] decoded = decodeEscKeyBytes(w);
+            return hashBytes(decoded, 0, decoded.length, decoded.length);
+        }
+
+        private int keyFingerprintEsc(long w) {
+            byte[] decoded = decodeEscKeyBytes(w);
+            return keyFingerprint(decoded, 0, decoded.length, decoded.length);
+        }
+
+        private byte[] decodeEscKeyBytes(long w) {
             int s = (int) ((w >>> 29) & MASK_31);
             int l = (int) (w & MASK_29);
-            return hashBytes(d, s, l, end);
+            String raw = new String(d, s, l, StandardCharsets.UTF_8);
+            return JqString.unescapeJson(raw, 0, raw.length(), loneReplace).getBytes(StandardCharsets.UTF_8);
+        }
+
+        private String decodeKeyString(long w) {
+            int tag = (int) (w >>> 60);
+            int s = (int) ((w >>> 29) & MASK_31);
+            int l = (int) (w & MASK_29);
+            String raw = new String(d, s, l, StandardCharsets.UTF_8);
+            return tag == TAG_STRING_CLEAN ? raw : JqString.unescapeJson(raw, 0, raw.length(), loneReplace);
+        }
+
+        private boolean keysEqual(int idx1, int idx2) {
+            long w1 = tape[idx1];
+            long w2 = tape[idx2];
+            if (((int) (w1 >>> 60)) == TAG_STRING_CLEAN && ((int) (w2 >>> 60)) == TAG_STRING_CLEAN) {
+                int l1 = (int) (w1 & MASK_29);
+                int l2 = (int) (w2 & MASK_29);
+                if (l1 != l2) return false;
+                if (l1 == 0) return true;
+                int s1 = (int) ((w1 >>> 29) & MASK_31);
+                int s2 = (int) ((w2 >>> 29) & MASK_31);
+                if (l1 <= 16 && s1 + 8 <= end && s2 + 8 <= end) {
+                    long d0 = SwarUtil.loadLong(d, s1) ^ SwarUtil.loadLong(d, s2);
+                    if (l1 <= 8) {
+                        return (d0 & (-1L >>> (64 - (l1 << 3)))) == 0;
+                    }
+                    long d1 = SwarUtil.loadLong(d, s1 + l1 - 8) ^ SwarUtil.loadLong(d, s2 + l1 - 8);
+                    return (d0 | d1) == 0;
+                }
+                return bytesEqualLong(d, s1, s2, l1);
+            }
+            return decodeKeyString(w1).equals(decodeKeyString(w2));
         }
 
         private boolean cleanKeysEqual(int idx1, int idx2) {
@@ -2641,16 +2754,15 @@ final class TapeParser {
             if (l1 == 0) return true;
             int s1 = (int) ((w1 >>> 29) & MASK_31);
             int s2 = (int) ((w2 >>> 29) & MASK_31);
-            if (l1 <= 8 && s1 + 8 <= end && s2 + 8 <= end) {
-                long mask = -1L >>> (64 - (l1 << 3));
-                return ((SwarUtil.loadLong(d, s1) ^ SwarUtil.loadLong(d, s2)) & mask) == 0;
-            }
-            if (l1 > 8 && l1 <= 16) {
+            if (l1 <= 16 && s1 + 8 <= end && s2 + 8 <= end) {
                 long d0 = SwarUtil.loadLong(d, s1) ^ SwarUtil.loadLong(d, s2);
+                if (l1 <= 8) {
+                    return (d0 & (-1L >>> (64 - (l1 << 3)))) == 0;
+                }
                 long d1 = SwarUtil.loadLong(d, s1 + l1 - 8) ^ SwarUtil.loadLong(d, s2 + l1 - 8);
                 return (d0 | d1) == 0;
             }
-            return Arrays.equals(d, s1, s1 + l1, d, s2, s2 + l2);
+            return bytesEqualLong(d, s1, s2, l1);
         }
     }
 }

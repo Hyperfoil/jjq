@@ -78,28 +78,55 @@ public final class VectorTapeParseKernel implements JsonTapeParseKernel {
                 defaults.maxKeyLength());
     }
 
+    static final int ROUTE_DECLINE = 0;
+    static final int ROUTE_COMPACT_KV = 1;
+    static final int ROUTE_SIMD_STRUCTURAL = 2;
+
     @Override
     public Result parse(byte[] bytes, int start, int end, int maxDepth,
                         int maxNumberLength, int maxNumberScale,
                         int maxStringLength, int maxKeyLength) {
-        if (!compactHead(bytes, start, end)) return null;
-        return new Builder(bytes, start, end, maxDepth,
-                maxNumberLength, maxNumberScale,
-                maxStringLength, maxKeyLength).parse();
+        int route = probeHead(bytes, start, end);
+        if (route == ROUTE_COMPACT_KV) {
+            Result fast = new Builder(bytes, start, end, maxDepth,
+                    maxNumberLength, maxNumberScale,
+                    maxStringLength, maxKeyLength).parse();
+            if (fast != null) return fast;
+            // Builder declines on late UTF-8, escapes, or whitespace: try two-stage SIMD!
+            if (end - start >= SimdStructuralTapeParser.MIN_BYTES) {
+                return SimdStructuralTapeParser.parse(bytes, start, end, maxDepth,
+                        maxNumberLength, maxNumberScale,
+                        maxStringLength, maxKeyLength);
+            }
+            return null;
+        }
+        if (route == ROUTE_SIMD_STRUCTURAL) {
+            return SimdStructuralTapeParser.parse(bytes, start, end, maxDepth,
+                    maxNumberLength, maxNumberScale,
+                    maxStringLength, maxKeyLength);
+        }
+        return null;
     }
 
     /**
-     * Four-block engagement probe: returns true only when at least four full
-     * blocks exist and the head looks like compact pure-ASCII objects with
-     * string or numeric values (no backslashes, no non-ASCII, no whitespace or
-     * control bytes outside strings, at least one {@code '{'}, fewer than 8
-     * container opens, and fewer than 3 boolean/null starters).
+     * Four-block engagement probe classifying the input head into:
+     * <ul>
+     *   <li>{@link #ROUTE_COMPACT_KV}: compact pure-ASCII object KV head (&lt; 8 opens,
+     *       &lt;= 1 array open, zero boolean/null/exponent tokens) -> single-pass {@link Builder};</li>
+     *   <li>{@link #ROUTE_SIMD_STRUCTURAL}: pretty-printed, {@code jsonb::text}-spaced,
+     *       escaped, UTF-8, or compact flat root array/object (&lt;= 1 open, &gt;=
+     *       {@value SimdStructuralTapeParser#MIN_BYTES} B) -> two-stage {@link SimdStructuralTapeParser};</li>
+     *   <li>{@link #ROUTE_DECLINE}: tiny inputs (&lt; 4 blocks) or compact pure-ASCII
+     *       multi-container heads with literals/exponents/dense nesting where scalar
+     *       {@code TapeParser} wins cleanly.</li>
+     * </ul>
      */
-    static boolean compactHead(byte[] d, int start, int end) {
+    static int probeHead(byte[] d, int start, int end) {
         int q = start;
         int blocks = 0;
         int openCount = 0;
-        int litCount = 0;
+        int arrOpens = 0;
+        boolean hasLitOrExp = false;
         boolean hasObject = false;
         boolean inStr = false;
         while (q + STEP <= end && blocks < 4) {
@@ -107,7 +134,8 @@ public final class VectorTapeParseKernel implements JsonTapeParseKernel {
             if (v.compare(VectorOperators.EQ, (byte) '\\')
                     .or(v.compare(VectorOperators.LT, (byte) 0))
                     .toLong() != 0) {
-                return false; // escape-bearing or non-ASCII head
+                return (end - start >= SimdStructuralTapeParser.MIN_BYTES)
+                        ? ROUTE_SIMD_STRUCTURAL : ROUTE_DECLINE;
             }
             long quotes = v.compare(VectorOperators.EQ, (byte) '"').toLong();
             long inStrM = prefixXor(quotes);
@@ -115,22 +143,43 @@ public final class VectorTapeParseKernel implements JsonTapeParseKernel {
             long outside = ~inStrM & BLOCK_MASK;
             long low = v.compare(VectorOperators.LT, (byte) 0x21).toLong();
             if ((low & outside) != 0) {
-                return false;
+                return (end - start >= SimdStructuralTapeParser.MIN_BYTES)
+                        ? ROUTE_SIMD_STRUCTURAL : ROUTE_DECLINE;
             }
-            long objOpens = v.compare(VectorOperators.EQ, (byte) '{').toLong() & outside;
-            if (objOpens != 0) hasObject = true;
-            long arrOpens = v.compare(VectorOperators.EQ, (byte) '[').toLong() & outside;
-            openCount += Long.bitCount(objOpens | arrOpens);
-            long lits = v.compare(VectorOperators.EQ, (byte) 't')
-                    .or(v.compare(VectorOperators.EQ, (byte) 'f'))
-                    .or(v.compare(VectorOperators.EQ, (byte) 'n'))
-                    .toLong() & outside;
-            litCount += Long.bitCount(lits);
+            long objO = v.compare(VectorOperators.EQ, (byte) '{').toLong() & outside;
+            if (objO != 0) hasObject = true;
+            long arrO = v.compare(VectorOperators.EQ, (byte) '[').toLong() & outside;
+            if (arrO != 0) arrOpens += Long.bitCount(arrO);
+            openCount += Long.bitCount(objO | arrO);
+            if (!hasLitOrExp) {
+                // Builder's SIMD KV-run loops only cover strings/simple numbers:
+                // any boolean/null starter or scientific exponent stalls them.
+                ByteVector lower = v.or((byte) 0x20);
+                long nonKv = lower.compare(VectorOperators.EQ, (byte) 'e')
+                        .or(v.compare(VectorOperators.EQ, (byte) 't'))
+                        .or(v.compare(VectorOperators.EQ, (byte) 'f'))
+                        .or(v.compare(VectorOperators.EQ, (byte) 'n'))
+                        .toLong() & outside;
+                if (nonKv != 0) hasLitOrExp = true;
+            }
             inStr ^= (Long.bitCount(quotes) & 1) != 0;
             q += STEP;
             blocks++;
         }
-        return blocks >= 4 && hasObject && openCount < 8 && litCount < 3;
+        if (blocks < 4) return ROUTE_DECLINE;
+        if (hasObject && openCount < 8 && arrOpens <= 1 && !hasLitOrExp) return ROUTE_COMPACT_KV;
+        if (openCount <= 1 && end - start >= SimdStructuralTapeParser.MIN_BYTES) {
+            return ROUTE_SIMD_STRUCTURAL;
+        }
+        return ROUTE_DECLINE;
+    }
+
+    /**
+     * Returns true when the four-block head qualifies for the single-pass
+     * compact pure-ASCII KV fast path ({@link Builder}).
+     */
+    static boolean compactHead(byte[] d, int start, int end) {
+        return probeHead(d, start, end) == ROUTE_COMPACT_KV;
     }
 
     private static long packRange(int tag, int start, int len) {
@@ -265,6 +314,30 @@ public final class VectorTapeParseKernel implements JsonTapeParseKernel {
             final byte[] d = this.d;
             final int end = this.end;
             int p = openPos + 1;
+            // Fast 8-byte SWAR check for short keys/strings before paying 64-byte SIMD setup.
+            if (p + 8 <= end) {
+                long w = VectorStrictValidateKernel.loadLong(d, p);
+                long nonAsciiOrCtrl = (w & 0x8080_8080_8080_8080L)
+                        | ((w - 0x2020_2020_2020_2020L) & ~w & 0x8080_8080_8080_8080L);
+                long qIn = w ^ 0x2222_2222_2222_2222L;
+                long qHit = ~(((qIn & 0x7F7F_7F7F_7F7F_7F7FL) + 0x7F7F_7F7F_7F7F_7F7FL)
+                        | qIn | 0x7F7F_7F7F_7F7F_7F7FL);
+                long bIn = w ^ 0x5C5C_5C5C_5C5C_5C5CL;
+                long bHit = ~(((bIn & 0x7F7F_7F7F_7F7F_7F7FL) + 0x7F7F_7F7F_7F7F_7F7FL)
+                        | bIn | 0x7F7F_7F7F_7F7F_7F7FL);
+                long hit = qHit | bHit | nonAsciiOrCtrl;
+                if (hit != 0L) {
+                    int idx = Long.numberOfTrailingZeros(hit) >>> 3;
+                    int close = p + idx;
+                    int len = close - openPos - 1;
+                    if (d[close] == '"' && (len & ~MASK_29) == 0
+                            && (maxLen < 0 || len <= maxLen)) {
+                        return close;
+                    }
+                    return -1;
+                }
+                p += 8;
+            }
             while (p + STEP <= end) {
                 ByteVector v = ByteVector.fromArray(SPECIES, d, p);
                 long hit = v.compare(VectorOperators.EQ, (byte) '"')
@@ -310,6 +383,16 @@ public final class VectorTapeParseKernel implements JsonTapeParseKernel {
                 if (p < end && d[p] >= '0' && d[p] <= '9') return -1;
             } else if (b >= '1' && b <= '9') {
                 p++;
+                while (p + 8 <= end) {
+                    long w = VectorStrictValidateKernel.loadLong(d, p);
+                    long m = ((w + 0x4646464646464646L) | (w - 0x3030303030303030L))
+                            & 0x8080808080808080L;
+                    if (m != 0L) {
+                        p += Long.numberOfTrailingZeros(m) >>> 3;
+                        break;
+                    }
+                    p += 8;
+                }
                 while (p < end && d[p] >= '0' && d[p] <= '9') p++;
             } else {
                 return -1;
@@ -321,6 +404,16 @@ public final class VectorTapeParseKernel implements JsonTapeParseKernel {
                 hasDot = true;
                 p++;
                 int f = p;
+                while (p + 8 <= end) {
+                    long w = VectorStrictValidateKernel.loadLong(d, p);
+                    long m = ((w + 0x4646464646464646L) | (w - 0x3030303030303030L))
+                            & 0x8080808080808080L;
+                    if (m != 0L) {
+                        p += Long.numberOfTrailingZeros(m) >>> 3;
+                        break;
+                    }
+                    p += 8;
+                }
                 while (p < end && d[p] >= '0' && d[p] <= '9') p++;
                 fracDigits = p - f;
                 if (fracDigits == 0) return -1;
@@ -421,6 +514,7 @@ public final class VectorTapeParseKernel implements JsonTapeParseKernel {
             }
             int count = 0;
             boolean numMode = false;
+            int simdFailUntil = 0;
             boolean fastStrCheck = (maxKeyLength < 0 || maxKeyLength >= STEP)
                     && (maxStringLength < 0 || maxStringLength >= STEP);
             while (true) {
@@ -429,7 +523,7 @@ public final class VectorTapeParseKernel implements JsonTapeParseKernel {
                 // last general-path value): string-only objects never pay the
                 // numeric loop on short tails, and numeric objects skip the
                 // string probe altogether.
-                if (p > 0 && d[p - 1] == ',' && d[p] == '"' && p + STEP <= end
+                if (p >= simdFailUntil && p > 0 && d[p - 1] == ',' && d[p] == '"' && p + STEP <= end
                         && (numMode || fastStrCheck)) {
                     if (!numMode) {
                         // Lean 4-carry string KV-run emitter (no clean-close
@@ -597,7 +691,10 @@ public final class VectorTapeParseKernel implements JsonTapeParseKernel {
                             int stopPos = STEP;
                             if (bad != 0) {
                                 stopPos = Long.numberOfTrailingZeros(bad);
-                                if (d[fp + stopPos] != '}') break;
+                                if (d[fp + stopPos] != '}') {
+                                    simdFailUntil = fp + stopPos + 1;
+                                    break;
+                                }
                                 closing = true;
                                 vm = (1L << stopPos) - 1;
                             }
