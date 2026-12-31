@@ -1037,16 +1037,73 @@ class ParserFastPathTest {
                     base300 + pad + "\\n" + "b".repeat(40) + "\\t\\\"\\\\\\/\\b\\f\\r" + pad,
                     base300 + pad + "é中😀".repeat(20) + "\\u0041\\u00e9\\u4e2d\\uD83D\\uDE00" + pad,
                     "中".repeat(120) + pad + "\\n" + "é".repeat(50) + "\\uD800" + "z".repeat(40),
-                    "\\n\\t\\\"\\\\".repeat(40) + pad + "tail_clean_0123456789"
+                    "\\n\\t\\\"\\\\".repeat(40) + pad + "tail_clean_0123456789",
+                    // Exact 0..7 clean bytes before backslash and before UTF-8 + trailing 0..7 bytes at end
+                    "x".repeat(256 + lane) + "\\n" + "y".repeat(lane),
+                    "x".repeat(256 + lane) + "\u0080\u07FF\u0800\uD7FF\uE000\uFFFF\uD800\uDC00\uDBFF\uDFFF"
+                            + "\\n\\r\\t\\\"\\\\\\/\\b\\f" + "z".repeat(lane),
+                    // Trailing escape / trailing UTF-8 at exact end (0 trailing ASCII bytes)
+                    "x".repeat(260 + lane) + "\\n\\t",
+                    "x".repeat(260 + lane) + "\\uD83D\\uDE00",
+                    "x".repeat(260 + lane) + "é中😀",
+                    // Consecutive escapes followed immediately by UTF-8 and vice-versa
+                    ("a".repeat(lane) + "\\\"\\\\\\/\\b\\f\\n\\r\\t\\u0041é中😀").repeat(20) + "q".repeat(lane)
             };
             for (String raw : rawInputs) {
                 byte[] utf8 = raw.getBytes(StandardCharsets.UTF_8);
+                // Embed inside a padded buffer with sentinel bytes before start and after end
+                byte[] padded = new byte[utf8.length + 10];
+                java.util.Arrays.fill(padded, (byte) 0xFF);
+                padded[4] = '\\';
+                System.arraycopy(utf8, 0, padded, 5, utf8.length);
+                padded[5 + utf8.length] = '\\';
                 for (boolean loneReplace : new boolean[] {false, true}) {
                     String expected = JqString.unescapeJson(raw, 0, raw.length(), loneReplace);
                     String actual = JqString.deferredBytes(utf8, 0, utf8.length, true, loneReplace).stringValue();
                     assertEquals(expected, actual, "lane=" + lane + " loneReplace=" + loneReplace);
+                    String actualSlice = JqString.deferredBytes(padded, 5, 5 + utf8.length, true, loneReplace)
+                            .stringValue();
+                    assertEquals(expected, actualSlice, "slice lane=" + lane + " loneReplace=" + loneReplace);
                 }
             }
+        }
+
+        // Invalid UTF-8 sequences and malformed/unknown escapes must fall back cleanly
+        // and produce exact parity with new String(bytes, UTF_8) + unescapeJson(...)
+        byte[] prefix = ("a".repeat(270) + "\\n").getBytes(StandardCharsets.UTF_8);
+        byte[][] invalidTails = {
+                {(byte) 0x80},                                      // stray continuation
+                {(byte) 0xC0, (byte) 0x80},                         // overlong 2-byte
+                {(byte) 0xC1, (byte) 0xBF},                         // overlong 2-byte
+                {(byte) 0xC2},                                      // truncated 2-byte at EOF
+                {(byte) 0xC2, 0x7F},                                // bad 2-byte continuation
+                {(byte) 0xE0, (byte) 0x9F, (byte) 0xBF},            // overlong 3-byte
+                {(byte) 0xED, (byte) 0xA0, (byte) 0x80},            // UTF-8 surrogate D800
+                {(byte) 0xED, (byte) 0xBF, (byte) 0xBF},            // UTF-8 surrogate DFFF
+                {(byte) 0xE2},                                      // truncated 3-byte (1 of 3)
+                {(byte) 0xE2, (byte) 0x82},                         // truncated 3-byte (2 of 3)
+                {(byte) 0xE2, 0x20, (byte) 0x80},                   // bad 3-byte cont 1
+                {(byte) 0xE2, (byte) 0x82, 0x20},                   // bad 3-byte cont 2
+                {(byte) 0xF0, (byte) 0x8F, (byte) 0xBF, (byte) 0xBF}, // overlong 4-byte
+                {(byte) 0xF4, (byte) 0x90, (byte) 0x80, (byte) 0x80}, // above U+10FFFF
+                {(byte) 0xF5, (byte) 0x80, (byte) 0x80, (byte) 0x80}, // lead > F4
+                {(byte) 0xFF},                                      // 0xFF
+                {(byte) 0xF0},                                      // truncated 4-byte (1 of 4)
+                {(byte) 0xF0, (byte) 0x90},                         // truncated 4-byte (2 of 4)
+                {(byte) 0xF0, (byte) 0x90, (byte) 0x80},            // truncated 4-byte (3 of 4)
+                {(byte) 0xF0, (byte) 0x90, (byte) 0x80, 0x20},      // bad 4-byte cont 3
+                {'\\'},                                             // trailing lone backslash
+                {'\\', 'x'}                                         // unknown escape
+        };
+        for (int t = 0; t < invalidTails.length; t++) {
+            byte[] tail = invalidTails[t];
+            byte[] combined = new byte[prefix.length + tail.length];
+            System.arraycopy(prefix, 0, combined, 0, prefix.length);
+            System.arraycopy(tail, 0, combined, prefix.length, tail.length);
+            String raw = new String(combined, StandardCharsets.UTF_8);
+            String expected = JqString.unescapeJson(raw, 0, raw.length(), false);
+            String actual = JqString.deferredBytes(combined, 0, combined.length, true, false).stringValue();
+            assertEquals(expected, actual, "invalid tail #" + t);
         }
     }
 

@@ -156,9 +156,8 @@ public final class JqString implements JqValue {
 
     /**
      * Call-free decode loop of {@link #tryUnescapeJsonBytes}: separated from
-     * ThreadLocal lookup and String construction so C2 keeps {@code bytes},
-     * {@code chars}, {@code pos}, and {@code delta} in registers with zero
-     * stack/XMM spills across both the 8-byte SWAR and scalar clean-ASCII runs.
+     * ThreadLocal lookup and String construction so C2 keeps hot loop state in
+     * registers without stack spills or RCE tail-loop bloat.
      */
     private static int unescapeJsonBytesLoop(byte[] bytes, int start, int end, boolean loneReplace, char[] chars) {
         java.util.Objects.checkFromToIndex(start, end, bytes.length);
@@ -170,86 +169,134 @@ public final class JqString implements JqValue {
             if (b >= 0 && b != '\\') {
                 // Fast clean-ASCII run: only enter SWAR after confirming a clean ASCII byte
                 // so consecutive multi-byte UTF-8 or dense escapes skip SWAR setup completely.
-                // Caller guarantees chars.length >= end - start, and written <= pos - start
-                // holds inductively, so chars.length - written >= end - pos always.
-                int delta = written - pos;
-                while (pos <= swarLim) {
-                    long w = SwarUtil.loadLong(bytes, pos);
-                    if (((w | ((w ^ 0x5C5C5C5C5C5C5C5CL) - 0x0101010101010101L))
-                            & 0x8080808080808080L) != 0L) {
-                        break;
-                    }
-                    int dst = pos + delta;
-                    chars[dst + 7] = (char) (w >>> 56);
-                    chars[dst + 6] = (char) ((w >>> 48) & 0xFF);
-                    chars[dst + 5] = (char) ((w >>> 40) & 0xFF);
-                    chars[dst + 4] = (char) ((w >>> 32) & 0xFF);
-                    chars[dst + 3] = (char) ((w >>> 24) & 0xFF);
-                    chars[dst + 2] = (char) ((w >>> 16) & 0xFF);
-                    chars[dst + 1] = (char) ((w >>> 8) & 0xFF);
-                    chars[dst]     = (char) (w & 0xFF);
-                    pos += 8;
-                }
-                for (; pos < end; pos++) {
-                    byte c = bytes[pos];
-                    if (c < 0 || c == '\\') break;
-                    chars[pos + delta] = (char) c;
-                }
-                written = pos + delta;
-                if (pos >= end) break;
-                b = bytes[pos];
-            }
-            pos++;
-            if (b == '\\') {
-                if (pos == end) return -1;
-                byte esc = bytes[pos++];
-                switch (esc) {
-                    case '"', '\\', '/' -> chars[written++] = (char) esc;
-                    case 'b' -> chars[written++] = '\b';
-                    case 'f' -> chars[written++] = '\f';
-                    case 'n' -> chars[written++] = '\n';
-                    case 'r' -> chars[written++] = '\r';
-                    case 't' -> chars[written++] = '\t';
-                    case 'u' -> {
-                        long escape = decodeUnicodeEscape(bytes, pos, end, loneReplace);
-                        if (escape < 0) return -1;
-                        pos += (int) (escape >>> 32);
-                        int code = (int) escape;
-                        if (code >= 0x10000) {
-                            chars[written++] = Character.highSurrogate(code);
-                            chars[written++] = Character.lowSurrogate(code);
-                        } else {
-                            chars[written++] = (char) code;
+                if (pos <= swarLim) {
+                    cleanRun: {
+                        while (pos <= swarLim) {
+                            long w = SwarUtil.loadLong(bytes, pos);
+                            long mask = (w | ((w ^ 0x5C5C5C5C5C5C5C5CL) - 0x0101010101010101L))
+                                    & 0x8080808080808080L;
+                            if (mask != 0L) {
+                                int clean = Long.numberOfTrailingZeros(mask) >>> 3;
+                                if (clean != 0) {
+                                    int dst = written;
+                                    if ((clean & 4) != 0) {
+                                        int lo = (int) w;
+                                        chars[dst]     = (char) (lo & 0xFF);
+                                        chars[dst + 1] = (char) ((lo >>> 8) & 0xFF);
+                                        chars[dst + 2] = (char) ((lo >>> 16) & 0xFF);
+                                        chars[dst + 3] = (char) (lo >>> 24);
+                                        dst += 4;
+                                        w >>>= 32;
+                                    }
+                                    if ((clean & 2) != 0) {
+                                        chars[dst]     = (char) (w & 0xFF);
+                                        chars[dst + 1] = (char) ((w >>> 8) & 0xFF);
+                                        dst += 2;
+                                        w >>>= 16;
+                                    }
+                                    if ((clean & 1) != 0) {
+                                        chars[dst++] = (char) (w & 0xFF);
+                                        w >>>= 8;
+                                    }
+                                    written = dst;
+                                    pos += clean;
+                                }
+                                b = (byte) w;
+                                break cleanRun;
+                            }
+                            int dst = written;
+                            int lo = (int) w;
+                            chars[dst]     = (char) (lo & 0xFF);
+                            chars[dst + 1] = (char) ((lo >>> 8) & 0xFF);
+                            chars[dst + 2] = (char) ((lo >>> 16) & 0xFF);
+                            chars[dst + 3] = (char) (lo >>> 24);
+                            int hi = (int) (w >>> 32);
+                            chars[dst + 4] = (char) (hi & 0xFF);
+                            chars[dst + 5] = (char) ((hi >>> 8) & 0xFF);
+                            chars[dst + 6] = (char) ((hi >>> 16) & 0xFF);
+                            chars[dst + 7] = (char) (hi >>> 24);
+                            written = dst + 8;
+                            pos += 8;
                         }
+                        continue;
                     }
-                    default -> { return -1; }
-                }
-            } else {
-                int from = pos - 1;
-                int next = Utf8.sequenceEnd(bytes, from, end);
-                if (next < 0) return -1;
-                int code = utf8CodePoint(bytes, from, next);
-                pos = next;
-                if (code >= 0x10000) {
-                    chars[written++] = Character.highSurrogate(code);
-                    chars[written++] = Character.lowSurrogate(code);
                 } else {
-                    chars[written++] = (char) code;
+                    chars[written++] = (char) b;
+                    pos++;
+                    continue;
                 }
+            }
+            if (b == '\\') {
+                do {
+                    pos++;
+                    if (pos == end) return -1;
+                    byte esc = bytes[pos++];
+                    switch (esc) {
+                        case '"', '\\', '/' -> chars[written++] = (char) esc;
+                        case 'b' -> chars[written++] = '\b';
+                        case 'f' -> chars[written++] = '\f';
+                        case 'n' -> chars[written++] = '\n';
+                        case 'r' -> chars[written++] = '\r';
+                        case 't' -> chars[written++] = '\t';
+                        case 'u' -> {
+                            long escape = decodeUnicodeEscape(bytes, pos, end, loneReplace);
+                            if (escape < 0) return -1;
+                            pos += (int) (escape >>> 32);
+                            int code = (int) escape;
+                            if (code >= 0x10000) {
+                                chars[written++] = Character.highSurrogate(code);
+                                chars[written++] = Character.lowSurrogate(code);
+                            } else {
+                                chars[written++] = (char) code;
+                            }
+                        }
+                        default -> { return -1; }
+                    }
+                } while (pos < end && bytes[pos] == '\\');
+            } else {
+                // Fused UTF-8 validation + decode loop: reads each continuation byte once
+                // and stays tight across consecutive multi-byte characters.
+                do {
+                    if (b < -62) return -1;
+                    if (b < -32) {
+                        if (pos + 1 >= end) return -1;
+                        byte b1 = bytes[pos + 1];
+                        if (b1 >= -64) return -1;
+                        chars[written++] = (char) (((b & 0x1F) << 6) | (b1 & 0x3F));
+                        pos += 2;
+                    } else if (b < -16) {
+                        if (pos + 2 >= end) return -1;
+                        byte b1 = bytes[pos + 1];
+                        byte b2 = bytes[pos + 2];
+                        if (b1 >= -64 || b2 >= -64
+                                || (b == (byte) 0xE0 && b1 < -96)
+                                || (b == (byte) 0xED && b1 >= -96)) {
+                            return -1;
+                        }
+                        chars[written++] = (char) (((b & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F));
+                        pos += 3;
+                    } else if (b <= -12) {
+                        if (pos + 3 >= end) return -1;
+                        byte b1 = bytes[pos + 1];
+                        byte b2 = bytes[pos + 2];
+                        byte b3 = bytes[pos + 3];
+                        if (b1 >= -64 || b2 >= -64 || b3 >= -64
+                                || (b == (byte) 0xF0 && b1 < -112)
+                                || (b == (byte) 0xF4 && b1 >= -112)) {
+                            return -1;
+                        }
+                        int code = ((b & 0x07) << 18) | ((b1 & 0x3F) << 12)
+                                | ((b2 & 0x3F) << 6) | (b3 & 0x3F);
+                        chars[written++] = Character.highSurrogate(code);
+                        chars[written++] = Character.lowSurrogate(code);
+                        pos += 4;
+                    } else {
+                        return -1;
+                    }
+                } while (pos < end && (b = bytes[pos]) < 0);
             }
         }
         return written;
-    }
-
-    /** The sequence bounds have already been checked by Utf8.sequenceEnd. */
-    private static int utf8CodePoint(byte[] bytes, int from, int end) {
-        int b = bytes[from] & 0xFF;
-        return switch (end - from) {
-            case 2 -> (b & 0x1F) << 6 | bytes[from + 1] & 0x3F;
-            case 3 -> (b & 0x0F) << 12 | (bytes[from + 1] & 0x3F) << 6 | bytes[from + 2] & 0x3F;
-            default -> (b & 7) << 18 | (bytes[from + 1] & 0x3F) << 12
-                    | (bytes[from + 2] & 0x3F) << 6 | bytes[from + 3] & 0x3F;
-        };
     }
 
     /** High word: source units after 'u'; low word: code point. No per-escape object. */
