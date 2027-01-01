@@ -49,7 +49,8 @@ final class TapeNavigator {
         return switch (tag) {
             case TAG_NULL -> JqNumber.of(0);
             case TAG_OBJECT, TAG_ARRAY -> JqNumber.of((int) ((w >>> 30) & MASK_30));
-            case TAG_STRING_CLEAN, TAG_STRING_ESC -> JqNumber.of(doc.materialize(resolved).length());
+            case TAG_STRING_CLEAN, TAG_STRING_ESC_CANON, TAG_STRING_ESC ->
+                    JqNumber.of(doc.materialize(resolved).length());
             default -> null; // numbers (abs), booleans (error) -> VM semantics via fallback
         };
     }
@@ -273,7 +274,7 @@ final class TapeNavigator {
                     boolean eq = l == predStringBytes.length
                             && Arrays.equals(data, s, s + l, predStringBytes, 0, l);
                     matched = (predOp == 0) == eq;
-                } else if (pTag == TAG_STRING_ESC) {
+                } else if (pTag == TAG_STRING_ESC || pTag == TAG_STRING_ESC_CANON) {
                     JqValue pv = doc.materialize(reader, pRes);
                     matched = evalComparison(pv, predOp, predConst);
                     if (emptyPred) parsedElem = pv;
@@ -393,7 +394,7 @@ final class TapeNavigator {
                         boolean eq = l == predStringBytes.length
                                 && Arrays.equals(data, s, s + l, predStringBytes, 0, l);
                         matched = (predOp == 0) == eq;
-                    } else if (pTag == TAG_STRING_ESC) {
+                    } else if (pTag == TAG_STRING_ESC || pTag == TAG_STRING_ESC_CANON) {
                         JqValue pv = doc.materialize(reader, pRes);
                         matched = evalComparison(pv, predOp, predConst);
                         if (emptyPred) parsedElem = pv;
@@ -661,10 +662,10 @@ final class TapeNavigator {
             start = (int) ((kw >>> 29) & MASK_31);
             return Arrays.equals(data, start, start + len, target, 0, len) ? 1 : 0;
         }
-        if (tag == TAG_STRING_ESC) return -1;
+        if (tag == TAG_STRING_ESC || tag == TAG_STRING_ESC_CANON) return -1;
         if (tag == TAG_LONG_RANGE) {
             int sub = (int) ((kw >>> 30) & MASK_30);
-            if (sub == TAG_STRING_ESC) return -1;
+            if (sub == TAG_STRING_ESC || sub == TAG_STRING_ESC_CANON) return -1;
             len = (int) (tape[keyIdx + 1] & MASK_32);
             if (len != target.length) return 0;
             start = (int) (tape[keyIdx + 1] >>> 32);
@@ -697,7 +698,7 @@ final class TapeNavigator {
                 continue;
             }
             int kTag = effectiveTag(tape, i);
-            if (kTag == TAG_STRING_ESC) return null; // escaped wire key -> fallback
+            if (kTag == TAG_STRING_ESC || kTag == TAG_STRING_ESC_CANON) return null; // escaped wire key -> fallback
             int kStart = rangeStart(tape, i);
             int kLen = rangeLen(tape, i);
             int valIdx = skip(tape, i);

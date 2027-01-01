@@ -27,7 +27,7 @@ public final class JqString implements JqValue {
     private final byte[] source;      // UTF-8 source bytes, or null when eager
     private final int start;          // content start offset (after opening ")
     private final int end;            // content end offset (before closing ")
-    private final byte hasEscapes; // bit flags: FLAG_HAS_ESCAPES | FLAG_LONE_REPLACE
+    private final byte hasEscapes; // bit flags: FLAG_HAS_ESCAPES | FLAG_LONE_REPLACE | FLAG_CANONICAL_ESCAPES
     // Memoized output-cleanliness: 0 = unknown, 1 = needs no JSON escaping,
     // 2 = needs escaping. Computed once via needsEscaping on first output of
     // a materialized value, then skips the rescan on every later serialize.
@@ -39,6 +39,13 @@ public final class JqString implements JqValue {
     private static final byte FLAG_HAS_ESCAPES = 1;
     /** {@code hasEscapes} bit: lone surrogate escapes decode as U+FFFD. */
     private static final byte FLAG_LONE_REPLACE = 2;
+    /**
+     * {@code hasEscapes} bit: source bytes are proven valid UTF-8, free of raw
+     * {@code < 0x20} control bytes, and contain only canonical single-char JSON
+     * escapes ({@code \" \\ \b \f \n \r \t}), so JSON serialization may copy
+     * {@code source[start..end)} verbatim without decode/re-escape (issue #378 #4).
+     */
+    private static final byte FLAG_CANONICAL_ESCAPES = 4;
 
     private JqString(String value, byte[] source, int start, int end, boolean hasEscapes) {
         this.value = value;
@@ -97,6 +104,17 @@ public final class JqString implements JqValue {
         if (start == end) return EMPTY;
         return new JqString(null, source, start, end,
                 (byte) ((hasEscapes ? FLAG_HAS_ESCAPES : 0) | (loneReplace ? FLAG_LONE_REPLACE : 0)));
+    }
+
+    /**
+     * Deferred byte-backed string whose escape sequences were already verified
+     * canonical ({@code \" \\ \b \f \n \r \t}), valid UTF-8, and free of raw
+     * {@code < 0x20} control bytes during tape parsing (issue #378 #4).
+     */
+    static JqString deferredCanonicalEscapedBytes(byte[] source, int start, int end, boolean loneReplace) {
+        if (start == end) return EMPTY;
+        return new JqString(null, source, start, end,
+                (byte) (FLAG_HAS_ESCAPES | FLAG_CANONICAL_ESCAPES | (loneReplace ? FLAG_LONE_REPLACE : 0)));
     }
 
     @Override
@@ -717,6 +735,9 @@ public final class JqString implements JqValue {
             if ((hasEscapes & FLAG_HAS_ESCAPES) == 0) {
                 // Deferred from bytes, no escapes -- materialize once, then append
                 sb.append(stringValue());
+            } else if ((hasEscapes & FLAG_CANONICAL_ESCAPES) != 0) {
+                // Deferred with canonical escapes -- source slice is already canonical JSON
+                sb.append(new String(source, start, end - start, StandardCharsets.UTF_8));
             } else {
                 // Deferred with escapes -- must materialize first, then re-escape
                 // (cannot write source directly since re-escaping may differ, e.g. \/ -> /)
@@ -737,7 +758,9 @@ public final class JqString implements JqValue {
             else memoClean(out.escapeJson(v));
         } else if (source != null) {
             if ((hasEscapes & FLAG_HAS_ESCAPES) == 0) out.append(stringValue());
-            else out.escapeJson(stringValue());
+            else if ((hasEscapes & FLAG_CANONICAL_ESCAPES) != 0) {
+                out.append(new String(source, start, end - start, StandardCharsets.UTF_8));
+            } else out.escapeJson(stringValue());
         }
         out.append('"');
     }
@@ -772,12 +795,12 @@ public final class JqString implements JqValue {
         if (v == null) {
             byte[] src = source;
             if (src != null) {
-                if ((hasEscapes & FLAG_HAS_ESCAPES) == 0) {
-                    // Deferred from bytes, no escapes — fused quote + raw byte copy (#336)
+                if ((hasEscapes & FLAG_HAS_ESCAPES) == 0 || (hasEscapes & FLAG_CANONICAL_ESCAPES) != 0) {
+                    // Deferred from bytes, clean or canonical escapes — fused quote + raw byte copy (#336, #378)
                     out.writeQuotedBytes(src, start, end - start);
                     return;
                 }
-                // Deferred with escapes — materialize first, then re-escape to bytes
+                // Deferred with non-canonical escapes — materialize first, then re-escape to bytes
                 out.writeJsonString(stringValue());
                 return;
             }

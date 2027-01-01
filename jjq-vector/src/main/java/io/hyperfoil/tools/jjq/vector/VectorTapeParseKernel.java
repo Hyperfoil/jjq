@@ -41,8 +41,8 @@ public final class VectorTapeParseKernel implements JsonTapeParseKernel {
     private static final int TAG_STRING_CLEAN = 3;
     private static final int TAG_NUMBER_CANON = 5;
     private static final int TAG_NUMBER = 6;
-    private static final int TAG_OBJECT = 7;
-    private static final int TAG_ARRAY = 8;
+    private static final int TAG_OBJECT = 8;
+    private static final int TAG_ARRAY = 9;
 
     private static final long MASK_30 = (1L << 30) - 1;
     private static final long MASK_29 = (1L << 29) - 1;

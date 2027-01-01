@@ -489,6 +489,58 @@ class SimdStructuralTapeParserTest {
         }
     }
 
+    @Test
+    void canonicalEscapedStringTaggingAndTapeWalkParity() {
+        // Issue #378 #4: verify SimdStructuralTapeParser emits TAG_STRING_ESC_CANON (4) for
+        // canonical escaped keys & values and TAG_STRING_ESC (7) for \/ and Unicode escapes
+        // across both 512-bit and 256-bit widths, and exercises tape-walk serialization
+        // (non-canonical 1.0 clears canMinifyRoot()).
+        StringBuilder sb = new StringBuilder("{\n");
+        sb.append("  \"canonVal\": \"line1\\nline2\\t\\\"q\\\"\\\\s\\b\\f\\r café 🚀\",\n");
+        sb.append("  \"canonKey\\n1\": \"v1\",\n");
+        sb.append("  \"slashVal\": \"a\\/b\",\n");
+        sb.append("  \"uniVal\": \"\\u0041\\uD83D\\uDE80\",\n");
+        sb.append("  \"slashKey\\/1\": \"v2\",\n");
+        sb.append("  \"arr\": [\"ok\\n1\", \"no\\/2\", \"café\\t3\"],\n");
+        sb.append("  \"nc\": 1.0");
+        for (int i = 0; i < 60; i++) {
+            sb.append(",\n  \"f").append(i).append("\": \"row\\n").append(i).append("\\t\\\"x\\\"\"");
+        }
+        sb.append("\n}");
+        byte[] bytes = utf8(sb.toString());
+
+        JsonTapeParseKernel.Result r512 = parseWidth(bytes, 0, bytes.length, 512);
+        JsonTapeParseKernel.Result r256 = parseWidth(bytes, 0, bytes.length, 256);
+        assertNotNull(r512);
+        assertNotNull(r256);
+        assertFalse(r512.compactLayout());
+        assertFalse(r512.allCanonical());
+        assertArrayEquals(Arrays.copyOf(r512.tape(), r512.size()),
+                Arrays.copyOf(r256.tape(), r256.size()),
+                "512 vs 256 tape words must match");
+
+        long[] t = r512.tape();
+        assertEquals(4, (int) (t[2] >>> 60), "canonVal must be TAG_STRING_ESC_CANON (4)");
+        assertEquals(4, (int) (t[3] >>> 60), "canonKey must be TAG_STRING_ESC_CANON (4)");
+        assertEquals(7, (int) (t[6] >>> 60), "slashVal must be TAG_STRING_ESC (7)");
+        assertEquals(7, (int) (t[8] >>> 60), "uniVal must be TAG_STRING_ESC (7)");
+        assertEquals(7, (int) (t[9] >>> 60), "slashKey must be TAG_STRING_ESC (7)");
+        assertEquals(4, (int) (t[13] >>> 60), "arr[0] ok\\n1 must be TAG_STRING_ESC_CANON (4)");
+        assertEquals(7, (int) (t[14] >>> 60), "arr[1] no\\/2 must be TAG_STRING_ESC (7)");
+        assertEquals(4, (int) (t[15] >>> 60), "arr[2] café\\t3 must be TAG_STRING_ESC_CANON (4)");
+
+        assertBothWidthsAcceptAndMatchScalar(bytes);
+
+        // Verify lazy root, extracted subtree, and materialized JqValue byte parity against eager parseStrict
+        byte[] expected = JqValues.serializeToBytes(JqValues.parseStrict(bytes));
+        JqDocument vecDoc = JqValues.parseDocumentStrict(bytes, TU);
+        assertArrayEquals(expected, vecDoc.toJsonBytes());
+        assertArrayEquals(expected, JqValues.serializeToBytes(vecDoc.toLazyJqValue()));
+        assertArrayEquals(expected, JqValues.serializeToBytes(vecDoc.toJqValue()));
+        assertArrayEquals(utf8("[\"ok\\n1\",\"no/2\",\"café\\t3\"]"),
+                JqValues.serializeToBytes(((io.hyperfoil.tools.jjq.value.JqObject) vecDoc.toLazyJqValue()).get("arr")));
+    }
+
     private interface Supplier<T> {
         T get();
     }

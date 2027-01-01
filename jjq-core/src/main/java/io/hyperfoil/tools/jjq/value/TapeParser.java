@@ -163,6 +163,18 @@ final class TapeParser {
         return p;
     }
 
+    /** Lookup table for the 7 canonical JSON single-char escapes ({@code \" \\ \b \f \n \r \t}). */
+    private static final byte[] CANON_ESC = new byte[256];
+    static {
+        CANON_ESC['"'] = 1;
+        CANON_ESC['\\'] = 1;
+        CANON_ESC['b'] = 1;
+        CANON_ESC['f'] = 1;
+        CANON_ESC['n'] = 1;
+        CANON_ESC['r'] = 1;
+        CANON_ESC['t'] = 1;
+    }
+
     /**
      * SWAR clean-string scan starting after opening quote. Returns closing
      * quote offset (>= 0), {@code ~backslashPos} (< 0, != MIN_VALUE) when an
@@ -470,13 +482,6 @@ final class TapeParser {
         int compactDisabledAt = -1;
         int[] dirtyTokens;
         int dirtyCount;
-        // Lazy document-wide control-byte (0x00..0x1F) proof for compact strict
-        // documents with repeated escaped strings (#343): 0 = unknown,
-        // 1 = proven free of < 0x20 in [base, docNoControlEnd), -1 = control byte present.
-        int escapedStringCount;
-        int escapedBytes;
-        byte docNoControl;
-        int docNoControlEnd;
 
         // Per-depth reusable scratch for strict duplicate tracking (lazy: null when !trackDup)
         int[][] linearKeyScratch;
@@ -517,9 +522,6 @@ final class TapeParser {
             this.maxDirty = Math.max(64, length >>> 5);
             this.provenPrintableAscii = provenPrintableAscii;
             this.allCanonical = strict && provenPrintableAscii;
-            if (provenPrintableAscii) {
-                this.docNoControl = 1;
-            }
             this.tape = new long[Math.max(16, length >>> 4)];
             this.ti = 0;
         }
@@ -728,9 +730,11 @@ final class TapeParser {
                     p = close + 1;
                 } else if (close != Integer.MIN_VALUE) {
                     int strTapeIdx = ti;
-                    int escClose = scanEscapedString(d, start, ~close, end, strTapeIdx, false);
+                    int escRes = scanEscapedString(d, start, ~close, end, strTapeIdx, false);
+                    int escTag = escRes >= 0 ? TAG_STRING_ESC_CANON : TAG_STRING_ESC;
+                    int escClose = escRes >= 0 ? escRes : ~escRes;
                     checkStringLength(start, escClose, true);
-                    ti = emitRange(tape, ti, TAG_STRING_ESC, start, escClose - start, p);
+                    ti = emitRange(tape, ti, escTag, start, escClose - start, p);
                     tape = this.tape;
                     p = escClose + 1;
                 } else {
@@ -846,9 +850,11 @@ final class TapeParser {
                         ti = emitRangeChecked(tape, ti, TAG_STRING_CLEAN, vStart, vClose - vStart);
                         p = vClose + 1;
                     } else if (vClose != Integer.MIN_VALUE) {
-                        int escClose = scanEscapedString(d, vStart, ~vClose, end, valTapeIdx, false);
+                        int escRes = scanEscapedString(d, vStart, ~vClose, end, valTapeIdx, false);
+                        int escTag = escRes >= 0 ? TAG_STRING_ESC_CANON : TAG_STRING_ESC;
+                        int escClose = escRes >= 0 ? escRes : ~escRes;
                         checkStringLength(vStart, escClose, true);
-                        ti = emitRangeChecked(tape, ti, TAG_STRING_ESC, vStart, escClose - vStart);
+                        ti = emitRangeChecked(tape, ti, escTag, vStart, escClose - vStart);
                         p = escClose + 1;
                     } else {
                         throw parseError("Unterminated string", end);
@@ -1056,9 +1062,11 @@ final class TapeParser {
                         ti = emitRangeChecked(tape, ti, TAG_STRING_CLEAN, vStart, vClose - vStart);
                         p = vClose + 1;
                     } else if (vClose != Integer.MIN_VALUE) {
-                        int escClose = scanEscapedString(d, vStart, ~vClose, end, valTapeIdx, false);
+                        int escRes = scanEscapedString(d, vStart, ~vClose, end, valTapeIdx, false);
+                        int escTag = escRes >= 0 ? TAG_STRING_ESC_CANON : TAG_STRING_ESC;
+                        int escClose = escRes >= 0 ? escRes : ~escRes;
                         checkStringLength(vStart, escClose, true);
-                        ti = emitRangeChecked(tape, ti, TAG_STRING_ESC, vStart, escClose - vStart);
+                        ti = emitRangeChecked(tape, ti, escTag, vStart, escClose - vStart);
                         p = escClose + 1;
                     } else {
                         throw parseError("Unterminated string", end);
@@ -1222,9 +1230,11 @@ final class TapeParser {
                             ti = emitRangeChecked(tape, ti, TAG_STRING_CLEAN, vStart, vClose - vStart);
                             p = vClose + 1;
                         } else if (vClose != Integer.MIN_VALUE) {
-                            int escClose = scanEscapedString(d, vStart, ~vClose, end, elemTapeIdx, false);
+                            int escRes = scanEscapedString(d, vStart, ~vClose, end, elemTapeIdx, false);
+                            int escTag = escRes >= 0 ? TAG_STRING_ESC_CANON : TAG_STRING_ESC;
+                            int escClose = escRes >= 0 ? escRes : ~escRes;
                             checkStringLength(vStart, escClose, true);
-                            ti = emitRangeChecked(tape, ti, TAG_STRING_ESC, vStart, escClose - vStart);
+                            ti = emitRangeChecked(tape, ti, escTag, vStart, escClose - vStart);
                             p = escClose + 1;
                         } else {
                             throw parseError("Unterminated string", end);
@@ -1314,50 +1324,172 @@ final class TapeParser {
                 }
                 escPos = ~close;
             }
-            int escClose = scanEscapedString(d, kStart, escPos, end, keyTapeIdx, true);
+            int escRes = scanEscapedString(d, kStart, escPos, end, keyTapeIdx, true);
+            int escTag = escRes >= 0 ? TAG_STRING_ESC_CANON : TAG_STRING_ESC;
+            int escClose = escRes >= 0 ? escRes : ~escRes;
             checkKeyLength(kStart, escClose, true);
-            this.ti = emitRange(this.tape, this.ti, TAG_STRING_ESC, kStart, escClose - kStart, keyPos);
+            this.ti = emitRange(this.tape, this.ti, escTag, kStart, escClose - kStart, keyPos);
             return escClose + 1;
         }
 
         /**
-         * SWAR escaped-string scanner fused with compact-layout canonicality
-         * verification (issue #343). Scans {@code [escPos, end)} 8 bytes at a
-         * time with an escape-density gate (mirroring #161), inlines the 7
-         * canonical single-char escapes, and eliminates the separate
-         * byte-by-byte {@code isCanonicalEscapedString} pass.
+         * SWAR escaped-string scanner fused with canonicality verification
+         * (issues #343, #378 #4). Returns {@code closePos} ({@code >= 0}) when
+         * the string is valid UTF-8, free of raw {@code < 0x20} control bytes,
+         * and contains only canonical single-char escapes ({@code TAG_STRING_ESC_CANON}),
+         * or {@code ~closePos} ({@code < 0}) otherwise ({@code TAG_STRING_ESC}).
          */
         private int scanEscapedString(byte[] d, int start, int escPos, int end,
                                       int tapeIdx, boolean isKey) {
-            if (compactLayout && strict && docNoControl == 0
-                    && ++escapedStringCount >= 8
-                    && ((long) escapedBytes << 2) >= (escPos - base)) {
-                int scanEnd = end;
-                while (scanEnd > base && d[scanEnd - 1] <= ' ') scanEnd--;
-                if (hasNoControlBytesBulk(d, base, scanEnd)) {
-                    docNoControl = 1;
-                    docNoControlEnd = scanEnd;
-                } else {
-                    docNoControl = -1;
+            if (strict) {
+                int res = scanEscapedCanonStrict(d, escPos, end);
+                if (res >= 0) {
+                    if (provenPrintableAscii || escPos == start || hasNoControlBytesShort(d, start, escPos)) {
+                        return res;
+                    }
+                    allCanonical = false;
+                    if (compactLayout) markDirty(tapeIdx, isKey);
+                    return ~res;
                 }
+                return scanEscapedNonCanon(d, ~res, end, tapeIdx, isKey);
             }
-            if (!compactLayout || (strict && docNoControl == 1)) {
-                return scanEscapedFast(d, escPos, end, tapeIdx, isKey);
+            long res = scanEscapedCanonLenient(d, escPos, end);
+            if (res >= 0) {
+                int close = (int) res;
+                boolean hasNonAscii = (res >>> 32) != 0;
+                int pref = (provenPrintableAscii || escPos == start) ? 0 : scanPrefixLenient(d, start, escPos);
+                if (pref < 0) {
+                    allCanonical = false;
+                    if (compactLayout) markDirty(tapeIdx, isKey);
+                    return ~close;
+                }
+                if ((pref > 0 || hasNonAscii) && Utf8.validate(d, start, close - start) >= 0) {
+                    allCanonical = false;
+                    if (compactLayout) markDirty(tapeIdx, isKey);
+                    return ~close;
+                }
+                return close;
             }
-            int escClose = scanEscapedCheckingCtrl(d, start, escPos, end, tapeIdx, isKey);
-            if (docNoControl == 0) {
-                escapedBytes += escClose - start;
-            }
-            return escClose;
+            return scanEscapedNonCanon(d, (int) ~res, end, tapeIdx, isKey);
         }
 
         /**
-         * Single-pass SWAR escaped-string scan when raw control bytes do not
-         * need per-byte checks (non-compact layout, or strict compact layout
-         * already proven free of {@code 0x00..0x1F}).
+         * Isolated static call-free SWAR fast path for canonical escaped strings
+         * in strict mode (valid UTF-8 already proven document-wide). Checks
+         * {@code '"'}, {@code '\\'}, and raw {@code 0x00..0x1F} in a single
+         * combined SWAR mask with minimal live GPRs (zero stack/XMM spills) and a
+         * branchless {@link #CANON_ESC} lookup. Returns {@code closePos >= 0} on
+         * a canonical escaped string, or {@code ~bailPos < 0} at the first
+         * non-canonical escape, raw control byte, or EOF.
          */
-        private int scanEscapedFast(byte[] d, int p, int end, int tapeIdx, boolean isKey) {
-            boolean canonical = compactLayout || allCanonical;
+        private static int scanEscapedCanonStrict(byte[] d, int p, int end) {
+            final byte[] canon = CANON_ESC;
+            while (p + 8 <= end) {
+                long word = SwarUtil.loadLong(d, p);
+                long q = word ^ 0x2222_2222_2222_2222L;
+                long b = word ^ 0x5C5C_5C5C_5C5C_5C5CL;
+                long hit = (((q - 0x0101_0101_0101_0101L) & ~q)
+                          | ((b - 0x0101_0101_0101_0101L) & ~b)
+                          | ((word - 0x2020_2020_2020_2020L) & ~word))
+                          & 0x8080_8080_8080_8080L;
+                if (hit == 0) {
+                    p += 8;
+                    continue;
+                }
+                p += Long.numberOfTrailingZeros(hit) >>> 3;
+                byte ch = d[p];
+                if (ch == '\\') {
+                    if (p + 1 >= end || canon[d[p + 1] & 0xFF] == 0) {
+                        return ~p;
+                    }
+                    p += 2;
+                    continue;
+                }
+                return ch == '"' ? p : ~p;
+            }
+            while (p < end) {
+                byte ch = d[p];
+                if (ch == '"') return p;
+                if (ch == '\\') {
+                    if (p + 1 >= end || canon[d[p + 1] & 0xFF] == 0) {
+                        return ~p;
+                    }
+                    p += 2;
+                    continue;
+                }
+                if ((ch & 0xE0) == 0) return ~p;
+                p++;
+            }
+            return ~p;
+        }
+
+        /**
+         * Isolated static call-free SWAR fast path for canonical escaped strings
+         * in lenient mode, additionally tracking non-ASCII bytes branchlessly so
+         * pure-ASCII strings skip {@link Utf8#validate}. Returns
+         * {@code closePos | (hasNonAscii ? (1L << 32) : 0L)} ({@code >= 0}) on a
+         * canonical escaped string, or {@code ~((long) bailPos)} ({@code < 0})
+         * at the first non-canonical escape, raw control byte, or EOF.
+         */
+        private static long scanEscapedCanonLenient(byte[] d, int p, int end) {
+            final byte[] canon = CANON_ESC;
+            long highBits = 0L;
+            while (p + 8 <= end) {
+                long word = SwarUtil.loadLong(d, p);
+                long q = word ^ 0x2222_2222_2222_2222L;
+                long b = word ^ 0x5C5C_5C5C_5C5C_5C5CL;
+                long hit = (((q - 0x0101_0101_0101_0101L) & ~q)
+                          | ((b - 0x0101_0101_0101_0101L) & ~b)
+                          | ((word - 0x2020_2020_2020_2020L) & ~word))
+                          & 0x8080_8080_8080_8080L;
+                if (hit == 0) {
+                    highBits |= word;
+                    p += 8;
+                    continue;
+                }
+                highBits |= word & ((hit & -hit) - 1L);
+                p += Long.numberOfTrailingZeros(hit) >>> 3;
+                byte ch = d[p];
+                if (ch == '\\') {
+                    if (p + 1 >= end || canon[d[p + 1] & 0xFF] == 0) {
+                        return ~((long) p);
+                    }
+                    p += 2;
+                    continue;
+                }
+                if (ch == '"') {
+                    return ((highBits & 0x8080_8080_8080_8080L) != 0) ? (p | (1L << 32)) : p;
+                }
+                return ~((long) p);
+            }
+            while (p < end) {
+                byte ch = d[p];
+                if (ch == '"') {
+                    return ((highBits & 0x8080_8080_8080_8080L) != 0) ? (p | (1L << 32)) : p;
+                }
+                if (ch == '\\') {
+                    if (p + 1 >= end || canon[d[p + 1] & 0xFF] == 0) {
+                        return ~((long) p);
+                    }
+                    p += 2;
+                    continue;
+                }
+                if (ch < 0x20) {
+                    if (ch >= 0) return ~((long) p);
+                    highBits = -1L;
+                }
+                p++;
+            }
+            return ~((long) p);
+        }
+
+        /**
+         * Finish scanning a string already proven non-canonical ({@code \/},
+         * Unicode escapes, raw {@code < 0x20}, or lenient invalid escape) starting
+         * from {@code p} without rescanning the canonical prefix or re-checking
+         * control bytes / UTF-8. Always marks dirty and returns {@code ~closePos}.
+         */
+        private int scanEscapedNonCanon(byte[] d, int p, int end, int tapeIdx, boolean isKey) {
             boolean strict = this.strict;
             int streak = 0;
             while (p + 8 <= end) {
@@ -1366,11 +1498,9 @@ final class TapeParser {
                     while (p < burstEnd) {
                         byte b = d[p];
                         if (b == '"') {
-                            if (!canonical) {
-                                allCanonical = false;
-                                if (compactLayout) markDirty(tapeIdx, isKey);
-                            }
-                            return p;
+                            allCanonical = false;
+                            if (compactLayout) markDirty(tapeIdx, isKey);
+                            return ~p;
                         }
                         if (b == '\\') {
                             p++;
@@ -1378,16 +1508,10 @@ final class TapeParser {
                                 if (strict) throw strictError("Unterminated escape sequence", p);
                                 throw parseError("Unterminated string", p);
                             }
-                            byte e = d[p];
-                            if (isCanonicalEscape(e)) {
-                                p++;
-                                continue;
-                            }
-                            canonical = false;
                             if (strict) {
                                 p = validateEscape(p);
                             } else {
-                                if (e == 'u') p += 4;
+                                if (d[p] == 'u') p += 4;
                                 p++;
                             }
                             continue;
@@ -1409,38 +1533,28 @@ final class TapeParser {
                 streak++;
                 p += SwarUtil.getIndex(hit);
                 if ((bsHits & (hit & -hit)) == 0) {
-                    if (!canonical) {
-                        allCanonical = false;
-                        if (compactLayout) markDirty(tapeIdx, isKey);
-                    }
-                    return p;
+                    allCanonical = false;
+                    if (compactLayout) markDirty(tapeIdx, isKey);
+                    return ~p;
                 }
                 p++;
                 if (p >= end) {
                     if (strict) throw strictError("Unterminated escape sequence", p);
                     throw parseError("Unterminated string", p);
                 }
-                byte e = d[p];
-                if (isCanonicalEscape(e)) {
-                    p++;
-                    continue;
-                }
-                canonical = false;
                 if (strict) {
                     p = validateEscape(p);
                 } else {
-                    if (e == 'u') p += 4;
+                    if (d[p] == 'u') p += 4;
                     p++;
                 }
             }
             while (p < end) {
                 byte b = d[p];
                 if (b == '"') {
-                    if (!canonical) {
-                        allCanonical = false;
-                        if (compactLayout) markDirty(tapeIdx, isKey);
-                    }
-                    return p;
+                    allCanonical = false;
+                    if (compactLayout) markDirty(tapeIdx, isKey);
+                    return ~p;
                 }
                 if (b == '\\') {
                     p++;
@@ -1448,16 +1562,10 @@ final class TapeParser {
                         if (strict) throw strictError("Unterminated escape sequence", p);
                         throw parseError("Unterminated string", p);
                     }
-                    byte e = d[p];
-                    if (isCanonicalEscape(e)) {
-                        p++;
-                        continue;
-                    }
-                    canonical = false;
                     if (strict) {
                         p = validateEscape(p);
                     } else {
-                        if (e == 'u') p += 4;
+                        if (d[p] == 'u') p += 4;
                         p++;
                     }
                     continue;
@@ -1465,184 +1573,6 @@ final class TapeParser {
                 p++;
             }
             throw parseError("Unterminated string", p);
-        }
-
-        /**
-         * Single-pass SWAR escaped-string scan checking raw control bytes
-         * ({@code 0x00..0x1F}) and (in lenient mode) UTF-8 validity alongside
-         * escapes, then verifying the already-scanned prefix {@code [start, escPos)}
-         * via SWAR only when the suffix remained canonical.
-         */
-        private int scanEscapedCheckingCtrl(byte[] d, int start, int escPos, int end,
-                                            int tapeIdx, boolean isKey) {
-            boolean canonical = true;
-            boolean hasNonAscii = false;
-            boolean strict = this.strict;
-            int p = escPos;
-            int streak = 0;
-            while (p + 8 <= end) {
-                if (streak >= 8) {
-                    int burstEnd = Math.min(p + 256, end);
-                    while (p < burstEnd) {
-                        byte b = d[p];
-                        if (b == '"') {
-                            return finishEscapedCheckingCtrl(d, start, escPos, p,
-                                    canonical, hasNonAscii, tapeIdx, isKey);
-                        }
-                        if (b == '\\') {
-                            p++;
-                            if (p >= end) {
-                                if (strict) throw strictError("Unterminated escape sequence", p);
-                                throw parseError("Unterminated string", p);
-                            }
-                            byte e = d[p];
-                            if (isCanonicalEscape(e)) {
-                                p++;
-                                continue;
-                            }
-                            canonical = false;
-                            if (strict) {
-                                p = validateEscape(p);
-                            } else {
-                                if (e == 'u') p += 4;
-                                p++;
-                            }
-                            continue;
-                        }
-                        if (b < 0) {
-                            hasNonAscii = true;
-                        } else if (b < 0x20) {
-                            canonical = false;
-                            docNoControl = -1;
-                        }
-                        p++;
-                    }
-                    streak = 0;
-                    continue;
-                }
-                long word = SwarUtil.loadLong(d, p);
-                long quoteHits = SwarUtil.applyPattern(word, SwarUtil.QUOTE_PATTERN);
-                long bsHits = SwarUtil.applyPattern(word, SwarUtil.BACKSLASH_PATTERN);
-                long hit = quoteHits | bsHits;
-                if (hit == 0) {
-                    if (canonical) {
-                        if (((word - 0x2020_2020_2020_2020L) & ~word & 0x8080_8080_8080_8080L) != 0) {
-                            canonical = false;
-                            docNoControl = -1;
-                        } else if (!strict && (word & 0x8080_8080_8080_8080L) != 0) {
-                            hasNonAscii = true;
-                        }
-                    }
-                    p += 8;
-                    streak = 0;
-                    continue;
-                }
-                streak++;
-                long lowest = hit & -hit;
-                if (canonical) {
-                    long beforeMask = lowest - 1L;
-                    long ctrl = (word - 0x2020_2020_2020_2020L) & ~word & 0x8080_8080_8080_8080L;
-                    if ((ctrl & beforeMask) != 0) {
-                        canonical = false;
-                        docNoControl = -1;
-                    } else if (!strict && ((word & 0x8080_8080_8080_8080L) & beforeMask) != 0) {
-                        hasNonAscii = true;
-                    }
-                }
-                p += SwarUtil.getIndex(hit);
-                if ((bsHits & lowest) == 0) {
-                    return finishEscapedCheckingCtrl(d, start, escPos, p,
-                            canonical, hasNonAscii, tapeIdx, isKey);
-                }
-                p++;
-                if (p >= end) {
-                    if (strict) throw strictError("Unterminated escape sequence", p);
-                    throw parseError("Unterminated string", p);
-                }
-                byte e = d[p];
-                if (isCanonicalEscape(e)) {
-                    p++;
-                    continue;
-                }
-                canonical = false;
-                if (strict) {
-                    p = validateEscape(p);
-                } else {
-                    if (e == 'u') p += 4;
-                    p++;
-                }
-            }
-            while (p < end) {
-                byte b = d[p];
-                if (b == '"') {
-                    return finishEscapedCheckingCtrl(d, start, escPos, p,
-                            canonical, hasNonAscii, tapeIdx, isKey);
-                }
-                if (b == '\\') {
-                    p++;
-                    if (p >= end) {
-                        if (strict) throw strictError("Unterminated escape sequence", p);
-                        throw parseError("Unterminated string", p);
-                    }
-                    byte e = d[p];
-                    if (isCanonicalEscape(e)) {
-                        p++;
-                        continue;
-                    }
-                    canonical = false;
-                    if (strict) {
-                        p = validateEscape(p);
-                    } else {
-                        if (e == 'u') p += 4;
-                        p++;
-                    }
-                    continue;
-                }
-                if (b < 0) {
-                    hasNonAscii = true;
-                } else if (b < 0x20) {
-                    canonical = false;
-                    docNoControl = -1;
-                }
-                p++;
-            }
-            throw parseError("Unterminated string", p);
-        }
-
-        private int finishEscapedCheckingCtrl(byte[] d, int start, int escPos, int escClose,
-                                              boolean canonical, boolean hasNonAscii,
-                                              int tapeIdx, boolean isKey) {
-            if (canonical) {
-                if (strict) {
-                    if (!hasNoControlBytesShort(d, start, escPos)) {
-                        canonical = false;
-                        docNoControl = -1;
-                    }
-                } else {
-                    int pref = scanPrefixLenient(d, start, escPos);
-                    if (pref < 0) {
-                        canonical = false;
-                        docNoControl = -1;
-                    } else {
-                        if (pref > 0) hasNonAscii = true;
-                        if (hasNonAscii && Utf8.validate(d, start, escClose - start) >= 0) {
-                            canonical = false;
-                        }
-                    }
-                }
-            }
-            if (!canonical) {
-                allCanonical = false;
-                markDirty(tapeIdx, isKey);
-            }
-            return escClose;
-        }
-
-        private static boolean isCanonicalEscape(byte e) {
-            return switch (e) {
-                case 'n', '"', '\\', 't', 'r', 'b', 'f' -> true;
-                default -> false;
-            };
         }
 
         private int validateEscape(int p) {
@@ -1724,32 +1654,22 @@ final class TapeParser {
             return p + 4;
         }
 
-        /**
-         * 32-byte unrolled SWAR control-byte ({@code 0x00..0x1F}) scan over
-         * {@code d[start..end)} with hoisted bounds proof, matching
-         * {@link Utf8#validateNoNul} throughput across both ASCII and UTF-8.
-         */
-        private static boolean hasNoControlBytesBulk(byte[] d, int start, int end) {
-            if (end - start >= 32) {
-                java.util.Objects.checkFromToIndex(start, end, d.length);
-            }
-            return hasNoControlBytesShort(d, start, end);
-        }
-
         /** SWAR control-byte ({@code 0x00..0x1F}) check for a single string prefix. */
         private static boolean hasNoControlBytesShort(byte[] d, int start, int end) {
             int p = start;
-            while (p + 32 <= end) {
-                long w0 = SwarUtil.loadLong(d, p);
-                long w1 = SwarUtil.loadLong(d, p + 8);
-                long w2 = SwarUtil.loadLong(d, p + 16);
-                long w3 = SwarUtil.loadLong(d, p + 24);
-                long ctrl = ((w0 - 0x2020_2020_2020_2020L) & ~w0)
-                          | ((w1 - 0x2020_2020_2020_2020L) & ~w1)
-                          | ((w2 - 0x2020_2020_2020_2020L) & ~w2)
-                          | ((w3 - 0x2020_2020_2020_2020L) & ~w3);
-                if ((ctrl & 0x8080_8080_8080_8080L) != 0) return false;
-                p += 32;
+            if (end - p >= 32) {
+                while (p + 32 <= end) {
+                    long w0 = SwarUtil.loadLong(d, p);
+                    long w1 = SwarUtil.loadLong(d, p + 8);
+                    long w2 = SwarUtil.loadLong(d, p + 16);
+                    long w3 = SwarUtil.loadLong(d, p + 24);
+                    long ctrl = ((w0 - 0x2020_2020_2020_2020L) & ~w0)
+                              | ((w1 - 0x2020_2020_2020_2020L) & ~w1)
+                              | ((w2 - 0x2020_2020_2020_2020L) & ~w2)
+                              | ((w3 - 0x2020_2020_2020_2020L) & ~w3);
+                    if ((ctrl & 0x8080_8080_8080_8080L) != 0) return false;
+                    p += 32;
+                }
             }
             while (p + 8 <= end) {
                 long w = SwarUtil.loadLong(d, p);
@@ -1757,32 +1677,33 @@ final class TapeParser {
                 p += 8;
             }
             while (p < end) {
-                byte b = d[p++];
-                if (b >= 0 && b < 0x20) return false;
+                if ((d[p++] & 0xE0) == 0) return false;
             }
             return true;
         }
 
         /**
-         * SWAR prefix check for lenient compact strings: returns {@code -1} on
-         * any control byte ({@code 0x00..0x1F}), {@code 1} when non-ASCII bytes
-         * are present (no control bytes), or {@code 0} for pure printable ASCII.
+         * SWAR prefix check for lenient strings: returns {@code -1} on any
+         * control byte ({@code 0x00..0x1F}), {@code 1} when non-ASCII bytes are
+         * present (no control bytes), or {@code 0} for pure printable ASCII.
          */
         private static int scanPrefixLenient(byte[] d, int start, int end) {
             int p = start;
             long nonAscii = 0L;
-            while (p + 32 <= end) {
-                long w0 = SwarUtil.loadLong(d, p);
-                long w1 = SwarUtil.loadLong(d, p + 8);
-                long w2 = SwarUtil.loadLong(d, p + 16);
-                long w3 = SwarUtil.loadLong(d, p + 24);
-                long ctrl = ((w0 - 0x2020_2020_2020_2020L) & ~w0)
-                          | ((w1 - 0x2020_2020_2020_2020L) & ~w1)
-                          | ((w2 - 0x2020_2020_2020_2020L) & ~w2)
-                          | ((w3 - 0x2020_2020_2020_2020L) & ~w3);
-                if ((ctrl & 0x8080_8080_8080_8080L) != 0) return -1;
-                nonAscii |= (w0 | w1) | (w2 | w3);
-                p += 32;
+            if (end - p >= 32) {
+                while (p + 32 <= end) {
+                    long w0 = SwarUtil.loadLong(d, p);
+                    long w1 = SwarUtil.loadLong(d, p + 8);
+                    long w2 = SwarUtil.loadLong(d, p + 16);
+                    long w3 = SwarUtil.loadLong(d, p + 24);
+                    long ctrl = ((w0 - 0x2020_2020_2020_2020L) & ~w0)
+                              | ((w1 - 0x2020_2020_2020_2020L) & ~w1)
+                              | ((w2 - 0x2020_2020_2020_2020L) & ~w2)
+                              | ((w3 - 0x2020_2020_2020_2020L) & ~w3);
+                    if ((ctrl & 0x8080_8080_8080_8080L) != 0) return -1;
+                    nonAscii |= (w0 | w1) | (w2 | w3);
+                    p += 32;
+                }
             }
             while (p + 8 <= end) {
                 long w = SwarUtil.loadLong(d, p);
@@ -1793,8 +1714,10 @@ final class TapeParser {
             boolean hasHigh = (nonAscii & 0x8080_8080_8080_8080L) != 0;
             while (p < end) {
                 byte b = d[p++];
-                if (b < 0) hasHigh = true;
-                else if (b < 0x20) return -1;
+                if (b < 0x20) {
+                    if (b >= 0) return -1;
+                    hasHigh = true;
+                }
             }
             return hasHigh ? 1 : 0;
         }
@@ -2331,7 +2254,7 @@ final class TapeParser {
             int start = rangeStart(tape, keyIdx);
             int len = rangeLen(tape, keyIdx);
             String key = new String(d, start, len, StandardCharsets.UTF_8);
-            if (tag == TAG_STRING_ESC) {
+            if (tag == TAG_STRING_ESC || tag == TAG_STRING_ESC_CANON) {
                 key = JqString.unescapeJson(key, 0, key.length(), loneReplace);
             }
             return JsonDiagnostics.error(d, baseOffset, end, Math.min(keyByteStart, end),

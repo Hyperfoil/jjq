@@ -1328,6 +1328,188 @@ class JqDocumentCompactSerializeTest {
         }
     }
 
+    @Test
+    void tagStringEscCanonClassifiesAndSerializesVerbatim() throws Exception {
+        // Issue #378 #4: verify exact TAG_STRING_ESC_CANON vs TAG_STRING_ESC tagging
+        // across root, object values, object keys, arrays, compact & pretty/jsonb layouts,
+        // strict & lenient modes, raw control bytes, invalid UTF-8, TapeNavigator, and JqString.
+        String[] canonical = {
+                "\"\\n\"",
+                "\"\\\"\"",
+                "\"\\\\\"",
+                "\"\\b\\f\\n\\r\\t\\\"\\\\\"",
+                "\"a\\nb\\tc\"",
+                "\"café\\n日本語\\t🚀\"",
+                "\"" + "p".repeat(40) + "\\n" + "s".repeat(40) + "\"",
+                "\"" + "\\n".repeat(16) + "tail\"",
+                "\"" + "a".repeat(75) + "\\n\"", // 77 content bytes (max inside appendShortScalarFields)
+                "\"" + "a".repeat(76) + "\\n\""  // 78 content bytes (appendSingleCleanScalarField handoff)
+        };
+        String[] nonCanonicalStrict = {
+                "\"a\\/b\"",
+                "\"\\u0041\"",
+                "\"\\u000a\"",
+                "\"\\u0000\"",
+                "\"\\uD83D\\uDE80\"",
+                "\"a\\nb\\/c\"",
+                "\"a\u0001b\\nc\"",
+                "\"a\\nb\u0001c\"",
+                "\"" + "p".repeat(40) + "\u0001" + "\\n\"",
+                "\"" + "\\n".repeat(12) + "\u0001\"",
+                "\"a\u0000b\\nc\"",
+                "\"a\\nb\u0000c\""
+        };
+
+        for (String lit : canonical) {
+            for (boolean strict : new boolean[]{false, true}) {
+                // Non-compact root, object value, object key, array element
+                byte[] rootBytes = utf8(" " + lit);
+                JqDocument root = strict ? JqValues.parseDocumentStrict(rootBytes) : JqValues.parseDocument(rootBytes);
+                assertEquals(JqDocument.TAG_STRING_ESC_CANON, JqDocument.tagOf(root.tape[0]),
+                        "root expected TAG_STRING_ESC_CANON for " + lit + " strict=" + strict);
+                JqValue refRoot = strict ? JqValues.parseStrict(rootBytes) : JqValues.parse(rootBytes);
+                assertAllSerializationApisMatch(root, refRoot, "root-esc-canon:" + lit);
+                assertEquals(refRoot.stringValue(), root.toJqValue().stringValue());
+                // appendRawToBytes must still unescape canonical escaped strings
+                ByteOutput rawOut = new ByteOutput(64);
+                ((JqString) root.toLazyJqValue()).appendRawToBytes(rawOut);
+                assertArrayEquals(refRoot.stringValue().getBytes(StandardCharsets.UTF_8), rawOut.toByteArray(),
+                        "appendRawToBytes must unescape TAG_STRING_ESC_CANON");
+                // Forced eager JqString re-escape must match verbatim byte output
+                assertArrayEquals(JqValues.serializeToBytes(JqString.of(refRoot.stringValue())), root.toJsonBytes());
+
+                byte[] objBytes = utf8("{ \"k\": " + lit + ", \"n\": 1.0 }");
+                JqDocument obj = strict ? JqValues.parseDocumentStrict(objBytes) : JqValues.parseDocument(objBytes);
+                assertFalse(obj.compactLayout);
+                assertEquals(JqDocument.TAG_STRING_ESC_CANON, JqDocument.tagOf(obj.tape[2]),
+                        "obj val expected TAG_STRING_ESC_CANON for " + lit + " strict=" + strict);
+                JqValue refObj = strict ? JqValues.parseStrict(objBytes) : JqValues.parse(objBytes);
+                assertAllSerializationApisMatch(obj, refObj, "obj-val-esc-canon:" + lit);
+
+                byte[] keyObjBytes = utf8("{ " + lit + ": 1, \"z\": 1.0 }");
+                JqDocument keyObj = strict ? JqValues.parseDocumentStrict(keyObjBytes) : JqValues.parseDocument(keyObjBytes);
+                assertEquals(JqDocument.TAG_STRING_ESC_CANON, JqDocument.tagOf(keyObj.tape[1]),
+                        "obj key expected TAG_STRING_ESC_CANON for " + lit + " strict=" + strict);
+                JqValue refKeyObj = strict ? JqValues.parseStrict(keyObjBytes) : JqValues.parse(keyObjBytes);
+                assertAllSerializationApisMatch(keyObj, refKeyObj, "obj-key-esc-canon:" + lit);
+                // Lazy JqObject lookup by unescaped key must work
+                assertEquals(1L, ((JqObject) keyObj.toLazyJqValue()).get(refRoot.stringValue()).longValue());
+                // Tape overlay on object with canonical escaped key
+                JqValue overlay = ((JqObject) keyObj.toLazyJqValue()).with("added", JqNumber.of(2));
+                assertArrayEquals(JqValues.serializeToBytes(((JqObject) refKeyObj).with("added", JqNumber.of(2))),
+                        JqValues.serializeToBytes(overlay));
+
+                byte[] arrBytes = utf8("[ " + lit + ", 1.0 ]");
+                JqDocument arr = strict ? JqValues.parseDocumentStrict(arrBytes) : JqValues.parseDocument(arrBytes);
+                assertEquals(JqDocument.TAG_STRING_ESC_CANON, JqDocument.tagOf(arr.tape[1]),
+                        "arr elem expected TAG_STRING_ESC_CANON for " + lit + " strict=" + strict);
+                JqValue refArr = strict ? JqValues.parseStrict(arrBytes) : JqValues.parse(arrBytes);
+                assertAllSerializationApisMatch(arr, refArr, "arr-esc-canon:" + lit);
+            }
+        }
+
+        for (String lit : nonCanonicalStrict) {
+            for (boolean strict : new boolean[]{false, true}) {
+                byte[] objBytes = utf8("{ \"k\": " + lit + ", \"n\": 1.0 }");
+                JqDocument obj = strict ? JqValues.parseDocumentStrict(objBytes) : JqValues.parseDocument(objBytes);
+                assertEquals(JqDocument.TAG_STRING_ESC, JqDocument.tagOf(obj.tape[2]),
+                        "obj val expected TAG_STRING_ESC for " + lit + " strict=" + strict);
+                JqValue refObj = strict ? JqValues.parseStrict(objBytes) : JqValues.parse(objBytes);
+                assertAllSerializationApisMatch(obj, refObj, "obj-val-esc-noncanon:" + lit);
+
+                byte[] keyObjBytes = utf8("{ " + lit + ": 1, \"z\": 1.0 }");
+                JqDocument keyObj = strict ? JqValues.parseDocumentStrict(keyObjBytes) : JqValues.parseDocument(keyObjBytes);
+                assertEquals(JqDocument.TAG_STRING_ESC, JqDocument.tagOf(keyObj.tape[1]),
+                        "obj key expected TAG_STRING_ESC for " + lit + " strict=" + strict);
+                JqValue refKeyObj = strict ? JqValues.parseStrict(keyObjBytes) : JqValues.parse(keyObjBytes);
+                assertAllSerializationApisMatch(keyObj, refKeyObj, "obj-key-esc-noncanon:" + lit);
+
+                byte[] arrBytes = utf8("[ " + lit + ", 1.0 ]");
+                JqDocument arr = strict ? JqValues.parseDocumentStrict(arrBytes) : JqValues.parseDocument(arrBytes);
+                assertEquals(JqDocument.TAG_STRING_ESC, JqDocument.tagOf(arr.tape[1]),
+                        "arr elem expected TAG_STRING_ESC for " + lit + " strict=" + strict);
+                JqValue refArr = strict ? JqValues.parseStrict(arrBytes) : JqValues.parse(arrBytes);
+                assertAllSerializationApisMatch(arr, refArr, "arr-esc-noncanon:" + lit);
+            }
+        }
+
+        // Lenient invalid escape & lone surrogates & invalid UTF-8 before/after backslash -> TAG_STRING_ESC
+        byte[] badEscBytes = utf8("{ \"k\": \"a\\qb\" }");
+        JqDocument badEscDoc = JqValues.parseDocument(badEscBytes);
+        assertEquals(JqDocument.TAG_STRING_ESC, JqDocument.tagOf(badEscDoc.tape[2]));
+        assertAllSerializationApisMatch(badEscDoc, JqValues.parse(badEscBytes), "lenient-esc:bad-escape");
+        for (String loneLit : new String[]{"\"\\uD800\"", "\"\\uDC00\""}) {
+            byte[] b = utf8("{ \"k\": " + loneLit + " }");
+            JqDocument doc = JqValues.parseDocument(b);
+            JqValue ref = JqValues.parse(b);
+            assertEquals(JqDocument.TAG_STRING_ESC, JqDocument.tagOf(doc.tape[2]),
+                    "lenient expected TAG_STRING_ESC for " + loneLit);
+            assertArrayEquals(JqValues.serializeToBytes(ref), doc.toJsonBytes());
+            assertArrayEquals(JqValues.serializeToBytes(ref), JqValues.serializeToBytes(doc.toLazyJqValue()));
+            assertEquals(ref.toJsonString(), doc.toLazyJqValue().toJsonString());
+        }
+        ParseOptions replaceOpts = ParseOptions.defaults()
+                .withLoneSurrogatePolicy(ParseOptions.LoneSurrogatePolicy.REPLACE);
+        byte[] loneBytes = utf8("{ \"k\": \"a\\uD800b\" }");
+        JqDocument loneDoc = JqValues.parseDocumentStrict(loneBytes, replaceOpts);
+        assertEquals(JqDocument.TAG_STRING_ESC, JqDocument.tagOf(loneDoc.tape[2]));
+        assertAllSerializationApisMatch(loneDoc, JqValues.parseStrict(loneBytes, replaceOpts), "strict-replace-lone");
+
+        byte[] badUtf8BeforeBs = concat(utf8("{ \"k\": \"pre"), new byte[]{(byte) 0xFF}, utf8("\\npost\" }"));
+        byte[] badUtf8AfterBs = concat(utf8("{ \"k\": \"pre\\n"), new byte[]{(byte) 0xC0, (byte) 0x80}, utf8("post\" }"));
+        for (byte[] badBytes : new byte[][]{badUtf8BeforeBs, badUtf8AfterBs}) {
+            JqDocument doc = JqValues.parseDocument(badBytes);
+            assertEquals(JqDocument.TAG_STRING_ESC, JqDocument.tagOf(doc.tape[2]),
+                    "lenient invalid UTF-8 with canonical escape must stay TAG_STRING_ESC");
+            assertAllSerializationApisMatch(doc, JqValues.parse(badBytes), "lenient-bad-utf8-esc");
+        }
+
+        // Non-compact jsonb-spaced doc (> 8 escaped strings triggering docNoControl promotion -> scanEscapedFast)
+        StringBuilder jsonb = new StringBuilder("{");
+        for (int i = 0; i < 16; i++) {
+            if (i > 0) jsonb.append(", ");
+            jsonb.append("\"e").append(i).append("\": \"line\\n").append(i).append("\\t\\\"val\\\\").append(i).append('"');
+        }
+        jsonb.append(", \"slash\": \"a\\/b\", \"uni\": \"\\u0041\", \"after\": \"ok\\n2\", \"nc\": 1.0}");
+        byte[] jsonbBytes = utf8(jsonb.toString());
+        JqDocument jsonbDoc = JqValues.parseDocumentStrict(jsonbBytes);
+        assertFalse(jsonbDoc.compactLayout);
+        assertEquals(JqDocument.TAG_STRING_ESC_CANON, JqDocument.tagOf(jsonbDoc.tape[2]));
+        assertEquals(JqDocument.TAG_STRING_ESC_CANON, JqDocument.tagOf(jsonbDoc.tape[32])); // e15 (post-promotion)
+        assertEquals(JqDocument.TAG_STRING_ESC, JqDocument.tagOf(jsonbDoc.tape[34]));       // slash
+        assertEquals(JqDocument.TAG_STRING_ESC, JqDocument.tagOf(jsonbDoc.tape[36]));       // uni
+        assertEquals(JqDocument.TAG_STRING_ESC_CANON, JqDocument.tagOf(jsonbDoc.tape[38])); // after
+        assertAllSerializationApisMatch(jsonbDoc, JqValues.parseStrict(jsonbBytes), "jsonb-docNoControl-promotion");
+
+        // Short-scalar boundary & buffer growth with TAG_STRING_ESC_CANON inside appendShortScalarFields
+        String shortEscJson = "{ \"a\": \"x\\ny\", \"b\": \"" + "c".repeat(75) + "\\n\", "
+                + "\"c\": \"" + "d".repeat(76) + "\\n\", \"d\": \"a\\/b\", \"e\": \"ok\\t2\", \"f\": 1.0 }";
+        byte[] shortEscBytes = utf8(shortEscJson);
+        JqDocument shortEscDoc = JqValues.parseDocumentStrict(shortEscBytes);
+        byte[] expectedShort = JqValues.serializeToBytes(JqValues.parseStrict(shortEscBytes));
+        assertAllSerializationApisMatch(shortEscDoc, JqValues.parseStrict(shortEscBytes), "short-esc-boundaries");
+        for (int cap : new int[]{1, 16, 79, 80, 159, 160, expectedShort.length - 1, expectedShort.length, expectedShort.length + 64}) {
+            ByteOutput exact = ByteOutput.forExactSize(cap);
+            shortEscDoc.toLazyJqValue().appendToBytes(exact);
+            assertArrayEquals(expectedShort, exact.toByteArray(), "short-esc exact cap=" + cap);
+            ByteOutput plain = new ByteOutput(new byte[cap]);
+            shortEscDoc.toLazyJqValue().appendToBytes(plain);
+            assertArrayEquals(expectedShort, plain.toByteArray(), "short-esc plain cap=" + cap);
+        }
+
+        // TapeNavigator queries + DuplicatePolicy.REJECT error formatting with TAG_STRING_ESC_CANON
+        JqDocument navDoc = JqValues.parseDocumentStrict(utf8("[{\"s\": \"a\\nb\", \"v\": 1}, {\"s\": \"c\\td\", \"v\": 2}]"));
+        assertEquals(3L, io.hyperfoil.tools.jjq.JqProgram.compile(".[0].s | length").apply(navDoc).longValue());
+        assertEquals("[{\"s\":\"a\\nb\",\"v\":1}]",
+                io.hyperfoil.tools.jjq.JqProgram.compile("map(select(.s == \"a\\nb\"))").apply(navDoc).toJsonString());
+        assertEquals(1L, io.hyperfoil.tools.jjq.JqProgram.compile("map(select(.s == \"a\\nb\") | .v) | add").apply(navDoc).longValue());
+
+        byte[] dupEscKey = utf8("{ \"k\\n1\": 1, \"k\\u000a1\": 2 }");
+        IllegalArgumentException dupErr = assertThrows(IllegalArgumentException.class,
+                () -> JqValues.parseDocumentStrict(dupEscKey, ParseOptions.defaults()));
+        assertTrue(dupErr.getMessage().contains("Duplicate key"), "unexpected error: " + dupErr.getMessage());
+    }
+
     private static byte[] concat(byte[]... parts) {
         int total = 0;
         for (byte[] p : parts) total += p.length;

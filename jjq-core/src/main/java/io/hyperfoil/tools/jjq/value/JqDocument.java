@@ -41,15 +41,16 @@ public final class JqDocument {
     static final int TAG_NULL = 0;
     static final int TAG_FALSE = 1;
     static final int TAG_TRUE = 2;
-    static final int TAG_STRING_CLEAN = 3; // (start << 29) | len  (len < 512 MB)
-    static final int TAG_STRING_ESC = 4;   // (start << 29) | len  (has backslash escapes)
-    static final int TAG_NUMBER_CANON = 5; // (start << 29) | len  (canonical number, verbatim copyable)
-    static final int TAG_NUMBER = 6;       // (start << 29) | len  (non-canonical/special deferred number)
-    static final int TAG_OBJECT = 7;       // (entryCount << 30) | endIdx
-    static final int TAG_ARRAY = 8;        // (elemCount << 30) | endIdx
-    static final int TAG_SKIP = 9;         // nextIdx (superseded KEEP_LAST key+value)
-    static final int TAG_REDIRECT = 10;    // (targetValIdx << 30) | origEndIdx (KEEP_LAST)
-    static final int TAG_LONG_RANGE = 11;  // (subTag << 30) | (idx + 2); tape[idx+1] = (start<<32)|len
+    static final int TAG_STRING_CLEAN = 3;     // (start << 29) | len  (len < 512 MB)
+    static final int TAG_STRING_ESC_CANON = 4; // (start << 29) | len  (canonical escapes, valid UTF-8, no < 0x20: verbatim copyable)
+    static final int TAG_NUMBER_CANON = 5;     // (start << 29) | len  (canonical number, verbatim copyable)
+    static final int TAG_NUMBER = 6;           // (start << 29) | len  (non-canonical/special deferred number)
+    static final int TAG_STRING_ESC = 7;       // (start << 29) | len  (non-canonical escaped string, must decode & re-escape)
+    static final int TAG_OBJECT = 8;           // (entryCount << 30) | endIdx
+    static final int TAG_ARRAY = 9;            // (elemCount << 30) | endIdx
+    static final int TAG_SKIP = 10;            // nextIdx (superseded KEEP_LAST key+value)
+    static final int TAG_REDIRECT = 11;        // (targetValIdx << 30) | origEndIdx (KEEP_LAST)
+    static final int TAG_LONG_RANGE = 12;      // (subTag << 30) | (idx + 2); tape[idx+1] = (start<<32)|len
 
     static final long MASK_30 = (1L << 30) - 1;
     static final long MASK_29 = (1L << 29) - 1;
@@ -398,7 +399,10 @@ public final class JqDocument {
             int len = (int) (tape[resolved + 1] & MASK_32);
             return switch (subTag) {
                 case TAG_STRING_CLEAN -> JqString.deferredBytes(data, start, start + len, false);
-                case TAG_STRING_ESC -> JqString.deferredBytes(data, start, start + len, true, loneReplace);
+                case TAG_STRING_ESC_CANON ->
+                        JqString.deferredCanonicalEscapedBytes(data, start, start + len, loneReplace);
+                case TAG_STRING_ESC ->
+                        JqString.deferredBytes(data, start, start + len, true, loneReplace);
                 case TAG_NUMBER_CANON, TAG_NUMBER -> materializeLazyNumber(start, len);
                 default -> JqNull.NULL;
             };
@@ -411,6 +415,11 @@ public final class JqDocument {
                 int start = (int) ((w >>> 29) & MASK_31);
                 int len = (int) (w & MASK_29);
                 yield JqString.deferredBytes(data, start, start + len, false);
+            }
+            case TAG_STRING_ESC_CANON -> {
+                int start = (int) ((w >>> 29) & MASK_31);
+                int len = (int) (w & MASK_29);
+                yield JqString.deferredCanonicalEscapedBytes(data, start, start + len, loneReplace);
             }
             case TAG_STRING_ESC -> {
                 int start = (int) ((w >>> 29) & MASK_31);
@@ -852,7 +861,8 @@ public final class JqDocument {
                 if (reader == null) reader = lazyReader();
                 materializeNumber(reader, rStart, rLen).appendToBytes(out);
             } else {
-                JqString.deferredBytes(d, rStart, rStart + rLen, tag == TAG_STRING_ESC, loneReplace)
+                JqString.deferredBytes(d, rStart, rStart + rLen,
+                        tag == TAG_STRING_ESC || tag == TAG_STRING_ESC_CANON, loneReplace)
                         .appendToBytes(out);
             }
             cursor = tokEnd;
@@ -889,7 +899,7 @@ public final class JqDocument {
             return (subTag == TAG_NUMBER_CANON || subTag == TAG_NUMBER) ? start : start - 1;
         }
         return switch (tag) {
-            case TAG_STRING_CLEAN, TAG_STRING_ESC -> (int) ((w >>> 29) & MASK_31) - 1;
+            case TAG_STRING_CLEAN, TAG_STRING_ESC_CANON, TAG_STRING_ESC -> (int) ((w >>> 29) & MASK_31) - 1;
             case TAG_NUMBER_CANON, TAG_NUMBER -> (int) ((w >>> 29) & MASK_31);
             case TAG_OBJECT -> {
                 int count = (int) ((w >>> 30) & MASK_30);
@@ -928,7 +938,7 @@ public final class JqDocument {
             return (subTag == TAG_NUMBER_CANON || subTag == TAG_NUMBER) ? start + len : start + len + 1;
         }
         return switch (tag) {
-            case TAG_STRING_CLEAN, TAG_STRING_ESC ->
+            case TAG_STRING_CLEAN, TAG_STRING_ESC_CANON, TAG_STRING_ESC ->
                     (int) ((w >>> 29) & MASK_31) + (int) (w & MASK_29) + 1;
             case TAG_NUMBER_CANON, TAG_NUMBER ->
                     (int) ((w >>> 29) & MASK_31) + (int) (w & MASK_29);
@@ -1075,7 +1085,7 @@ public final class JqDocument {
                 if (kTag == TAG_STRING_CLEAN && i + 1 < endIdx) {
                     long vw = tape[i + 1];
                     int vTag = (int) (vw >>> 60);
-                    if (vTag <= TAG_NUMBER_CANON && vTag != TAG_STRING_ESC) {
+                    if (vTag <= TAG_NUMBER_CANON) {
                         if (IS_LITTLE_ENDIAN) {
                             if (((int) kw & MASK_29_INT) <= 77
                                     && (vTag <= TAG_TRUE || ((int) vw & MASK_29_INT) <= 79)) {
@@ -1198,17 +1208,14 @@ public final class JqDocument {
             long vw = tape[i + 1];
             int vTag = (int) (vw >>> 60);
             if (vTag >= TAG_STRING_CLEAN) {
-                // Only TAG_STRING_CLEAN (3 -> diff=0) and TAG_NUMBER_CANON (5 -> diff=2)
-                // match (diff & ~2) == 0. Isolating the break lets C2 unpack vw once and
-                // keep single-register SSA vLen/vOff without spilling the loop index.
-                int diff = vTag - TAG_STRING_CLEAN;
-                if ((diff & ~2) != 0) {
+                if (vTag > TAG_NUMBER_CANON) {
                     break;
                 }
+                boolean quoted = vTag < TAG_NUMBER_CANON; // TAG_STRING_CLEAN (3) or TAG_STRING_ESC_CANON (4)
                 int vRawLen = (int) vw & MASK_29_INT;
                 int vStart = (int) (vw >>> 29) & MASK_31_INT;
-                int vLen = (diff == 0) ? (vRawLen + 2) : vRawLen;
-                int vOff = (diff == 0) ? (vStart - 1) : vStart;
+                int vLen = quoted ? (vRawLen + 2) : vRawLen;
+                int vOff = quoted ? (vStart - 1) : vStart;
                 if (vLen > 79 || Integer.compareUnsigned(vOff, dataSafe) > 0) {
                     break;
                 }
@@ -1261,7 +1268,7 @@ public final class JqDocument {
         int vTag = (int) (vw >>> 60);
         int kBytes = ((int) kw & MASK_29_INT) + 2;
         int vLen = vTag >= TAG_STRING_CLEAN
-                ? ((int) vw & MASK_29_INT) + (vTag == TAG_STRING_CLEAN ? 2 : 0)
+                ? ((int) vw & MASK_29_INT) + (vTag < TAG_NUMBER_CANON ? 2 : 0)
                 : (vTag == TAG_FALSE ? 5 : 4);
         int need = kBytes + vLen + 2;
         out.ensureCapacity(need);
@@ -1274,7 +1281,7 @@ public final class JqDocument {
         dst[vp] = ':';
         if (vTag >= TAG_STRING_CLEAN) {
             int vOff = (int) (vw >>> 29) & MASK_31_INT;
-            if (vTag == TAG_STRING_CLEAN) {
+            if (vTag < TAG_NUMBER_CANON) {
                 vOff--;
             }
             System.arraycopy(data, vOff, dst, vp + 1, vLen);
@@ -1325,12 +1332,12 @@ public final class JqDocument {
             }
             long vw = tape[i + 1];
             int vTag = (int) (vw >>> 60);
-            if (vTag > TAG_NUMBER_CANON || vTag == TAG_STRING_ESC) {
+            if (vTag > TAG_NUMBER_CANON) {
                 break;
             }
             int vLen;
             if (vTag >= TAG_STRING_CLEAN) {
-                vLen = ((int) vw & MASK_29_INT) + (vTag == TAG_STRING_CLEAN ? 2 : 0);
+                vLen = ((int) vw & MASK_29_INT) + (vTag < TAG_NUMBER_CANON ? 2 : 0);
             } else {
                 vLen = vTag == TAG_FALSE ? 5 : 4;
             }
@@ -1347,7 +1354,7 @@ public final class JqDocument {
             pos = vp + 1 + vLen;
             if (vTag >= TAG_STRING_CLEAN) {
                 int vOff = (int) (vw >>> 29) & MASK_31_INT;
-                if (vTag == TAG_STRING_CLEAN) {
+                if (vTag < TAG_NUMBER_CANON) {
                     vOff--;
                 }
                 System.arraycopy(data, vOff, dst, vp + 1, vLen);
@@ -1396,7 +1403,8 @@ public final class JqDocument {
             kStart = (int) ((kw >>> 29) & MASK_31);
             kLen = (int) (kw & MASK_29);
         }
-        if (kTag == TAG_STRING_CLEAN && (allKeysClean || isCleanCopyableKey(kStart, kLen))) {
+        if (kTag == TAG_STRING_ESC_CANON
+                || (kTag == TAG_STRING_CLEAN && (allKeysClean || isCleanCopyableKey(kStart, kLen)))) {
             out.writeQuotedKey(data, kStart - 1, kLen + 2, false);
         } else {
             out.writeJsonString(internKeyAt(keyIdx));
@@ -1420,7 +1428,7 @@ public final class JqDocument {
                 case TAG_NULL -> out.writeNull();
                 case TAG_FALSE -> out.writeFalse();
                 case TAG_TRUE -> out.writeTrue();
-                case TAG_STRING_CLEAN -> {
+                case TAG_STRING_CLEAN, TAG_STRING_ESC_CANON -> {
                     int start = (int) ((vw >>> 29) & MASK_31);
                     int len = (int) (vw & MASK_29);
                     out.writeBytes(data, start - 1, len + 2);
@@ -1470,7 +1478,7 @@ public final class JqDocument {
             int vTag = (int) (vw >>> 60);
             int vOff = -2;
             int vLen = 0;
-            if (vTag == TAG_STRING_CLEAN) {
+            if (vTag == TAG_STRING_CLEAN || vTag == TAG_STRING_ESC_CANON) {
                 vOff = (int) ((vw >>> 29) & MASK_31) - 1;
                 vLen = (int) (vw & MASK_29) + 2;
             } else if (vTag == TAG_NUMBER_CANON) {
@@ -1545,7 +1553,7 @@ public final class JqDocument {
             case TAG_NULL -> out.writeNull();
             case TAG_FALSE -> out.writeFalse();
             case TAG_TRUE -> out.writeTrue();
-            case TAG_STRING_CLEAN -> {
+            case TAG_STRING_CLEAN, TAG_STRING_ESC_CANON -> {
                 int start = (int) ((w >>> 29) & MASK_31);
                 int len = (int) (w & MASK_29);
                 out.writeBytes(data, start - 1, len + 2);
@@ -1576,7 +1584,7 @@ public final class JqDocument {
     private void appendRangeToBytes(ByteOutput out, JqValues.JsonByteReader reader,
                                     int subTag, int start, int len) {
         switch (subTag) {
-            case TAG_STRING_CLEAN -> out.writeBytes(data, start - 1, len + 2);
+            case TAG_STRING_CLEAN, TAG_STRING_ESC_CANON -> out.writeBytes(data, start - 1, len + 2);
             case TAG_STRING_ESC ->
                     JqString.deferredBytes(data, start, start + len, true, loneReplace).appendToBytes(out);
             case TAG_NUMBER_CANON -> out.writeBytes(data, start, len);
@@ -1597,7 +1605,8 @@ public final class JqDocument {
             start = (int) ((kw >>> 29) & MASK_31);
             len = (int) (kw & MASK_29);
         }
-        if (tag == TAG_STRING_CLEAN && (allKeysClean || isCleanCopyableKey(start, len))) {
+        if (tag == TAG_STRING_ESC_CANON
+                || (tag == TAG_STRING_CLEAN && (allKeysClean || isCleanCopyableKey(start, len)))) {
             out.writeQuotedKey(data, start - 1, len + 2, comma);
             return;
         }
@@ -1707,7 +1716,7 @@ public final class JqDocument {
         return switch (effectiveTag(tape, idx)) {
             case TAG_NULL -> JqValue.Type.NULL;
             case TAG_FALSE, TAG_TRUE -> JqValue.Type.BOOLEAN;
-            case TAG_STRING_CLEAN, TAG_STRING_ESC -> JqValue.Type.STRING;
+            case TAG_STRING_CLEAN, TAG_STRING_ESC_CANON, TAG_STRING_ESC -> JqValue.Type.STRING;
             case TAG_NUMBER_CANON, TAG_NUMBER -> JqValue.Type.NUMBER;
             case TAG_OBJECT -> JqValue.Type.OBJECT;
             case TAG_ARRAY -> JqValue.Type.ARRAY;
@@ -1740,6 +1749,11 @@ public final class JqDocument {
                 int len = (int) (w & MASK_29);
                 yield JqString.deferredBytes(data, start, start + len, false);
             }
+            case TAG_STRING_ESC_CANON -> {
+                int start = (int) ((w >>> 29) & MASK_31);
+                int len = (int) (w & MASK_29);
+                yield JqString.deferredCanonicalEscapedBytes(data, start, start + len, loneReplace);
+            }
             case TAG_STRING_ESC -> {
                 int start = (int) ((w >>> 29) & MASK_31);
                 int len = (int) (w & MASK_29);
@@ -1759,7 +1773,10 @@ public final class JqDocument {
     private JqValue materializeRange(JqValues.JsonByteReader reader, int subTag, int start, int len) {
         return switch (subTag) {
             case TAG_STRING_CLEAN -> JqString.deferredBytes(data, start, start + len, false);
-            case TAG_STRING_ESC -> JqString.deferredBytes(data, start, start + len, true, loneReplace);
+            case TAG_STRING_ESC_CANON ->
+                    JqString.deferredCanonicalEscapedBytes(data, start, start + len, loneReplace);
+            case TAG_STRING_ESC ->
+                    JqString.deferredBytes(data, start, start + len, true, loneReplace);
             case TAG_NUMBER_CANON, TAG_NUMBER -> materializeNumber(reader, start, len);
             default -> JqNull.NULL;
         };

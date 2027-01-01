@@ -66,11 +66,12 @@ final class SimdStructuralTapeParser {
     private static final int TAG_FALSE = 1;
     private static final int TAG_TRUE = 2;
     private static final int TAG_STRING_CLEAN = 3;
-    private static final int TAG_STRING_ESC = 4;
+    private static final int TAG_STRING_ESC_CANON = 4;
     private static final int TAG_NUMBER_CANON = 5;
     private static final int TAG_NUMBER = 6;
-    private static final int TAG_OBJECT = 7;
-    private static final int TAG_ARRAY = 8;
+    private static final int TAG_STRING_ESC = 7;
+    private static final int TAG_OBJECT = 8;
+    private static final int TAG_ARRAY = 9;
 
     private static final long MASK_29 = (1L << 29) - 1;
     private static final long MASK_30 = (1L << 30) - 1;
@@ -1112,8 +1113,9 @@ final class SimdStructuralTapeParser {
             if (escRes == 0) {
                 allCanonical = false;
                 if (compactLayout) markDirty(tapeIdx, isKey);
+                return packRange(TAG_STRING_ESC, openPos + 1, len);
             }
-            return packRange(TAG_STRING_ESC, openPos + 1, len);
+            return packRange(TAG_STRING_ESC_CANON, openPos + 1, len);
         }
 
         JsonTapeParseKernel.Result parse() {
