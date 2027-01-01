@@ -340,7 +340,7 @@ public final class JqObject implements JqValue {
     }
 
     /** Resolve live tape key offsets once (TAG_SKIP entries excluded). */
-    private int[] tapeKeyOffsets(ColdState c) {
+    private static int[] tapeKeyOffsets(ColdState c) {
         int[] offs = c.tapeKeyOffsets;
         if (offs != null) return offs;
         JqDocument doc = c.tapeDoc;
@@ -400,24 +400,21 @@ public final class JqObject implements JqValue {
             int klen = key.length();
             // For unescaped UTF-8 (valid or lenient U+FFFD-replaced), every decoded
             // UTF-16 char consumes >= 1 UTF-8 byte, so klen > len can never match.
-            if (klen > len) return false;
             if (klen == len) {
+                if (klen == 0) return true;
                 byte[] d = doc.data;
-                for (int j = 0; j < klen; j++) {
-                    char ch = key.charAt(j);
-                    if (ch >= 0x80) {
-                        return tapeKeyEqualsSlow(doc, keyIdx, key);
-                    }
-                    if ((byte) ch != d[start + j]) return false;
+                if (asciiKeyEqual(key, d, start, klen)) {
+                    return true;
                 }
-                return true;
+                if (doc.keysAscii || isAscii(key)) return false;
+                return tapeKeyEqualsSlow(doc, keyIdx, key);
             }
-            if (isAscii(key)) return false;
+            if (klen > len || doc.keysAscii || isAscii(key)) return false;
         }
         return tapeKeyEqualsSlow(doc, keyIdx, key);
     }
 
-    private int[] tapeHashSlots(ColdState c, int[] keyOffsets) {
+    private static int[] tapeHashSlots(ColdState c, int[] keyOffsets) {
         int[] slots = c.tapeHashSlots;
         if (slots != null) return slots;
         int count = keyOffsets.length;
@@ -437,14 +434,97 @@ public final class JqObject implements JqValue {
         return tmp;
     }
 
-    private int findTapeKeyIdxLinear(String key, ColdState c) {
+    /**
+     * Call-free linear tape lookup for clean ASCII keys (issue #382): skips the
+     * upfront {@link #isAscii} scan on {@code KEYS_CLEAN} documents (every
+     * {@code TAG_STRING_CLEAN} key is already proven ASCII, so {@code char == byte}
+     * is exact for all {@code String} keys), hoists {@code key.charAt(0)} for
+     * 1-byte length-collision rejection, and keeps the hot tape-walk loop free of
+     * {@code tapeKeyEqualsSlow} calls and {@code ColdState}/{@code JqDocument}
+     * locals so C2 avoids stack spilling.
+     */
+    private static int findTapeKeyIdxLinear(String key, ColdState c) {
+        JqDocument doc = c.tapeDoc;
+        int startIdx = c.tapeIdx + 1;
+        if (doc.keysAscii || isAscii(key)) {
+            int res = findTapeKeyIdxCleanAscii(doc.tape, doc.data, startIdx, c.tapeEnd, key);
+            return res >= -1 ? res : findTapeKeyIdxSlow(key, c, ~res);
+        }
+        return findTapeKeyIdxSlow(key, c, startIdx);
+    }
+
+    private static int findTapeKeyIdxCleanAscii(long[] tape, byte[] data, int i, int end,
+                                                String key) {
+        int klen = key.length();
+        if (klen == 0) {
+            return findTapeKeyIdxEmpty(tape, i, end);
+        }
+        char firstChar = key.charAt(0);
+        while (i < end) {
+            long kw = tape[i];
+            int tag = (int) (kw >>> 60);
+            if (tag == JqDocument.TAG_STRING_CLEAN) {
+                if (((int) kw & JqDocument.MASK_29_INT) == klen) {
+                    int start = (int) (kw >>> 29) & JqDocument.MASK_31_INT;
+                    if (data[start] == firstChar && asciiTailEqual(key, data, start, klen)) {
+                        return i;
+                    }
+                }
+                long vw = tape[i + 1];
+                i = ((int) (vw >>> 60)) >= JqDocument.TAG_OBJECT
+                        ? (int) (vw & JqDocument.MASK_30) : i + 2;
+                continue;
+            }
+            if (tag == JqDocument.TAG_SKIP) {
+                i = (int) (kw & JqDocument.MASK_30);
+                continue;
+            }
+            return ~i;
+        }
+        return -1;
+    }
+
+    private static int findTapeKeyIdxEmpty(long[] tape, int i, int end) {
+        while (i < end) {
+            long kw = tape[i];
+            int tag = (int) (kw >>> 60);
+            if (tag == JqDocument.TAG_STRING_CLEAN) {
+                if (((int) kw & JqDocument.MASK_29_INT) == 0) return i;
+                long vw = tape[i + 1];
+                i = ((int) (vw >>> 60)) >= JqDocument.TAG_OBJECT
+                        ? (int) (vw & JqDocument.MASK_30) : i + 2;
+                continue;
+            }
+            if (tag == JqDocument.TAG_SKIP) {
+                i = (int) (kw & JqDocument.MASK_30);
+                continue;
+            }
+            return ~i;
+        }
+        return -1;
+    }
+
+    private static boolean asciiTailEqual(String key, byte[] data, int start, int klen) {
+        if (klen <= 1) return true;
+        int last = klen - 1;
+        if (data[start + last] != key.charAt(last)) return false;
+        for (int j = 1; j < last; j++) {
+            if (key.charAt(j) != data[start + j]) return false;
+        }
+        return true;
+    }
+
+    private static boolean asciiKeyEqual(String key, byte[] data, int start, int klen) {
+        return klen == 0 || (data[start] == key.charAt(0) && asciiTailEqual(key, data, start, klen));
+    }
+
+    private static int findTapeKeyIdxSlow(String key, ColdState c, int i) {
         JqDocument doc = c.tapeDoc;
         long[] tape = doc.tape;
         byte[] data = doc.data;
         int end = c.tapeEnd;
         int klen = key.length();
         boolean keyAscii = isAscii(key);
-        int i = c.tapeIdx + 1;
         while (i < end) {
             long kw = tape[i];
             int tag = (int) (kw >>> 60);
@@ -471,15 +551,53 @@ public final class JqObject implements JqValue {
         return -1;
     }
 
-    private int findTapeOrdinalLinear(String key, ColdState c) {
+    private static int findTapeOrdinalLinear(String key, ColdState c) {
+        JqDocument doc = c.tapeDoc;
+        int startIdx = c.tapeIdx + 1;
+        if (doc.keysAscii || isAscii(key)) {
+            long res = findTapeOrdinalCleanAscii(doc.tape, doc.data, startIdx, c.tapeEnd, key);
+            if (res >= -1L) return (int) res;
+            return findTapeOrdinalSlow(key, c, (int) (~res), (int) ((~res) >>> 32));
+        }
+        return findTapeOrdinalSlow(key, c, startIdx, 0);
+    }
+
+    private static long findTapeOrdinalCleanAscii(long[] tape, byte[] data, int i, int end,
+                                                  String key) {
+        int klen = key.length();
+        int ord = 0;
+        while (i < end) {
+            long kw = tape[i];
+            int tag = (int) (kw >>> 60);
+            if (tag == JqDocument.TAG_STRING_CLEAN) {
+                if (((int) kw & JqDocument.MASK_29_INT) == klen) {
+                    int start = (int) (kw >>> 29) & JqDocument.MASK_31_INT;
+                    if (asciiKeyEqual(key, data, start, klen)) {
+                        return ord;
+                    }
+                }
+                long vw = tape[i + 1];
+                i = ((int) (vw >>> 60)) >= JqDocument.TAG_OBJECT
+                        ? (int) (vw & JqDocument.MASK_30) : i + 2;
+                ord++;
+                continue;
+            }
+            if (tag == JqDocument.TAG_SKIP) {
+                i = (int) (kw & JqDocument.MASK_30);
+                continue;
+            }
+            return ~(((long) ord << 32) | (i & 0xFFFF_FFFFL));
+        }
+        return -1L;
+    }
+
+    private static int findTapeOrdinalSlow(String key, ColdState c, int i, int ord) {
         JqDocument doc = c.tapeDoc;
         long[] tape = doc.tape;
         byte[] data = doc.data;
         int end = c.tapeEnd;
         int klen = key.length();
         boolean keyAscii = isAscii(key);
-        int i = c.tapeIdx + 1;
-        int ord = 0;
         while (i < end) {
             long kw = tape[i];
             int tag = (int) (kw >>> 60);
@@ -508,7 +626,7 @@ public final class JqObject implements JqValue {
         return -1;
     }
 
-    private int findTapeKeyIdxIndexed(String key, ColdState c, int[] keyOffsets, int[] slots) {
+    private static int findTapeKeyIdxIndexed(String key, ColdState c, int[] keyOffsets, int[] slots) {
         int mask = slots.length - 1;
         int slot = mix(key.hashCode()) & mask;
         while (true) {
@@ -520,29 +638,90 @@ public final class JqObject implements JqValue {
         }
     }
 
-    private int findTapeKeyIdx(String key, ColdState c) {
-        if (c.tapeCount <= HASH_THRESHOLD) return findTapeKeyIdxLinear(key, c);
-        if (c.tapeHashSlots == null) {
-            int lookups = c.tapeLookups;
-            if (lookups < TAPE_INDEX_THRESHOLD) {
-                c.tapeLookups = lookups + 1;
-                return findTapeKeyIdxLinear(key, c);
-            }
+    private static int findTapeKeyIdx(String key, ColdState c) {
+        if (c.tapeCount <= HASH_THRESHOLD || useLinearPreIndex(c)) {
+            return findTapeKeyIdxLinear(key, c);
         }
-        int[] keyOffsets = tapeKeyOffsets(c);
-        int[] slots = tapeHashSlots(c, keyOffsets);
-        return findTapeKeyIdxIndexed(key, c, keyOffsets, slots);
+        return findTapeKeyIdxIndexedCold(key, c);
     }
 
-    private int findTapeOrdinal(String key, ColdState c) {
-        if (c.tapeCount <= HASH_THRESHOLD) return findTapeOrdinalLinear(key, c);
-        if (c.tapeHashSlots == null) {
-            int lookups = c.tapeLookups;
-            if (lookups < TAPE_INDEX_THRESHOLD) {
-                c.tapeLookups = lookups + 1;
-                return findTapeOrdinalLinear(key, c);
-            }
+    private static boolean useLinearPreIndex(ColdState c) {
+        if (c.tapeHashSlots != null) return false;
+        int lookups = c.tapeLookups;
+        if (lookups < TAPE_INDEX_THRESHOLD) {
+            c.tapeLookups = lookups + 1;
+            return true;
         }
+        return false;
+    }
+
+    /**
+     * Indexed lookup path for wide tape objects (&gt; {@link #HASH_THRESHOLD} keys),
+     * kept out-of-line (&gt; 325 B bytecode) from {@link #findTapeKeyIdx} so C2 does
+     * not merge index-building and hash-probing register pressure into the linear
+     * fast path (issue #382).
+     */
+    private static int findTapeKeyIdxIndexedCold(String key, ColdState c) {
+        int[] keyOffsets = c.tapeKeyOffsets;
+        if (keyOffsets == null) {
+            JqDocument doc = c.tapeDoc;
+            long[] tape = doc.tape;
+            int end = c.tapeEnd;
+            int[] tmp = new int[c.tapeCount];
+            int out = 0;
+            int i = c.tapeIdx + 1;
+            while (i < end && out < tmp.length) {
+                long kw = tape[i];
+                if (JqDocument.tagOf(kw) == JqDocument.TAG_SKIP) {
+                    i = (int) (kw & JqDocument.MASK_30);
+                    continue;
+                }
+                tmp[out++] = i;
+                int valIdx = JqDocument.skip(tape, i);
+                i = JqDocument.skip(tape, valIdx);
+            }
+            if (out != tmp.length) tmp = Arrays.copyOf(tmp, out);
+            c.tapeKeyOffsets = tmp;
+            keyOffsets = tmp;
+        }
+        int[] slots = c.tapeHashSlots;
+        if (slots == null) {
+            int count = keyOffsets.length;
+            int capacity = Integer.highestOneBit(count * 2 - 1) << 1;
+            int mask = capacity - 1;
+            int[] tmp = new int[capacity];
+            Arrays.fill(tmp, -1);
+            JqDocument doc = c.tapeDoc;
+            JqValues.InternSlot[] l1 = JqValues.internL1();
+            for (int ord = 0; ord < count; ord++) {
+                String k = doc.internKeyAt(keyOffsets[ord], l1);
+                int slot = mix(k.hashCode()) & mask;
+                while (tmp[slot] >= 0) slot = (slot + 1) & mask;
+                tmp[slot] = ord;
+            }
+            c.tapeHashSlots = tmp;
+            slots = tmp;
+        }
+        int mask = slots.length - 1;
+        int slot = mix(key.hashCode()) & mask;
+        JqDocument doc = c.tapeDoc;
+        while (true) {
+            int ord = slots[slot];
+            if (ord < 0) return -1;
+            int keyIdx = keyOffsets[ord];
+            if (tapeKeyEquals(doc, keyIdx, key)) return keyIdx;
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    private static int findTapeOrdinal(String key, ColdState c) {
+        if (c.tapeCount <= HASH_THRESHOLD || useLinearPreIndex(c)) {
+            return findTapeOrdinalLinear(key, c);
+        }
+        return findTapeOrdinalIndexedCold(key, c);
+    }
+
+    private static int findTapeOrdinalIndexedCold(String key, ColdState c) {
         int[] keyOffsets = tapeKeyOffsets(c);
         int[] slots = tapeHashSlots(c, keyOffsets);
         int mask = slots.length - 1;

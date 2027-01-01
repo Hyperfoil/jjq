@@ -56,8 +56,8 @@ public final class JqDocument {
     static final long MASK_29 = (1L << 29) - 1;
     static final long MASK_31 = (1L << 31) - 1;
     static final long MASK_32 = 0xFFFF_FFFFL;
-    private static final int MASK_29_INT = (1 << 29) - 1;
-    private static final int MASK_31_INT = Integer.MAX_VALUE;
+    static final int MASK_29_INT = (1 << 29) - 1;
+    static final int MASK_31_INT = Integer.MAX_VALUE;
     private static final VarHandle LONG_NATIVE =
             MethodHandles.byteArrayViewVarHandle(long[].class, ByteOrder.nativeOrder());
     private static final boolean IS_LITTLE_ENDIAN = ByteOrder.nativeOrder() == ByteOrder.LITTLE_ENDIAN;
@@ -83,6 +83,7 @@ public final class JqDocument {
     final int valueEnd;
     final boolean compactLayout;
     final boolean canonicalRaw;
+    final boolean keysAscii;
     final int[] dirtyTokens; // sorted packed (tapeIdx << 1) | (isKey ? 1 : 0), or null
     final int dirtyCount;
     // Whether every TAG_STRING_CLEAN object key is free of raw < 0x20 and invalid
@@ -95,7 +96,7 @@ public final class JqDocument {
                long[] tape, int size, boolean loneReplace, boolean uniqueKeys,
                int valueStart, int valueEnd, boolean compactLayout,
                int[] dirtyTokens, int dirtyCount, byte cleanKeysState,
-               boolean allCanonical) {
+               boolean allCanonical, boolean keysAscii) {
         this.data = data;
         this.sourceOffset = sourceOffset;
         this.sourceLength = sourceLength;
@@ -107,6 +108,7 @@ public final class JqDocument {
         this.valueEnd = valueEnd;
         this.compactLayout = compactLayout && valueEnd >= valueStart;
         this.canonicalRaw = allCanonical && valueEnd > valueStart;
+        this.keysAscii = keysAscii;
         this.dirtyTokens = this.compactLayout && dirtyCount > 0 ? dirtyTokens : null;
         this.dirtyCount = this.compactLayout ? dirtyCount : 0;
         this.cleanKeysState = cleanKeysState;

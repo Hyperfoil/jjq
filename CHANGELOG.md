@@ -451,6 +451,23 @@
     inlining `scanNumberFast` cleanly into container loops (30.3% → 0% separate samples,
     0 `RegisterSpill` findings, IPC `5.08–5.79`; `numbers-1mb` `-20.5%` lenient / `-26.3%`
     TU, `wide-1mb` `-15.1%`, unpredictable 1–12-digit numbers `-13.6%` to `-17.6%`) (#380).
+- `jjq-core`: reduced SWAR constant pressure in `TapeParser` key/string scanning and
+  eliminated register spilling and per-byte `String` reloads in lazy `JqObject.findTapeKeyIdx`
+  lookups (#382):
+  - Dropped redundant `& ~q` / `& ~b` terms in `TapeParser.scanCleanKey` (9 ops / 5 constants
+    vs 13 ops / 8 `movabs`, cutting 8-byte key scanning from 38 insns / 8 cycles to 29 insns
+    / 6 cycles, `-25%` cycles/word) and factored a single `& ~word` in `scanCleanString` and
+    `scanEscapedCanon*` (7 `movabs` → 4 via BMI1 `andn`) — improving `h5m-jsonb` parse by
+    `-5.5%`, `twitter-jsonb` and long-key `jsonb` parse by `-8.6%`, and `twitter.json` parse
+    by `-5.9%`.
+  - Added a dedicated `JqDocument.keysAscii` flag (distinct from UTF-8 `KEYS_CLEAN`),
+    converted `JqObject.findTapeKeyIdx` / `findTapeOrdinal` helpers to `static` (removing
+    `this` from C2 uncommon-trap debug state), unified the linear call site while outlining
+    wide-object (`> 32` keys) hash lookup to `findTapeKeyIdxIndexedCold` /
+    `findTapeOrdinalIndexedCold`, and introduced a call-free `findTapeKeyIdxCleanAscii` loop
+    with endpoint-first `asciiTailEqual` (0 calls in loop, 0 13-local spills, 0 per-byte
+    `String` header/coder reloads; lazy lookups `-25.0%` on `h5m`, `-34.3%` on 22–30 B keys,
+    `-12.9%` on warm Twitter; standalone `-XX:CompileCommand=dontinline` `-22.7%` to `-29.1%`).
 
 ## [Unreleased] - 0.3.1
 

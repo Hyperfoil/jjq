@@ -157,7 +157,7 @@ final class TapeParser {
         }
         return new JqDocument(d, offset, length, res.tape(), res.size(), loneReplace, strict,
                 p, res.valueEnd(), res.compactLayout(), res.dirtyTokens(), res.dirtyCount(),
-                KEYS_CLEAN, res.allCanonical());
+                KEYS_CLEAN, res.allCanonical(), false);
     }
 
     private static int skipWs(byte[] d, int p, int end) {
@@ -185,16 +185,19 @@ final class TapeParser {
      * SWAR clean-string scan starting after opening quote. Returns closing
      * quote offset (>= 0), {@code ~backslashPos} (< 0, != MIN_VALUE) when an
      * escape is encountered, or {@link Integer#MIN_VALUE} on EOF.
+     *
+     * <p>Because bit 7 of {@code '"'} ({@code 0x22}) and {@code '\\'} ({@code 0x5C})
+     * is zero, {@code ~q & 0x80 == ~b & 0x80 == ~word & 0x80}; factoring out a
+     * single {@code & ~word} avoids C2 synthesizing extra {@code word ^ ~0x22..}
+     * and {@code word ^ ~0x5C..} {@code movabs} constants (issue #382).</p>
      */
     private static int scanCleanString(byte[] d, int start, int end) {
         int p = start;
         while (p + 8 <= end) {
             long word = SwarUtil.loadLong(d, p);
-            long q = word ^ SwarUtil.QUOTE_PATTERN;
-            long b = word ^ SwarUtil.BACKSLASH_PATTERN;
-            long qHit = (q - 0x0101_0101_0101_0101L) & ~q;
-            long bHit = (b - 0x0101_0101_0101_0101L) & ~b;
-            long hit = (qHit | bHit) & 0x8080_8080_8080_8080L;
+            long qHit = (word ^ SwarUtil.QUOTE_PATTERN) - 0x0101_0101_0101_0101L;
+            long bHit = (word ^ SwarUtil.BACKSLASH_PATTERN) - 0x0101_0101_0101_0101L;
+            long hit = (qHit | bHit) & ~word & 0x8080_8080_8080_8080L;
             if (hit != 0L) {
                 p += SwarUtil.getIndex(hit);
                 return (bHit & (hit & -hit)) == 0L ? p : ~p;
@@ -211,12 +214,12 @@ final class TapeParser {
     }
 
     /**
-     * Single-pass SWAR clean-key scanner for non-compact documents (issues #332, #379):
+     * Single-pass SWAR clean-key scanner for non-compact documents (issues #332, #379, #382):
      * fuses printable-ASCII ({@code 0x20..0x7F}) checking with {@code '"'} and
-     * {@code '\\'} detection using standard haszero SWAR masks
-     * ({@code (x - 0x01..01) & ~x}) plus {@code (word - 0x20..20) | word} for
-     * {@code < 0x20} or {@code >= 0x80}, sharing {@code 0x22..}, {@code 0x5C..},
-     * {@code 0x01..}, and {@code 0x80..} with {@link #scanCleanString}.
+     * {@code '\\'} detection in 9 ALU ops and 5 constants. Because {@code | word}
+     * unconditionally flags every non-ASCII byte ({@code >= 0x80}) as {@code bad},
+     * neither {@code & ~q} nor {@code & ~b} is needed (eliminating C2's extra
+     * {@code word ^ ~0x22..} and {@code word ^ ~0x5C..} {@code movabs} constants).
      * Returns closing quote offset ({@code >= 0}) when every key byte is
      * printable ASCII without escapes, {@code ~hitPos} ({@code < 0, != MIN_VALUE})
      * on the first escape, control byte, or non-ASCII byte, or
@@ -226,10 +229,8 @@ final class TapeParser {
         int p = start;
         while (p + 8 <= end) {
             long word = SwarUtil.loadLong(d, p);
-            long q = word ^ SwarUtil.QUOTE_PATTERN;
-            long b = word ^ SwarUtil.BACKSLASH_PATTERN;
-            long qHit = (q - 0x0101_0101_0101_0101L) & ~q;
-            long bad = ((b - 0x0101_0101_0101_0101L) & ~b)
+            long qHit = (word ^ SwarUtil.QUOTE_PATTERN) - 0x0101_0101_0101_0101L;
+            long bad = ((word ^ SwarUtil.BACKSLASH_PATTERN) - 0x0101_0101_0101_0101L)
                     | (word - 0x2020_2020_2020_2020L)
                     | word;
             long hit = (qHit | bad) & 0x8080_8080_8080_8080L;
@@ -717,7 +718,7 @@ final class TapeParser {
             if (p >= end) {
                 tape[ti++] = (long) TAG_NULL << 60;
                 return new JqDocument(d, baseOffset, sourceLength, tape, ti, loneReplace, strict,
-                        0, 0, false, null, 0, KEYS_CLEAN, false);
+                        0, 0, false, null, 0, KEYS_CLEAN, false, true);
             }
             if (end - p >= 3 && (d[p] & 0xFF) == 0xEF
                     && (d[p + 1] & 0xFF) == 0xBB && (d[p + 2] & 0xFF) == 0xBF) {
@@ -729,7 +730,7 @@ final class TapeParser {
                 if (p >= end) {
                     tape[ti++] = (long) TAG_NULL << 60;
                     return new JqDocument(d, baseOffset, sourceLength, tape, ti, loneReplace, strict,
-                            0, 0, false, null, 0, KEYS_CLEAN, false);
+                            0, 0, false, null, 0, KEYS_CLEAN, false, true);
                 }
             }
             int valueStart = p;
@@ -745,8 +746,10 @@ final class TapeParser {
                 }
             }
             byte cleanState;
+            boolean keysAscii = false;
             if (provenPrintableAscii) {
                 cleanState = KEYS_CLEAN;
+                keysAscii = true;
             } else if (compactLayout) {
                 cleanState = KEYS_UNKNOWN;
             } else if (compactDisabledAt >= 0) {
@@ -755,11 +758,12 @@ final class TapeParser {
                     allKeysClean = false;
                 }
                 cleanState = allKeysClean ? KEYS_CLEAN : KEYS_UNCLEAN;
+                keysAscii = allKeysClean;
             } else {
                 cleanState = allKeysClean ? KEYS_UNKNOWN : KEYS_UNCLEAN;
             }
             return new JqDocument(d, baseOffset, sourceLength, tape, ti, loneReplace, strict,
-                    valueStart, valueEnd, compactLayout, dirtyTokens, dirtyCount, cleanState, allCanonical);
+                    valueStart, valueEnd, compactLayout, dirtyTokens, dirtyCount, cleanState, allCanonical, keysAscii);
         }
 
         private void parseValue(int depth) {
@@ -1657,12 +1661,10 @@ final class TapeParser {
             final byte[] canon = CANON_ESC;
             while (p + 8 <= end) {
                 long word = SwarUtil.loadLong(d, p);
-                long q = word ^ 0x2222_2222_2222_2222L;
-                long b = word ^ 0x5C5C_5C5C_5C5C_5C5CL;
-                long hit = (((q - 0x0101_0101_0101_0101L) & ~q)
-                          | ((b - 0x0101_0101_0101_0101L) & ~b)
-                          | ((word - 0x2020_2020_2020_2020L) & ~word))
-                          & 0x8080_8080_8080_8080L;
+                long hit = (((word ^ 0x2222_2222_2222_2222L) - 0x0101_0101_0101_0101L)
+                          | ((word ^ 0x5C5C_5C5C_5C5C_5C5CL) - 0x0101_0101_0101_0101L)
+                          | (word - 0x2020_2020_2020_2020L))
+                          & ~word & 0x8080_8080_8080_8080L;
                 if (hit == 0) {
                     p += 8;
                     continue;
@@ -1707,12 +1709,10 @@ final class TapeParser {
             long highBits = 0L;
             while (p + 8 <= end) {
                 long word = SwarUtil.loadLong(d, p);
-                long q = word ^ 0x2222_2222_2222_2222L;
-                long b = word ^ 0x5C5C_5C5C_5C5C_5C5CL;
-                long hit = (((q - 0x0101_0101_0101_0101L) & ~q)
-                          | ((b - 0x0101_0101_0101_0101L) & ~b)
-                          | ((word - 0x2020_2020_2020_2020L) & ~word))
-                          & 0x8080_8080_8080_8080L;
+                long hit = (((word ^ 0x2222_2222_2222_2222L) - 0x0101_0101_0101_0101L)
+                          | ((word ^ 0x5C5C_5C5C_5C5C_5C5CL) - 0x0101_0101_0101_0101L)
+                          | (word - 0x2020_2020_2020_2020L))
+                          & ~word & 0x8080_8080_8080_8080L;
                 if (hit == 0) {
                     highBits |= word;
                     p += 8;

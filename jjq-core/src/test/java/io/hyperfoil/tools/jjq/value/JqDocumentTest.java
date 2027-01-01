@@ -720,4 +720,104 @@ class JqDocumentTest {
         assertThrows(IllegalArgumentException.class, () -> JqValues.parseDocument("['a']"));
         assertThrows(IllegalArgumentException.class, () -> JqValues.parseDocument("{\"a\":'b'}"));
     }
+
+    @Test
+    void swarHighBitAndLazyTapeLookupEdgeCases() {
+        ParseOptions reject = ParseOptions.defaults();
+        ParseOptions keepLast = reject.withDuplicatePolicy(ParseOptions.DuplicatePolicy.KEEP_LAST);
+
+        // 1. SWAR & ~word / 9-op scanCleanKey high-bit edge cases:
+        //    UTF-8 sequences containing 0xA2 (0xA2^0x22=0x80), 0xA3, 0xDC (0xDC^0x5C=0x80),
+        //    0xDD, 0x80, 0xBF immediately before '"' or '\\' across all 8 byte lanes.
+        String[] highBitStrings = {
+                "\u00a2",     // C2 A2
+                "\u00a3",     // C2 A3
+                "\u00dc",     // C3 9C
+                "\u07dc",     // DF 9C
+                "\u0080",     // C2 80
+                "\u00bf",     // C2 BF
+                "\u37dc",     // E3 9F 9C
+                "\u00e9",     // C3 A9
+                "\ud83d\ude00" // F0 9F 98 80
+        };
+        for (int pad = 0; pad <= 8; pad++) {
+            String p = "a".repeat(pad);
+            for (String s : highBitStrings) {
+                // Clean string value, escaped string value, and non-compact key
+                String json = "{\"x\": 1, \"" + p + s + "\": \"" + p + s + "\", \"e\": \"" + p + s + "\\n" + s + "\"}";
+                assertLenientParity(json);
+                assertStrictParity(json, reject);
+                byte[] raw = utf8(json);
+                assertArrayEquals(JqValues.serializeToBytes(JqValues.parseStrict(raw, reject)),
+                        JqValues.parseDocumentStrict(raw, reject).toJsonBytes(), "high-bit pad=" + pad);
+                // Also verify lazy tape lookup finds the non-ASCII key on non-compact doc (keysAscii == false)
+                JqDocument doc = JqValues.parseDocument(raw);
+                assertFalse(doc.keysAscii, "non-ASCII key must not set keysAscii");
+                JqObject lazy = (JqObject) doc.toLazyJqValue();
+                assertEquals(JqString.of(p + s), lazy.get(p + s));
+            }
+        }
+
+        // 2. JqObject lazy tape lookup (findTapeKeyIdx / findTapeOrdinal / tapeKeyEquals):
+        //    keysAscii == true (non-compact ASCII jsonb::text) with empty, 1-char, 2-char,
+        //    length-colliding, same-first/diff-last, same-endpoints/diff-middle, escaped,
+        //    and non-ASCII lookup keys.
+        String asciiSpaced = "{\"\": 0, \"a\": 1, \"ab\": 2, \"user_a\": 3, \"user_b\": 4, "
+                + "\"prefix_X_suffix\": 5, \"prefix_Y_suffix\": 6, \"caf\\u00e9\": 7, \"tail\": 8}";
+        JqDocument asciiDoc = JqValues.parseDocument(utf8(asciiSpaced));
+        assertTrue(asciiDoc.keysAscii, "all clean keys are ASCII in spaced doc");
+        JqObject asciiLazy = (JqObject) asciiDoc.toLazyJqValue();
+        assertEquals(JqNumber.of(0), asciiLazy.get(""));
+        assertEquals(JqNumber.of(1), asciiLazy.get("a"));
+        assertEquals(JqNumber.of(2), asciiLazy.get("ab"));
+        assertEquals(JqNumber.of(3), asciiLazy.get("user_a"));
+        assertEquals(JqNumber.of(4), asciiLazy.get("user_b"));
+        assertEquals(JqNumber.of(5), asciiLazy.get("prefix_X_suffix"));
+        assertEquals(JqNumber.of(6), asciiLazy.get("prefix_Y_suffix"));
+        assertEquals(JqNumber.of(7), asciiLazy.get("caf\u00e9")); // resumes past clean keys via ~i into slow path
+        assertEquals(JqNumber.of(8), asciiLazy.get("tail"));
+        assertFalse(asciiLazy.has("missing"));
+        assertFalse(asciiLazy.has("user_c"));
+        assertFalse(asciiLazy.has("prefix_Z_suffix"));
+        assertFalse(asciiLazy.has("\u00e9"));      // non-ASCII miss on keysAscii==true
+        assertFalse(asciiLazy.has("use\u00e9a")); // same-length non-ASCII miss on keysAscii==true
+        // Verify ordinal lookups (findTapeOrdinal) match keys() order
+        assertEquals(0, asciiLazy.indexOfKey(""));
+        assertEquals(4, asciiLazy.indexOfKey("user_b"));
+        assertEquals(7, asciiLazy.indexOfKey("caf\u00e9"));
+        assertEquals(8, asciiLazy.indexOfKey("tail"));
+        assertEquals(-1, asciiLazy.indexOfKey("missing"));
+
+        // 3. KEEP_LAST TAG_SKIP + clean & escaped keys
+        JqDocument klDoc = JqValues.parseDocumentStrict(
+                utf8("{\"k1\": 1, \"k2\": 2, \"k1\": 10, \"caf\\u00e9\": 3, \"k3\": 4}"), keepLast);
+        JqObject klLazy = (JqObject) klDoc.toLazyJqValue();
+        assertEquals(JqNumber.of(10), klLazy.get("k1"));
+        assertEquals(JqNumber.of(2), klLazy.get("k2"));
+        assertEquals(JqNumber.of(3), klLazy.get("caf\u00e9"));
+        assertEquals(JqNumber.of(4), klLazy.get("k3"));
+        assertEquals(0, klLazy.indexOfKey("k1"));
+        assertEquals(2, klLazy.indexOfKey("caf\u00e9"));
+        assertEquals(3, klLazy.indexOfKey("k3"));
+
+        // 4. Wide object (> HASH_THRESHOLD=32) transitioning from pre-index linear to findTapeKeyIdxIndexedCold
+        StringBuilder wideSb = new StringBuilder("{");
+        for (int i = 0; i < 45; i++) {
+            if (i > 0) wideSb.append(", ");
+            wideSb.append("\"field_").append(i).append("\": ").append(i);
+        }
+        wideSb.append(", \"caf\\u00e9\": 99}");
+        JqObject wideLazy = (JqObject) JqValues.parseDocument(utf8(wideSb.toString())).toLazyJqValue();
+        for (int pass = 0; pass < 3; pass++) {
+            for (int i = 0; i < 45; i++) {
+                assertEquals(JqNumber.of(i), wideLazy.get("field_" + i));
+                assertEquals(i, wideLazy.indexOfKey("field_" + i));
+            }
+            assertEquals(JqNumber.of(99), wideLazy.get("caf\u00e9"));
+            assertEquals(45, wideLazy.indexOfKey("caf\u00e9"));
+            assertFalse(wideLazy.has("field_999"));
+            assertFalse(wideLazy.has("field_\u00e9"));
+            assertEquals(-1, wideLazy.indexOfKey("field_999"));
+        }
+    }
 }
