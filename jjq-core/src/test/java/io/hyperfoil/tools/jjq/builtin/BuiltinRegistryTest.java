@@ -112,4 +112,53 @@ class BuiltinRegistryTest {
         assertEquals(io.hyperfoil.tools.jjq.value.JqNumber.of(1000000),
                 applyMath(registry, "floor", io.hyperfoil.tools.jjq.value.JqNumber.of(1000000.0)));
     }
+
+    @Test
+    void arityBucketsAndOverflowAndVmCacheInvalidation() {
+        var registry = new BuiltinRegistry();
+        int v0 = registry.version();
+
+        // Standard arities 0..3 hit byArity buckets and stay cached
+        assertNotNull(registry.get("length", 0));
+        assertNotNull(registry.get("has", 1));
+        assertNotNull(registry.get("range", 2));
+        assertNotNull(registry.get("fma", 3));
+        assertEquals(v0, registry.version(), "lazy default loads must not bump version");
+
+        // Overflow arity >= 4, negative arity, and null name
+        BuiltinFunction arity4 = (input, args, env, eval, out) ->
+                out.accept(io.hyperfoil.tools.jjq.value.JqNumber.of(44));
+        registry.register("quad", 4, arity4);
+        assertEquals(v0 + 1, registry.version());
+        assertSame(arity4, registry.get("quad", 4));
+        assertTrue(registry.keySet().contains("quad/4"));
+        assertNull(registry.get("quad", 5));
+        assertNull(registry.get("quad", -1));
+        assertNull(registry.get(null, 0));
+
+        // VM resolvedCalls cache must invalidate when register() overrides a custom builtin
+        registry.register("myfn", 1, (input, args, env, eval, out) ->
+                out.accept(io.hyperfoil.tools.jjq.value.JqNumber.of(1)));
+        var prog = io.hyperfoil.tools.jjq.JqProgram.compile("myfn(0)", registry);
+        assertEquals(io.hyperfoil.tools.jjq.value.JqNumber.of(1),
+                prog.apply(io.hyperfoil.tools.jjq.value.JqNull.NULL));
+
+        registry.register("myfn", 1, (input, args, env, eval, out) ->
+                out.accept(io.hyperfoil.tools.jjq.value.JqNumber.of(2)));
+        assertEquals(io.hyperfoil.tools.jjq.value.JqNumber.of(2),
+                prog.apply(io.hyperfoil.tools.jjq.value.JqNull.NULL));
+    }
+
+    @Test
+    void hasInAndLargeArrayIndexEdgeCases() {
+        var registry = new BuiltinRegistry();
+        var progHas = io.hyperfoil.tools.jjq.JqProgram.compile("has(4294967296)", registry);
+        assertEquals(io.hyperfoil.tools.jjq.value.JqBoolean.FALSE,
+                progHas.apply(io.hyperfoil.tools.jjq.value.JqValues.parse("[10]")));
+
+        var progInErr = io.hyperfoil.tools.jjq.JqProgram.compile("in(42)", registry);
+        var ex = assertThrows(io.hyperfoil.tools.jjq.evaluator.JqException.class,
+                () -> progInErr.apply(io.hyperfoil.tools.jjq.value.JqString.of("a")));
+        assertEquals("in() requires object or array argument", ex.getMessage());
+    }
 }

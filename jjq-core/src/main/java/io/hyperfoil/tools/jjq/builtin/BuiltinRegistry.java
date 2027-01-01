@@ -25,10 +25,22 @@ import java.util.regex.Pattern;
 
 public final class BuiltinRegistry {
     private static final int MAX_PATH_DEPTH = 10000;
+    private static final int ARITY_BUCKETS = 4;
 
     private static volatile BuiltinRegistry defaultInstance;
 
-    private final Map<String, BuiltinFunction> builtins = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, BuiltinFunction> builtins = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, BuiltinFunction>[] byArity = createArityBuckets();
+    private volatile int version;
+
+    @SuppressWarnings("unchecked")
+    private static ConcurrentHashMap<String, BuiltinFunction>[] createArityBuckets() {
+        ConcurrentHashMap<String, BuiltinFunction>[] buckets = new ConcurrentHashMap[ARITY_BUCKETS];
+        for (int i = 0; i < ARITY_BUCKETS; i++) {
+            buckets[i] = new ConcurrentHashMap<>();
+        }
+        return buckets;
+    }
 
     /** Require the input to be a JqArray, throwing a descriptive error if not. */
     private static JqArray requireArray(JqValue input, String operation) {
@@ -63,10 +75,33 @@ public final class BuiltinRegistry {
     }
 
     public void register(String name, int arity, BuiltinFunction function) {
-        builtins.put(name + "/" + arity, function);
+        synchronized (builtins) {
+            builtins.put(name + "/" + arity, function);
+            if (name != null && arity >= 0 && arity < ARITY_BUCKETS) {
+                byArity[arity].put(name, function);
+            }
+            version++;
+        }
+    }
+
+    /**
+     * Monotonic version incremented on {@link #register}; used by VM call caches
+     * to invalidate resolved builtins when custom overrides are registered.
+     */
+    public int version() {
+        return version;
     }
 
     public BuiltinFunction get(String name, int arity) {
+        if (name == null) return null;
+        if (arity >= 0 && arity < ARITY_BUCKETS) {
+            BuiltinFunction fn = byArity[arity].get(name);
+            if (fn != null) return fn;
+        }
+        return getSlow(name, arity);
+    }
+
+    private BuiltinFunction getSlow(String name, int arity) {
         String key = name + "/" + arity;
         BuiltinFunction fn = builtins.get(key);
         if (fn != null) return fn;
@@ -76,7 +111,12 @@ public final class BuiltinRegistry {
             fn = builtins.get(key);
             if (fn == null) {
                 fn = loadDefault(key);
-                if (fn != null) builtins.put(key, fn);
+                if (fn != null) {
+                    builtins.put(key, fn);
+                    if (name != null && arity >= 0 && arity < ARITY_BUCKETS) {
+                        byArity[arity].put(name, fn);
+                    }
+                }
             }
             return fn;
         }
@@ -370,43 +410,54 @@ public final class BuiltinRegistry {
         };
             case "has/1" -> (input, args, env, eval, out) -> {
 
-            for (JqValue key : eval.eval(args.getFirst(), input, env)) {
-                boolean result = switch (input) {
-                    case JqObject obj -> obj.has(key instanceof JqString s ? s.stringValue() : key.toJsonString());
-                    case JqArray arr -> {
-                        if (key instanceof JqNumber n && n.isNaN()) yield false;
-                        int idx = (int) key.longValue();
-                        yield idx >= 0 && idx < arr.arrayValue().size();
-                    }
-                    default -> throw new JqException("has() requires object or array");
-                };
-                out.accept(JqBoolean.of(result));
+            JqExpr arg = args.getFirst();
+            if (arg instanceof JqExpr.LiteralExpr lit) {
+                out.accept(JqBoolean.of(hasKey(input, lit.value())));
+                return;
+            }
+            try {
+                eval.eval(arg, input, env, key -> out.accept(JqBoolean.of(hasKey(input, key))));
+            } catch (EmptyException ignored) {
+                // empty produces no outputs
             }
         };
             case "in/1" -> (input, args, env, eval, out) -> {
 
-            for (JqValue container : eval.eval(args.getFirst(), input, env)) {
-                boolean result = switch (container) {
-                    case JqObject obj -> obj.has(input instanceof JqString s ? s.stringValue() : input.toJsonString());
-                    case JqArray arr -> {
-                        int idx = (int) input.longValue();
-                        yield idx >= 0 && idx < arr.arrayValue().size();
-                    }
-                    default -> throw new JqException("in() requires object or array argument");
-                };
-                out.accept(JqBoolean.of(result));
+            JqExpr arg = args.getFirst();
+            if (arg instanceof JqExpr.LiteralExpr lit) {
+                out.accept(JqBoolean.of(inContainer(input, lit.value())));
+                return;
+            }
+            try {
+                eval.eval(arg, input, env, container -> out.accept(JqBoolean.of(inContainer(input, container))));
+            } catch (EmptyException ignored) {
+                // empty produces no outputs
             }
         };
             case "contains/1" -> (input, args, env, eval, out) -> {
 
-            for (JqValue other : eval.eval(args.getFirst(), input, env)) {
-                out.accept(JqBoolean.of(containsValue(input, other)));
+            JqExpr arg = args.getFirst();
+            if (arg instanceof JqExpr.LiteralExpr lit) {
+                out.accept(JqBoolean.of(containsValue(input, lit.value())));
+                return;
+            }
+            try {
+                eval.eval(arg, input, env, other -> out.accept(JqBoolean.of(containsValue(input, other))));
+            } catch (EmptyException ignored) {
+                // empty produces no outputs
             }
         };
             case "inside/1" -> (input, args, env, eval, out) -> {
 
-            for (JqValue other : eval.eval(args.getFirst(), input, env)) {
-                out.accept(JqBoolean.of(containsValue(other, input)));
+            JqExpr arg = args.getFirst();
+            if (arg instanceof JqExpr.LiteralExpr lit) {
+                out.accept(JqBoolean.of(containsValue(lit.value(), input)));
+                return;
+            }
+            try {
+                eval.eval(arg, input, env, other -> out.accept(JqBoolean.of(containsValue(other, input))));
+            } catch (EmptyException ignored) {
+                // empty produces no outputs
             }
         };
             case "not/0" -> (input, args, env, eval, out) ->
@@ -454,10 +505,14 @@ public final class BuiltinRegistry {
         };
             case "select/1" -> (input, args, env, eval, out) -> {
 
-            for (JqValue cond : eval.eval(args.getFirst(), input, env)) {
-                if (cond.isTruthy()) {
-                    out.accept(input);
-                }
+            try {
+                eval.eval(args.getFirst(), input, env, cond -> {
+                    if (cond.isTruthy()) {
+                        out.accept(input);
+                    }
+                });
+            } catch (EmptyException ignored) {
+                // empty produces no outputs
             }
         };
             case "add/0" -> (input, args, env, eval, out) -> {
@@ -608,7 +663,7 @@ public final class BuiltinRegistry {
                 JqValue elem = arr.elementAt(i);
                 JqValue key = field != null
                         ? extractFieldKey(elem, field, keyExpr, env, eval)
-                        : eval.eval(keyExpr, elem, env).getFirst();
+                        : eval.evalFirst(keyExpr, elem, env);
                 entries[i] = new SortEntry(elem, key, null);
             }
             if (n > 1) {
@@ -651,7 +706,7 @@ public final class BuiltinRegistry {
             var seen = new LinkedHashSet<String>();
             var result = new ArrayList<JqValue>();
             for (JqValue elem : arr.arrayValue()) {
-                JqValue key = eval.eval(args.getFirst(), elem, env).getFirst();
+                JqValue key = eval.evalFirst(args.getFirst(), elem, env);
                 if (seen.add(key.toJsonString())) {
                     result.add(elem);
                 }
@@ -697,13 +752,13 @@ public final class BuiltinRegistry {
             JqValue minElem = arr.elementAt(0);
             JqValue minKey = field != null
                     ? extractFieldKey(minElem, field, keyExpr, env, eval)
-                    : eval.eval(keyExpr, minElem, env).getFirst();
+                    : eval.evalFirst(keyExpr, minElem, env);
             int n = arr.size();
             for (int i = 1; i < n; i++) {
                 JqValue elem = arr.elementAt(i);
                 JqValue key = field != null
                         ? extractFieldKey(elem, field, keyExpr, env, eval)
-                        : eval.eval(keyExpr, elem, env).getFirst();
+                        : eval.evalFirst(keyExpr, elem, env);
                 if (key.compareTo(minKey) < 0) {
                     minElem = elem;
                     minKey = key;
@@ -723,13 +778,13 @@ public final class BuiltinRegistry {
             JqValue maxElem = arr.elementAt(0);
             JqValue maxKey = field != null
                     ? extractFieldKey(maxElem, field, keyExpr, env, eval)
-                    : eval.eval(keyExpr, maxElem, env).getFirst();
+                    : eval.evalFirst(keyExpr, maxElem, env);
             int n = arr.size();
             for (int i = 1; i < n; i++) {
                 JqValue elem = arr.elementAt(i);
                 JqValue key = field != null
                         ? extractFieldKey(elem, field, keyExpr, env, eval)
-                        : eval.eval(keyExpr, elem, env).getFirst();
+                        : eval.evalFirst(keyExpr, elem, env);
                 if (key.compareTo(maxKey) >= 0) {
                     maxElem = elem;
                     maxKey = key;
@@ -949,7 +1004,7 @@ public final class BuiltinRegistry {
             case "split/1" -> (input, args, env, eval, out) -> {
 
             if (!(input instanceof JqString s)) throw new JqException("split requires string input");
-            JqValue sep = eval.eval(args.getFirst(), input, env).getFirst();
+            JqValue sep = eval.evalFirst(args.getFirst(), input, env);
             if (!(sep instanceof JqString sepStr)) throw new JqException("split separator must be string");
             String str = s.stringValue();
             String sepVal = sepStr.stringValue();
@@ -991,22 +1046,22 @@ public final class BuiltinRegistry {
             case "test/1" -> (input, args, env, eval, out) -> {
 
             if (!(input instanceof JqString s)) throw new JqException("test requires string input");
-            JqValue pattern = eval.eval(args.getFirst(), input, env).getFirst();
+            JqValue pattern = eval.evalFirst(args.getFirst(), input, env);
             String regex = pattern instanceof JqString ps ? ps.stringValue() : pattern.toJsonString();
             out.accept(JqBoolean.of(Pattern.compile(regex).matcher(s.stringValue()).find()));
         };
             case "test/2" -> (input, args, env, eval, out) -> {
 
             if (!(input instanceof JqString s)) throw new JqException("test requires string input");
-            String regex = eval.eval(args.get(0), input, env).getFirst().stringValue();
-            String flags = eval.eval(args.get(1), input, env).getFirst().stringValue();
+            String regex = eval.evalFirst(args.get(0), input, env).stringValue();
+            String flags = eval.evalFirst(args.get(1), input, env).stringValue();
             int pFlags = parseRegexFlags(flags);
             out.accept(JqBoolean.of(Pattern.compile(regex, pFlags).matcher(s.stringValue()).find()));
         };
             case "match/1" -> (input, args, env, eval, out) -> {
 
             if (!(input instanceof JqString s)) throw new JqException("match requires string input");
-            String regex = eval.eval(args.getFirst(), input, env).getFirst().stringValue();
+            String regex = eval.evalFirst(args.getFirst(), input, env).stringValue();
             var matcher = Pattern.compile(regex).matcher(s.stringValue());
             if (matcher.find()) {
                 out.accept(buildMatchResult(matcher));
@@ -1017,7 +1072,7 @@ public final class BuiltinRegistry {
             case "capture/1" -> (input, args, env, eval, out) -> {
 
             if (!(input instanceof JqString s)) throw new JqException("capture requires string input");
-            String regex = eval.eval(args.getFirst(), input, env).getFirst().stringValue();
+            String regex = eval.evalFirst(args.getFirst(), input, env).stringValue();
             var pattern = Pattern.compile(regex);
             var matcher = pattern.matcher(s.stringValue());
             if (matcher.find()) {
@@ -1078,39 +1133,46 @@ public final class BuiltinRegistry {
         };
             case "startswith/1" -> (input, args, env, eval, out) -> {
 
-            JqValue arg = eval.eval(args.getFirst(), input, env).getFirst();
+            JqValue arg = eval.evalFirst(args.getFirst(), input, env);
             if (!(input instanceof JqString s) || !(arg instanceof JqString prefix)) {
                 throw new JqException("startswith() requires string inputs");
             }
-            out.accept(JqBoolean.of(s.stringValue().startsWith(prefix.stringValue())));
+            out.accept(JqBoolean.of(s.startsWith(prefix.stringValue())));
         };
             case "endswith/1" -> (input, args, env, eval, out) -> {
 
-            JqValue arg = eval.eval(args.getFirst(), input, env).getFirst();
+            JqValue arg = eval.evalFirst(args.getFirst(), input, env);
             if (!(input instanceof JqString s) || !(arg instanceof JqString suffix)) {
                 throw new JqException("endswith() requires string inputs");
             }
-            out.accept(JqBoolean.of(s.stringValue().endsWith(suffix.stringValue())));
+            out.accept(JqBoolean.of(s.endsWith(suffix.stringValue())));
         };
             case "ltrimstr/1" -> (input, args, env, eval, out) -> {
 
-            JqValue arg = eval.eval(args.getFirst(), input, env).getFirst();
+            JqValue arg = eval.evalFirst(args.getFirst(), input, env);
             if (!(input instanceof JqString s) || !(arg instanceof JqString prefix)) {
                 throw new JqException("startswith() requires string inputs");
             }
-            String str = s.stringValue();
             String p = prefix.stringValue();
-            out.accept(JqString.of(str.startsWith(p) ? str.substring(p.length()) : str));
+            if (!s.startsWith(p)) {
+                out.accept(s);
+            } else {
+                out.accept(JqString.of(s.stringValue().substring(p.length())));
+            }
         };
             case "rtrimstr/1" -> (input, args, env, eval, out) -> {
 
-            JqValue arg = eval.eval(args.getFirst(), input, env).getFirst();
+            JqValue arg = eval.evalFirst(args.getFirst(), input, env);
             if (!(input instanceof JqString s) || !(arg instanceof JqString suffix)) {
                 throw new JqException("endswith() requires string inputs");
             }
-            String str = s.stringValue();
             String sfx = suffix.stringValue();
-            out.accept(JqString.of(str.endsWith(sfx) ? str.substring(0, str.length() - sfx.length()) : str));
+            if (!s.endsWith(sfx)) {
+                out.accept(s);
+            } else {
+                String str = s.stringValue();
+                out.accept(JqString.of(str.substring(0, str.length() - sfx.length())));
+            }
         };
             case "explode/0" -> (input, args, env, eval, out) -> {
 
@@ -1361,7 +1423,7 @@ public final class BuiltinRegistry {
         };
             case "getpath/1" -> (input, args, env, eval, out) -> {
 
-            JqValue pathArr = eval.eval(args.getFirst(), input, env).getFirst();
+            JqValue pathArr = eval.evalFirst(args.getFirst(), input, env);
             if (!(pathArr instanceof JqArray arr)) throw new JqException("getpath requires array argument");
             if (arr.arrayValue().size() > MAX_PATH_DEPTH) throw new JqException("Path too deep");
             JqValue current = input;
@@ -1377,14 +1439,14 @@ public final class BuiltinRegistry {
         };
             case "setpath/2" -> (input, args, env, eval, out) -> {
 
-            JqValue pathArr = eval.eval(args.get(0), input, env).getFirst();
-            JqValue value = eval.eval(args.get(1), input, env).getFirst();
+            JqValue pathArr = eval.evalFirst(args.get(0), input, env);
+            JqValue value = eval.evalFirst(args.get(1), input, env);
             if (!(pathArr instanceof JqArray arr)) throw new JqException("setpath requires array path");
             out.accept(setPath(input, arr.arrayValue(), 0, value));
         };
             case "delpaths/1" -> (input, args, env, eval, out) -> {
 
-            JqValue pathsArr = eval.eval(args.getFirst(), input, env).getFirst();
+            JqValue pathsArr = eval.evalFirst(args.getFirst(), input, env);
             if (!(pathsArr instanceof JqArray paths)) throw new JqException("Paths must be specified as an array");
             for (JqValue p : paths.arrayValue()) {
                 if (p instanceof JqArray pa && pa.arrayValue().size() > MAX_PATH_DEPTH) {
@@ -2247,7 +2309,7 @@ public final class BuiltinRegistry {
             case "trimstr/1" -> (input, args, env, eval, out) -> {
 
             if (!(input instanceof JqString s)) throw new JqException("trimstr requires string");
-            String fix = eval.eval(args.getFirst(), input, env).getFirst().stringValue();
+            String fix = eval.evalFirst(args.getFirst(), input, env).stringValue();
             String str = s.stringValue();
             // Trim from both ends
             if (fix.isEmpty()) { out.accept(input); return; }
@@ -2409,6 +2471,30 @@ public final class BuiltinRegistry {
     }
 
     // Helper methods
+
+    private static boolean hasKey(JqValue input, JqValue key) {
+        return switch (input) {
+            case JqObject obj -> obj.has(key instanceof JqString s ? s.stringValue() : key.toJsonString());
+            case JqArray arr -> {
+                if (key instanceof JqNumber n && n.isNaN()) yield false;
+                long idx = key.longValue();
+                yield idx >= 0 && idx < arr.size();
+            }
+            default -> throw new JqException("has() requires object or array");
+        };
+    }
+
+    private static boolean inContainer(JqValue key, JqValue container) {
+        return switch (container) {
+            case JqObject obj -> obj.has(key instanceof JqString s ? s.stringValue() : key.toJsonString());
+            case JqArray arr -> {
+                if (key instanceof JqNumber n && n.isNaN()) yield false;
+                long idx = key.longValue();
+                yield idx >= 0 && idx < arr.size();
+            }
+            default -> throw new JqException("in() requires object or array argument");
+        };
+    }
 
     /**
      * Check containment with an explicit stack to avoid StackOverflowError on

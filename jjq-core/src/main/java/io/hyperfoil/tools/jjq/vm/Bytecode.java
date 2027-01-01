@@ -61,6 +61,7 @@ public final class Bytecode {
     public String name(int idx) { return names[idx]; }
     public JqExpr subExpr(int idx) { return subExprs[idx]; }
     public CallInfo callInfo(int idx) { return callInfos[idx]; }
+    public int callInfoCount() { return callInfos.length; }
     public int[] objectLayout(int idx) { return objectLayouts[idx]; }
     public int[][] objectLayouts() { return objectLayouts; }
     public int varSlotCount() { return varSlotCount; }

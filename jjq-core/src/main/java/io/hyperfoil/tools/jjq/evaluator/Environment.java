@@ -20,9 +20,11 @@ public final class Environment {
 
     private final Environment parent;
     private final int depth;
-    private final Map<String, JqValue> variables;
+    private Map<String, JqValue> variables;
+    private FuncDef singleFunction;
     private Map<String, FuncDef> functions;
     private Map<String, FilterClosure> filterArgs;
+    private boolean hasFunctionsOrFilters;
     private List<JqValue> inputs;
     private int inputIndex;
 
@@ -43,7 +45,7 @@ public final class Environment {
     private Environment(Environment parent, int depth) {
         this.parent = parent;
         this.depth = depth;
-        this.variables = new HashMap<>(4);
+        this.hasFunctionsOrFilters = parent != null && parent.hasFunctionsOrFilters;
     }
 
     /**
@@ -76,7 +78,9 @@ public final class Environment {
      */
     public static Environment withVariables(Map<String, JqValue> vars) {
         Environment env = new Environment();
-        env.variables.putAll(vars);
+        if (!vars.isEmpty()) {
+            env.variables = new HashMap<>(vars);
+        }
         return env;
     }
 
@@ -93,12 +97,15 @@ public final class Environment {
     }
 
     public void setVariable(String name, JqValue value) {
+        if (variables == null) variables = new HashMap<>(4);
         variables.put(name, value);
     }
 
     public JqValue getVariable(String name) {
-        JqValue val = variables.get(name);
-        if (val != null) return val;
+        if (variables != null) {
+            JqValue val = variables.get(name);
+            if (val != null) return val;
+        }
         if (parent != null) return parent.getVariable(name);
         throw new JqException("Undefined variable: $" + name);
     }
@@ -108,25 +115,48 @@ public final class Environment {
      * Unlike {@link #getVariable(String)}, this does not throw for undefined variables.
      */
     public JqValue findVariable(String name) {
-        JqValue val = variables.get(name);
-        if (val != null) return val;
+        if (variables != null) {
+            JqValue val = variables.get(name);
+            if (val != null) return val;
+        }
         if (parent != null) return parent.findVariable(name);
         return null;
     }
 
     public boolean hasVariable(String name) {
-        if (variables.containsKey(name)) return true;
+        if (variables != null && variables.containsKey(name)) return true;
         if (parent != null) return parent.hasVariable(name);
         return false;
     }
 
+    public boolean hasUserFunctionsOrFilters() {
+        if (hasFunctionsOrFilters) return true;
+        return parent != null && parent.hasUserFunctionsOrFilters();
+    }
+
     public void defineFunction(String name, int arity, FuncDef def) {
-        if (functions == null) functions = new HashMap<>(4);
+        hasFunctionsOrFilters = true;
+        if (functions == null) {
+            if (singleFunction == null) {
+                singleFunction = def;
+                return;
+            }
+            if (singleFunction.params().size() == arity && singleFunction.name().equals(name)) {
+                singleFunction = def;
+                return;
+            }
+            functions = new HashMap<>(4);
+            functions.put(singleFunction.name() + "/" + singleFunction.params().size(), singleFunction);
+            singleFunction = null;
+        }
         functions.put(name + "/" + arity, def);
     }
 
     public FuncDef getFunction(String name, int arity) {
-        if (functions != null) {
+        FuncDef sf = singleFunction;
+        if (sf != null) {
+            if (sf.params().size() == arity && sf.name().equals(name)) return sf;
+        } else if (functions != null) {
             FuncDef def = functions.get(name + "/" + arity);
             if (def != null) return def;
         }
@@ -135,6 +165,7 @@ public final class Environment {
     }
 
     public void setFilterArg(String name, FilterClosure closure) {
+        hasFunctionsOrFilters = true;
         if (filterArgs == null) filterArgs = new HashMap<>(4);
         filterArgs.put(name, closure);
     }

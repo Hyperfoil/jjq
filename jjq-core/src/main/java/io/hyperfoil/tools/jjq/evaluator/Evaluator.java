@@ -22,15 +22,87 @@ final class Evaluator implements ExprEvaluator {
         return eval(expr, input, new Environment());
     }
 
+    /**
+     * Single-result-optimized collector for {@link #eval(JqExpr, JqValue, Environment)}.
+     * Avoids allocating an {@link ArrayList}, {@code Object[10]} backing array, and
+     * {@code results::add} lambda for the common 0- and 1-result cases.
+     */
+    private static final class ResultCollector implements Consumer<JqValue> {
+        private JqValue first;
+        private ArrayList<JqValue> extra;
+
+        @Override
+        public void accept(JqValue value) {
+            if (first == null) {
+                first = value;
+            } else {
+                if (extra == null) {
+                    extra = new ArrayList<>(4);
+                    extra.add(first);
+                }
+                extra.add(value);
+            }
+        }
+
+        List<JqValue> toList() {
+            if (extra != null) return extra;
+            if (first != null) return List.of(first);
+            return List.of();
+        }
+    }
+
+    private static final class FirstCollector implements Consumer<JqValue> {
+        JqValue first;
+
+        @Override
+        public void accept(JqValue value) {
+            if (first == null) {
+                first = value;
+            }
+        }
+    }
+
+    private static JqValue tryEvalLeaf(JqExpr expr, JqValue input, Environment env) {
+        if (expr instanceof LiteralExpr lit) return lit.value();
+        if (expr instanceof IdentityExpr) return input;
+        if (expr instanceof DotFieldExpr df) {
+            if (input instanceof JqObject obj) return obj.get(df.field());
+            if (input instanceof JqNull) return JqNull.NULL;
+            throw new JqException("Cannot index " + input.type().jqName() + " with string (\"" + df.field() + "\")");
+        }
+        if (expr instanceof VariableRefExpr vr && !"ENV".equals(vr.name()) && !"__loc__".equals(vr.name())) {
+            return env.getVariable(vr.name());
+        }
+        return null;
+    }
+
     @Override
     public List<JqValue> eval(JqExpr expr, JqValue input, Environment env) {
-        var results = new ArrayList<JqValue>();
+        JqValue leaf = tryEvalLeaf(expr, input, env);
+        if (leaf != null) return List.of(leaf);
+        var collector = new ResultCollector();
         try {
-            eval(expr, input, env, results::add);
+            eval(expr, input, env, collector);
         } catch (EmptyException ignored) {
             // empty produces no results
         }
-        return results;
+        return collector.toList();
+    }
+
+    @Override
+    public JqValue evalFirst(JqExpr expr, JqValue input, Environment env) {
+        JqValue leaf = tryEvalLeaf(expr, input, env);
+        if (leaf != null) return leaf;
+        var collector = new FirstCollector();
+        try {
+            eval(expr, input, env, collector);
+        } catch (EmptyException ignored) {
+            // empty produces no results
+        }
+        if (collector.first == null) {
+            throw new java.util.NoSuchElementException();
+        }
+        return collector.first;
     }
 
     @Override
@@ -51,17 +123,43 @@ final class Evaluator implements ExprEvaluator {
             }
 
             case IndexExpr idx -> {
-                List<JqValue> exprs = eval(idx.expr(), input, env);
+                JqValue baseLeaf = tryEvalLeaf(idx.expr(), input, env);
+                JqValue indexLeaf = tryEvalLeaf(idx.index(), input, env);
+                if (baseLeaf != null && indexLeaf != null) {
+                    if (idx.optional()) {
+                        try {
+                            output.accept(indexValue(baseLeaf, indexLeaf));
+                        } catch (JqException | JqTypeError ignored) {
+                            // optional indexing suppresses type errors per element
+                        }
+                    } else {
+                        output.accept(indexValue(baseLeaf, indexLeaf));
+                    }
+                    break;
+                }
+                List<JqValue> exprs = baseLeaf != null ? List.of(baseLeaf) : eval(idx.expr(), input, env);
                 for (JqValue base : exprs) {
-                    for (JqValue index : eval(idx.index(), input, env)) {
+                    if (indexLeaf != null) {
                         if (idx.optional()) {
                             try {
-                                output.accept(indexValue(base, index));
+                                output.accept(indexValue(base, indexLeaf));
                             } catch (JqException | JqTypeError ignored) {
                                 // optional indexing suppresses type errors per element
                             }
                         } else {
-                            output.accept(indexValue(base, index));
+                            output.accept(indexValue(base, indexLeaf));
+                        }
+                    } else {
+                        for (JqValue index : eval(idx.index(), input, env)) {
+                            if (idx.optional()) {
+                                try {
+                                    output.accept(indexValue(base, index));
+                                } catch (JqException | JqTypeError ignored) {
+                                    // optional indexing suppresses type errors per element
+                                }
+                            } else {
+                                output.accept(indexValue(base, index));
+                            }
                         }
                     }
                 }
@@ -69,8 +167,8 @@ final class Evaluator implements ExprEvaluator {
 
             case SliceExpr sl -> {
                 for (JqValue base : eval(sl.expr(), input, env)) {
-                    JqValue fromVal = sl.from() != null ? eval(sl.from(), input, env).getFirst() : null;
-                    JqValue toVal = sl.to() != null ? eval(sl.to(), input, env).getFirst() : null;
+                    JqValue fromVal = sl.from() != null ? evalFirst(sl.from(), input, env) : null;
+                    JqValue toVal = sl.to() != null ? evalFirst(sl.to(), input, env) : null;
                     if (sl.optional()) {
                         try {
                             output.accept(sliceValue(base, fromVal, toVal));
@@ -84,19 +182,12 @@ final class Evaluator implements ExprEvaluator {
             }
 
             case IterateExpr iter -> {
-                for (JqValue base : eval(iter.expr(), input, env)) {
-                    if (base instanceof JqArray arr) {
-                        for (JqValue v : arr.arrayValue()) {
-                            output.accept(v);
-                        }
-                    } else if (base instanceof JqObject obj) {
-                        for (JqValue v : obj.objectValue().values()) {
-                            output.accept(v);
-                        }
-                    } else if (base instanceof JqNull) {
-                        throw new JqException("Cannot iterate over null (null)");
-                    } else {
-                        throw new JqException("Cannot iterate over " + base.type().jqName() + " (" + base.toJsonString() + ")");
+                JqValue baseLeaf = tryEvalLeaf(iter.expr(), input, env);
+                if (baseLeaf != null) {
+                    emitIterated(baseLeaf, output);
+                } else {
+                    for (JqValue base : eval(iter.expr(), input, env)) {
+                        emitIterated(base, output);
                     }
                 }
             }
@@ -146,68 +237,81 @@ final class Evaluator implements ExprEvaluator {
             }
 
             case NegateExpr neg -> {
-                for (JqValue v : eval(neg.expr(), input, env)) {
-                    output.accept(v.negate());
+                JqValue leaf = tryEvalLeaf(neg.expr(), input, env);
+                if (leaf != null) {
+                    output.accept(leaf.negate());
+                } else {
+                    for (JqValue v : eval(neg.expr(), input, env)) {
+                        output.accept(v.negate());
+                    }
                 }
             }
 
             case ArithmeticExpr arith -> {
-                // jq semantics: right is outer loop, left is inner (left varies faster)
-                for (JqValue right : eval(arith.right(), input, env)) {
+                JqValue rightLeaf = tryEvalLeaf(arith.right(), input, env);
+                JqValue leftLeaf = tryEvalLeaf(arith.left(), input, env);
+                if (rightLeaf != null && leftLeaf != null) {
+                    output.accept(applyArith(leftLeaf, rightLeaf, arith.op()));
+                } else if (rightLeaf != null) {
                     for (JqValue left : eval(arith.left(), input, env)) {
-                        output.accept(switch (arith.op()) {
-                            case ADD -> left.add(right);
-                            case SUB -> left.subtract(right);
-                            case MUL -> left.multiply(right);
-                            case DIV -> left.divide(right);
-                            case MOD -> left.modulo(right);
-                        });
+                        output.accept(applyArith(left, rightLeaf, arith.op()));
+                    }
+                } else {
+                    // jq semantics: right is outer loop, left is inner (left varies faster)
+                    for (JqValue right : eval(arith.right(), input, env)) {
+                        if (leftLeaf != null) {
+                            output.accept(applyArith(leftLeaf, right, arith.op()));
+                        } else {
+                            for (JqValue left : eval(arith.left(), input, env)) {
+                                output.accept(applyArith(left, right, arith.op()));
+                            }
+                        }
                     }
                 }
             }
 
             case ComparisonExpr comp -> {
-                // jq semantics: right is outer loop, left is inner (left varies faster)
-                for (JqValue right : eval(comp.right(), input, env)) {
+                JqValue rightLeaf = tryEvalLeaf(comp.right(), input, env);
+                JqValue leftLeaf = tryEvalLeaf(comp.left(), input, env);
+                if (rightLeaf != null && leftLeaf != null) {
+                    output.accept(JqBoolean.of(applyComp(leftLeaf, rightLeaf, comp.op())));
+                } else if (rightLeaf != null) {
                     for (JqValue left : eval(comp.left(), input, env)) {
-                        boolean result = switch (comp.op()) {
-                            case EQ -> left.equals(right);
-                            case NEQ -> !left.equals(right);
-                            case LT -> left.compareTo(right) < 0;
-                            case GT -> left.compareTo(right) > 0;
-                            case LE -> left.compareTo(right) <= 0;
-                            case GE -> left.compareTo(right) >= 0;
-                        };
-                        output.accept(JqBoolean.of(result));
+                        output.accept(JqBoolean.of(applyComp(left, rightLeaf, comp.op())));
+                    }
+                } else {
+                    // jq semantics: right is outer loop, left is inner (left varies faster)
+                    for (JqValue right : eval(comp.right(), input, env)) {
+                        if (leftLeaf != null) {
+                            output.accept(JqBoolean.of(applyComp(leftLeaf, right, comp.op())));
+                        } else {
+                            for (JqValue left : eval(comp.left(), input, env)) {
+                                output.accept(JqBoolean.of(applyComp(left, right, comp.op())));
+                            }
+                        }
                     }
                 }
             }
 
             case LogicalExpr logical -> {
-                for (JqValue left : eval(logical.left(), input, env)) {
-                    if (logical.op() == LogicalExpr.Op.AND) {
-                        if (left.isTruthy()) {
-                            for (JqValue right : eval(logical.right(), input, env)) {
-                                output.accept(JqBoolean.of(right.isTruthy()));
-                            }
-                        } else {
-                            output.accept(JqBoolean.FALSE);
-                        }
-                    } else { // OR
-                        if (left.isTruthy()) {
-                            output.accept(JqBoolean.TRUE);
-                        } else {
-                            for (JqValue right : eval(logical.right(), input, env)) {
-                                output.accept(JqBoolean.of(right.isTruthy()));
-                            }
-                        }
+                JqValue leftLeaf = tryEvalLeaf(logical.left(), input, env);
+                if (leftLeaf != null) {
+                    evalLogicalRight(logical, leftLeaf, input, env, output);
+                } else {
+                    for (JqValue left : eval(logical.left(), input, env)) {
+                        evalLogicalRight(logical, left, input, env, output);
                     }
                 }
             }
 
             case NotExpr not -> {
-                for (JqValue v : eval(not.expr(), input, env)) {
-                    output.accept(JqBoolean.of(!v.isTruthy()));
+                JqValue leaf = tryEvalLeaf(not.expr(), input, env);
+                if (leaf != null) {
+                    output.accept(JqBoolean.of(!leaf.isTruthy()));
+                } else {
+                    for (JqValue v : eval(not.expr(), input, env)) {
+                        output.accept(JqBoolean.of(!v.isTruthy()));
+                    }
                 }
             }
 
@@ -276,10 +380,10 @@ final class Evaluator implements ExprEvaluator {
 
             case ReduceExpr red -> {
                 var childEnv = env.child();
-                var accumulator = new JqValue[]{ eval(red.init(), input, env).getFirst() };
+                var accumulator = new JqValue[]{ evalFirst(red.init(), input, env) };
                 eval(red.source(), input, env, val -> {
                     childEnv.setVariable(red.variable(), val);
-                    accumulator[0] = eval(red.update(), accumulator[0], childEnv).getFirst();
+                    accumulator[0] = evalFirst(red.update(), accumulator[0], childEnv);
                 });
                 output.accept(accumulator[0]);
             }
@@ -290,7 +394,7 @@ final class Evaluator implements ExprEvaluator {
                     var accumulator = new JqValue[]{ initVal };
                     eval(fe.source(), input, env, val -> {
                         childEnv.setVariable(fe.variable(), val);
-                        accumulator[0] = eval(fe.update(), accumulator[0], childEnv).getFirst();
+                        accumulator[0] = evalFirst(fe.update(), accumulator[0], childEnv);
                         if (fe.extract() != null) {
                             eval(fe.extract(), accumulator[0], childEnv, output);
                         } else {
@@ -424,30 +528,105 @@ final class Evaluator implements ExprEvaluator {
         }
     }
 
-    private void evalFuncCall(FuncCallExpr fc, JqValue input, Environment env, Consumer<JqValue> output) {
-        // Zero-arg call might be a filter argument reference
-        if (fc.args().isEmpty()) {
-            Environment.FilterClosure filterArg = env.getFilterArg(fc.name());
-            if (filterArg != null) {
-                // Evaluate the captured filter expression with the current input
-                // but use the captured environment for variable lookups
-                var mergedEnv = filterArg.capturedEnv().child();
-                eval(filterArg.expr(), input, mergedEnv, output);
-                return;
+    private static void emitIterated(JqValue base, Consumer<JqValue> output) {
+        if (base instanceof JqArray arr) {
+            int n = arr.size();
+            for (int i = 0; i < n; i++) {
+                output.accept(arr.elementAt(i));
+            }
+        } else if (base instanceof JqObject obj) {
+            for (JqValue v : obj.valuesAsList()) {
+                output.accept(v);
+            }
+        } else if (base instanceof JqNull) {
+            throw new JqException("Cannot iterate over null (null)");
+        } else {
+            throw new JqException("Cannot iterate over " + base.type().jqName() + " (" + base.toJsonString() + ")");
+        }
+    }
+
+    private static JqValue applyArith(JqValue left, JqValue right, ArithmeticExpr.Op op) {
+        return switch (op) {
+            case ADD -> left.add(right);
+            case SUB -> left.subtract(right);
+            case MUL -> left.multiply(right);
+            case DIV -> left.divide(right);
+            case MOD -> left.modulo(right);
+        };
+    }
+
+    private static boolean applyComp(JqValue left, JqValue right, ComparisonExpr.Op op) {
+        return switch (op) {
+            case EQ -> left.equals(right);
+            case NEQ -> !left.equals(right);
+            case LT -> left.compareTo(right) < 0;
+            case GT -> left.compareTo(right) > 0;
+            case LE -> left.compareTo(right) <= 0;
+            case GE -> left.compareTo(right) >= 0;
+        };
+    }
+
+    private void evalLogicalRight(LogicalExpr logical, JqValue left, JqValue input,
+                                  Environment env, Consumer<JqValue> output) {
+        if (logical.op() == LogicalExpr.Op.AND) {
+            if (left.isTruthy()) {
+                JqValue rightLeaf = tryEvalLeaf(logical.right(), input, env);
+                if (rightLeaf != null) {
+                    output.accept(JqBoolean.of(rightLeaf.isTruthy()));
+                } else {
+                    try {
+                        eval(logical.right(), input, env, right -> output.accept(JqBoolean.of(right.isTruthy())));
+                    } catch (EmptyException ignored) {
+                        // empty produces no outputs
+                    }
+                }
+            } else {
+                output.accept(JqBoolean.FALSE);
+            }
+        } else { // OR
+            if (left.isTruthy()) {
+                output.accept(JqBoolean.TRUE);
+            } else {
+                JqValue rightLeaf = tryEvalLeaf(logical.right(), input, env);
+                if (rightLeaf != null) {
+                    output.accept(JqBoolean.of(rightLeaf.isTruthy()));
+                } else {
+                    try {
+                        eval(logical.right(), input, env, right -> output.accept(JqBoolean.of(right.isTruthy())));
+                    } catch (EmptyException ignored) {
+                        // empty produces no outputs
+                    }
+                }
             }
         }
+    }
 
-        // Check user-defined functions
-        Environment.FuncDef funcDef = env.getFunction(fc.name(), fc.args().size());
-        if (funcDef != null) {
-            var callEnv = funcDef.closureEnv().child();
-            for (int i = 0; i < funcDef.params().size(); i++) {
-                // jq functions pass filters as arguments (closures), not values
-                callEnv.setFilterArg(funcDef.params().get(i),
-                        new Environment.FilterClosure(fc.args().get(i), env));
+    private void evalFuncCall(FuncCallExpr fc, JqValue input, Environment env, Consumer<JqValue> output) {
+        if (env != Environment.EMPTY && env.hasUserFunctionsOrFilters()) {
+            // Zero-arg call might be a filter argument reference
+            if (fc.args().isEmpty()) {
+                Environment.FilterClosure filterArg = env.getFilterArg(fc.name());
+                if (filterArg != null) {
+                    // Evaluate the captured filter expression with the current input
+                    // but use the captured environment for variable lookups
+                    var mergedEnv = filterArg.capturedEnv().child();
+                    eval(filterArg.expr(), input, mergedEnv, output);
+                    return;
+                }
             }
-            eval(funcDef.body(), input, callEnv, output);
-            return;
+
+            // Check user-defined functions
+            Environment.FuncDef funcDef = env.getFunction(fc.name(), fc.args().size());
+            if (funcDef != null) {
+                var callEnv = funcDef.closureEnv().child();
+                for (int i = 0; i < funcDef.params().size(); i++) {
+                    // jq functions pass filters as arguments (closures), not values
+                    callEnv.setFilterArg(funcDef.params().get(i),
+                            new Environment.FilterClosure(fc.args().get(i), env));
+                }
+                eval(funcDef.body(), input, callEnv, output);
+                return;
+            }
         }
 
         // Check builtins

@@ -606,4 +606,124 @@ class VirtualMachineTest {
                     vmOne("[.[] | . * 2]", "[9223372036854775807]").toJsonString());
         }
     }
+
+    @Nested
+    class NativeFilterAndCallOptimizations {
+        @Test void nativeHasStartsWithEndsWithOpcodesAndSemantics() {
+            String hasAsm = JqProgram.compile(".a | has(\"k\")").getBytecode().disassemble();
+            assertTrue(hasAsm.contains("BUILTIN_HAS"), hasAsm);
+            assertFalse(hasAsm.contains("CALL_FUNC"), hasAsm);
+            assertFalse(hasAsm.contains("SET_INPUT"), hasAsm);
+
+            String swAsm = JqProgram.compile(".a | startswith(\"pre\")").getBytecode().disassemble();
+            assertTrue(swAsm.contains("BUILTIN_STARTSWITH"), swAsm);
+            assertFalse(swAsm.contains("CALL_FUNC"), swAsm);
+            assertFalse(swAsm.contains("SET_INPUT"), swAsm);
+
+            String ewAsm = JqProgram.compile(".a | endswith(\"suf\")").getBytecode().disassemble();
+            assertTrue(ewAsm.contains("BUILTIN_ENDSWITH"), ewAsm);
+            assertFalse(ewAsm.contains("CALL_FUNC"), ewAsm);
+            assertFalse(ewAsm.contains("SET_INPUT"), ewAsm);
+
+            assertEquals(JqBoolean.TRUE, vmOne("has(\"a\")", "{\"a\":null}"));
+            assertEquals(JqBoolean.FALSE, vmOne("has(\"b\")", "{\"a\":null}"));
+            assertEquals(JqBoolean.TRUE, vmOne("has(1)", "[10,20]"));
+            assertEquals(JqBoolean.FALSE, vmOne("has(2)", "[10,20]"));
+            assertEquals(JqBoolean.FALSE, vmOne("has(-1)", "[10,20]"));
+            assertEquals(JqBoolean.FALSE, vmOne("has(4294967296)", "[10,20]"));
+            assertEquals(List.of(JqBoolean.TRUE, JqBoolean.FALSE), vm("has(\"a\", \"z\")", "{\"a\":1}"));
+            assertTrue(vm("has(empty)", "{\"a\":1}").isEmpty());
+            assertThrows(RuntimeException.class, () -> vm("has(\"a\")", "42"));
+
+            assertEquals(JqBoolean.TRUE, vmOne(".p as $p | .s | startswith($p)", "{\"s\":\"hello\",\"p\":\"he\"}"));
+            assertEquals(JqBoolean.FALSE, vmOne(".p as $p | .s | endswith($p)", "{\"s\":\"hello\",\"p\":\"he\"}"));
+            assertEquals(JqBoolean.TRUE, vmOne(".s | endswith(\"lo\")", "{\"s\":\"hello\"}"));
+            assertThrows(RuntimeException.class, () -> vm("startswith(\"a\")", "42"));
+            assertThrows(RuntimeException.class, () -> vm("endswith(\"a\")", "42"));
+        }
+
+        @Test void deferredJqStringStartsWithAndEndsWithEdgeCases() {
+            String json = "{\"ascii\":\"cpu.util.avg\",\"utf8\":\"café-日本語-🚀\",\"esc\":\"a\\nb\\tc\",\"empty\":\"\"}";
+            JqDocument doc = JqValues.parseDocument(json.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+
+            assertEquals(JqBoolean.TRUE, JqProgram.compile(".ascii | startswith(\"cpu.\")").apply(doc));
+            assertEquals(JqBoolean.FALSE, JqProgram.compile(".ascii | startswith(\"mem.\")").apply(doc));
+            assertEquals(JqBoolean.TRUE, JqProgram.compile(".ascii | endswith(\".avg\")").apply(doc));
+            assertEquals(JqBoolean.FALSE, JqProgram.compile(".ascii | endswith(\".p99\")").apply(doc));
+            assertEquals(JqBoolean.TRUE, JqProgram.compile(".ascii | startswith(\"\")").apply(doc));
+            assertEquals(JqBoolean.TRUE, JqProgram.compile(".ascii | endswith(\"\")").apply(doc));
+            assertEquals(JqBoolean.FALSE, JqProgram.compile(".empty | startswith(\"a\")").apply(doc));
+            assertEquals(JqBoolean.FALSE, JqProgram.compile(".empty | endswith(\"a\")").apply(doc));
+
+            // Multi-byte UTF-8 and ASCII prefixes/suffixes on multi-byte deferred strings
+            assertEquals(JqBoolean.TRUE, JqProgram.compile(".utf8 | startswith(\"caf\")").apply(doc));
+            assertEquals(JqBoolean.TRUE, JqProgram.compile(".utf8 | startswith(\"café\")").apply(doc));
+            assertEquals(JqBoolean.FALSE, JqProgram.compile(".utf8 | startswith(\"cafè\")").apply(doc));
+            assertEquals(JqBoolean.TRUE, JqProgram.compile(".utf8 | endswith(\"🚀\")").apply(doc));
+            assertEquals(JqBoolean.FALSE, JqProgram.compile(".utf8 | endswith(\"a\")").apply(doc));
+            assertEquals(JqBoolean.FALSE, JqProgram.compile(".utf8 | endswith(\"é\")").apply(doc));
+
+            // Escaped deferred string must decode before checking
+            assertEquals(JqBoolean.TRUE, JqProgram.compile(".esc | startswith(\"a\\n\")").apply(doc));
+            assertEquals(JqBoolean.TRUE, JqProgram.compile(".esc | endswith(\"\\tc\")").apply(doc));
+            assertEquals(JqBoolean.FALSE, JqProgram.compile(".esc | startswith(\"a\\\\n\")").apply(doc));
+        }
+
+        @Test void selectWithInputModifyingAndGeneratorConditions() {
+            // Generator inside input-modifying select condition + downstream stack reuse
+            String data = "[{\"name\":\"hit\",\"arr\":[{\"v\":0},{\"v\":1},{\"v\":1}]},{\"name\":\"miss\",\"arr\":[{\"v\":0}]}]";
+            assertEquals(List.of(JqString.of("hit"), JqString.of("hit")),
+                    vm(".[] | select(.arr[] | .v == 1) | .name", data));
+
+            // Nested select with input-modifying conditions
+            String nested = "[{\"id\":1,\"a\":{\"b\":1,\"c\":2}},{\"id\":2,\"a\":{\"b\":0,\"c\":2}},{\"id\":3,\"a\":{\"b\":1,\"c\":3}}]";
+            assertEquals(JqValues.parse("[1]"),
+                    vmOne("[.[] | select((.a | select(.b == 1)) | .c == 2) | .id]", nested));
+
+            // Collect-select-iterate fuses right-associative pipes (including modifiesInput cond & LOAD_VAR)
+            String selAsm = JqProgram.compile("[.[] | select(.meta | .env == \"prod\" and .score > 40) | .id]")
+                    .getBytecode().disassemble();
+            assertTrue(selAsm.contains("COLLECT_SELECT_ITERATE"), selAsm);
+            assertFalse(selAsm.contains("CALL_FUNC"), selAsm);
+
+            String items = "[{\"id\":1,\"meta\":{\"env\":\"prod\",\"score\":50}},{\"id\":2,\"meta\":{\"env\":\"dev\",\"score\":90}}]";
+            assertEquals(JqValues.parse("[1]"),
+                    vmOne("[.[] | select(.meta | .env == \"prod\" and .score > 40) | .id]", items));
+
+            // External variable in fused COLLECT_SELECT_ITERATE (LOAD_VAR inside collectIterateBody)
+            var env = io.hyperfoil.tools.jjq.evaluator.Environment.withVariables(
+                    java.util.Map.of("target", JqString.of("prod")));
+            var progVar = JqProgram.compile("[.[] | select(.meta.env == $target) | .id]");
+            assertEquals(JqValues.parse("[1]"), progVar.apply(JqValues.parse(items), env));
+
+            // Object iteration in COLLECT_SELECT_ITERATE matches jq semantics
+            assertEquals(JqValues.parse("[10]"),
+                    vmOne("[.[] | select(.k == 1) | .v]", "{\"a\":{\"k\":1,\"v\":10},\"b\":{\"k\":2,\"v\":20}}"));
+        }
+
+        @Test void callFuncMultiOutputErrorRecoveryAndUserDefShadowing() {
+            // Multi-output CALL_FUNC (exercises subExprFirst + subExprExtra backtracking)
+            assertEquals(List.of(JqNumber.of(0), JqNumber.of(1), JqNumber.of(2)),
+                    vm("range(3)", "null"));
+            assertEquals(JqValues.parse("[10,11,12]"),
+                    vmOne("[range(3) | . + 10]", "null"));
+
+            // Partial output followed by error inside try-catch must not leak stale subExpr state
+            assertEquals(JqValues.parse("[0,\"caught\",[0,1]]"),
+                    vmOne("[(try (range(2) | if . == 1 then error(\"boom\") else . end) catch \"caught\"), [range(2)]]", "null"));
+
+            // User-defined functions (singleFunction slot and multi-function HashMap promotion)
+            assertEquals(JqValues.parse("[4,6]"),
+                    vmOne("def dbl: . * 2; def keep: select(. > 1); [.[] | keep | dbl]", "[1,2,3]"));
+            // User-defined function shadowing a builtin inside Environment
+            var customEnv = new io.hyperfoil.tools.jjq.evaluator.Environment();
+            customEnv.defineFunction("ltrimstr", 1, new io.hyperfoil.tools.jjq.evaluator.Environment.FuncDef(
+                    "ltrimstr", List.of("x"), new io.hyperfoil.tools.jjq.ast.JqExpr.LiteralExpr(JqString.of("shadowed")), customEnv));
+            var prog = JqProgram.compile("ltrimstr(\"a\")");
+            assertEquals(JqString.of("bc"), prog.apply(JqString.of("abc")));
+            assertEquals(JqString.of("shadowed"), prog.apply(JqString.of("abc"), customEnv));
+            // Subsequent call without shadowing still works
+            assertEquals(JqString.of("bc"), prog.apply(JqString.of("abc")));
+        }
+    }
 }

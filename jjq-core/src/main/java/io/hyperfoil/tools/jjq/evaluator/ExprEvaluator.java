@@ -24,6 +24,14 @@ public interface ExprEvaluator {
     /** Evaluate an expression and stream results to a consumer. */
     void eval(JqExpr expr, JqValue input, Environment env, Consumer<JqValue> output);
 
+    /**
+     * Evaluate an expression and return its first result, throwing
+     * {@link java.util.NoSuchElementException} if it produces no outputs.
+     */
+    default JqValue evalFirst(JqExpr expr, JqValue input, Environment env) {
+        return eval(expr, input, env).getFirst();
+    }
+
     /** Update a value at the given path expression. */
     JqValue updatePath(JqExpr pathExpr, JqValue input, Environment env,
                        Function<List<JqValue>, List<JqValue>> updater);

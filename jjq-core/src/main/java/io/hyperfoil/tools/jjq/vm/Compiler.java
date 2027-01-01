@@ -121,11 +121,35 @@ public final class Compiler {
             }
 
             case PipeExpr pipe -> {
-                // Optimization: .a.b -> DOT_FIELD2 (single instruction)
+                // Optimization: .a.b -> DOT_FIELD2 (single instruction, preserves input)
                 if (pipe.left() instanceof DotFieldExpr df1 && pipe.right() instanceof DotFieldExpr df2) {
                     emit(LOAD_INPUT);
                     emit(Opcode.DOT_FIELD2, addName(df1.field()), addName(df2.field()));
                     break;
+                }
+                // Stack-piped RHS (does not read input register — avoids SET_INPUT):
+                if (pipe.right() instanceof DotFieldExpr df) {
+                    compileExpr(pipe.left());
+                    emit(DOT_FIELD, addName(df.field()));
+                    break;
+                }
+                if (pipe.right() instanceof FuncCallExpr fc) {
+                    if (fc.args().isEmpty()) {
+                        int inlined = inlineBuiltin(fc.name());
+                        if (inlined >= 0) {
+                            compileExpr(pipe.left());
+                            emit(inlined);
+                            break;
+                        }
+                    } else if (fc.args().size() == 1 && fc.args().getFirst() instanceof LiteralExpr) {
+                        int inlined1 = inlineBuiltin1(fc.name());
+                        if (inlined1 >= 0) {
+                            compileExpr(pipe.left());
+                            emitBuiltin1Arg(inlined1, fc.args().getFirst());
+                            emit(inlined1);
+                            break;
+                        }
+                    }
                 }
                 compileExpr(pipe.left());
                 emit(SET_INPUT);
@@ -413,16 +437,40 @@ public final class Compiler {
                         break;
                     }
                 }
-                // Native select(cond): condition ? pass-through : backtrack
-                if ("select".equals(fc.name()) && fc.args().size() == 1) {
-                    JqExpr cond = fc.args().getFirst();
-                    if (!modifiesInput(cond)) {
-                        compileExpr(cond);
-                        int jumpTrue = emitPlaceholder(JUMP_IF_TRUE);
-                        emit(BACKTRACK);
-                        patch(jumpTrue, currentPc());
-                        emit(LOAD_INPUT);
-                        break;
+                // Inline common 1-arg builtins (has, startswith, endswith) and native select(cond)
+                if (fc.args().size() == 1) {
+                    int inlined1 = inlineBuiltin1(fc.name());
+                    if (inlined1 >= 0) {
+                        JqExpr arg = fc.args().getFirst();
+                        if (!modifiesInput(arg) && !containsGenerator(arg)) {
+                            emit(LOAD_INPUT);
+                            emitBuiltin1Arg(inlined1, arg);
+                            emit(inlined1);
+                            break;
+                        }
+                    }
+                    // Native select(cond): condition ? pass-through : backtrack
+                    if ("select".equals(fc.name())) {
+                        JqExpr cond = fc.args().getFirst();
+                        if (!modifiesInput(cond)) {
+                            compileExpr(cond);
+                            int jumpTrue = emitPlaceholder(JUMP_IF_TRUE);
+                            emit(BACKTRACK);
+                            patch(jumpTrue, currentPc());
+                            emit(LOAD_INPUT);
+                            break;
+                        } else if (!bodyUsesTreeWalker(cond)) {
+                            int origSlot = nextVarSlot++;
+                            emit(LOAD_INPUT);
+                            emit(STORE_SLOT, origSlot);
+                            compileExpr(cond);
+                            int jumpTrue = emitPlaceholder(JUMP_IF_TRUE);
+                            emit(BACKTRACK);
+                            patch(jumpTrue, currentPc());
+                            emit(LOAD_SLOT, origSlot);
+                            emit(SET_INPUT_PEEK);
+                            break;
+                        }
                     }
                 }
                 int ci = addCallInfo(fc.name(), fc.args().size(), fc.args());
@@ -565,28 +613,32 @@ public final class Compiler {
      *   <li>{@code PipeExpr(PipeExpr(...IterateExpr(source), a), b)} — left-associative chain</li>
      * </ul>
      */
+    private static void flattenPipe(JqExpr expr, List<JqExpr> out) {
+        if (expr instanceof PipeExpr pipe) {
+            flattenPipe(pipe.left(), out);
+            flattenPipe(pipe.right(), out);
+        } else {
+            out.add(expr);
+        }
+    }
+
     private boolean tryEmitCollectIterate(ArrayConstructExpr arr) {
         JqExpr body = arr.body();
         if (!(body instanceof PipeExpr)) return false;
 
-        // Walk left through the pipe chain to find the IterateExpr and collect the body parts
-        JqExpr iterSource = null;
-        var bodyParts = new ArrayList<JqExpr>();
-        JqExpr current = body;
-        while (current instanceof PipeExpr pipe) {
-            bodyParts.addFirst(pipe.right());
-            current = pipe.left();
-        }
-        if (current instanceof IterateExpr iter) {
-            iterSource = iter.expr();
-        }
-        if (iterSource == null) return false;
+        // Flatten left- and right-associative pipe chains so both [.[] | a | b]
+        // and [.field[].a.b] find the root IterateExpr.
+        var stages = new ArrayList<JqExpr>();
+        flattenPipe(body, stages);
+        if (stages.size() < 2 || !(stages.getFirst() instanceof IterateExpr iter)) return false;
+        JqExpr iterSource = iter.expr();
+        List<JqExpr> bodyParts = stages.subList(1, stages.size());
 
         // Source must be single-output and not contain generators
         if (!isSingleOutputExpr(iterSource) || containsGenerator(iterSource)) return false;
-        // All body parts must be single-output
+        // All body parts must be single-output and bytecode-only
         for (var part : bodyParts) {
-            if (!isSingleOutputExpr(part)) return false;
+            if (!isSingleOutputExpr(part) || bodyUsesTreeWalker(part)) return false;
         }
 
         // Single field-access body: [.src[] | .field] or [.src[] | .["field"]]
@@ -611,10 +663,11 @@ public final class Compiler {
         int collectPc = currentPc();
         emitPlaceholder(COLLECT_ITERATE); // will patch with body length
         int bodyStart = currentPc();
-        // Reconstruct and compile the body as a right-associative pipe chain
-        JqExpr mapBody = bodyParts.getLast();
-        for (int i = bodyParts.size() - 2; i >= 0; i--) {
-            mapBody = new PipeExpr(bodyParts.get(i), mapBody, null);
+        // Reconstruct and compile the body as a left-associative pipe chain so
+        // (.a, .b) collapses into DOT_FIELD2 (.a.b).
+        JqExpr mapBody = bodyParts.getFirst();
+        for (int i = 1; i < bodyParts.size(); i++) {
+            mapBody = new PipeExpr(mapBody, bodyParts.get(i), null);
         }
         compileExpr(mapBody);
         int bodyLen = currentPc() - bodyStart;
@@ -626,30 +679,24 @@ public final class Compiler {
      * Try to emit a fused COLLECT_SELECT_ITERATE for [.[] | select(cond) | expr]
      * or [.field[] | select(cond) | expr].
      * <p>
-     * Walks left through the pipe chain to find the IterateExpr, then locates the
+     * Flattens the pipe chain to find the IterateExpr, then locates the
      * select() call and treats everything after it as the map expression.
      */
     private boolean tryEmitCollectSelectIterate(ArrayConstructExpr arr) {
         JqExpr body = arr.body();
         if (!(body instanceof PipeExpr)) return false;
 
-        // Walk left through the pipe chain to flatten it
-        var parts = new ArrayList<JqExpr>();
-        JqExpr current = body;
-        while (current instanceof PipeExpr pipe) {
-            parts.addFirst(pipe.right());
-            current = pipe.left();
-        }
-        // current should now be the IterateExpr
-        if (!(current instanceof IterateExpr iter)) return false;
+        // Flatten left- and right-associative pipe chains
+        var stages = new ArrayList<JqExpr>();
+        flattenPipe(body, stages);
+        if (stages.size() < 3 || !(stages.getFirst() instanceof IterateExpr iter)) return false;
         JqExpr iterSource = iter.expr();
 
         // Source must be single-output and not contain generators
         if (!isSingleOutputExpr(iterSource) || containsGenerator(iterSource)) return false;
 
-        // Find the select() call in parts — it should be the first part
-        if (parts.isEmpty()) return false;
-        JqExpr firstPart = parts.getFirst();
+        // First stage after IterateExpr must be select(cond)
+        JqExpr firstPart = stages.get(1);
         if (!(firstPart instanceof FuncCallExpr selectCall)
                 || !"select".equals(selectCall.name()) || selectCall.args().size() != 1) {
             return false;
@@ -657,30 +704,35 @@ public final class Compiler {
         JqExpr cond = selectCall.args().getFirst();
 
         // Everything after select is the map expression
-        if (parts.size() < 2) return false; // need at least select + one more part
-        JqExpr mapExpr;
-        if (parts.size() == 2) {
-            mapExpr = parts.get(1);
-        } else {
-            // Rebuild as right-associative pipe chain
-            mapExpr = parts.getLast();
-            for (int i = parts.size() - 2; i >= 1; i--) {
-                mapExpr = new PipeExpr(parts.get(i), mapExpr, null);
-            }
+        JqExpr mapExpr = stages.get(2);
+        for (int i = 3; i < stages.size(); i++) {
+            mapExpr = new PipeExpr(mapExpr, stages.get(i), null);
         }
 
-        // Both condition and map expression must be single-output and not modify input
-        if (!isSingleOutputExpr(cond) || modifiesInput(cond)) return false;
-        if (!isSingleOutputExpr(mapExpr) || modifiesInput(mapExpr)) return false;
+        // Both condition and map expression must be single-output and bytecode-only
+        if (!isSingleOutputExpr(cond) || bodyUsesTreeWalker(cond)) return false;
+        if (!isSingleOutputExpr(mapExpr) || modifiesInput(mapExpr) || bodyUsesTreeWalker(mapExpr)) return false;
 
-        // Emit: <source bytecode>, COLLECT_SELECT_ITERATE <bodyLen>, <cond bytecode>, JUMP_IF_FALSE <skip>, <mapExpr bytecode>
+        boolean condModifiesInput = modifiesInput(cond);
+
+        // Emit: <source bytecode>, COLLECT_SELECT_ITERATE <bodyLen>, [save input], <cond bytecode>, JUMP_IF_FALSE <skip>, [restore input], <mapExpr bytecode>
         compileExpr(iterSource);
         int collectPc = currentPc();
         emitPlaceholder(COLLECT_SELECT_ITERATE);
         int bodyStart = currentPc();
+        int origSlot = -1;
+        if (condModifiesInput) {
+            origSlot = nextVarSlot++;
+            emit(LOAD_INPUT);
+            emit(STORE_SLOT, origSlot);
+        }
         // Compile condition
         compileExpr(cond);
         int jumpFalsePc = emitPlaceholder(JUMP_IF_FALSE);
+        if (condModifiesInput) {
+            emit(LOAD_SLOT, origSlot);
+            emit(SET_INPUT);
+        }
         // Compile map expression
         compileExpr(mapExpr);
         int bodyLen = currentPc() - bodyStart;
@@ -735,8 +787,11 @@ public final class Compiler {
             case ComparisonExpr c -> isSingleOutputExpr(c.left()) && isSingleOutputExpr(c.right());
             case LogicalExpr l -> isSingleOutputExpr(l.left()) && isSingleOutputExpr(l.right());
             case NotExpr n -> isSingleOutputExpr(n.expr());
-            case FuncCallExpr fc -> fc.args().isEmpty() && inlineBuiltin(fc.name()) >= 0
-                    && !isFilterBuiltin(fc.name());
+            case FuncCallExpr fc -> (fc.args().isEmpty() && inlineBuiltin(fc.name()) >= 0
+                    && !isFilterBuiltin(fc.name()))
+                    || (fc.args().size() == 1 && inlineBuiltin1(fc.name()) >= 0
+                    && !modifiesInput(fc.args().getFirst())
+                    && isSingleOutputExpr(fc.args().getFirst()));
             case ObjectConstructExpr obj -> {
                 boolean allSingle = true;
                 for (var entry : obj.entries()) {
@@ -813,7 +868,19 @@ public final class Compiler {
                     || bodyUsesTreeWalker(l.left()) || bodyUsesTreeWalker(l.right());
             case ReduceExpr r -> bodyUsesTreeWalker(r.source()) || bodyUsesTreeWalker(r.init()) || bodyUsesTreeWalker(r.update());
             case VariableBindExpr vb -> bodyUsesTreeWalker(vb.expr()) || bodyUsesTreeWalker(vb.body());
-            case FuncCallExpr fc -> fc.args().isEmpty() && inlineBuiltin(fc.name()) >= 0 ? false : true;
+            case FuncCallExpr fc -> {
+                if (fc.args().isEmpty() && inlineBuiltin(fc.name()) >= 0) yield false;
+                if (fc.args().size() == 1) {
+                    JqExpr arg = fc.args().getFirst();
+                    if (inlineBuiltin1(fc.name()) >= 0 && !modifiesInput(arg) && !containsGenerator(arg)) {
+                        yield bodyUsesTreeWalker(arg);
+                    }
+                    if ("select".equals(fc.name())) {
+                        yield bodyUsesTreeWalker(arg);
+                    }
+                }
+                yield true;
+            }
             case TryCatchExpr tc -> bodyUsesTreeWalker(tc.tryExpr()) || (tc.catchExpr() != null && bodyUsesTreeWalker(tc.catchExpr()));
             case AlternativeExpr a -> !isSingleOutputExpr(a.left()) || !isSingleOutputExpr(a.right())
                     || modifiesInput(a.left()) || modifiesInput(a.right())
@@ -948,6 +1015,33 @@ public final class Compiler {
         };
     }
 
+    private int inlineBuiltin1(String name) {
+        return switch (name) {
+            case "has" -> BUILTIN_HAS;
+            case "startswith" -> BUILTIN_STARTSWITH;
+            case "endswith" -> BUILTIN_ENDSWITH;
+            default -> -1;
+        };
+    }
+
+    private boolean isStackPipeRight(JqExpr right) {
+        if (right instanceof DotFieldExpr) return true;
+        if (right instanceof FuncCallExpr fc) {
+            if (fc.args().isEmpty() && inlineBuiltin(fc.name()) >= 0) return true;
+            if (fc.args().size() == 1 && inlineBuiltin1(fc.name()) >= 0
+                    && fc.args().getFirst() instanceof LiteralExpr) return true;
+        }
+        return false;
+    }
+
+    private void emitBuiltin1Arg(int op, JqExpr arg) {
+        if (op == BUILTIN_HAS && arg instanceof LiteralExpr lit && lit.value() instanceof JqString s) {
+            emit(PUSH_CONST, addConstant(JqString.of(JqValues.internFieldName(s.stringValue()))));
+        } else {
+            compileExpr(arg);
+        }
+    }
+
     /** Builtins that can produce 0 outputs (filters) — not safe for COLLECT_ITERATE single-output path */
     private boolean isFilterBuiltin(String name) {
         return "values".equals(name) || "empty".equals(name);
@@ -962,7 +1056,14 @@ public final class Compiler {
             case ComparisonExpr c -> containsGenerator(c.left()) || containsGenerator(c.right());
             case IndexExpr i -> containsGenerator(i.expr()) || containsGenerator(i.index());
             // Function calls may produce multiple outputs (range, recurse, etc.)
-            case FuncCallExpr fc -> !fc.args().isEmpty() || isMultiOutputBuiltin(fc.name());
+            case FuncCallExpr fc -> {
+                if (fc.args().isEmpty()) yield isMultiOutputBuiltin(fc.name());
+                if (fc.args().size() == 1 && inlineBuiltin1(fc.name()) >= 0) {
+                    JqExpr arg = fc.args().getFirst();
+                    yield modifiesInput(arg) || !isSingleOutputExpr(arg) || containsGenerator(arg);
+                }
+                yield true;
+            }
             case PipeExpr p -> containsGenerator(p.left()) || containsGenerator(p.right());
             case IfExpr i -> {
                 if (containsGenerator(i.condition()) || containsGenerator(i.thenBranch())
@@ -1000,7 +1101,14 @@ public final class Compiler {
             case ComparisonExpr c -> modifiesInput(c.left()) || modifiesInput(c.right());
             case LogicalExpr l -> modifiesInput(l.left()) || modifiesInput(l.right());
             case NotExpr n -> modifiesInput(n.expr());
-            case FuncCallExpr fc -> !fc.args().isEmpty(); // no-arg builtins don't modify input
+            case FuncCallExpr fc -> {
+                if (fc.args().isEmpty()) yield false;
+                if (fc.args().size() == 1) {
+                    if ("select".equals(fc.name())) yield false;
+                    if (inlineBuiltin1(fc.name()) >= 0) yield modifiesInput(fc.args().getFirst());
+                }
+                yield true;
+            }
             case ArrayConstructExpr a -> a.body() != null && modifiesInput(a.body());
             case ObjectConstructExpr obj -> {
                 boolean modifies = false;
@@ -1018,7 +1126,7 @@ public final class Compiler {
                 }
                 yield modifies;
             }
-            case PipeExpr _ -> true;
+            case PipeExpr p -> isStackPipeRight(p.right()) ? modifiesInput(p.left()) : true;
             default -> true;
         };
     }

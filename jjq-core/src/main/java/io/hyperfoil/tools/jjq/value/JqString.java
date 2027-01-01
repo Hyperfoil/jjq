@@ -130,6 +130,66 @@ public final class JqString implements JqValue {
         return v;
     }
 
+    /**
+     * Returns true if this string starts with {@code prefix}, checking clean
+     * deferred UTF-8 bytes directly for ASCII prefixes without materializing a
+     * Java {@code String}.
+     */
+    public boolean startsWith(String prefix) {
+        String v = value;
+        if (v != null) {
+            return v.startsWith(prefix);
+        }
+        byte[] src = source;
+        if (src != null && (hasEscapes & FLAG_HAS_ESCAPES) == 0) {
+            int plen = prefix.length();
+            if (plen == 0) return true;
+            if (end - start < plen) return false;
+            int s = start;
+            for (int i = 0; i < plen; i++) {
+                char c = prefix.charAt(i);
+                if (c >= 0x80) {
+                    return stringValue().startsWith(prefix);
+                }
+                if (src[s + i] != (byte) c) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        return stringValue().startsWith(prefix);
+    }
+
+    /**
+     * Returns true if this string ends with {@code suffix}, checking clean
+     * deferred UTF-8 bytes directly for ASCII suffixes without materializing a
+     * Java {@code String}.
+     */
+    public boolean endsWith(String suffix) {
+        String v = value;
+        if (v != null) {
+            return v.endsWith(suffix);
+        }
+        byte[] src = source;
+        if (src != null && (hasEscapes & FLAG_HAS_ESCAPES) == 0) {
+            int slen = suffix.length();
+            if (slen == 0) return true;
+            int offset = end - slen;
+            if (offset < start) return false;
+            for (int i = slen - 1; i >= 0; i--) {
+                char c = suffix.charAt(i);
+                if (c >= 0x80) {
+                    return stringValue().endsWith(suffix);
+                }
+                if (src[offset + i] != (byte) c) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        return stringValue().endsWith(suffix);
+    }
+
     private String materialize() {
         byte[] bytes = source;
         if (bytes != null) {

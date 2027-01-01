@@ -468,6 +468,27 @@
     with endpoint-first `asciiTailEqual` (0 calls in loop, 0 13-local spills, 0 per-byte
     `String` header/coder reloads; lazy lookups `-25.0%` on `h5m`, `-34.3%` on 22–30 B keys,
     `-12.9%` on warm Twitter; standalone `-XX:CompileCommand=dontinline` `-22.7%` to `-29.1%`).
+- `jjq-core`: eliminated `BuiltinRegistry.get` string allocation, `VirtualMachine` →
+  `Evaluator` per-call `ArrayList`/`Object[10]`/lambda allocations, and tree-walker fallbacks
+  for common filter builtins (#383):
+  - Indexed arities `0..3` in `BuiltinRegistry.byArity[]` (zero `String` concatenation or
+    rehashing, `null`-name guard, monotonic `version()` for VM call-cache invalidation) and
+    added a `singleFunction` fast slot + lazy `variables` map in `Environment` (`regGet`
+    `-78.5%`, 4.7× faster).
+  - Replaced per-call `Evaluator.eval(...)` list allocation in `VirtualMachine.evalSubExpr` /
+    `CALL_FUNC` with reusable `subExprFirst`/`subExprExtra`/`subExprCollector` plus a per-VM
+    version-validated `resolvedCalls[]` builtin cache, added `ExprEvaluator.evalFirst` with
+    zero-alloc `tryEvalLeaf` fast paths and `Evaluator.ResultCollector`, and added
+    literal/streaming fast paths in hot builtins (`callBuiltin` `-48.3%`, `evalAst` `-48.0%`).
+  - Added native `BUILTIN_HAS`, `BUILTIN_STARTSWITH`, and `BUILTIN_ENDSWITH` opcodes,
+    zero-allocation deferred ASCII `JqString.startsWith`/`endsWith`, stack-piped `PipeExpr`
+    (avoiding `SET_INPUT` on `.a.b`, 0-arg inlined builtins, and literal-arg
+    `has`/`startswith`/`endswith`), slot-saved `select(cond)` for input-modifying conditions,
+    and right-associative pipe flattening in `COLLECT_SELECT_ITERATE` / `COLLECT_ITERATE`
+    (`selPipe` `-74.4%`, `selHas` `-64.6%` tape / `-74.6%` eager, `selMod` `-46.4%`,
+    `selStream` `-57.9%`, `h5mMix` `-43.7%`, `twitter.json` 5-query suite `-20.2%`;
+    `instructive` `profile-eval` throughput `+107.4%` with `Evaluator.evalFuncCall`,
+    `Evaluator$$Lambda.accept`, and `ArrayList$Itr.next` eliminated from Top 20).
 
 ## [Unreleased] - 0.3.1
 

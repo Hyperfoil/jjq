@@ -125,7 +125,12 @@ public final class Opcode {
     // arg1=nameIdx, arg2=0 (dot semantics) or 1 (index semantics for errors)
     public static final int COLLECT_FIELD = 74;
 
-    public static final int COUNT = 75;
+    // Inlined 1-arg builtins (pop arg, pop target, push result)
+    public static final int BUILTIN_HAS = 75;
+    public static final int BUILTIN_STARTSWITH = 76;
+    public static final int BUILTIN_ENDSWITH = 77;
+
+    public static final int COUNT = 78;
 
     private static final String[] NAMES = new String[COUNT];
     static {
@@ -204,6 +209,9 @@ public final class Opcode {
         NAMES[BUILD_OBJECT] = "BUILD_OBJECT";
         NAMES[STRING_CONCAT] = "STRING_CONCAT";
         NAMES[COLLECT_FIELD] = "COLLECT_FIELD";
+        NAMES[BUILTIN_HAS] = "BUILTIN_HAS";
+        NAMES[BUILTIN_STARTSWITH] = "BUILTIN_STARTSWITH";
+        NAMES[BUILTIN_ENDSWITH] = "BUILTIN_ENDSWITH";
     }
 
     public static String name(int op) {

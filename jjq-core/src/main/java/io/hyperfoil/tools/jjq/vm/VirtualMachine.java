@@ -1,12 +1,14 @@
 package io.hyperfoil.tools.jjq.vm;
 
 import io.hyperfoil.tools.jjq.ast.JqExpr;
+import io.hyperfoil.tools.jjq.builtin.BuiltinFunction;
 import io.hyperfoil.tools.jjq.builtin.BuiltinRegistry;
 import io.hyperfoil.tools.jjq.evaluator.*;
 import io.hyperfoil.tools.jjq.value.*;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.Consumer;
 
 import static io.hyperfoil.tools.jjq.vm.Opcode.*;
 
@@ -63,6 +65,14 @@ public final class VirtualMachine {
     private Object[] scratchValues;
     // Reusable StringBuilder for STRING_CONCAT (avoids per-interpolation allocation)
     private final StringBuilder concatBuffer = new StringBuilder(64);
+    // Reusable single-result-optimized collector for treeWalker sub-expression / CALL_FUNC
+    // invocations (avoids per-call ArrayList, Object[10] growth, and results::add lambda).
+    private JqValue subExprFirst;
+    private ArrayList<JqValue> subExprExtra;
+    private final Consumer<JqValue> subExprCollector = this::collectSubExprResult;
+    // Per-VM resolved builtin cache for CALL_FUNC (invalidated via BuiltinRegistry.version())
+    private final BuiltinFunction[] resolvedCalls;
+    private int resolvedCallsVersion;
 
     private static final class BacktrackPoint {
         int pc, sp, tryDepth, collectDepth, iterIndex;
@@ -108,6 +118,9 @@ public final class VirtualMachine {
         for (int i = 0; i < INIT_COLLECT; i++) collectStack[i] = new ArrayList<>();
         this.varSlots = bytecode.varSlotCount() > 0 ? new Object[bytecode.varSlotCount()] : null;
         this.scratchValues = new Object[computeMaxScratchSize(bytecode)];
+        int callCount = bytecode.callInfoCount();
+        this.resolvedCalls = callCount > 0 ? new BuiltinFunction[callCount] : null;
+        this.resolvedCallsVersion = builtins.version();
         this.shape = detectShape();
         this.needsEnv = detectNeedsEnv();
         this.needsMutableEnv = detectNeedsMutableEnv();
@@ -298,6 +311,8 @@ public final class VirtualMachine {
         this.singleOutputMode = true;
         this.firstOutput = null;
         this.multiOutputs = null;
+        this.subExprFirst = null;
+        if (this.subExprExtra != null && !this.subExprExtra.isEmpty()) this.subExprExtra.clear();
 
         runLoop();
 
@@ -353,6 +368,8 @@ public final class VirtualMachine {
         this.singleOutputMode = false;
         this.firstOutput = null;
         this.multiOutputs = null;
+        this.subExprFirst = null;
+        if (this.subExprExtra != null && !this.subExprExtra.isEmpty()) this.subExprExtra.clear();
 
         runLoop();
 
@@ -444,6 +461,9 @@ public final class VirtualMachine {
                          BUILTIN_FLATTEN, BUILTIN_UNIQUE, BUILTIN_FLOOR, BUILTIN_CEIL,
                          BUILTIN_ROUND, BUILTIN_ABS, BUILTIN_TOJSON, BUILTIN_FROMJSON ->
                         dispatchBuiltin(ops[curPc]);
+
+                    case BUILTIN_HAS, BUILTIN_STARTSWITH, BUILTIN_ENDSWITH ->
+                        dispatchBuiltin1(ops[curPc]);
 
                     // Arithmetic
                     case ADD -> { JqValue r = pop(); JqValue l = pop(); push(l.add(r)); }
@@ -583,8 +603,8 @@ public final class VirtualMachine {
                         pc = bodyStart + bodyLen; // skip body in main loop
                         if (val instanceof JqArray arr) {
                             push(collectSelectIterateArray(arr, bodyStart, bodyLen));
-                        } else if (val == JqNull.NULL) {
-                            push(JqArray.EMPTY);
+                        } else if (val instanceof JqObject obj) {
+                            push(collectSelectIterateList(obj.valuesAsList(), bodyStart, bodyLen));
                         } else {
                             throw cannotIterate((JqValue) val);
                         }
@@ -649,10 +669,10 @@ public final class VirtualMachine {
 
                     case TRY_END -> tp--;
 
-                    // Function calls (delegate to tree-walker via cached expr)
+                    // Function calls (direct cached builtin when no shadowing user functions, else tree-walker)
                     case CALL_FUNC -> {
-                        var ci = bytecode.callInfo(arg1s[curPc]);
-                        evalViaTreeWalker(ci.cachedExpr());
+                        int callIdx = arg1s[curPc];
+                        callFunc(callIdx, bytecode.callInfo(callIdx));
                     }
 
                     // Sub-expression evaluation (delegate to tree-walker)
@@ -678,21 +698,77 @@ public final class VirtualMachine {
         }
     }
 
-    private void evalViaTreeWalker(JqExpr cachedExpr) {
-        evalSubExpr(cachedExpr);
+    private void collectSubExprResult(JqValue value) {
+        if (subExprFirst == null) {
+            subExprFirst = value;
+        } else {
+            if (subExprExtra == null) {
+                subExprExtra = new ArrayList<>(4);
+            }
+            subExprExtra.add(value);
+        }
+    }
+
+    private void callFunc(int callIdx, Bytecode.CallInfo ci) {
+        Environment curEnv = this.env;
+        if (curEnv == Environment.EMPTY || curEnv == null || !curEnv.hasUserFunctionsOrFilters()) {
+            int ver = builtins.version();
+            if (resolvedCallsVersion != ver) {
+                java.util.Arrays.fill(resolvedCalls, null);
+                resolvedCallsVersion = ver;
+            }
+            BuiltinFunction fn = resolvedCalls[callIdx];
+            if (fn == null) {
+                fn = builtins.get(ci.name(), ci.arity());
+                if (fn == null) {
+                    throw new JqException("Undefined function: " + ci.name() + "/" + ci.arity());
+                }
+                resolvedCalls[callIdx] = fn;
+            }
+            subExprFirst = null;
+            if (subExprExtra != null && !subExprExtra.isEmpty()) {
+                subExprExtra.clear();
+            }
+            try {
+                fn.apply(input, ci.args(), curEnv, treeWalker, subExprCollector);
+            } catch (EmptyException ignored) {
+                // empty produces no results
+            }
+            finishSubExpr();
+            return;
+        }
+        evalSubExpr(ci.cachedExpr());
     }
 
     private void evalSubExpr(JqExpr subExpr) {
-        var results = treeWalker.eval(subExpr, input, env);
-        if (results.isEmpty()) {
+        subExprFirst = null;
+        if (subExprExtra != null && !subExprExtra.isEmpty()) {
+            subExprExtra.clear();
+        }
+        try {
+            treeWalker.eval(subExpr, input, env, subExprCollector);
+        } catch (EmptyException ignored) {
+            // empty produces no results
+        }
+        finishSubExpr();
+    }
+
+    private void finishSubExpr() {
+        JqValue first = subExprFirst;
+        subExprFirst = null;
+        if (first == null) {
             doBacktrack();
             return;
         }
-        int nextPc = pc;
-        for (int i = results.size() - 1; i >= 1; i--) {
-            btPush(nextPc, sp, input, env, results.get(i));
+        ArrayList<JqValue> extra = subExprExtra;
+        if (extra != null && !extra.isEmpty()) {
+            int nextPc = pc;
+            for (int i = extra.size() - 1; i >= 0; i--) {
+                btPush(nextPc, sp, input, env, extra.get(i));
+            }
+            extra.clear();
         }
-        push(results.getFirst());
+        push(first);
     }
 
     private void push(Object val) {
@@ -845,6 +921,39 @@ public final class VirtualMachine {
                 } else throw builtinTypeError(val, "cannot be parsed as JSON");
             }
             default -> throw new JqException("Unknown builtin opcode: " + op);
+        }
+    }
+
+    /** Dispatch inlined 1-arg builtin opcodes (stack: [..., target, arg]). */
+    private void dispatchBuiltin1(int op) {
+        JqValue arg = pop();
+        JqValue val = pop();
+        switch (op) {
+            case BUILTIN_HAS -> {
+                boolean result = switch (val) {
+                    case JqObject obj -> obj.has(arg instanceof JqString s ? s.stringValue() : arg.toJsonString());
+                    case JqArray arr -> {
+                        if (arg instanceof JqNumber n && n.isNaN()) yield false;
+                        long idx = arg.longValue();
+                        yield idx >= 0 && idx < arr.size();
+                    }
+                    default -> throw new JqException("has() requires object or array");
+                };
+                push(JqBoolean.of(result));
+            }
+            case BUILTIN_STARTSWITH -> {
+                if (!(val instanceof JqString s) || !(arg instanceof JqString prefix)) {
+                    throw new JqException("startswith() requires string inputs");
+                }
+                push(JqBoolean.of(s.startsWith(prefix.stringValue())));
+            }
+            case BUILTIN_ENDSWITH -> {
+                if (!(val instanceof JqString s) || !(arg instanceof JqString suffix)) {
+                    throw new JqException("endswith() requires string inputs");
+                }
+                push(JqBoolean.of(s.endsWith(suffix.stringValue())));
+            }
+            default -> throw new JqException("Unknown 1-arg builtin opcode: " + op);
         }
     }
 
@@ -1180,6 +1289,30 @@ public final class VirtualMachine {
         return result.build(count);
     }
 
+    private JqArray collectSelectIterateList(List<JqValue> items, int bodyStart, int bodyLen) {
+        int size = items.size();
+        if (size == 0) return JqArray.EMPTY;
+
+        if (sp + 16 >= stack.length) {
+            stack = java.util.Arrays.copyOf(stack, Math.max(stack.length * 2, sp + 16));
+        }
+        var result = JqArray.arrayBuilder(size);
+        int count = 0;
+        int savedSp = sp;
+        JqValue savedInput = input;
+        for (int i = 0; i < size; i++) {
+            input = items.get(i);
+            sp = savedSp;
+            collectIterateBody(bodyStart, bodyLen);
+            if (sp > savedSp) {
+                result.setUnchecked(count++, pop());
+            }
+        }
+        sp = savedSp;
+        input = savedInput;
+        return result.build(count);
+    }
+
     private void collectIterateBody(int bodyStart, int bodyLen) {
         final int[] ops = bytecode.ops();
         final int[] arg1s = bytecode.arg1s();
@@ -1240,6 +1373,12 @@ public final class VirtualMachine {
                 case SET_INPUT_PEEK -> input = peek();
                 case LOAD_SLOT -> { Object sv2 = varSlots[arg1s[bpc]]; push(sv2 != null ? sv2 : JqNull.NULL); }
                 case STORE_SLOT -> varSlots[arg1s[bpc]] = popRaw();
+                case LOAD_VAR -> {
+                    String varName = names[arg1s[bpc]];
+                    if ("ENV".equals(varName)) push(buildEnvObject());
+                    else if ("__loc__".equals(varName)) push(buildLocObject());
+                    else push(env.getVariable(varName));
+                }
                 case BUILTIN_FLOOR -> {
                     JqValue v = pop();
                     if (v instanceof JqNumber n) push(JqNumber.of((long) Math.floor(n.doubleValue())));
@@ -1360,6 +1499,8 @@ public final class VirtualMachine {
                     }
                     push(JqString.of(concatBuffer.toString()));
                 }
+                case BUILTIN_HAS, BUILTIN_STARTSWITH, BUILTIN_ENDSWITH -> dispatchBuiltin1(ops[bpc]);
+                case BUILTIN_ADD, BUILTIN_MIN, BUILTIN_MAX, BUILTIN_FLATTEN -> dispatchBuiltin(ops[bpc]);
                 default -> throw new JqException("Unsupported opcode in COLLECT_ITERATE body: " + ops[bpc]);
             }
         }
