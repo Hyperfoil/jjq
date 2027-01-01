@@ -81,6 +81,7 @@ public final class JqDocument {
     final int valueStart;
     final int valueEnd;
     final boolean compactLayout;
+    final boolean canonicalRaw;
     final int[] dirtyTokens; // sorted packed (tapeIdx << 1) | (isKey ? 1 : 0), or null
     final int dirtyCount;
     // Whether every TAG_STRING_CLEAN object key is free of raw < 0x20 and invalid
@@ -92,7 +93,8 @@ public final class JqDocument {
     JqDocument(byte[] data, int sourceOffset, int sourceLength,
                long[] tape, int size, boolean loneReplace, boolean uniqueKeys,
                int valueStart, int valueEnd, boolean compactLayout,
-               int[] dirtyTokens, int dirtyCount, byte cleanKeysState) {
+               int[] dirtyTokens, int dirtyCount, byte cleanKeysState,
+               boolean allCanonical) {
         this.data = data;
         this.sourceOffset = sourceOffset;
         this.sourceLength = sourceLength;
@@ -103,9 +105,20 @@ public final class JqDocument {
         this.valueStart = valueStart;
         this.valueEnd = valueEnd;
         this.compactLayout = compactLayout && valueEnd >= valueStart;
+        this.canonicalRaw = allCanonical && valueEnd > valueStart;
         this.dirtyTokens = this.compactLayout && dirtyCount > 0 ? dirtyTokens : null;
         this.dirtyCount = this.compactLayout ? dirtyCount : 0;
         this.cleanKeysState = cleanKeysState;
+    }
+
+    /**
+     * True when {@code data[valueStart .. valueEnd)} is already strict-valid
+     * UTF-8 with canonical {@code jjq} tokens (only outside-string whitespace
+     * may differ), so raw SIMD whitespace minification produces output
+     * byte-identical to walking the tape.
+     */
+    boolean canMinifyRoot() {
+        return canonicalRaw && !compactLayout;
     }
 
     /**
@@ -270,14 +283,40 @@ public final class JqDocument {
         if (canUseCompactFastPath() && dirtyCount == 0) {
             return new String(data, valueStart, valueEnd - valueStart, StandardCharsets.UTF_8);
         }
+        if (canMinifyRoot()) {
+            return JsonMinifier.minifyToString(data, valueStart, valueEnd - valueStart);
+        }
         return new String(toJsonBytes(), StandardCharsets.UTF_8);
     }
 
     /**
+     * Append compact UTF-8 JSON for this document directly into {@code out}
+     * without building a {@link JqValue} tree or intermediate {@code byte[]}.
+     */
+    public void appendToBytes(ByteOutput out) {
+        Objects.requireNonNull(out, "out");
+        if (canUseCompactFastPath()) {
+            if (dirtyCount == 0) {
+                out.writeBytes(data, valueStart, valueEnd - valueStart);
+                return;
+            }
+            appendCompactPatched(out, valueStart, valueEnd, 0, dirtyCount);
+            return;
+        }
+        if (canMinifyRoot()) {
+            JsonMinifier.minifyInto(data, valueStart, valueEnd - valueStart, out);
+            return;
+        }
+        var reader = new JqValues.JsonByteReader(data, sourceOffset, sourceOffset + sourceLength);
+        appendTapeToBytes(out, reader, 0, ensureCleanKeysForTapeWalk(0));
+    }
+
+    /**
      * Serialize this document directly to compact UTF-8 JSON bytes by copying
-     * verbatim compact slices (or walking the tape when the source is non-compact)
-     * — no {@link JqObject}/{@link JqArray} or {@link JqString} tree is allocated.
-     * Output is byte-identical to
+     * verbatim compact slices, stripping outside-string whitespace via SIMD
+     * minification for canonical pretty-printed/spaced sources, or walking the
+     * tape — no {@link JqObject}/{@link JqArray} or {@link JqString} tree is
+     * allocated. Output is byte-identical to
      * {@link JqValues#serializeToBytes(JqValue) JqValues.serializeToBytes(toJqValue())}.
      */
     public byte[] toJsonBytes() {
@@ -288,6 +327,9 @@ public final class JqDocument {
             ByteOutput out = ByteOutput.forExactSize(Math.max(32, valueEnd - valueStart));
             appendCompactPatched(out, valueStart, valueEnd, 0, dirtyCount);
             return out.toByteArray();
+        }
+        if (canMinifyRoot()) {
+            return JsonMinifier.minifyToBytes(data, valueStart, valueEnd - valueStart);
         }
         ByteOutput out = ByteOutput.forExactSize(Math.max(32, sourceLength));
         var reader = new JqValues.JsonByteReader(data, sourceOffset, sourceOffset + sourceLength);
@@ -311,6 +353,10 @@ public final class JqDocument {
             ByteOutput buf = new ByteOutput(new byte[JqValues.withSerializeHeadroom(Math.max(32, valueEnd - valueStart))]);
             appendCompactPatched(buf, valueStart, valueEnd, 0, dirtyCount);
             out.write(buf.buf, 0, buf.pos);
+            return;
+        }
+        if (canMinifyRoot()) {
+            JsonMinifier.minifyTo(data, valueStart, valueEnd - valueStart, out);
             return;
         }
         ByteOutput buf = new ByteOutput(new byte[JqValues.withSerializeHeadroom(Math.max(32, sourceLength))]);
@@ -430,6 +476,10 @@ public final class JqDocument {
 
     /** Serialize the value/subtree at {@code idx} directly from the tape. */
     void appendValueToBytes(ByteOutput out, int idx) {
+        if (idx == 0 && canMinifyRoot()) {
+            JsonMinifier.minifyInto(data, valueStart, valueEnd - valueStart, out);
+            return;
+        }
         if (canUseCompactFastPath()) {
             long span = tryCompactSpan(idx);
             if (span >= 0) {
@@ -642,6 +692,9 @@ public final class JqDocument {
      * Returns {@code null} when the caller should use the standard path.
      */
     JqValues.SerializedBytes serializeCompactToByteOutput(int idx) {
+        if (idx == 0 && canMinifyRoot()) {
+            return JsonMinifier.minifyToSerializedBytes(data, valueStart, valueEnd - valueStart);
+        }
         if (!canUseCompactFastPath()) return null;
         long span = tryCompactSpan(idx);
         if (span < 0) return null;
@@ -667,6 +720,9 @@ public final class JqDocument {
      * or {@code null} when the caller should fall back.
      */
     byte[] serializeCompactToBytes(int idx) {
+        if (idx == 0 && canMinifyRoot()) {
+            return JsonMinifier.minifyToBytes(data, valueStart, valueEnd - valueStart);
+        }
         if (!canUseCompactFastPath()) return null;
         long span = tryCompactSpan(idx);
         if (span < 0) return null;
@@ -688,6 +744,10 @@ public final class JqDocument {
      * intermediate copy even for shifted roots and extracted subtrees.
      */
     boolean writeCompactTo(int idx, OutputStream out) throws IOException {
+        if (idx == 0 && canMinifyRoot()) {
+            JsonMinifier.minifyTo(data, valueStart, valueEnd - valueStart, out);
+            return true;
+        }
         if (!canUseCompactFastPath()) return false;
         long span = tryCompactSpan(idx);
         if (span < 0) return false;
@@ -710,6 +770,9 @@ public final class JqDocument {
      * tape-backed container, returning {@code null} to fall back.
      */
     String serializeCompactToString(int idx) {
+        if (idx == 0 && canMinifyRoot()) {
+            return JsonMinifier.minifyToString(data, valueStart, valueEnd - valueStart);
+        }
         if (!canUseCompactFastPath()) return null;
         long span = tryCompactSpan(idx);
         if (span < 0) return null;

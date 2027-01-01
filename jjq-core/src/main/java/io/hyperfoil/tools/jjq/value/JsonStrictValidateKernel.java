@@ -108,4 +108,21 @@ public interface JsonStrictValidateKernel {
                              int maxStringLength, int maxKeyLength) {
         return false;
     }
+
+    /**
+     * Validate that {@code [start, end)} holds one strict-valid, UTF-8-valid
+     * JSON value whose non-whitespace tokens are already in canonical
+     * {@code jjq} compact serialization form (no raw control bytes inside
+     * strings, no non-canonical escapes such as {@code \/} or Unicode
+     * {@code \u005CuXXXX} escapes, and canonical number literals). When {@code true}, stripping outside-string
+     * whitespace via {@link JsonMinifyKernel} produces output byte-identical to
+     * full strict parsing and compact serialization (under {@code TRUST_UNIQUE}).
+     *
+     * <p>The default implementation is conservative and always declines.</p>
+     */
+    default boolean validateCanonical(byte[] bytes, int start, int end, int maxDepth,
+                                      int maxNumberLength, int maxNumberScale,
+                                      int maxStringLength, int maxKeyLength) {
+        return false;
+    }
 }

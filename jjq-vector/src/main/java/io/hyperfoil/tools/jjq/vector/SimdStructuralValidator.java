@@ -135,11 +135,35 @@ final class SimdStructuralValidator {
                 maxNumberLength, maxNumberScale, maxStringLength, maxKeyLength, VECTOR_BITS);
     }
 
+    static boolean validateCanonical(byte[] bytes, int start, int end, int maxDepth,
+                                     int maxNumberLength, int maxNumberScale,
+                                     int maxStringLength, int maxKeyLength) {
+        return validateCanonicalWithWidth(bytes, start, end, maxDepth,
+                maxNumberLength, maxNumberScale, maxStringLength, maxKeyLength, VECTOR_BITS);
+    }
+
     /** Package-private hook allowing tests to exercise both 512-bit and 256-bit indexers. */
     static boolean validateWithWidth(byte[] bytes, int start, int end, int maxDepth,
                                      int maxNumberLength, int maxNumberScale,
                                      int maxStringLength, int maxKeyLength,
                                      int vectorBits) {
+        return runValidate(bytes, start, end, maxDepth,
+                maxNumberLength, maxNumberScale, maxStringLength, maxKeyLength, vectorBits, false);
+    }
+
+    /** Package-private hook allowing tests to exercise canonical validation at 512-bit and 256-bit. */
+    static boolean validateCanonicalWithWidth(byte[] bytes, int start, int end, int maxDepth,
+                                              int maxNumberLength, int maxNumberScale,
+                                              int maxStringLength, int maxKeyLength,
+                                              int vectorBits) {
+        return runValidate(bytes, start, end, maxDepth,
+                maxNumberLength, maxNumberScale, maxStringLength, maxKeyLength, vectorBits, true);
+    }
+
+    private static boolean runValidate(byte[] bytes, int start, int end, int maxDepth,
+                                       int maxNumberLength, int maxNumberScale,
+                                       int maxStringLength, int maxKeyLength,
+                                       int vectorBits, boolean canonicalOnly) {
         if (vectorBits < 256 || start >= end) return false;
         Objects.checkFromToIndex(start, end, bytes.length);
         byte first = bytes[start];
@@ -148,7 +172,7 @@ final class SimdStructuralValidator {
         try {
             state.reset(bytes, start, end, maxDepth,
                     maxNumberLength, maxNumberScale, maxStringLength, maxKeyLength,
-                    vectorBits >= 512);
+                    vectorBits >= 512, canonicalOnly);
             return state.validate();
         } finally {
             releaseState(state);
@@ -188,6 +212,7 @@ final class SimdStructuralValidator {
         int effMaxStrLen;
         int effMaxKeyLen;
         boolean use512;
+        boolean canonicalOnly;
 
         // Stage 1 streaming state across 4 KiB L1 chunks.
         int chunkPos;
@@ -209,7 +234,7 @@ final class SimdStructuralValidator {
         void reset(byte[] d, int start, int end, int maxDepth,
                    int maxNumberLength, int maxNumberScale,
                    int maxStringLength, int maxKeyLength,
-                   boolean use512) {
+                   boolean use512, boolean canonicalOnly) {
             this.d = d;
             this.baseOffset = start;
             this.chunkPos = start;
@@ -225,6 +250,7 @@ final class SimdStructuralValidator {
             this.effMaxKeyLen = (maxKeyLength < 0 || docLen <= maxKeyLength)
                     ? Integer.MAX_VALUE : maxKeyLength;
             this.use512 = use512;
+            this.canonicalOnly = canonicalOnly;
 
             this.eofReached = false;
             this.prevInString = 0L;
@@ -322,6 +348,9 @@ final class SimdStructuralValidator {
                     .compare(VectorOperators.EQ, lowNib.selectFrom(OP_TABLE_512)).toLong();
 
             errorMask |= ((lowOrNonAscii & ~whitespace) | rawBs) & ~inString;
+            if (this.canonicalOnly) {
+                errorMask |= (lowOrNonAscii & ~nonAscii) & inString;
+            }
 
             long scalar = ~(op | whitespace);
             long nonQuoteScalar = scalar & ~quote;
@@ -340,6 +369,79 @@ final class SimdStructuralValidator {
             }
             this.chunkPos = offset + STEP;
             return w;
+        }
+
+        /** Pass 1A (512-bit, canonical): identical to {@link #classifyBlocks512} plus rejects raw {@code < 0x20} inside strings. */
+        private int classifyBlocksCanonical512(int startOff, int nBlocks) {
+            final byte[] d = this.d;
+            final long[] structMasks = this.structMasks;
+
+            long prevInString = this.prevInString;
+            long prevEscaped = this.prevEscaped;
+            long prevScalar = this.prevScalar;
+            long prevIncomplete = this.prevIncomplete;
+            long errors = this.errorMask;
+            this.chunkEscCount = 0;
+
+            int offset = startOff;
+            for (int i = 0; i < nBlocks; i++, offset += STEP) {
+                ByteVector chunk = ByteVector.fromArray(B512, d, offset);
+
+                long nonAscii = chunk.compare(VectorOperators.LT, (byte) 0).toLong();
+                if (nonAscii == 0L) {
+                    errors |= prevIncomplete;
+                    prevIncomplete = 0L;
+                } else {
+                    prevIncomplete = chunk.compare(VectorOperators.UGE, UTF8_INCOMPLETE_512).toLong();
+                    errors |= validateUtf8512(d, offset);
+                }
+
+                long rawBs = chunk.compare(VectorOperators.EQ, (byte) '\\').toLong();
+                long escaped;
+                if (rawBs == 0L) {
+                    escaped = prevEscaped;
+                    prevEscaped = 0L;
+                } else {
+                    long bs = rawBs & ~prevEscaped;
+                    long follows = (bs << 1) | prevEscaped;
+                    long oddStarts = bs & ODD_BITS & ~follows;
+                    long seq = oddStarts + bs;
+                    prevEscaped = ((oddStarts & bs) | ((oddStarts | bs) & ~seq)) >>> 63;
+                    escaped = (EVEN_BITS ^ (seq << 1)) & follows;
+                }
+
+                long unescaped = chunk.compare(VectorOperators.ULE, (byte) 0x1F).toLong();
+                long quote = chunk.compare(VectorOperators.EQ, (byte) '"').toLong() & ~escaped;
+                long inString = prefixXor(quote) ^ prevInString;
+                prevInString = inString >> 63;
+
+                ByteVector lowNib = chunk.and((byte) 0x0F);
+                long whitespace = chunk.compare(VectorOperators.EQ, lowNib.selectFrom(WS_TABLE_512)).toLong();
+                long op = chunk.or((byte) 0x20)
+                        .compare(VectorOperators.EQ, lowNib.selectFrom(OP_TABLE_512)).toLong();
+
+                errors |= (unescaped & (~whitespace | inString)) | ((nonAscii | rawBs) & ~inString);
+
+                long scalar = ~(op | whitespace);
+                long nonQuoteScalar = scalar & ~quote;
+                long followsScalar = (nonQuoteScalar << 1) | prevScalar;
+                prevScalar = nonQuoteScalar >>> 63;
+                long potentialScalarStart = scalar & ~followsScalar;
+                structMasks[i] = (op | potentialScalarStart | quote) & ~(inString & ~quote);
+
+                long bsInStr = rawBs & inString;
+                if (bsInStr != 0L || this.strHasEscape) {
+                    recordEscapedBlock(i, quote & ~inString, bsInStr);
+                }
+            }
+
+            this.chunkPos = offset;
+            this.prevInString = prevInString;
+            this.prevEscaped = prevEscaped;
+            this.prevScalar = prevScalar;
+            this.prevIncomplete = prevIncomplete;
+            this.errorMask = errors;
+            return this.chunkEscCount;
         }
 
         /** Pass 1A (512-bit): pure AVX-512 classification over up to 64 blocks (4 KiB). */
@@ -452,7 +554,9 @@ final class SimdStructuralValidator {
 
             int nBlocks = (fullEnd - offset) >>> 6;
             if (nBlocks > 0) {
-                int escCount = classifyBlocks512(offset, nBlocks);
+                int escCount = this.canonicalOnly
+                        ? classifyBlocksCanonical512(offset, nBlocks)
+                        : classifyBlocks512(offset, nBlocks);
                 if (this.errorMask != 0L) return w;
                 w = escCount == 0
                         ? flattenMasksClean(structMasks, 0, nBlocks, offset, idx, w)
@@ -515,6 +619,9 @@ final class SimdStructuralValidator {
                         .compare(VectorOperators.EQ, lowNib.selectFrom(OP_TABLE_512)).toLong() & validMask;
 
                 errorMask |= ((lowOrNonAscii & ~whitespace) | rawBs) & ~inString;
+                if (this.canonicalOnly) {
+                    errorMask |= (lowOrNonAscii & ~nonAscii) & inString;
+                }
 
                 long scalar = ~(op | whitespace);
                 long nonQuoteScalar = scalar & ~quote;
@@ -606,6 +713,9 @@ final class SimdStructuralValidator {
                     | (c1.or((byte) 0x20).compare(VectorOperators.EQ, low1.selectFrom(OP_TABLE_256)).toLong() << 32);
 
             errorMask |= ((lowOrNonAscii & ~whitespace) | rawBs) & ~inString;
+            if (this.canonicalOnly) {
+                errorMask |= (lowOrNonAscii & ~(na0 | (na1 << 32))) & inString;
+            }
 
             long scalar = ~(op | whitespace);
             long nonQuoteScalar = scalar & ~quote;
@@ -624,6 +734,93 @@ final class SimdStructuralValidator {
             }
             this.chunkPos = offset + STEP;
             return w;
+        }
+
+        private int classifyBlocksCanonical256(int startOff, int nBlocks) {
+            final byte[] d = this.d;
+            final long[] structMasks = this.structMasks;
+
+            long prevInString = this.prevInString;
+            long prevEscaped = this.prevEscaped;
+            long prevScalar = this.prevScalar;
+            long prevIncomplete = this.prevIncomplete;
+            long errors = this.errorMask;
+            this.chunkEscCount = 0;
+
+            int offset = startOff;
+            for (int i = 0; i < nBlocks; i++, offset += STEP) {
+                ByteVector c0 = ByteVector.fromArray(B256, d, offset);
+                ByteVector c1 = ByteVector.fromArray(B256, d, offset + 32);
+
+                long na0 = c0.compare(VectorOperators.LT, (byte) 0).toLong();
+                if (na0 == 0L) {
+                    errors |= prevIncomplete;
+                    prevIncomplete = 0L;
+                } else {
+                    prevIncomplete = c0.compare(VectorOperators.UGE, UTF8_INCOMPLETE_256).toLong();
+                    errors |= validateUtf8256(d, offset);
+                }
+                long na1 = c1.compare(VectorOperators.LT, (byte) 0).toLong();
+                if (na1 == 0L) {
+                    errors |= prevIncomplete;
+                    prevIncomplete = 0L;
+                } else {
+                    prevIncomplete = c1.compare(VectorOperators.UGE, UTF8_INCOMPLETE_256).toLong();
+                    errors |= validateUtf8256(d, offset + 32);
+                }
+                long nonAscii = na0 | (na1 << 32);
+
+                long rawBs = c0.compare(VectorOperators.EQ, (byte) '\\').toLong()
+                        | (c1.compare(VectorOperators.EQ, (byte) '\\').toLong() << 32);
+                long escaped;
+                if (rawBs == 0L) {
+                    escaped = prevEscaped;
+                    prevEscaped = 0L;
+                } else {
+                    long bs = rawBs & ~prevEscaped;
+                    long follows = (bs << 1) | prevEscaped;
+                    long oddStarts = bs & ODD_BITS & ~follows;
+                    long seq = oddStarts + bs;
+                    prevEscaped = ((oddStarts & bs) | ((oddStarts | bs) & ~seq)) >>> 63;
+                    escaped = (EVEN_BITS ^ (seq << 1)) & follows;
+                }
+
+                long unescaped = c0.compare(VectorOperators.ULE, (byte) 0x1F).toLong()
+                        | (c1.compare(VectorOperators.ULE, (byte) 0x1F).toLong() << 32);
+                long quote = (c0.compare(VectorOperators.EQ, (byte) '"').toLong()
+                        | (c1.compare(VectorOperators.EQ, (byte) '"').toLong() << 32)) & ~escaped;
+                long inString = prefixXor(quote) ^ prevInString;
+                prevInString = inString >> 63;
+
+                ByteVector low0 = c0.and((byte) 0x0F);
+                ByteVector low1 = c1.and((byte) 0x0F);
+                long whitespace = c0.compare(VectorOperators.EQ, low0.selectFrom(WS_TABLE_256)).toLong()
+                        | (c1.compare(VectorOperators.EQ, low1.selectFrom(WS_TABLE_256)).toLong() << 32);
+                long op = c0.or((byte) 0x20).compare(VectorOperators.EQ, low0.selectFrom(OP_TABLE_256)).toLong()
+                        | (c1.or((byte) 0x20).compare(VectorOperators.EQ, low1.selectFrom(OP_TABLE_256)).toLong() << 32);
+
+                errors |= (unescaped & (~whitespace | inString)) | ((nonAscii | rawBs) & ~inString);
+
+                long scalar = ~(op | whitespace);
+                long nonQuoteScalar = scalar & ~quote;
+                long followsScalar = (nonQuoteScalar << 1) | prevScalar;
+                prevScalar = nonQuoteScalar >>> 63;
+                long potentialScalarStart = scalar & ~followsScalar;
+                structMasks[i] = (op | potentialScalarStart | quote) & ~(inString & ~quote);
+
+                long bsInStr = rawBs & inString;
+                if (bsInStr != 0L || this.strHasEscape) {
+                    recordEscapedBlock(i, quote & ~inString, bsInStr);
+                }
+            }
+
+            this.chunkPos = offset;
+            this.prevInString = prevInString;
+            this.prevEscaped = prevEscaped;
+            this.prevScalar = prevScalar;
+            this.prevIncomplete = prevIncomplete;
+            this.errorMask = errors;
+            return this.chunkEscCount;
         }
 
         private int classifyBlocks256(int startOff, int nBlocks) {
@@ -726,7 +923,9 @@ final class SimdStructuralValidator {
 
             int nBlocks = (fullEnd - offset) >>> 6;
             if (nBlocks > 0) {
-                int escCount = classifyBlocks256(offset, nBlocks);
+                int escCount = this.canonicalOnly
+                        ? classifyBlocksCanonical256(offset, nBlocks)
+                        : classifyBlocks256(offset, nBlocks);
                 if (this.errorMask != 0L) return w;
                 w = escCount == 0
                         ? flattenMasksClean(structMasks, 0, nBlocks, offset, idx, w)
@@ -803,6 +1002,9 @@ final class SimdStructuralValidator {
                         | (c1.or((byte) 0x20).compare(VectorOperators.EQ, low1.selectFrom(OP_TABLE_256)).toLong() << 32)) & validMask;
 
                 errorMask |= ((lowOrNonAscii & ~whitespace) | rawBs) & ~inString;
+                if (this.canonicalOnly) {
+                    errorMask |= (lowOrNonAscii & ~(na0 | (na1 << 32))) & inString;
+                }
 
                 long scalar = ~(op | whitespace);
                 long nonQuoteScalar = scalar & ~quote;
@@ -938,9 +1140,12 @@ final class SimdStructuralValidator {
         //  Stage 2: flat iterative (zero-recursion) validator over L1-hot idx[]
         // ====================================================================
 
-        private static boolean validateEscapedString(byte[] d, int openPos, int closeWord, int maxLen) {
+        private boolean validateEscapedString(byte[] d, int openPos, int closeWord, int maxLen) {
             int close = closeWord & 0x7FFF_FFFF;
-            if (!validateEscapes(d, openPos + 1, close)) return false;
+            boolean ok = this.canonicalOnly
+                    ? validateCanonicalEscapes(d, openPos + 1, close)
+                    : validateEscapes(d, openPos + 1, close);
+            if (!ok) return false;
             if ((close - openPos - 1) > maxLen) {
                 return JqValues.decodedUtf8Length(d, openPos + 1, close) <= maxLen;
             }
@@ -1063,6 +1268,303 @@ final class SimdStructuralValidator {
                 return isTokenTerminator((byte) (w >>> shift));
             }
             return false;
+        }
+
+        /** Canonical-only object number fast path: rejects exponents, trailing '.0', > 21 int digits, and > 7 int digits with 1-word frac. */
+        private static boolean validateNumberObjCanon(byte[] d, int start, byte b, int safeEnd) {
+            if (start + 10 > safeEnd) return false;
+            int p = start;
+            if (b == '-') {
+                p++;
+                b = d[p];
+            }
+            int intStart = p;
+            byte next;
+            if (b == '0') {
+                p++;
+                next = d[p];
+            } else if (b >= '1' && b <= '9') {
+                p++;
+                long w = VectorStrictValidateKernel.loadLong(d, p);
+                long nd = nonDigitMask(w);
+                if (nd == 0L) return validateLongIntCanon(d, p + 8, safeEnd);
+                int shift = Long.numberOfTrailingZeros(nd) & ~7;
+                p += shift >>> 3;
+                next = (byte) (w >>> shift);
+            } else {
+                return false;
+            }
+            if (isTokenTerminator(next)) return true;
+            if (next == '.') {
+                if (p - intStart > 7) return false;
+                p++;
+                if (p + 8 > safeEnd) return false;
+                long w = VectorStrictValidateKernel.loadLong(d, p);
+                long nd = nonDigitMask(w);
+                if (nd == 0L) return false;
+                int shift = Long.numberOfTrailingZeros(nd) & ~7;
+                if (shift == 0) return false;
+                if ((byte) (w >>> (shift - 8)) == '0') return false;
+                return isTokenTerminator((byte) (w >>> shift));
+            }
+            return false;
+        }
+
+        /** Handles 9..21-digit canonical integers (e.g. 18-digit tweet IDs, 10-digit epochs). */
+        private static boolean validateLongIntCanon(byte[] d, int p, int safeEnd) {
+            if (p + 8 > safeEnd) return false;
+            long w = VectorStrictValidateKernel.loadLong(d, p);
+            long nd = nonDigitMask(w);
+            if (nd != 0L) {
+                int shift = Long.numberOfTrailingZeros(nd) & ~7;
+                return isTokenTerminator((byte) (w >>> shift));
+            }
+            p += 8;
+            if (p + 8 > safeEnd) return false;
+            w = VectorStrictValidateKernel.loadLong(d, p);
+            nd = nonDigitMask(w);
+            if (nd == 0L) return false;
+            int shift = Long.numberOfTrailingZeros(nd) & ~7;
+            return shift <= 32 && isTokenTerminator((byte) (w >>> shift));
+        }
+
+        /** Canonical-only 1-word array number fast path. */
+        private static boolean validateNumber1WordCanon(byte[] d, int start, byte b, int safeEnd) {
+            if (start + 10 > safeEnd) return false;
+            int p = start;
+            if (b == '-') {
+                p++;
+                b = d[p];
+            }
+            int intStart = p;
+            byte next;
+            if (b == '0') {
+                p++;
+                next = d[p];
+            } else if (b >= '1' && b <= '9') {
+                p++;
+                long w = VectorStrictValidateKernel.loadLong(d, p);
+                long nd = nonDigitMask(w);
+                if (nd == 0L) return false;
+                int shift = Long.numberOfTrailingZeros(nd) & ~7;
+                p += shift >>> 3;
+                next = (byte) (w >>> shift);
+            } else {
+                return false;
+            }
+            if (isTokenTerminator(next)) return true;
+            if (next == '.') {
+                if (p - intStart > 7) return false;
+                int fracStart = p + 1;
+                if (fracStart + 8 > safeEnd) return false;
+                long w = VectorStrictValidateKernel.loadLong(d, fracStart);
+                long nd = nonDigitMask(w);
+                if (nd == 0L) return false;
+                int shift = Long.numberOfTrailingZeros(nd) & ~7;
+                if (shift == 0) return false;
+                if ((byte) (w >>> (shift - 8)) == '0') return false;
+                return isTokenTerminator((byte) (w >>> shift));
+            }
+            return false;
+        }
+
+        /** Canonical-only mirror of {@link #validateObjectFastRun} keeping regular validate untouched. */
+        private static int validateObjectFastRunCanon(byte[] d, int[] idx, int safeEnd, int idxSafe, State s) {
+            int si = s.si;
+            if (si < 0 || idxSafe < 0) return FAST_REFILL;
+            Objects.checkFromToIndex(0, idxSafe + 6, idx.length);
+            long mask = s.containerMask;
+            final int maxKeyLen = s.effMaxKeyLen;
+            final int maxStrLen = s.effMaxStrLen;
+
+            int status = FAST_REFILL;
+            while (si <= idxSafe) {
+                int keyPos = idx[si];
+                if (d[keyPos] != '"') return FAST_ERROR;
+                int kCloseWord = idx[si + 1];
+                if (kCloseWord < 0) {
+                    status = FAST_SLOW_KEY;
+                    break;
+                }
+                if (kCloseWord - keyPos - 1 > maxKeyLen) return FAST_ERROR;
+                if (d[idx[si + 2]] != ':') return FAST_ERROR;
+
+                int valPos = idx[si + 3];
+                byte vb = d[valPos];
+                int sepPos;
+
+                if (vb == '"') {
+                    int vCloseWord = idx[si + 4];
+                    if (vCloseWord < 0) {
+                        si += 3;
+                        status = FAST_SLOW_VAL;
+                        break;
+                    }
+                    if (vCloseWord - valPos - 1 > maxStrLen) return FAST_ERROR;
+                    sepPos = idx[si + 5];
+                    si += 6;
+                } else if (vb == '{') {
+                    if (mask < 0L) {
+                        si += 3;
+                        status = FAST_DEEP;
+                        break;
+                    }
+                    if (d[idx[si + 4]] != '}') {
+                        mask = (mask << 1) | 1L;
+                        si += 4;
+                        continue;
+                    }
+                    sepPos = idx[si + 5];
+                    si += 6;
+                } else if (vb == '[') {
+                    if (mask < 0L) {
+                        si += 3;
+                        status = FAST_DEEP;
+                        break;
+                    }
+                    if (d[idx[si + 4]] != ']') {
+                        mask <<= 1;
+                        si += 4;
+                        status = FAST_SWITCH;
+                        break;
+                    }
+                    sepPos = idx[si + 5];
+                    si += 6;
+                } else if ((vb >= '0' && vb <= '9') || vb == '-') {
+                    if (!validateNumberObjCanon(d, valPos, vb, safeEnd)) {
+                        si += 3;
+                        status = FAST_SLOW_VAL;
+                        break;
+                    }
+                    sepPos = idx[si + 4];
+                    si += 5;
+                } else if (vb == 't') {
+                    if (valPos + 4 > safeEnd
+                            || VectorStrictValidateKernel.loadInt(d, valPos) != VectorStrictValidateKernel.TRUE_INT
+                            || (valPos + 4 < safeEnd && !isTokenTerminator(d[valPos + 4]))) {
+                        return FAST_ERROR;
+                    }
+                    sepPos = idx[si + 4];
+                    si += 5;
+                } else if (vb == 'f') {
+                    if (valPos + 5 > safeEnd
+                            || VectorStrictValidateKernel.loadInt(d, valPos + 1) != VectorStrictValidateKernel.ALSE_INT
+                            || (valPos + 5 < safeEnd && !isTokenTerminator(d[valPos + 5]))) {
+                        return FAST_ERROR;
+                    }
+                    sepPos = idx[si + 4];
+                    si += 5;
+                } else if (vb == 'n') {
+                    if (valPos + 4 > safeEnd
+                            || VectorStrictValidateKernel.loadInt(d, valPos) != VectorStrictValidateKernel.NULL_INT
+                            || (valPos + 4 < safeEnd && !isTokenTerminator(d[valPos + 4]))) {
+                        return FAST_ERROR;
+                    }
+                    sepPos = idx[si + 4];
+                    si += 5;
+                } else {
+                    return FAST_ERROR;
+                }
+
+                byte sep = d[sepPos];
+                if (sep == ',') continue;
+                if (sep != '}') return FAST_ERROR;
+                mask >>>= 1;
+                if (mask == 1L) {
+                    status = FAST_DONE;
+                    break;
+                }
+                if (si > idxSafe) {
+                    status = FAST_EXPECT_SEP;
+                    break;
+                }
+                byte pSep = d[idx[si++]];
+                if (pSep == ',') {
+                    if ((mask & 1L) != 0L) continue;
+                    if (si <= idxSafe && d[idx[si]] == '{' && d[idx[si + 1]] != '}') {
+                        mask = (mask << 1) | 1L;
+                        si++;
+                        continue;
+                    }
+                    status = FAST_SWITCH;
+                    break;
+                }
+                if (pSep != (((mask & 1L) != 0L) ? '}' : ']')) return FAST_ERROR;
+                mask >>>= 1;
+                status = (mask == 1L) ? FAST_DONE : FAST_EXPECT_SEP;
+                break;
+            }
+
+            s.si = si;
+            s.containerMask = mask;
+            return status;
+        }
+
+        /** Canonical-only mirror of {@link #validateArrayFastRun} keeping regular validate untouched. */
+        private static int validateArrayFastRunCanon(byte[] d, int[] idx, int si, int idxSafe,
+                                                     int safeEnd, int maxStrLen) {
+            if (si < 0 || idxSafe < 0) return si;
+            Objects.checkFromToIndex(0, idxSafe + 3, idx.length);
+
+            while (si <= idxSafe) {
+                int valPos = idx[si];
+                byte vb = d[valPos];
+                int sepPos;
+                int advance;
+
+                if (vb == '"') {
+                    int vCloseWord = idx[si + 1];
+                    if (vCloseWord < 0) return si;
+                    if (vCloseWord - valPos - 1 > maxStrLen) return FAST_ERROR;
+                    sepPos = idx[si + 2];
+                    advance = 3;
+                } else if ((vb >= '0' && vb <= '9') || vb == '-') {
+                    if (!validateNumber1WordCanon(d, valPos, vb, safeEnd)) return si;
+                    sepPos = idx[si + 1];
+                    advance = 2;
+                } else if (vb == 't') {
+                    if (valPos + 4 > safeEnd
+                            || VectorStrictValidateKernel.loadInt(d, valPos) != VectorStrictValidateKernel.TRUE_INT
+                            || (valPos + 4 < safeEnd && !isTokenTerminator(d[valPos + 4]))) {
+                        return FAST_ERROR;
+                    }
+                    sepPos = idx[si + 1];
+                    advance = 2;
+                } else if (vb == 'f') {
+                    if (valPos + 5 > safeEnd
+                            || VectorStrictValidateKernel.loadInt(d, valPos + 1) != VectorStrictValidateKernel.ALSE_INT
+                            || (valPos + 5 < safeEnd && !isTokenTerminator(d[valPos + 5]))) {
+                        return FAST_ERROR;
+                    }
+                    sepPos = idx[si + 1];
+                    advance = 2;
+                } else if (vb == 'n') {
+                    if (valPos + 4 > safeEnd
+                            || VectorStrictValidateKernel.loadInt(d, valPos) != VectorStrictValidateKernel.NULL_INT
+                            || (valPos + 4 < safeEnd && !isTokenTerminator(d[valPos + 4]))) {
+                        return FAST_ERROR;
+                    }
+                    sepPos = idx[si + 1];
+                    advance = 2;
+                } else if (vb == '{') {
+                    if (d[idx[si + 1]] != '}') return si;
+                    sepPos = idx[si + 2];
+                    advance = 3;
+                } else if (vb == '[') {
+                    if (d[idx[si + 1]] != ']') return si;
+                    sepPos = idx[si + 2];
+                    advance = 3;
+                } else {
+                    return FAST_ERROR;
+                }
+
+                si += advance;
+                byte sep = d[sepPos];
+                if (sep == ',') continue;
+                if (sep != ']') return FAST_ERROR;
+                return -(si + 2);
+            }
+            return si;
         }
 
         /**
@@ -1329,11 +1831,15 @@ final class SimdStructuralValidator {
                 int status;
                 if (inObj) {
                     this.si = si;
-                    status = validateObjectFastRun(d, idx, safeEnd, idxLimit - 6, this);
+                    status = this.canonicalOnly
+                            ? validateObjectFastRunCanon(d, idx, safeEnd, idxLimit - 6, this)
+                            : validateObjectFastRun(d, idx, safeEnd, idxLimit - 6, this);
                     si = this.si;
                 } else {
                     int idxSafe = idxLimit - 3;
-                    int res = validateArrayFastRun(d, idx, si, idxSafe, safeEnd, this.effMaxStrLen);
+                    int res = this.canonicalOnly
+                            ? validateArrayFastRunCanon(d, idx, si, idxSafe, safeEnd, this.effMaxStrLen)
+                            : validateArrayFastRun(d, idx, si, idxSafe, safeEnd, this.effMaxStrLen);
                     if (res == FAST_ERROR) return false;
                     if (res <= -2) {
                         si = -res - 2;
@@ -1638,6 +2144,7 @@ final class SimdStructuralValidator {
                 p++;
                 if (p >= end) return -1;
             }
+            int intStart = p;
             byte b = d[p];
             if (b == '0') {
                 p++;
@@ -1656,8 +2163,11 @@ final class SimdStructuralValidator {
             } else {
                 return -1;
             }
+            int intDigits = p - intStart;
+            boolean hasDot = false;
             int fracDigits = 0;
             if (p < end && d[p] == '.') {
+                hasDot = true;
                 p++;
                 int f = p;
                 while (p + 8 <= end) {
@@ -1674,6 +2184,7 @@ final class SimdStructuralValidator {
             }
             boolean hasExponent = false;
             if (p < end && (d[p] == 'e' || d[p] == 'E')) {
+                if (this.canonicalOnly) return -1;
                 hasExponent = true;
                 p++;
                 if (p < end && (d[p] == '+' || d[p] == '-')) p++;
@@ -1688,7 +2199,44 @@ final class SimdStructuralValidator {
                     maxNumberLength, maxNumberScale) != null) {
                 return -1;
             }
+            if (this.canonicalOnly) {
+                if (!hasDot) {
+                    if (intDigits > 21) return -1;
+                } else {
+                    int total = intDigits + fracDigits;
+                    if (d[p - 1] == '0' || (total <= 15 ? intDigits > 7 : fracDigits > 20)) {
+                        return -1;
+                    }
+                }
+            }
             return p;
+        }
+
+        /** Canonical-only escape validator: accepts only {@code \"}, {@code \\}, {@code \b}, {@code \f}, {@code \n}, {@code \r}, {@code \t}. */
+        private static boolean validateCanonicalEscapes(byte[] d, int start, int close) {
+            Objects.checkFromToIndex(start, close, d.length);
+            int p = start;
+            while (p < close) {
+                while (p + 8 <= close) {
+                    long w = VectorStrictValidateKernel.loadLong(d, p);
+                    long input = w ^ BACKSLASH_PATTERN;
+                    long tmp = (input & 0x7F7F_7F7F_7F7F_7F7FL) + 0x7F7F_7F7F_7F7F_7F7FL;
+                    long m = ~(tmp | input | 0x7F7F_7F7F_7F7F_7F7FL);
+                    if (m != 0L) {
+                        p += Long.numberOfTrailingZeros(m) >>> 3;
+                        break;
+                    }
+                    p += 8;
+                }
+                while (p < close && d[p] != '\\') p++;
+                if (p >= close) break;
+                if (p + 1 >= close) return false;
+                switch (d[p + 1]) {
+                    case '"', '\\', 'b', 'f', 'n', 'r', 't' -> p += 2;
+                    default -> { return false; }
+                }
+            }
+            return true;
         }
 
         /** SWAR-accelerated escape validator over {@code [start, close)}. */

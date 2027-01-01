@@ -338,9 +338,10 @@ public final class JqArray implements JqValue, Iterable<JqValue> {
         return 1L + e0 + e1 + e2 + e3 + e4 + JqValues.capExtrapolated(n - 5, med, 2L);
     }
 
-    /** Package-private: backing document when tape-backed and compact-serializable, else null. */
+    /** Package-private: backing document when tape-backed and compact- or minify-serializable, else null. */
     JqDocument compactTapeDoc() {
-        if (externalList instanceof TapeList tl && tl.doc.compactLayout) {
+        if (externalList instanceof TapeList tl
+                && (tl.doc.compactLayout || (tl.arrIdx == 0 && tl.doc.canMinifyRoot()))) {
             return tl.doc;
         }
         return null;

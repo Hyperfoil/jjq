@@ -327,6 +327,12 @@ public final class JjqMain {
     private void streamJson(JqProgram program, InputStream in, boolean hasEnv, Environment env,
                             CliOutput output, boolean[] anyOutput, boolean[] firstOutput,
                             boolean[] lastTruthy) throws IOException {
+        if (!hasEnv && program.isIdentity() && compactOutput
+                && !rawOutput && !joinOutput && !sortKeys && !useColor()
+                && !yamlOutput() && !xmlOutput()) {
+            streamIdentityCompact(program, in, output, anyOutput, firstOutput, lastTruthy);
+            return;
+        }
         if (!hasEnv) {
             program.applyStream(in, result -> {
                 anyOutput[0] = true;
@@ -350,6 +356,40 @@ public final class JjqMain {
                 firstOutput[0] = false;
             }
         }
+    }
+
+    /**
+     * Tree-free byte-to-byte compact passthrough for {@code jjq -c .}: routes
+     * framed JSON records straight through {@link JqProgram#applyToBytes}
+     * (canonical validation + AVX-512 minify when {@code jjq-vector} is active).
+     */
+    private static void streamIdentityCompact(JqProgram program, InputStream in, CliOutput output,
+                                              boolean[] anyOutput, boolean[] firstOutput,
+                                              boolean[] lastTruthy) throws IOException {
+        ByteOutput recBuf = new ByteOutput(64 * 1024);
+        JsonStreamReader reader = JqValues.stream(in);
+        reader.forEachSlice((data, off, len) -> {
+            recBuf.reset();
+            try {
+                program.applyToBytes(data, off, len, recBuf);
+            } catch (IllegalArgumentException e) {
+                throw reader.rebaseCurrentRecordError(e);
+            }
+            int n = recBuf.size();
+            if (n > 0) {
+                anyOutput[0] = true;
+                firstOutput[0] = false;
+                byte first = recBuf.rawBytes()[0];
+                // Compact JSON false/null are falsy; all other values are truthy.
+                lastTruthy[0] = first != 'f' && first != 'n';
+                recBuf.writeByte('\n');
+                try {
+                    output.writeRaw(recBuf.rawBytes(), 0, recBuf.size());
+                } catch (IOException e) {
+                    throw new UncheckedIOException(e);
+                }
+            }
+        });
     }
 
     private void streamFileFrom(JqProgram program, Path path, long offset, boolean hasEnv, Environment env,

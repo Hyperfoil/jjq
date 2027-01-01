@@ -340,10 +340,32 @@ public final class JqProgram {
      * @param length slice length in bytes
      * @param out    destination byte buffer
      */
+    private static final io.hyperfoil.tools.jjq.value.ParseOptions LENIENT_CANONICAL_OPTIONS =
+            io.hyperfoil.tools.jjq.value.ParseOptions.defaults()
+                    .withDuplicatePolicy(io.hyperfoil.tools.jjq.value.ParseOptions.DuplicatePolicy.TRUST_UNIQUE)
+                    .withMaxDepth(10000)
+                    .withMaxNumberLength(Integer.MAX_VALUE)
+                    .withMaxNumberScale(Integer.MAX_VALUE)
+                    .withMaxStringLength(Integer.MAX_VALUE)
+                    .withMaxKeyLength(Integer.MAX_VALUE);
+
     public void applyToBytes(byte[] json, int offset, int length, ByteOutput out) {
         Objects.requireNonNull(json, "json");
         Objects.requireNonNull(out, "out");
         Objects.checkFromIndexSize(offset, length, json.length);
+        if (shape == ProgramShape.IDENTITY) {
+            if (JqValues.strictValidateCanonical(json, offset, length, LENIENT_CANONICAL_OPTIONS)) {
+                if (out.size() > 0) out.writeByte('\n');
+                JqValues.minify(json, offset, length, out);
+                return;
+            }
+            JqDocument doc = JqValues.tryParseDocumentStrictFast(json, offset, length);
+            if (doc != null) {
+                if (out.size() > 0) out.writeByte('\n');
+                doc.appendToBytes(out);
+                return;
+            }
+        }
         BytePathPlan plan = this.bytePathPlan;
         if (shape != ProgramShape.IDENTITY && plan != null && plan.hasComposable()) {
             boolean previousOutput = out.size() > 0;
@@ -418,6 +440,18 @@ public final class JqProgram {
         Objects.requireNonNull(options, "options");
         Objects.requireNonNull(out, "out");
         Objects.checkFromIndexSize(offset, length, json.length);
+        if (shape == ProgramShape.IDENTITY) {
+            if (options.duplicatePolicy() == io.hyperfoil.tools.jjq.value.ParseOptions.DuplicatePolicy.TRUST_UNIQUE
+                    && JqValues.strictValidateCanonical(json, offset, length, options)) {
+                if (out.size() > 0) out.writeByte('\n');
+                JqValues.minify(json, offset, length, out);
+                return;
+            }
+            JqDocument doc = JqValues.parseDocumentStrict(json, offset, length, options);
+            if (out.size() > 0) out.writeByte('\n');
+            doc.appendToBytes(out);
+            return;
+        }
         BytePathPlan plan = this.bytePathPlan;
         if (shape != ProgramShape.IDENTITY && plan != null) {
             if (supportsStrictFastPath(options)
@@ -1488,6 +1522,43 @@ public final class JqProgram {
         io.hyperfoil.tools.jjq.value.OnDemandPlan.Session session =
                 (fastLenient || fastStrict) ? plan.newByteSession() : null;
         io.hyperfoil.tools.jjq.value.JsonStreamReader.SliceConsumer sliceHandler = (data, off, len) -> {
+            if (shape == ProgramShape.IDENTITY) {
+                if (recordOptions == null) {
+                    if (JqValues.strictValidateCanonical(data, off, len, LENIENT_CANONICAL_OPTIONS)) {
+                        if (out.size() > 0) out.writeByte('\n');
+                        JqValues.minify(data, off, len, out);
+                        return;
+                    }
+                    JqDocument doc = JqValues.tryParseDocumentStrictFast(data, off, len);
+                    if (doc != null) {
+                        if (out.size() > 0) out.writeByte('\n');
+                        doc.appendToBytes(out);
+                        return;
+                    }
+                } else {
+                    if (recordOptions.duplicatePolicy()
+                            == io.hyperfoil.tools.jjq.value.ParseOptions.DuplicatePolicy.TRUST_UNIQUE
+                            && JqValues.strictValidateCanonical(data, off, len, recordOptions)) {
+                        if (out.size() > 0) out.writeByte('\n');
+                        JqValues.minify(data, off, len, out);
+                        return;
+                    }
+                    JqDocument doc;
+                    try {
+                        doc = JqValues.parseDocumentStrict(data, off, len, recordOptions);
+                    } catch (IllegalArgumentException e) {
+                        IllegalArgumentException rebased = reader.rebaseCurrentRecordError(e);
+                        if (onError != null) {
+                            onError.onError(reader.currentLineNumber(), rebased);
+                            return;
+                        }
+                        throw rebased;
+                    }
+                    if (out.size() > 0) out.writeByte('\n');
+                    doc.appendToBytes(out);
+                    return;
+                }
+            }
             if (strictSingleWalk) {
                 if (plan.emitStrictToBytes(data, off, len, recordOptions, out, strictSession)) {
                     return;
@@ -1660,6 +1731,8 @@ public final class JqProgram {
 
     public String expression() { return expression; }
     public JqExpr ast() { return ast; }
+    /** Returns {@code true} when this program is the identity filter ({@code .}). */
+    public boolean isIdentity() { return shape == ProgramShape.IDENTITY; }
     /**
      * Returns {@code true} when this program compiled to an on-demand
      * {@code BytePathPlan} capable of executing directly against raw UTF-8

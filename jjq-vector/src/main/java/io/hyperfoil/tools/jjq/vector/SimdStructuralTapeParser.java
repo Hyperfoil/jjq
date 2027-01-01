@@ -209,6 +209,7 @@ final class SimdStructuralTapeParser {
         long[] tape;
         int ti;
         boolean compactLayout = true;
+        boolean allCanonical = true;
         int[] dirtyTokens;
         int dirtyCount;
 
@@ -1106,8 +1107,12 @@ final class SimdStructuralTapeParser {
             int len = close - openPos - 1;
             int lim = isKey ? effectiveMaxKeyLen : effectiveMaxStringLen;
             if (Integer.compareUnsigned(len, lim) > 0) return -1L;
-            if (!validateEscapes(d, openPos + 1, close)) return -1L;
-            if (compactLayout) markDirty(tapeIdx, isKey);
+            int escRes = validateEscapes(d, openPos + 1, close);
+            if (escRes < 0) return -1L;
+            if (escRes == 0) {
+                allCanonical = false;
+                if (compactLayout) markDirty(tapeIdx, isKey);
+            }
             return packRange(TAG_STRING_ESC, openPos + 1, len);
         }
 
@@ -1145,7 +1150,7 @@ final class SimdStructuralTapeParser {
             if (valueEnd < 0) return null;
             if (!verifyEof(this.si, this.idxCount)) return null;
             return new JsonTapeParseKernel.Result(this.tape, this.ti, valueEnd,
-                    compactLayout, dirtyTokens, dirtyCount);
+                    compactLayout, dirtyTokens, dirtyCount, allCanonical);
         }
 
         // Fast-run return status codes (>= 0 means container closed at exclusive byte offset).
@@ -1287,6 +1292,7 @@ final class SimdStructuralTapeParser {
                             sepPos = idx[si + 4];
                             si += 5;
                         } else if (!compactLayout) {
+                            r.allCanonical = false;
                             tape[ti + 1] = packRangeClean(TAG_NUMBER, valPos, p - valPos);
                             ti += 2;
                             sepPos = idx[si + 4];
@@ -1367,6 +1373,7 @@ final class SimdStructuralTapeParser {
                                 sepPos = idx[si + 4];
                                 si += 5;
                             } else if (!compactLayout) {
+                                r.allCanonical = false;
                                 tape[ti + 1] = packRangeClean(TAG_NUMBER, valPos, totalLen);
                                 ti += 2;
                                 sepPos = idx[si + 4];
@@ -1692,6 +1699,7 @@ final class SimdStructuralTapeParser {
                                 ? scanNumberFast1Word(d, valPos, vb, safeEnd)
                                 : Integer.MIN_VALUE;
                         if (numRes == Integer.MIN_VALUE || (numRes < 0 && this.compactLayout)) break;
+                        if (numRes < 0) this.allCanonical = false;
                         valWord = numRes >= 0
                                 ? packRangeClean(TAG_NUMBER_CANON, valPos, numRes - valPos)
                                 : packRangeClean(TAG_NUMBER, valPos, (~numRes) - valPos);
@@ -1900,7 +1908,7 @@ final class SimdStructuralTapeParser {
             }
             if (!verifyEof(si, idxCount)) return null;
             return new JsonTapeParseKernel.Result(tape, ti, rootEnd,
-                    compactLayout, dirtyTokens, dirtyCount);
+                    compactLayout, dirtyTokens, dirtyCount, allCanonical);
         }
 
         /**
@@ -2073,16 +2081,25 @@ final class SimdStructuralTapeParser {
                 canon = d[p - 1] != '0' && (total <= 15 ? intDigits <= 7 : fracDigits <= 20);
             }
             if (!canon) {
+                allCanonical = false;
                 if (compactLayout) markDirty(numTapeIdx, false);
                 return ~p;
             }
             return p;
         }
 
-        /** SWAR-accelerated escape validator over {@code [start, close)}. */
-        private static boolean validateEscapes(byte[] d, int start, int close) {
+        /**
+         * SWAR-accelerated escape validator over {@code [start, close)}.
+         *
+         * @return {@code 1} when valid and all escapes are canonical
+         *         ({@code \"}, {@code \\}, {@code \b}, {@code \f}, {@code \n},
+         *         {@code \r}, {@code \t}), {@code 0} when valid with at least
+         *         one {@code \/} or Unicode {@code \u005CuXXXX} escape, or {@code -1} when invalid
+         */
+        private static int validateEscapes(byte[] d, int start, int close) {
             Objects.checkFromToIndex(start, close, d.length);
             int p = start;
+            boolean canonical = true;
             while (p < close) {
                 while (p + 8 <= close) {
                     long w = VectorStrictValidateKernel.loadLong(d, p);
@@ -2097,29 +2114,34 @@ final class SimdStructuralTapeParser {
                 }
                 while (p < close && d[p] != '\\') p++;
                 if (p >= close) break;
-                if (p + 1 >= close) return false;
+                if (p + 1 >= close) return -1;
                 byte esc = d[p + 1];
                 switch (esc) {
-                    case '"', '\\', '/', 'b', 'f', 'n', 'r', 't' -> p += 2;
+                    case '"', '\\', 'b', 'f', 'n', 'r', 't' -> p += 2;
+                    case '/' -> {
+                        canonical = false;
+                        p += 2;
+                    }
                     case 'u' -> {
-                        if (p + 6 > close) return false;
+                        canonical = false;
+                        if (p + 6 > close) return -1;
                         int code = hex4(d, p + 2);
-                        if (code < 0) return false;
+                        if (code < 0) return -1;
                         if (code >= 0xD800 && code <= 0xDBFF) {
-                            if (p + 12 > close || d[p + 6] != '\\' || d[p + 7] != 'u') return false;
+                            if (p + 12 > close || d[p + 6] != '\\' || d[p + 7] != 'u') return -1;
                             int low = hex4(d, p + 8);
-                            if (low < 0xDC00 || low > 0xDFFF) return false;
+                            if (low < 0xDC00 || low > 0xDFFF) return -1;
                             p += 12;
                         } else if (code >= 0xDC00 && code <= 0xDFFF) {
-                            return false;
+                            return -1;
                         } else {
                             p += 6;
                         }
                     }
-                    default -> { return false; }
+                    default -> { return -1; }
                 }
             }
-            return true;
+            return canonical ? 1 : 0;
         }
 
         private static int hex4(byte[] d, int p) {

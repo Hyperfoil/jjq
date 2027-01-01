@@ -28,7 +28,7 @@ public final class JqValues {
     static final int MAX_PARSE_DEPTH = 10000;
     private static final int MAX_SERIALIZE_DEPTH = 10001;
     private static final int SERIALIZE_BUFFER_INIT = 8192;
-    private static final int SERIALIZE_BUFFER_MAX_RETAINED = 1024 * 1024; // 1MB
+    static final int SERIALIZE_BUFFER_MAX_RETAINED = 1024 * 1024; // 1MB
     // Cap on extrapolated structural size hints (issue #331) so skewed or
     // adversarial arrays cannot trigger excessive pre-allocation while still
     // sizing typical 1-16 MB programmatic payloads in a single allocation.
@@ -5678,6 +5678,92 @@ public final class JqValues {
     /** @hidden */
     public static boolean hasActiveStrictKernel() {
         return StrictByteValidator.hasActiveStrictKernel();
+    }
+
+    /** @hidden */
+    public static boolean hasActiveMinifyKernel() {
+        return JsonMinifier.hasActiveKernel();
+    }
+
+    /**
+     * Strip JSON whitespace ({@code ' '}, {@code '\t'}, {@code '\n'},
+     * {@code '\r'}) outside quoted strings, returning a compact UTF-8 byte
+     * array.
+     *
+     * <p>Preserves all string interiors and non-whitespace tokens verbatim
+     * without building a parse tree or tape (no number, escape, or
+     * duplicate-key rewriting). Accelerates via AVX-512
+     * {@code ByteVector.compress} ({@code vpcompressb}) when {@code jjq-vector}
+     * is on the classpath.</p>
+     *
+     * @param json UTF-8 JSON bytes
+     * @return minified UTF-8 JSON bytes
+     * @throws JsonParseException if the input ends inside an unterminated string
+     */
+    public static byte[] minify(byte[] json) {
+        java.util.Objects.requireNonNull(json, "json");
+        return JsonMinifier.minifyToBytes(json, 0, json.length);
+    }
+
+    /**
+     * Slice variant of {@link #minify(byte[])}.
+     *
+     * @param json   UTF-8 JSON buffer
+     * @param offset start offset (inclusive)
+     * @param length slice length in bytes
+     * @return minified UTF-8 JSON bytes
+     * @throws JsonParseException if the slice ends inside an unterminated string
+     */
+    public static byte[] minify(byte[] json, int offset, int length) {
+        return JsonMinifier.minifyToBytes(json, offset, length);
+    }
+
+    /**
+     * Zero-allocation byte-to-byte JSON whitespace minifier. Writes minified
+     * bytes into {@code dst[dstOffset ..)} and returns the number of bytes
+     * written. Supports in-place compaction when {@code src == dst} and
+     * {@code dstOffset <= srcOffset}. Bytes in
+     * {@code dst[dstOffset + written .. dstOffset + length)} may be overwritten
+     * as vector scratch space; bytes outside {@code dst[dstOffset .. dstOffset + length)}
+     * are never modified.
+     *
+     * @param src       input UTF-8 JSON buffer
+     * @param srcOffset start offset in {@code src} (inclusive)
+     * @param length    slice length in bytes
+     * @param dst       destination buffer with at least {@code length} bytes available from {@code dstOffset}
+     * @param dstOffset start offset in {@code dst} (inclusive)
+     * @return number of bytes written
+     * @throws JsonParseException if the slice ends inside an unterminated string
+     */
+    public static int minify(byte[] src, int srcOffset, int length, byte[] dst, int dstOffset) {
+        return JsonMinifier.minify(src, srcOffset, length, dst, dstOffset);
+    }
+
+    /**
+     * Minify {@code json[offset .. offset + length)} directly into {@code out}
+     * without allocating an intermediate byte array.
+     *
+     * @param json   UTF-8 JSON buffer
+     * @param offset start offset (inclusive)
+     * @param length slice length in bytes
+     * @param out    destination buffer
+     * @throws JsonParseException if the slice ends inside an unterminated string
+     */
+    public static void minify(byte[] json, int offset, int length, ByteOutput out) {
+        JsonMinifier.minifyInto(json, offset, length, out);
+    }
+
+    /** @hidden */
+    public static boolean strictValidateCanonical(byte[] bytes, int offset, int length, ParseOptions options) {
+        java.util.Objects.requireNonNull(bytes, "bytes");
+        java.util.Objects.requireNonNull(options, "options");
+        java.util.Objects.checkFromIndexSize(offset, length, bytes.length);
+        return StrictByteValidator.validateCanonical(bytes, offset, length, options);
+    }
+
+    /** @hidden */
+    public static JqDocument tryParseDocumentStrictFast(byte[] bytes, int offset, int length) {
+        return TapeParser.tryParseStrictFast(bytes, offset, length);
     }
 
     /** @hidden */

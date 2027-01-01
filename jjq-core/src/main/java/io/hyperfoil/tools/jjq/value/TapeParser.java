@@ -50,6 +50,18 @@ final class TapeParser {
                 .parse();
     }
 
+    /**
+     * Best-effort SIMD strict tape parse for lenient identity byte passthrough
+     * (never throws; returns {@code null} on decline or non-strict input so the
+     * caller falls back cleanly to {@code JqValues.parse}).
+     */
+    static JqDocument tryParseStrictFast(byte[] d, int offset, int length) {
+        JsonTapeParseKernel kernel = TAPE_KERNEL;
+        if (kernel == null || !kernel.isEnabled()) return null;
+        return tryVectorParse(kernel, d, offset, length, false, false, JqValues.MAX_PARSE_DEPTH,
+                ParseOptions.BomPolicy.STRIP, -1, -1, -1, -1);
+    }
+
     static JqDocument parseStrict(byte[] d, int offset, int length, ParseOptions options) {
         // Under TRUST_UNIQUE or REJECT, try the single-pass SIMD kernel BEFORE
         // Utf8.validate: a non-null kernel result proves strict grammar AND UTF-8
@@ -138,7 +150,8 @@ final class TapeParser {
                 maxNumberLength, maxNumberScale, maxStringLength, maxKeyLength);
         if (res == null) return null;
         return new JqDocument(d, offset, length, res.tape(), res.size(), loneReplace, strict,
-                p, res.valueEnd(), res.compactLayout(), res.dirtyTokens(), res.dirtyCount(), KEYS_CLEAN);
+                p, res.valueEnd(), res.compactLayout(), res.dirtyTokens(), res.dirtyCount(),
+                KEYS_CLEAN, res.allCanonical());
     }
 
     private static int skipWs(byte[] d, int p, int end) {
@@ -453,6 +466,7 @@ final class TapeParser {
         int ti;
         boolean compactLayout = true;
         boolean allKeysClean = true;
+        boolean allCanonical;
         int compactDisabledAt = -1;
         int[] dirtyTokens;
         int dirtyCount;
@@ -502,6 +516,7 @@ final class TapeParser {
             this.maxKeyLength = maxKeyLength;
             this.maxDirty = Math.max(64, length >>> 5);
             this.provenPrintableAscii = provenPrintableAscii;
+            this.allCanonical = strict && provenPrintableAscii;
             if (provenPrintableAscii) {
                 this.docNoControl = 1;
             }
@@ -639,7 +654,7 @@ final class TapeParser {
             if (p >= end) {
                 tape[ti++] = (long) TAG_NULL << 60;
                 return new JqDocument(d, baseOffset, sourceLength, tape, ti, loneReplace, strict,
-                        0, 0, false, null, 0, KEYS_CLEAN);
+                        0, 0, false, null, 0, KEYS_CLEAN, false);
             }
             if (end - p >= 3 && (d[p] & 0xFF) == 0xEF
                     && (d[p + 1] & 0xFF) == 0xBB && (d[p + 2] & 0xFF) == 0xBF) {
@@ -651,7 +666,7 @@ final class TapeParser {
                 if (p >= end) {
                     tape[ti++] = (long) TAG_NULL << 60;
                     return new JqDocument(d, baseOffset, sourceLength, tape, ti, loneReplace, strict,
-                            0, 0, false, null, 0, KEYS_CLEAN);
+                            0, 0, false, null, 0, KEYS_CLEAN, false);
                 }
             }
             int valueStart = p;
@@ -681,7 +696,7 @@ final class TapeParser {
                 cleanState = allKeysClean ? KEYS_UNKNOWN : KEYS_UNCLEAN;
             }
             return new JqDocument(d, baseOffset, sourceLength, tape, ti, loneReplace, strict,
-                    valueStart, valueEnd, compactLayout, dirtyTokens, dirtyCount, cleanState);
+                    valueStart, valueEnd, compactLayout, dirtyTokens, dirtyCount, cleanState, allCanonical);
         }
 
         private void parseValue(int depth) {
@@ -1076,6 +1091,7 @@ final class TapeParser {
                 }
 
                 if (dupOrigKeyIdx >= 0) {
+                    allCanonical = false;
                     patchKeepLast(tape, dupOrigKeyIdx, keyTapeIdx, valTapeIdx, ti);
                 } else {
                     count++;
@@ -1341,7 +1357,7 @@ final class TapeParser {
          * already proven free of {@code 0x00..0x1F}).
          */
         private int scanEscapedFast(byte[] d, int p, int end, int tapeIdx, boolean isKey) {
-            boolean canonical = compactLayout;
+            boolean canonical = compactLayout || allCanonical;
             boolean strict = this.strict;
             int streak = 0;
             while (p + 8 <= end) {
@@ -1350,7 +1366,10 @@ final class TapeParser {
                     while (p < burstEnd) {
                         byte b = d[p];
                         if (b == '"') {
-                            if (compactLayout && !canonical) markDirty(tapeIdx, isKey);
+                            if (!canonical) {
+                                allCanonical = false;
+                                if (compactLayout) markDirty(tapeIdx, isKey);
+                            }
                             return p;
                         }
                         if (b == '\\') {
@@ -1390,7 +1409,10 @@ final class TapeParser {
                 streak++;
                 p += SwarUtil.getIndex(hit);
                 if ((bsHits & (hit & -hit)) == 0) {
-                    if (compactLayout && !canonical) markDirty(tapeIdx, isKey);
+                    if (!canonical) {
+                        allCanonical = false;
+                        if (compactLayout) markDirty(tapeIdx, isKey);
+                    }
                     return p;
                 }
                 p++;
@@ -1414,7 +1436,10 @@ final class TapeParser {
             while (p < end) {
                 byte b = d[p];
                 if (b == '"') {
-                    if (compactLayout && !canonical) markDirty(tapeIdx, isKey);
+                    if (!canonical) {
+                        allCanonical = false;
+                        if (compactLayout) markDirty(tapeIdx, isKey);
+                    }
                     return p;
                 }
                 if (b == '\\') {
@@ -1607,6 +1632,7 @@ final class TapeParser {
                 }
             }
             if (!canonical) {
+                allCanonical = false;
                 markDirty(tapeIdx, isKey);
             }
             return escClose;
@@ -1792,6 +1818,7 @@ final class TapeParser {
 
         private int finishNumberStrict(int start, int res, int numTapeIdx) {
             if (res != Integer.MIN_VALUE) {
+                allCanonical = false;
                 if (compactLayout) markDirty(numTapeIdx, false);
                 return res;
             }
@@ -1864,6 +1891,7 @@ final class TapeParser {
                                         || hasAtMost5LeadingFracZeros(d, p - fracDigits)));
             }
             if (!canon) {
+                allCanonical = false;
                 if (compactLayout) markDirty(numTapeIdx, false);
                 return ~p;
             }

@@ -2142,11 +2142,12 @@ public final class JqObject implements JqValue {
         return 1L + e0 + e1 + e2 + e3 + e4 + JqValues.capExtrapolated(n - 5, med, 6L);
     }
 
-    /** Package-private: backing document when tape-backed and compact-serializable, else null. */
+    /** Package-private: backing document when tape-backed and compact- or minify-serializable, else null. */
     JqDocument compactTapeDoc() {
         if (keys != null) return null;
         ColdState c = cold;
-        return c != null && c.tapeDoc != null && c.overlay == null && c.tapeDoc.compactLayout
+        if (c == null || c.tapeDoc == null || c.overlay != null) return null;
+        return (c.tapeDoc.compactLayout || (c.tapeIdx == 0 && c.tapeDoc.canMinifyRoot()))
                 ? c.tapeDoc : null;
     }
 

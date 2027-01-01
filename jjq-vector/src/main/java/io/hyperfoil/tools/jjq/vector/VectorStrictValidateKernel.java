@@ -121,6 +121,14 @@ public final class VectorStrictValidateKernel implements JsonStrictValidateKerne
         return p >= 0 && skipWs(d, p, end) == end;
     }
 
+    @Override
+    public boolean validateCanonical(byte[] d, int start, int end, int maxDepth,
+                                     int maxNumberLength, int maxNumberScale,
+                                     int maxStringLength, int maxKeyLength) {
+        return SimdStructuralValidator.validateCanonical(d, start, end, maxDepth,
+                maxNumberLength, maxNumberScale, maxStringLength, maxKeyLength);
+    }
+
     /**
      * Three-way dispatch probe over the first four vector blocks:
      * <ul>

@@ -409,6 +409,33 @@ final class StrictByteValidator {
         return p == end;
     }
 
+    /**
+     * Validate that {@code d[offset .. offset + length)} holds one strict-valid,
+     * UTF-8-valid JSON value whose non-whitespace tokens are already in canonical
+     * {@code jjq} compact serialization form (under {@code TRUST_UNIQUE}), so
+     * stripping outside-string whitespace via {@link JsonMinifier} produces
+     * output byte-identical to full strict parsing and compact serialization.
+     */
+    static boolean validateCanonical(byte[] d, int offset, int length, ParseOptions options) {
+        if (options.duplicatePolicy() != ParseOptions.DuplicatePolicy.TRUST_UNIQUE) {
+            return false;
+        }
+        int end = offset + length;
+        long maxRecordSize = options.maxRecordSize();
+        if (maxRecordSize >= 0 && length > maxRecordSize) return false;
+        int p = skipWs(d, offset, end);
+        if (p >= end) return false; // empty -> full parser binds JqNull
+        if (end - p >= 3 && (d[p] & 0xFF) == 0xEF
+                && (d[p + 1] & 0xFF) == 0xBB && (d[p + 2] & 0xFF) == 0xBF) {
+            return false; // BOM -> let full parser apply BomPolicy
+        }
+        JsonStrictValidateKernel strict = STRICT_KERNEL;
+        if (strict == null || !strict.isEnabled()) return false;
+        return strict.validateCanonical(d, p, end, options.maxDepth(),
+                options.maxNumberLength(), options.maxNumberScale(),
+                options.maxStringLength(), options.maxKeyLength());
+    }
+
     // ========================================================================
     //  Duplicate-key-checking strict walk (DuplicatePolicy.REJECT, issue #342)
     // ========================================================================

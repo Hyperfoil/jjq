@@ -546,4 +546,40 @@ class JjqCliTest {
         assertEquals(2, runStdin("1\n", "--argjson", "onlyOne").exit());
         assertEquals(2, runStdin("1\n", "-f").exit());
     }
+
+    @Test
+    void compactIdentityStreamingPassthroughEdgeCases(@TempDir Path dir) throws Exception {
+        // Pretty-printed JSON with escapes, UTF-8, and nested containers
+        String pretty = "{\n  \"a\" : 1,\n  \"b\" : \"hello  \\n  🌍\",\n  \"c\" : [ true , false , null , -0 ]\n}\n";
+        Result r = runStdin(pretty, "-c", ".");
+        assertEquals(0, r.exit(), r.stderr());
+        assertEquals("{\"a\":1,\"b\":\"hello  \\n  🌍\",\"c\":[true,false,null,-0]}\n", r.stdout());
+
+        // Non-canonical numbers & escapes still normalize identically
+        Result nonCanon = runStdin("{\n  \"n\": 10.0,\n  \"s\": \"a\\/\\u0041\"\n}\n", "-c", ".");
+        assertEquals(0, nonCanon.exit(), nonCanon.stderr());
+        assertEquals("{\"n\":10,\"s\":\"a/A\"}\n", nonCanon.stdout());
+
+        // Multi-document stream + -e truthiness / exit status semantics
+        Result multi = runStdin(" { \"x\" : 1 }\n { \"y\" : 2 }\n", "-c", "-e", ".");
+        assertEquals(0, multi.exit(), multi.stderr());
+        assertEquals("{\"x\":1}\n{\"y\":2}\n", multi.stdout());
+
+        assertEquals(1, runStdin(" { \"x\" : 1 }\n false \n", "-c", "-e", ".").exit());
+        assertEquals(1, runStdin(" null \n", "-c", "-e", ".").exit());
+        assertEquals(0, runStdin(" 0 \n", "-c", "-e", ".").exit());
+        assertEquals(0, runStdin(" \"\" \n", "-c", "-e", ".").exit());
+        assertEquals(4, runStdin("   \n", "-c", "-e", ".").exit());
+
+        // File input + malformed JSON exit code 5
+        Path file = dir.resolve("pretty.json");
+        Files.writeString(file, "{\n  \"ok\": true\n}\n");
+        Result fromFile = runCli(null, "-c", ".", file.toString());
+        assertEquals(0, fromFile.exit(), fromFile.stderr());
+        assertEquals("{\"ok\":true}\n", fromFile.stdout());
+
+        Result invalid = runStdin("{\"ok\":1}\n{\n  \"a\": 'x'\n}\n", "-c", ".");
+        assertEquals(5, invalid.exit());
+        assertTrue(invalid.stderr().contains("at line 3, column 8"), invalid.stderr());
+    }
 }

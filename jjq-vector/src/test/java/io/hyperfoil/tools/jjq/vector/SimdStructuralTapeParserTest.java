@@ -208,8 +208,21 @@ class SimdStructuralTapeParserTest {
         JsonTapeParseKernel.Result r512 = parseWidth(ekBytes, 0, ekBytes.length, 512);
         assertNotNull(r512);
         assertTrue(r512.compactLayout(), "Compact escaped doc must keep compactLayout=true");
-        assertEquals(2, r512.dirtyCount(), "Both escaped key and escaped value must be marked dirty");
+        assertTrue(r512.allCanonical(), "Canonical escapes (\\n, \\t) keep allCanonical=true");
+        assertEquals(0, r512.dirtyCount(), "Canonical escapes need zero dirty entries");
         assertBothWidthsAcceptAndMatchScalar(ekBytes);
+
+        // Non-canonical escapes (\/ and Unicode escapes) mark dirty and clear allCanonical
+        StringBuilder nonCanonEsc = new StringBuilder("{\"k\\/0\":\"v\\u00410\"");
+        for (int i = 1; i < 80; i++) nonCanonEsc.append(",\"k").append(i).append("\":\"v").append(i).append('"');
+        nonCanonEsc.append('}');
+        byte[] ncBytes = utf8(nonCanonEsc.toString());
+        JsonTapeParseKernel.Result rNc = parseWidth(ncBytes, 0, ncBytes.length, 512);
+        assertNotNull(rNc);
+        assertTrue(rNc.compactLayout(), "Compact non-canonical escaped doc keeps compactLayout=true");
+        assertFalse(rNc.allCanonical(), "Non-canonical escapes must clear allCanonical");
+        assertEquals(2, rNc.dirtyCount(), "Both non-canonical escaped key and value must be marked dirty");
+        assertBothWidthsAcceptAndMatchScalar(ncBytes);
 
         // Lone surrogates decline to scalar so REJECT vs REPLACE vs lenient stay exact!
         String lonePad = ", \"p\": \"" + "x".repeat(1100) + "\"";

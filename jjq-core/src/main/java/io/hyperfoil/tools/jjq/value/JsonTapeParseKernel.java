@@ -27,12 +27,22 @@ public interface JsonTapeParseKernel {
      * @param dirtyTokens   sorted packed {@code (tapeIdx << 1) | (isKey ? 1 : 0)}
      *                      entries for non-canonical scalars, or {@code null}
      * @param dirtyCount    number of valid entries in {@code dirtyTokens}
+     * @param allCanonical  true when every token in {@code [start, valueEnd)} is
+     *                      strictly valid UTF-8 and already in canonical {@code jjq}
+     *                      serialization form (only outside-string whitespace may differ)
      */
     record Result(long[] tape, int size, int valueEnd, boolean compactLayout,
-                  int[] dirtyTokens, int dirtyCount) {
+                  int[] dirtyTokens, int dirtyCount, boolean allCanonical) {
         /** Convenience constructor without compact metadata (disables compact fast path). */
         public Result(long[] tape, int size) {
-            this(tape, size, -1, false, null, 0);
+            this(tape, size, -1, false, null, 0, false);
+        }
+
+        /** Backwards-compatible constructor inferring {@code allCanonical} from clean compact layout. */
+        public Result(long[] tape, int size, int valueEnd, boolean compactLayout,
+                      int[] dirtyTokens, int dirtyCount) {
+            this(tape, size, valueEnd, compactLayout, dirtyTokens, dirtyCount,
+                    compactLayout && dirtyCount == 0);
         }
     }
 
