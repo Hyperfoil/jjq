@@ -108,6 +108,276 @@ public final class VectorTapeParseKernel implements JsonTapeParseKernel {
         return null;
     }
 
+    private static final int MASK_29_INT = (1 << 29) - 1;
+    private static final int MASK_31_INT = 0x7FFF_FFFF;
+    private static final long TAG_AND_LEN_MASK = 0xF000_0000_1FFF_FFFFL;
+
+    /**
+     * AVX-512 / AVX2 branchless-length flat-object exempt key comparator (#378 #5).
+     * Compares keys up to 64 bytes (AVX-512) or 32 bytes (AVX2) in a single
+     * unaligned vector load + compare + mask with zero length-dependent branches.
+     */
+    @Override
+    public boolean matchFlatExempt(long[] tape, byte[] d, int end,
+                                   int prevBase, int curBase, int count) {
+        if (STEP == 64) {
+            return matchFlatExempt512(tape, d, end, prevBase, curBase, count);
+        }
+        if (STEP == 32) {
+            return matchFlatExempt256(tape, d, end, prevBase, curBase, count);
+        }
+        return JsonTapeParseKernel.super.matchFlatExempt(tape, d, end, prevBase, curBase, count);
+    }
+
+    /**
+     * 2x-unrolled AVX-512 flat-object exempt comparator. Sized above C2's
+     * {@code FreqInlineSize} (325 B) so it compiles standalone without inheriting
+     * {@code TapeUniqueVerifier.verifyObject}'s register pressure, issues two
+     * 64-byte key compares in parallel to hide L3 latency, and validates both
+     * {@code TAG_STRING_CLEAN} and length equality via a single XOR+mask.
+     */
+    static boolean matchFlatExempt512(long[] tape, byte[] d, int end,
+                                      int prevBase, int curBase, int count) {
+        final int span = count << 1;
+        java.util.Objects.checkFromToIndex(prevBase, prevBase + span, tape.length);
+        java.util.Objects.checkFromToIndex(curBase, curBase + span, tape.length);
+        final int end64 = Math.min(end, d.length) - 64;
+        int pIdx = prevBase + 2;
+        int cIdx = curBase + 2;
+        final int cLim = curBase + span;
+        final int cLim2 = cLim - 2;
+        while (cIdx < cLim2) {
+            long w1a = tape[pIdx];
+            long w2a = tape[cIdx];
+            long w1b = tape[pIdx + 2];
+            long w2b = tape[cIdx + 2];
+            if ((((w1a ^ w2a) | (w1b ^ w2b)) & TAG_AND_LEN_MASK) != 0L) return false;
+            int lenA = (int) w1a & MASK_29_INT;
+            int lenB = (int) w1b & MASK_29_INT;
+            int s1a = (int) (w1a >>> 29) & MASK_31_INT;
+            int s2a = (int) (w2a >>> 29) & MASK_31_INT;
+            int s1b = (int) (w1b >>> 29) & MASK_31_INT;
+            int s2b = (int) (w2b >>> 29) & MASK_31_INT;
+            if (Integer.compareUnsigned(lenA - 1, 63) <= 0
+                    && Integer.compareUnsigned(lenB - 1, 63) <= 0
+                    && Math.max(Math.max(s1a, s2a), Math.max(s1b, s2b)) <= end64) {
+                long diffA = ByteVector.fromArray(ByteVector.SPECIES_512, d, s1a)
+                        .compare(VectorOperators.NE, ByteVector.fromArray(ByteVector.SPECIES_512, d, s2a))
+                        .toLong();
+                long diffB = ByteVector.fromArray(ByteVector.SPECIES_512, d, s1b)
+                        .compare(VectorOperators.NE, ByteVector.fromArray(ByteVector.SPECIES_512, d, s2b))
+                        .toLong();
+                if (((diffA & (-1L >>> -lenA)) | (diffB & (-1L >>> -lenB))) != 0L) return false;
+            } else {
+                if ((lenA != 0 && !matchKeyBytesSlow(d, s1a, s2a, lenA))
+                        || (lenB != 0 && !matchKeyBytesSlow(d, s1b, s2b, lenB))) {
+                    return false;
+                }
+            }
+            pIdx += 4;
+            cIdx += 4;
+        }
+        if (cIdx < cLim) {
+            long w1 = tape[pIdx];
+            long w2 = tape[cIdx];
+            if (((w1 ^ w2) & TAG_AND_LEN_MASK) != 0L) return false;
+            int len = (int) w1 & MASK_29_INT;
+            if (len != 0) {
+                int s1 = (int) (w1 >>> 29) & MASK_31_INT;
+                int s2 = (int) (w2 >>> 29) & MASK_31_INT;
+                if (len <= 64 && s1 <= end64 && s2 <= end64) {
+                    long diff = ByteVector.fromArray(ByteVector.SPECIES_512, d, s1)
+                            .compare(VectorOperators.NE, ByteVector.fromArray(ByteVector.SPECIES_512, d, s2))
+                            .toLong();
+                    if ((diff & (-1L >>> -len)) != 0L) return false;
+                } else if (!matchKeyBytesSlow(d, s1, s2, len)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    static boolean matchFlatExempt256(long[] tape, byte[] d, int end,
+                                      int prevBase, int curBase, int count) {
+        final int span = count << 1;
+        java.util.Objects.checkFromToIndex(prevBase, prevBase + span, tape.length);
+        java.util.Objects.checkFromToIndex(curBase, curBase + span, tape.length);
+        final int end32 = Math.min(end, d.length) - 32;
+        int pIdx = prevBase + 2;
+        int cIdx = curBase + 2;
+        final int cLim = curBase + span;
+        while (cIdx < cLim) {
+            long w1 = tape[pIdx];
+            long w2 = tape[cIdx];
+            if (((w1 ^ w2) & TAG_AND_LEN_MASK) != 0L) return false;
+            int len = (int) w1 & MASK_29_INT;
+            if (len != 0) {
+                int s1 = (int) (w1 >>> 29) & MASK_31_INT;
+                int s2 = (int) (w2 >>> 29) & MASK_31_INT;
+                if (len <= 32 && s1 <= end32 && s2 <= end32) {
+                    long diff = ByteVector.fromArray(ByteVector.SPECIES_256, d, s1)
+                            .compare(VectorOperators.NE, ByteVector.fromArray(ByteVector.SPECIES_256, d, s2))
+                            .toLong();
+                    if ((diff & (-1L >>> -len)) != 0L) return false;
+                } else if (!matchKeyBytesSlow(d, s1, s2, len)) {
+                    return false;
+                }
+            }
+            pIdx += 2;
+            cIdx += 2;
+        }
+        return true;
+    }
+
+    /**
+     * AVX-512 / AVX2 branchless-length non-flat-object exempt key comparator (#378 #5).
+     * Eliminates unpredictable {@code <= 8 / <= 16 / > 16} length branches and
+     * register spills on mixed-key-length non-flat objects (such as Twitter and
+     * jsonb records) while recording the first/last non-empty child containers.
+     */
+    @Override
+    public long matchNonFlatExempt(long[] tape, byte[] d, int end,
+                                   int[] prevKeys, int objIdx, int endIdx, int count) {
+        if (STEP == 64) {
+            return matchNonFlatExempt512(tape, d, end, prevKeys, objIdx, endIdx, count);
+        }
+        if (STEP == 32) {
+            return matchNonFlatExempt256(tape, d, end, prevKeys, objIdx, endIdx, count);
+        }
+        return JsonTapeParseKernel.super.matchNonFlatExempt(tape, d, end, prevKeys, objIdx, endIdx, count);
+    }
+
+    static long matchNonFlatExempt512(long[] tape, byte[] d, int end,
+                                      int[] prevKeys, int objIdx, int endIdx, int count) {
+        java.util.Objects.checkFromToIndex(0, count, prevKeys.length);
+        java.util.Objects.checkFromToIndex(objIdx, endIdx, tape.length);
+        final int end64 = Math.min(end, d.length) - 64;
+        int firstChild = -1;
+        int lastChild = -1;
+        int v0 = objIdx + 2;
+        long vw0 = tape[v0];
+        int v0Tag = (int) (vw0 >>> 60);
+        int i;
+        if (v0Tag >= TAG_OBJECT) {
+            int next = (int) (vw0 & MASK_30);
+            if ((v0Tag == TAG_OBJECT || v0Tag == TAG_ARRAY) && next > v0 + 1) {
+                firstChild = v0;
+                lastChild = v0;
+            }
+            i = next;
+        } else {
+            i = v0 + 1;
+        }
+        for (int seen = 1; seen < count; seen++) {
+            if (i >= endIdx) {
+                return Long.MIN_VALUE | ((long) seen << 32) | (i & 0xFFFF_FFFFL);
+            }
+            long w1 = tape[prevKeys[seen]];
+            long w2 = tape[i];
+            if (((w1 ^ w2) & TAG_AND_LEN_MASK) != 0L) {
+                return Long.MIN_VALUE | ((long) seen << 32) | (i & 0xFFFF_FFFFL);
+            }
+            int len = (int) w1 & MASK_29_INT;
+            int s1 = (int) (w1 >>> 29) & MASK_31_INT;
+            int s2 = (int) (w2 >>> 29) & MASK_31_INT;
+            if (Integer.compareUnsigned(len - 1, 63) <= 0 && Math.max(s1, s2) <= end64) {
+                long diff = ByteVector.fromArray(ByteVector.SPECIES_512, d, s1)
+                        .compare(VectorOperators.NE, ByteVector.fromArray(ByteVector.SPECIES_512, d, s2))
+                        .toLong();
+                if ((diff & (-1L >>> -len)) != 0L) {
+                    return Long.MIN_VALUE | ((long) seen << 32) | (i & 0xFFFF_FFFFL);
+                }
+            } else if (len != 0 && !matchKeyBytesSlow(d, s1, s2, len)) {
+                return Long.MIN_VALUE | ((long) seen << 32) | (i & 0xFFFF_FFFFL);
+            }
+            int valIdx = i + 1;
+            long vw = tape[valIdx];
+            int vTag = (int) (vw >>> 60);
+            if (vTag >= TAG_OBJECT) {
+                int next = (int) (vw & MASK_30);
+                if ((vTag == TAG_OBJECT || vTag == TAG_ARRAY) && next > valIdx + 1) {
+                    if (firstChild < 0) firstChild = valIdx;
+                    lastChild = valIdx;
+                }
+                i = next;
+            } else {
+                i = valIdx + 1;
+            }
+        }
+        if (i == endIdx) {
+            return firstChild < 0 ? 0L : (((long) firstChild << 32) | (lastChild & 0xFFFF_FFFFL));
+        }
+        return Long.MIN_VALUE | ((long) count << 32) | (i & 0xFFFF_FFFFL);
+    }
+
+    static long matchNonFlatExempt256(long[] tape, byte[] d, int end,
+                                      int[] prevKeys, int objIdx, int endIdx, int count) {
+        java.util.Objects.checkFromToIndex(0, count, prevKeys.length);
+        java.util.Objects.checkFromToIndex(objIdx, endIdx, tape.length);
+        final int end32 = Math.min(end, d.length) - 32;
+        int firstChild = -1;
+        int lastChild = -1;
+        int v0 = objIdx + 2;
+        long vw0 = tape[v0];
+        int v0Tag = (int) (vw0 >>> 60);
+        int i;
+        if (v0Tag >= TAG_OBJECT) {
+            int next = (int) (vw0 & MASK_30);
+            if ((v0Tag == TAG_OBJECT || v0Tag == TAG_ARRAY) && next > v0 + 1) {
+                firstChild = v0;
+                lastChild = v0;
+            }
+            i = next;
+        } else {
+            i = v0 + 1;
+        }
+        for (int seen = 1; seen < count; seen++) {
+            if (i >= endIdx) {
+                return Long.MIN_VALUE | ((long) seen << 32) | (i & 0xFFFF_FFFFL);
+            }
+            long w1 = tape[prevKeys[seen]];
+            long w2 = tape[i];
+            if (((w1 ^ w2) & TAG_AND_LEN_MASK) != 0L) {
+                return Long.MIN_VALUE | ((long) seen << 32) | (i & 0xFFFF_FFFFL);
+            }
+            int len = (int) w1 & MASK_29_INT;
+            int s1 = (int) (w1 >>> 29) & MASK_31_INT;
+            int s2 = (int) (w2 >>> 29) & MASK_31_INT;
+            if (Integer.compareUnsigned(len - 1, 31) <= 0 && Math.max(s1, s2) <= end32) {
+                long diff = ByteVector.fromArray(ByteVector.SPECIES_256, d, s1)
+                        .compare(VectorOperators.NE, ByteVector.fromArray(ByteVector.SPECIES_256, d, s2))
+                        .toLong();
+                if ((diff & (-1L >>> -len)) != 0L) {
+                    return Long.MIN_VALUE | ((long) seen << 32) | (i & 0xFFFF_FFFFL);
+                }
+            } else if (len != 0 && !matchKeyBytesSlow(d, s1, s2, len)) {
+                return Long.MIN_VALUE | ((long) seen << 32) | (i & 0xFFFF_FFFFL);
+            }
+            int valIdx = i + 1;
+            long vw = tape[valIdx];
+            int vTag = (int) (vw >>> 60);
+            if (vTag >= TAG_OBJECT) {
+                int next = (int) (vw & MASK_30);
+                if ((vTag == TAG_OBJECT || vTag == TAG_ARRAY) && next > valIdx + 1) {
+                    if (firstChild < 0) firstChild = valIdx;
+                    lastChild = valIdx;
+                }
+                i = next;
+            } else {
+                i = valIdx + 1;
+            }
+        }
+        if (i == endIdx) {
+            return firstChild < 0 ? 0L : (((long) firstChild << 32) | (lastChild & 0xFFFF_FFFFL));
+        }
+        return Long.MIN_VALUE | ((long) count << 32) | (i & 0xFFFF_FFFFL);
+    }
+
+    private static boolean matchKeyBytesSlow(byte[] d, int s1, int s2, int len) {
+        return Arrays.equals(d, s1, s1 + len, d, s2, s2 + len);
+    }
+
     /**
      * Four-block engagement probe classifying the input head into:
      * <ul>
@@ -223,6 +493,7 @@ public final class VectorTapeParseKernel implements JsonTapeParseKernel {
         long[] tape;
         int ti;
         boolean compactLayout = true;
+        boolean hasMultiKeyObject;
         int[] dirtyTokens;
         int dirtyCount;
 
@@ -302,7 +573,8 @@ public final class VectorTapeParseKernel implements JsonTapeParseKernel {
             if (!parseValue(0)) return null;
             int valueEnd = p;
             if (skipWs(d, valueEnd, end) != end) return null;
-            return new Result(tape, ti, valueEnd, compactLayout, dirtyTokens, dirtyCount);
+            return new Result(tape, ti, valueEnd, compactLayout, dirtyTokens, dirtyCount,
+                    compactLayout && dirtyCount == 0, hasMultiKeyObject);
         }
 
         /**
@@ -613,6 +885,7 @@ public final class VectorTapeParseKernel implements JsonTapeParseKernel {
                                     if (p < end && d[p] <= ' ') p = skipInternalWs(d, p, end);
                                     if (p >= end) return false;
                                     if (d[p] == '}') {
+                                        if (count >= 2) hasMultiKeyObject = true;
                                         tape[headerIdx] = packContainer(TAG_OBJECT, count, ti);
                                         this.p = p + 1;
                                         this.ti = ti;
@@ -639,6 +912,7 @@ public final class VectorTapeParseKernel implements JsonTapeParseKernel {
                             if (p < end && d[p] <= ' ') p = skipInternalWs(d, p, end);
                             if (p >= end) return false;
                             if (d[p] == '}') {
+                                if (count >= 2) hasMultiKeyObject = true;
                                 tape[headerIdx] = packContainer(TAG_OBJECT, count, ti);
                                 this.p = p + 1;
                                 this.ti = ti;
@@ -813,6 +1087,7 @@ public final class VectorTapeParseKernel implements JsonTapeParseKernel {
                                     tape[ti++] = packRange(numTag, tokStart, len);
                                 }
                                 count++;
+                                if (count >= 2) hasMultiKeyObject = true;
                                 tape[headerIdx] = packContainer(TAG_OBJECT, count, ti);
                                 this.p = pos + 1;
                                 this.ti = ti;
@@ -867,6 +1142,7 @@ public final class VectorTapeParseKernel implements JsonTapeParseKernel {
                                     if (p < end && d[p] <= ' ') p = skipInternalWs(d, p, end);
                                     if (p >= end) return false;
                                     if (d[p] == '}') {
+                                        if (count >= 2) hasMultiKeyObject = true;
                                         tape[headerIdx] = packContainer(TAG_OBJECT, count, ti);
                                         this.p = p + 1;
                                         this.ti = ti;
@@ -901,6 +1177,7 @@ public final class VectorTapeParseKernel implements JsonTapeParseKernel {
                                 if (p < end && d[p] <= ' ') p = skipInternalWs(d, p, end);
                                 if (p >= end) return false;
                                 if (d[p] == '}') {
+                                    if (count >= 2) hasMultiKeyObject = true;
                                     tape[headerIdx] = packContainer(TAG_OBJECT, count, ti);
                                     this.p = p + 1;
                                     this.ti = ti;
@@ -956,6 +1233,7 @@ public final class VectorTapeParseKernel implements JsonTapeParseKernel {
                 if (p >= end) return false;
                 byte sep = d[p];
                 if (sep == '}') {
+                    if (count >= 2) hasMultiKeyObject = true;
                     tape[headerIdx] = packContainer(TAG_OBJECT, count, ti);
                     this.p = p + 1;
                     this.ti = ti;

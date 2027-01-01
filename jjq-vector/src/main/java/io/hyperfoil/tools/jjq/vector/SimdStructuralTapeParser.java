@@ -211,6 +211,7 @@ final class SimdStructuralTapeParser {
         int ti;
         boolean compactLayout = true;
         boolean allCanonical = true;
+        boolean hasMultiKeyObject;
         int[] dirtyTokens;
         int dirtyCount;
 
@@ -1152,7 +1153,7 @@ final class SimdStructuralTapeParser {
             if (valueEnd < 0) return null;
             if (!verifyEof(this.si, this.idxCount)) return null;
             return new JsonTapeParseKernel.Result(this.tape, this.ti, valueEnd,
-                    compactLayout, dirtyTokens, dirtyCount, allCanonical);
+                    compactLayout, dirtyTokens, dirtyCount, allCanonical, hasMultiKeyObject);
         }
 
         // Fast-run return status codes (>= 0 means container closed at exclusive byte offset).
@@ -1487,6 +1488,7 @@ final class SimdStructuralTapeParser {
                 ti = this.ti;
                 count = this.curCount;
                 if (status >= 0) {
+                    if (count >= 2) this.hasMultiKeyObject = true;
                     tape[header] = packContainer(TAG_OBJECT, count, ti);
                     this.tape = tape;
                     this.ti = ti;
@@ -1562,6 +1564,7 @@ final class SimdStructuralTapeParser {
                 byte sep = d[sepPos];
                 if (sep == ',') continue;
                 if (sep != '}') return -1;
+                if (count >= 2) this.hasMultiKeyObject = true;
                 tape[header] = packContainer(TAG_OBJECT, count, ti);
                 this.tape = tape;
                 this.ti = ti;
@@ -1640,6 +1643,7 @@ final class SimdStructuralTapeParser {
                 byte sep = d[sepPos];
                 if (sep == ',') continue;
                 if (sep != '}') return -1;
+                if (count >= 2) this.hasMultiKeyObject = true;
                 tape[header] = packContainer(TAG_OBJECT, count, ti);
                 this.tape = tape;
                 this.ti = ti;
@@ -1910,7 +1914,7 @@ final class SimdStructuralTapeParser {
             }
             if (!verifyEof(si, idxCount)) return null;
             return new JsonTapeParseKernel.Result(tape, ti, rootEnd,
-                    compactLayout, dirtyTokens, dirtyCount, allCanonical);
+                    compactLayout, dirtyTokens, dirtyCount, allCanonical, false);
         }
 
         /**

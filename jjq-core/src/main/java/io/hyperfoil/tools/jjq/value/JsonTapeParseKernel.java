@@ -27,22 +27,32 @@ public interface JsonTapeParseKernel {
      * @param dirtyTokens   sorted packed {@code (tapeIdx << 1) | (isKey ? 1 : 0)}
      *                      entries for non-canonical scalars, or {@code null}
      * @param dirtyCount    number of valid entries in {@code dirtyTokens}
-     * @param allCanonical  true when every token in {@code [start, valueEnd)} is
-     *                      strictly valid UTF-8 and already in canonical {@code jjq}
-     *                      serialization form (only outside-string whitespace may differ)
+     * @param allCanonical      true when every token in {@code [start, valueEnd)} is
+     *                          strictly valid UTF-8 and already in canonical {@code jjq}
+     *                          serialization form (only outside-string whitespace may differ)
+     * @param hasMultiKeyObject true when at least one JSON object in the document has
+     *                          2 or more keys (when {@code false}, duplicate keys are
+     *                          impossible and post-pass uniqueness verification can be skipped)
      */
     record Result(long[] tape, int size, int valueEnd, boolean compactLayout,
-                  int[] dirtyTokens, int dirtyCount, boolean allCanonical) {
+                  int[] dirtyTokens, int dirtyCount, boolean allCanonical,
+                  boolean hasMultiKeyObject) {
         /** Convenience constructor without compact metadata (disables compact fast path). */
         public Result(long[] tape, int size) {
-            this(tape, size, -1, false, null, 0, false);
+            this(tape, size, -1, false, null, 0, false, true);
         }
 
         /** Backwards-compatible constructor inferring {@code allCanonical} from clean compact layout. */
         public Result(long[] tape, int size, int valueEnd, boolean compactLayout,
                       int[] dirtyTokens, int dirtyCount) {
             this(tape, size, valueEnd, compactLayout, dirtyTokens, dirtyCount,
-                    compactLayout && dirtyCount == 0);
+                    compactLayout && dirtyCount == 0, true);
+        }
+
+        /** Backwards-compatible constructor defaulting {@code hasMultiKeyObject} to {@code true}. */
+        public Result(long[] tape, int size, int valueEnd, boolean compactLayout,
+                      int[] dirtyTokens, int dirtyCount, boolean allCanonical) {
+            this(tape, size, valueEnd, compactLayout, dirtyTokens, dirtyCount, allCanonical, true);
         }
     }
 
@@ -126,5 +136,36 @@ public interface JsonTapeParseKernel {
                          int maxNumberLength, int maxNumberScale,
                          int maxStringLength, int maxKeyLength) {
         return null;
+    }
+
+    /**
+     * Optional SIMD-accelerated flat-object exempt key comparator for
+     * {@code TapeParser.TapeUniqueVerifier} (issue #378 #5). Returns
+     * {@code true} iff every key {@code k = 1..count-1} at
+     * {@code curBase + 2*k} is {@code TAG_STRING_CLEAN} and byte-identical
+     * to the cached clean key at {@code prevBase + 2*k}.
+     */
+    default boolean matchFlatExempt(long[] tape, byte[] d, int end,
+                                    int prevBase, int curBase, int count) {
+        return TapeParser.flatExemptMatchScalar(tape, d, end, prevBase, curBase, count);
+    }
+
+    /**
+     * Optional SIMD-accelerated non-flat-object exempt key comparator for
+     * {@code TapeParser.TapeUniqueVerifier} (issue #378 #5). Key 0 has already
+     * been verified equal. Walks keys {@code 1..count-1} against
+     * {@code prevKeys[seen]}, skipping over values and tracking the first/last
+     * non-empty child container value indices.
+     *
+     * @return {@code 0L} on full match with no non-empty child containers;
+     *         {@code ((long) firstChild << 32) | (lastChild & 0xFFFF_FFFFL)}
+     *         ({@code > 0L}) on full match with child containers; or
+     *         {@code Long.MIN_VALUE | ((long) seen << 32) | (i & 0xFFFF_FFFFL)}
+     *         ({@code < 0L}) on first mismatch at key {@code seen} and tape
+     *         index {@code i}.
+     */
+    default long matchNonFlatExempt(long[] tape, byte[] d, int end,
+                                    int[] prevKeys, int objIdx, int endIdx, int count) {
+        return TapeParser.matchNonFlatExemptScalar(tape, d, end, prevKeys, objIdx, endIdx, count);
     }
 }

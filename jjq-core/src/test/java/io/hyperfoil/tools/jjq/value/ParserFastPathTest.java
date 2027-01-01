@@ -1134,4 +1134,81 @@ class ParserFastPathTest {
             }
         }
     }
+
+    @Test
+    void scalarFourWayExemptCacheRejectAndKeepLastAndDeepGrowth() {
+        // Exercise TapeParser.Builder.parseObjectTrackDup 4-way per-depth exempt cache:
+        // 4 alternating schemas + 5th eviction, divergence into duplicate suffix,
+        // nested child duplicate, wide (>32 keys), and depth >= 8 lazy 32 -> 128 growth.
+        ParseOptions reject = ParseOptions.defaults();
+        ParseOptions keepLast = ParseOptions.defaults().withDuplicatePolicy(ParseOptions.DuplicatePolicy.KEEP_LAST);
+
+        StringBuilder alt = new StringBuilder("[");
+        for (int r = 0; r < 3; r++) {
+            alt.append("{\"m\":1,\"a0\":1,\"a1\":2,\"a2\":3,\"a3\":4},");
+            alt.append("{\"m\":2,\"a0\":1,\"a1\":2,\"a2\":3,\"a3\":4,\"a4\":5},");
+            alt.append("{\"m\":3,\"b0\":1,\"b1\":2,\"b2\":3},");
+            alt.append("{\"m\":4,\"c0\":1,\"c1\":2,\"c2\":3,\"c3\":4},");
+            alt.append("{\"m\":5,\"d0\":1,\"d1\":2,\"d2\":3,\"d3\":4}");
+            if (r < 2) alt.append(',');
+        }
+        alt.append(']');
+        byte[] altBytes = alt.toString().getBytes(StandardCharsets.UTF_8);
+        assertEquals(JqValues.parseStrict(altBytes, reject),
+                JqValues.parseDocumentStrict(altBytes, reject).toJqValue());
+        assertEquals(JqValues.parseStrict(altBytes, keepLast),
+                JqValues.parseDocumentStrict(altBytes, keepLast).toJqValue());
+
+        // Divergence after matching prefix into duplicate key in suffix
+        String dupSuffix = "["
+                + "{\"m\":1,\"a0\":1,\"a1\":2,\"a2\":3,\"a3\":4},"
+                + "{\"m\":2,\"a0\":1,\"a1\":2,\"a2\":3,\"a3\":4},"
+                + "{\"m\":3,\"a0\":1,\"a1\":2,\"DIFF\":9,\"a0\":99}"
+                + "]";
+        byte[] dupSuffixBytes = dupSuffix.getBytes(StandardCharsets.UTF_8);
+        assertThrows(JsonParseException.class, () -> JqValues.parseDocumentStrict(dupSuffixBytes, reject));
+        JqValue klVal = JqValues.parseDocumentStrict(dupSuffixBytes, keepLast).toJqValue();
+        assertEquals(JqValues.parseStrict(dupSuffixBytes, keepLast), klVal);
+        assertEquals(99, ((JqObject) ((JqArray) klVal).get(2)).get("a0").intValue());
+
+        // Duplicate inside child of exempt-matched parent
+        String childDup = "["
+                + "{\"k0\":1,\"child\":{\"x\":1,\"y\":2},\"k2\":3},"
+                + "{\"k0\":1,\"child\":{\"x\":1,\"x\":2},\"k2\":3}"
+                + "]";
+        byte[] childDupBytes = childDup.getBytes(StandardCharsets.UTF_8);
+        assertThrows(JsonParseException.class, () -> JqValues.parseDocumentStrict(childDupBytes, reject));
+        assertEquals(JqValues.parseStrict(childDupBytes, keepLast),
+                JqValues.parseDocumentStrict(childDupBytes, keepLast).toJqValue());
+
+        // Wide (> 32 keys) with clean + escaped duplicate under REJECT and KEEP_LAST
+        StringBuilder wide = new StringBuilder("{");
+        for (int k = 0; k < 48; k++) {
+            if (k > 0) wide.append(',');
+            wide.append("\"key_").append(k).append("\":").append(k);
+        }
+        String wideBase = wide + "}";
+        byte[] wideOk = ("[" + wideBase + "," + wideBase + "]").getBytes(StandardCharsets.UTF_8);
+        assertEquals(JqValues.parseStrict(wideOk, reject),
+                JqValues.parseDocumentStrict(wideOk, reject).toJqValue());
+
+        byte[] wideDup = (wide + ",\"key_\\u0035\":555}").getBytes(StandardCharsets.UTF_8);
+        assertThrows(JsonParseException.class, () -> JqValues.parseDocumentStrict(wideDup, reject));
+        assertEquals(JqValues.parseStrict(wideDup, keepLast),
+                JqValues.parseDocumentStrict(wideDup, keepLast).toJqValue());
+
+        // Deep nesting (depth 12 >= 8) to exercise lazy 32 -> 128 exempt array growth
+        StringBuilder deep = new StringBuilder();
+        for (int d = 0; d < 12; d++) deep.append("{\"p").append(d).append("\":");
+        deep.append("[{\"a\":1,\"b\":2,\"c\":3},{\"a\":4,\"b\":5,\"c\":6}]");
+        for (int d = 0; d < 12; d++) deep.append(",\"q").append(d).append("\":1,\"r").append(d).append("\":2}");
+        byte[] deepOk = ("[" + deep + "," + deep + "]").getBytes(StandardCharsets.UTF_8);
+        assertEquals(JqValues.parseStrict(deepOk, reject),
+                JqValues.parseDocumentStrict(deepOk, reject).toJqValue());
+        byte[] deepDup = ("[" + deep + "," + deep.toString().replace("\"c\":6", "\"a\":6") + "]")
+                .getBytes(StandardCharsets.UTF_8);
+        assertThrows(JsonParseException.class, () -> JqValues.parseDocumentStrict(deepDup, reject));
+        assertEquals(JqValues.parseStrict(deepDup, keepLast),
+                JqValues.parseDocumentStrict(deepDup, keepLast).toJqValue());
+    }
 }

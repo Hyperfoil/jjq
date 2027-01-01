@@ -626,6 +626,259 @@ class VectorTapeParseKernelTest {
         assertParityWithToggle(nonCompactBytes);
     }
 
+    @Test
+    void hasMultiKeyObjectAndSimdExemptComparatorsParity() {
+        final String simdPad = "p".repeat(SimdStructuralTapeParser.MIN_BYTES);
+
+        // 1) hasMultiKeyObject == false on pure scalar arrays (>= MIN_BYTES), compact 1-key object,
+        //    and pretty-printed 0-key / 1-key objects
+        StringBuilder flatArr = new StringBuilder("[");
+        for (int i = 0; i < 1200; i++) {
+            if (i > 0) flatArr.append(',');
+            flatArr.append(i);
+        }
+        flatArr.append(']');
+        byte[] flatArrBytes = utf8(flatArr.toString());
+        JsonTapeParseKernel.Result flatArrRes = kernel.parse(flatArrBytes, 0, flatArrBytes.length, 1000);
+        assertNotNull(flatArrRes);
+        assertFalse(flatArrRes.hasMultiKeyObject(), "pure scalar array has no multi-key object");
+        assertEquals(JqValues.parseStrict(flatArrBytes), JqValues.parseDocumentStrict(flatArrBytes).toJqValue());
+
+        // Compact 1-key object routed via VectorTapeParseKernel.Builder (ROUTE_COMPACT_KV)
+        byte[] compactOneKey = utf8("{\"only\":\"" + "x".repeat(400) + "\"}");
+        assertEquals(VectorTapeParseKernel.ROUTE_COMPACT_KV,
+                VectorTapeParseKernel.probeHead(compactOneKey, 0, compactOneKey.length));
+        JsonTapeParseKernel.Result compactOneKeyRes = kernel.parse(compactOneKey, 0, compactOneKey.length, 1000);
+        assertNotNull(compactOneKeyRes);
+        assertFalse(compactOneKeyRes.hasMultiKeyObject(), "compact 1-key object must set hasMultiKeyObject=false");
+        assertEquals(JqValues.parseStrict(compactOneKey), JqValues.parseDocumentStrict(compactOneKey).toJqValue());
+
+        StringBuilder oneKeyArr = new StringBuilder("[\n  {\"pad\": \"").append(simdPad).append("\"}");
+        for (int i = 0; i < 40; i++) {
+            oneKeyArr.append(",\n  ").append(i % 2 == 0 ? "{}" : "{\"only\": {\"inner\": " + i + "}}");
+        }
+        oneKeyArr.append("\n]");
+        byte[] oneKeyBytes = utf8(oneKeyArr.toString());
+        JsonTapeParseKernel.Result oneKeyRes = kernel.parse(oneKeyBytes, 0, oneKeyBytes.length, 1000);
+        assertNotNull(oneKeyRes);
+        assertFalse(oneKeyRes.hasMultiKeyObject(), "0-key and 1-key objects only must set hasMultiKeyObject=false");
+        assertEquals(JqValues.parseStrict(oneKeyBytes), JqValues.parseDocumentStrict(oneKeyBytes).toJqValue());
+
+        // Appending one 2-key object must flip hasMultiKeyObject to true and catch duplicates
+        byte[] twoKeyDup = utf8(oneKeyArr.substring(0, oneKeyArr.length() - 2) + ",\n  {\"d\": 1, \"d\": 2}\n]");
+        JsonTapeParseKernel.Result twoKeyRes = kernel.parse(twoKeyDup, 0, twoKeyDup.length, 1000);
+        assertNotNull(twoKeyRes);
+        assertTrue(twoKeyRes.hasMultiKeyObject(), "2-key object must set hasMultiKeyObject=true");
+        assertThrows(io.hyperfoil.tools.jjq.value.JsonParseException.class,
+                () -> JqValues.parseDocumentStrict(twoKeyDup));
+
+        // 2) matchFlatExempt512 vs matchFlatExempt256 vs scalar fallback across boundary key lengths
+        //    (0, 1, 7, 8, 9, 15, 16, 24, 31, 32, 33, 63, 64, 65, 96), odd & even counts, and near-EOF
+        int[] lens = {0, 1, 7, 8, 9, 15, 16, 24, 31, 32, 33, 63, 64, 65, 96};
+        JsonTapeParseKernel scalarKernel = new JsonTapeParseKernel() {
+            @Override public boolean isEnabled() { return false; }
+            @Override public Result parse(byte[] b, int s, int e, int m) { return null; }
+        };
+        for (int count : new int[] {3, 7, 8, 9, 15, 16, 33, 36}) {
+            StringBuilder obj = new StringBuilder("{");
+            for (int k = 0; k < count; k++) {
+                if (k > 0) obj.append(',');
+                int len = lens[k % lens.length];
+                String key = len == 0 ? "" : ("k" + k + "_" + "x".repeat(len)).substring(0, len);
+                if (k > 0 && len == 0) {
+                    // Only key 0 can be empty so all keys in the object stay unique
+                    key = "u" + k;
+                } else if (len == 1) {
+                    key = String.valueOf((char) ('a' + (k % 26)));
+                }
+                obj.append('"').append(key).append("\":").append(k);
+            }
+            obj.append('}');
+            String single = obj.toString();
+            // Repeat 4 times inside a padded wrapper so last object sits near EOF (within last 64 bytes)
+            byte[] valid = utf8("{\n  \"pad\": \"" + simdPad + "\",\n  \"items\": ["
+                    + single + "," + single + "," + single + "," + single + "]}");
+            JsonTapeParseKernel.Result res = kernel.parse(valid, 0, valid.length, 1000);
+            assertNotNull(res, "kernel should accept repeated flat objects count=" + count);
+            assertTrue(res.hasMultiKeyObject());
+            assertEquals(JqValues.parseStrict(valid), JqValues.parseDocumentStrict(valid).toJqValue());
+
+            long[] tape = res.tape();
+            // Root tape[0]=obj, tape[1]="pad", tape[2]=val, tape[3]="items", tape[4]=arr, tape[5]=obj0
+            int obj0 = 5;
+            int obj3 = obj0;
+            for (int r = 0; r < 3; r++) obj3 = (int) (tape[obj3] & ((1L << 30) - 1));
+            int prevBase = obj0 + 1;
+            int curBase = obj3 + 1;
+            assertTrue(VectorTapeParseKernel.matchFlatExempt512(tape, valid, valid.length, prevBase, curBase, count),
+                    "matchFlatExempt512 match failed count=" + count);
+            assertTrue(VectorTapeParseKernel.matchFlatExempt256(tape, valid, valid.length, prevBase, curBase, count),
+                    "matchFlatExempt256 match failed count=" + count);
+            assertTrue(scalarKernel.matchFlatExempt(tape, valid, valid.length, prevBase, curBase, count),
+                    "scalar matchFlatExempt match failed count=" + count);
+
+            // Mutate the last byte of the last key in obj3 -> all three comparators must return false
+            int lastKeyIdx = curBase + ((count - 1) << 1);
+            long lastKw = tape[lastKeyIdx];
+            int s2 = (int) (lastKw >>> 29) & 0x7FFF_FFFF;
+            int l2 = (int) lastKw & ((1 << 29) - 1);
+            byte[] mutated = valid.clone();
+            mutated[s2 + l2 - 1] ^= 1;
+            assertFalse(VectorTapeParseKernel.matchFlatExempt512(tape, mutated, mutated.length, prevBase, curBase, count),
+                    "matchFlatExempt512 missed last-byte diff count=" + count);
+            assertFalse(VectorTapeParseKernel.matchFlatExempt256(tape, mutated, mutated.length, prevBase, curBase, count),
+                    "matchFlatExempt256 missed last-byte diff count=" + count);
+            assertFalse(scalarKernel.matchFlatExempt(tape, mutated, mutated.length, prevBase, curBase, count),
+                    "scalar matchFlatExempt missed last-byte diff count=" + count);
+        }
+
+        // 3) matchNonFlatExempt512 vs matchNonFlatExempt256 vs scalar fallback (full match + mismatch)
+        String nfObj = "{\"m\":{\"k\":1},\"a\":[1,2],\"len16_0123456789\":3,\"len33_012345678901234567890123456\":4,"
+                + "\"len64_" + "z".repeat(58) + "\":5,\"len70_" + "q".repeat(64) + "\":6,\"tail\":{\"x\":7}}";
+        String nfDiv = "{\"m\":{\"k\":1},\"a\":[1,2],\"len16_0123456789\":3,\"len33_012345678901234567890123457\":4,"
+                + "\"len64_" + "z".repeat(58) + "\":5,\"len70_" + "q".repeat(64) + "\":6,\"tail\":{\"x\":7}}";
+        byte[] nfBytes = utf8("{\n  \"pad\": \"" + simdPad + "\",\n  \"items\": [" + nfObj + "," + nfObj + "," + nfDiv + "]}");
+        JsonTapeParseKernel.Result nfRes = kernel.parse(nfBytes, 0, nfBytes.length, 1000);
+        assertNotNull(nfRes);
+        long[] nfTape = nfRes.tape();
+        int nObj0 = 5;
+        int nObj1 = (int) (nfTape[nObj0] & ((1L << 30) - 1));
+        int nObj2 = (int) (nfTape[nObj1] & ((1L << 30) - 1));
+        int nObj1End = nObj2;
+        int nObj2End = (int) (nfTape[nObj2] & ((1L << 30) - 1));
+        int nfCount = 7;
+        int[] prevKeys = new int[nfCount];
+        int walk = nObj0 + 1;
+        for (int k = 0; k < nfCount; k++) {
+            prevKeys[k] = walk;
+            long vw = nfTape[walk + 1];
+            int vTag = (int) (vw >>> 60);
+            walk = vTag >= 8 ? (int) (vw & ((1L << 30) - 1)) : walk + 2;
+        }
+        long r512Hit = VectorTapeParseKernel.matchNonFlatExempt512(nfTape, nfBytes, nfBytes.length, prevKeys, nObj1, nObj1End, nfCount);
+        long r256Hit = VectorTapeParseKernel.matchNonFlatExempt256(nfTape, nfBytes, nfBytes.length, prevKeys, nObj1, nObj1End, nfCount);
+        long rScHit = scalarKernel.matchNonFlatExempt(nfTape, nfBytes, nfBytes.length, prevKeys, nObj1, nObj1End, nfCount);
+        assertTrue(r512Hit > 0L, "expected child range on non-flat exempt hit");
+        assertEquals(r512Hit, r256Hit, "512 vs 256 non-flat hit mismatch");
+        assertEquals(r512Hit, rScHit, "512 vs scalar non-flat hit mismatch");
+
+        long r512Miss = VectorTapeParseKernel.matchNonFlatExempt512(nfTape, nfBytes, nfBytes.length, prevKeys, nObj2, nObj2End, nfCount);
+        long r256Miss = VectorTapeParseKernel.matchNonFlatExempt256(nfTape, nfBytes, nfBytes.length, prevKeys, nObj2, nObj2End, nfCount);
+        long rScMiss = scalarKernel.matchNonFlatExempt(nfTape, nfBytes, nfBytes.length, prevKeys, nObj2, nObj2End, nfCount);
+        assertTrue(r512Miss < 0L, "expected mismatch at key 3");
+        assertEquals(3, (int) ((r512Miss >>> 32) & 0x7FFF_FFFFL), "expected divergence at seen=3");
+        assertEquals(r512Miss, r256Miss, "512 vs 256 non-flat miss mismatch");
+        assertEquals(r512Miss, rScMiss, "512 vs scalar non-flat miss mismatch");
+    }
+
+    @Test
+    void tapeUniqueVerifierFourWayExemptDivergenceChildAndWideDuplicates() {
+        final String simdPad = "p".repeat(SimdStructuralTapeParser.MIN_BYTES);
+
+        // 1) 4 alternating flat + non-flat schemas + 5th eviction, plus exact-count vs prefix-subset
+        StringBuilder sb = new StringBuilder("{\n  \"pad\": \"").append(simdPad).append("\",\n  \"items\": [\n");
+        for (int round = 0; round < 3; round++) {
+            sb.append("    {\"meta\":{\"id\":1},\"a0\":1,\"a1\":2,\"a2\":3,\"a3\":{\"x\":4},\"a4\":5,\"a5\":6},\n");
+            sb.append("    {\"meta\":{\"id\":2},\"a0\":1,\"a1\":2,\"a2\":3,\"a3\":{\"x\":4},\"a4\":5,\"a5\":6,\"extra\":7},\n");
+            sb.append("    {\"meta\":{\"id\":3},\"b0\":1,\"b1\":2,\"b2\":{\"y\":3},\"b3\":4},\n");
+            sb.append("    {\"meta\":{\"id\":4},\"c0\":1,\"c1\":2,\"c2\":3,\"c3\":[1,2],\"c4\":5},\n");
+            sb.append("    {\"meta\":{\"id\":5},\"d0\":1,\"d1\":2,\"d2\":3,\"d3\":{\"z\":4}},\n");
+            sb.append("    {\"f0\":1,\"f1\":2,\"f2\":3,\"f3\":4,\"f4\":5,\"f5\":6,\"f6\":7,\"f7\":8},\n");
+            sb.append("    {\"f0\":1,\"f1\":2,\"f2\":3,\"f3\":4,\"f4\":5,\"f5\":6,\"f6\":7,\"f7\":8,\"f8\":9},\n");
+            sb.append("    {\"g0\":1,\"g1\":2,\"g2\":3,\"g3\":4,\"g4\":5,\"g5\":6,\"g6\":7,\"g7\":8},\n");
+            sb.append("    {\"h0\":1,\"h1\":2,\"h2\":3,\"h3\":4,\"h4\":5,\"h5\":6,\"h6\":7,\"h7\":8},\n");
+            sb.append("    {\"i0\":1,\"i1\":2,\"i2\":3,\"i3\":4,\"i4\":5,\"i5\":6,\"i6\":7,\"i7\":8}");
+            if (round < 2) sb.append(",\n");
+        }
+        sb.append("\n  ]\n}");
+        byte[] okBytes = utf8(sb.toString());
+        assertNotNull(kernel.parse(okBytes, 0, okBytes.length, 1000));
+        assertParityWithToggle(okBytes);
+
+        // 2) Duplicate inside a child object of a MATCHED PREFIX BEFORE DIVERGENCE
+        String baseNf = "{\"k0\":{\"c1\":1,\"c2\":2},\"k1\":1,\"k2\":2,\"k3\":{\"c3\":3,\"c4\":4},\"k4\":5}";
+        String prefixChildDup = "{\"k0\":{\"c1\":1,\"c1\":2},\"k1\":1,\"k2\":2,\"DIFF\":{\"c3\":3,\"c4\":4},\"k4\":5}";
+        String suffixDup = "{\"k0\":{\"c1\":1,\"c2\":2},\"k1\":1,\"k2\":2,\"DIFF\":{\"c3\":3,\"c4\":4},\"k1\":9}";
+        String firstChildDup = "{\"k0\":{\"c1\":1,\"c1\":2},\"k1\":1,\"k2\":2,\"k3\":{\"c3\":3,\"c4\":4},\"k4\":5}";
+        String lastChildDup = "{\"k0\":{\"c1\":1,\"c2\":2},\"k1\":1,\"k2\":2,\"k3\":{\"c3\":3,\"c3\":4},\"k4\":5}";
+        String singleChildBase = "{\"k0\":1,\"k1\":2,\"k2\":{\"c1\":1,\"c2\":2},\"k3\":4}";
+        String singleChildDup = "{\"k0\":1,\"k1\":2,\"k2\":{\"c1\":1,\"c1\":2},\"k3\":4}";
+        String[] badCases = {
+                "[" + baseNf + "," + baseNf + "," + prefixChildDup + "]",
+                "[" + baseNf + "," + baseNf + "," + suffixDup + "]",
+                "[" + baseNf + "," + baseNf + "," + firstChildDup + "]",
+                "[" + baseNf + "," + baseNf + "," + lastChildDup + "]",
+                "[" + singleChildBase + "," + singleChildBase + "," + singleChildDup + "]",
+                // count == 1 and count == 2 with nested duplicate child
+                "[" + baseNf + ",{\"only\":{\"x\":1,\"x\":2}}]",
+                "[" + baseNf + ",{\"a\":{\"x\":1,\"x\":2},\"b\":1}]",
+                "[" + baseNf + ",{\"a\":1,\"b\":{\"x\":1,\"x\":2}}]",
+                // Escaped key colliding with clean key in repeated flat object
+                "[{\"foo\":1,\"bar\":2,\"baz\":3,\"q\":4,\"w\":5,\"e\":6,\"r\":7,\"t\":8},"
+                        + "{\"foo\":1,\"bar\":2,\"baz\":3,\"q\":4,\"w\":5,\"e\":6,\"r\":7,\"f\\u006fo\":9}]"
+        };
+        for (int c = 0; c < badCases.length; c++) {
+            byte[] padded = utf8("{\n  \"pad\": \"" + simdPad + "\",\n  \"items\": " + badCases[c] + "\n}");
+            assertNotNull(kernel.parse(padded, 0, padded.length, 1000), "SIMD should parse case " + c);
+            assertThrows(io.hyperfoil.tools.jjq.value.JsonParseException.class,
+                    () -> JqValues.parseDocumentStrict(padded),
+                    "REJECT must catch duplicate in case " + c);
+        }
+
+        // 3) Wide flat (> 32 keys: verifyFlatHash32Clean & verifyFlatHash32Esc) + wide non-flat exempt cache (> 32 keys)
+        StringBuilder wideFlat = new StringBuilder("{");
+        StringBuilder wideNf = new StringBuilder("{\"child\":{\"a\":1,\"b\":2}");
+        for (int k = 0; k < 45; k++) {
+            if (k > 0) wideFlat.append(',');
+            wideFlat.append("\"wk_").append(k).append("\":").append(k);
+            wideNf.append(",\"wn_").append(k).append("\":").append(k);
+        }
+        wideFlat.append('}');
+        wideNf.append(",\"tail\":[{\"t1\":1,\"t2\":2}]}");
+        byte[] wideOk = utf8("{\n  \"pad\": \"" + simdPad + "\",\n  \"items\": [\n"
+                + wideFlat + ",\n" + wideFlat + ",\n" + wideNf + ",\n" + wideNf + "\n]\n}");
+        assertNotNull(kernel.parse(wideOk, 0, wideOk.length, 1000));
+        assertParityWithToggle(wideOk);
+
+        // Wide flat clean duplicate
+        byte[] wideFlatDup = utf8("{\n  \"pad\": \"" + simdPad + "\",\n  \"w\": "
+                + wideFlat.substring(0, wideFlat.length() - 1) + ",\"wk_12\":999}\n}");
+        assertNotNull(kernel.parse(wideFlatDup, 0, wideFlatDup.length, 1000));
+        assertThrows(io.hyperfoil.tools.jjq.value.JsonParseException.class,
+                () -> JqValues.parseDocumentStrict(wideFlatDup));
+
+        // Wide flat escaped duplicate (exercises verifyFlatHash32Esc after clean prefix)
+        byte[] wideFlatEscDup = utf8("{\n  \"pad\": \"" + simdPad + "\",\n  \"w\": "
+                + wideFlat.substring(0, wideFlat.length() - 1) + ",\"wk_\\u00312\":999}\n}");
+        assertNotNull(kernel.parse(wideFlatEscDup, 0, wideFlatEscDup.length, 1000));
+        assertThrows(io.hyperfoil.tools.jjq.value.JsonParseException.class,
+                () -> JqValues.parseDocumentStrict(wideFlatEscDup));
+
+        // Wide non-flat exempt hit with duplicate in tail child + wide non-flat divergence with duplicate in suffix
+        String wideNfTailDup = wideNf.toString().replace("\"t2\":2", "\"t1\":2");
+        byte[] wideNfTailDupBytes = utf8("{\n  \"pad\": \"" + simdPad + "\",\n  \"items\": [\n"
+                + wideNf + ",\n" + wideNfTailDup + "\n]\n}");
+        assertNotNull(kernel.parse(wideNfTailDupBytes, 0, wideNfTailDupBytes.length, 1000));
+        assertThrows(io.hyperfoil.tools.jjq.value.JsonParseException.class,
+                () -> JqValues.parseDocumentStrict(wideNfTailDupBytes));
+
+        String wideNfDivDup = wideNf.toString().replace("\"wn_40\":40", "\"wn_2\":40");
+        byte[] wideNfDivDupBytes = utf8("{\n  \"pad\": \"" + simdPad + "\",\n  \"items\": [\n"
+                + wideNf + ",\n" + wideNfDivDup + "\n]\n}");
+        assertNotNull(kernel.parse(wideNfDivDupBytes, 0, wideNfDivDupBytes.length, 1000));
+        assertThrows(io.hyperfoil.tools.jjq.value.JsonParseException.class,
+                () -> JqValues.parseDocumentStrict(wideNfDivDupBytes));
+
+        // 4) Deep nesting (depth >= 8, exercises lazy 32 -> 128 exempt array growth)
+        StringBuilder deep = new StringBuilder();
+        for (int d = 0; d < 12; d++) deep.append("{\"n").append(d).append("\":");
+        deep.append("[{\"a\":1,\"b\":2,\"c\":3,\"d\":4},{\"a\":5,\"b\":6,\"c\":7,\"d\":8}]");
+        for (int d = 0; d < 12; d++) deep.append(",\"x").append(d).append("\":1,\"y").append(d).append("\":2}");
+        byte[] deepBytes = utf8("{\n  \"pad\": \"" + simdPad + "\",\n  \"tree\": [" + deep + "," + deep + "]\n}");
+        assertNotNull(kernel.parse(deepBytes, 0, deepBytes.length, 1000));
+        assertParityWithToggle(deepBytes);
+    }
+
     private interface Supplier<T> {
         T get();
     }

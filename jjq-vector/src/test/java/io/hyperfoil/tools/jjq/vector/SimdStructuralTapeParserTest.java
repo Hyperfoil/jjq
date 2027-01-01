@@ -541,6 +541,31 @@ class SimdStructuralTapeParserTest {
                 JqValues.serializeToBytes(((io.hyperfoil.tools.jjq.value.JqObject) vecDoc.toLazyJqValue()).get("arr")));
     }
 
+    @Test
+    void hasMultiKeyObjectAccurateAcrossBothWidths() {
+        StringBuilder noMulti = new StringBuilder("[\n");
+        for (int i = 0; i < 80; i++) {
+            if (i > 0) noMulti.append(",\n");
+            noMulti.append("  {\"k").append(i).append("\": {\"inner\": ").append(i).append("}}");
+        }
+        noMulti.append("\n]");
+        byte[] noMultiBytes = utf8(noMulti.toString());
+        JsonTapeParseKernel.Result r512 = parseWidth(noMultiBytes, 0, noMultiBytes.length, 512);
+        JsonTapeParseKernel.Result r256 = parseWidth(noMultiBytes, 0, noMultiBytes.length, 256);
+        assertNotNull(r512);
+        assertNotNull(r256);
+        assertFalse(r512.hasMultiKeyObject(), "512-bit: 1-key objects only must set hasMultiKeyObject=false");
+        assertFalse(r256.hasMultiKeyObject(), "256-bit: 1-key objects only must set hasMultiKeyObject=false");
+
+        byte[] withMulti = utf8(noMulti.substring(0, noMulti.length() - 2) + ",\n  {\"a\": 1, \"b\": 2}\n]");
+        JsonTapeParseKernel.Result m512 = parseWidth(withMulti, 0, withMulti.length, 512);
+        JsonTapeParseKernel.Result m256 = parseWidth(withMulti, 0, withMulti.length, 256);
+        assertNotNull(m512);
+        assertNotNull(m256);
+        assertTrue(m512.hasMultiKeyObject(), "512-bit: 2-key object must set hasMultiKeyObject=true");
+        assertTrue(m256.hasMultiKeyObject(), "256-bit: 2-key object must set hasMultiKeyObject=true");
+    }
+
     private interface Supplier<T> {
         T get();
     }
