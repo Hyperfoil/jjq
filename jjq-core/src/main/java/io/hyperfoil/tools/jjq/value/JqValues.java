@@ -2883,7 +2883,7 @@ public final class JqValues {
          */
         public boolean nextElement() {
             JsonByteReader r = this.r;
-            r.skipWs();
+            skipWsCursor(r);
             if (r.pos < r.end && (r.data[r.pos] & 0xFF) == ']') {
                 r.pos++;
                 if (arrayDepth > 0) arrayDepth--;
@@ -2900,7 +2900,7 @@ public final class JqValues {
             if (arrayCommaRequired) {
                 if (r.pos < r.end && (r.data[r.pos] & 0xFF) == ',') {
                     r.pos++;
-                    r.skipWs();
+                    skipWsCursor(r);
                     return true;
                 }
                 // Missing ',' or ']': poison cursor so the caller's immediate
@@ -2948,15 +2948,11 @@ public final class JqValues {
          */
         public boolean nextField() {
             JsonByteReader r = this.r;
-            r.skipWs();
+            skipWsCursor(r);
             if (r.pos < r.end && (r.data[r.pos] & 0xFF) == '}') {
                 r.pos++;
                 if (r.unknown != null) {
-                    if (objectDepth == 1) {
-                        r.unknown.d1Count = 0;
-                    } else if (r.unknown.deepCounts != null && objectDepth < r.unknown.deepCounts.length) {
-                        r.unknown.deepCounts[objectDepth] = 0;
-                    }
+                    r.unknown.resetDepth(objectDepth, r.data);
                 }
                 objectDepth--;
                 // A completed object restores the separator expectation an
@@ -2973,7 +2969,7 @@ public final class JqValues {
             if (commaRequired) {
                 if (r.pos < r.end && (r.data[r.pos] & 0xFF) == ',') {
                     r.pos++;
-                    r.skipWs();
+                    skipWsCursor(r);
                     return true;
                 }
                 // Missing ',' or '}': poison cursor so the caller's immediate
@@ -3035,12 +3031,20 @@ public final class JqValues {
                 // here — stop hinting it and take the SWAR scan below.
                 positionalHint = -1;
             }
-            return fieldIndexHashedSlow(r, d, start, e, known, hashes);
+            return fieldIndexHashedSlow(r, d, start, e, known, hashes, objectDepth);
         }
 
         /** Out-of-order / unknown-key path kept out of line so the hint fast path stays well under FreqInlineSize. */
         private static int fieldIndexHashedSlow(JsonByteReader r, byte[] d, int start, int e,
-                byte[][] known, int[] hashes) {
+                byte[][] known, int[] hashes, int objectDepth) {
+            UnknownState u = r.unknown;
+            if (u != null && u.uLast != null) {
+                int matchedEnd = u.tryMatchUnknownExempt(objectDepth, d, start, e, known);
+                if (matchedEnd >= 0) {
+                    r.pos = matchedEnd;
+                    return UNKNOWN_FIELD;
+                }
+            }
             long packed = scanAndHashKey(d, start, e);
             if (packed < 0) return -1;
             int p = (int) (packed >>> 32);
@@ -3060,7 +3064,9 @@ public final class JqValues {
                     return i;
                 }
             }
-            r.recordUnknownSpan(start, len);
+            if (r.dupPolicy == JsonByteReader.DUP_REJECT) {
+                r.recordUnknownSpan(start, len, h, known);
+            }
             r.pos = p + 1;
             return UNKNOWN_FIELD;
         }
@@ -3098,12 +3104,20 @@ public final class JqValues {
                 // here — stop hinting it and take the SWAR scan below.
                 positionalHint = -1;
             }
-            return fieldIndexTableSlow(r, d, start, e, known, hashes, slots);
+            return fieldIndexTableSlow(r, d, start, e, known, hashes, slots, objectDepth);
         }
 
         /** Out-of-order / unknown-key table probe kept out of line so the hint fast path inlines for wide readers too. */
         private static int fieldIndexTableSlow(JsonByteReader r, byte[] d, int start, int e,
-                byte[][] known, int[] hashes, int[] slots) {
+                byte[][] known, int[] hashes, int[] slots, int objectDepth) {
+            UnknownState u = r.unknown;
+            if (u != null && u.uLast != null) {
+                int matchedEnd = u.tryMatchUnknownExempt(objectDepth, d, start, e, known);
+                if (matchedEnd >= 0) {
+                    r.pos = matchedEnd;
+                    return UNKNOWN_FIELD;
+                }
+            }
             long packed = scanAndHashKey(d, start, e);
             if (packed < 0) return -1;
             int p = (int) (packed >>> 32);
@@ -3118,7 +3132,9 @@ public final class JqValues {
             while (true) {
                 int idx = slots[slot];
                 if (idx == 0) {
-                    r.recordUnknownSpan(start, len);
+                    if (r.dupPolicy == JsonByteReader.DUP_REJECT) {
+                        r.recordUnknownSpan(start, len, h, known);
+                    }
                     r.pos = p + 1;
                     return UNKNOWN_FIELD;
                 }
@@ -3194,15 +3210,16 @@ public final class JqValues {
                 long w0 = SwarUtil.loadLong(d, start);
                 long q = w0 ^ SwarUtil.QUOTE_PATTERN;
                 long b = w0 ^ SwarUtil.BACKSLASH_PATTERN;
-                long quoteHits = (q - 0x0101010101010101L) & ~q & 0x8080808080808080L;
-                long bsHits = (b - 0x0101010101010101L) & ~b & 0x8080808080808080L;
-                long hit = quoteHits | bsHits;
-                if (hit != 0) {
+                long quoteHits = (q - 0x0101010101010101L) & ~q;
+                long badHits = ((b - 0x0101010101010101L) & ~b)
+                        | ((w0 - 0x2020202020202020L) & ~w0);
+                long hit = (quoteHits | badHits) & 0x8080808080808080L;
+                if (hit != 0L) {
                     long first = hit & -hit;
-                    if ((bsHits & first) != 0) return -1L;
+                    if ((badHits & first) != 0L) return -1L;
                     // first has bit (8*len + 7) set; (first >>> 7) - 1 masks bytes 0..len-1
                     // in parallel with tzcnt (and yields 0L when len == 0).
-                    long masked = w0 & ((first >>> 7) - 1);
+                    long masked = w0 & ((first >>> 7) - 1L);
                     int len = SwarUtil.getIndex(hit);
                     int h = hashFieldShort(masked, len);
                     return ((long) (start + len) << 32) | (h & 0xFFFFFFFFL);
@@ -3218,11 +3235,12 @@ public final class JqValues {
                 long word = SwarUtil.loadLong(d, p);
                 long q = word ^ SwarUtil.QUOTE_PATTERN;
                 long b = word ^ SwarUtil.BACKSLASH_PATTERN;
-                long quoteHits = (q - 0x0101010101010101L) & ~q & 0x8080808080808080L;
-                long bsHits = (b - 0x0101010101010101L) & ~b & 0x8080808080808080L;
-                long hit = quoteHits | bsHits;
-                if (hit != 0) {
-                    if ((bsHits & (hit & -hit)) != 0) return -1L;
+                long quoteHits = (q - 0x0101010101010101L) & ~q;
+                long badHits = ((b - 0x0101010101010101L) & ~b)
+                        | ((word - 0x2020202020202020L) & ~word);
+                long hit = (quoteHits | badHits) & 0x8080808080808080L;
+                if (hit != 0L) {
+                    if ((badHits & (hit & -hit)) != 0L) return -1L;
                     p += SwarUtil.getIndex(hit);
                     int len = p - start;
                     long wLast = SwarUtil.loadLong(d, p - 8);
@@ -3242,7 +3260,7 @@ public final class JqValues {
                     int h = hashFieldName(d, start, p);
                     return ((long) p << 32) | (h & 0xFFFFFFFFL);
                 }
-                if (b == '\\') return -1L;
+                if (b == '\\' || (b & 0xFF) < 0x20) return -1L;
                 p++;
             }
             return -1L;
@@ -3253,99 +3271,934 @@ public final class JqValues {
          * just reported as {@link #UNKNOWN_FIELD} by {@link #fieldIndexHashed}
          * or {@link #fieldIndexTable}.
          *
-         * <p>Tracks unknown keys per object depth (up to 32 per object) so
-         * duplicate unknown keys and malformed or duplicate-bearing nested
-         * values still decline ({@code false}) to the full strict parser for
-         * exact positioned error reporting. Allocates nothing on documents
-         * without unknown fields.</p>
+         * <p>Under {@link ParseOptions.DuplicatePolicy#REJECT}, tracks unknown
+         * keys per object depth (hash-filtered linear up to 32, then seamlessly
+         * promoting to a reusable open-addressing hash table with no field or
+         * depth cap beyond {@code maxDepth}) so duplicate unknown keys and
+         * malformed or duplicate-bearing nested values decline ({@code false})
+         * to the full strict parser for exact positioned error reporting.
+         * Under {@link ParseOptions.DuplicatePolicy#TRUST_UNIQUE} and
+         * {@link ParseOptions.DuplicatePolicy#KEEP_LAST}, skips duplicate-key
+         * tracking completely with zero allocation (issue #378 #7).</p>
          *
          * @return {@code true} if the unknown field and its value were
          *         strictly validated and skipped; {@code false} to fall back
          */
         public boolean skipUnknownField() {
             int depth = this.objectDepth;
-            if (depth <= 0 || depth >= 32) return false;
-            UnknownState u = r.unknown;
-            if (u == null) return false;
-            byte[] d = r.data;
-            int uStart = u.lastStart;
-            int uLen = u.lastLen;
-            long packed = ((long) uStart << 32) | (uLen & 0xFFFFFFFFL);
-            if (depth == 1) {
-                int c = u.d1Count;
-                if (c == 0) {
-                    u.d1Key0 = packed;
-                    u.d1Count = 1;
-                } else if (c == 1) {
-                    if (sameSpan(d, u.d1Key0, uStart, uLen)) return false;
-                    u.d1Key1 = packed;
-                    u.d1Count = 2;
-                } else {
-                    if (c >= 32) return false;
-                    if (sameSpan(d, u.d1Key0, uStart, uLen)
-                            || sameSpan(d, u.d1Key1, uStart, uLen)) return false;
-                    long[] more = u.d1More;
-                    if (more == null) {
-                        more = new long[30];
-                        u.d1More = more;
-                    } else {
-                        for (int j = 0; j < c - 2; j++) {
-                            if (sameSpan(d, more[j], uStart, uLen)) return false;
-                        }
-                    }
-                    more[c - 2] = packed;
-                    u.d1Count = c + 1;
+            if (depth <= 0) return false;
+            JsonByteReader r = this.r;
+            if (r.dupPolicy == JsonByteReader.DUP_REJECT) {
+                UnknownState u = r.unknown;
+                if (u == null) return false;
+                if (u.lastLen < 0) {
+                    u.commitExemptHit(depth);
+                } else if (!u.trackUnknown(depth, r.data)) {
+                    return false;
                 }
-            } else {
-                if (u.deepCounts == null) {
-                    u.deepCounts = new int[32];
-                    u.deepKeys = new long[32][];
-                }
-                int count = u.deepCounts[depth];
-                if (count >= 32) return false;
-                long[] seen = u.deepKeys[depth];
-                if (seen == null) {
-                    seen = new long[32];
-                    u.deepKeys[depth] = seen;
-                }
-                for (int j = 0; j < count; j++) {
-                    if (sameSpan(d, seen[j], uStart, uLen)) return false;
-                }
-                seen[count] = packed;
-                u.deepCounts[depth] = count + 1;
             }
-            if (!expectColon()) return false;
+            int p = r.pos;
+            if (p < r.end && r.data[p] == ':') {
+                r.pos = p + 1;
+            } else if (!expectColon()) {
+                return false;
+            }
             return skipStrictValue(depth + arrayDepth);
+        }
+
+        private static boolean sameBytes(byte[] d, int a, int b, int len) {
+            if (len >= 8) {
+                if (SwarUtil.loadLong(d, a) != SwarUtil.loadLong(d, b)) return false;
+                if (len <= 16) {
+                    return SwarUtil.loadLong(d, a + len - 8) == SwarUtil.loadLong(d, b + len - 8);
+                }
+                if (SwarUtil.loadLong(d, a + 8) != SwarUtil.loadLong(d, b + 8)) return false;
+                if (len <= 24) {
+                    return SwarUtil.loadLong(d, a + len - 8) == SwarUtil.loadLong(d, b + len - 8);
+                }
+                return sameBytesLong(d, a, b, len);
+            }
+            if (len >= 4) {
+                return SwarUtil.loadIntLE(d, a) == SwarUtil.loadIntLE(d, b)
+                        && SwarUtil.loadIntLE(d, a + len - 4) == SwarUtil.loadIntLE(d, b + len - 4);
+            }
+            if (len == 0) return true;
+            if (d[a] != d[b]) return false;
+            if (len == 1) return true;
+            if (d[a + 1] != d[b + 1]) return false;
+            return len == 2 || d[a + 2] == d[b + 2];
+        }
+
+        private static boolean sameBytesLong(byte[] d, int a, int b, int len) {
+            int off = 16;
+            int limit = len - 8;
+            while (off < limit) {
+                if (SwarUtil.loadLong(d, a + off) != SwarUtil.loadLong(d, b + off)) return false;
+                off += 8;
+            }
+            return SwarUtil.loadLong(d, a + limit) == SwarUtil.loadLong(d, b + limit);
         }
 
         private static boolean sameSpan(byte[] d, long packed, int start, int len) {
             int prevLen = (int) packed;
             if (prevLen != len) return false;
-            int prevStart = (int) (packed >>> 32);
-            return java.util.Arrays.equals(d, prevStart, prevStart + prevLen, d, start, start + len);
+            return sameBytes(d, (int) (packed >>> 32), start, len);
+        }
+
+        static final class ExemptShape {
+            final byte[][] ownerKnown;
+            final long[] keys;
+            final int[] hashes;
+            final int count;
+            final byte firstByte0;
+            final ExemptShape parent;
+            final int parentPrefixLen;
+
+            ExemptShape(byte[][] ownerKnown, long[] keys, int[] hashes, int count, byte firstByte0,
+                    ExemptShape parent, int parentPrefixLen) {
+                this.ownerKnown = ownerKnown;
+                this.keys = keys;
+                this.hashes = hashes;
+                this.count = count;
+                this.firstByte0 = firstByte0;
+                if (parent != null && parent.parent != null && parentPrefixLen <= parent.parentPrefixLen) {
+                    this.parent = parent.parent;
+                    this.parentPrefixLen = parentPrefixLen;
+                } else {
+                    this.parent = parent;
+                    this.parentPrefixLen = parentPrefixLen;
+                }
+            }
+
+            static boolean samePrefix(byte[] d, ExemptShape a, ExemptShape b, int len) {
+                if (a.parent == b && len <= a.parentPrefixLen) return true;
+                if (b.parent == a && len <= b.parentPrefixLen) return true;
+                if (a.parent != null && a.parent == b.parent
+                        && len <= a.parentPrefixLen && len <= b.parentPrefixLen) {
+                    return true;
+                }
+                long[] ak = a.keys;
+                long[] bk = b.keys;
+                int[] ah = a.hashes;
+                int[] bh = b.hashes;
+                for (int i = 0; i < len; i++) {
+                    long pa = ak[i];
+                    long pb = bk[i];
+                    if (pa == pb) continue;
+                    if (ah[i] != bh[i]) return false;
+                    int la = (int) pa;
+                    if (la != (int) pb) return false;
+                    if (!sameBytes(d, (int) (pa >>> 32), (int) (pb >>> 32), la)) return false;
+                }
+                return true;
+            }
+        }
+
+        static final class UnknownHashTable {
+            long[] keys;
+            final int[] hashes;
+            long[] slots;
+            int size;
+
+            UnknownHashTable(int initialCap) {
+                int keyCap = Math.max(64, initialCap >>> 1);
+                this.keys = new long[keyCap];
+                this.hashes = new int[UnknownState.MAX_EXEMPT_KEYS];
+                this.slots = new long[initialCap];
+            }
+
+            void reset() {
+                if (size > 0) {
+                    java.util.Arrays.fill(slots, 0L);
+                    size = 0;
+                }
+            }
+
+            void seedFromLinear(long[] linKeys, int[] linHashes, int count) {
+                reset();
+                ensureKeyCapacity(count + 1);
+                ensureSlotCapacity(count + 1);
+                long[] k = this.keys;
+                int[] hs = this.hashes;
+                long[] s = this.slots;
+                int mask = s.length - 1;
+                for (int j = 0; j < count; j++) {
+                    int hj = linHashes[j];
+                    k[j] = linKeys[j];
+                    if (j < hs.length) hs[j] = hj;
+                    insertUnique(s, mask, hj, j + 1);
+                }
+                this.size = count;
+            }
+
+            void seedFromD1(long k0, int h0, long k1, int h1, long[] more, int[] moreH, int moreCount) {
+                reset();
+                int total = 2 + moreCount;
+                ensureKeyCapacity(total + 1);
+                ensureSlotCapacity(total + 1);
+                long[] k = this.keys;
+                int[] hs = this.hashes;
+                long[] s = this.slots;
+                int mask = s.length - 1;
+                k[0] = k0;
+                hs[0] = h0;
+                insertUnique(s, mask, h0, 1);
+                k[1] = k1;
+                hs[1] = h1;
+                insertUnique(s, mask, h1, 2);
+                for (int j = 0; j < moreCount; j++) {
+                    int hj = moreH[j];
+                    k[j + 2] = more[j];
+                    hs[j + 2] = hj;
+                    insertUnique(s, mask, hj, j + 3);
+                }
+                this.size = total;
+            }
+
+            private static void insertUnique(long[] s, int mask, int h, int oneBasedIdx) {
+                int slot = mix(h) & mask;
+                while (s[slot] != 0L) slot = (slot + 1) & mask;
+                s[slot] = ((long) h << 32) | oneBasedIdx;
+            }
+
+            boolean addUnique(byte[] d, long packed, int start, int len, int h) {
+                int sz = this.size;
+                if ((sz + 1) * 4 >= slots.length * 3) {
+                    rehash(slots.length << 1);
+                }
+                long[] s = this.slots;
+                long[] k = this.keys;
+                int mask = s.length - 1;
+                int slot = mix(h) & mask;
+                while (true) {
+                    long entry = s[slot];
+                    if (entry == 0L) {
+                        if (sz >= k.length) {
+                            k = growKeys();
+                        }
+                        k[sz] = packed;
+                        if (sz < UnknownState.MAX_EXEMPT_KEYS) {
+                            this.hashes[sz] = h;
+                        }
+                        s[slot] = ((long) h << 32) | (sz + 1);
+                        this.size = sz + 1;
+                        return true;
+                    }
+                    if ((int) (entry >>> 32) == h && sameSpan(d, k[(int) entry - 1], start, len)) {
+                        return false;
+                    }
+                    slot = (slot + 1) & mask;
+                }
+            }
+
+            private long[] growKeys() {
+                long[] nk = java.util.Arrays.copyOf(this.keys, this.keys.length << 1);
+                this.keys = nk;
+                return nk;
+            }
+
+            private void ensureKeyCapacity(int min) {
+                if (keys.length < min) {
+                    int cap = keys.length;
+                    while (cap < min) cap <<= 1;
+                    keys = new long[cap];
+                }
+            }
+
+            private void ensureSlotCapacity(int minEntries) {
+                if (minEntries * 4 >= slots.length * 3) {
+                    int cap = slots.length;
+                    while (minEntries * 4 >= cap * 3) cap <<= 1;
+                    slots = new long[cap];
+                }
+            }
+
+            private void rehash(int newCap) {
+                long[] old = this.slots;
+                long[] ns = new long[newCap];
+                int mask = newCap - 1;
+                for (long entry : old) {
+                    if (entry != 0L) {
+                        int h = (int) (entry >>> 32);
+                        int slot = mix(h) & mask;
+                        while (ns[slot] != 0L) slot = (slot + 1) & mask;
+                        ns[slot] = entry;
+                    }
+                }
+                this.slots = ns;
+            }
         }
 
         static final class UnknownState {
+            static final int SKIP_CACHE_MAX_DEPTH = 64;
+            static final int MAX_EXEMPT_KEYS = 256;
+            private static final int MIN_UNKNOWN_EXEMPT_KEYS = 3;
+            private static final int UNKNOWN_EXEMPT_WAYS = 4;
+            private static final int SKIP_EXEMPT_WAYS = 8;
+
             int lastStart;
-            int lastLen;
+            int lastLen; // -1 sentinel when fieldIndexHashedSlow/fieldIndexTableSlow hit an ExemptShape
+            int lastHash;
+            byte[][] lastKnown;
+            ExemptShape pendingExempt;
+
             int d1Count;
             long d1Key0;
+            int d1Hash0;
             long d1Key1;
+            int d1Hash1;
+            byte[][] d1Owner;
             long[] d1More;
+            int[] d1MoreHash;
+            UnknownHashTable d1Table;
+
             int[] deepCounts;
             long[][] deepKeys;
+            int[][] deepHashes;
+            byte[][][] deepOwners;
+            UnknownHashTable[] deepTables;
+
+            // Per-objectDepth exempt schema caches for skipUnknownField()
+            ExemptShape[] uLast;
+            ExemptShape[] uActive;
+            int[] uActiveCount;
+            ExemptShape[] uDivParent;
+            int[] uDivPrefixLen;
+            ExemptShape[][] uCache;
+            byte[] uCacheNext;
+
+            // Per-depth tracking scratch & exempt schema caches for skipStrictObject()
+            long[][] skipKeys;
+            int[][] skipHashes;
+            UnknownHashTable[] skipTables;
+            ExemptShape[] skipLast;
+            ExemptShape[][] skipCache;
+            byte[] skipCacheNext;
+
+            private int countAt(int depth) {
+                if (depth == 1) return d1Count;
+                return (deepCounts != null && depth < deepCounts.length) ? deepCounts[depth] : 0;
+            }
+
+            /**
+             * Fast O(1) prediction for repeated unknown-key sequences inside
+             * {@link #fieldIndexHashedSlow}/{@link #fieldIndexTableSlow}. Kept
+             * compact (key-0 cache lookup split out of line) so C2 inlines it.
+             */
+            int tryMatchUnknownExempt(int depth, byte[] d, int start, int e, byte[][] known) {
+                ExemptShape[] activeArr = this.uActive;
+                if (depth >= activeArr.length) return -1;
+                ExemptShape ex = activeArr[depth];
+                if (ex == null) {
+                    return findUnknownExemptKey0(depth, d, start, e, known);
+                }
+                int idx = this.uActiveCount[depth];
+                if (ex.ownerKnown != known || idx >= ex.count) return -1;
+                long span = ex.keys[idx];
+                int len = (int) span;
+                int q = start + len;
+                if (q < e && d[q] == '"' && sameBytes(d, (int) (span >>> 32), start, len)) {
+                    this.lastLen = -1;
+                    this.pendingExempt = ex;
+                    return q + 1;
+                }
+                return -1;
+            }
+
+            private int findUnknownExemptKey0(int depth, byte[] d, int start, int e, byte[][] known) {
+                if (countAt(depth) != 0) return -1;
+                ExemptShape cand = this.uLast[depth];
+                if (cand != null && cand.ownerKnown == known) {
+                    long span = cand.keys[0];
+                    int len = (int) span;
+                    int q = start + len;
+                    if (q < e && d[q] == '"' && (len == 0 || d[start] == cand.firstByte0)
+                            && sameBytes(d, (int) (span >>> 32), start, len)) {
+                        this.lastLen = -1;
+                        this.pendingExempt = cand;
+                        return q + 1;
+                    }
+                }
+                ExemptShape[] slots = this.uCache[depth];
+                if (slots != null) {
+                    for (int i = 0; i < UNKNOWN_EXEMPT_WAYS; i++) {
+                        ExemptShape s = slots[i];
+                        if (s == null || s == cand || s.ownerKnown != known) continue;
+                        long span = s.keys[0];
+                        int len = (int) span;
+                        int q = start + len;
+                        if (q < e && d[q] == '"' && (len == 0 || d[start] == s.firstByte0)
+                                && sameBytes(d, (int) (span >>> 32), start, len)) {
+                            this.lastLen = -1;
+                            this.pendingExempt = s;
+                            return q + 1;
+                        }
+                    }
+                }
+                return -1;
+            }
+
+            void commitExemptHit(int depth) {
+                ExemptShape ex = this.pendingExempt;
+                this.pendingExempt = null;
+                this.lastLen = 0;
+                if (this.uActive[depth] == null) {
+                    this.uActive[depth] = ex;
+                    this.uActiveCount[depth] = 1;
+                } else {
+                    this.uActiveCount[depth]++;
+                }
+            }
+
+            boolean trackUnknown(int depth, byte[] d) {
+                int uStart = this.lastStart;
+                int uLen = this.lastLen;
+                int uHash = this.lastHash;
+                byte[][] owner = this.lastKnown;
+                long packed = ((long) uStart << 32) | (uLen & 0xFFFFFFFFL);
+                if (this.uActive != null && depth < this.uActive.length && this.uActive[depth] != null) {
+                    return divergeUnknown(depth, d, packed, uStart, uLen, uHash, owner);
+                }
+                if (depth == 1) {
+                    return addD1(d, packed, uStart, uLen, uHash, owner);
+                }
+                return addDeep(depth, d, packed, uStart, uLen, uHash, owner);
+            }
+
+            private boolean divergeUnknown(int depth, byte[] d, long packed,
+                    int uStart, int uLen, int uHash, byte[][] owner) {
+                ExemptShape ex = this.uActive[depth];
+                int c = this.uActiveCount[depth];
+                ExemptShape[] slots = this.uCache[depth];
+                if (slots != null) {
+                    for (int i = 0; i < UNKNOWN_EXEMPT_WAYS; i++) {
+                        ExemptShape s2 = slots[i];
+                        if (s2 != null && s2 != ex && s2.ownerKnown == owner && s2.count > c
+                                && s2.hashes[c] == uHash
+                                && sameSpan(d, s2.keys[c], uStart, uLen)
+                                && ExemptShape.samePrefix(d, ex, s2, c)) {
+                            this.uActive[depth] = s2;
+                            this.uActiveCount[depth] = c + 1;
+                            this.uLast[depth] = s2;
+                            return true;
+                        }
+                    }
+                }
+                this.uActive[depth] = null;
+                this.uActiveCount[depth] = 0;
+                this.uDivParent[depth] = ex;
+                this.uDivPrefixLen[depth] = c;
+                byte[][] mergedOwner = ex.ownerKnown == owner ? owner : null;
+                if (depth == 1) {
+                    this.d1Owner = mergedOwner;
+                    if (c < 32) {
+                        this.d1Key0 = ex.keys[0];
+                        this.d1Hash0 = ex.hashes[0];
+                        if (c >= 2) {
+                            this.d1Key1 = ex.keys[1];
+                            this.d1Hash1 = ex.hashes[1];
+                        }
+                        if (c > 2) {
+                            if (this.d1More == null) {
+                                this.d1More = new long[30];
+                                this.d1MoreHash = new int[30];
+                            }
+                            System.arraycopy(ex.keys, 2, this.d1More, 0, c - 2);
+                            System.arraycopy(ex.hashes, 2, this.d1MoreHash, 0, c - 2);
+                        }
+                        this.d1Count = c;
+                        return addD1(d, packed, uStart, uLen, uHash, mergedOwner);
+                    }
+                    UnknownHashTable t = this.d1Table;
+                    if (t == null) {
+                        t = new UnknownHashTable(128);
+                        this.d1Table = t;
+                    }
+                    t.seedFromLinear(ex.keys, ex.hashes, c);
+                    this.d1Count = c;
+                    if (!t.addUnique(d, packed, uStart, uLen, uHash)) {
+                        t.reset();
+                        this.d1Count = 0;
+                        return false;
+                    }
+                    this.d1Count = c + 1;
+                    return true;
+                }
+                ensureDeepArrays(depth);
+                this.deepOwners[depth] = mergedOwner;
+                if (c < 32) {
+                    long[] seen = this.deepKeys[depth];
+                    int[] hashes = this.deepHashes[depth];
+                    if (seen == null) {
+                        seen = new long[32];
+                        hashes = new int[32];
+                        this.deepKeys[depth] = seen;
+                        this.deepHashes[depth] = hashes;
+                    }
+                    System.arraycopy(ex.keys, 0, seen, 0, c);
+                    System.arraycopy(ex.hashes, 0, hashes, 0, c);
+                    this.deepCounts[depth] = c;
+                    return addDeep(depth, d, packed, uStart, uLen, uHash, mergedOwner);
+                }
+                UnknownHashTable t = deepTableAt(depth);
+                t.seedFromLinear(ex.keys, ex.hashes, c);
+                this.deepCounts[depth] = c;
+                if (!t.addUnique(d, packed, uStart, uLen, uHash)) {
+                    t.reset();
+                    this.deepCounts[depth] = 0;
+                    return false;
+                }
+                this.deepCounts[depth] = c + 1;
+                return true;
+            }
+
+            void resetDepth(int depth, byte[] d) {
+                ExemptShape divP = null;
+                int divLen = 0;
+                if (this.uActive != null && depth < this.uActive.length) {
+                    ExemptShape active = this.uActive[depth];
+                    if (active != null) {
+                        this.uLast[depth] = active;
+                        this.uActive[depth] = null;
+                        this.uActiveCount[depth] = 0;
+                        if (depth == 1) this.d1Owner = null;
+                        return;
+                    }
+                    divP = this.uDivParent[depth];
+                    if (divP != null) {
+                        divLen = this.uDivPrefixLen[depth];
+                        this.uDivParent[depth] = null;
+                        this.uDivPrefixLen[depth] = 0;
+                    }
+                }
+                if (depth == 1) {
+                    int c = this.d1Count;
+                    if (c >= MIN_UNKNOWN_EXEMPT_KEYS && c <= MAX_EXEMPT_KEYS) {
+                        recordUnknownExemptD1(d, c, divP, divLen);
+                    }
+                    if (c > 32 && this.d1Table != null) {
+                        this.d1Table.reset();
+                    }
+                    this.d1Count = 0;
+                    this.d1Owner = null;
+                } else if (this.deepCounts != null && depth < this.deepCounts.length) {
+                    int c = this.deepCounts[depth];
+                    if (c >= MIN_UNKNOWN_EXEMPT_KEYS && c <= MAX_EXEMPT_KEYS && depth < SKIP_CACHE_MAX_DEPTH) {
+                        recordUnknownExemptDeep(depth, d, c, divP, divLen);
+                    }
+                    if (c > 32 && this.deepTables != null && depth < this.deepTables.length
+                            && this.deepTables[depth] != null) {
+                        this.deepTables[depth].reset();
+                    }
+                    this.deepCounts[depth] = 0;
+                    if (this.deepOwners != null && depth < this.deepOwners.length) {
+                        this.deepOwners[depth] = null;
+                    }
+                }
+            }
+
+            private void ensureUnknownExemptArrays(int depth) {
+                if (this.uLast == null) {
+                    int len = Math.max(8, depth + 1);
+                    this.uLast = new ExemptShape[len];
+                    this.uActive = new ExemptShape[len];
+                    this.uActiveCount = new int[len];
+                    this.uDivParent = new ExemptShape[len];
+                    this.uDivPrefixLen = new int[len];
+                    this.uCache = new ExemptShape[len][];
+                    this.uCacheNext = new byte[len];
+                } else if (depth >= this.uLast.length) {
+                    int len = Math.min(SKIP_CACHE_MAX_DEPTH, Math.max(depth + 1, this.uLast.length << 1));
+                    this.uLast = java.util.Arrays.copyOf(this.uLast, len);
+                    this.uActive = java.util.Arrays.copyOf(this.uActive, len);
+                    this.uActiveCount = java.util.Arrays.copyOf(this.uActiveCount, len);
+                    this.uDivParent = java.util.Arrays.copyOf(this.uDivParent, len);
+                    this.uDivPrefixLen = java.util.Arrays.copyOf(this.uDivPrefixLen, len);
+                    this.uCache = java.util.Arrays.copyOf(this.uCache, len);
+                    this.uCacheNext = java.util.Arrays.copyOf(this.uCacheNext, len);
+                }
+            }
+
+            private void storeUnknownExempt(int depth, ExemptShape shape) {
+                ensureUnknownExemptArrays(depth);
+                ExemptShape[] slots = this.uCache[depth];
+                if (slots == null) {
+                    slots = new ExemptShape[UNKNOWN_EXEMPT_WAYS];
+                    this.uCache[depth] = slots;
+                }
+                int idx = this.uCacheNext[depth] & (UNKNOWN_EXEMPT_WAYS - 1);
+                slots[idx] = shape;
+                this.uCacheNext[depth] = (byte) ((idx + 1) & (UNKNOWN_EXEMPT_WAYS - 1));
+                this.uLast[depth] = shape;
+            }
+
+            private void recordUnknownExemptD1(byte[] d, int c, ExemptShape divP, int divLen) {
+                long[] ks;
+                int[] hs;
+                if (c <= 32) {
+                    ks = new long[c];
+                    hs = new int[c];
+                    ks[0] = this.d1Key0;
+                    hs[0] = this.d1Hash0;
+                    ks[1] = this.d1Key1;
+                    hs[1] = this.d1Hash1;
+                    System.arraycopy(this.d1More, 0, ks, 2, c - 2);
+                    System.arraycopy(this.d1MoreHash, 0, hs, 2, c - 2);
+                } else {
+                    UnknownHashTable t = this.d1Table;
+                    ks = java.util.Arrays.copyOf(t.keys, c);
+                    hs = java.util.Arrays.copyOf(t.hashes, c);
+                }
+                long k0 = ks[0];
+                byte fb0 = (int) k0 > 0 ? d[(int) (k0 >>> 32)] : 0;
+                storeUnknownExempt(1, new ExemptShape(this.d1Owner, ks, hs, c, fb0, divP, divLen));
+            }
+
+            private void recordUnknownExemptDeep(int depth, byte[] d, int c, ExemptShape divP, int divLen) {
+                long[] ks;
+                int[] hs;
+                if (c <= 32) {
+                    ks = java.util.Arrays.copyOf(this.deepKeys[depth], c);
+                    hs = java.util.Arrays.copyOf(this.deepHashes[depth], c);
+                } else {
+                    UnknownHashTable t = this.deepTables[depth];
+                    ks = java.util.Arrays.copyOf(t.keys, c);
+                    hs = java.util.Arrays.copyOf(t.hashes, c);
+                }
+                long k0 = ks[0];
+                byte fb0 = (int) k0 > 0 ? d[(int) (k0 >>> 32)] : 0;
+                byte[][] owner = (this.deepOwners != null && depth < this.deepOwners.length)
+                        ? this.deepOwners[depth] : null;
+                storeUnknownExempt(depth, new ExemptShape(owner, ks, hs, c, fb0, divP, divLen));
+            }
+
+            private boolean addD1(byte[] d, long packed, int uStart, int uLen, int uHash, byte[][] owner) {
+                int c = this.d1Count;
+                if (c == 0) {
+                    this.d1Key0 = packed;
+                    this.d1Hash0 = uHash;
+                    this.d1Owner = owner;
+                    this.d1Count = 1;
+                    return true;
+                }
+                if (this.d1Owner != owner) this.d1Owner = null;
+                if (c == 1) {
+                    if (this.d1Hash0 == uHash && sameSpan(d, this.d1Key0, uStart, uLen)) return false;
+                    this.d1Key1 = packed;
+                    this.d1Hash1 = uHash;
+                    this.d1Count = 2;
+                    return true;
+                }
+                if (c < 32) {
+                    if ((this.d1Hash0 == uHash && sameSpan(d, this.d1Key0, uStart, uLen))
+                            || (this.d1Hash1 == uHash && sameSpan(d, this.d1Key1, uStart, uLen))) {
+                        return false;
+                    }
+                    long[] more = this.d1More;
+                    int[] moreH = this.d1MoreHash;
+                    if (more == null) {
+                        more = new long[30];
+                        moreH = new int[30];
+                        this.d1More = more;
+                        this.d1MoreHash = moreH;
+                    } else {
+                        int n = c - 2;
+                        for (int j = 0; j < n; j++) {
+                            if (moreH[j] == uHash && sameSpan(d, more[j], uStart, uLen)) return false;
+                        }
+                    }
+                    more[c - 2] = packed;
+                    moreH[c - 2] = uHash;
+                    this.d1Count = c + 1;
+                    return true;
+                }
+                return addD1Wide(d, packed, uStart, uLen, uHash);
+            }
+
+            private boolean addD1Wide(byte[] d, long packed, int uStart, int uLen, int uHash) {
+                UnknownHashTable t = this.d1Table;
+                if (t == null) {
+                    t = new UnknownHashTable(128);
+                    this.d1Table = t;
+                }
+                if (d1Count == 32) {
+                    t.seedFromD1(d1Key0, d1Hash0, d1Key1, d1Hash1, d1More, d1MoreHash, 30);
+                }
+                if (!t.addUnique(d, packed, uStart, uLen, uHash)) {
+                    return false;
+                }
+                d1Count++;
+                return true;
+            }
+
+            private void ensureDeepArrays(int depth) {
+                if (deepCounts == null) {
+                    int len = Math.max(8, depth + 1);
+                    deepCounts = new int[len];
+                    deepKeys = new long[len][];
+                    deepHashes = new int[len][];
+                    deepOwners = new byte[len][][];
+                } else if (depth >= deepCounts.length) {
+                    int len = Math.max(depth + 1, deepCounts.length << 1);
+                    deepCounts = java.util.Arrays.copyOf(deepCounts, len);
+                    deepKeys = java.util.Arrays.copyOf(deepKeys, len);
+                    deepHashes = java.util.Arrays.copyOf(deepHashes, len);
+                    deepOwners = java.util.Arrays.copyOf(deepOwners, len);
+                    if (deepTables != null) {
+                        deepTables = java.util.Arrays.copyOf(deepTables, len);
+                    }
+                }
+            }
+
+            private UnknownHashTable deepTableAt(int depth) {
+                if (deepTables == null) {
+                    deepTables = new UnknownHashTable[deepCounts.length];
+                } else if (depth >= deepTables.length) {
+                    deepTables = java.util.Arrays.copyOf(deepTables, deepCounts.length);
+                }
+                UnknownHashTable t = deepTables[depth];
+                if (t == null) {
+                    t = new UnknownHashTable(128);
+                    deepTables[depth] = t;
+                }
+                return t;
+            }
+
+            private boolean addDeep(int depth, byte[] d, long packed,
+                    int uStart, int uLen, int uHash, byte[][] owner) {
+                ensureDeepArrays(depth);
+                int count = deepCounts[depth];
+                if (count == 0) {
+                    deepOwners[depth] = owner;
+                } else if (deepOwners[depth] != owner) {
+                    deepOwners[depth] = null;
+                }
+                if (count < 32) {
+                    long[] seen = deepKeys[depth];
+                    int[] hashes = deepHashes[depth];
+                    if (seen == null) {
+                        seen = new long[32];
+                        hashes = new int[32];
+                        deepKeys[depth] = seen;
+                        deepHashes[depth] = hashes;
+                    } else {
+                        for (int j = 0; j < count; j++) {
+                            if (hashes[j] == uHash && sameSpan(d, seen[j], uStart, uLen)) return false;
+                        }
+                    }
+                    seen[count] = packed;
+                    hashes[count] = uHash;
+                    deepCounts[depth] = count + 1;
+                    return true;
+                }
+                UnknownHashTable t = deepTableAt(depth);
+                if (count == 32) {
+                    t.seedFromLinear(deepKeys[depth], deepHashes[depth], 32);
+                }
+                if (!t.addUnique(d, packed, uStart, uLen, uHash)) {
+                    return false;
+                }
+                deepCounts[depth] = count + 1;
+                return true;
+            }
+
+            ExemptShape findSkipExempt(int depth, byte[] d, int start, int end) {
+                ExemptShape[] lastArr = this.skipLast;
+                if (lastArr == null || depth >= lastArr.length) return null;
+                ExemptShape cand = lastArr[depth];
+                if (cand != null) {
+                    long span = cand.keys[0];
+                    int len = (int) span;
+                    int q = start + len;
+                    if (q < end && d[q] == '"' && (len == 0 || d[start] == cand.firstByte0)
+                            && sameBytes(d, (int) (span >>> 32), start, len)) {
+                        return cand;
+                    }
+                }
+                ExemptShape[] slots = this.skipCache[depth];
+                if (slots != null) {
+                    for (int i = 0; i < SKIP_EXEMPT_WAYS; i++) {
+                        ExemptShape s = slots[i];
+                        if (s == null || s == cand) continue;
+                        long span = s.keys[0];
+                        int len = (int) span;
+                        int q = start + len;
+                        if (q < end && d[q] == '"' && (len == 0 || d[start] == s.firstByte0)
+                                && sameBytes(d, (int) (span >>> 32), start, len)) {
+                            lastArr[depth] = s;
+                            return s;
+                        }
+                    }
+                }
+                return null;
+            }
+
+            ExemptShape pivotSkipExempt(int depth, byte[] d, int start, int end,
+                    ExemptShape missed, int kCount) {
+                ExemptShape[][] cache = this.skipCache;
+                if (cache == null || depth >= cache.length) return null;
+                ExemptShape[] slots = cache[depth];
+                if (slots == null) return null;
+                for (int i = 0; i < SKIP_EXEMPT_WAYS; i++) {
+                    ExemptShape s2 = slots[i];
+                    if (s2 == null || s2 == missed || s2.count <= kCount) continue;
+                    long span = s2.keys[kCount];
+                    int len = (int) span;
+                    int q = start + len;
+                    if (q < end && d[q] == '"'
+                            && sameBytes(d, (int) (span >>> 32), start, len)
+                            && ExemptShape.samePrefix(d, missed, s2, kCount)) {
+                        this.skipLast[depth] = s2;
+                        return s2;
+                    }
+                }
+                return null;
+            }
+
+            private void storeSkipExempt(int depth, ExemptShape shape) {
+                if (this.skipLast == null) {
+                    int len = Math.max(8, depth + 1);
+                    this.skipLast = new ExemptShape[len];
+                    this.skipCache = new ExemptShape[len][];
+                    this.skipCacheNext = new byte[len];
+                } else if (depth >= this.skipLast.length) {
+                    int len = Math.min(SKIP_CACHE_MAX_DEPTH, Math.max(depth + 1, this.skipLast.length << 1));
+                    this.skipLast = java.util.Arrays.copyOf(this.skipLast, len);
+                    this.skipCache = java.util.Arrays.copyOf(this.skipCache, len);
+                    this.skipCacheNext = java.util.Arrays.copyOf(this.skipCacheNext, len);
+                }
+                ExemptShape[] slots = this.skipCache[depth];
+                if (slots == null) {
+                    slots = new ExemptShape[SKIP_EXEMPT_WAYS];
+                    this.skipCache[depth] = slots;
+                }
+                int idx = this.skipCacheNext[depth] & (SKIP_EXEMPT_WAYS - 1);
+                slots[idx] = shape;
+                this.skipCacheNext[depth] = (byte) ((idx + 1) & (SKIP_EXEMPT_WAYS - 1));
+                this.skipLast[depth] = shape;
+            }
+
+            void recordSkipExempt1(int depth, byte[] d, long k0, int h0) {
+                if (depth >= SKIP_CACHE_MAX_DEPTH) return;
+                byte fb0 = (int) k0 > 0 ? d[(int) (k0 >>> 32)] : 0;
+                storeSkipExempt(depth, new ExemptShape(null, new long[]{k0}, new int[]{h0}, 1, fb0, null, 0));
+            }
+
+            void recordSkipExempt(int depth, byte[] d, long[] keysSrc, int[] hashesSrc, int kCount,
+                    ExemptShape divP, int divLen) {
+                if (depth >= SKIP_CACHE_MAX_DEPTH || kCount < 2 || kCount > MAX_EXEMPT_KEYS) {
+                    return;
+                }
+                long[] ks = java.util.Arrays.copyOf(keysSrc, kCount);
+                int[] hs = java.util.Arrays.copyOf(hashesSrc, kCount);
+                long k0 = ks[0];
+                byte fb0 = (int) k0 > 0 ? d[(int) (k0 >>> 32)] : 0;
+                storeSkipExempt(depth, new ExemptShape(null, ks, hs, kCount, fb0, divP, divLen));
+            }
+
+            long[] skipKeysAt(int depth) {
+                if (depth >= SKIP_CACHE_MAX_DEPTH) return new long[32];
+                if (skipKeys == null) {
+                    int len = Math.max(8, depth + 1);
+                    skipKeys = new long[len][];
+                    skipHashes = new int[len][];
+                } else if (depth >= skipKeys.length) {
+                    int len = Math.min(SKIP_CACHE_MAX_DEPTH, Math.max(depth + 1, skipKeys.length << 1));
+                    skipKeys = java.util.Arrays.copyOf(skipKeys, len);
+                    skipHashes = java.util.Arrays.copyOf(skipHashes, len);
+                }
+                long[] arr = skipKeys[depth];
+                if (arr == null) {
+                    arr = new long[32];
+                    skipKeys[depth] = arr;
+                    skipHashes[depth] = new int[32];
+                }
+                return arr;
+            }
+
+            int[] skipHashesAt(int depth) {
+                if (depth >= SKIP_CACHE_MAX_DEPTH) return new int[32];
+                return skipHashes[depth];
+            }
+
+            UnknownHashTable skipTableAt(int depth) {
+                if (depth >= SKIP_CACHE_MAX_DEPTH) return new UnknownHashTable(128);
+                if (skipTables == null) {
+                    skipTables = new UnknownHashTable[Math.max(8, depth + 1)];
+                } else if (depth >= skipTables.length) {
+                    int len = Math.min(SKIP_CACHE_MAX_DEPTH, Math.max(depth + 1, skipTables.length << 1));
+                    skipTables = java.util.Arrays.copyOf(skipTables, len);
+                }
+                UnknownHashTable t = skipTables[depth];
+                if (t == null) {
+                    t = new UnknownHashTable(128);
+                    skipTables[depth] = t;
+                }
+                return t;
+            }
+        }
+
+        private static void skipWsCursor(JsonByteReader r) {
+            int p = r.pos;
+            final byte[] d = r.data;
+            final int e = r.end;
+            if (p < e && (d[p] & 0xFF) > ' ') return;
+            skipWsCursorSlow(r, d, p, e);
+        }
+
+        private static void skipWsCursorSlow(JsonByteReader r, byte[] d, int p, int e) {
+            if (p < e && d[p] == ' ' && p + 1 < e && (d[p + 1] & 0xFF) > ' ') {
+                r.pos = p + 1;
+                return;
+            }
+            while (p < e) {
+                byte b = d[p];
+                if (b == '\n' || b == '\r' || b == '\t') {
+                    p++;
+                    while (p + 8 <= e) {
+                        long diff = SwarUtil.loadLong(d, p) ^ 0x2020202020202020L;
+                        if (diff != 0L) {
+                            p += Long.numberOfTrailingZeros(diff) >>> 3;
+                            if ((d[p] & 0xFF) > ' ') {
+                                r.pos = p;
+                                return;
+                            }
+                            break;
+                        }
+                        p += 8;
+                    }
+                } else if (b == ' ') {
+                    p++;
+                    while (p + 8 <= e) {
+                        long diff = SwarUtil.loadLong(d, p) ^ 0x2020202020202020L;
+                        if (diff != 0L) {
+                            p += Long.numberOfTrailingZeros(diff) >>> 3;
+                            if ((d[p] & 0xFF) > ' ') {
+                                r.pos = p;
+                                return;
+                            }
+                            break;
+                        }
+                        p += 8;
+                    }
+                    while (p < e && d[p] == ' ') p++;
+                } else {
+                    break;
+                }
+            }
+            r.pos = p;
         }
 
         private boolean skipStrictValue(int depth) {
             JsonByteReader r = this.r;
-            r.skipWs();
+            skipWsCursor(r);
             int p = r.pos;
             int end = r.end;
             if (p >= end) return false;
             byte[] d = r.data;
             byte b = d[p];
             return switch (b) {
-                case '"' -> skipStrictString(r);
+                case '"' -> skipStrictString(r, r.maxStringLength);
                 case 't' -> {
                     if (p + 4 <= end && SwarUtil.loadInt(d, p) == SwarUtil.TRUE_INT) {
                         r.pos = p + 4;
@@ -3373,46 +4226,64 @@ public final class JqValues {
             };
         }
 
-        private boolean skipStrictString(JsonByteReader r) {
-            byte[] d = r.data;
-            int start = r.pos + 1;
+        private static boolean skipStrictString(JsonByteReader r, int maxLen) {
+            final byte[] d = r.data;
+            final int start = r.pos + 1;
+            final int end = r.end;
             int p = start;
-            int end = r.end;
-            boolean hasEscape = false;
-            int maxLen = r.maxStringLength;
-            while (true) {
-                while (p + 8 <= end) {
-                    long word = SwarUtil.loadLong(d, p);
-                    long quoteHits = SwarUtil.applyPattern(word, SwarUtil.QUOTE_PATTERN);
-                    long bsHits = SwarUtil.applyPattern(word, SwarUtil.BACKSLASH_PATTERN);
-                    long hit = quoteHits | bsHits;
-                    if (hit == 0) {
-                        p += 8;
-                        continue;
-                    }
+            while (p + 8 <= end) {
+                long word = SwarUtil.loadLong(d, p);
+                long q = word ^ SwarUtil.QUOTE_PATTERN;
+                long b = word ^ SwarUtil.BACKSLASH_PATTERN;
+                long quoteHits = (q - 0x0101010101010101L) & ~q;
+                long badHits = ((b - 0x0101010101010101L) & ~b)
+                        | ((word - 0x2020202020202020L) & ~word);
+                long hit = (quoteHits | badHits) & 0x8080808080808080L;
+                if (hit != 0L) {
+                    long first = hit & -hit;
                     p += SwarUtil.getIndex(hit);
-                    if ((bsHits & (hit & -hit)) == 0) {
-                        if (maxLen >= 0 && p - start > maxLen
-                                && (!hasEscape || decodedUtf8Length(d, start, p) > maxLen)) {
-                            return false;
-                        }
+                    if ((badHits & first) == 0L) {
+                        if (maxLen >= 0 && p - start > maxLen) return false;
                         r.pos = p + 1;
                         return true;
                     }
-                    break;
+                    if (d[p] == '\\') {
+                        return skipStrictStringEscaped(r, d, start, p, end, maxLen);
+                    }
+                    return false;
                 }
+                p += 8;
+            }
+            while (p < end) {
+                byte b = d[p];
+                if (b == '"') {
+                    if (maxLen >= 0 && p - start > maxLen) return false;
+                    r.pos = p + 1;
+                    return true;
+                }
+                if (b == '\\') {
+                    return skipStrictStringEscaped(r, d, start, p, end, maxLen);
+                }
+                if ((b & 0xFF) < 0x20) return false;
+                p++;
+            }
+            return false;
+        }
+
+        private static boolean skipStrictStringEscaped(JsonByteReader r, byte[] d,
+                int start, int p, int end, int maxLen) {
+            while (true) {
                 if (p >= end) return false;
                 byte b = d[p];
                 if (b == '"') {
-                    if (maxLen >= 0 && p - start > maxLen
-                            && (!hasEscape || decodedUtf8Length(d, start, p) > maxLen)) {
+                    if (maxLen >= 0 && p - start > maxLen && decodedUtf8Length(d, start, p) > maxLen) {
                         return false;
                     }
                     r.pos = p + 1;
                     return true;
                 }
+                if ((b & 0xFF) < 0x20) return false;
                 if (b == '\\') {
-                    hasEscape = true;
                     p++;
                     if (p >= end) return false;
                     byte esc = d[p++];
@@ -3439,6 +4310,19 @@ public final class JqValues {
                             }
                         }
                         default -> { return false; }
+                    }
+                    while (p + 8 <= end) {
+                        long word = SwarUtil.loadLong(d, p);
+                        long q = word ^ SwarUtil.QUOTE_PATTERN;
+                        long bs = word ^ SwarUtil.BACKSLASH_PATTERN;
+                        long hit = (((q - 0x0101010101010101L) & ~q)
+                                | ((bs - 0x0101010101010101L) & ~bs)
+                                | ((word - 0x2020202020202020L) & ~word)) & 0x8080808080808080L;
+                        if (hit != 0L) {
+                            p += SwarUtil.getIndex(hit);
+                            break;
+                        }
+                        p += 8;
                     }
                 } else {
                     p++;
@@ -3469,11 +4353,13 @@ public final class JqValues {
             } else {
                 return false;
             }
+            int fracDigits = 0;
             if (p < end && d[p] == '.') {
                 p++;
                 int frac = p;
                 while (p < end && d[p] >= '0' && d[p] <= '9') p++;
-                if (p == frac) return false;
+                fracDigits = p - frac;
+                if (fracDigits == 0) return false;
             }
             if (p < end && (d[p] == 'e' || d[p] == 'E')) {
                 p++;
@@ -3481,10 +4367,14 @@ public final class JqValues {
                 int exp = p;
                 while (p < end && d[p] >= '0' && d[p] <= '9') p++;
                 if (p == exp) return false;
-            }
-            if (JqValues.numberLimitViolation(d, start, p,
-                    r.maxNumberLength, r.maxNumberScale) != null) {
-                return false;
+                if ((r.maxNumberLength >= 0 || r.maxNumberScale >= 0)
+                        && JqValues.numberLimitViolation(d, start, p,
+                                r.maxNumberLength, r.maxNumberScale) != null) {
+                    return false;
+                }
+            } else {
+                if (r.maxNumberLength >= 0 && p - start > r.maxNumberLength) return false;
+                if (r.maxNumberScale >= 0 && fracDigits > r.maxNumberScale) return false;
             }
             r.pos = p;
             return true;
@@ -3494,7 +4384,7 @@ public final class JqValues {
             JsonByteReader r = this.r;
             if (depth + 1 > r.maxDepth) return false;
             r.pos++; // skip '['
-            r.skipWs();
+            skipWsCursor(r);
             if (r.pos >= r.end) return false;
             if (r.data[r.pos] == ']') {
                 r.pos++;
@@ -3502,7 +4392,7 @@ public final class JqValues {
             }
             while (true) {
                 if (!skipStrictValue(depth + 1)) return false;
-                r.skipWs();
+                skipWsCursor(r);
                 if (r.pos >= r.end) return false;
                 byte sep = r.data[r.pos++];
                 if (sep == ']') return true;
@@ -3516,61 +4406,207 @@ public final class JqValues {
             byte[] d = r.data;
             int end = r.end;
             r.pos++; // skip '{'
-            r.skipWs();
-            if (r.pos >= end) return false;
-            if (d[r.pos] == '}') {
-                r.pos++;
+            skipWsCursor(r);
+            int p = r.pos;
+            if (p >= end) return false;
+            if (d[p] == '}') {
+                r.pos = p + 1;
                 return true;
             }
-            long k0 = 0;
-            long[] moreKeys = null;
+            if (r.dupPolicy != JsonByteReader.DUP_REJECT) {
+                return skipStrictObjectNoDup(depth);
+            }
+            if (d[p] != '"') return false;
+            UnknownState u = r.unknown;
+            ExemptShape ex = (u != null && depth < UnknownState.SKIP_CACHE_MAX_DEPTH)
+                    ? u.findSkipExempt(depth, d, p + 1, end) : null;
+            if (ex == null) {
+                return skipStrictObjectTrack(depth, u, null, 0);
+            }
+            long[] exKeys = ex.keys;
+            int exCount = ex.count;
             int kCount = 0;
+            int q = p + 1 + (int) exKeys[0];
             while (true) {
-                r.skipWs();
-                if (r.pos >= end || d[r.pos] != '"') return false;
-                int start = r.pos + 1;
-                int p = start;
-                while (p < end) {
-                    byte c = d[p];
-                    if (c == '"') break;
-                    if (c == '\\') return false; // escaped key -> fallback for exact dup check
-                    p++;
-                }
-                if (p >= end) return false;
-                int len = p - start;
-                if (r.maxKeyLength >= 0 && len > r.maxKeyLength) return false;
-                if (kCount == 0) {
-                    k0 = ((long) start << 32) | (len & 0xFFFFFFFFL);
+                kCount++;
+                int after = q + 1;
+                if (after < end && d[after] == ':') {
+                    r.pos = after + 1;
                 } else {
-                    if (kCount >= 32) return false;
-                    int s0 = (int) (k0 >>> 32), l0 = (int) k0;
-                    if (l0 == len && java.util.Arrays.equals(d, s0, s0 + l0, d, start, start + len)) {
+                    r.pos = after;
+                    if (!expectColon()) return false;
+                }
+                if (!skipStrictValue(depth + 1)) return false;
+                skipWsCursor(r);
+                p = r.pos;
+                if (p >= end) return false;
+                byte sep = d[p++];
+                if (sep == '}') {
+                    r.pos = p;
+                    return true;
+                }
+                if (sep != ',') return false;
+                r.pos = p;
+                skipWsCursor(r);
+                p = r.pos;
+                if (p >= end || d[p] != '"') return false;
+                int start = p + 1;
+                if (kCount < exCount) {
+                    long expSpan = exKeys[kCount];
+                    int expLen = (int) expSpan;
+                    q = start + expLen;
+                    if (q < end && d[q] == '"' && sameBytes(d, (int) (expSpan >>> 32), start, expLen)) {
+                        continue;
+                    }
+                }
+                ExemptShape alt = u.pivotSkipExempt(depth, d, start, end, ex, kCount);
+                if (alt != null) {
+                    ex = alt;
+                    exKeys = alt.keys;
+                    exCount = alt.count;
+                    q = start + (int) exKeys[kCount];
+                    continue;
+                }
+                return skipStrictObjectTrack(depth, u, ex, kCount);
+            }
+        }
+
+        private boolean skipStrictObjectTrack(int depth, UnknownState u,
+                ExemptShape prefixEx, int prefixCount) {
+            JsonByteReader r = this.r;
+            byte[] d = r.data;
+            int end = r.end;
+            long k0 = 0L;
+            int h0 = 0;
+            long[] seenKeys = null;
+            int[] seenHashes = null;
+            UnknownHashTable table = null;
+            int kCount = prefixCount;
+            if (prefixEx != null) {
+                if (prefixCount == 1) {
+                    k0 = prefixEx.keys[0];
+                    h0 = prefixEx.hashes[0];
+                } else if (prefixCount < 32) {
+                    seenKeys = u != null ? u.skipKeysAt(depth) : new long[32];
+                    seenHashes = u != null ? u.skipHashesAt(depth) : new int[32];
+                    System.arraycopy(prefixEx.keys, 0, seenKeys, 0, prefixCount);
+                    System.arraycopy(prefixEx.hashes, 0, seenHashes, 0, prefixCount);
+                } else {
+                    table = u != null ? u.skipTableAt(depth) : new UnknownHashTable(128);
+                    table.seedFromLinear(prefixEx.keys, prefixEx.hashes, prefixCount);
+                }
+            }
+            while (true) {
+                int p = r.pos;
+                if (p >= end || d[p] != '"') {
+                    if (table != null) table.reset();
+                    return false;
+                }
+                int start = p + 1;
+                long keyPacked = scanAndHashKey(d, start, end);
+                if (keyPacked < 0L) {
+                    if (table != null) table.reset();
+                    return false;
+                }
+                int q = (int) (keyPacked >>> 32);
+                int h = (int) keyPacked;
+                int len = q - start;
+                if (r.maxKeyLength >= 0 && len > r.maxKeyLength) {
+                    if (table != null) table.reset();
+                    return false;
+                }
+                long span = ((long) start << 32) | (len & 0xFFFFFFFFL);
+                if (kCount == 0) {
+                    k0 = span;
+                    h0 = h;
+                } else if (kCount < 32) {
+                    if (seenKeys == null) {
+                        if (h0 == h && sameSpan(d, k0, start, len)) return false;
+                        seenKeys = u != null ? u.skipKeysAt(depth) : new long[32];
+                        seenHashes = u != null ? u.skipHashesAt(depth) : new int[32];
+                        seenKeys[0] = k0;
+                        seenHashes[0] = h0;
+                    } else {
+                        for (int j = 0; j < kCount; j++) {
+                            if (seenHashes[j] == h && sameSpan(d, seenKeys[j], start, len)) return false;
+                        }
+                    }
+                    seenKeys[kCount] = span;
+                    seenHashes[kCount] = h;
+                } else {
+                    if (table == null) {
+                        table = u != null ? u.skipTableAt(depth) : new UnknownHashTable(128);
+                        table.seedFromLinear(seenKeys, seenHashes, 32);
+                    }
+                    if (!table.addUnique(d, span, start, len, h)) {
+                        table.reset();
                         return false;
                     }
-                    if (moreKeys != null) {
-                        for (int j = 0; j < kCount - 1; j++) {
-                            long e = moreKeys[j];
-                            int sj = (int) (e >>> 32), lj = (int) e;
-                            if (lj == len && java.util.Arrays.equals(d, sj, sj + lj, d, start, start + len)) {
-                                return false;
-                            }
-                        }
-                    } else {
-                        moreKeys = new long[31];
-                    }
-                    moreKeys[kCount - 1] = ((long) start << 32) | (len & 0xFFFFFFFFL);
                 }
                 kCount++;
-                r.pos = p + 1;
-                r.skipWs();
-                if (r.pos >= end || d[r.pos] != ':') return false;
-                r.pos++;
+                int after = q + 1;
+                if (after < end && d[after] == ':') {
+                    r.pos = after + 1;
+                } else {
+                    r.pos = after;
+                    if (!expectColon()) {
+                        if (table != null) table.reset();
+                        return false;
+                    }
+                }
+                if (!skipStrictValue(depth + 1)) {
+                    if (table != null) table.reset();
+                    return false;
+                }
+                skipWsCursor(r);
+                if (r.pos >= end) {
+                    if (table != null) table.reset();
+                    return false;
+                }
+                byte sep = d[r.pos++];
+                if (sep == '}') {
+                    if (u != null) {
+                        if (kCount == 1) {
+                            u.recordSkipExempt1(depth, d, k0, h0);
+                        } else if (table != null) {
+                            u.recordSkipExempt(depth, d, table.keys, table.hashes, kCount, prefixEx, prefixCount);
+                            table.reset();
+                        } else if (seenKeys != null) {
+                            u.recordSkipExempt(depth, d, seenKeys, seenHashes, kCount, prefixEx, prefixCount);
+                        }
+                    } else if (table != null) {
+                        table.reset();
+                    }
+                    return true;
+                }
+                if (sep != ',') {
+                    if (table != null) table.reset();
+                    return false;
+                }
+                skipWsCursor(r);
+            }
+        }
+
+        private boolean skipStrictObjectNoDup(int depth) {
+            JsonByteReader r = this.r;
+            byte[] d = r.data;
+            int end = r.end;
+            while (true) {
+                if (r.pos >= end || d[r.pos] != '"') return false;
+                if (!skipStrictString(r, r.maxKeyLength)) return false;
+                int p = r.pos;
+                if (p < end && d[p] == ':') {
+                    r.pos = p + 1;
+                } else if (!expectColon()) {
+                    return false;
+                }
                 if (!skipStrictValue(depth + 1)) return false;
-                r.skipWs();
+                skipWsCursor(r);
                 if (r.pos >= end) return false;
                 byte sep = d[r.pos++];
                 if (sep == '}') return true;
                 if (sep != ',') return false;
+                skipWsCursor(r);
             }
         }
 
@@ -4583,7 +5619,7 @@ public final class JqValues {
         /** Lazy per-depth unknown-key tracker used only by JqCursor when unknown fields appear. */
         JqCursor.UnknownState unknown;
 
-        void recordUnknownSpan(int start, int len) {
+        void recordUnknownSpan(int start, int len, int hash, byte[][] known) {
             JqCursor.UnknownState u = unknown;
             if (u == null) {
                 u = new JqCursor.UnknownState();
@@ -4591,6 +5627,9 @@ public final class JqValues {
             }
             u.lastStart = start;
             u.lastLen = len;
+            u.lastHash = hash;
+            u.lastKnown = known;
+            u.pendingExempt = null;
         }
 
         JsonByteReader(byte[] data, int offset, int end) {

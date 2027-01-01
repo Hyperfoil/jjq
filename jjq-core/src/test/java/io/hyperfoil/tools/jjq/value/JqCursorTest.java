@@ -889,7 +889,7 @@ class JqCursorTest {
         assertEquals("alice", readName.apply(rich));
 
         // Duplicate unknown key, nested duplicate key, escaped nested key, malformed skipped values,
-        // unpaired surrogate, >32 unknown keys -> all must decline to fallback cleanly
+        // unpaired surrogate, raw control byte -> all must decline to fallback cleanly under REJECT
         String[] mustFallback = {
                 "{\"u\":1,\"u\":2,\"name\":\"a\"}",
                 "{\"u\":{\"k\":1,\"k\":2},\"name\":\"a\"}",
@@ -902,20 +902,56 @@ class JqCursorTest {
                 "{\"u\":{\"a\":1,},\"name\":\"a\"}",
                 "{\"u\":\"\\uD83D\",\"name\":\"a\"}",
                 "{\"u\":\"\\x\",\"name\":\"a\"}",
-                "{\"u\":true123,\"name\":\"a\"}"
+                "{\"u\":true123,\"name\":\"a\"}",
+                "{\"u\":\"raw\nnewline\",\"name\":\"a\"}",
+                "{\"u\nkey\":1,\"name\":\"a\"}"
         };
         for (String bad : mustFallback) {
             assertEquals("FALLBACK", readName.apply(bad), "Expected fallback for: " + bad);
         }
 
-        // > 32 unknown keys declines cleanly
-        StringBuilder many = new StringBuilder("{\"name\":\"alice\"");
-        for (int i = 0; i < 33; i++) many.append(",\"u").append(i).append("\":").append(i);
-        many.append('}');
-        assertEquals("FALLBACK", readName.apply(many.toString()));
+        // > 32 unknown keys (33, 60, 200) stay on the cursor fast path (#378 #7) while
+        // still rejecting duplicates across linear->hash promotion boundaries
+        for (int n : new int[] {33, 60, 200}) {
+            StringBuilder many = new StringBuilder("{\"name\":\"alice\"");
+            for (int i = 0; i < n; i++) many.append(",\"u").append(i).append("\":").append(i);
+            many.append('}');
+            assertEquals("alice", readName.apply(many.toString()), "unique unknown count=" + n);
 
-        // Sibling nested objects can reuse the same unknown key name without false duplicate detection
-        byte[] arrDoc = bytes("[{\"x\":1,\"name\":\"a\"},{\"x\":2,\"name\":\"b\"}]");
+            // Duplicate of key 0, key 31, and key 32 at end must all decline under REJECT
+            for (int dupIdx : new int[] {0, 31, 32}) {
+                String dupDoc = many.substring(0, many.length() - 1) + ",\"u" + dupIdx + "\":999}";
+                assertEquals("FALLBACK", readName.apply(dupDoc),
+                        "duplicate u" + dupIdx + " in " + n + " unknowns must decline");
+            }
+        }
+
+        // Wide skipped nested object (> 32 keys in skipStrictObject) succeeds when unique,
+        // declines on duplicate at any position under REJECT
+        StringBuilder wideNested = new StringBuilder("{\"u_wide\":{");
+        for (int i = 0; i < 64; i++) {
+            if (i > 0) wideNested.append(',');
+            wideNested.append("\"nk_").append(i).append("\":").append(i);
+        }
+        String wideNestedOk = wideNested + "},\"name\":\"bob\"}";
+        assertEquals("bob", readName.apply(wideNestedOk));
+        assertEquals("FALLBACK", readName.apply(wideNested + ",\"nk_0\":1},\"name\":\"bob\"}"));
+        assertEquals("FALLBACK", readName.apply(wideNested + ",\"nk_31\":1},\"name\":\"bob\"}"));
+        assertEquals("FALLBACK", readName.apply(wideNested + ",\"nk_45\":1},\"name\":\"bob\"}"));
+
+        // Sibling nested objects can reuse the same unknown key names (including > 32 unknowns
+        // like Twitter's 38-field user) without false duplicate detection, while catching real dups
+        StringBuilder siblingWide = new StringBuilder("[");
+        for (int s = 0; s < 3; s++) {
+            if (s > 0) siblingWide.append(',');
+            siblingWide.append("{\"name\":\"u").append(s).append('"');
+            for (int k = 0; k < 40; k++) {
+                siblingWide.append(",\"extra_").append(k).append("\":").append(k);
+            }
+            siblingWide.append('}');
+        }
+        siblingWide.append(']');
+        byte[] arrDoc = bytes(siblingWide.toString());
         JqValues.JqCursor ac = JqValues.strictCursor(arrDoc);
         assertTrue(ac.beginDocument() && ac.beginArray());
         java.util.List<String> names = new java.util.ArrayList<>();
@@ -933,7 +969,83 @@ class JqCursorTest {
             }
         }
         assertTrue(ac.endInput());
-        assertEquals(java.util.List.of("a", "b"), names);
+        assertEquals(java.util.List.of("u0", "u1", "u2"), names);
+
+        // Nested > 32 unknowns at objectDepth == 2 (e.g. Twitter status -> 38-field user)
+        // and deep nesting (objectDepth == 36 > old 32-depth cap)
+        byte[][] wrapKnown = wires(new String[] {"inner"});
+        int[] wrapHashes = {JqValues.hashFieldName(wrapKnown[0], 0, wrapKnown[0].length)};
+        StringBuilder deepObj = new StringBuilder();
+        for (int d = 0; d < 36; d++) {
+            deepObj.append("{\"u_d").append(d).append("\":1,\"inner\":");
+        }
+        deepObj.append("{\"name\":\"deep\"");
+        for (int k = 0; k < 40; k++) deepObj.append(",\"dk_").append(k).append("\":").append(k);
+        deepObj.append('}');
+        for (int d = 0; d < 36; d++) deepObj.append('}');
+        JqValues.JqCursor dc = JqValues.strictCursor(bytes(deepObj.toString()));
+        assertTrue(dc.beginDocument());
+        for (int d = 0; d < 36; d++) {
+            assertTrue(dc.beginObject());
+            assertTrue(dc.nextField());
+            assertEquals(JqValues.JqCursor.UNKNOWN_FIELD, dc.fieldIndexHashed(wrapKnown, wrapHashes));
+            assertTrue(dc.skipUnknownField(), "skipUnknownField failed at depth " + (d + 1));
+            assertTrue(dc.nextField());
+            assertEquals(0, dc.fieldIndexHashed(wrapKnown, wrapHashes));
+            assertTrue(dc.expectColon());
+        }
+        assertTrue(dc.beginObject());
+        String deepName = null;
+        while (dc.nextField()) {
+            int idx = dc.fieldIndexHashed(known, hashes);
+            if (idx == JqValues.JqCursor.UNKNOWN_FIELD) {
+                assertTrue(dc.skipUnknownField(), "skipUnknownField failed at depth 37");
+            } else {
+                assertEquals(0, idx);
+                assertTrue(dc.expectColon());
+                deepName = dc.readString();
+            }
+        }
+        assertEquals("deep", deepName);
+        for (int d = 0; d < 36; d++) assertFalse(dc.nextField());
+        assertTrue(dc.endInput());
+
+        // TRUST_UNIQUE and KEEP_LAST bypass unknown-key duplicate tracking (and allow escaped keys
+        // inside skipStrictObject), while still enforcing strict JSON syntax and resource limits
+        for (ParseOptions.DuplicatePolicy policy : new ParseOptions.DuplicatePolicy[] {
+                ParseOptions.DuplicatePolicy.TRUST_UNIQUE,
+                ParseOptions.DuplicatePolicy.KEEP_LAST}) {
+            ParseOptions opts = ParseOptions.defaults().withDuplicatePolicy(policy);
+            java.util.function.Function<String, String> readWithPolicy = doc -> {
+                JqValues.JqCursor c = JqValues.strictCursor(bytes(doc), opts);
+                if (!c.beginDocument() || !c.beginObject()) return "FALLBACK";
+                String name = null;
+                while (c.nextField()) {
+                    int idx = c.fieldIndexHashed(known, hashes);
+                    if (idx == JqValues.JqCursor.UNKNOWN_FIELD) {
+                        if (!c.skipUnknownField()) return "FALLBACK";
+                        continue;
+                    }
+                    if (idx < 0 || !c.expectColon()) return "FALLBACK";
+                    if (idx == 0) {
+                        name = c.readString();
+                        if (name == null) return "FALLBACK";
+                    } else if (!c.readInt()) {
+                        return "FALLBACK";
+                    }
+                }
+                return c.endInput() ? name : "FALLBACK";
+            };
+            assertEquals("a", readWithPolicy.apply("{\"u\":1,\"u\":2,\"name\":\"a\"}"), "policy=" + policy);
+            assertEquals("a", readWithPolicy.apply("{\"u\":{\"k\":1,\"k\":2,\"\\u006b\":3},\"name\":\"a\"}"),
+                    "policy=" + policy);
+            assertEquals("a", readWithPolicy.apply(wideNested + ",\"nk_0\":1},\"name\":\"a\"}"),
+                    "wide dup policy=" + policy);
+            // Syntax errors & raw control bytes must STILL decline under TRUST_UNIQUE / KEEP_LAST
+            assertEquals("FALLBACK", readWithPolicy.apply("{\"u\":01,\"name\":\"a\"}"), "policy=" + policy);
+            assertEquals("FALLBACK", readWithPolicy.apply("{\"u\":\"bad\nctrl\",\"name\":\"a\"}"), "policy=" + policy);
+            assertEquals("FALLBACK", readWithPolicy.apply("{\"u\":{\"\\x\":1},\"name\":\"a\"}"), "policy=" + policy);
+        }
     }
 
     @Test
@@ -1201,5 +1313,188 @@ class JqCursorTest {
         assertEquals(JqValues.JqCursor.UNKNOWN_FIELD, c3.fieldIndexHashed(known, hashes));
         assertTrue(c3.expectColon());
         assertFalse(c3.skipUnknownField(), "unknown object at depth 3 must decline when maxDepth=2");
+    }
+
+    @Test
+    void skipUnknownFieldExemptShapesPivotsAndDivergence() {
+        byte[][] known = wires(new String[] {"name"});
+        int[] hashes = {JqValues.hashFieldName(known[0], 0, known[0].length)};
+
+        java.util.function.BiFunction<String, ParseOptions, java.util.List<String>> readArray = (doc, opts) -> {
+            JqValues.JqCursor c = JqValues.strictCursor(bytes(doc), opts);
+            if (!c.beginDocument() || !c.beginArray()) return null;
+            java.util.List<String> out = new java.util.ArrayList<>();
+            while (c.nextElement()) {
+                if (!c.beginObject()) return null;
+                String name = null;
+                while (c.nextField()) {
+                    int idx = c.fieldIndexHashed(known, hashes);
+                    if (idx == JqValues.JqCursor.UNKNOWN_FIELD) {
+                        if (!c.skipUnknownField()) return null;
+                        continue;
+                    }
+                    if (idx != 0 || !c.expectColon()) return null;
+                    c.peekValue();
+                    name = c.readString();
+                    if (name == null) return null;
+                }
+                out.add(name);
+            }
+            return c.endInput() ? out : null;
+        };
+
+        // Helper building an object with `prefix` unknown keys u_0..u_{prefix-1}, optional extra keys,
+        // interleaved known "name", and pretty indentation (exercising skipWsCursor).
+        java.util.function.BiFunction<String, int[], String> makeObj = (nameVal, spec) -> {
+            int prefix = spec[0];
+            int variant = spec[1];
+            StringBuilder sb = new StringBuilder("{\n");
+            for (int i = 0; i < prefix; i++) {
+                if (i == 3) {
+                    sb.append("    \"name\": \"").append(nameVal).append("\",\n");
+                }
+                sb.append("    \"u_").append(i).append("\": ").append(i);
+                if (i + 1 < prefix || variant != 0) sb.append(",\n");
+            }
+            if (variant == 1) {
+                sb.append("    \"varA\": 1,\n    \"tail\": 2\n");
+            } else if (variant == 2) {
+                sb.append("    \"varB\": 1,\n    \"tail\": 2\n");
+            } else if (variant == 3) {
+                sb.append("    \"varC\": 1,\n    \"tail\": 2\n");
+            }
+            sb.append("  }");
+            return sb.toString();
+        };
+
+        // 1. Cycle across 3 variants sharing 20-key prefix + 40-key (>32) variant + shorter prefix
+        String multi = "[\n"
+                + makeObj.apply("s0", new int[] {20, 1}) + ",\n"
+                + makeObj.apply("s1", new int[] {20, 2}) + ",\n"
+                + makeObj.apply("s2", new int[] {20, 3}) + ",\n"
+                + makeObj.apply("s3", new int[] {20, 1}) + ",\n" // pivot back via O(1) parent prefix
+                + makeObj.apply("s4", new int[] {20, 2}) + ",\n" // pivot again
+                + makeObj.apply("s5", new int[] {10, 0}) + ",\n" // strict shorter prefix
+                + makeObj.apply("s6", new int[] {40, 1}) + ",\n" // > 32 unknown keys
+                + makeObj.apply("s7", new int[] {40, 1}) + "\n"  // > 32 exempt hit
+                + "]";
+        assertEquals(java.util.List.of("s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7"),
+                readArray.apply(multi, ParseOptions.defaults()));
+
+        // 2. Divergence from cached exempt shape into a duplicate unknown key (both < 32 and >= 32)
+        String base20 = makeObj.apply("ok", new int[] {20, 0});
+        String dupAt15 = base20.replace("\"u_15\": 15", "\"u_0\": 99");
+        assertNull(readArray.apply("[" + base20 + "," + dupAt15 + "]", ParseOptions.defaults()),
+                "duplicate at index 15 after exempt prefix must decline");
+
+        String base40 = makeObj.apply("ok", new int[] {40, 0});
+        String dupAt35 = base40.replace("\"u_35\": 35", "\"u_5\": 99");
+        assertNull(readArray.apply("[" + base40 + "," + dupAt35 + "]", ParseOptions.defaults()),
+                "duplicate at index 35 (>32) after exempt prefix must decline");
+
+        String escDup = base20.replace("\"u_15\": 15", "\"\\u0075_0\": 99");
+        assertNull(readArray.apply("[" + base20 + "," + escDup + "]", ParseOptions.defaults()),
+                "escaped duplicate after exempt prefix must decline");
+
+        String ctrlKey = base20.replace("\"u_15\": 15", "\"u_\u0001\": 99");
+        assertNull(readArray.apply("[" + base20 + "," + ctrlKey + "]", ParseOptions.defaults()),
+                "raw control byte in key after exempt prefix must decline");
+
+        String longKey = base20.replace("\"u_15\": 15", "\"too_long_key_name\": 99");
+        assertNull(readArray.apply("[" + base20 + "," + longKey + "]",
+                ParseOptions.defaults().withMaxKeyLength(8)),
+                "maxKeyLength violation after exempt prefix must decline");
+
+        // 3. Multi-type same-depth ownerKnown isolation:
+        //    element 0 (knownA=["name"]) caches "score" as unknown at depth 1;
+        //    element 1 (knownB=["score"]) at the SAME depth 1 must STILL match "score" as known!
+        byte[][] knownB = wires(new String[] {"score"});
+        int[] hashesB = {JqValues.hashFieldName(knownB[0], 0, knownB[0].length)};
+        byte[] mixedOwners = bytes(
+                "[{\"a\":1,\"b\":2,\"score\":99,\"c\":3,\"name\":\"alice\"},"
+                + "{\"a\":1,\"b\":2,\"score\":42,\"c\":3,\"name\":\"bob\"}]");
+        JqValues.JqCursor mc = JqValues.strictCursor(mixedOwners);
+        assertTrue(mc.beginDocument() && mc.beginArray());
+        // Element 0 with knownA
+        assertTrue(mc.nextElement() && mc.beginObject());
+        String el0Name = null;
+        while (mc.nextField()) {
+            int idx = mc.fieldIndexHashed(known, hashes);
+            if (idx == JqValues.JqCursor.UNKNOWN_FIELD) {
+                assertTrue(mc.skipUnknownField());
+            } else {
+                assertEquals(0, idx);
+                assertTrue(mc.expectColon());
+                el0Name = mc.readString();
+            }
+        }
+        assertEquals("alice", el0Name);
+        // Element 1 with knownB at the exact same objectDepth == 1
+        assertTrue(mc.nextElement() && mc.beginObject());
+        int el1Score = -1;
+        while (mc.nextField()) {
+            int idx = mc.fieldIndexHashed(knownB, hashesB);
+            if (idx == JqValues.JqCursor.UNKNOWN_FIELD) {
+                assertTrue(mc.skipUnknownField());
+            } else {
+                assertEquals(0, idx);
+                assertTrue(mc.expectColon());
+                assertTrue(mc.readInt());
+                el1Score = mc.intValue();
+            }
+        }
+        assertEquals(42, el1Score, "different known[] at same depth must not be shadowed by cached exempt shape");
+        assertFalse(mc.nextElement());
+        assertTrue(mc.endInput());
+
+        // 4. skipStrictObject exempt shapes: 1-key, 4/5-key pivot, 40-key (>32), and divergence into duplicate
+        StringBuilder wideSkip = new StringBuilder("{");
+        for (int k = 0; k < 40; k++) {
+            if (k > 0) wideSkip.append(',');
+            wideSkip.append("\"sk_").append(k).append("\":").append(k);
+        }
+        wideSkip.append('}');
+        String skipDoc = "["
+                + "{\"s1\":{\"only\":1},\"s4\":{\"a\":1,\"b\":2,\"c\":3,\"d\":4},\"sw\":" + wideSkip + ",\"name\":\"r0\"},"
+                + "{\"s1\":{\"only\":2},\"s4\":{\"a\":1,\"b\":2,\"c\":3,\"d\":4,\"e\":5},\"sw\":" + wideSkip + ",\"name\":\"r1\"},"
+                + "{\"s1\":{\"only\":3},\"s4\":{\"a\":1,\"b\":2,\"c\":3,\"d\":4},\"sw\":" + wideSkip + ",\"name\":\"r2\"},"
+                + "{\"s1\":{\"only\":4},\"s4\":{\"a\":1,\"b\":2,\"c\":3,\"d\":4,\"e\":5},\"sw\":" + wideSkip + ",\"name\":\"r3\"}"
+                + "]";
+        assertEquals(java.util.List.of("r0", "r1", "r2", "r3"),
+                readArray.apply(skipDoc, ParseOptions.defaults()));
+
+        // Duplicate inside 2nd skipped object after 1st cached its exempt shape (<32 and >=32)
+        String skipDupLow = "["
+                + "{\"sw\":{\"a\":1,\"b\":2,\"c\":3,\"d\":4},\"name\":\"r0\"},"
+                + "{\"sw\":{\"a\":1,\"b\":2,\"a\":3,\"d\":4},\"name\":\"r1\"}"
+                + "]";
+        assertNull(readArray.apply(skipDupLow, ParseOptions.defaults()),
+                "duplicate at index 2 inside cached skipStrictObject must decline");
+
+        String wideSkipDup = wideSkip.toString().replace("\"sk_36\":36", "\"sk_2\":99");
+        String skipDupHigh = "["
+                + "{\"sw\":" + wideSkip + ",\"name\":\"r0\"},"
+                + "{\"sw\":" + wideSkipDup + ",\"name\":\"r1\"}"
+                + "]";
+        assertNull(readArray.apply(skipDupHigh, ParseOptions.defaults()),
+                "duplicate at index 36 (>32) inside cached skipStrictObject must decline");
+
+        String wideSkipEsc = wideSkip.toString().replace("\"sk_36\":36", "\"\\u0073k_2\":99");
+        assertNull(readArray.apply("[{\"sw\":" + wideSkip + ",\"name\":\"r0\"},{\"sw\":" + wideSkipEsc + ",\"name\":\"r1\"}]",
+                ParseOptions.defaults()),
+                "escaped key inside cached skipStrictObject must decline");
+
+        // 5. skipStrictNumber resource limits (maxNumberLength and maxNumberScale for int, decimal, exponent)
+        ParseOptions limLen = ParseOptions.defaults().withMaxNumberLength(5);
+        assertEquals(java.util.List.of("ok"), readArray.apply("[{\"u\":12345,\"v\":12.34,\"name\":\"ok\"}]", limLen));
+        assertNull(readArray.apply("[{\"u\":123456,\"name\":\"ok\"}]", limLen), "integer > maxNumberLength must decline");
+        assertNull(readArray.apply("[{\"u\":123.45,\"name\":\"ok\"}]", limLen), "decimal > maxNumberLength must decline");
+
+        ParseOptions limScale = ParseOptions.defaults().withMaxNumberScale(3);
+        assertEquals(java.util.List.of("ok"),
+                readArray.apply("[{\"a\":123456789,\"b\":0.123,\"c\":1e-3,\"d\":1e3,\"name\":\"ok\"}]", limScale));
+        assertNull(readArray.apply("[{\"u\":0.1234,\"name\":\"ok\"}]", limScale), "decimal > maxNumberScale must decline");
+        assertNull(readArray.apply("[{\"u\":1e-4,\"name\":\"ok\"}]", limScale), "neg exp > maxNumberScale must decline");
+        assertNull(readArray.apply("[{\"u\":1e4,\"name\":\"ok\"}]", limScale), "pos exp > maxNumberScale must decline");
     }
 }

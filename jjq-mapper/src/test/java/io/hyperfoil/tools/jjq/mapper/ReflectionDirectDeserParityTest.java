@@ -833,4 +833,75 @@ class ReflectionDirectDeserParityTest {
         assertEquals(42, mapper.fromJson("{\"\\uD800-k\":42}".getBytes(java.nio.charset.StandardCharsets.UTF_8),
                 UnpairedWireKey.class).v());
     }
+
+    // ---- Issue #378 #7: wide sparse nested objects (>32 unknown fields) stay on DirectReader ----
+
+    record SparseUser(boolean default_profile, String screen_name) {}
+    record SparseStatus(SparseUser user) {}
+    record SparseFeed(List<SparseStatus> statuses) {}
+
+    @Test
+    void wideSparseNestedObjectsStayOnDirectReadAndEnforceStrictDuplicates() {
+        java.util.function.BiFunction<Integer, Boolean, String> makeUser = (idx, extraField) -> {
+            StringBuilder sb = new StringBuilder("{\n");
+            for (int k = 0; k < 38; k++) {
+                if (k == 2) {
+                    sb.append("      \"screen_name\": \"user_").append(idx).append("\",\n");
+                } else if (k == 30) {
+                    sb.append("      \"default_profile\": ").append((idx & 1) == 0).append(",\n");
+                }
+                sb.append("      \"u_field_").append(k).append("\": ").append(k);
+                if (k + 1 < 38 || extraField) sb.append(",\n");
+            }
+            if (extraField) {
+                sb.append("      \"u_optional\": \"yes\"\n");
+            }
+            sb.append("    }");
+            return sb.toString();
+        };
+
+        StringBuilder feed = new StringBuilder("{\n  \"statuses\": [\n");
+        for (int i = 0; i < 6; i++) {
+            if (i > 0) feed.append(",\n");
+            feed.append("    {\n");
+            feed.append("      \"metadata\": {\"result_type\": \"recent\", \"iso\": \"en\"},\n");
+            for (int k = 0; k < 22; k++) {
+                feed.append("      \"s_field_").append(k).append("\": ").append(k).append(",\n");
+            }
+            if ((i & 1) == 0) {
+                feed.append("      \"retweeted_status\": {\"only_tag\": {\"urls\": []}, \"user\": ")
+                        .append(makeUser.apply(100 + i, false)).append("},\n");
+            }
+            feed.append("      \"user\": ").append(makeUser.apply(i, i == 3)).append("\n");
+            feed.append("    }");
+        }
+        feed.append("\n  ],\n  \"search_metadata\": {\"count\": 6}\n}");
+        String json = feed.toString();
+
+        assertDirectTaken(SparseFeed.class, json);
+        assertRouteParity(SparseFeed.class, json);
+        SparseFeed parsed = mapper.fromJsonStrict(
+                json.getBytes(java.nio.charset.StandardCharsets.UTF_8), SparseFeed.class);
+        assertEquals(6, parsed.statuses().size());
+        assertEquals("user_3", parsed.statuses().get(3).user().screen_name());
+        assertFalse(parsed.statuses().get(3).user().default_profile());
+        assertEquals("user_4", parsed.statuses().get(4).user().screen_name());
+        assertTrue(parsed.statuses().get(4).user().default_profile());
+
+        // Duplicate unknown key at index 35 (>32) in the 4th user (after exempt shape cached!)
+        int marker = json.indexOf("\"screen_name\": \"user_3\"");
+        String dupLaterUser = json.substring(0, marker)
+                + json.substring(marker).replaceFirst("\"u_field_35\": 35", "\"u_field_3\": 999");
+        byte[] dupLaterBytes = dupLaterUser.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        assertThrows(io.hyperfoil.tools.jjq.value.JsonParseException.class,
+                () -> mapper.fromJsonStrict(dupLaterBytes, SparseFeed.class));
+
+        // Duplicate unknown key inside a skipped 38-field retweeted_status.user (after cached!)
+        int rtMarker = json.indexOf("\"screen_name\": \"user_104\"");
+        String dupSkippedUser = json.substring(0, rtMarker)
+                + json.substring(rtMarker).replaceFirst("\"u_field_36\": 36", "\"u_field_1\": 999");
+        byte[] dupSkippedBytes = dupSkippedUser.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        assertThrows(io.hyperfoil.tools.jjq.value.JsonParseException.class,
+                () -> mapper.fromJsonStrict(dupSkippedBytes, SparseFeed.class));
+    }
 }
