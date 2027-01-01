@@ -535,4 +535,103 @@ class TapeOverlayTest {
             }
         }
     }
+
+    @Test
+    void singleKeyAndResolveKeysEdgeCases() throws Exception {
+        // 1. Empty and 1-key plain tape objects
+        JqObject emptyTape = (JqObject) JqValues.parseDocumentStrict(utf8("{}")).toLazyJqValue();
+        assertSame(emptyTape, emptyTape.without("a"));
+        assertMatchesEager(JqObject.of("a", JqNumber.of(1)), emptyTape.with("a", JqNumber.of(1)), "empty.with");
+
+        JqObject oneTape = (JqObject) JqValues.parseDocumentStrict(utf8("{\"a\":1}")).toLazyJqValue();
+        assertSame(oneTape, oneTape.without("missing"));
+        assertSame(JqObject.EMPTY, oneTape.without("a"));
+        JqObject oneUpd = oneTape.with("a", JqNumber.of(2));
+        assertTrue(oneUpd.isArrayBacked(), "overriding sole tape key should materialize");
+        assertMatchesEager(JqObject.of("a", JqNumber.of(2)), oneUpd, "one.withOverride");
+
+        // 2. Overlaid tape single-key lifecycle (add -> update -> remove -> restore, override -> remove -> re-add)
+        byte[] baseRaw = utf8("{\"a\": 1, \"b\": 2, \"c\": 3}");
+        JqObject baseEager = (JqObject) JqValues.parseStrict(baseRaw);
+        JqObject baseLazy = (JqObject) JqValues.parseDocumentStrict(baseRaw).toLazyJqValue();
+
+        JqObject added = baseLazy.with("x", JqNumber.of(10));
+        assertSame(added, added.without("absent"));
+        JqObject updatedAdded = added.with("x", JqNumber.of(11));
+        assertMatchesEager(baseEager.with("x", JqNumber.of(11)), updatedAdded, "overlaid.updateAdded");
+        JqObject restored = updatedAdded.without("x");
+        assertMatchesEager(baseEager, restored, "overlaid.removeSoleAdded");
+
+        JqObject ov1 = baseLazy.with("b", JqNumber.of(20));
+        JqObject ov2 = ov1.with("b", JqNumber.of(21));
+        JqObject ovRem = ov2.without("b");
+        assertSame(ovRem, ovRem.without("b"));
+        JqObject ovReAdd = ovRem.with("b", JqNumber.of(22));
+        assertMatchesEager(baseEager.with("b", JqNumber.of(21)).without("b").with("b", JqNumber.of(22)),
+                ovReAdd, "overlaid.overrideRemoveReadd");
+        // Overriding all remaining base keys materializes cleanly
+        JqObject allEdits = baseLazy.with("c", JqNumber.of(30)).with("a", JqNumber.of(10)).with("b", JqNumber.of(20));
+        assertTrue(allEdits.isArrayBacked());
+        assertMatchesEager(baseEager.with("c", JqNumber.of(30)).with("a", JqNumber.of(10)).with("b", JqNumber.of(20)),
+                allEdits, "overlaid.allBaseEdited");
+
+        // 3. resolveTwoCleanAscii same-length keys, empty/1-char keys, and >= 63-byte keys
+        String long63 = "k" + "a".repeat(62);
+        String long70 = "k" + "b".repeat(69);
+        byte[] edgeRaw = utf8("{\"\":0,\"a\":1,\"host\":\"h1\",\"uuid\":\"u1\",\"" + long63 + "\":63,\"" + long70 + "\":70}");
+        JqObject edgeEager = (JqObject) JqValues.parseStrict(edgeRaw);
+        JqObject edgeLazy = (JqObject) JqValues.parseDocumentStrict(edgeRaw).toLazyJqValue();
+
+        // Same-length 2-key overlay where k1 appears before k0 on tape
+        assertMatchesEager(
+                edgeEager.with("uuid", JqString.of("u2")).with("host", JqString.of("h2")),
+                edgeLazy.withOverlay(new String[]{"uuid", "host"}, new JqValue[]{JqString.of("u2"), JqString.of("h2")}, 2, null),
+                "resolveTwo.sameLengthReversed");
+        // Empty + 1-char 2-key removal
+        assertMatchesEager(
+                edgeEager.without("").without("a"),
+                edgeLazy.withOverlay(null, null, 0, Set.of("", "a")),
+                "resolveTwo.emptyAndOneCharRem");
+        // >= 63-byte keys in single-array (3 keys) and dual-array (3 updates + 1 removal)
+        assertMatchesEager(
+                edgeEager.with(long63, JqNumber.of(630)).with(long70, JqNumber.of(700)).with("newKey", JqBoolean.TRUE),
+                edgeLazy.withOverlay(new String[]{long63, long70, "newKey"},
+                        new JqValue[]{JqNumber.of(630), JqNumber.of(700), JqBoolean.TRUE}, 3, null),
+                "resolveSingle.long63And70");
+        assertMatchesEager(
+                edgeEager.with(long63, JqNumber.of(631)).with("host", JqString.of("h3")).with("extra", JqNull.NULL).without(long70),
+                edgeLazy.withOverlay(new String[]{long63, "host", "extra"},
+                        new JqValue[]{JqNumber.of(631), JqString.of("h3"), JqNull.NULL}, 3, Set.of(long70)),
+                "resolveDual.long63And70");
+
+        // 4. Clean key followed by escaped \u00e9 key on a proven-printable-ASCII strict doc (keysAscii == true)
+        // plus non-ASCII query that collides mod-256 with 'a' ('\u0161' == 0x0161)
+        byte[] asciiEscRaw = utf8("{\"a\":1,\"caf\\u00e9\":2,\"z\":3}");
+        JqObject asciiEscEager = (JqObject) JqValues.parseStrict(asciiEscRaw);
+        JqObject asciiEscLazy = (JqObject) JqValues.parseDocumentStrict(asciiEscRaw).toLazyJqValue();
+        // '\u0161' must NOT match 'a' via byte truncation!
+        assertMatchesEager(asciiEscEager.with("\u0161", JqNumber.of(99)),
+                asciiEscLazy.with("\u0161", JqNumber.of(99)), "keysAscii.nonAsciiNoByteTrunc");
+        // Resume from clean-ASCII into slow path for 2-key, single-array, and dual-array
+        assertMatchesEager(
+                asciiEscEager.with("a", JqNumber.of(10)).with("caf\u00e9", JqNumber.of(20)),
+                asciiEscLazy.withOverlay(new String[]{"a", "caf\u00e9"},
+                        new JqValue[]{JqNumber.of(10), JqNumber.of(20)}, 2, null),
+                "resolveTwo.resumeIntoEscaped");
+        assertMatchesEager(
+                asciiEscEager.with("a", JqNumber.of(10)).with("caf\u00e9", JqNumber.of(20)).with("z", JqNumber.of(30)),
+                asciiEscLazy.withOverlay(new String[]{"a", "caf\u00e9", "z"},
+                        new JqValue[]{JqNumber.of(10), JqNumber.of(20), JqNumber.of(30)}, 3, null),
+                "resolveSingle.resumeIntoEscaped");
+        assertMatchesEager(
+                asciiEscEager.with("a", JqNumber.of(10)).with("new", JqNumber.of(40)).without("caf\u00e9"),
+                asciiEscLazy.withOverlay(new String[]{"a", "new"},
+                        new JqValue[]{JqNumber.of(10), JqNumber.of(40)}, 2, Set.of("caf\u00e9")),
+                "resolveDual.resumeIntoEscaped");
+
+        // 5. withOverlay single-key removal rejects null element in Set
+        Set<String> setWithNull = new HashSet<>();
+        setWithNull.add(null);
+        assertThrows(NullPointerException.class, () -> baseLazy.withOverlay(null, null, 0, setWithNull));
+    }
 }

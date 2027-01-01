@@ -489,6 +489,26 @@
     `selStream` `-57.9%`, `h5mMix` `-43.7%`, `twitter.json` 5-query suite `-20.2%`;
     `instructive` `profile-eval` throughput `+107.4%` with `Evaluator.evalFuncCall`,
     `Evaluator$$Lambda.accept`, and `ArrayList$Itr.next` eliminated from Top 20).
+- `jjq-core`: eliminated stack spills in `JqObject` multi-key tape resolution and added
+  direct `findTapeKeyIdx` fast paths for single-key `with`/`without` on tape objects (#384):
+  - Routed single-key `with(key, value)`, `without(key)`, and single-key `withOverlay(...)`
+    on plain and overlaid tape objects through `findTapeKeyIdx(key, c)` (`withOnPlainTape`,
+    `withoutOnPlainTape`, `withOnOverlaidTape`, `withoutOnOverlaidTape`), avoiding temporary
+    wrapper arrays, `Arrays.fill`, `sortEditsByBaseKeyIdx`, and upfront `isAscii` checks,
+    and making absent-key `without(key)` zero-allocation while sharing immutable unchanged
+    `TapeOverlay` arrays (18-key `with(new)` `-38.5%`, `with(existing)` `-67.6%`,
+    `with().with()` `-62.1%`, `without(present)` `-63.6%`, `without(absent)` `-71.9%`;
+    127-key cold `with(new)` `-54.0%`, `with().with()` `-37.2%`).
+  - Split `resolveKeysOnTape` into separate `static` entry points (`resolveSingleKeysOnTape`,
+    `resolveTwoKeysOnTape`, `resolveDualKeysOnTape`) with out-of-line indexed and slow paths
+    so C2 does not merge all scan loops into a single spilling mega-method, and added
+    call-free `resolveTwoCleanAscii`, `resolveSingleCleanAscii`, and `resolveDualCleanAscii`
+    with fused `-1` initialization, bit-63 length folding (`Math.min(len, 63)`), `keysAscii`
+    fast gating outside the `lenMask` loop, and exact `char == byte` `matchCleanKey` checks
+    (18-key `withOverlay(2)` `-52.1%`, `withOverlay(5)` `-27.4%`, `merge(4)` `-32.8%`;
+    127-key `withOverlay(2)` `-65.9%`, `withOverlay(5)` `-46.6%`, `withOverlay(5u, 1r)`
+    `-37.1%`; `instructive` `profile-resolve` `+38.6%` and `profile-multi` `+22.9%` with
+    0 stack spills in `resolveTwoCleanAscii` and `withOverlayOnPlainTape`).
 
 ## [Unreleased] - 0.3.1
 
