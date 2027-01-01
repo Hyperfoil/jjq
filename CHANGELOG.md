@@ -390,6 +390,48 @@
     IPC `3.48` → #7 5.7% / IPC `5.99`, 0 spills; paired `JsonStringDecodeBenchmark`:
     `asciiEscaped` -7.6%, `mixedEscaped` -8.6%, `cursorMixedEscaped` -7.1%;
     `serialize_document_lazyRoot_bytes warm` `6.03 → 5.99 µs` in 3/3 paired rounds).
+- `jjq-vector` / `jjq-core`: extended SIMD parsing beyond compact ASCII and closed remaining
+  scalar tape, strict-validation, serialization, and cursor gaps on Temurin 27
+  (`AMD Ryzen 7 7800X3D`, AVX-512) (#378, #381):
+  - Added two-stage AVX-512/AVX2 structural tape parser (`SimdStructuralTapeParser` with
+    pure-`ByteVector` Keiser-Lemire UTF-8 validation, two-pass L1-resident Pass 1A/1B
+    classification + bit extraction, and call-free Stage 2 fast runs) handling arbitrary
+    pretty-printed, escaped, and non-ASCII UTF-8 JSON (`twitter.json` StrictTU `2.91 GB/s`,
+    StrictREJ `-35%` vs scalar; `MixedCorpusBenchmark.parse_document_strict` `-8.5%` to
+    `-11.8%` vs scalar).
+  - Added zero-allocation two-stage SIMD strict JSON validator (`SimdStructuralValidator`
+    using a sentinel-bit `long containerMask` stack and profile-isolated number helpers),
+    accelerating `strictValidate` and `applyStrict` across pretty-printed, UTF-8, and
+    compact inputs (`twitter.json` `173 µs` / `3.65 GB/s`, `wide-1mb.json` `364 µs` /
+    `2.88 GB/s`, `flat-1mb.json` `507 µs` / `2.07 GB/s`).
+  - Added `JqValues.minify` (`byte[]`, slice, in-place, `ByteOutput`) backed by an AVX-512
+    `ByteVector.compress` (`vpcompressb`) kernel (`VectorMinifyKernel`, `20.6–26.5 GB/s`)
+    and pooled-scratch passthrough for `JqDocument.toJsonBytes` / `toJsonString` / `writeTo`
+    on unmodified non-compact documents (`twitter.json` `doc.toJsonBytes()` `220 → 51.3 µs`,
+    `4.3×` faster).
+  - Classified canonical escaped strings as `TAG_STRING_ESC_CANON` (`4`) in a contiguous
+    low verbatim-copy tag band (`0..5`) with `JqString.FLAG_CANONICAL_ESCAPES`, passing
+    canonical escaped strings verbatim from tape and materialized trees without decode +
+    re-escape (`twitter.json` scalar tape walk `-43%` to `-48%`, `.statuses` subtree `-48%`,
+    `MixedCorpus` `lazySer`/`toJsonB` `-16%` to `-19%`).
+  - Accelerated strict `DuplicatePolicy.REJECT` verification in `TapeParser$TapeUniqueVerifier`
+    via `hasMultiKeyObject` skip, branchless AVX-512/AVX2 `matchFlatExempt` / `matchNonFlatExempt`
+    (`-1L >>> -len` masked compares), 4-way per-depth exempt caches, 50%-load `int[]`
+    `verifyFlatHash32Clean` + `wymix`, and a unified direct-recursive `verifyContainer`
+    hub (`production-14mb` REJ overhead `-58%` / `3.94 GB/s`, `wide-1mb` `-60%`,
+    `twitter.json` `-31%`).
+  - Eliminated all `RegisterSpill` findings in `JqDocument.appendShortScalarFields` via
+    key-committed `~i` slow-value handoff and `appendTapeFieldSlow(sep=0)` (IPC `5.98–6.00`;
+    `h5m-walk` `-8.4%` to `-10.4%`, `twitter-sub` `-3.0%` to `-3.8%`, `mc-walk` `-0.9%` to
+    `-3.7%`) (#381).
+  - Removed the 32-field and 32-depth caps in `JqCursor.skipUnknownField()` and
+    `skipStrictObject()`, bypassed tracking with zero allocation under `TRUST_UNIQUE` /
+    `KEEP_LAST`, and added per-depth `ExemptShape` caches with `ownerKnown` guards, O(1)
+    collapsed parent-prefix pivots, single-loop `skipStrictObject`, inline exponent-free
+    `skipStrictNumber` limit checks, and cursor-private SWAR `skipWsCursor`
+    (`JqMapper.fromJsonStrict(twitter.json)` sparse 2/38 `user` + 1/25 `status`: `466.4 →
+    359.9 µs` `-22.8%`, allocation `419 KB → 32.9 KB` `-92.1%`; `cursor-twitter` `341 µs`
+    REJ / `338 µs` TU; `cursor-wide` 47,413 keys `819 µs` TU vs fallback).
 
 ## [Unreleased] - 0.3.1
 
