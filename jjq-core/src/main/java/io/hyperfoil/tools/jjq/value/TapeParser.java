@@ -190,12 +190,14 @@ final class TapeParser {
         int p = start;
         while (p + 8 <= end) {
             long word = SwarUtil.loadLong(d, p);
-            long quoteHits = SwarUtil.applyPattern(word, SwarUtil.QUOTE_PATTERN);
-            long bsHits = SwarUtil.applyPattern(word, SwarUtil.BACKSLASH_PATTERN);
-            long hit = quoteHits | bsHits;
-            if (hit != 0) {
+            long q = word ^ SwarUtil.QUOTE_PATTERN;
+            long b = word ^ SwarUtil.BACKSLASH_PATTERN;
+            long qHit = (q - 0x0101_0101_0101_0101L) & ~q;
+            long bHit = (b - 0x0101_0101_0101_0101L) & ~b;
+            long hit = (qHit | bHit) & 0x8080_8080_8080_8080L;
+            if (hit != 0L) {
                 p += SwarUtil.getIndex(hit);
-                return (bsHits & (hit & -hit)) == 0 ? p : ~p;
+                return (bHit & (hit & -hit)) == 0L ? p : ~p;
             }
             p += 8;
         }
@@ -209,11 +211,12 @@ final class TapeParser {
     }
 
     /**
-     * Single-pass SWAR clean-key scanner for non-compact documents (issue #332):
+     * Single-pass SWAR clean-key scanner for non-compact documents (issues #332, #379):
      * fuses printable-ASCII ({@code 0x20..0x7F}) checking with {@code '"'} and
-     * {@code '\\'} detection using only the same 3 64-bit constants as
-     * {@link #scanCleanString} ({@code 0x22..}, {@code 0x5C..}, {@code 0x7F..})
-     * plus constant-free shifts {@code ~word & ((word << 1) | (word << 2))}.
+     * {@code '\\'} detection using standard haszero SWAR masks
+     * ({@code (x - 0x01..01) & ~x}) plus {@code (word - 0x20..20) | word} for
+     * {@code < 0x20} or {@code >= 0x80}, sharing {@code 0x22..}, {@code 0x5C..},
+     * {@code 0x01..}, and {@code 0x80..} with {@link #scanCleanString}.
      * Returns closing quote offset ({@code >= 0}) when every key byte is
      * printable ASCII without escapes, {@code ~hitPos} ({@code < 0, != MIN_VALUE})
      * on the first escape, control byte, or non-ASCII byte, or
@@ -223,15 +226,16 @@ final class TapeParser {
         int p = start;
         while (p + 8 <= end) {
             long word = SwarUtil.loadLong(d, p);
-            long inQ = word ^ SwarUtil.QUOTE_PATTERN;
-            long qOk = ((inQ & 0x7F7F_7F7F_7F7F_7F7FL) + 0x7F7F_7F7F_7F7F_7F7FL) | inQ;
-            long inB = word ^ SwarUtil.BACKSLASH_PATTERN;
-            long bOk = ((inB & 0x7F7F_7F7F_7F7F_7F7FL) + 0x7F7F_7F7F_7F7F_7F7FL) | inB;
-            long aOk = ~word & ((word << 1) | (word << 2));
-            long hit = ~((qOk & bOk & aOk) | 0x7F7F_7F7F_7F7F_7F7FL);
-            if (hit != 0) {
+            long q = word ^ SwarUtil.QUOTE_PATTERN;
+            long b = word ^ SwarUtil.BACKSLASH_PATTERN;
+            long qHit = (q - 0x0101_0101_0101_0101L) & ~q;
+            long bad = ((b - 0x0101_0101_0101_0101L) & ~b)
+                    | (word - 0x2020_2020_2020_2020L)
+                    | word;
+            long hit = (qHit | bad) & 0x8080_8080_8080_8080L;
+            if (hit != 0L) {
                 p += SwarUtil.getIndex(hit);
-                return (qOk & (hit & -hit)) == 0 ? p : ~p;
+                return (bad & (hit & -hit)) == 0L ? p : ~p;
             }
             p += 8;
         }
@@ -246,103 +250,143 @@ final class TapeParser {
 
     /**
      * Loop-free SWAR fast path for RFC 8259 number scanning shared by lenient
-     * and strict modes (issue #376). Handles 1..16 integer digits, optional
-     * 1..15 fraction digits, and optional 1..3 exponent digits (max token
-     * length 38 bytes, max absolute scale 1014) with zero loops (eliminating
-     * C2 strip-mining, register spills, and variable-length exit-branch
-     * mispredictions) and extracts the terminating delimiter and last fraction
-     * digit directly from the loaded 8-byte word.
-     *
-     * <p>Returns:
-     * <ul>
-     *   <li>{@code >= 0}: canonical number ending at {@code res}</li>
-     *   <li>{@code < 0, != Integer.MIN_VALUE}: valid non-canonical number ending
-     *       at {@code ~res} (caller marks dirty if {@code compactLayout})</li>
-     *   <li>{@code Integer.MIN_VALUE}: fallback to slow scalar scanner
-     *       (near EOF, &gt; 16 digits, &gt; 3 exponent digits, NaN/Infinity,
-     *       leading-zero integer, or invalid syntax)</li>
-     * </ul>
+     * and strict modes (issues #376, #380). Kept compact (&lt; 325 B bytecode) so
+     * HotSpot C2 inlines it into {@code parseObject*} and {@code parseArray},
+     * eliminating call-boundary register spills across container loops. Callers
+     * pass the already-loaded first byte {@code first} (guaranteed {@code '0'..'9'}
+     * or {@code '-'}). Testing {@code first > '0'} handles positive non-zero
+     * numbers in a single branch, bypassing both {@code '0'} and {@code '-'};
+     * handles 1..16 integer digits inline and delegates negative numbers,
+     * fractions, and exponents to compact helpers.
      */
-    private static int scanNumberFast(byte[] d, int start, int end) {
+    private static int scanNumberFast(byte[] d, int start, int end, byte first) {
         int p = start;
-        if (p + 9 > end) return Integer.MIN_VALUE;
-        byte b = d[p];
-        if (b == '-') {
-            p++;
-            if (p + 9 > end) return Integer.MIN_VALUE;
-            b = d[p];
-        }
-        int intStart = p;
         byte next;
-        if (b == '0') {
-            p++;
-            next = d[p];
-        } else if (Integer.compareUnsigned(b - '1', 8) <= 0) {
+        if (first > '0') {
+            if (p + 9 > end) return Integer.MIN_VALUE;
             p++;
             long w = SwarUtil.loadLong(d, p);
             long nonDigit = SwarUtil.nonDigitMask(w);
-            if (nonDigit != 0) {
-                int shift = Long.numberOfTrailingZeros(nonDigit) & ~7;
-                p += shift >>> 3;
-                next = (byte) (w >>> shift);
-            } else {
+            if (nonDigit == 0L) {
                 p += 8;
                 if (p + 8 > end) return Integer.MIN_VALUE;
                 w = SwarUtil.loadLong(d, p);
                 nonDigit = SwarUtil.nonDigitMask(w);
-                if (nonDigit == 0) return Integer.MIN_VALUE;
-                int shift = Long.numberOfTrailingZeros(nonDigit) & ~7;
-                p += shift >>> 3;
-                next = (byte) (w >>> shift);
+                if (nonDigit == 0L) return Integer.MIN_VALUE;
             }
+            int shift = Long.numberOfTrailingZeros(nonDigit) & ~7;
+            p += shift >>> 3;
+            next = (byte) (w >>> shift);
+        } else if (first == '0') {
+            if (p + 2 > end) return Integer.MIN_VALUE;
+            next = d[++p];
+        } else {
+            return scanNegNumberFast(d, p, end);
+        }
+        if (next == ',' || next == '}' || next == ']') {
+            return p; // 1..16 integer digits <= 21, always canonical
+        }
+        if (next == '.') {
+            return scanFracFast(d, p - start, p + 1, end);
+        }
+        if (next <= ' ') {
+            return p; // 1..16 integer digits <= 21, always canonical
+        }
+        if (next == 'e' || next == 'E') {
+            return scanExponentFast(d, p + 1, end);
+        }
+        return Integer.MIN_VALUE;
+    }
+
+    /** Compact (&lt; 325 B bytecode) negative-number counterpart to {@link #scanNumberFast}. */
+    private static int scanNegNumberFast(byte[] d, int start, int end) {
+        int p = start + 1;
+        if (p + 2 > end) return Integer.MIN_VALUE;
+        byte b = d[p];
+        int intStart = p;
+        byte next;
+        if (b > '0') {
+            if (b > '9' || p + 9 > end) return Integer.MIN_VALUE;
+            p++;
+            long w = SwarUtil.loadLong(d, p);
+            long nonDigit = SwarUtil.nonDigitMask(w);
+            if (nonDigit == 0L) {
+                p += 8;
+                if (p + 8 > end) return Integer.MIN_VALUE;
+                w = SwarUtil.loadLong(d, p);
+                nonDigit = SwarUtil.nonDigitMask(w);
+                if (nonDigit == 0L) return Integer.MIN_VALUE;
+            }
+            int shift = Long.numberOfTrailingZeros(nonDigit) & ~7;
+            p += shift >>> 3;
+            next = (byte) (w >>> shift);
+        } else if (b == '0') {
+            next = d[++p];
         } else {
             return Integer.MIN_VALUE;
         }
-        int intDigits = p - intStart;
         if (next == ',' || next == '}' || next == ']') {
-            return p; // intDigits <= 16 <= 21, always canonical
+            return p;
         }
         if (next == '.') {
-            int fracStart = p + 1;
-            if (fracStart + 8 > end) return Integer.MIN_VALUE;
-            long w = SwarUtil.loadLong(d, fracStart);
-            long nonDigit = SwarUtil.nonDigitMask(w);
-            int fracDigits;
-            byte lastFrac;
-            if (nonDigit != 0) {
-                int shift = Long.numberOfTrailingZeros(nonDigit) & ~7;
-                fracDigits = shift >>> 3;
-                if (fracDigits == 0) return Integer.MIN_VALUE;
-                p = fracStart + fracDigits;
-                next = (byte) (w >>> shift);
-                lastFrac = (byte) (w >>> (shift - 8));
-            } else {
-                int p2 = fracStart + 8;
-                if (p2 + 8 > end) return Integer.MIN_VALUE;
-                long w2 = SwarUtil.loadLong(d, p2);
-                nonDigit = SwarUtil.nonDigitMask(w2);
-                if (nonDigit == 0) return Integer.MIN_VALUE;
-                int shift = Long.numberOfTrailingZeros(nonDigit) & ~7;
-                int adv2 = shift >>> 3;
-                fracDigits = 8 + adv2;
-                p = p2 + adv2;
-                next = (byte) (w2 >>> shift);
-                lastFrac = adv2 == 0 ? (byte) (w >>> 56) : (byte) (w2 >>> (shift - 8));
-            }
-            if (next == ',' || next == '}' || next == ']' || next <= ' ') {
-                // fracDigits <= 15 <= 20, so the non-canonical check reduces to:
-                if (lastFrac == '0' || (intDigits > 7 && intDigits + fracDigits <= 15)) {
-                    return ~p;
-                }
-                return p;
-            }
-            if (next == 'e' || next == 'E') {
-                return scanExponentFast(d, p + 1, end);
-            }
-            return Integer.MIN_VALUE;
+            return scanFracFast(d, p - intStart, p + 1, end);
         }
         if (next <= ' ') {
-            return p; // intDigits <= 16 <= 21, always canonical
+            return p;
+        }
+        if (next == 'e' || next == 'E') {
+            return scanExponentFast(d, p + 1, end);
+        }
+        return Integer.MIN_VALUE;
+    }
+
+    /**
+     * Compact (&lt; 325 B bytecode) 1-word SWAR fraction scanner (1..7 fraction
+     * digits) for {@link #scanNumberFast}; delegates 8..15 fraction digits to
+     * {@link #scanNumberFastWideFrac}.
+     */
+    private static int scanFracFast(byte[] d, int intDigits, int fracStart, int end) {
+        if (fracStart + 8 > end) return Integer.MIN_VALUE;
+        long w = SwarUtil.loadLong(d, fracStart);
+        long nonDigit = SwarUtil.nonDigitMask(w);
+        if (nonDigit == 0L) {
+            return scanNumberFastWideFrac(d, intDigits, fracStart + 8, end, w);
+        }
+        int shift = Long.numberOfTrailingZeros(nonDigit) & ~7;
+        int fracDigits = shift >>> 3;
+        if (fracDigits == 0) return Integer.MIN_VALUE;
+        int p = fracStart + fracDigits;
+        int pair = (int) (w >>> (shift - 8));
+        byte next = (byte) (pair >>> 8);
+        if (next == ',' || next == '}' || next == ']' || next <= ' ') {
+            if ((byte) pair == '0' || (intDigits > 7 && intDigits + fracDigits <= 15)) {
+                return ~p;
+            }
+            return p;
+        }
+        if (next == 'e' || next == 'E') {
+            return scanExponentFast(d, p + 1, end);
+        }
+        return Integer.MIN_VALUE;
+    }
+
+    /** 2nd-word fraction continuation (8..15 fraction digits) kept out of line from {@link #scanFracFast}. */
+    private static int scanNumberFastWideFrac(byte[] d, int intDigits, int p2, int end, long w1) {
+        if (p2 + 8 > end) return Integer.MIN_VALUE;
+        long w2 = SwarUtil.loadLong(d, p2);
+        long nonDigit = SwarUtil.nonDigitMask(w2);
+        if (nonDigit == 0L) return Integer.MIN_VALUE;
+        int shift = Long.numberOfTrailingZeros(nonDigit) & ~7;
+        int adv2 = shift >>> 3;
+        int fracDigits = 8 + adv2;
+        int p = p2 + adv2;
+        byte next = (byte) (w2 >>> shift);
+        if (next == ',' || next == '}' || next == ']' || next <= ' ') {
+            byte lastFrac = adv2 == 0 ? (byte) (w1 >>> 56) : (byte) (w2 >>> (shift - 8));
+            if (lastFrac == '0' || (intDigits > 7 && intDigits + fracDigits <= 15)) {
+                return ~p;
+            }
+            return p;
         }
         if (next == 'e' || next == 'E') {
             return scanExponentFast(d, p + 1, end);
@@ -480,6 +524,8 @@ final class TapeParser {
         final boolean fastStrictNumber;
         final int maxStringLength;
         final int maxKeyLength;
+        final int effMaxStringLen;
+        final int effMaxKeyLen;
         final int maxDirty;
         final boolean provenPrintableAscii;
 
@@ -530,6 +576,10 @@ final class TapeParser {
                     && (maxNumberScale < 0 || maxNumberScale >= 1014);
             this.maxStringLength = maxStringLength;
             this.maxKeyLength = maxKeyLength;
+            this.effMaxStringLen = (maxStringLength < 0 || length <= maxStringLength)
+                    ? MASK_29_INT : Math.min(maxStringLength, MASK_29_INT);
+            this.effMaxKeyLen = (maxKeyLength < 0 || length <= maxKeyLength)
+                    ? MASK_29_INT : Math.min(maxKeyLength, MASK_29_INT);
             this.maxDirty = Math.max(64, length >>> 5);
             this.provenPrintableAscii = provenPrintableAscii;
             this.allCanonical = strict && provenPrintableAscii;
@@ -770,7 +820,7 @@ final class TapeParser {
             } else if (b == '\'' && !strict) {
                 throw JqValues.singleQuoteError(d, baseOffset, end, p);
             } else {
-                int numRes = strict ? scanNumberStrict(p, ti) : scanNumberLenient(p, ti);
+                int numRes = strict ? scanNumberStrict(p, ti, b) : scanNumberLenient(p, ti, b);
                 int numTag = numRes >= 0 ? TAG_NUMBER_CANON : TAG_NUMBER;
                 int numEnd = numRes >= 0 ? numRes : ~numRes;
                 ti = emitRange(tape, ti, numTag, p, numEnd - p, p);
@@ -789,60 +839,196 @@ final class TapeParser {
             }
         }
 
+        private int skipKeyWsSlow(byte[] d, int p, int end) {
+            if (p < end && d[p] <= ' ') p = skipInternalWsSlow(d, p, end);
+            if (p >= end || d[p] != '"') {
+                throw parseError("Expected '\"' for object key", p);
+            }
+            return p;
+        }
+
+        private int skipColonSlow(byte[] d, int p, int end) {
+            if (p < end && d[p] <= ' ') p = skipInternalWs(d, p, end);
+            if (p >= end || d[p] != ':') {
+                if (strict) throw strictError("Expected ':' in object", p);
+                disableCompact();
+            }
+            return p + 1;
+        }
+
+        private int finishObjectSepNoDup(byte[] d, int p, int end) {
+            if (p < end && d[p] <= ' ') p = skipInternalWs(d, p, end);
+            if (p >= end) {
+                if (strict) throw strictError("Unterminated object", p);
+                disableCompact();
+                return ~p;
+            }
+            byte sep = d[p];
+            if (sep == '}') {
+                return ~(p + 1);
+            }
+            if (sep != ',') {
+                if (strict) throw strictError("Expected ',' or '}' in object", p);
+                disableCompact();
+                return ~p;
+            }
+            return p + 1;
+        }
+
+        private int finishEscapedStringValue(byte[] d, int vStart, int bsPos, int end, int valTapeIdx) {
+            int escRes = scanEscapedString(d, vStart, bsPos, end, valTapeIdx, false);
+            int escTag = escRes >= 0 ? TAG_STRING_ESC_CANON : TAG_STRING_ESC;
+            int escClose = escRes >= 0 ? escRes : ~escRes;
+            checkStringLength(vStart, escClose, true);
+            this.ti = emitRangeChecked(this.tape, valTapeIdx, escTag, vStart, escClose - vStart);
+            return escClose + 1;
+        }
+
+        private int finishNullOrNan(byte[] d, int p, int end, int valTapeIdx) {
+            if (!strict && p + 2 < end && d[p + 1] == 'a' && d[p + 2] == 'n') {
+                markDirty(valTapeIdx, false);
+                this.ti = emitRangeChecked(this.tape, valTapeIdx, TAG_NUMBER, p, 3);
+                return p + 3;
+            }
+            p = expectNull(p);
+            this.tape[valTapeIdx] = (long) TAG_NULL << 60;
+            this.ti = valTapeIdx + 1;
+            return p;
+        }
+
+        private int finishFallbackValueNoDup(byte[] d, int p, int end, byte vb, int valTapeIdx) {
+            if (vb == '\'' && !strict) {
+                throw JqValues.singleQuoteError(d, baseOffset, end, p);
+            }
+            int numRes = strict ? scanNumberStrictSlow(p, valTapeIdx) : scanNumberLenientSlow(p, valTapeIdx);
+            int numTag = numRes >= 0 ? TAG_NUMBER_CANON : TAG_NUMBER;
+            int numEnd = numRes >= 0 ? numRes : ~numRes;
+            this.ti = emitRangeChecked(this.tape, valTapeIdx, numTag, p, numEnd - p);
+            return numEnd;
+        }
+
+        private int finishNumberNoDup(int p, int res, int numTapeIdx) {
+            int numRes;
+            if (res != Integer.MIN_VALUE) {
+                numRes = strict ? finishNumberStrict(p, res, numTapeIdx)
+                        : finishNumberLenient(p, res, numTapeIdx);
+            } else {
+                numRes = strict ? scanNumberStrictSlow(p, numTapeIdx)
+                        : scanNumberLenientSlow(p, numTapeIdx);
+            }
+            int numTag = numRes >= 0 ? TAG_NUMBER_CANON : TAG_NUMBER;
+            int numEnd = numRes >= 0 ? numRes : ~numRes;
+            this.ti = emitRangeChecked(this.tape, numTapeIdx, numTag, p, numEnd - p);
+            return numEnd;
+        }
+
+        private int finishNumberStrictEmit(int p, int res, int numTapeIdx) {
+            int numRes = res != Integer.MIN_VALUE
+                    ? finishNumberStrict(p, res, numTapeIdx)
+                    : scanNumberStrictSlow(p, numTapeIdx);
+            int numTag = numRes >= 0 ? TAG_NUMBER_CANON : TAG_NUMBER;
+            int numEnd = numRes >= 0 ? numRes : ~numRes;
+            this.ti = emitRangeChecked(this.tape, numTapeIdx, numTag, p, numEnd - p);
+            return numEnd;
+        }
+
+        private int emitCleanKeySlow(long[] tape, int ti, int kStart, int kClose) {
+            checkKeyLength(kStart, kClose, false);
+            return emitRangeChecked(tape, ti, TAG_STRING_CLEAN, kStart, kClose - kStart);
+        }
+
+        private int emitCleanStringSlow(long[] tape, int ti, int vStart, int vClose) {
+            checkStringLength(vStart, vClose, false);
+            return emitRangeChecked(tape, ti, TAG_STRING_CLEAN, vStart, vClose - vStart);
+        }
+
+        private int skipColonStrictSlow(byte[] d, int p, int end) {
+            if (p < end && d[p] <= ' ') p = skipInternalWs(d, p, end);
+            if (p >= end || d[p] != ':') {
+                throw strictError("Expected ':' in object", p);
+            }
+            return p + 1;
+        }
+
+        private int finishObjectSepTrackDup(byte[] d, int p, int end) {
+            if (p < end && d[p] <= ' ') p = skipInternalWs(d, p, end);
+            if (p >= end) {
+                throw strictError("Unterminated object", p);
+            }
+            byte sep = d[p];
+            if (sep == '}') {
+                return ~(p + 1);
+            }
+            if (sep != ',') {
+                throw strictError("Expected ',' or '}' in object", p);
+            }
+            return p + 1;
+        }
+
         /**
          * Object parser without duplicate-key tracking (lenient mode and strict
          * {@link ParseOptions.DuplicatePolicy#TRUST_UNIQUE}). Kept separate from
          * {@link #parseObjectTrackDup} so C2 does not allocate stack slots for
-         * duplicate-tracking state on the no-dup path (#340).
+         * duplicate-tracking state on the no-dup path (#340, #379).
          */
         private void parseObjectNoDup(int depth) {
             if (depth > maxDepth) throw parseError("Exceeds depth limit for parsing", this.p);
             final byte[] d = this.d;
             final int end = this.end;
-            final boolean strict = this.strict;
             long[] tape = this.tape;
             int ti = this.ti;
             if (ti >= tape.length) tape = grow(tape, this.p);
             int headerIdx = ti++;
             int p = this.p + 1; // skip '{'
-            if (p < end && d[p] <= ' ') p = skipInternalWs(d, p, end);
-            if (p < end && d[p] == '}') {
-                tape[headerIdx] = packContainer(TAG_OBJECT, 0, ti);
-                this.p = p + 1;
-                this.ti = ti;
-                return;
+            if (p >= end || d[p] != '"') {
+                if (p < end && d[p] <= ' ') p = skipInternalWs(d, p, end);
+                if (p < end && d[p] == '}') {
+                    tape[headerIdx] = packContainer(TAG_OBJECT, 0, ti);
+                    this.p = p + 1;
+                    this.ti = ti;
+                    return;
+                }
             }
             int count = 0;
             while (true) {
-                if (p < end && d[p] <= ' ') p = skipInternalWs(d, p, end);
-                if (p >= end || d[p] != '"') {
+                if (p < end) {
+                    byte kb = d[p];
+                    if (kb != '"') {
+                        if (kb == ' ' && !compactLayout && p + 1 < end && d[p + 1] == '"') {
+                            p++;
+                        } else {
+                            p = skipKeyWsSlow(d, p, end);
+                        }
+                    }
+                } else {
                     throw parseError("Expected '\"' for object key", p);
                 }
                 if (ti + 4 > tape.length) tape = grow(tape, p);
-                int keyTapeIdx = ti;
                 int kStart = p + 1;
                 int kClose = (provenPrintableAscii || compactLayout)
                         ? scanCleanString(d, kStart, end) : scanCleanKey(d, kStart, end);
                 if (kClose >= 0) {
-                    checkKeyLength(kStart, kClose, false);
-                    ti = emitRangeChecked(tape, ti, TAG_STRING_CLEAN, kStart, kClose - kStart);
+                    int kLen = kClose - kStart;
+                    if (kLen <= effMaxKeyLen) {
+                        tape[ti++] = packRange(TAG_STRING_CLEAN, kStart, kLen);
+                    } else {
+                        ti = emitCleanKeySlow(tape, ti, kStart, kClose);
+                    }
                     p = kClose + 1;
                 } else if (kClose != Integer.MIN_VALUE) {
                     this.ti = ti;
-                    p = finishSlowKey(~kClose, kStart, keyTapeIdx, p);
+                    p = finishSlowKey(~kClose, kStart, ti, p);
                     ti = this.ti;
                     tape = this.tape;
                 } else {
                     throw parseError("Unterminated string", end);
                 }
 
-                if (p < end && d[p] <= ' ') p = skipInternalWs(d, p, end);
-                if (p >= end || d[p] != ':') {
-                    if (strict) throw strictError("Expected ':' in object", p);
-                    disableCompact();
+                if (p < end && d[p] == ':') {
+                    p++;
+                } else {
+                    p = skipColonSlow(d, p, end);
                 }
-                p++; // skip ':'
-                if (p < end && d[p] <= ' ') p = skipInternalWs(d, p, end);
                 if (p >= end) {
                     if (strict) throw strictError("Unexpected end of input", p);
                     disableCompact();
@@ -850,32 +1036,49 @@ final class TapeParser {
                     count++;
                     break;
                 }
-
-                int valTapeIdx = ti;
                 byte vb = d[p];
+                if (vb <= ' ') {
+                    if (vb == ' ' && !compactLayout && p + 1 < end && (vb = d[p + 1]) > ' ') {
+                        p++;
+                    } else {
+                        p = skipInternalWsSlow(d, p, end);
+                        if (p >= end) {
+                            if (strict) throw strictError("Unexpected end of input", p);
+                            disableCompact();
+                            tape[ti++] = (long) TAG_NULL << 60;
+                            count++;
+                            break;
+                        }
+                        vb = d[p];
+                    }
+                }
+
                 if (vb == '"') {
                     int vStart = p + 1;
                     int vClose = scanCleanString(d, vStart, end);
                     if (vClose >= 0) {
-                        checkStringLength(vStart, vClose, false);
-                        ti = emitRangeChecked(tape, ti, TAG_STRING_CLEAN, vStart, vClose - vStart);
+                        int vLen = vClose - vStart;
+                        if (vLen <= effMaxStringLen) {
+                            tape[ti++] = packRange(TAG_STRING_CLEAN, vStart, vLen);
+                        } else {
+                            ti = emitCleanStringSlow(tape, ti, vStart, vClose);
+                        }
                         p = vClose + 1;
                     } else if (vClose != Integer.MIN_VALUE) {
-                        int escRes = scanEscapedString(d, vStart, ~vClose, end, valTapeIdx, false);
-                        int escTag = escRes >= 0 ? TAG_STRING_ESC_CANON : TAG_STRING_ESC;
-                        int escClose = escRes >= 0 ? escRes : ~escRes;
-                        checkStringLength(vStart, escClose, true);
-                        ti = emitRangeChecked(tape, ti, escTag, vStart, escClose - vStart);
-                        p = escClose + 1;
+                        p = finishEscapedStringValue(d, vStart, ~vClose, end, ti);
+                        ti = this.ti;
                     } else {
                         throw parseError("Unterminated string", end);
                     }
-                } else if ((vb >= '0' && vb <= '9') || vb == '-') {
-                    int numRes = strict ? scanNumberStrict(p, valTapeIdx) : scanNumberLenient(p, valTapeIdx);
-                    int numTag = numRes >= 0 ? TAG_NUMBER_CANON : TAG_NUMBER;
-                    int numEnd = numRes >= 0 ? numRes : ~numRes;
-                    ti = emitRangeChecked(tape, ti, numTag, p, numEnd - p);
-                    p = numEnd;
+                } else if (Integer.compareUnsigned(vb - '0', 9) <= 0 || vb == '-') {
+                    int numEnd = fastStrictNumber ? scanNumberFast(d, p, end, vb) : Integer.MIN_VALUE;
+                    if (numEnd >= 0) {
+                        tape[ti++] = packRange(TAG_NUMBER_CANON, p, numEnd - p);
+                        p = numEnd;
+                    } else {
+                        p = finishNumberNoDup(p, numEnd, ti);
+                        ti = this.ti;
+                    }
                 } else if (vb == '{') {
                     this.p = p; this.ti = ti;
                     parseObjectNoDup(depth + 1);
@@ -891,43 +1094,36 @@ final class TapeParser {
                     p = expectFalse(p);
                     tape[ti++] = (long) TAG_FALSE << 60;
                 } else if (vb == 'n') {
-                    if (!strict && p + 2 < end && d[p + 1] == 'a' && d[p + 2] == 'n') {
-                        markDirty(valTapeIdx, false);
-                        ti = emitRangeChecked(tape, ti, TAG_NUMBER, p, 3);
-                        p += 3;
-                    } else {
-                        p = expectNull(p);
+                    if (p + 4 <= end && SwarUtil.loadInt(d, p) == SwarUtil.NULL_INT) {
+                        p += 4;
                         tape[ti++] = (long) TAG_NULL << 60;
+                    } else {
+                        p = finishNullOrNan(d, p, end, ti);
+                        ti = this.ti;
                     }
-                } else if (vb == '\'' && !strict) {
-                    throw JqValues.singleQuoteError(d, baseOffset, end, p);
                 } else {
-                    int numRes = strict ? scanNumberStrict(p, valTapeIdx) : scanNumberLenient(p, valTapeIdx);
-                    int numTag = numRes >= 0 ? TAG_NUMBER_CANON : TAG_NUMBER;
-                    int numEnd = numRes >= 0 ? numRes : ~numRes;
-                    ti = emitRangeChecked(tape, ti, numTag, p, numEnd - p);
-                    p = numEnd;
+                    p = finishFallbackValueNoDup(d, p, end, vb, ti);
+                    ti = this.ti;
                 }
 
                 count++;
 
-                if (p < end && d[p] <= ' ') p = skipInternalWs(d, p, end);
-                if (p >= end) {
-                    if (strict) throw strictError("Unterminated object", p);
-                    disableCompact();
+                if (p < end) {
+                    byte sep = d[p];
+                    if (sep == ',') {
+                        p++;
+                        continue;
+                    }
+                    if (sep == '}') {
+                        p++;
+                        break;
+                    }
+                }
+                p = finishObjectSepNoDup(d, p, end);
+                if (p < 0) {
+                    p = ~p;
                     break;
                 }
-                byte sep = d[p];
-                if (sep == '}') {
-                    p++;
-                    break;
-                }
-                if (sep != ',') {
-                    if (strict) throw strictError("Expected ',' or '}' in object", p);
-                    disableCompact();
-                    break;
-                }
-                p++; // skip ','
             }
             tape[headerIdx] = packContainer(TAG_OBJECT, count, ti);
             this.p = p;
@@ -943,12 +1139,14 @@ final class TapeParser {
             if (ti >= tape.length) tape = grow(tape, this.p);
             int headerIdx = ti++;
             int p = this.p + 1; // skip '{'
-            if (p < end && d[p] <= ' ') p = skipInternalWs(d, p, end);
-            if (p < end && d[p] == '}') {
-                tape[headerIdx] = packContainer(TAG_OBJECT, 0, ti);
-                this.p = p + 1;
-                this.ti = ti;
-                return;
+            if (p >= end || d[p] != '"') {
+                if (p < end && d[p] <= ' ') p = skipInternalWs(d, p, end);
+                if (p < end && d[p] == '}') {
+                    tape[headerIdx] = packContainer(TAG_OBJECT, 0, ti);
+                    this.p = p + 1;
+                    this.ti = ti;
+                    return;
+                }
             }
             int count = 0;
             int[] linearKeys = checkoutLinearKeys(depth);
@@ -965,8 +1163,16 @@ final class TapeParser {
                 if (exemptCount > 2) exemptKeys = prevExemptKeysByDepth[s0];
             }
             while (true) {
-                if (p < end && d[p] <= ' ') p = skipInternalWs(d, p, end);
-                if (p >= end || d[p] != '"') {
+                if (p < end) {
+                    byte kb = d[p];
+                    if (kb != '"') {
+                        if (kb == ' ' && !compactLayout && p + 1 < end && d[p + 1] == '"') {
+                            p++;
+                        } else {
+                            p = skipKeyWsSlow(d, p, end);
+                        }
+                    }
+                } else {
                     throw parseError("Expected '\"' for object key", p);
                 }
                 if (ti + 4 > tape.length) tape = grow(tape, p);
@@ -978,8 +1184,11 @@ final class TapeParser {
                 int cleanKeyLen = -1;
                 if (kClose >= 0) {
                     cleanKeyLen = kClose - kStart;
-                    checkKeyLength(kStart, kClose, false);
-                    ti = emitRangeChecked(tape, ti, TAG_STRING_CLEAN, kStart, cleanKeyLen);
+                    if (cleanKeyLen <= effMaxKeyLen) {
+                        tape[ti++] = packRange(TAG_STRING_CLEAN, kStart, cleanKeyLen);
+                    } else {
+                        ti = emitCleanKeySlow(tape, ti, kStart, kClose);
+                    }
                     p = kClose + 1;
                 } else if (kClose != Integer.MIN_VALUE) {
                     this.ti = ti;
@@ -1061,41 +1270,54 @@ final class TapeParser {
                     onDuplicateKey(tape, keyTapeIdx, keyByteStart);
                 }
 
-                if (p < end && d[p] <= ' ') p = skipInternalWs(d, p, end);
-                if (p >= end || d[p] != ':') {
-                    throw strictError("Expected ':' in object", p);
+                if (p < end && d[p] == ':') {
+                    p++;
+                } else {
+                    p = skipColonStrictSlow(d, p, end);
                 }
-                p++; // skip ':'
-                if (p < end && d[p] <= ' ') p = skipInternalWs(d, p, end);
                 if (p >= end) {
                     throw strictError("Unexpected end of input", p);
                 }
+                byte vb = d[p];
+                if (vb <= ' ') {
+                    if (vb == ' ' && !compactLayout && p + 1 < end && (vb = d[p + 1]) > ' ') {
+                        p++;
+                    } else {
+                        p = skipInternalWsSlow(d, p, end);
+                        if (p >= end) {
+                            throw strictError("Unexpected end of input", p);
+                        }
+                        vb = d[p];
+                    }
+                }
 
                 int valTapeIdx = ti;
-                byte vb = d[p];
                 if (vb == '"') {
                     int vStart = p + 1;
                     int vClose = scanCleanString(d, vStart, end);
                     if (vClose >= 0) {
-                        checkStringLength(vStart, vClose, false);
-                        ti = emitRangeChecked(tape, ti, TAG_STRING_CLEAN, vStart, vClose - vStart);
+                        int vLen = vClose - vStart;
+                        if (vLen <= effMaxStringLen) {
+                            tape[ti++] = packRange(TAG_STRING_CLEAN, vStart, vLen);
+                        } else {
+                            ti = emitCleanStringSlow(tape, ti, vStart, vClose);
+                        }
                         p = vClose + 1;
                     } else if (vClose != Integer.MIN_VALUE) {
-                        int escRes = scanEscapedString(d, vStart, ~vClose, end, valTapeIdx, false);
-                        int escTag = escRes >= 0 ? TAG_STRING_ESC_CANON : TAG_STRING_ESC;
-                        int escClose = escRes >= 0 ? escRes : ~escRes;
-                        checkStringLength(vStart, escClose, true);
-                        ti = emitRangeChecked(tape, ti, escTag, vStart, escClose - vStart);
-                        p = escClose + 1;
+                        p = finishEscapedStringValue(d, vStart, ~vClose, end, valTapeIdx);
+                        ti = this.ti;
                     } else {
                         throw parseError("Unterminated string", end);
                     }
-                } else if ((vb >= '0' && vb <= '9') || vb == '-') {
-                    int numRes = scanNumberStrict(p, valTapeIdx);
-                    int numTag = numRes >= 0 ? TAG_NUMBER_CANON : TAG_NUMBER;
-                    int numEnd = numRes >= 0 ? numRes : ~numRes;
-                    ti = emitRangeChecked(tape, ti, numTag, p, numEnd - p);
-                    p = numEnd;
+                } else if (Integer.compareUnsigned(vb - '0', 9) <= 0 || vb == '-') {
+                    int numEnd = fastStrictNumber ? scanNumberFast(d, p, end, vb) : Integer.MIN_VALUE;
+                    if (numEnd >= 0) {
+                        tape[ti++] = packRange(TAG_NUMBER_CANON, p, numEnd - p);
+                        p = numEnd;
+                    } else {
+                        p = finishNumberStrictEmit(p, numEnd, valTapeIdx);
+                        ti = this.ti;
+                    }
                 } else if (vb == '{') {
                     this.p = p; this.ti = ti;
                     parseObjectTrackDup(depth + 1);
@@ -1124,19 +1346,22 @@ final class TapeParser {
                     count++;
                 }
 
-                if (p < end && d[p] <= ' ') p = skipInternalWs(d, p, end);
-                if (p >= end) {
-                    throw strictError("Unterminated object", p);
+                if (p < end) {
+                    byte sep = d[p];
+                    if (sep == ',') {
+                        p++;
+                        continue;
+                    }
+                    if (sep == '}') {
+                        p++;
+                        break;
+                    }
                 }
-                byte sep = d[p];
-                if (sep == '}') {
-                    p++;
+                p = finishObjectSepTrackDup(d, p, end);
+                if (p < 0) {
+                    p = ~p;
                     break;
                 }
-                if (sep != ',') {
-                    throw strictError("Expected ',' or '}' in object", p);
-                }
-                p++; // skip ','
             }
             if (dupSlots != null) retainDupTable(depth, dupSlots, count);
             tape[headerIdx] = packContainer(TAG_OBJECT, count, ti);
@@ -1195,34 +1420,53 @@ final class TapeParser {
             }
         }
 
+        private int finishArraySep(byte[] d, int p, int end) {
+            if (p < end && d[p] <= ' ') p = skipInternalWs(d, p, end);
+            if (p >= end) {
+                if (strict) throw strictError("Unterminated array", p);
+                disableCompact();
+                return ~p;
+            }
+            byte sep = d[p];
+            if (sep == ']') {
+                return ~(p + 1);
+            }
+            if (sep != ',') {
+                if (strict) throw strictError("Expected ',' or ']' in array", p);
+                disableCompact();
+                return ~p;
+            }
+            return p + 1;
+        }
+
         private void parseArray(int depth) {
             if (depth > maxDepth) throw parseError("Exceeds depth limit for parsing", this.p);
             final byte[] d = this.d;
             final int end = this.end;
-            final boolean strict = this.strict;
             long[] tape = this.tape;
             int ti = this.ti;
             if (ti >= tape.length) tape = grow(tape, this.p);
             int headerIdx = ti++;
             int p = this.p + 1; // skip '['
-            if (p < end && d[p] <= ' ') p = skipInternalWs(d, p, end);
-            if (p < end && d[p] == ']') {
-                tape[headerIdx] = packContainer(TAG_ARRAY, 0, ti);
-                this.p = p + 1;
-                this.ti = ti;
-                return;
-            }
-            if (p >= end) {
-                if (strict) throw strictError("Unterminated array", p);
-                disableCompact();
-                tape[headerIdx] = packContainer(TAG_ARRAY, 0, ti);
-                this.p = p;
-                this.ti = ti;
-                return;
+            if (p >= end || d[p] <= ' ' || d[p] == ']') {
+                if (p < end && d[p] <= ' ') p = skipInternalWs(d, p, end);
+                if (p < end && d[p] == ']') {
+                    tape[headerIdx] = packContainer(TAG_ARRAY, 0, ti);
+                    this.p = p + 1;
+                    this.ti = ti;
+                    return;
+                }
+                if (p >= end) {
+                    if (strict) throw strictError("Unterminated array", p);
+                    disableCompact();
+                    tape[headerIdx] = packContainer(TAG_ARRAY, 0, ti);
+                    this.p = p;
+                    this.ti = ti;
+                    return;
+                }
             }
             int count = 0;
             while (true) {
-                if (p < end && d[p] <= ' ') p = skipInternalWs(d, p, end);
                 if (p >= end) {
                     if (strict) throw strictError("Unexpected end of input", p);
                     disableCompact();
@@ -1232,6 +1476,22 @@ final class TapeParser {
                     break;
                 }
                 byte vb = d[p];
+                if (vb <= ' ') {
+                    if (vb == ' ' && !compactLayout && p + 1 < end && (vb = d[p + 1]) > ' ') {
+                        p++;
+                    } else {
+                        p = skipInternalWsSlow(d, p, end);
+                        if (p >= end) {
+                            if (strict) throw strictError("Unexpected end of input", p);
+                            disableCompact();
+                            if (ti >= tape.length) tape = grow(tape, p);
+                            tape[ti++] = (long) TAG_NULL << 60;
+                            count++;
+                            break;
+                        }
+                        vb = d[p];
+                    }
+                }
                 if (vb == '{') {
                     this.p = p; this.ti = ti;
                     parseObject(depth + 1);
@@ -1242,30 +1502,32 @@ final class TapeParser {
                     p = this.p; ti = this.ti; tape = this.tape;
                 } else {
                     if (ti + 2 > tape.length) tape = grow(tape, p);
-                    int elemTapeIdx = ti;
                     if (vb == '"') {
                         int vStart = p + 1;
                         int vClose = scanCleanString(d, vStart, end);
                         if (vClose >= 0) {
-                            checkStringLength(vStart, vClose, false);
-                            ti = emitRangeChecked(tape, ti, TAG_STRING_CLEAN, vStart, vClose - vStart);
+                            int vLen = vClose - vStart;
+                            if (vLen <= effMaxStringLen) {
+                                tape[ti++] = packRange(TAG_STRING_CLEAN, vStart, vLen);
+                            } else {
+                                ti = emitCleanStringSlow(tape, ti, vStart, vClose);
+                            }
                             p = vClose + 1;
                         } else if (vClose != Integer.MIN_VALUE) {
-                            int escRes = scanEscapedString(d, vStart, ~vClose, end, elemTapeIdx, false);
-                            int escTag = escRes >= 0 ? TAG_STRING_ESC_CANON : TAG_STRING_ESC;
-                            int escClose = escRes >= 0 ? escRes : ~escRes;
-                            checkStringLength(vStart, escClose, true);
-                            ti = emitRangeChecked(tape, ti, escTag, vStart, escClose - vStart);
-                            p = escClose + 1;
+                            p = finishEscapedStringValue(d, vStart, ~vClose, end, ti);
+                            ti = this.ti;
                         } else {
                             throw parseError("Unterminated string", end);
                         }
-                    } else if ((vb >= '0' && vb <= '9') || vb == '-') {
-                        int numRes = strict ? scanNumberStrict(p, elemTapeIdx) : scanNumberLenient(p, elemTapeIdx);
-                        int numTag = numRes >= 0 ? TAG_NUMBER_CANON : TAG_NUMBER;
-                        int numEnd = numRes >= 0 ? numRes : ~numRes;
-                        ti = emitRangeChecked(tape, ti, numTag, p, numEnd - p);
-                        p = numEnd;
+                    } else if (Integer.compareUnsigned(vb - '0', 9) <= 0 || vb == '-') {
+                        int numEnd = fastStrictNumber ? scanNumberFast(d, p, end, vb) : Integer.MIN_VALUE;
+                        if (numEnd >= 0) {
+                            tape[ti++] = packRange(TAG_NUMBER_CANON, p, numEnd - p);
+                            p = numEnd;
+                        } else {
+                            p = finishNumberNoDup(p, numEnd, ti);
+                            ti = this.ti;
+                        }
                     } else if (vb == 't') {
                         p = expectTrue(p);
                         tape[ti++] = (long) TAG_TRUE << 60;
@@ -1273,46 +1535,34 @@ final class TapeParser {
                         p = expectFalse(p);
                         tape[ti++] = (long) TAG_FALSE << 60;
                     } else if (vb == 'n') {
-                        if (!strict && p + 2 < end && d[p + 1] == 'a' && d[p + 2] == 'n') {
-                            markDirty(elemTapeIdx, false);
-                            ti = emitRangeChecked(tape, ti, TAG_NUMBER, p, 3);
-                            p += 3;
-                        } else {
-                            p = expectNull(p);
+                        if (p + 4 <= end && SwarUtil.loadInt(d, p) == SwarUtil.NULL_INT) {
+                            p += 4;
                             tape[ti++] = (long) TAG_NULL << 60;
+                        } else {
+                            p = finishNullOrNan(d, p, end, ti);
+                            ti = this.ti;
                         }
-                    } else if (vb == '\'' && !strict) {
-                        throw JqValues.singleQuoteError(d, baseOffset, end, p);
                     } else {
-                        int numRes = strict ? scanNumberStrict(p, elemTapeIdx) : scanNumberLenient(p, elemTapeIdx);
-                        int numTag = numRes >= 0 ? TAG_NUMBER_CANON : TAG_NUMBER;
-                        int numEnd = numRes >= 0 ? numRes : ~numRes;
-                        ti = emitRangeChecked(tape, ti, numTag, p, numEnd - p);
-                        p = numEnd;
+                        p = finishFallbackValueNoDup(d, p, end, vb, ti);
+                        ti = this.ti;
                     }
                 }
                 count++;
-                if (p < end && d[p] <= ' ') p = skipInternalWs(d, p, end);
-                if (p >= end) {
-                    if (strict) throw strictError("Unterminated array", p);
-                    disableCompact();
-                    break;
+                if (p < end) {
+                    byte sep = d[p];
+                    if (sep == ',') {
+                        p++;
+                        continue;
+                    }
+                    if (sep == ']') {
+                        p++;
+                        break;
+                    }
                 }
-                byte sep = d[p];
-                if (sep == ']') {
-                    p++;
+                p = finishArraySep(d, p, end);
+                if (p < 0) {
+                    p = ~p;
                     break;
-                }
-                if (sep != ',') {
-                    if (strict) throw strictError("Expected ',' or ']' in array", p);
-                    disableCompact();
-                    break;
-                }
-                p++; // skip ','
-                if (strict) {
-                    if (p < end && d[p] <= ' ') p = skipInternalWs(d, p, end);
-                    if (p >= end) throw strictError("Unexpected end of input", p);
-                    if (d[p] == ']') throw strictError("Invalid number", p);
                 }
             }
             tape[headerIdx] = packContainer(TAG_ARRAY, count, ti);
@@ -1751,9 +2001,9 @@ final class TapeParser {
          * {@code TAG_NUMBER_CANON}, or {@code ~endPos} ({@code < 0}) for
          * {@code TAG_NUMBER}.
          */
-        private int scanNumberStrict(int p, int numTapeIdx) {
-            if (fastStrictNumber) {
-                int res = scanNumberFast(d, p, end);
+        private int scanNumberStrict(int p, int numTapeIdx, byte first) {
+            if (fastStrictNumber && (Integer.compareUnsigned(first - '0', 9) <= 0 || first == '-')) {
+                int res = scanNumberFast(d, p, end, first);
                 if (res >= 0) return res;
                 return finishNumberStrict(p, res, numTapeIdx);
             }
@@ -1853,10 +2103,13 @@ final class TapeParser {
          * {@code TAG_NUMBER_CANON}, or {@code ~endPos} ({@code < 0}) for
          * {@code TAG_NUMBER}.
          */
-        private int scanNumberLenient(int start, int numTapeIdx) {
-            int res = scanNumberFast(d, start, end);
-            if (res >= 0) return res;
-            return finishNumberLenient(start, res, numTapeIdx);
+        private int scanNumberLenient(int start, int numTapeIdx, byte first) {
+            if (Integer.compareUnsigned(first - '0', 9) <= 0 || first == '-') {
+                int res = scanNumberFast(d, start, end, first);
+                if (res >= 0) return res;
+                return finishNumberLenient(start, res, numTapeIdx);
+            }
+            return scanNumberLenientSlow(start, numTapeIdx);
         }
 
         private int finishNumberLenient(int start, int res, int numTapeIdx) {

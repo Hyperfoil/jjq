@@ -432,6 +432,25 @@
     (`JqMapper.fromJsonStrict(twitter.json)` sparse 2/38 `user` + 1/25 `status`: `466.4 →
     359.9 µs` `-22.8%`, allocation `419 KB → 32.9 KB` `-92.1%`; `cursor-twitter` `341 µs`
     REJ / `338 µs` TU; `cursor-wide` 47,413 keys `819 µs` TU vs fallback).
+- `jjq-core`: eliminated register spilling, `FailedCheck` whitespace guards, and
+  `scanNumberFast` call overhead in scalar `TapeParser` driven by `h5m` `instructive`
+  profiles on Temurin 27 (`AMD Ryzen 7 7800X3D`, `znver4`) (#379, #380):
+  - Replaced `applyPattern` in `scanCleanString` / `scanCleanKey` with constant-sharing
+    haszero SWAR (8 ops / 11 ops via `(word - 0x20..) | word`), precomputed
+    `effMaxKeyLen` / `effMaxStringLen` for single-compare `packRange` emission, inlined
+    single-space `jsonb::text` handling, outlined cold error/escape/separator helpers, and
+    removed redundant `skipInternalWs` and strict post-comma checks across `parseObjectNoDup`,
+    `parseObjectTrackDup`, and `parseArray` (0 `FailedCheck` / 0 `RegisterSpill` findings on
+    `h5m-jsonb-text`; `h5m` lenient `-12.1%`, TU `-18.0%`, REJ `-7.8%`; `twitter-jsonb`
+    `-9.1%`; `flat-1mb` `-20.1%`) (#379).
+  - Passed the already-loaded first byte into `scanNumberFast` with a single `first > '0'`
+    positive-digit branch, split fractions (`scanFracFast`, 179 B, single shift for
+    `lastFrac` + `next`) and negatives (`scanNegNumberFast`, 236 B) to shrink
+    `scanNumberFast` from 416 B to 235 B (`< 325 B` C2 `FreqInlineSize`) while handling
+    1..16-digit integers inline, and emitted canonical numbers directly via `packRange` —
+    inlining `scanNumberFast` cleanly into container loops (30.3% → 0% separate samples,
+    0 `RegisterSpill` findings, IPC `5.08–5.79`; `numbers-1mb` `-20.5%` lenient / `-26.3%`
+    TU, `wide-1mb` `-15.1%`, unpredictable 1–12-digit numbers `-13.6%` to `-17.6%`) (#380).
 
 ## [Unreleased] - 0.3.1
 

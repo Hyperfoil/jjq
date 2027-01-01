@@ -600,4 +600,124 @@ class JqDocumentTest {
         String spacedEscOk = " { \"a\\\"b\" : 1 , \"c\\\\d\" : 2 , \"e\\u0066g\" : 3 } ";
         assertStrictParity(spacedEscOk, reject);
     }
+
+    @Test
+    void scanCleanKeyWhitespaceLimitsAndNumberFastParity() {
+        ParseOptions reject = ParseOptions.defaults();
+        ParseOptions trust = reject.withDuplicatePolicy(ParseOptions.DuplicatePolicy.TRUST_UNIQUE);
+        ParseOptions keepLast = reject.withDuplicatePolicy(ParseOptions.DuplicatePolicy.KEEP_LAST);
+
+        // 1. jsonb::text single-space formatting & irregular whitespace across objects/arrays
+        String[] wsDocs = {
+                "{\"run_id\": \"run-0\", \"n\": 1200, \"f\": 4521.5, \"t\": true, \"fl\": false, \"nu\": null, \"a\": [1, 2.5, \"hi\", true, false, null, {}, []]}",
+                "{  \"a\" :  1 ,  \"b\" :\t\"x\"\n,\r\n\"c\" : [  10 ,  -20.5 ,  \"z\"  ]  }",
+                "{ }", "[ ]", "{\n}", "[\n]", "{\"e\": { }, \"a\": [ ]}"
+        };
+        for (String doc : wsDocs) {
+            assertLenientParity(doc);
+            assertStrictParity(doc, trust);
+            assertStrictParity(doc, reject);
+            assertStrictParity(doc, keepLast);
+            // Verify exact serialization parity too
+            byte[] raw = utf8(doc);
+            byte[] expected = JqValues.serializeToBytes(JqValues.parseStrict(raw, reject));
+            assertArrayEquals(expected, JqValues.parseDocument(raw).toJsonBytes(), "lenient bytes: " + doc);
+            assertArrayEquals(expected, JqValues.parseDocumentStrict(raw, trust).toJsonBytes(), "TU bytes: " + doc);
+            assertArrayEquals(expected, JqValues.parseDocumentStrict(raw, reject).toJsonBytes(), "REJ bytes: " + doc);
+        }
+
+        // 2. scanCleanKey SWAR boundaries on non-compact JSON (all 8 lanes + tail):
+        //    0x20 (space) and 0x7F (DEL) stay clean; 0x00..0x1F, '"', '\\', and >=0x80 trigger slow path.
+        for (int pad = 0; pad <= 9; pad++) {
+            String prefix = "a".repeat(pad);
+            // Space (0x20) and DEL (0x7F) in key after single space (compactLayout == false)
+            String cleanSpaced = "{\"x\": 1, \"" + prefix + " k\": 2, \"" + prefix + "\u007Fk\": 3}";
+            assertLenientParity(cleanSpaced);
+            assertStrictParity(cleanSpaced, trust);
+            assertStrictParity(cleanSpaced, reject);
+
+            // Non-ASCII UTF-8 (0xC3 0xA9) and backslash escape at lane pad
+            String nonAsciiKey = "{\"x\": 1, \"" + prefix + "\u00e9z\": 2, \"" + prefix + "\\\"z\": 3}";
+            assertLenientParity(nonAsciiKey);
+            assertStrictParity(nonAsciiKey, trust);
+            assertStrictParity(nonAsciiKey, reject);
+            byte[] nonAsciiRaw = utf8(nonAsciiKey);
+            assertArrayEquals(JqValues.serializeToBytes(JqValues.parseStrict(nonAsciiRaw, reject)),
+                    JqValues.parseDocument(nonAsciiRaw).toJsonBytes(), "non-ascii key pad=" + pad);
+
+            // Raw control byte (0x1F) in key in lenient mode
+            byte[] ctrlKey = utf8("{\"x\": 1, \"" + prefix + "\u001Fz\": 2}");
+            JqDocument ctrlDoc = JqValues.parseDocument(ctrlKey);
+            assertArrayEquals(JqValues.serializeToBytes(JqValues.parse(ctrlKey)),
+                    ctrlDoc.toJsonBytes(), "ctrl key pad=" + pad);
+        }
+
+        // 3. effMaxKeyLen / effMaxStringLen exact boundaries in objects & arrays
+        ParseOptions limKey5 = trust.withMaxKeyLength(5);
+        ParseOptions limKey5Rej = reject.withMaxKeyLength(5);
+        assertStrictParity("{\"12345\":1,\"a\\nb\\tc\":2}", limKey5);
+        assertStrictParity("{\"12345\":1,\"a\\nb\\tc\":2}", limKey5Rej);
+        assertStrictRejectsBoth(utf8("{\"123456\":1}"), limKey5, "key-exceeds-TU");
+        assertStrictRejectsBoth(utf8("{\"123456\":1}"), limKey5Rej, "key-exceeds-REJ");
+
+        ParseOptions limStr5 = trust.withMaxStringLength(5);
+        ParseOptions limStr5Rej = reject.withMaxStringLength(5);
+        assertStrictParity("{\"a\":\"12345\",\"b\":[\"12345\",\"a\\nb\\tc\"]}", limStr5);
+        assertStrictParity("{\"a\":\"12345\",\"b\":[\"12345\",\"a\\nb\\tc\"]}", limStr5Rej);
+        assertStrictRejectsBoth(utf8("{\"a\":\"123456\"}"), limStr5, "obj-str-exceeds-TU");
+        assertStrictRejectsBoth(utf8("{\"a\":\"123456\"}"), limStr5Rej, "obj-str-exceeds-REJ");
+        assertStrictRejectsBoth(utf8("[\"123456\"]"), limStr5, "arr-str-exceeds-TU");
+
+        // 4. scanNumberFast / scanNegNumberFast / scanFracFast / scanNumberFastWideFrac / scanExponentFast
+        //    covering 0, 1..8 int, 9..16 int, >16 int, 1..7 frac, 8 frac (adv2==0), 9..15 frac,
+        //    canonical vs non-canonical (trailing '0', intDigits==8 total<=15, intDigits==9 total==15 vs 16),
+        //    exponents, near-EOF, in both objects and arrays (compact & spaced).
+        String[] numbers = {
+                "0", "-0", "0.0", "-0.0", "0.5", "-0.5", "0.1234567", "-0.1234567",
+                "0.12345678", "-0.12345678", "0.12345670", "0.123456789012345", "0.123456789012340",
+                "1", "-1", "42", "-42", "1234567", "-1234567", "12345678", "-12345678",
+                "1700000000", "-1700000000", "1234567890123456", "-1234567890123456",
+                "12345678901234567", "-12345678901234567",
+                "10.0", "-10.0", "1234567.5", "-1234567.5",
+                "12345678.5", "-12345678.5",             // intDigits=8, total=9 <= 15 -> non-canonical
+                "123456789.123456", "-123456789.123456", // intDigits=9, fracDigits=6, total=15 -> non-canonical
+                "123456789.1234567", "-123456789.1234567", // intDigits=9, fracDigits=7, total=16 -> canonical
+                "123456789.12345670",                    // trailing 0 -> non-canonical
+                "12345678.12345678",                     // intDigits=8, fracDigits=8 (adv2==0), total=16 -> canonical
+                "12345678.12345670",                     // adv2==0, lastFrac=='0' -> non-canonical
+                "1e0", "-1e0", "0e0", "-0e0", "1E+5", "-1.5e-12", "1234567890.12345678e2"
+        };
+        for (String num : numbers) {
+            for (String wrap : new String[]{
+                    "{\"n\":" + num + ",\"z\":0}",
+                    "{\"n\": " + num + ", \"z\": 0}",
+                    "{\"n\":" + num + "}",
+                    "[" + num + ",0]",
+                    "[" + num + "]"
+            }) {
+                byte[] raw = utf8(wrap);
+                JqValue eager = JqValues.parseStrict(raw, reject);
+                byte[] expected = JqValues.serializeToBytes(eager);
+                assertArrayEquals(expected, JqValues.parseDocument(raw).toJsonBytes(), "lenient num: " + wrap);
+                assertArrayEquals(expected, JqValues.parseDocumentStrict(raw, trust).toJsonBytes(), "TU num: " + wrap);
+                assertArrayEquals(expected, JqValues.parseDocumentStrict(raw, reject).toJsonBytes(), "REJ num: " + wrap);
+            }
+        }
+
+        // 5. Invalid numbers and array trailing-comma / EOF rejections across strict paths
+        String[] badStrict = {
+                "{\"a\":-}", "{\"a\":-a}", "{\"a\":-01}", "{\"a\":01}", "{\"a\":1.}",
+                "{\"a\":1.e5}", "{\"a\":-1.e5}", "{\"a\":1234567890123456a}",
+                "[1,]", "[1, ]", "[1,", "[1, ", "[-]", "[-a]", "[01]", "[1.]", "[1.a]"
+        };
+        for (String bad : badStrict) {
+            assertStrictRejectsBoth(utf8(bad), trust, "TU bad: " + bad);
+            assertStrictRejectsBoth(utf8(bad), reject, "REJ bad: " + bad);
+        }
+
+        // 6. Lenient array / object fallbacks (nan, single-quote error, trailing comma)
+        assertLenientParity("{\"a\":nan,\"b\":[nan,1,]}");
+        assertThrows(IllegalArgumentException.class, () -> JqValues.parseDocument("['a']"));
+        assertThrows(IllegalArgumentException.class, () -> JqValues.parseDocument("{\"a\":'b'}"));
+    }
 }
