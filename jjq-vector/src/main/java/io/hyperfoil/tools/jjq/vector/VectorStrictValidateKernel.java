@@ -102,21 +102,92 @@ public final class VectorStrictValidateKernel implements JsonStrictValidateKerne
                 defaults.maxKeyLength());
     }
 
+    static final int ROUTE_DECLINE = 0;
+    static final int ROUTE_COMPACT_KV = 1;
+    static final int ROUTE_SIMD_STRUCTURAL = 2;
+
     @Override
     public boolean validate(byte[] d, int start, int end, int maxDepth,
                             int maxNumberLength, int maxNumberScale,
                             int maxStringLength, int maxKeyLength) {
-        // Compactness probe: the KV-run fast path only pays on compact
-        // input, and this kernel's general walk is marginally slower
-        // than the caller's walk on pretty-printed or escape-bearing
-        // documents. Decline those upfront (four vector loads) so the
-        // caller's walk serves them at its own speed. Compact heads
-        // proceed to full validation. Any decline is sound — the
-        // caller re-walks and produces the definitive answer.
-        if (!compactHead(d, start, end)) return false;
+        int route = probeHead(d, start, end);
+        if (route == ROUTE_DECLINE) return false;
+        if (route == ROUTE_SIMD_STRUCTURAL) {
+            return SimdStructuralValidator.validate(d, start, end, maxDepth,
+                    maxNumberLength, maxNumberScale, maxStringLength, maxKeyLength);
+        }
         int p = validateValue(d, start, end, 0, maxDepth,
                 maxNumberLength, maxNumberScale, maxStringLength, maxKeyLength);
         return p >= 0 && skipWs(d, p, end) == end;
+    }
+
+    /**
+     * Three-way dispatch probe over the first four vector blocks:
+     * <ul>
+     *   <li>{@link #ROUTE_COMPACT_KV}: pure compact ASCII, literal-free object heads
+     *       (or short compact documents below 4 blocks) served by the zero-token
+     *       KV-run fast path.</li>
+     *   <li>{@link #ROUTE_SIMD_STRUCTURAL}: pretty-printed, {@code jsonb::text}-spaced,
+     *       escaped, UTF-8, dense-container, literal-bearing, or flat-array documents of
+     *       at least {@link SimdStructuralValidator#MIN_BYTES} bytes, served by the
+     *       two-stage L1-chunked SIMD structural + fused-UTF-8 validator.</li>
+     *   <li>{@link #ROUTE_DECLINE}: non-compact documents below
+     *       {@link SimdStructuralValidator#MIN_BYTES} bytes where the scalar walk
+     *       avoids Stage-1 setup overhead.</li>
+     * </ul>
+     */
+    static int probeHead(byte[] d, int start, int end) {
+        int q = start;
+        int blocks = 0;
+        int openCount = 0;
+        int litCount = 0;
+        boolean hasObject = false;
+        boolean hasNonAscii = false;
+        boolean inStr = false;
+        boolean compact = true;
+        while (q + STEP <= end && blocks < 4) {
+            ByteVector v = ByteVector.fromArray(SPECIES, d, q);
+            if (v.compare(VectorOperators.EQ, (byte) '\\').toLong() != 0) {
+                compact = false;
+                break;
+            }
+            if (v.compare(VectorOperators.LT, (byte) 0).toLong() != 0) {
+                hasNonAscii = true;
+            }
+            long quotes = v.compare(VectorOperators.EQ, (byte) '"').toLong();
+            long inStrM = prefixXor(quotes);
+            if (inStr) inStrM ^= BLOCK_MASK;
+            long outside = ~inStrM & BLOCK_MASK;
+            long low = v.compare(VectorOperators.LT, (byte) 0x21).toLong();
+            if ((low & outside) != 0) {
+                compact = false;
+                break;
+            }
+            long objOpens = v.compare(VectorOperators.EQ, (byte) '{').toLong() & outside;
+            if (objOpens != 0) hasObject = true;
+            long arrOpens = v.compare(VectorOperators.EQ, (byte) '[').toLong() & outside;
+            openCount += Long.bitCount(objOpens | arrOpens);
+            long lits = v.compare(VectorOperators.EQ, (byte) 't')
+                    .or(v.compare(VectorOperators.EQ, (byte) 'f'))
+                    .or(v.compare(VectorOperators.EQ, (byte) 'n'))
+                    .toLong() & outside;
+            litCount += Long.bitCount(lits);
+            inStr ^= (Long.bitCount(quotes) & 1) != 0;
+            q += STEP;
+            blocks++;
+        }
+        if (compact) {
+            if (blocks < 4) return ROUTE_COMPACT_KV;
+            if (openCount < 8 && (!hasObject || litCount < 3)) {
+                if ((!hasObject || hasNonAscii || litCount > 0)
+                        && (end - start) >= SimdStructuralValidator.MIN_BYTES) {
+                    return ROUTE_SIMD_STRUCTURAL;
+                }
+                return ROUTE_COMPACT_KV;
+            }
+        }
+        return (end - start) >= SimdStructuralValidator.MIN_BYTES
+                ? ROUTE_SIMD_STRUCTURAL : ROUTE_DECLINE;
     }
 
     /**
@@ -212,13 +283,14 @@ public final class VectorStrictValidateKernel implements JsonStrictValidateKerne
         // can exceed limits and intra-block strings need zero extra checks.
         boolean fastStrCheck = (maxKeyLength < 0 || maxKeyLength >= STEP)
                 && (maxStringLength < 0 || maxStringLength >= STEP);
+        int simdFailUntil = -1;
 
         while (true) {
             // === KV-RUN FAST PATH ===
             // Gate: only attempt when compact (prev byte ',' and current '"').
             // Fused into this method on purpose: extracting it made the
             // run non-inlinable and cost 15-20% on both fixtures.
-            if (fastStrCheck && p > 0 && d[p - 1] == ',' && d[p] == '"' && p + STEP <= end) {
+            if (fastStrCheck && p >= simdFailUntil && p > 0 && d[p - 1] == ',' && d[p] == '"' && p + STEP <= end) {
                 boolean inStr = false, prevCloseQ = false, prevDelim = true, expColon = true;
                 int strOpen = -1;
                 int fp = p;
@@ -348,7 +420,7 @@ public final class VectorStrictValidateKernel implements JsonStrictValidateKerne
             // compact objects with integer or decimal values (and mixed
             // string values — the unified subset conditions generalize).
             // Fresh carries per run: the gate's comma seeds prevComma.
-            if (fastStrCheck && p > 0 && d[p - 1] == ',' && d[p] == '"' && p + STEP <= end) {
+            if (fastStrCheck && p >= simdFailUntil && p > 0 && d[p - 1] == ',' && d[p] == '"' && p + STEP <= end) {
                 int runStart = p;
                 boolean inStr = false, prevCloseQ = false, prevColon = false;
                 boolean prevComma = true; // the gate's comma
@@ -628,7 +700,10 @@ public final class VectorStrictValidateKernel implements JsonStrictValidateKerne
                     }
                     // Declined: fall through to the general path.
                 }
-                // Fast path did not advance — fall through to general path.
+                // Neither KV-run advanced: back off one vector block to avoid
+                // re-probing the same breaking construct (e.g. exponent, boolean,
+                // nested container, escape) on every subsequent field.
+                simdFailUntil = p + STEP;
             }
 
             // === GENERAL PATH ===
@@ -854,6 +929,15 @@ public final class VectorStrictValidateKernel implements JsonStrictValidateKerne
         if (d[p] == '0') {
             p++;
         } else if (d[p] >= '1' && d[p] <= '9') {
+            p++;
+            while (p + 8 <= end) {
+                long m = nonDigitMask(loadLong(d, p));
+                if (m != 0L) {
+                    p += Long.numberOfTrailingZeros(m) >>> 3;
+                    break;
+                }
+                p += 8;
+            }
             while (p < end && isDigit(d[p])) p++;
         } else {
             return -1;
@@ -861,9 +945,17 @@ public final class VectorStrictValidateKernel implements JsonStrictValidateKerne
         if (p < end && isDigit(d[p])) return -1; // leading zero
         if (p < end && d[p] == '.') {
             p++;
-            int frac = 0;
-            while (p < end && isDigit(d[p])) { p++; frac++; }
-            if (frac == 0) return -1;
+            int fracStart = p;
+            while (p + 8 <= end) {
+                long m = nonDigitMask(loadLong(d, p));
+                if (m != 0L) {
+                    p += Long.numberOfTrailingZeros(m) >>> 3;
+                    break;
+                }
+                p += 8;
+            }
+            while (p < end && isDigit(d[p])) p++;
+            if (p == fracStart) return -1;
         }
         boolean hasExponent = false;
         if (p < end && (d[p] == 'e' || d[p] == 'E')) {
@@ -933,6 +1025,11 @@ public final class VectorStrictValidateKernel implements JsonStrictValidateKerne
             p++;
         }
         return p;
+    }
+
+    static long nonDigitMask(long word) {
+        return ((word + 0x4646464646464646L) | (word - 0x3030303030303030L))
+                & 0x8080808080808080L;
     }
 
     static boolean isDigit(byte b) { return b >= '0' && b <= '9'; }
