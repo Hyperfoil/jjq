@@ -1510,6 +1510,62 @@ class JqDocumentCompactSerializeTest {
         assertTrue(dupErr.getMessage().contains("Duplicate key"), "unexpected error: " + dupErr.getMessage());
     }
 
+    @Test
+    void appendShortScalarFieldsKeyCommitHandoffEdgeCases() throws Exception {
+        // Issue #378 #6 / #381: exercise appendShortScalarFields' key-committed (~i)
+        // slow-value handoff across every boundary and non-short-scalar value type:
+        //  1) First field (sep == '{') passes <= 79 raw-len guard then breaks on vLen = 80/81 > 79
+        //  2) First field & mid-object field where key is before dataSafe (len - 80) but value is in final 80 B
+        //  3) Short scalar run transitioning into nested object, array, TAG_STRING_ESC, TAG_NUMBER, long string/num
+        //  4) Key length boundaries (0, 5, 6, 13, 14, 29, 30, 45, 46, 61, 62, 77, 78) followed by slow/container values
+        //  5) KEEP_LAST TAG_REDIRECT and TAG_SKIP after short scalar fields
+        //  6) Buffer growth / parkOnFirstGrow boundaries right around the ~i handoff
+        String[] payloads = {
+                // First field triggers ~i on vRawLen == 78 (vLen == 80 > 79) and vRawLen == 79 (vLen == 81 > 79)
+                "{ \"first78\": \"" + "a".repeat(78) + "\", \"tail\": 1.0 }",
+                "{ \"first79\": \"" + "b".repeat(79) + "\", \"tail\": 1.0 }",
+                // Key before dataSafe (data.length - 80), value inside final 80 bytes (triggers ~i on vOff > dataSafe)
+                "{ \"pad\": \"" + "p".repeat(120) + "\", \"k\": 1, \"nearEof\": \"shortVal\" }",
+                "{ \"firstNearEof\": \"" + "x".repeat(60) + "\" }",
+                // Empty key and every key-length boundary transitioning into container / slow values
+                "{ \"\": {\"nested\": 1.0}, \"k5___\": [1, 2], \"k6____\": \"a\\/b\", "
+                        + "\"k13__________\": 1.0, \"k14___________\": \"" + "s".repeat(90) + "\", "
+                        + "\"k29_" + "m".repeat(25) + "\": {\"z\": true}, "
+                        + "\"k30_" + "m".repeat(26) + "\": [null, false], "
+                        + "\"k45_" + "m".repeat(41) + "\": 1e5, "
+                        + "\"k46_" + "m".repeat(42) + "\": \"\\u0041\", "
+                        + "\"k61_" + "m".repeat(57) + "\": " + "9".repeat(85) + ", "
+                        + "\"k62_" + "m".repeat(58) + "\": {\"a\": 1, \"b\": 2}, "
+                        + "\"k77_" + "m".repeat(73) + "\": {\"end\": true}, "
+                        + "\"k78_" + "m".repeat(74) + "\": 42 }",
+                // Short scalar run -> container -> short scalar run -> slow scalar -> near-EOF
+                "{ \"a\": 1, \"b\": true, \"c\": null, \"d\": false, \"obj\": {\"x\": 1.0, \"y\": \"ok\"}, "
+                        + "\"e\": \"str\", \"arr\": [{\"i\": 1}, {\"i\": 2}], \"f\": \"a\\/b\", \"g\": 1.0, \"h\": 9 }"
+        };
+
+        for (int p = 0; p < payloads.length; p++) {
+            byte[] bytes = utf8(payloads[p]);
+            JqDocument doc = JqValues.parseDocumentStrict(bytes);
+            JqValue expectedVal = JqValues.parseStrict(bytes);
+            byte[] expected = JqValues.serializeToBytes(expectedVal);
+            assertAllSerializationApisMatch(doc, expectedVal, "handoff-" + p);
+            for (int cap : new int[]{1, 16, 79, 80, 159, 160, 161, 200, expected.length - 1, expected.length, expected.length + 160}) {
+                ByteOutput exact = ByteOutput.forExactSize(cap);
+                doc.toLazyJqValue().appendToBytes(exact);
+                assertArrayEquals(expected, exact.toByteArray(), "handoff-" + p + " exact cap=" + cap);
+                ByteOutput plain = new ByteOutput(new byte[cap]);
+                doc.toLazyJqValue().appendToBytes(plain);
+                assertArrayEquals(expected, plain.toByteArray(), "handoff-" + p + " plain cap=" + cap);
+            }
+        }
+
+        // KEEP_LAST: short scalar -> redirected key (TAG_REDIRECT -> ~i) -> skipped key (TAG_SKIP) -> trailing scalar
+        ParseOptions keepLast = ParseOptions.defaults().withDuplicatePolicy(ParseOptions.DuplicatePolicy.KEEP_LAST);
+        byte[] klBytes = utf8("{ \"a\": 1, \"dup\": 10, \"b\": \"ok\", \"dup\": {\"replaced\": 2.0}, \"c\": true }");
+        JqDocument klDoc = JqValues.parseDocumentStrict(klBytes, keepLast);
+        assertAllSerializationApisMatch(klDoc, JqValues.parseStrict(klBytes, keepLast), "handoff-keep-last");
+    }
+
     private static byte[] concat(byte[]... parts) {
         int total = 0;
         for (byte[] p : parts) total += p.length;
