@@ -524,6 +524,20 @@
     `-7.3%`, `mixed-cold-len` `-2.0%`, `twitter` `-0.7%` / `-6.2%` alloc, `prod14m` flat);
     `instructive` eliminates `Arrays.copyOf([JI)[J` (`1.1%` Tier 3 C1 → `0`), cuts
     native/GC samples `-26%`, and increases mixed parse throughput `+5.2%`.
+- `jjq-core` / `jjq-vector`: tuned mode- and density-aware SIMD tape parser routing in
+  `VectorTapeParseKernel` so `jjq-vector` matches or beats scalar `TapeParser` across dense
+  short-token payloads and lenient UTF-8/escaped inputs without losing SIMD gains:
+  - Added a backwards-compatible `JsonTapeParseKernel.parse(..., boolean strict, boolean
+    verifyUnique)` overload; tightened `ROUTE_COMPACT_KV` to `openCount <= 2` (declining
+    small-object arrays `numbers-*` / `strings-*` by `-17%` to `-20%` while keeping
+    `production-upload-14mb` at `4.86 GB/s`), gated `ROUTE_SIMD_STRUCTURAL` on `<= 82`
+    structural bytes per 1 KiB sample while reusing the sample as `SimdStructuralTapeParser`'s
+    `initialTapeCap` (eliminating `flat-*` `-14%` to `-18%`, `h5m-jsonb` `-4%` to `-6%`,
+    `wide-*` Len/TU `-21%` to `-25%`, and `NUMBERS_MIXED` `-7%` to `-11%` regressions while
+    retaining `wide-1mb` `REJECT` `-40.7%`, `twitter.json` `-12%`/`-27%`/`-31%`, and
+    `JSONB_SPACED` `-24%`/`-34%`/`-23%`), declined escaped/UTF-8 heads in lenient mode
+    (`ESCAPED_UNICODE` `-24%`, `twitter-jsonb-text` `-8%`), and skipped redundant root-object
+    `rememberExemptShape` at `depth == 1` in `TapeParser.parseObjectTrackDup`.
 
 ## [Unreleased] - 0.3.1
 

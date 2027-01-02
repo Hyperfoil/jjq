@@ -295,13 +295,16 @@ class VectorTapeParseKernelTest {
         Path strings = bd.resolve("strings-1mb.json");
         if (Files.exists(strings)) {
             byte[] bytes = Files.readAllBytes(strings);
-            assertNotNull(kernel.parse(bytes, 0, bytes.length, 10_000), "Must engage on strings-1mb.json");
+            // Small-object array (openCount >= 3 in first 256 B) declines to scalar TapeParser
+            assertNull(kernel.parse(bytes, 0, bytes.length, 10_000),
+                    "Small-object strings-1mb.json should decline to scalar TapeParser");
             assertParityWithToggle(bytes);
         }
         Path numbers = bd.resolve("numbers-1mb.json");
         if (Files.exists(numbers)) {
             byte[] bytes = Files.readAllBytes(numbers);
-            assertNotNull(kernel.parse(bytes, 0, bytes.length, 10_000), "Must engage on numbers-1mb.json");
+            assertNull(kernel.parse(bytes, 0, bytes.length, 10_000),
+                    "Small-object numbers-1mb.json should decline to scalar TapeParser");
             assertParityWithToggle(bytes);
         }
     }
@@ -630,12 +633,12 @@ class VectorTapeParseKernelTest {
     void hasMultiKeyObjectAndSimdExemptComparatorsParity() {
         final String simdPad = "p".repeat(SimdStructuralTapeParser.MIN_BYTES);
 
-        // 1) hasMultiKeyObject == false on pure scalar arrays (>= MIN_BYTES), compact 1-key object,
+        // 1) hasMultiKeyObject == false on sparse pure scalar arrays (>= MIN_BYTES), compact 1-key object,
         //    and pretty-printed 0-key / 1-key objects
         StringBuilder flatArr = new StringBuilder("[");
-        for (int i = 0; i < 1200; i++) {
+        for (int i = 0; i < 120; i++) {
             if (i > 0) flatArr.append(',');
-            flatArr.append(i);
+            flatArr.append("\"scalar_item_payload_").append(i).append('"');
         }
         flatArr.append(']');
         byte[] flatArrBytes = utf8(flatArr.toString());
@@ -911,11 +914,11 @@ class VectorTapeParseKernelTest {
         assertEquals(VectorTapeParseKernel.initialTapeCap(compactBytes, 0, compactBytes.length), cRes.tape().length);
         assertParityWithToggle(compactBytes);
 
-        // Dense jsonb::text-spaced (>= 32 KiB, exercises SimdStructuralTapeParser) fits without grow
+        // Sparse jsonb::text-spaced (>= 32 KiB, exercises SimdStructuralTapeParser) fits without grow
         StringBuilder spaced = new StringBuilder("{");
-        for (int i = 0; i < 3000; i++) {
+        for (int i = 0; i < 1200; i++) {
             if (i > 0) spaced.append(", ");
-            spaced.append("\"k").append(i).append("\": ").append(i);
+            spaced.append("\"metric_field_").append(i).append("\": \"value_payload_").append(i).append('"');
         }
         spaced.append('}');
         byte[] spacedBytes = utf8(spaced.toString());

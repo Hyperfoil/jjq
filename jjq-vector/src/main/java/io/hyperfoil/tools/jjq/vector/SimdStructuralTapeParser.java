@@ -156,7 +156,15 @@ final class SimdStructuralTapeParser {
                                             int maxNumberLength, int maxNumberScale,
                                             int maxStringLength, int maxKeyLength) {
         return parseWithWidth(bytes, start, end, maxDepth,
-                maxNumberLength, maxNumberScale, maxStringLength, maxKeyLength, VECTOR_BITS);
+                maxNumberLength, maxNumberScale, maxStringLength, maxKeyLength, VECTOR_BITS, -1);
+    }
+
+    static JsonTapeParseKernel.Result parse(byte[] bytes, int start, int end, int maxDepth,
+                                            int maxNumberLength, int maxNumberScale,
+                                            int maxStringLength, int maxKeyLength,
+                                            int initialTapeCap) {
+        return parseWithWidth(bytes, start, end, maxDepth,
+                maxNumberLength, maxNumberScale, maxStringLength, maxKeyLength, VECTOR_BITS, initialTapeCap);
     }
 
     /** Package-private hook allowing tests to exercise both 512-bit and 256-bit indexers. */
@@ -164,13 +172,21 @@ final class SimdStructuralTapeParser {
                                                      int maxNumberLength, int maxNumberScale,
                                                      int maxStringLength, int maxKeyLength,
                                                      int vectorBits) {
+        return parseWithWidth(bytes, start, end, maxDepth,
+                maxNumberLength, maxNumberScale, maxStringLength, maxKeyLength, vectorBits, -1);
+    }
+
+    private static JsonTapeParseKernel.Result parseWithWidth(byte[] bytes, int start, int end, int maxDepth,
+                                                             int maxNumberLength, int maxNumberScale,
+                                                             int maxStringLength, int maxKeyLength,
+                                                             int vectorBits, int initialTapeCap) {
         if (vectorBits < 256) return null;
         Objects.checkFromToIndex(start, end, bytes.length);
         Scratch scratch = acquireScratch();
         try {
             return new Runner(bytes, start, end, maxDepth,
                     maxNumberLength, maxNumberScale, maxStringLength, maxKeyLength,
-                    vectorBits >= 512, scratch).parse();
+                    vectorBits >= 512, scratch, initialTapeCap).parse();
         } finally {
             releaseScratch(scratch);
         }
@@ -218,7 +234,7 @@ final class SimdStructuralTapeParser {
         Runner(byte[] d, int start, int end, int maxDepth,
                int maxNumberLength, int maxNumberScale,
                int maxStringLength, int maxKeyLength,
-               boolean use512, Scratch scratch) {
+               boolean use512, Scratch scratch, int initialTapeCap) {
             this.d = d;
             this.baseOffset = start;
             this.chunkPos = start;
@@ -236,7 +252,9 @@ final class SimdStructuralTapeParser {
             this.use512 = use512;
             this.scratch = scratch;
             this.idx = scratch.idx;
-            this.tape = new long[Math.max(32, VectorTapeParseKernel.initialTapeCap(d, start, end - start))];
+            this.tape = new long[initialTapeCap >= 32
+                    ? initialTapeCap
+                    : Math.max(32, VectorTapeParseKernel.initialTapeCap(d, start, end - start))];
             this.ti = 0;
         }
 

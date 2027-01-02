@@ -46,7 +46,7 @@ final class TapeParser {
     static JqDocument parseLenient(byte[] d, int offset, int length) {
         JsonTapeParseKernel kernel = TAPE_KERNEL;
         if (kernel != null && kernel.isEnabled()) {
-            JqDocument fast = tryVectorParse(kernel, d, offset, length, false, false, false,
+            JqDocument fast = tryVectorParse(kernel, d, offset, length, false, false, false, false,
                     JqValues.MAX_PARSE_DEPTH, ParseOptions.BomPolicy.STRIP, -1, -1, -1, -1);
             if (fast != null) return fast;
         }
@@ -64,7 +64,7 @@ final class TapeParser {
     static JqDocument tryParseStrictFast(byte[] d, int offset, int length) {
         JsonTapeParseKernel kernel = TAPE_KERNEL;
         if (kernel == null || !kernel.isEnabled()) return null;
-        return tryVectorParse(kernel, d, offset, length, false, false, false,
+        return tryVectorParse(kernel, d, offset, length, false, true, false, false,
                 JqValues.MAX_PARSE_DEPTH, ParseOptions.BomPolicy.STRIP, -1, -1, -1, -1);
     }
 
@@ -85,7 +85,7 @@ final class TapeParser {
                 // so a non-null result already proves NulPolicy.REJECT without an upfront scan.
                 boolean loneReplace = options.loneSurrogatePolicy() == ParseOptions.LoneSurrogatePolicy.REPLACE;
                 boolean verifyUnique = dupPolicy == ParseOptions.DuplicatePolicy.REJECT;
-                JqDocument fast = tryVectorParse(kernel, d, offset, length, true, loneReplace, verifyUnique,
+                JqDocument fast = tryVectorParse(kernel, d, offset, length, true, true, loneReplace, verifyUnique,
                         options.maxDepth(), options.bomPolicy(),
                         options.maxNumberLength(), options.maxNumberScale(),
                         options.maxStringLength(), options.maxKeyLength());
@@ -117,7 +117,7 @@ final class TapeParser {
             if (kernel != null && kernel.isEnabled()) {
                 boolean loneReplace = options.loneSurrogatePolicy() == ParseOptions.LoneSurrogatePolicy.REPLACE;
                 boolean verifyUnique = dupPolicy == ParseOptions.DuplicatePolicy.REJECT;
-                JqDocument fast = tryVectorParse(kernel, d, 0, d.length, true, loneReplace, verifyUnique,
+                JqDocument fast = tryVectorParse(kernel, d, 0, d.length, true, true, loneReplace, verifyUnique,
                         options.maxDepth(), options.bomPolicy(),
                         options.maxNumberLength(), options.maxNumberScale(),
                         options.maxStringLength(), options.maxKeyLength());
@@ -135,7 +135,8 @@ final class TapeParser {
     }
 
     private static JqDocument tryVectorParse(JsonTapeParseKernel kernel, byte[] d,
-                                             int offset, int length, boolean strict, boolean loneReplace,
+                                             int offset, int length, boolean strict, boolean strictRoute,
+                                             boolean loneReplace,
                                              boolean verifyUnique, int maxDepth, ParseOptions.BomPolicy bomPolicy,
                                              int maxNumberLength, int maxNumberScale,
                                              int maxStringLength, int maxKeyLength) {
@@ -149,7 +150,8 @@ final class TapeParser {
             if (p >= end) return null;
         }
         JsonTapeParseKernel.Result res = kernel.parse(d, p, end, maxDepth,
-                maxNumberLength, maxNumberScale, maxStringLength, maxKeyLength);
+                maxNumberLength, maxNumberScale, maxStringLength, maxKeyLength,
+                strictRoute, verifyUnique);
         if (res == null) return null;
         if (verifyUnique && res.hasMultiKeyObject()
                 && !new TapeUniqueVerifier(d, end, res.tape(), loneReplace, kernel).verify(0, 0)) {
@@ -1436,7 +1438,7 @@ final class TapeParser {
             }
             if (dupSlots != null) retainDupTable(depth, dupSlots, count);
             tape[headerIdx] = packContainer(TAG_OBJECT, count, ti);
-            if (!hadDup && !exempt && count > 2 && depth < EXEMPT_DEPTH_MAX) {
+            if (!hadDup && !exempt && count > 2 && depth > 1 && depth < EXEMPT_DEPTH_MAX) {
                 if (dupSlots == null) {
                     saveLinearExemptShape(depth, linearKeys, count);
                 } else {

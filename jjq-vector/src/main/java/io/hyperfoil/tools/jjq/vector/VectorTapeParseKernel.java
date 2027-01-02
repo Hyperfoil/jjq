@@ -54,18 +54,22 @@ public final class VectorTapeParseKernel implements JsonTapeParseKernel {
             MethodHandles.byteArrayViewVarHandle(long[].class, ByteOrder.LITTLE_ENDIAN);
 
     /**
-     * Adaptive initial {@code long[]} tape capacity shared by the SIMD tape
-     * parsers (issue #385; matches {@code TapeParser.Builder.initialTapeCap}).
+     * Maximum structural bytes ({@code , : [ {}) per 1,024 sampled bytes (~11.6 B/slot)
+     * for engaging the two-stage {@link SimdStructuralTapeParser}. Above this density
+     * (short-token numeric arrays, flat arrays, dense {@code jsonb::text}), single-pass
+     * scalar SWAR {@code TapeParser} outperforms the Stage-1 → {@code idx[]} → Stage-2
+     * pipeline.
      */
-    static int initialTapeCap(byte[] d, int offset, int length) {
-        if (length < 2048) {
-            return Math.max(16, (length >>> 3) + (length >>> 4) + 8);
-        }
+    static final int SIMD_MAX_HITS_1024 = 82;
+
+    /**
+     * Sample structural byte count across 1,024 bytes (requires {@code length >= 1024}):
+     * contiguous 1 KiB prefix for {@code < 32 KiB} (sequential, zero cold-DRAM stride
+     * misses) and 8 × 128 B strided windows for {@code >= 32 KiB}.
+     */
+    static int sampleStruct1024(byte[] d, int offset, int length) {
         if (length < 32768) {
-            int hits = countStructRange(d, offset, 1024);
-            long est = ((long) (hits * 5L) * length) >>> 12;
-            int cap = (int) Math.min(length >>> 2, est + 32L);
-            return Math.max(length >>> 4, cap);
+            return countStructRange(d, offset, 1024);
         }
         int step = (length - 128) >>> 3;
         int pos = offset + (step >>> 1);
@@ -73,9 +77,24 @@ public final class VectorTapeParseKernel implements JsonTapeParseKernel {
         for (int c = 0; c < 8; c++, pos += step) {
             hits += countStructRange(d, pos, 128);
         }
+        return hits;
+    }
+
+    static int initialTapeCapFromHits(int length, int hits) {
         long est = ((long) (hits * 5L) * length) >>> 12;
         int cap = (int) Math.min(length >>> 2, est + 32L);
-        return Math.max(length >>> 5, cap);
+        return Math.max(length < 32768 ? (length >>> 4) : (length >>> 5), cap);
+    }
+
+    /**
+     * Adaptive initial {@code long[]} tape capacity shared by the SIMD tape
+     * parsers (issue #385; matches {@code TapeParser.initialTapeCap}).
+     */
+    static int initialTapeCap(byte[] d, int offset, int length) {
+        if (length < 2048) {
+            return Math.max(16, (length >>> 3) + (length >>> 4) + 8);
+        }
+        return initialTapeCapFromHits(length, sampleStruct1024(d, offset, length));
     }
 
     private static int countStructRange(byte[] d, int off, int bytes) {
@@ -132,24 +151,41 @@ public final class VectorTapeParseKernel implements JsonTapeParseKernel {
     public Result parse(byte[] bytes, int start, int end, int maxDepth,
                         int maxNumberLength, int maxNumberScale,
                         int maxStringLength, int maxKeyLength) {
-        int route = probeHead(bytes, start, end);
-        if (route == ROUTE_COMPACT_KV) {
+        return parse(bytes, start, end, maxDepth,
+                maxNumberLength, maxNumberScale,
+                maxStringLength, maxKeyLength, true, false);
+    }
+
+    @Override
+    public Result parse(byte[] bytes, int start, int end, int maxDepth,
+                        int maxNumberLength, int maxNumberScale,
+                        int maxStringLength, int maxKeyLength,
+                        boolean strict, boolean verifyUnique) {
+        int routeCap = probeHeadWithCap(bytes, start, end, strict, verifyUnique);
+        if (routeCap < 0) {
             Result fast = new Builder(bytes, start, end, maxDepth,
                     maxNumberLength, maxNumberScale,
                     maxStringLength, maxKeyLength).parse();
             if (fast != null) return fast;
-            // Builder declines on late UTF-8, escapes, or whitespace: try two-stage SIMD!
-            if (end - start >= SimdStructuralTapeParser.MIN_BYTES) {
-                return SimdStructuralTapeParser.parse(bytes, start, end, maxDepth,
-                        maxNumberLength, maxNumberScale,
-                        maxStringLength, maxKeyLength);
+            // Builder declines on late UTF-8, escapes, or whitespace: try two-stage SIMD if sparse enough.
+            int len = end - start;
+            if (strict && len >= SimdStructuralTapeParser.MIN_BYTES) {
+                int hits = sampleStruct1024(bytes, start, len);
+                if (hits <= SIMD_MAX_HITS_1024) {
+                    int initCap = Math.max(32, len < 2048
+                            ? (len >>> 3) + (len >>> 4) + 8
+                            : initialTapeCapFromHits(len, hits));
+                    return SimdStructuralTapeParser.parse(bytes, start, end, maxDepth,
+                            maxNumberLength, maxNumberScale,
+                            maxStringLength, maxKeyLength, initCap);
+                }
             }
             return null;
         }
-        if (route == ROUTE_SIMD_STRUCTURAL) {
+        if (routeCap > 0) {
             return SimdStructuralTapeParser.parse(bytes, start, end, maxDepth,
                     maxNumberLength, maxNumberScale,
-                    maxStringLength, maxKeyLength);
+                    maxStringLength, maxKeyLength, routeCap);
         }
         return null;
     }
@@ -425,19 +461,39 @@ public final class VectorTapeParseKernel implements JsonTapeParseKernel {
     }
 
     /**
-     * Four-block engagement probe classifying the input head into:
+     * Four-block + 1 KiB density engagement probe classifying the input head into:
      * <ul>
-     *   <li>{@link #ROUTE_COMPACT_KV}: compact pure-ASCII object KV head (&lt; 8 opens,
-     *       &lt;= 1 array open, zero boolean/null/exponent tokens) -> single-pass {@link Builder};</li>
-     *   <li>{@link #ROUTE_SIMD_STRUCTURAL}: pretty-printed, {@code jsonb::text}-spaced,
-     *       escaped, UTF-8, or compact flat root array/object (&lt;= 1 open, &gt;=
-     *       {@value SimdStructuralTapeParser#MIN_BYTES} B) -> two-stage {@link SimdStructuralTapeParser};</li>
-     *   <li>{@link #ROUTE_DECLINE}: tiny inputs (&lt; 4 blocks) or compact pure-ASCII
-     *       multi-container heads with literals/exponents/dense nesting where scalar
-     *       {@code TapeParser} wins cleanly.</li>
+     *   <li>{@link #ROUTE_COMPACT_KV}: wide compact pure-ASCII object KV head
+     *       ({@code openCount <= 2}, {@code arrOpens <= 1}, zero boolean/null/exponent tokens)
+     *       → single-pass {@link Builder};</li>
+     *   <li>{@link #ROUTE_SIMD_STRUCTURAL}: sparse ({@code <= }{@value #SIMD_MAX_HITS_1024}
+     *       structural bytes per 1 KiB) pretty-printed, {@code jsonb::text}-spaced,
+     *       or strict-mode escaped/UTF-8 payloads ({@code >= }{@value SimdStructuralTapeParser#MIN_BYTES} B),
+     *       plus wide single-object compact heads under {@code verifyUnique} →
+     *       two-stage {@link SimdStructuralTapeParser};</li>
+     *   <li>{@link #ROUTE_DECLINE}: tiny inputs, arrays of small compact objects
+     *       ({@code openCount >= 3}), dense short-token payloads ({@code > }{@value #SIMD_MAX_HITS_1024}
+     *       structural bytes / 1 KiB), and lenient-mode escaped/UTF-8 heads where
+     *       single-pass scalar SWAR {@code TapeParser} wins cleanly.</li>
      * </ul>
      */
     static int probeHead(byte[] d, int start, int end) {
+        return probeHead(d, start, end, true, false);
+    }
+
+    static int probeHead(byte[] d, int start, int end, boolean strict, boolean verifyUnique) {
+        int r = probeHeadWithCap(d, start, end, strict, verifyUnique);
+        return r == 0 ? ROUTE_DECLINE : (r < 0 ? ROUTE_COMPACT_KV : ROUTE_SIMD_STRUCTURAL);
+    }
+
+    /**
+     * Returns {@code 0} ({@link #ROUTE_DECLINE}), {@code -1} ({@link #ROUTE_COMPACT_KV}),
+     * or {@code >= 32} (initial tape capacity for {@link #ROUTE_SIMD_STRUCTURAL})
+     * so {@link SimdStructuralTapeParser} reuses the 1 KiB density sample without rescanning.
+     */
+    private static int probeHeadWithCap(byte[] d, int start, int end,
+                                        boolean strict, boolean verifyUnique) {
+        int len = end - start;
         int q = start;
         int blocks = 0;
         int openCount = 0;
@@ -450,8 +506,8 @@ public final class VectorTapeParseKernel implements JsonTapeParseKernel {
             if (v.compare(VectorOperators.EQ, (byte) '\\')
                     .or(v.compare(VectorOperators.LT, (byte) 0))
                     .toLong() != 0) {
-                return (end - start >= SimdStructuralTapeParser.MIN_BYTES)
-                        ? ROUTE_SIMD_STRUCTURAL : ROUTE_DECLINE;
+                if (!strict || len < SimdStructuralTapeParser.MIN_BYTES) return 0;
+                return simdCapIfSparse(d, start, len);
             }
             long quotes = v.compare(VectorOperators.EQ, (byte) '"').toLong();
             long inStrM = prefixXor(quotes);
@@ -459,8 +515,20 @@ public final class VectorTapeParseKernel implements JsonTapeParseKernel {
             long outside = ~inStrM & BLOCK_MASK;
             long low = v.compare(VectorOperators.LT, (byte) 0x21).toLong();
             if ((low & outside) != 0) {
-                return (end - start >= SimdStructuralTapeParser.MIN_BYTES)
-                        ? ROUTE_SIMD_STRUCTURAL : ROUTE_DECLINE;
+                if (len < SimdStructuralTapeParser.MIN_BYTES) return 0;
+                if (!strict) {
+                    // Lenient scalar skips UTF-8 & escape validation; finish checking the
+                    // remaining 4-block head for escapes or non-ASCII bytes before engaging SIMD.
+                    for (int r = q + STEP, rb = blocks + 1; r + STEP <= end && rb < 4; r += STEP, rb++) {
+                        ByteVector rv = ByteVector.fromArray(SPECIES, d, r);
+                        if (rv.compare(VectorOperators.EQ, (byte) '\\')
+                                .or(rv.compare(VectorOperators.LT, (byte) 0))
+                                .toLong() != 0) {
+                            return 0;
+                        }
+                    }
+                }
+                return simdCapIfSparse(d, start, len);
             }
             long objO = v.compare(VectorOperators.EQ, (byte) '{').toLong() & outside;
             if (objO != 0) hasObject = true;
@@ -482,12 +550,23 @@ public final class VectorTapeParseKernel implements JsonTapeParseKernel {
             q += STEP;
             blocks++;
         }
-        if (blocks < 4) return ROUTE_DECLINE;
-        if (hasObject && openCount < 8 && arrOpens <= 1 && !hasLitOrExp) return ROUTE_COMPACT_KV;
-        if (openCount <= 1 && end - start >= SimdStructuralTapeParser.MIN_BYTES) {
-            return ROUTE_SIMD_STRUCTURAL;
+        if (blocks < 4) return 0;
+        if (hasObject && openCount <= 2 && arrOpens <= 1 && !hasLitOrExp) return -1;
+        if (openCount <= 1 && len >= SimdStructuralTapeParser.MIN_BYTES) {
+            if (verifyUnique && hasObject) {
+                return Math.max(32, initialTapeCap(d, start, len));
+            }
+            return simdCapIfSparse(d, start, len);
         }
-        return ROUTE_DECLINE;
+        return 0;
+    }
+
+    private static int simdCapIfSparse(byte[] d, int start, int len) {
+        int hits = sampleStruct1024(d, start, len);
+        if (hits > SIMD_MAX_HITS_1024) return 0;
+        return Math.max(32, len < 2048
+                ? (len >>> 3) + (len >>> 4) + 8
+                : initialTapeCapFromHits(len, hits));
     }
 
     /**

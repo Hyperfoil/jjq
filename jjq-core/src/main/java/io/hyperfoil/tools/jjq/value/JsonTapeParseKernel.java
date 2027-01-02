@@ -139,6 +139,24 @@ public interface JsonTapeParseKernel {
     }
 
     /**
+     * Mode-aware variant of {@link #parse(byte[], int, int, int, int, int, int, int)}.
+     *
+     * <p>{@code strict} indicates whether the caller needs RFC 8259 UTF-8/escape
+     * validation (allowing lenient callers to decline escaped/UTF-8 heads where
+     * scalar {@code TapeParser} skips strict validation). {@code verifyUnique}
+     * indicates that {@code TapeUniqueVerifier} will run after parsing (favoring
+     * SIMD tape construction on single-object wide payloads).</p>
+     */
+    default Result parse(byte[] bytes, int start, int end, int maxDepth,
+                         int maxNumberLength, int maxNumberScale,
+                         int maxStringLength, int maxKeyLength,
+                         boolean strict, boolean verifyUnique) {
+        return parse(bytes, start, end, maxDepth,
+                maxNumberLength, maxNumberScale,
+                maxStringLength, maxKeyLength);
+    }
+
+    /**
      * Optional SIMD-accelerated flat-object exempt key comparator for
      * {@code TapeParser.TapeUniqueVerifier} (issue #378 #5). Returns
      * {@code true} iff every key {@code k = 1..count-1} at

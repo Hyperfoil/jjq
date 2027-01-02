@@ -77,45 +77,89 @@ class SimdStructuralTapeParserTest {
 
     @Test
     void probeHeadRoutingPolicy() {
-        // Pretty-printed, jsonb::text, escaped, UTF-8, flat array, wide literal object >= 1024 B -> ROUTE_SIMD_STRUCTURAL
-        byte[] pretty = utf8("{\n  \"a\": \"1\"" + ",\n  \"k\": \"v\"".repeat(90) + "\n}");
+        // Sparse pretty-printed, jsonb::text, escaped, UTF-8, flat array, wide literal object (>= 1024 B, <= 82 hits/1KiB) -> ROUTE_SIMD_STRUCTURAL
+        byte[] pretty = utf8("{\n  \"metric_a\": \"value_0000\"" + ",\n  \"metric_k\": \"value_payload\"".repeat(50) + "\n}");
         assertEquals(VectorTapeParseKernel.ROUTE_SIMD_STRUCTURAL,
                 VectorTapeParseKernel.probeHead(pretty, 0, pretty.length));
         assertNotNull(kernel.parse(pretty, 0, pretty.length, 10_000));
 
-        byte[] jsonb = utf8("{\"a\": 1" + ", \"k\": \"val\"".repeat(90) + "}");
+        byte[] jsonb = utf8("{\"metric_a\": 1" + ", \"metric_key\": \"value_payload\"".repeat(50) + "}");
         assertEquals(VectorTapeParseKernel.ROUTE_SIMD_STRUCTURAL,
                 VectorTapeParseKernel.probeHead(jsonb, 0, jsonb.length));
         assertNotNull(kernel.parse(jsonb, 0, jsonb.length, 10_000));
 
-        byte[] utf8Doc = utf8("{\"a\":\"café\"" + ",\"k\":\"v\"".repeat(140) + "}");
+        byte[] utf8Doc = utf8("{\"metric_a\":\"café_value\"" + ",\"metric_key\":\"value_payload\"".repeat(60) + "}");
         assertEquals(VectorTapeParseKernel.ROUTE_SIMD_STRUCTURAL,
                 VectorTapeParseKernel.probeHead(utf8Doc, 0, utf8Doc.length));
+        assertEquals(VectorTapeParseKernel.ROUTE_DECLINE,
+                VectorTapeParseKernel.probeHead(utf8Doc, 0, utf8Doc.length, false, false),
+                "Lenient mode must decline escaped/UTF-8 head to scalar TapeParser");
         assertNotNull(kernel.parse(utf8Doc, 0, utf8Doc.length, 10_000));
 
-        byte[] escDoc = utf8("{\"a\":\"x\\ny\"" + ",\"k\":\"v\"".repeat(140) + "}");
+        byte[] escDoc = utf8("{\"metric_a\":\"line1\\nline2\"" + ",\"metric_key\":\"value_payload\"".repeat(60) + "}");
         assertEquals(VectorTapeParseKernel.ROUTE_SIMD_STRUCTURAL,
                 VectorTapeParseKernel.probeHead(escDoc, 0, escDoc.length));
+        assertEquals(VectorTapeParseKernel.ROUTE_DECLINE,
+                VectorTapeParseKernel.probeHead(escDoc, 0, escDoc.length, false, false),
+                "Lenient mode must decline escaped head to scalar TapeParser");
         assertNotNull(kernel.parse(escDoc, 0, escDoc.length, 10_000));
 
-        byte[] flatArr = utf8("[" + "\"x\",".repeat(300) + "\"y\"]");
+        // Whitespace in block 0 + UTF-8 in block 3: engages in strict, declines in lenient
+        byte[] spacedLateUtf8 = utf8("{\"statuses\": [{\"metadata\": {\"result_type\": \"recent\", "
+                + "\"iso_language_code\": \"ja\"}, \"created_at\": \"Sun Aug 31 00:29:15 +0000 2014\", "
+                + "\"id\": 505874924095815681, \"text\": \"café_日本語\"}], \"pad\": \""
+                + "x".repeat(1200) + "\"}");
+        assertEquals(VectorTapeParseKernel.ROUTE_SIMD_STRUCTURAL,
+                VectorTapeParseKernel.probeHead(spacedLateUtf8, 0, spacedLateUtf8.length, true, false));
+        assertEquals(VectorTapeParseKernel.ROUTE_DECLINE,
+                VectorTapeParseKernel.probeHead(spacedLateUtf8, 0, spacedLateUtf8.length, false, false),
+                "Lenient mode must scan all 4 head blocks for escapes/UTF-8 even after whitespace");
+
+        byte[] flatArr = utf8("[" + "\"long_scalar_item_payload\",".repeat(60) + "\"tail_item\"]");
         assertEquals(VectorTapeParseKernel.ROUTE_SIMD_STRUCTURAL,
                 VectorTapeParseKernel.probeHead(flatArr, 0, flatArr.length));
         assertNotNull(kernel.parse(flatArr, 0, flatArr.length, 10_000));
 
-        byte[] wideLit = utf8("{\"a\":true,\"b\":false,\"c\":null" + ",\"k\":\"v\"".repeat(140) + "}");
+        byte[] wideLit = utf8("{\"flag_a\":true,\"flag_b\":false,\"flag_c\":null" + ",\"metric_key\":\"value_payload\"".repeat(60) + "}");
         assertEquals(VectorTapeParseKernel.ROUTE_SIMD_STRUCTURAL,
                 VectorTapeParseKernel.probeHead(wideLit, 0, wideLit.length));
         assertNotNull(kernel.parse(wideLit, 0, wideLit.length, 10_000));
+
+        // Dense short-token payloads (> 82 structural bytes / 1 KiB) decline to scalar TapeParser,
+        // except wide single-object compact heads under verifyUnique=true (TapeUniqueVerifier fast path).
+        byte[] denseFlatArr = utf8("[" + "1,2,3,4,5,".repeat(150) + "0]");
+        assertEquals(VectorTapeParseKernel.ROUTE_DECLINE,
+                VectorTapeParseKernel.probeHead(denseFlatArr, 0, denseFlatArr.length, true, false));
+        assertEquals(VectorTapeParseKernel.ROUTE_DECLINE,
+                VectorTapeParseKernel.probeHead(denseFlatArr, 0, denseFlatArr.length, true, true));
+
+        byte[] denseJsonb = utf8("{\"a\": 1" + ", \"k\": 1".repeat(200) + "}");
+        assertEquals(VectorTapeParseKernel.ROUTE_DECLINE,
+                VectorTapeParseKernel.probeHead(denseJsonb, 0, denseJsonb.length, true, false));
+
+        byte[] denseWideCompact = utf8("{\"k0\":false" + ",\"k1\":1".repeat(200) + "}");
+        assertEquals(VectorTapeParseKernel.ROUTE_DECLINE,
+                VectorTapeParseKernel.probeHead(denseWideCompact, 0, denseWideCompact.length, true, false),
+                "Dense wide compact object declines in TU/lenient");
+        assertEquals(VectorTapeParseKernel.ROUTE_SIMD_STRUCTURAL,
+                VectorTapeParseKernel.probeHead(denseWideCompact, 0, denseWideCompact.length, true, true),
+                "Dense wide single-object compact head engages SIMD under REJECT (verifyUnique)");
+
+        // Compact pure-ASCII array of small objects (openCount >= 3) declines to scalar TapeParser
+        byte[] smallObjArr = utf8("[" + "{\"ts\":1700000000,\"cpu\":10.0,\"mem\":2048},".repeat(40) + "{\"ts\":1}]");
+        assertEquals(VectorTapeParseKernel.ROUTE_DECLINE,
+                VectorTapeParseKernel.probeHead(smallObjArr, 0, smallObjArr.length, true, false));
 
         // Compact pure-ASCII dense-nested declines cleanly to scalar TapeParser
         byte[] denseNested = utf8("{\"a\":".repeat(12) + "\"x\"" + "}".repeat(12) + " ".repeat(0));
         assertEquals(VectorTapeParseKernel.ROUTE_DECLINE,
                 VectorTapeParseKernel.probeHead(denseNested, 0, denseNested.length));
 
-        // Late escape / UTF-8 after compact KV head >= 1024 B falls over from Builder to SimdStructuralTapeParser
-        StringBuilder late = new StringBuilder("{\"k0\":\"v0\"");
-        for (int i = 1; i < 110; i++) late.append(",\"k").append(i).append("\":\"v").append(i).append('"');
+        // Late escape / UTF-8 after sparse compact KV head >= 1024 B falls over from Builder to SimdStructuralTapeParser
+        StringBuilder late = new StringBuilder("{\"metric_field_000\":\"value_payload_000\"");
+        for (int i = 1; i < 45; i++) {
+            late.append(",\"metric_field_").append(i).append("\":\"value_payload_").append(i).append('"');
+        }
         byte[] lateEsc = utf8(late + ",\"esc\":\"a\\nb\"}");
         byte[] lateUtf8 = utf8(late + ",\"uni\":\"日本語🚀\"}");
         assertNotNull(kernel.parse(lateEsc, 0, lateEsc.length, 10_000));
@@ -385,7 +429,17 @@ class SimdStructuralTapeParserTest {
             Path p = base.resolve(name);
             if (Files.isRegularFile(p)) {
                 byte[] bytes = Files.readAllBytes(p);
-                assertNotNull(kernel.parse(bytes, 0, bytes.length, 10_000), "Kernel must engage on " + name);
+                if (name.equals("twitter.json") || name.equals("schema-run.json")) {
+                    assertNotNull(kernel.parse(bytes, 0, bytes.length, 10_000), "Kernel must engage on " + name);
+                } else if (name.equals("wide-10kb.json")) {
+                    assertNull(kernel.parse(bytes, 0, bytes.length, 10_000, -1, -1, -1, -1, true, false),
+                            "Dense wide-10kb declines in TU");
+                    assertNotNull(kernel.parse(bytes, 0, bytes.length, 10_000, -1, -1, -1, -1, true, true),
+                            "Dense wide-10kb engages in REJECT (verifyUnique)");
+                } else {
+                    assertNull(kernel.parse(bytes, 0, bytes.length, 10_000),
+                            "Dense short-token flat-10kb declines to scalar TapeParser");
+                }
                 assertBothWidthsAcceptAndMatchScalar(bytes);
             }
         }
