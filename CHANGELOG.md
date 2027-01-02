@@ -509,6 +509,21 @@
     127-key `withOverlay(2)` `-65.9%`, `withOverlay(5)` `-46.6%`, `withOverlay(5u, 1r)`
     `-37.1%`; `instructive` `profile-resolve` `+38.6%` and `profile-multi` `+22.9%` with
     0 stack spills in `resolveTwoCleanAscii` and `withOverlayOnPlainTape`).
+- `jjq-core` / `jjq-vector`: replaced static `length >>> 4` initial tape sizing with a
+  3-tier adaptive SWAR structural-density estimator in `TapeParser`, `VectorTapeParseKernel`,
+  and `SimdStructuralTapeParser` (#385):
+  - Counts `,`, `:`, `[`, `{` (folding `[` / `{` via `| 0x20`) with a strictly carry-free
+    SWAR idiom (`((x & 0x7F..) + 0x7F..) | x`, preventing `,-` borrow contamination in
+    negative numeric arrays): `< 2 KiB` uses static `(length >>> 3) + (length >>> 4) + 8`,
+    `2..32 KiB` probes a single contiguous 1 KiB prefix (`* 1.25`, clamped `[>>>4, >>>2]`,
+    avoiding cold-DRAM strided misses on multi-document corpora), and `>= 32 KiB` probes
+    8 × 128 B strided windows (`* 1.25`, clamped `[>>>5, >>>2]`).
+  - Paired 3-round A/B across 29 workloads (300 B to 14 MB + `MixedCorpus` warm/cold,
+    Temurin 27+35): `-4.39%` latency geomean and `-12.96%` allocation geomean (`h5m-len`
+    `-5.6%` / `-23.8%` alloc, `flt1m` `-6.4%`, `nst1m` `-5.7%`, `str1m` `-9.0%`, `wid1m`
+    `-7.3%`, `mixed-cold-len` `-2.0%`, `twitter` `-0.7%` / `-6.2%` alloc, `prod14m` flat);
+    `instructive` eliminates `Arrays.copyOf([JI)[J` (`1.1%` Tier 3 C1 → `0`), cuts
+    native/GC samples `-26%`, and increases mixed parse throughput `+5.2%`.
 
 ## [Unreleased] - 0.3.1
 

@@ -7,6 +7,9 @@ import jdk.incubator.vector.ByteVector;
 import jdk.incubator.vector.VectorOperators;
 import jdk.incubator.vector.VectorSpecies;
 
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
+import java.nio.ByteOrder;
 import java.util.Arrays;
 
 /**
@@ -47,6 +50,49 @@ public final class VectorTapeParseKernel implements JsonTapeParseKernel {
     private static final long MASK_30 = (1L << 30) - 1;
     private static final long MASK_29 = (1L << 29) - 1;
     private static final long MASK_31 = (1L << 31) - 1;
+    private static final VarHandle LONG_LE =
+            MethodHandles.byteArrayViewVarHandle(long[].class, ByteOrder.LITTLE_ENDIAN);
+
+    /**
+     * Adaptive initial {@code long[]} tape capacity shared by the SIMD tape
+     * parsers (issue #385; matches {@code TapeParser.Builder.initialTapeCap}).
+     */
+    static int initialTapeCap(byte[] d, int offset, int length) {
+        if (length < 2048) {
+            return Math.max(16, (length >>> 3) + (length >>> 4) + 8);
+        }
+        if (length < 32768) {
+            int hits = countStructRange(d, offset, 1024);
+            long est = ((long) (hits * 5L) * length) >>> 12;
+            int cap = (int) Math.min(length >>> 2, est + 32L);
+            return Math.max(length >>> 4, cap);
+        }
+        int step = (length - 128) >>> 3;
+        int pos = offset + (step >>> 1);
+        int hits = 0;
+        for (int c = 0; c < 8; c++, pos += step) {
+            hits += countStructRange(d, pos, 128);
+        }
+        long est = ((long) (hits * 5L) * length) >>> 12;
+        int cap = (int) Math.min(length >>> 2, est + 32L);
+        return Math.max(length >>> 5, cap);
+    }
+
+    private static int countStructRange(byte[] d, int off, int bytes) {
+        int hits = 0;
+        int end = off + bytes;
+        for (int p = off; p < end; p += 8) {
+            long w = (long) LONG_LE.get(d, p);
+            long x1 = w ^ 0x2C2C_2C2C_2C2C_2C2CL; // ','
+            long x2 = w ^ 0x3A3A_3A3A_3A3A_3A3AL; // ':'
+            long x3 = (w | 0x2020_2020_2020_2020L) ^ 0x7B7B_7B7B_7B7B_7B7BL; // '[' or '{'
+            long s1 = ((x1 & 0x7F7F_7F7F_7F7F_7F7FL) + 0x7F7F_7F7F_7F7F_7F7FL) | x1;
+            long s2 = ((x2 & 0x7F7F_7F7F_7F7F_7F7FL) + 0x7F7F_7F7F_7F7F_7F7FL) | x2;
+            long s3 = ((x3 & 0x7F7F_7F7F_7F7F_7F7FL) + 0x7F7F_7F7F_7F7F_7F7FL) | x3;
+            hits += Long.bitCount(~(s1 & s2 & s3) & 0x8080_8080_8080_8080L);
+        }
+        return hits;
+    }
 
     private static VectorSpecies<Byte> blockSpecies() {
         VectorSpecies<Byte> preferred = VectorSupport.preferredSpecies();
@@ -510,7 +556,7 @@ public final class VectorTapeParseKernel implements JsonTapeParseKernel {
             this.maxStringLength = maxStringLength;
             this.maxKeyLength = maxKeyLength;
             this.maxDirty = Math.max(64, (end - start) >>> 5);
-            this.tape = new long[Math.max(16, (end - start) >>> 4)];
+            this.tape = new long[initialTapeCap(d, start, end - start)];
             this.ti = 0;
         }
 

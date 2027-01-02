@@ -879,6 +879,53 @@ class VectorTapeParseKernelTest {
         assertParityWithToggle(deepBytes);
     }
 
+    @Test
+    void adaptiveInitialTapeCapAndZeroGrowSimdFit() {
+        org.junit.jupiter.api.Assumptions.assumeTrue(VectorKernels.isSupported(), "Vector API not supported on this JVM");
+        VectorTapeParseKernel kernel = new VectorTapeParseKernel();
+
+        // Bounds & slice safety across all 3 tiers (<2 KiB, 2..32 KiB, >=32 KiB)
+        for (int innerLen : new int[]{1024, 8192, 40960}) {
+            byte[] buf = new byte[innerLen + 256];
+            java.util.Arrays.fill(buf, (byte) ',');
+            java.util.Arrays.fill(buf, 128, 128 + innerLen, (byte) 'a');
+            buf[128] = '"';
+            buf[128 + innerLen - 1] = '"';
+            int expected = innerLen < 2048
+                    ? Math.max(16, (innerLen >>> 3) + (innerLen >>> 4) + 8)
+                    : (innerLen < 32768 ? innerLen >>> 4 : innerLen >>> 5);
+            assertEquals(expected, VectorTapeParseKernel.initialTapeCap(buf, 128, innerLen));
+        }
+
+        // Dense compact-KV (>= 32 KiB, exercises VectorTapeParseKernel.Builder) fits without grow
+        StringBuilder compact = new StringBuilder("{");
+        for (int i = 0; i < 3000; i++) {
+            if (i > 0) compact.append(',');
+            compact.append("\"k").append(i).append("\":").append(i);
+        }
+        compact.append('}');
+        byte[] compactBytes = utf8(compact.toString());
+        assertTrue(compactBytes.length >= 32768);
+        JsonTapeParseKernel.Result cRes = kernel.parse(compactBytes, 0, compactBytes.length, 1000);
+        assertNotNull(cRes);
+        assertEquals(VectorTapeParseKernel.initialTapeCap(compactBytes, 0, compactBytes.length), cRes.tape().length);
+        assertParityWithToggle(compactBytes);
+
+        // Dense jsonb::text-spaced (>= 32 KiB, exercises SimdStructuralTapeParser) fits without grow
+        StringBuilder spaced = new StringBuilder("{");
+        for (int i = 0; i < 3000; i++) {
+            if (i > 0) spaced.append(", ");
+            spaced.append("\"k").append(i).append("\": ").append(i);
+        }
+        spaced.append('}');
+        byte[] spacedBytes = utf8(spaced.toString());
+        assertTrue(spacedBytes.length >= 32768);
+        JsonTapeParseKernel.Result sRes = kernel.parse(spacedBytes, 0, spacedBytes.length, 1000);
+        assertNotNull(sRes);
+        assertEquals(Math.max(32, VectorTapeParseKernel.initialTapeCap(spacedBytes, 0, spacedBytes.length)), sRes.tape().length);
+        assertParityWithToggle(spacedBytes);
+    }
+
     private interface Supplier<T> {
         T get();
     }

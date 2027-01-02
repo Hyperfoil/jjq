@@ -820,4 +820,121 @@ class JqDocumentTest {
             assertEquals(-1, wideLazy.indexOfKey("field_999"));
         }
     }
+
+    @Test
+    void adaptiveInitialTapeSizingAndBorrowFreeSwarStructCount() {
+        // 1. Exhaustive borrow-free verification of TapeParser.Builder.countStructRange
+        //    across all 256 byte values in every lane plus borrow-trap adjacent pairs (,- :; [\ {|).
+        byte[] allBytes = new byte[256];
+        for (int i = 0; i < 256; i++) allBytes[i] = (byte) i;
+        assertEquals(4, TapeParser.countStructRange(allBytes, 0, 256),
+                "Exactly ',', ':', '[', '{' must match across 0x00..0xFF");
+
+        // Rotate all 256 bytes across all 8 lane alignments
+        byte[] padded = new byte[256 + 16];
+        for (int rot = 0; rot < 8; rot++) {
+            java.util.Arrays.fill(padded, (byte) 'x');
+            System.arraycopy(allBytes, 0, padded, rot, 256);
+            assertEquals(4, TapeParser.countStructRange(padded, 0, 264),
+                    "All-bytes match count must be lane-invariant at rot=" + rot);
+        }
+
+        // Adjacent borrow-trap pairs at every alignment
+        String[] traps = {",-", ":;", "[\\", "{|", ",\0", ":\0", ",-,-,-,-", "::::;;;;", "[{\\[{\\ab"};
+        for (String trap : traps) {
+            byte[] tBytes = trap.getBytes(java.nio.charset.StandardCharsets.ISO_8859_1);
+            int expected = 0;
+            for (byte b : tBytes) {
+                if (b == ',' || b == ':' || b == '[' || b == '{') expected++;
+            }
+            byte[] buf = new byte[24];
+            for (int shift = 0; shift < 8; shift++) {
+                java.util.Arrays.fill(buf, (byte) 'A');
+                System.arraycopy(tBytes, 0, buf, shift, tBytes.length);
+                assertEquals(expected, TapeParser.countStructRange(buf, 0, 24),
+                        "Borrow-free count mismatch for '" + trap + "' at shift=" + shift);
+            }
+        }
+
+        // 2. All 3 sizing tiers + slice offsets (offset > 0 with ','-filled guard margins)
+        //    Tiny/small (< 2 KiB)
+        assertEquals(16, TapeParser.initialTapeCap(new byte[0], 0, 0));
+        assertEquals(16, TapeParser.initialTapeCap(utf8("{\"a\":1}"), 0, 7));
+
+        //    Medium (2 KiB .. 32 KiB): prefix 1 KiB probe clamped to [len >>> 4, len >>> 2]
+        byte[] medSparse = ("\"" + "a".repeat(8190) + "\"").getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        assertEquals(medSparse.length >>> 4,
+                TapeParser.initialTapeCap(medSparse, 0, medSparse.length),
+                "Medium zero-struct payload must clamp to length >>> 4");
+
+        byte[] medAllStruct = ("\"" + ",:".repeat(4095) + "\"").getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        assertEquals(medAllStruct.length >>> 2,
+                TapeParser.initialTapeCap(medAllStruct, 0, medAllStruct.length),
+                "Medium all-struct string must clamp to length >>> 2");
+
+        //    Large (>= 32 KiB): 8x128 B strided probe clamped to [len >>> 5, len >>> 2]
+        byte[] lgSparse = ("\"" + "a".repeat(40000) + "\"").getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        assertEquals(lgSparse.length >>> 5,
+                TapeParser.initialTapeCap(lgSparse, 0, lgSparse.length),
+                "Large zero-struct payload must clamp to length >>> 5");
+
+        byte[] lgAllStruct = ("\"" + "[{,:".repeat(10000) + "\"").getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        assertEquals(lgAllStruct.length >>> 2,
+                TapeParser.initialTapeCap(lgAllStruct, 0, lgAllStruct.length),
+                "Large all-struct string must clamp to length >>> 2");
+
+        //    Verify non-zero slice offset does not read outside [offset, offset + length)
+        for (int innerLen : new int[]{1024, 8192, 40960}) {
+            byte[] sliceBuf = new byte[innerLen + 256];
+            java.util.Arrays.fill(sliceBuf, (byte) ','); // dense sentinels outside slice
+            java.util.Arrays.fill(sliceBuf, 128, 128 + innerLen, (byte) 'a');
+            sliceBuf[128] = '"';
+            sliceBuf[128 + innerLen - 1] = '"';
+            int expectedCap = innerLen < 2048
+                    ? Math.max(16, (innerLen >>> 3) + (innerLen >>> 4) + 8)
+                    : (innerLen < 32768 ? innerLen >>> 4 : innerLen >>> 5);
+            assertEquals(expectedCap, TapeParser.initialTapeCap(sliceBuf, 128, innerLen),
+                    "Slice probe must stay strictly within [offset, offset + length) for len=" + innerLen);
+            JqDocument slicedDoc = JqValues.parseDocument(sliceBuf, 128, innerLen);
+            assertEquals(innerLen - 2, ((JqString) slicedDoc.toJqValue()).stringValue().length());
+        }
+
+        // 3. End-to-end zero-grow fit + parity on dense numeric payloads (~6.5 B/slot) across all 3 tiers
+        for (int count : new int[]{120, 1500, 12000}) { // ~0.8 KB, ~10 KB, ~80 KB
+            StringBuilder dense = new StringBuilder("[");
+            for (int i = 0; i < count; i++) {
+                if (i > 0) dense.append(',');
+                int v = 10000 + i;
+                dense.append((i & 1) == 0 ? v : -v);
+            }
+            dense.append(']');
+            byte[] raw = utf8(dense.toString());
+            int cap = TapeParser.initialTapeCap(raw, 0, raw.length);
+            JqDocument doc = JqValues.parseDocument(raw);
+            assertEquals(cap, doc.tape.length,
+                    "Dense numeric array (len=" + raw.length + ") should fit initial tape without grow");
+            assertEquals(count + 1, doc.size);
+            assertStrictParity(dense.toString(), ParseOptions.defaults());
+        }
+
+        //    Ultra-dense small (< 2 KiB, ~3.5 B/slot) and header-sparse / tail-dense docs still parse accurately via grow
+        StringBuilder ultraDense = new StringBuilder("[");
+        for (int i = 0; i < 120; i++) {
+            if (i > 0) ultraDense.append(',');
+            ultraDense.append((i & 1) == 0 ? i : -i);
+        }
+        ultraDense.append(']');
+        assertStrictParity(ultraDense.toString(), ParseOptions.defaults());
+        assertLenientParity(ultraDense.toString());
+
+        StringBuilder tailDense = new StringBuilder("{\"pad\":\"");
+        tailDense.append("x".repeat(2000)).append("\",\"nums\":[");
+        for (int i = 0; i < 600; i++) {
+            if (i > 0) tailDense.append(',');
+            tailDense.append(i);
+        }
+        tailDense.append("]}");
+        assertStrictParity(tailDense.toString(), ParseOptions.defaults());
+        assertLenientParity(tailDense.toString());
+    }
 }

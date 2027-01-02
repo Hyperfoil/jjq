@@ -160,6 +160,73 @@ final class TapeParser {
                 KEYS_CLEAN, res.allCanonical(), false);
     }
 
+    /**
+     * Count JSON structural bytes ({@code ','}, {@code ':'}, {@code '{'},
+     * {@code '['}) across an 8-byte-aligned window {@code [off, off + bytes)}
+     * using borrow-free SWAR byte-equality masks.
+     *
+     * <p>For any valid JSON document, the exact tape slot count satisfies
+     * {@code ti == 1 + count(',') + count(':') + count('{') + count('[') - emptyContainers}
+     * (with structural bytes inside string literals only overestimating,
+     * never underestimating). Folding {@code '['} ({@code 0x5B}) and
+     * {@code '{'} ({@code 0x7B}) via {@code | 0x20} reduces the 4 byte
+     * matches to 3, and the {@code ((x & 0x7F..) + 0x7F..) | x} idiom is
+     * strictly carry-free across byte lanes (so adjacent {@code ",-"} in
+     * negative number arrays cannot borrow-contaminate the count).</p>
+     */
+    static int countStructRange(byte[] d, int off, int bytes) {
+        int hits = 0;
+        int end = off + bytes;
+        for (int p = off; p < end; p += 8) {
+            long w = SwarUtil.loadLong(d, p);
+            long x1 = w ^ 0x2C2C_2C2C_2C2C_2C2CL; // ','
+            long x2 = w ^ 0x3A3A_3A3A_3A3A_3A3AL; // ':'
+            long x3 = (w | 0x2020_2020_2020_2020L) ^ 0x7B7B_7B7B_7B7B_7B7BL; // '[' or '{'
+            long s1 = ((x1 & 0x7F7F_7F7F_7F7F_7F7FL) + 0x7F7F_7F7F_7F7F_7F7FL) | x1;
+            long s2 = ((x2 & 0x7F7F_7F7F_7F7F_7F7FL) + 0x7F7F_7F7F_7F7F_7F7FL) | x2;
+            long s3 = ((x3 & 0x7F7F_7F7F_7F7F_7F7FL) + 0x7F7F_7F7F_7F7F_7F7FL) | x3;
+            hits += Long.bitCount(~(s1 & s2 & s3) & 0x8080_8080_8080_8080L);
+        }
+        return hits;
+    }
+
+    /**
+     * Adaptive initial {@code long[]} tape capacity (issue #385):
+     * <ul>
+     *   <li>Small inputs ({@code < 2 KiB}): static {@code (length >>> 3) + (length >>> 4) + 8}
+     *       (~5.3 B/slot + 8-slot guard, floor 16) avoids {@code Arrays.copyOf}
+     *       on dense payloads without extra probing overhead.</li>
+     *   <li>Medium inputs ({@code 2 KiB .. 32 KiB}): single contiguous 1 KiB prefix
+     *       SWAR structural probe ({@code * 1.25}, clamped to {@code [length >>> 4, length >>> 2]}),
+     *       staying sequential so cold-DRAM buffers suffer zero strided cache misses
+     *       while warming the exact prefix the parser reads first.</li>
+     *   <li>Large inputs ({@code >= 32 KiB}): 8 evenly spaced 128 B windows (1 KiB total)
+     *       probed with the same SWAR structural counter ({@code * 1.25}, clamped to
+     *       {@code [length >>> 5, length >>> 2]}), eliminating {@code Arrays.copyOf} on
+     *       dense numeric/Horreum runs without 2× over-allocation on sparse payloads.</li>
+     * </ul>
+     */
+    static int initialTapeCap(byte[] d, int offset, int length) {
+        if (length < 2048) {
+            return Math.max(16, (length >>> 3) + (length >>> 4) + 8);
+        }
+        if (length < 32768) {
+            int hits = countStructRange(d, offset, 1024);
+            long est = ((long) (hits * 5L) * length) >>> 12;
+            int cap = (int) Math.min(length >>> 2, est + 32L);
+            return Math.max(length >>> 4, cap);
+        }
+        int step = (length - 128) >>> 3;
+        int pos = offset + (step >>> 1);
+        int hits = 0;
+        for (int c = 0; c < 8; c++, pos += step) {
+            hits += countStructRange(d, pos, 128);
+        }
+        long est = ((long) (hits * 5L) * length) >>> 12;
+        int cap = (int) Math.min(length >>> 2, est + 32L);
+        return Math.max(length >>> 5, cap);
+    }
+
     private static int skipWs(byte[] d, int p, int end) {
         while (p < end) {
             byte b = d[p];
@@ -584,7 +651,7 @@ final class TapeParser {
             this.maxDirty = Math.max(64, length >>> 5);
             this.provenPrintableAscii = provenPrintableAscii;
             this.allCanonical = strict && provenPrintableAscii;
-            this.tape = new long[Math.max(16, length >>> 4)];
+            this.tape = new long[TapeParser.initialTapeCap(d, offset, length)];
             this.ti = 0;
         }
 

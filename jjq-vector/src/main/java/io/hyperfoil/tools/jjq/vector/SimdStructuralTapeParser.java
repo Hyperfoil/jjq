@@ -236,7 +236,7 @@ final class SimdStructuralTapeParser {
             this.use512 = use512;
             this.scratch = scratch;
             this.idx = scratch.idx;
-            this.tape = new long[Math.max(32, (end - start) >>> 4)];
+            this.tape = new long[Math.max(32, VectorTapeParseKernel.initialTapeCap(d, start, end - start))];
             this.ti = 0;
         }
 
